@@ -171,9 +171,22 @@ HTMLCanvasElement.prototype.getContext = function(type, ...args) {
 //   respawn:stepSent, respawn:aiCheckStarted, respawn:aiCheckCompleted,
 //   respawn:aiCheckFailed, respawn:aiCheckCooldown
 // How long an SSE stream must stay open before the reconnect backoff starts over
-// (connectSSE). Longer than a stream that is cut right after its init frame,
-// shorter than any real outage the fast first retry is meant for.
-const SSE_STABLE_OPEN_MS = 10000;
+// (connectSSE). Longer than a stream that is cut right after its init frame or
+// after its first few events (a browser short of memory drops its own
+// connections every few seconds), shorter than any real outage the fast first
+// retry is meant for.
+const SSE_STABLE_OPEN_MS = 30000;
+
+/**
+ * The wait before SSE reconnect attempt `attempts` (1 = the first): nominally
+ * 200 ms, 500 ms, 1 s, 2 s, 4 s ... capped at 30 s, and each drawn at random
+ * between half the nominal wait and all of it, so the tabs of one office do not
+ * come back in step after an outage. `random` is Math.random by default.
+ */
+function sseRetryDelay(attempts, random = Math.random) {
+  const nominal = attempts <= 1 ? 200 : Math.min(500 * Math.pow(2, attempts - 2), 30000);
+  return Math.round(nominal / 2 + (random() * nominal) / 2);
+}
 
 const _SSE_HANDLER_MAP = [
   // Core
@@ -2276,11 +2289,10 @@ class ReverieApp {
       source.close();
       // Clear any existing reconnect timeout before setting new one (prevents orphaned timeouts)
       this._clearTimer('sseReconnectTimeout');
-      // Exponential backoff: 200ms, 500ms, 1s, 2s, 4s, ... up to 30s
-      // Fast first retry (200ms) for server-restart case (COM deploy),
-      // then ramp up for real network issues.
-      const delay = this.reconnectAttempts <= 1 ? 200
-        : Math.min(500 * Math.pow(2, this.reconnectAttempts - 2), 30000);
+      // Exponential backoff with jitter (sseRetryDelay): about 200ms, 500ms, 1s,
+      // 2s, 4s, ... up to 30s. Fast first retry for the server-restart case
+      // (COM deploy), then ramp up for real network issues.
+      const delay = sseRetryDelay(this.reconnectAttempts);
       // Feeds the "Retrying in Ns" countdown. With a 30s cap on the backoff, a
       // silent wait that long is indistinguishable from a hung app.
       this._nextSseRetryAt = Date.now() + delay;
