@@ -220,7 +220,9 @@ it('bounds a hanging read, aborts it, exposes held timeout diagnostics and clear
   expect(h.input().value).toBe('preserved during timeout');
   expect(h.app._approvalReadChanges?.size).toBe(0);
   expect(h.app._approvalReadSessions?.size).toBe(0);
-  expect(h.app.showToast).toHaveBeenCalledWith(expect.stringContaining('refresh timed out'), 'warning');
+  expect(h.app.showToast).toHaveBeenCalledWith(expect.stringContaining('refresh timed out'), 'warning', {
+    action: expect.objectContaining({ label: 'Retry' }),
+  });
   expect(vi.getTimerCount()).toBe(0);
 });
 
@@ -467,4 +469,36 @@ it('discards resolved or superseded drafts instead of transferring them to anoth
   h.app._onApprovalPending(item({ id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc' }));
   expect(h.input().value).toBe('');
   expect(h.app._approvalDrafts?.has(id)).toBe(false);
+});
+
+it('keeps the last good list when a refresh fails, says it is stale and why, and Retry reads it again', async () => {
+  let fail = false;
+  const api = vi.fn<Api>(async () => (fail ? null : { approvals: [item({ kind: 'permission' })] })),
+    h = fixture(api);
+  await h.app.seedApprovals();
+  expect(h.document.querySelector('[data-approval-id]')).not.toBeNull();
+  fail = true;
+  await h.app.seedApprovals();
+  // Never an empty inbox in place of an error: the item stays, held, under a note that says since when and why.
+  expect(h.document.querySelector('[data-approval-id]')).not.toBeNull();
+  expect(h.document.querySelector('.approvals-empty')).toBeNull();
+  expect(h.document.querySelector('.approvals-stale')?.textContent).toMatch(
+    /^These are the approvals as read at .+; the last read failed\. The page reads them again when its connection is back\.$/
+  );
+  const [text, kind, options] = h.app.showToast.mock.calls.at(-1)!;
+  expect(kind).toBe('warning');
+  expect(text).not.toContain('No automatic retry');
+  expect(text).toContain('when the connection is back or on Retry');
+  fail = false;
+  await options.action.onClick();
+  await vi.waitFor(() => expect(h.document.querySelector('.approvals-stale')).toBeNull());
+  expect(api).toHaveBeenCalledTimes(3);
+  expect(h.document.querySelector('[data-approval-id]')).not.toBeNull();
+});
+
+it('says that nothing could be read yet rather than that nothing is pending', async () => {
+  const h = fixture(async () => null);
+  await h.app.seedApprovals();
+  expect(h.document.querySelector('.approvals-empty')).toBeNull();
+  expect(h.document.querySelector('.approvals-stale')?.textContent).toContain('No approvals could be read yet');
 });

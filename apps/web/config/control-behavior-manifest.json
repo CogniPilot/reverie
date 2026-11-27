@@ -1274,6 +1274,19 @@
         "expect(await reopened.count()).toBe(0)"
       ],
       "outcome": "Actual shipped viewer-status controls in Chromium at 320/1280px retain a closed synthetic503 error, make one explicit refresh, close during a pending status read, reopen with newer status and refuse the delayed closed-dialog response as both visible report and shared status-cache state. All four POSTs target the exact original read-only status binding; no reconnect/restart/chat effects or native worker health are qualified."
+    },
+    "chat.rooms.stale-retry": {
+      "test": "test/chat-rooms-stale.test.ts",
+      "title": "keeps the last good room list on a failed read, says why, and Retry reads it again",
+      "assertions": [
+        "await h.shell.refreshRooms({ keepRoom: true })",
+        "expect(note?.getAttribute('role')).toBe('status')",
+        "expect(sidebar().textContent).not.toContain('No channels here yet')",
+        "h.document.querySelector<HTMLButtonElement>('button[aria-label=\"Retry reading the rooms\"]')!.click()",
+        "expect(h.server.calls.filter((call) => call.method === 'GET' && call.path === '/api/chatrooms').length).toBe(reads + 1)",
+        "expect(h.document.querySelector('.ca-stale-note')).toBeNull()"
+      ],
+      "outcome": "A failed room list read keeps the last good list under a status note naming the time and the reason; Retry reads GET /api/chatrooms once more and the note goes once the read succeeds."
     }
   },
   "mappings": [
@@ -1765,6 +1778,11 @@
       "declaration": "src/web/public/chat-app.js::ReverieChatApp.showEmployeeViewerStatus::refresh::button:Refresh terminal status",
       "scenarios": ["employee.viewer-status.failed-read-close"],
       "remaining": "Synthetic status failures and reply ordering qualify only the named human consumer behavior. Actual Docker attachment, delegated identity/authority, provider health and reconnect effects require separate native acceptance; Escape/backdrop/keyboard close variants remain gaps."
+    },
+    {
+      "declaration": "src/web/public/chat-app.js::ReverieChatApp.roomsStaleNote::inline::button:Retry reading the rooms",
+      "scenarios": ["chat.rooms.stale-retry"],
+      "remaining": "Retry while a read is already running, and a read that fails again on Retry, are not separately qualified."
     }
   ],
   "gaps": [

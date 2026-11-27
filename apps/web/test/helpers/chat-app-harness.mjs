@@ -79,6 +79,7 @@ export function createServer(rooms, { features = { unread: true, dms: true, plac
       return ok(m[2] ? { rooms: [{ id: 'r1', name: 'General' }] } : { sessionId: id });
     }
     if (method === 'GET' && url.pathname === '/api/chatrooms') {
+      if (state.roomsError) return fail(503, state.roomsError);
       return ok(structuredClone({ self: null, ...(state.features ? { features: state.features } : {}), retired: (state.retired || []).map((r) => r.sessionId), rooms: state.rooms.map(summary) }));
     }
     if ((m = url.pathname.match(/^\/api\/chatrooms\/([^/]+)$/)) && method === 'GET') {
