@@ -86,7 +86,11 @@ export interface ModelSession {
   readonly mode: string;
   readonly pid: number | null;
   readonly isWorking: boolean;
-  readonly providerDispatchHeld: boolean;
+  /**
+   * Input to the RUNNING provider is not admitted (`Session.providerInputHeld`). Not `providerDispatchHeld`: that fences
+   * only a launch of a new provider, and stays true for every laptop whose running agent the office attached to.
+   */
+  readonly providerInputHeld: boolean;
   readonly terminalInputHeld: boolean;
   readonly paneDialog?: string | null;
   readonly displayModel?: { model: string };
@@ -343,7 +347,8 @@ export class EmployeeModelService {
   /** Why nothing may be typed into this session now, or undefined when it may. Reads the screen. */
   private refusal(session: ModelSession): keyof typeof REFUSAL_TEXT | undefined {
     if (session.pid === null) return 'not-running';
-    if (session.providerDispatchHeld || session.terminalInputHeld) return 'held';
+    // The same admission as typed chat and the owner's own input: a held launch of a new provider does not close the running one.
+    if (session.providerInputHeld || session.terminalInputHeld) return 'held';
     if (session.isWorking) return 'working';
     if (session.startupScreen()) return 'startup';
     return paneRefusesCommand(session.readScreen(), this.deps.glyph(session.mode)) ?? undefined;

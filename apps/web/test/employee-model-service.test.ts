@@ -10,7 +10,7 @@ import {
   type ModelSession,
 } from '../src/employee-model-service.js';
 import { EmployeeModelStore } from '../src/employee-model-store.js';
-import { DRAFT, FOOTER, IDLE, MENU, NOTICE, NOW, WORKING, frame } from './fixtures/claude-model-frames.js';
+import { DRAFT, FOOTER, IDLE, MENU, NOTICE, NOW, WORKING, frame, incidentFrame } from './fixtures/claude-model-frames.js';
 
 const RESET = Date.UTC(2026, 10, 26, 4, 0);
 
@@ -19,7 +19,9 @@ class FakeSession implements ModelSession {
   mode = 'claude';
   pid: number | null = 42;
   isWorking = false;
+  /** A held launch of a new provider: true on every laptop whose running agent the office attached to. Not read. */
   providerDispatchHeld = false;
+  providerInputHeld = false;
   terminalInputHeld = false;
   paneDialog: string | null = null;
   displayModel: { model: string } | undefined = { model: 'Fable 5.2' };
@@ -115,6 +117,7 @@ describe('choosing a model', () => {
       'a start-up screen is showing',
     ],
     ['held input', (s: FakeSession) => (s.terminalInputHeld = true), 'its terminal input is held'],
+    ['held provider input', (s: FakeSession) => (s.providerInputHeld = true), 'its terminal input is held'],
   ] as const) {
     it(`never types into ${name}: the choice is kept pending`, async () => {
       const h = harness({ fallback: null });
@@ -278,5 +281,28 @@ describe('leaving a model that reached its limit', () => {
     const status = await h.service.choose(h.employee, { model: 'claude-fable-5-2' }, 'owner');
     expect(status).toMatchObject({ state: 'applied', target: 'claude-fable-5-2' });
     expect(status.fallback).toBeUndefined();
+  });
+});
+
+describe('a laptop session whose running agent the office attached to (Stan, 2026-11-27)', () => {
+  it('is switched off a per-model limit although a launch of a new provider is held', async () => {
+    const h = harness();
+    // Every attached laptop holds a NEW provider launch; typing into the running one is admitted, as chat wakes were.
+    h.session.providerDispatchHeld = true;
+    h.session.screen = incidentFrame();
+    await h.service.tick();
+    expect(typed(h.session)[0]).toBe('/model claude-opus-5-5\r');
+    expect(h.session.writes[0]?.options).toEqual({ requireIdle: true, requireEmptyComposer: true });
+    expect(h.service.status(h.employee)).toMatchObject({ state: 'applied', target: 'claude-opus-5-5' });
+  });
+
+  it('still waits while input to the running provider is not admitted', async () => {
+    const h = harness();
+    h.session.providerDispatchHeld = true;
+    h.session.providerInputHeld = true;
+    h.session.screen = incidentFrame();
+    await h.service.tick();
+    expect(h.session.writes).toEqual([]);
+    expect(h.service.status(h.employee)).toMatchObject({ state: 'pending', reason: 'its terminal input is held' });
   });
 });

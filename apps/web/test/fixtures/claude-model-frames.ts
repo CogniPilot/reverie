@@ -15,14 +15,14 @@ export const glyph = '❯';
 
 export function frame(
   above: string[],
-  options: { composer?: string; model?: string; footer?: string; below?: string[] } = {}
+  options: { composer?: string; model?: string; usage?: string; footer?: string; below?: string[] } = {}
 ): string {
   return [
     ...above,
     NAMED_RULE,
     `❯ ${options.composer ?? ''}`,
     RULE,
-    `  ${options.model ?? 'Fable 5.2'}  in:657,617 out:127  ctx:66%  cache:until 01:00`,
+    `  ${options.model ?? 'Fable 5.2'}  ${options.usage ?? 'in:657,617 out:127  ctx:66%  cache:until 01:00'}`,
     options.footer ?? IDLE_FOOTER,
     ...(options.below ?? []),
     '',
@@ -64,3 +64,25 @@ export const FOOTER = frame(["  ⎿  You've hit your Fable limit · resets 9am"]
 });
 export const ACCOUNT_LIMIT = frame(["  ⎿  You've hit your limit · resets 1:40pm (America/New_York)"]);
 export const NOW = Date.UTC(2026, 10, 25, 0, 0);
+
+/** The office's chat wake line as it shows in the transcript (chatroom-delivery.ts WAKE_LINE). */
+export const WAKE_ROW = '❯ Reverie: new chat messages are waiting. Read them with reverie agent chat read.';
+/** The error every wake's turn ended with, word for word as the owner read it off Stan's pane on 2026-11-27. */
+export const PROMPT_TOO_LONG_LIMIT_ROW =
+  "  ⎿  Prompt is too long · automatic compaction failed: You've hit your Fable limit · resets Dec 2, 11pm (UTC) · /clear to start fresh";
+/**
+ * Claude Code's composer placeholder after a failed request. Drawn as it draws every placeholder: its cursor (inverse) on the
+ * first character and the rest faint (2.1.308), or only the faint words (2.1.326). Nobody typed it.
+ */
+export const RESEND_PLACEHOLDER = '\x1b[7mO\x1b[0;2mnce fixed, resend your message\x1b[0m';
+export const RESEND_PLACEHOLDER_FAINT = '\x1b[2mOnce fixed, resend your message\x1b[0m';
+/** The usage row of that pane. */
+export const INCIDENT_USAGE = 'in:629,178 out:481  ctx:63%  cache:cold';
+/**
+ * Stan's pane on 2026-11-27: a dozen wakes, each turn failed at once on the same error, the placeholder in the composer.
+ * The wording is the owner's; the layout around the composer is that of the other frames here.
+ */
+export function incidentFrame(placeholder = RESEND_PLACEHOLDER, wakes = 12): string {
+  const above = Array.from({ length: wakes }, () => [WAKE_ROW, PROMPT_TOO_LONG_LIMIT_ROW, '']).flat();
+  return frame(above, { composer: placeholder, usage: INCIDENT_USAGE });
+}

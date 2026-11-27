@@ -19,7 +19,9 @@ const HALF_HOUR = 30 * 60 * 1000;
 class FakeSession implements DiskBudgetNoticeTarget {
   pid: number | null = 4242;
   isWorking = false;
+  /** A launch of a new provider is held: true for every laptop whose running agent the office attached to. */
   providerDispatchHeld = false;
+  providerInputHeld = false;
   terminalInputHeld = false;
   paneDialog: string | null = null;
   accepts = true;
@@ -118,8 +120,8 @@ describe('employee disk budget service', () => {
   it.each([
     ['working', (s: FakeSession) => ((s.isWorking = true), () => (s.isWorking = false))],
     [
-      'provider dispatch held',
-      (s: FakeSession) => ((s.providerDispatchHeld = true), () => (s.providerDispatchHeld = false)),
+      'provider input held',
+      (s: FakeSession) => ((s.providerInputHeld = true), () => (s.providerInputHeld = false)),
     ],
     ['terminal input held', (s: FakeSession) => ((s.terminalInputHeld = true), () => (s.terminalInputHeld = false))],
     ['showing a dialog', (s: FakeSession) => ((s.paneDialog = 'Allow?'), () => (s.paneDialog = null))],
@@ -132,6 +134,13 @@ describe('employee disk budget service', () => {
     expect(session.writes).toHaveLength(0);
     expect(row()).toMatchObject({ state: 'over', lastNotifiedAt: null });
     release();
+    await cycle();
+    expect(session.writes).toHaveLength(1);
+  });
+
+  it('notifies a laptop session whose new launch is held but whose running agent takes input', async () => {
+    const { session, cycle } = harness();
+    session.providerDispatchHeld = true;
     await cycle();
     expect(session.writes).toHaveLength(1);
   });
