@@ -10,7 +10,18 @@ import {
   type ModelSession,
 } from '../src/employee-model-service.js';
 import { EmployeeModelStore } from '../src/employee-model-store.js';
-import { DRAFT, FOOTER, IDLE, MENU, NOTICE, NOW, WORKING, frame, incidentFrame } from './fixtures/claude-model-frames.js';
+import {
+  DRAFT,
+  FOOTER,
+  IDLE,
+  MENU,
+  NOTICE,
+  NOW,
+  RESEND_PLACEHOLDER,
+  WORKING,
+  frame,
+  incidentFrame,
+} from './fixtures/claude-model-frames.js';
 
 const RESET = Date.UTC(2026, 10, 26, 4, 0);
 
@@ -304,5 +315,64 @@ describe('a laptop session whose running agent the office attached to (Stan, 202
     await h.service.tick();
     expect(h.session.writes).toEqual([]);
     expect(h.service.status(h.employee)).toMatchObject({ state: 'pending', reason: 'its terminal input is held' });
+  });
+});
+
+describe('a conversation too long for the model switched to', () => {
+  const NUDGE_ROWS = [
+    '❯ Reverie: your fable usage limit was reached, so you now run on claude-opus-5-5 until about Dec 2, 11:00 PM UTC.',
+    '  Continue where you left off.',
+  ];
+  /** Stan's pane after the switch: the old failures, the /model, and the nudge's turn failed at once on Opus. */
+  const failedOnOpus = (after: string[] = []) =>
+    frame(
+      [
+        ...incidentFrame().split('\n').slice(0, 9),
+        '❯ /model claude-opus-5-5',
+        '  ⎿  Set model to Opus 5.5',
+        ...NUDGE_ROWS,
+        '  ⎿  Prompt is too long',
+        ...after,
+      ],
+      { model: 'Opus 5.5', composer: RESEND_PLACEHOLDER }
+    );
+
+  it('types /compact once after the switch, then the resume nudge again, and never /clear', async () => {
+    const h = harness();
+    h.session.providerDispatchHeld = true;
+    h.session.screen = incidentFrame();
+    await h.service.tick();
+    expect(typed(h.session)).toEqual(['/model claude-opus-5-5\r', expect.stringMatching(/^Reverie: your fable/)]);
+    h.session.screen = failedOnOpus();
+    await h.service.tick();
+    expect(typed(h.session).at(-1)).toBe('/compact\r');
+    expect(h.session.writes.at(-1)?.options).toEqual({ requireIdle: true, requireEmptyComposer: true });
+    // While the compaction runs nothing is typed.
+    h.session.isWorking = true;
+    await h.service.tick();
+    expect(typed(h.session)).toHaveLength(3);
+    h.session.isWorking = false;
+    h.session.screen = frame(['❯ /compact', '  ⎿  Compacted (ctrl+o to see full summary)'], { model: 'Opus 5.5' });
+    await h.service.tick();
+    expect(typed(h.session).at(-1)).toMatch(/^Reverie: your fable usage limit was reached.*Continue where you left off\.\r$/);
+    // The same failure again after the compaction: /compact is not typed a second time for this switch.
+    h.session.screen = failedOnOpus(['❯ /compact', '  ⎿  Compacted', ...NUDGE_ROWS, '  ⎿  Prompt is too long']);
+    await h.service.tick();
+    await h.service.tick();
+    expect(typed(h.session).filter((key) => key === '/compact\r')).toHaveLength(1);
+    expect(typed(h.session).some((key) => key.startsWith('/clear'))).toBe(false);
+  });
+
+  it('does not compact for a failure from before the switch, or into a draft', async () => {
+    const h = harness();
+    h.session.screen = incidentFrame();
+    await h.service.tick();
+    h.session.screen = frame(incidentFrame().split('\n').slice(0, 9), { model: 'Opus 5.5' });
+    await h.service.tick();
+    expect(typed(h.session)).not.toContain('/compact\r');
+    h.session.screen = failedOnOpus().replace(RESEND_PLACEHOLDER, 'half a sentence');
+    await h.service.tick();
+    expect(typed(h.session)).not.toContain('/compact\r');
+    expect(h.service.status(h.employee)).toMatchObject({ state: 'applied' });
   });
 });

@@ -22,6 +22,10 @@
  * (`paneDialog`: its "Esc to cancel" hint reads as an open dialog), and the dialog flag is re-read
  * at once so queued chat flows again.
  *
+ * When the first turn on a model the service switched to fails at once with "Prompt is too long", the
+ * service types `/compact` once for that switch (same rules as `/model`), then the resume nudge again.
+ * It never types `/clear`.
+ *
  * Claude only, through the registry's model capability (`takesModel`), never a mode check.
  *
  * @module employee-model-service
@@ -33,6 +37,7 @@ import {
   modelMatchesDisplay,
   paneRefusesCommand,
   planEmployeeModel,
+  promptTooLongAfterSwitch,
   readModelConfirmation,
   readModelLimit,
   type ModelFallbackRecord,
@@ -169,6 +174,8 @@ export class EmployeeModelService {
   /** Fallbacks whose resume nudge is still to be typed, and since when. */
   private readonly nudges = new Map<string, number>();
   private readonly effortSent = new Map<string, string>();
+  /** The switch (attempt key) after which `/compact` was typed, per employee: once per switch. */
+  private readonly compacted = new Map<string, string>();
   private ticking = false;
   private firstTick: ReturnType<typeof setTimeout> | undefined;
   private interval: ReturnType<typeof setInterval> | undefined;
@@ -340,7 +347,9 @@ export class EmployeeModelService {
       case 'clear-fallback':
         return this.clearFallback(employee, plan.restored);
       case 'none':
-        if (plan.reason === 'nothing-to-do') return this.applyEffort(employee, session, entry);
+        if (plan.reason !== 'nothing-to-do') return;
+        if (await this.compactAfterSwitch(employee, session, entry)) return;
+        return this.applyEffort(employee, session, entry);
     }
   }
 
@@ -415,6 +424,35 @@ export class EmployeeModelService {
       if (this.now() >= deadline) return false;
       await sleep(1000);
     }
+  }
+
+  /**
+   * After a switch this service applied, the first turn on the new model can still fail with "Prompt is too long": the
+   * conversation no longer fits it. Then `/compact` (Claude Code's own command, which shortens the conversation and keeps
+   * it) is typed once per switch, under the same rules as `/model`, and a fallback's resume nudge is sent again once the
+   * compaction is over. Never `/clear`, which discards the conversation. True when this step was spent on it.
+   */
+  private async compactAfterSwitch(
+    employee: ModelEmployee,
+    session: ModelSession,
+    entry: EmployeeModelEntry
+  ): Promise<boolean> {
+    const attempt = this.attempts.get(employee.id);
+    if (
+      attempt?.state !== 'applied' ||
+      !attempt.key.startsWith(`${session.id}:${session.pid}:`) ||
+      this.compacted.get(employee.id) === attempt.key ||
+      !modelMatchesDisplay(attempt.model, session.displayModel?.model) ||
+      session.pid === null ||
+      session.isWorking
+    )
+      return false;
+    if (!promptTooLongAfterSwitch(await session.readScreenAsync(), this.deps.glyph(session.mode))) return false;
+    if (!(await this.typeCommand(employee, session, '/compact'))) return true;
+    this.compacted.set(employee.id, attempt.key);
+    this.log(`${employee.name}: the conversation is too long for ${attempt.model}; typed /compact`);
+    if (entry.fallback) this.nudges.set(employee.id, this.now());
+    return true;
   }
 
   private async applyEffort(employee: ModelEmployee, session: ModelSession, entry: EmployeeModelEntry): Promise<void> {

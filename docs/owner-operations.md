@@ -1244,6 +1244,33 @@ names is recognised only for a CLI that declares both its composer mark and its
 composer glyph (Claude Code, Codex, OpenCode), because for any other the office
 cannot show that a pane is without a composer.
 
+## Employee models and usage limits
+
+The office keeps each Claude employee on the model recorded for them and, when
+the company's fallback model is set (`modelLimitFallback`), moves an employee
+whose model reached its per-model usage limit to that model until the stated
+reset. It types `/model` the way a person would: only into a running agent
+that takes input, mid-turn never, with no dialog or start-up screen showing and
+an empty composer. A laptop whose running agent the office attached to holds
+any launch of a new provider; that hold does not stop typing into the running
+agent, so it does not delay the switch. Claude Code's faint placeholder after a
+failed request ("Once fixed, resend your message") counts as an empty composer.
+`GET /api/company/employees/:id/model` says why a switch is still pending.
+
+When the first turn on the model the office switched to fails at once with
+"Prompt is too long", the office types `/compact` once for that switch (Claude
+Code's own command: it shortens the conversation and keeps it), under the same
+rules as `/model`, and then the resume line again. It never types `/clear`,
+which would discard the conversation.
+
+Chat delivery does not wake an agent again at once when its last wake failed
+at once. When the newest turn on the pane is a wake that ended on a provider
+error (a usage limit, "Prompt is too long", an API error) with no tool call or
+answer, the next wake waits 2 minutes, then 5, 15 and 30 minutes for each
+further such wake in a row. The room shows the seat waiting with the reason
+`provider_error`. A turn started any other way, such as a `/model`, a
+`/compact` or the owner's own input, ends the series at once.
+
 ## Employee disk budget
 
 Every employee has a fixed disk budget of 20 GiB for their case folder, the

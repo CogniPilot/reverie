@@ -10,6 +10,7 @@ import {
   modelMatchesDisplay,
   paneRefusesCommand,
   planEmployeeModel,
+  promptTooLongAfterSwitch,
   readModelConfirmation,
   readModelLimit,
   type ModelPlanInput,
@@ -245,5 +246,19 @@ describe('the pane of an employee whose every turn failed on a per-model limit (
     expect(
       planEmployeeModel({ fallbackModel: 'claude-opus-5-5', display: 'Fable 5.2', limit: readModelLimit(incidentFrame(), now), now })
     ).toMatchObject({ kind: 'fallback', escape: false, record: { family: 'fable', to: 'claude-opus-5-5' } });
+  });
+});
+
+describe('a conversation too long for the model switched to', () => {
+  const nudge = '❯ Reverie: your fable usage limit was reached, so you now run on claude-opus-5-5. Continue where you left off.';
+  it('reads only a failed turn below the /model on the same frame', () => {
+    const switched = ['❯ /model claude-opus-5-5', '  ⎿  Set model to Opus 5.5'];
+    expect(promptTooLongAfterSwitch(frame([...switched, nudge, '  ⎿  Prompt is too long']), glyph)).toBe(true);
+    // The failures from before the switch, a turn that worked, the /model's own turn, a /compact's turn.
+    expect(promptTooLongAfterSwitch(incidentFrame(), glyph)).toBe(false);
+    expect(promptTooLongAfterSwitch(frame([...switched, nudge, '● Reading the room.']), glyph)).toBe(false);
+    expect(promptTooLongAfterSwitch(frame(switched), glyph)).toBe(false);
+    expect(promptTooLongAfterSwitch(frame([...switched, '❯ /compact', '  ⎿  Prompt is too long']), glyph)).toBe(false);
+    expect(promptTooLongAfterSwitch(frame([...switched, nudge, '  ⎿  API Error: 500']), glyph)).toBe(false);
   });
 });
