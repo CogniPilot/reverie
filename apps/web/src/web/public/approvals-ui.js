@@ -33,8 +33,10 @@ Object.assign(ReverieApp.prototype, {
    * Seed pending approvals from the server. Called from handleInit, i.e. on
    * every page load AND SSE reconnect; this is what makes pending alerts
    * survive a reload (pre-inbox they lived only in SSE-transient memory).
+   * `wave` is the signal of the (re)connect that asked (handleInit): when a
+   * newer one replaces it, this read is dropped without a word.
    */
-  async seedApprovals() {
+  async seedApprovals(wave) {
     if (!this.approvals) this.approvals = new Map();
     const revision = (this._approvalSeedRevision || 0) + 1;
     this._approvalSeedRevision = revision;
@@ -51,6 +53,7 @@ Object.assign(ReverieApp.prototype, {
     // behind the setting.
     let data;
     const controller = new AbortController();
+    wave?.addEventListener?.('abort', () => controller.abort(), { once: true });
     let timer;
     let timedOut = false;
     const deadline = new Promise((resolve) => {
@@ -69,6 +72,7 @@ Object.assign(ReverieApp.prototype, {
     }
     if (revision !== this._approvalSeedRevision) return;
     this._approvalReading = false;
+    if (wave?.aborted && !timedOut) return;
     if (!data || !Array.isArray(data.approvals)) {
       this._approvalReadChanges?.clear();
       this._approvalReadSessions?.clear();

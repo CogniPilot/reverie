@@ -188,6 +188,61 @@ function sseRetryDelay(attempts, random = Math.random) {
   return Math.round(nominal / 2 + (random() * nominal) / 2);
 }
 
+/** At most this many of the page's own state reads run at once after a (re)connect (handleInit). */
+const INIT_WAVE_PARALLEL = 4;
+
+/**
+ * The state reads one (re)connect starts (handleInit), run at most `limit` at a
+ * time instead of all at once. A newer (re)connect aborts the older wave: reads
+ * not started yet are dropped, and running ones see its signal abort. A read is
+ * started synchronously when a slot is free, so the first ones go out at once.
+ */
+class InitWave {
+  constructor(limit = INIT_WAVE_PARALLEL) {
+    this.limit = limit;
+    this.controller = new AbortController();
+    this.queue = [];
+    this.active = 0;
+  }
+
+  get aborted() {
+    return this.controller.signal.aborted;
+  }
+
+  /** Run `task(signal)` when a slot is free; resolves with its result, or undefined if the wave was aborted first. */
+  run(task) {
+    return new Promise((resolve) => {
+      this.queue.push({ task, resolve });
+      this._next();
+    });
+  }
+
+  abort() {
+    this.controller.abort();
+    for (const { resolve } of this.queue.splice(0)) resolve(undefined);
+  }
+
+  _next() {
+    while (!this.aborted && this.active < this.limit && this.queue.length) {
+      const { task, resolve } = this.queue.shift();
+      this.active++;
+      let running;
+      try {
+        running = Promise.resolve(task(this.controller.signal));
+      } catch {
+        running = Promise.resolve();
+      }
+      running
+        .catch(() => undefined)
+        .then((value) => {
+          this.active--;
+          resolve(this.aborted ? undefined : value);
+          this._next();
+        });
+    }
+  }
+}
+
 const _SSE_HANDLER_MAP = [
   // Core
   [SSE_EVENTS.INIT, '_onInit'],
@@ -4917,6 +4972,9 @@ class ReverieApp {
     // Car mode was on when the page went away: reopen it (car-mode.js).
     this._restoreCarMode?.();
     const gen = ++this._initGeneration;
+    // This (re)connect's state reads, four at a time; an older wave still running is aborted.
+    this._initWave?.abort();
+    const wave = (this._initWave = new InitWave());
 
     // CJK input form: controlled by user setting (with server env as override)
     this._serverCjkOverride = data.inputCjkForm || false;
@@ -4930,7 +4988,7 @@ class ReverieApp {
     // back with an empty session list. The reboot-restore offer is built at boot,
     // before any client could be listening, so re-read it on every init rather than
     // only on the page-load path.
-    this.refreshRebootRestoreBanner?.();
+    void wave.run((signal) => this.refreshRebootRestoreBanner?.(signal));
 
     // Update version displays (header and toolbar)
     if (data.version) {
@@ -4999,7 +5057,7 @@ class ReverieApp {
 
     // (Re)read the owner tab layout on every init, including SSE reconnects: a
     // tab:layoutChanged sent while this client was disconnected is never replayed.
-    this._loadTabLayout();
+    void wave.run(() => this._loadTabLayout());
 
     if (data.respawnStatus) {
       this.respawnStatus = data.respawnStatus;
@@ -5031,7 +5089,7 @@ class ReverieApp {
 
     // Approvals Inbox: re-seed pending prompts from the server so alerts
     // survive reloads and SSE reconnects (methods in approvals-ui.js).
-    this.seedApprovals?.();
+    void wave.run((signal) => this.seedApprovals?.(signal));
 
     // Start/stop system stats polling based on session count
     if (this.sessions.size > 0) {
@@ -5058,7 +5116,8 @@ class ReverieApp {
       // This ensures connection lines are drawn to the correct tabs
       // Clear the in-memory map first to ensure fresh state from storage
       this.subagentParentMap.clear();
-      this.loadSubagentParentMap().then(() => {
+      void wave.run(() => this.loadSubagentParentMap()).then(() => {
+        if (wave.aborted) return;
         // Apply stored parent associations to agents
         for (const [agentId, sessionId] of this.subagentParentMap) {
           const agent = this.subagents.get(agentId);
@@ -5141,7 +5200,7 @@ class ReverieApp {
         // backoff reconnect, but if it is not on this session (dead socket, or
         // a give-up) nothing else would re-establish it from here.
         if (this._wsSessionId !== restoreId) this._connectWs(restoreId);
-        void this._onSessionNeedsRefresh({ id: restoreId });
+        void wave.run(() => this._onSessionNeedsRefresh({ id: restoreId }));
         // The split pane's second terminal reconnects on its own backoff (up to
         // 10 s between tries); the server is back now, so skip the wait. A no-op
         // while its socket is open, stopped for good, or destroyed.
