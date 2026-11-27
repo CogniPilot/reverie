@@ -14,9 +14,13 @@ import {
   readModelLimit,
   type ModelPlanInput,
 } from '../src/employee-model-policy.js';
+import { composerIsEmpty } from '../src/session-submit-verifier.js';
 import {
   ACCOUNT_LIMIT,
   DRAFT,
+  RESEND_PLACEHOLDER,
+  RESEND_PLACEHOLDER_FAINT,
+  incidentFrame,
   FOOTER,
   IDLE,
   MENU,
@@ -218,5 +222,28 @@ describe('the next step for an employee', () => {
       kind: 'none',
       reason: 'fallback-limited',
     });
+  });
+});
+
+describe('the pane of an employee whose every turn failed on a per-model limit (Stan, 2026-11-27)', () => {
+  const now = Date.UTC(2026, 10, 27, 12, 0);
+  it('reads the placeholder Claude Code shows after a failed request as an empty composer', () => {
+    for (const placeholder of [RESEND_PLACEHOLDER, RESEND_PLACEHOLDER_FAINT]) {
+      const screen = incidentFrame(placeholder);
+      expect(composerIsEmpty(screen, glyph)).toBe(true);
+      expect(paneRefusesCommand(screen, glyph)).toBeNull();
+    }
+    // The same words typed by somebody are a draft, and a draft is never typed over.
+    expect(paneRefusesCommand(incidentFrame('Once fixed, resend your message'), glyph)).toBe('composer-not-empty');
+  });
+  it('reads the limit inside a failed compaction as the per-model limit, with its reset', () => {
+    expect(readModelLimit(incidentFrame(), now)).toEqual({
+      family: 'fable',
+      resetAt: Date.UTC(2026, 11, 2, 23, 0),
+      surface: 'notice',
+    });
+    expect(
+      planEmployeeModel({ fallbackModel: 'claude-opus-5-5', display: 'Fable 5.2', limit: readModelLimit(incidentFrame(), now), now })
+    ).toMatchObject({ kind: 'fallback', escape: false, record: { family: 'fable', to: 'claude-opus-5-5' } });
   });
 });

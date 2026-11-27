@@ -208,3 +208,14 @@ describe('detectUsageLimitPause', () => {
     });
   });
 });
+
+describe('a per-model limit that ended a failed compaction (Stan, 2026-11-27)', () => {
+  const now = Date.UTC(2026, 10, 27, 12, 0);
+  it.each([
+    "Prompt is too long · automatic compaction failed: You've hit your Fable limit · resets Dec 2, 11pm (UTC) · /clear to start fresh",
+    "  ⎿  Prompt is too long · automatic compaction failed: You've hit your Fable limit · resets Dec 2, 11pm (UTC) · /clear to start fresh",
+    'Prompt is too long · automatic compaction failed: You’ve hit your Opus limit · resets Dec 2, 11pm (UTC)',
+  ])('reads the stated reset of %j', (line) => {
+    expect(detectUsageLimitPause(line, now)?.resetAt).toBe(Date.UTC(2026, 11, 2, 23, 0));
+  });
+});
