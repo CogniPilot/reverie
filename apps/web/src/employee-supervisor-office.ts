@@ -310,7 +310,11 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
   };
   /** When the closing step of a held move of the retired runtime was last refused, by move. In memory only. */
   const retiredRefused = new Map<string, number>();
-  const shown = (row: PlanMoveRecord, allowedActions: readonly string[]): SupervisorMove => ({
+  const shown = (
+    row: PlanMoveRecord,
+    allowedActions: readonly string[],
+    employee?: SupervisedEmployee
+  ): SupervisorMove => ({
     id: row.id,
     docker: row.backend === 'docker',
     phase: row.phase,
@@ -318,6 +322,8 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     ...(row.error ? { error: row.error } : {}),
     allowedActions,
     toAccount: row.toAccount,
+    // The move published its new laptop: the employee's terminal, read for the policy, is the one in it.
+    ...(employee && row.newSession ? { targetBound: row.newSession === employee.sessionId } : {}),
   });
   /** The last reason the plan move journal could not be read, so that it is logged once and not on every pass. */
   let journalUnread: string | undefined;
@@ -354,7 +360,8 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     if (oldest)
       return shown(
         oldest,
-        (oldest.allowedActions ?? []).filter((name) => open.length === 1 || name === 'abandon')
+        (oldest.allowedActions ?? []).filter((name) => open.length === 1 || name === 'abandon'),
+        open.length === 1 ? employee : undefined
       );
     // A closed move that switched the employee to the session they are on and never typed its handoff there. It
     // gates no laptop; the policy looks at it beside the laptop's own state.

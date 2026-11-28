@@ -358,8 +358,16 @@ describe('office supervisor ports', () => {
       error: 'DOCKER_RESOURCE_HELPER_FAILED',
       allowedActions: ['continue-original', 'abandon'],
       toAccount: 'plan-b',
+      targetBound: false,
     });
     expect(await o.ports.openMove(o.employee('b'))).toBeUndefined();
+    // The move published its new laptop: the employee is bound to its new session.
+    o.state.moves = [move({ newSession: 'session-a' })];
+    expect(await o.ports.openMove(o.employee())).toMatchObject({ id: 'move-1', targetBound: true });
+    // With two open moves neither is said to be the one the employee works in.
+    o.state.moves = [move({ newSession: 'session-a' }), move({ id: 'move-0', newSession: 'session-a' })];
+    expect(await o.ports.openMove(o.employee())).not.toHaveProperty('targetBound');
+    o.state.moves = [move()];
     // A working move of the retired runtime still counts as a move in progress.
     o.state.moves = [move({ id: 'native', backend: undefined, phase: 'starting' })];
     expect(await o.ports.openMove(o.employee())).toMatchObject({ id: 'native', docker: false, phase: 'starting' });

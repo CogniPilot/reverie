@@ -63,6 +63,7 @@ import { StateStore } from '../src/state-store.js';
 import { Session } from '../src/session.js';
 import { PlanMoves, PlanMoveComposerNotReady } from '../src/plan-move.js';
 import { composerIsEmpty } from '../src/session-submit-verifier.js';
+import { classifyMoveError } from '../src/employee-supervisor-policy.js';
 import type { PlanMoveRecord, PlanMoveInput, PlanMoveExecutor, PlanMovePort } from '../src/plan-move.js';
 import { PlanMoveRequests } from '../src/plan-request.js';
 import {
@@ -2755,4 +2756,28 @@ it('hands off over a composer that shows only Claude’s own suggestion, and nev
   await actor.verify(f.record, journal);
   await actor.finalize(f.record, journal);
   expect(write).toHaveBeenCalledOnce();
+});
+
+it('says that a target read working on a turn is up, as description only', async () => {
+  const f = await publishedTargetFixture('published'),
+    journal = await f.loadJournal();
+  // Controlled local UI observations, as above: a live viewer whose agent is in the middle of a turn, so no idle
+  // composer shows. They are not a native readiness acceptance.
+  vi.spyOn(f.native.target, 'pid', 'get').mockReturnValue(123);
+  vi.spyOn(f.native.target, 'terminalBuffer', 'get').mockReturnValue('✻ Compiling… (esc to interrupt)');
+  vi.spyOn(f.native.target, 'isWorking', 'get').mockReturnValue(true);
+  const before = journal.read();
+  const refused = await f
+    .actor()
+    .verify(f.record, journal)
+    .catch((error: unknown) => error);
+  expect(refused).toBeInstanceOf(PlanMoveComposerNotReady);
+  expect((refused as PlanMoveComposerNotReady).working).toMatch(/new session$/);
+  expect((refused as Error).message).toMatch(
+    /new session is up and working on a turn; the move is finished at its next idle composer$/
+  );
+  expect(classifyMoveError((refused as Error).message)).toBe('wait');
+  expect(journal.read()).toEqual(before);
+  expect(f.launch).not.toHaveBeenCalled();
+  expect(f.native.command.create).not.toHaveBeenCalled();
 });

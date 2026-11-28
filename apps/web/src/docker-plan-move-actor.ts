@@ -1357,8 +1357,19 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
   #waitingAt(record: Readonly<PlanMoveRecord>, session: Session): PlanMoveWaitingAt | undefined {
     const screen = session.startupScreen();
     if (!screen) return undefined;
+    return { who: this.#newSessionName(record), ...screen };
+  }
+  /** Description only: the refusal for a target that is not at its composer, naming what it showed instead. An
+   * agent read working on a turn, with no start-up screen named, is up, and the refusal says so. */
+  #notAtComposer(record: Readonly<PlanMoveRecord>, session: Session): PlanMoveComposerNotReady {
+    const waitingAt = this.#waitingAt(record, session);
+    return waitingAt || !session.isWorking
+      ? new PlanMoveComposerNotReady(waitingAt)
+      : new PlanMoveComposerNotReady(undefined, this.#newSessionName(record));
+  }
+  #newSessionName(record: Readonly<PlanMoveRecord>): string {
     const name = this.#d.company.store.view().employees.find((e) => e.id === record.employeeId)?.name;
-    return { who: name ? `${name}'s new session` : 'The new session', ...screen };
+    return name ? `${name}'s new session` : 'The new session';
   }
   #composerReady(session: Session, mark: string): boolean {
     if (recoveryComposerReady(session, mark)) return true;
@@ -1504,7 +1515,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     const mark = getCli(session.mode)?.capabilities.composerReadyMark;
     if (!mark) throw new PlanMoveError('The target provider has no protected composer', 409);
     if (!state.handoff && (!this.#composerReady(session, mark) || session.pid === null))
-      throw new PlanMoveComposerNotReady(this.#waitingAt(record, session));
+      throw this.#notAtComposer(record, session);
     await this.#accountProbe(row, () => {
       journal.current();
       current();

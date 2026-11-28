@@ -23,7 +23,7 @@ vi.mock('node:child_process', async (original) => {
 });
 import { PackagedDockerEngineCommand, dockerResourceProbeReadRace } from '../src/docker-engine-command.js';
 import { fixture, policy, helper, deployment } from './helpers/docker-resource-physical.js';
-import { DockerContainedResources } from '../src/docker-contained-resource-controller.js';
+import { DockerContainedResources, DOCKER_PROBE_RACE_PAUSES_MS } from '../src/docker-contained-resource-controller.js';
 const marker = 'BOXED_RESOURCE_IO: No such process (os error 3); effectIssued=false\n';
 const missingThread = 'BOXED_RESOURCE_IO: No such file or directory (os error 2); effectIssued=false\n';
 const exitedThread = 'BOXED_RESOURCE_PID_EXITED; effectIssued=false\n';
@@ -395,5 +395,25 @@ describe('expired inventory admission has no detached rejection', () => {
     } finally {
       process.off('unhandledRejection', listener);
     }
+  });
+});
+describe('a probe that lost a process is read again at another moment', () => {
+  it('spreads its repeats over the pauses, so a burst of exits does not fail every read', async () => {
+    const f = await prepared();
+    const at: number[] = [];
+    const timer = vi.spyOn(globalThis, 'setTimeout');
+    f.beforeRun(async (args) => {
+      if (args[0] === 'exec' && args.includes('probe-pool') && at.length < 4) {
+        at.push(Date.now());
+        throw await actualRace(args, 30000, exitedThread);
+      }
+    });
+    expect(await f.controller.read(f.row())).toEqual(policy);
+    expect(at).toHaveLength(4);
+    const pauses = timer.mock.calls.map(([, ms]) => ms).filter((ms) => DOCKER_PROBE_RACE_PAUSES_MS.includes(ms ?? -1));
+    expect(pauses).toEqual(DOCKER_PROBE_RACE_PAUSES_MS.slice(0, 4));
+    for (let index = 1; index < at.length; index++)
+      expect(at[index]! - at[index - 1]!).toBeGreaterThanOrEqual(DOCKER_PROBE_RACE_PAUSES_MS[index - 1]! - 5);
+    expect(DOCKER_PROBE_RACE_PAUSES_MS.reduce((sum, pause) => sum + pause, 0)).toBeLessThan(5000);
   });
 });

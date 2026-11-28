@@ -3529,3 +3529,115 @@ describe('employee supervisor: an attach that was given up and never returned', 
     expect(blind.next).toMatchObject({ action: 'rebuild-laptop', preconditions: ['agent-unreadable'] });
   });
 });
+
+describe('employee supervisor: a plan move whose new laptop is up is finished between turns, never closed', () => {
+  const START = 2_000 * MINUTE;
+  /** Ada's move: published, her agent working in the new laptop, held at a read that a busy laptop made fail. */
+  const up = (error: string, turn: 'working' | 'idle', extra: Patch['session'] = {}) =>
+    observed({
+      session: { turn, ...extra },
+      move: {
+        id: 'move-1',
+        docker: true,
+        phase: 'recovery-required',
+        busy: false,
+        error,
+        allowedActions: ['continue-original', 'abandon'],
+        targetBound: true,
+      },
+    });
+  /** Tick every 30 s; each step ends as `outcome`. Returns each step with the minute it ran at. */
+  function steps(seen: (minute: number) => SupervisorObservation, minutes: number, flags = ON) {
+    let history = EMPTY_SUPERVISOR_HISTORY;
+    const actions: Array<[number, string]> = [];
+    for (let now = START; now <= START + minutes * MINUTE; now += 30_000) {
+      const current = seen((now - START) / MINUTE);
+      history = rollSupervisorHistory(history, classifyEmployee(current), now);
+      const next = assessEmployee(current, history, flags, now).next;
+      if (!next.action || (next.at ?? 0) > now) continue;
+      actions.push([(now - START) / MINUTE, next.action]);
+      history = recordSupervisorAttempt(history, next.action, now, 'refused');
+    }
+    return actions;
+  }
+  const errors = [
+    'DOCKER_RESOURCE_PROBE_PROCESS_EXITED',
+    new PlanMoveComposerNotReady().message,
+    'DOCKER_RESOURCE_HELPER_FAILED',
+  ];
+
+  it('never abandons it while its agent works, for a whole day of failed continues', () => {
+    for (const error of errors) {
+      const actions = steps((minute) => up(error, minute % 20 < 2 ? 'idle' : 'working'), 24 * 60);
+      expect(
+        actions.map(([, action]) => action),
+        error
+      ).not.toContain('abandon-move');
+      expect(actions.length, error).toBeGreaterThan(0);
+    }
+  });
+
+  it('continues it only while the agent is idle, never in the middle of a turn', () => {
+    for (const error of errors) {
+      const turn = (minute: number) => (minute >= 40 && minute < 41 ? 'idle' : 'working');
+      const actions = steps((minute) => up(error, turn(minute)), 60);
+      expect(actions.length, error).toBeGreaterThan(0);
+      for (const [minute, action] of actions) {
+        expect(action, error).toBe('continue-move');
+        expect(turn(minute), `${error} at ${minute}`).toBe('idle');
+      }
+      const working = up(error, 'working');
+      const history = rollSupervisorHistory(EMPTY_SUPERVISOR_HISTORY, classifyEmployee(working), START);
+      const result = assessEmployee(working, history, ON, START + 40 * MINUTE);
+      expect(result.next.action ?? undefined).toBeUndefined();
+      expect(result.next.waitingFor).toMatch(/between its turns/);
+      expect(result.needsHuman).toBeUndefined();
+    }
+  });
+
+  it('continues an idle one at once, without the probe spacing of a cause outside the move', () => {
+    const idle = up('DOCKER_RESOURCE_PROBE_PROCESS_EXITED', 'idle');
+    const history = rollSupervisorHistory(EMPTY_SUPERVISOR_HISTORY, classifyEmployee(idle), START);
+    const once = issueSupervisorAttempt(history, 'continue-move', START + MINUTE);
+    const settled = recordSupervisorAttempt(once, 'continue-move', START + MINUTE, 'refused');
+    const next = assessEmployee(idle, settled, ON, START + 7 * MINUTE).next;
+    expect(next).toMatchObject({ action: 'continue-move' });
+    // The ladder's own backoff, not the ten minutes a probe of a cause outside the move waits.
+    expect(next.at).toBeLessThanOrEqual(START + 7 * MINUTE);
+  });
+
+  it('asks nobody to abandon it by hand while repairs are switched off', () => {
+    const off: SupervisorFlags = { ...ON, autoRepair: false };
+    const seen = up('DOCKER_RESOURCE_PROBE_PROCESS_EXITED', 'working');
+    let history = EMPTY_SUPERVISOR_HISTORY;
+    for (let now = START; now <= START + 3 * 60 * MINUTE; now += 30_000) {
+      history = rollSupervisorHistory(history, classifyEmployee(seen), now);
+      const result = assessEmployee(seen, history, off, now);
+      expect(result.next.action ?? undefined).toBeUndefined();
+      expect(result.needsHuman ?? '').not.toMatch(/abandon/i);
+    }
+  });
+
+  it('keeps the old ladder for a move whose new laptop is not seen up', () => {
+    const cases: SupervisorObservation[] = [
+      {
+        ...up('DOCKER_RESOURCE_HELPER_FAILED', 'working'),
+        move: { ...up('x', 'working').move!, error: 'DOCKER_RESOURCE_HELPER_FAILED', targetBound: false },
+      },
+      up('DOCKER_RESOURCE_HELPER_FAILED', 'working', { providerHealth: 'dead' }),
+      up('DOCKER_RESOURCE_HELPER_FAILED', 'idle', {
+        startupScreen: { label: "Claude's sign-in screen", kind: 'credential', answering: false },
+      }),
+      observed({
+        session: { turn: 'unknown' },
+        move: { ...up('x', 'working').move!, error: 'DOCKER_RESOURCE_HELPER_FAILED' },
+      }),
+    ];
+    for (const seen of cases) {
+      expect(
+        steps(() => seen, 60).map(([, action]) => action),
+        JSON.stringify(seen.session)
+      ).toContain('abandon-move');
+    }
+  });
+});

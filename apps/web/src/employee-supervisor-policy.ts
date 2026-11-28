@@ -522,6 +522,11 @@ export interface SupervisorObservation {
     readonly busy: boolean;
     readonly error?: string;
     readonly allowedActions: readonly string[];
+    /**
+     * The employee is bound to the move's new session: the move published its new laptop, and the office terminal
+     * read for `session` is the one in that laptop. Absent when the office does not know.
+     */
+    readonly targetBound?: boolean;
   };
   /** Another owner of this employee is working; no action may start beside it. */
   readonly busy?: SupervisorBusy;
@@ -1101,6 +1106,8 @@ export function classifyMoveError(error: string | undefined): SupervisorMoveErro
     text === 'The existing candidate is not at its verified composer'
   )
     return 'first-run';
+  // `planMoveTargetWorkingMessage`: the new session is up and its agent was working; that turn only has to end.
+  if (text.includes('is up and working on a turn')) return 'wait';
   if (/^DOCKER_[A-Z0-9_]{1,96}$/.test(text)) {
     const kind = supervisorCodeKind(text);
     if (kind === 'retry' || kind === 'rebuild' || kind === 'stopped' || kind === 'provider') return 'laptop-step';
@@ -1248,10 +1255,45 @@ function continueMoveGate(
   // spent against that, and the wait has no end of its own (see `abandonMoveGate`).
   const pool = poolWait(observed, now, policy);
   if (pool) return pool;
+  // A move whose new laptop is up is finished between its agent's turns: see `moveTargetUp`.
+  const up = moveTargetUp(observed);
+  if (up) return up === 'idle' ? { kind: 'ok' } : { kind: 'wait', waitingFor: TARGET_TURN_WAIT };
   const outside = moveCauseOutside(observed);
   if (!outside) return { kind: 'ok' };
   const at = outsideProbeAt(history, policy);
   return now < at ? { kind: 'wait', waitingFor: outside, at } : { kind: 'ok' };
+}
+
+/** What a held move whose new laptop is up waits for before it is continued. */
+const TARGET_TURN_WAIT =
+  'the end of the turn the agent is working on in its new laptop: the move is finished between its turns';
+
+/**
+ * Whether the new laptop of a held laptop move is up, and what its agent is doing: `working` or `idle`, or
+ * undefined when the office does not see it up. Up means the employee is bound to the move's new session (the
+ * move published it), neither that session nor its provider is known dead, no start-up screen is named on it, and
+ * the office terminal reads its turn.
+ *
+ * Such a move stopped after its new laptop was running, at one of the reads that finish it: the composer read
+ * before the handoff, or a read of the new laptop's processes, which an agent that compiles makes fail by ending
+ * processes while they are read. The agent there may already be working on its own. Such a move is never closed
+ * (`abandonMoveGate`): closing it leaves the employee in the laptop of a closed move, which the office then
+ * rebuilds, discarding what runs there, and the plan move the owner asked for is not finished. It is continued
+ * instead, and only while the agent is idle: the continue reads the new laptop again and types the
+ * handoff at an empty composer, so it never lands in the middle of a turn.
+ */
+function moveTargetUp(observed: SupervisorObservation): 'working' | 'idle' | undefined {
+  const move = observed.move,
+    session = observed.session;
+  if (!move?.docker || move.targetBound !== true || move.phase !== 'recovery-required') return undefined;
+  if (
+    !session.available ||
+    session.providerHealth === 'dead' ||
+    session.runtimeHealth === 'dead' ||
+    session.startupScreen
+  )
+    return undefined;
+  return session.turn === 'working' || session.turn === 'idle' ? session.turn : undefined;
 }
 
 /**
@@ -1297,6 +1339,8 @@ function abandonMoveGate(
   // times start again once the pool is back.
   const pool = move.docker ? poolWait(observed, now, policy) : undefined;
   if (pool) return pool;
+  // A move whose new laptop is up is never closed: it is continued between its agent's turns (`moveTargetUp`).
+  if (moveTargetUp(observed)) return { kind: 'skip' };
   const outside = move.docker ? moveCauseOutside(observed) : undefined,
     wait = outside ? SUPERVISOR_MOVE_POLICY.outsideCauseMs : policy.ladder['abandon-move'].dwellMs,
     over = watchedSince(history) + wait;

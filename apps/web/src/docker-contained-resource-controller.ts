@@ -66,6 +66,19 @@ const cid = z.string().regex(/^[a-f0-9]{64}$/);
 export const DOCKER_LEAF_ATTEMPTS_PER_REQUEST = 3;
 /** How many leaf writer pins of earlier releases an office keeps reading acknowledgements under. */
 export const DOCKER_PREVIOUS_LEAF_WRITER_IMAGES = 8;
+/**
+ * The pause before each repeat of a resource probe that lost a process while it read. A laptop whose agent compiles
+ * ends processes every few milliseconds, so eight reads made back to back can all fall into the same burst of
+ * exits. Spread over about three seconds, they read the laptop at different moments of it. The pauses together stay
+ * far inside the probe's thirty-second deadline, and a pause never takes more than half of what is left of it.
+ */
+export const DOCKER_PROBE_RACE_PAUSES_MS: readonly number[] = [25, 50, 100, 200, 400, 800, 1600];
+/** Wait before the next read after read `attempt` of a probe lost a process. Reads nothing and changes nothing. */
+async function probeRacePause(attempt: number, end: number): Promise<void> {
+  const planned = DOCKER_PROBE_RACE_PAUSES_MS[Math.min(attempt, DOCKER_PROBE_RACE_PAUSES_MS.length - 1)] ?? 0,
+    pause = Math.min(planned, Math.floor((end - performance.now()) / 2));
+  if (pause > 0) await new Promise<void>((resolve) => setTimeout(resolve, pause));
+}
 /** At most `DOCKER_PREVIOUS_LEAF_WRITER_IMAGES` distinct immutable image IDs, or none. */
 function previousLeafWritersWellFormed(images: readonly string[] | undefined): boolean {
   if (images === undefined) return true;
@@ -635,6 +648,7 @@ export class DockerContainedResources implements DockerContainedResourceControll
       } catch (error) {
         if (attempt === attempts - 1 || !dockerResourceProbeReadRace(error, argv)) throw error;
       }
+      await probeRacePause(attempt, end);
     }
     remaining();
     this.#observedAt.set(result, started);
