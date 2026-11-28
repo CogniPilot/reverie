@@ -45,12 +45,16 @@ export interface ReprovisionStorage {
 function within(a: string, b: string): boolean {
   return a === b || a.startsWith(b + '/');
 }
+/** What a source is built from: the employee, the private home their record binds and the session of that record.
+ * A laptop record has all three. So has the plan of a first laptop (docker-first-laptop.ts), which has no record. */
+export interface ReprovisionBasis {
+  readonly employeeId: string;
+  readonly original: Pick<DockerEmployeeContinuationRecord['original'], 'home'>;
+  readonly request: Pick<DockerEmployeeContinuationRecord['request'], 'sessionId'>;
+}
 /** `<stateRoot>/employees/<employeeId>/home`, the shared `<stateRoot>/nix` and the ephemeral layout
  * `<scratchRoot>/employees/<employeeId>{,/tmp}` with a `laptops` scratch root. */
-export function reprovisionStorage(
-  row: DockerEmployeeContinuationRecord,
-  unchecked: DockerLaptopTemplate
-): ReprovisionStorage {
+export function reprovisionStorage(row: ReprovisionBasis, unchecked: DockerLaptopTemplate): ReprovisionStorage {
   const template = DockerLaptopTemplate.parse(unchecked),
     home = row.original.home;
   if (
@@ -117,7 +121,7 @@ function temporaryEnvironment(): string[] {
   ];
 }
 export interface ReprovisionSourceInput {
-  readonly row: DockerEmployeeContinuationRecord;
+  readonly row: ReprovisionBasis;
   /** The session the source is made for: the employee's current one. `row` is the first record every later source
    * derives from, and a plan move replaces the session after it was written, so the two differ for any employee who
    * has changed plan. A source labelled with the record's session is refused by the proof that follows its creation
@@ -174,7 +178,7 @@ export type ReprovisionPlanReplacement = Extract<DockerEmployeeContinuationRecor
  * whatever the employee has used since. Every caller derives the account before
  * it discards or retires anything, so the refusal leaves the laptop as it was. */
 export function reprovisionAccount(
-  basis: DockerEmployeeContinuationRecord,
+  basis: ReprovisionBasis,
   profile: ReprovisionProfile | undefined,
   overrides: Readonly<Record<string, string>> | undefined,
   unchecked: DockerLaptopTemplate,
