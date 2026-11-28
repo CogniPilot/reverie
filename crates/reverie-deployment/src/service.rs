@@ -436,8 +436,8 @@ impl DeploymentService {
             return DeploymentError::finalized(result, pins.close());
         }
         // The original office may have come back across an Engine restart.
-        let (operation, _) = self.recovery_operation(operation)?;
-        let (pins, _) = self.recovery_pins(&operation)?;
+        let operation = self.recovery_operation(operation)?;
+        let pins = self.recovery_pins(&operation)?;
         let result = self.observe_ready_pinned(&operation, &pins, false, deadline);
         DeploymentError::finalized(result, pins.close())
     }

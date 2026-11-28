@@ -14,35 +14,52 @@
 //! an update never proceeds across an Engine restart.
 use super::*;
 
+/// Longest wait for a restarting Engine to answer again.
+pub(super) const ENGINE_RESTART_BOUND: Duration = Duration::from_secs(300);
+
 impl DeploymentService {
     /// The operation with the Engine's recreated default bridge in place of
-    /// the frozen one, in memory only, and whether it was recreated.
-    pub(super) fn recovery_operation(&self, operation: &Operation) -> Result<(Operation, bool)> {
+    /// the frozen one, in memory only.
+    pub(super) fn recovery_operation(&self, operation: &Operation) -> Result<Operation> {
         let mut recovered = Operation::open(&self.installation.state, &operation.plan.operation)?;
         let recreated = match &recovered.plan.network_topology {
             Some(topology) => topology.after_engine_restart(&self.engine)?,
             None => None,
         };
-        let bridge = recreated.is_some();
         if recreated.is_some() {
             recovered.plan.network_topology = recreated;
         }
-        Ok((recovered, bridge))
+        Ok(recovered)
     }
     /// Fresh bind pins of the original office, with an Engine socket created
-    /// again accepted in place of the saved one, and whether it was.
-    pub(super) fn recovery_pins(&self, operation: &Operation) -> Result<(crate::pins::Pins, bool)> {
+    /// again accepted in place of the saved one.
+    pub(super) fn recovery_pins(&self, operation: &Operation) -> Result<crate::pins::Pins> {
         let pins = crate::pins::Pins::capture(&operation.plan.source)?;
         match pins.matches_reanchored(&operation.plan.bind_identities) {
-            Ok(reanchored) => Ok((pins, reanchored)),
+            Ok(_) => Ok(pins),
             Err(error) => DeploymentError::finalized(Err(error), pins.close()),
         }
     }
     /// `rollback` over the recovery view of the operation.
     pub(super) fn recovery_rollback(&self, operation: &Operation) -> Result<DeploymentStatus> {
-        let (operation, _) = self.recovery_operation(operation)?;
-        let (pins, _) = self.recovery_pins(&operation)?;
+        let operation = self.recovery_operation(operation)?;
+        let pins = self.recovery_pins(&operation)?;
         let result = self.rollback_pinned(&operation, &pins);
         DeploymentError::finalized(result, pins.close())
+    }
+    /// Wait, within `bound`, until the Engine answers a read again.
+    pub(super) fn await_engine(&self, bound: Duration) -> Result<()> {
+        let end = Instant::now() + bound;
+        loop {
+            let left = end.saturating_duration_since(Instant::now());
+            if self.engine.answers(left.min(Duration::from_secs(10))) {
+                return Ok(());
+            }
+            require(
+                Instant::now() + Duration::from_secs(1) < end,
+                "DEPLOYMENT_ENGINE_UNAVAILABLE",
+            )?;
+            std::thread::sleep(Duration::from_secs(1));
+        }
     }
 }

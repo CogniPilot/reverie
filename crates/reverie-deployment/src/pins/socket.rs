@@ -204,6 +204,12 @@ impl EngineSocket {
         })();
         DeploymentError::finalized(result, close(file))
     }
+    /// The canonical path is gone or names another inode than the one held.
+    pub(super) fn replaced(&self) -> bool {
+        !fs::symlink_metadata(CANONICAL).is_ok_and(|info| {
+            (info.dev(), info.ino()) == (self.endpoint.stamp.device, self.endpoint.stamp.inode)
+        })
+    }
     pub(super) fn close(self) -> Result<()> {
         DeploymentError::finalized(close(self.endpoint.file), close_parents(self.parents))
     }

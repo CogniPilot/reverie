@@ -68,4 +68,22 @@ impl Topology {
         expected.name == "bridge"
             && self.replaced_bridge.as_deref() == Some(actual.network_id.as_str())
     }
+
+    /// Whether the Engine's default bridge now has another ID than the frozen
+    /// one: a sign that the Engine restarted, not a proof of equal settings.
+    pub(crate) fn bridge_recreated(&self, engine: &Engine) -> bool {
+        let frozen = self
+            .endpoints
+            .iter()
+            .find(|endpoint| endpoint.name == "bridge");
+        engine
+            .json("GET", "/networks/bridge", None)
+            .is_ok_and(|current| {
+                current["Name"] == "bridge"
+                    && current["Id"].as_str().is_some_and(|id| {
+                        model::cid(id).is_ok()
+                            && frozen.is_some_and(|frozen| frozen.network_id != id)
+                    })
+            })
+    }
 }

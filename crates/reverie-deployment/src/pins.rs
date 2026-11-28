@@ -182,6 +182,14 @@ impl Pins {
         self.verify()?;
         Ok(reanchored)
     }
+    /// Whether the fixed path no longer names the Engine socket held here, a
+    /// sign that the Engine restarted. Reads the filesystem only.
+    pub(super) fn engine_socket_replaced(&self) -> bool {
+        self.entries.iter().any(|(held, _, _)| match held {
+            Anchor::Engine(socket) => socket.replaced(),
+            Anchor::Ordinary(_) => false,
+        })
+    }
     pub(super) fn verify(&self) -> Result<()> {
         for (held, expected, _) in &self.entries {
             held.verify()?;

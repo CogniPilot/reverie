@@ -215,6 +215,13 @@ impl Engine {
             Ok(serde_json::from_slice(&bytes)?)
         }
     }
+    /// The Engine answers a read within `timeout`: a restarted daemon is back.
+    pub(super) fn answers(&self, timeout: Duration) -> bool {
+        !timeout.is_zero()
+            && self
+                .json_with_policy("GET", "/version", None, timeout, 0)
+                .is_ok()
+    }
     pub(super) fn container(&self, id: &str) -> Result<Value> {
         self.json("GET", &format!("/containers/{id}/json"), None)
     }

@@ -151,11 +151,14 @@ fn a_socket_created_again_is_reanchored_only_with_the_same_grant() {
             ]});
             let saved = super::super::Pins::capture(&source).unwrap();
             let identities = saved.identities();
+            assert!(!saved.engine_socket_replaced());
             assert!(!saved.matches_reanchored(&identities).unwrap());
             // The Engine restarts: the same path is bound again as a new socket.
             fs::remove_file(CANONICAL).unwrap();
+            assert!(saved.engine_socket_replaced());
             let _new = UnixListener::bind(CANONICAL).unwrap();
             fs::set_permissions(CANONICAL, fs::Permissions::from_mode(0o660)).unwrap();
+            assert!(saved.engine_socket_replaced());
             saved.close().unwrap();
             let fresh = super::super::Pins::capture(&source).unwrap();
             assert!(fresh.matches(&identities).is_err());

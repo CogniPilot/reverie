@@ -208,7 +208,7 @@ fn failure_report(
     }
     if let Some(restore) = error.source_restore() {
         report["sourceRestore"] = restore.report();
-        report["recovery"] = restore_message(restore).into();
+        report["recovery"] = restore_message(error.code(), restore).into();
         if !matches!(restore, SourceRestore::Restored) {
             report["sourceRestore"]["command"] = serde_json::json!(rollback);
         }
@@ -230,8 +230,15 @@ fn predecessor_command(
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
     .then(|| rollback_arguments(root, operation))
 }
-fn restore_message(restore: &SourceRestore) -> &'static str {
+fn restore_message(code: &str, restore: &SourceRestore) -> &'static str {
+    let restarted = code == "DEPLOYMENT_ENGINE_RESTARTED";
     match restore {
+        SourceRestore::Restored if restarted => {
+            "Docker restarted while this update had the office stopped, so the update was not applied. The original office was started again automatically and answered its readiness check. This operation is closed and nothing needs fixing: begin a new preview to update again."
+        }
+        SourceRestore::NotAttempted(_) if restarted => {
+            "Docker restarted while this update had the office stopped, so the update was not applied, and the original office was NOT started again automatically; it may be stopped. sourceRestore.code says why. Run sourceRestore.command once Docker answers again: it starts the original office, or records that it is already running again without changing any container."
+        }
         SourceRestore::Restored => {
             "The update was not applied. The original office was started again automatically and answered its readiness check. This operation is closed: fix the reported cause, then begin a new preview."
         }
@@ -598,6 +605,16 @@ mod tests {
         let foreign = serde_json::json!({"operation":"../../elsewhere"});
         assert!(predecessor_command(code, Some(&foreign), root).is_none());
         assert!(recovery_message(code).contains("rollbackCommand"));
+    }
+    #[test]
+    fn an_engine_restart_during_an_update_says_so_and_what_to_run() {
+        let code = "DEPLOYMENT_ENGINE_RESTARTED";
+        let restored = restore_message(code, &SourceRestore::Restored);
+        assert!(restored.contains("Docker restarted") && restored.contains("nothing needs fixing"));
+        assert_ne!(
+            restore_message("DEPLOYMENT_SNAPSHOT_REFUSED", &SourceRestore::Restored),
+            restored
+        );
     }
     #[test]
     fn body_and_close_errors_both_survive_cli_finalization() {

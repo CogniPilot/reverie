@@ -18,10 +18,13 @@ use std::{
 mod health;
 
 type Facts = Arc<Mutex<BTreeMap<String, VecDeque<(u16, Value)>>>>;
+/// A request after whose answer the Engine restarts, and the ID of the bridge it then recreates.
+type Restart = Arc<Mutex<Option<(String, String)>>>;
 pub(in crate::service) struct Port {
     listener: Arc<Mutex<UnixListener>>,
     facts: Facts,
     calls: Arc<Mutex<Vec<String>>>,
+    restart: Restart,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -35,13 +38,15 @@ impl Port {
         let facts = Facts::default();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let inputs = (facts.clone(), calls.clone(), stop.clone());
+        let restart = Restart::default();
+        let inputs = (facts.clone(), calls.clone(), restart.clone(), stop.clone());
         let served = listener.clone();
         let thread = thread::spawn(move || serve(&served, inputs));
         Self {
             listener,
             facts,
             calls,
+            restart,
             stop,
             thread: Some(thread),
         }
@@ -90,28 +95,13 @@ impl Port {
             .unwrap()
             .insert(path.into(), values.into());
     }
-    /// What a restart of the Engine changes for this tool: the socket is
-    /// bound again at the same path (a new inode; containers started from
-    /// now on are given it), and the default bridge is recreated as `bridge`.
+    /// The Engine restarts now (see `restart`).
     pub(in crate::service) fn restart_engine(&self, bridge: &str) {
-        let fresh = UnixListener::bind("/run/docker.sock.new").unwrap();
-        fs::set_permissions("/run/docker.sock.new", fs::Permissions::from_mode(0o660)).unwrap();
-        fresh.set_nonblocking(true).unwrap();
-        fs::rename("/run/docker.sock.new", "/run/docker.sock").unwrap();
-        *self.listener.lock().unwrap() = fresh;
-        if Path::new(ENGINE_DESTINATION).exists() {
-            fs::remove_file(ENGINE_DESTINATION).unwrap();
-            fs::hard_link("/run/docker.sock", ENGINE_DESTINATION).unwrap();
-        }
-        let frozen = "1".repeat(64);
-        self.statuses(
-            &format!("/networks/{frozen}"),
-            vec![(404, json!({"message":"network not found"}))],
-        );
-        let mut recreated = network("bridge", bridge);
-        recreated["Created"] = json!("after the restart");
-        self.set(format!("/networks/{bridge}"), recreated.clone());
-        self.set("/networks/bridge".into(), recreated);
+        restart(&self.listener, &self.facts, bridge);
+    }
+    /// The Engine restarts right after it answers `request`.
+    pub(in crate::service) fn restart_after(&self, request: String, bridge: &str) {
+        *self.restart.lock().unwrap() = Some((request, bridge.into()));
     }
     pub(in crate::service) fn posts(&self) -> Vec<String> {
         self.calls()
@@ -126,6 +116,33 @@ impl Port {
         self.calls.lock().unwrap().clear();
     }
 }
+/// What a restart of the Engine changes for this tool: the socket is bound again
+/// at the same path (a new inode; containers started from now on are given it),
+/// and the default bridge is recreated with the ID `bridge`.
+fn restart(listener: &Mutex<UnixListener>, facts: &Facts, bridge: &str) {
+    let fresh = UnixListener::bind("/run/docker.sock.new").unwrap();
+    fs::set_permissions("/run/docker.sock.new", fs::Permissions::from_mode(0o660)).unwrap();
+    fresh.set_nonblocking(true).unwrap();
+    fs::rename("/run/docker.sock.new", "/run/docker.sock").unwrap();
+    *listener.lock().unwrap() = fresh;
+    if Path::new(ENGINE_DESTINATION).exists() {
+        fs::remove_file(ENGINE_DESTINATION).unwrap();
+        fs::hard_link("/run/docker.sock", ENGINE_DESTINATION).unwrap();
+    }
+    let mut recreated = network("bridge", bridge);
+    recreated["Created"] = json!("after the restart");
+    let mut facts = facts.lock().unwrap();
+    let frozen = "1".repeat(64);
+    facts.insert(
+        format!("/networks/{frozen}"),
+        vec![(404, json!({"message":"network not found"}))].into(),
+    );
+    facts.insert(
+        format!("/networks/{bridge}"),
+        vec![(200, recreated.clone())].into(),
+    );
+    facts.insert("/networks/bridge".into(), vec![(200, recreated)].into());
+}
 impl Drop for Port {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
@@ -134,18 +151,38 @@ impl Drop for Port {
 }
 fn serve(
     listener: &Mutex<UnixListener>,
-    inputs: (Facts, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>),
+    inputs: (Facts, Arc<Mutex<Vec<String>>>, Restart, Arc<AtomicBool>),
 ) {
-    let (facts, calls, stop) = inputs;
+    let (facts, calls, restart_after, stop) = inputs;
     while !stop.load(Ordering::Acquire) {
         let accepted = listener.lock().unwrap().accept();
         match accepted {
-            Ok((stream, _)) => respond(stream, &facts, &calls),
+            Ok((stream, _)) => {
+                respond(stream, &facts, &calls);
+                restart_if_due(listener, &facts, &calls, &restart_after);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(1))
             }
             Err(error) => panic!("controlled Engine accept: {error}"),
         }
+    }
+}
+/// Restart the Engine once the request it waits for has been answered.
+fn restart_if_due(
+    listener: &Mutex<UnixListener>,
+    facts: &Facts,
+    calls: &Mutex<Vec<String>>,
+    restart_after: &Restart,
+) {
+    let last = calls.lock().unwrap().last().cloned();
+    let mut pending = restart_after.lock().unwrap();
+    if pending
+        .as_ref()
+        .is_some_and(|(request, _)| Some(request) == last.as_ref())
+    {
+        let (_, bridge) = pending.take().unwrap();
+        restart(listener, facts, &bridge);
     }
 }
 fn respond(mut stream: UnixStream, facts: &Facts, calls: &Mutex<Vec<String>>) {

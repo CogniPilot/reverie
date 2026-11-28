@@ -31,7 +31,10 @@ behaviour in full; in outline:
 - If apply fails after the stop and before the new console has ever started,
   it starts the original console again and reports both the failure and the
   restore. It does not do this after a lost Engine response or once the new
-  console has run; the output then names the one `rollback` command.
+  console has run; the output then names the one `rollback` command. A Docker
+  restart while the office is stopped is reported as
+  `DEPLOYMENT_ENGINE_RESTARTED` and the original office is started again
+  across it.
 - `rollback` never repeats an effect. After its one attempt it only records
   the restore once the original console is observed running and ready.
 - An update that stopped the office and got no further is closed by the same
@@ -2041,6 +2044,26 @@ to its end (killed, or an image that cannot run it) is refused as
 `DEPLOYMENT_DATA_CHECK_FAILED` instead, with `detail.cause`: that says nothing
 about the data, and the update can be tried again once the cause is gone. See
 the deployment [README](../crates/reverie-deployment/README.md#checks-before-the-stop).
+
+**An update interrupted by a Docker restart.** A host change that restarts
+Docker while an update has the office stopped (a NixOS switch, say) stops
+every container, binds the Docker socket again and recreates Docker's default
+`bridge` network. The update does not continue. Apply waits up to five
+minutes for Docker to answer, starts the original office again and reports
+`DEPLOYMENT_ENGINE_RESTARTED` with `sourceRestore.outcome: "RESTORED"`; the
+operation is closed and the next update starts with a new preview. Nothing
+needs fixing.
+
+If the original office could not be started (`NOT_ATTEMPTED`, for example
+because Docker did not answer in time), `status` shows `STOP_UNCONFIRMED` and
+names `rollbackCommand`. That one command finishes the job in both cases: it
+starts the original office, or, when the office is already running again
+(started by hand or by Docker), it checks it and records it as restored
+without changing any container. `status` then shows `RESTORED` with
+`external_start`. Until it has run, a new update's `prepare` refuses with
+`DEPLOYMENT_PREDECESSOR_NOT_TERMINAL` and names the same command in
+`rollbackCommand`; run it, then `prepare` again. See the deployment
+[README](../crates/reverie-deployment/README.md#an-original-office-that-is-already-running-again).
 
 **Connections.** A connection the office's front cannot accept (out of file
 descriptors, say) is logged and the front accepts again after 200 ms; a client

@@ -212,6 +212,24 @@ Engine response also stops the restore, because the container may still be
 changing (`DEPLOYMENT_AUTOMATIC_RESTORE_OUTCOME_UNKNOWN`). In both cases the
 output and `status` name the rollback command.
 
+The Docker Engine can restart while the office is stopped, for example when a
+host upgrade restarts `docker.service` during the backup. The check that
+follows then fails, typically because the frozen default bridge no longer
+exists. Before it restores, apply looks for the signs of a restart: the Engine
+socket file it holds is no longer the one at `/run/docker.sock`, or, once the
+Engine answers again, the default bridge has another ID. It waits up to five
+minutes for the Engine to answer. When either sign is seen, the failure is
+reported as `DEPLOYMENT_ENGINE_RESTARTED`, with the original failure beneath
+it in `diagnostic.error.finalization` and `detail` saying which signs were
+seen (`engineSocketReplaced`, `defaultBridgeRecreated`, `engineAnswered`).
+The restore then returns to the original office across the restart, as
+described in "After a Docker Engine restart" below, and the output's
+`recovery` says that nothing needs fixing: begin a new preview. A response
+lost to the restart does not stop this restore, because a restarted daemon has
+no request of the old one in progress; the new console must still be provably
+unstarted. Without a sign of a restart, a lost response stops the restore as
+before. The update itself never continues after a restart.
+
 The decision is journaled as `automatic-restore` before any restore effect and
 appears in `status` as `automatic_restore`, with the cause and the outcome.
 This behaviour is part of apply and has no switch: a restore only starts the
@@ -313,7 +331,8 @@ restored operation) accepts both:
   configuration.
 
 Nothing is rewritten: the plan keeps its frozen values. Preview, prepare and
-apply keep the exact checks, so an update never continues across a restart.
+apply keep the exact checks, so an update never continues across a restart;
+apply returns to the original office instead (see "When apply fails").
 
 `status` adds `recovery` and `rollbackCommand` when an operation is left at
 `STOP_UNCONFIRMED`, `SNAPSHOT_VERIFIED`, `SWAP_UNCONFIRMED`,
