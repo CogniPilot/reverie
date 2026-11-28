@@ -1,0 +1,488 @@
+import { describe, expect, it } from 'vitest';
+import {
+  PlanFallback,
+  type FallbackEmployee,
+  type FallbackPlanReading,
+  type PlanFallbackPorts,
+} from '../src/plan-fallback.js';
+import { emptyPlanFallbackState, type PlanFallbackState } from '../src/plan-fallback-store.js';
+import type { PlanMoveExecutor, PlanMoveInput, PlanMoveRecord } from '../src/plan-move.js';
+import type { FallbackTurnReading } from '../src/plan-fallback-policy.js';
+
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const START = Date.UTC(2026, 10, 27, 9, 0, 0);
+
+interface World {
+  now: number;
+  employees: FallbackEmployee[];
+  plans: FallbackPlanReading[];
+  screens: Map<string, string | null>;
+  turns: Map<string, FallbackTurnReading>;
+  nowhere: Set<string>;
+  somewhere: Set<string>;
+  signInChangedAt: Map<string, number>;
+  granted: boolean;
+  records: Map<string, PlanMoveRecord>;
+  begun: { input: PlanMoveInput; owner: string | undefined; state: PlanFallbackState }[];
+  posts: string[];
+  audits: { action: string; target: string }[];
+  saved: PlanFallbackState;
+  busy?: string;
+}
+
+const employee = (id: string, plan: string, over: Partial<FallbackEmployee> = {}): FallbackEmployee => ({
+  id,
+  name: id[0]!.toUpperCase() + id.slice(1),
+  sessionId: `s-${id}`,
+  sessionGeneration: 1,
+  inOffice: true,
+  bindingMigration: false,
+  docker: true,
+  plan: { id: plan, label: plan.toUpperCase(), provider: plan.startsWith('codex') ? 'openai' : 'anthropic' },
+  ...over,
+});
+const reading = (id: string, over: Partial<FallbackPlanReading> = {}): FallbackPlanReading => ({
+  id,
+  label: id.toUpperCase(),
+  provider: id.startsWith('codex') ? 'openai' : 'anthropic',
+  signedIn: true,
+  signedOut: false,
+  fiveHour: 10,
+  weekly: 20,
+  payPerUse: false,
+  harness: true,
+  ...over,
+});
+
+function world(employees: FallbackEmployee[], plans: FallbackPlanReading[], saved = emptyPlanFallbackState()): World {
+  return {
+    now: START,
+    employees,
+    plans,
+    screens: new Map(),
+    turns: new Map(),
+    nowhere: new Set(),
+    somewhere: new Set(),
+    signInChangedAt: new Map(),
+    granted: true,
+    records: new Map(),
+    begun: [],
+    posts: [],
+    audits: [],
+    saved,
+  };
+}
+
+function ports(w: World): PlanFallbackPorts {
+  const executor = {
+    snapshot: async (employeeId: string) => {
+      const row = w.employees.find((e) => e.id === employeeId)!;
+      return {
+        backend: 'docker' as const,
+        sessionId: row.sessionId,
+        sessionGeneration: row.sessionGeneration,
+        name: row.name,
+        account: row.plan!.id,
+        working: false,
+      };
+    },
+  } as unknown as PlanMoveExecutor;
+  return {
+    now: () => w.now,
+    ready: () => true,
+    granted: () => w.granted,
+    employees: () => w.employees,
+    screen: async (e) => w.screens.get(e.id) ?? '❯ ',
+    turn: (e) => w.turns.get(e.id) ?? { turn: 'idle', idleSince: w.now - 5 * MIN },
+    signedInNowhere: (id) => w.nowhere.has(id),
+    signedInSomewhere: (id) => w.somewhere.has(id),
+    plans: async () => w.plans,
+    signInChangedAt: async (id) => w.signInChangedAt.get(id),
+    moves: {
+      list: async () => [...w.records.values()],
+      get: async (id) => w.records.get(id),
+      begin: async (input, owner) => {
+        w.begun.push({ input, owner, state: structuredClone(w.saved) });
+        const record = {
+          id: input.id,
+          employeeId: input.employeeId,
+          name: input.employeeId,
+          oldSession: input.sessionId,
+          fromAccount: input.fromAccount,
+          toAccount: input.toAccount,
+          phase: 'waiting' as const,
+          at: w.now,
+        };
+        w.records.set(input.id, record);
+        return record;
+      },
+    },
+    targetMode: async (id) => (id.startsWith('codex') ? 'codex' : 'claude'),
+    busy: () => w.busy,
+    supervisor: { name: 'office supervisor', executor: () => executor },
+    post: (_owner, text) => w.posts.push(text),
+    audit: (entry) => w.audits.push({ action: entry.action, target: entry.target }),
+    log: () => {},
+    load: () => structuredClone(w.saved),
+    save: async (state) => {
+      w.saved = structuredClone(state);
+    },
+  };
+}
+
+/** Advance one look and tick. */
+async function look(w: World, fallback: PlanFallback, minutes = 1): Promise<void> {
+  w.now += minutes * MIN;
+  await fallback.tick();
+}
+
+/** The move the office asked for ends with the employee on its target (or not). */
+function finish(w: World, phase: 'completed' | 'failed' = 'completed', arrived = phase === 'completed'): void {
+  const last = w.begun.at(-1)!;
+  w.records.set(last.input.id, { ...w.records.get(last.input.id)!, phase });
+  if (arrived)
+    w.employees = w.employees.map((e) =>
+      e.id === last.input.employeeId
+        ? {
+            ...e,
+            plan: {
+              id: last.input.toAccount,
+              label: last.input.toAccount.toUpperCase(),
+              provider: w.plans.find((p) => p.id === last.input.toAccount)!.provider,
+            },
+          }
+        : e
+    );
+}
+
+describe('plan fallback: a plan signed in nowhere', () => {
+  it('moves the employee to another plan of the same provider, forced, through the move service', async () => {
+    const w = world(
+      [employee('ada', 'max-a')],
+      [reading('max-a', { signedIn: false }), reading('codex'), reading('max-b')]
+    );
+    w.nowhere.add('max-a');
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(w.begun).toHaveLength(1);
+    expect(w.begun[0]!.input).toMatchObject({
+      employeeId: 'ada',
+      fromAccount: 'max-a',
+      toAccount: 'max-b',
+      forceBusy: true,
+      targetMode: 'claude',
+    });
+    expect(w.begun[0]!.input.handoff).toMatch(/conversation continues/);
+    // The move and the way back were on record before the move was asked for.
+    expect(w.begun[0]!.state.inFlight).toMatchObject({ employeeId: 'ada', kind: 'away', originalAccountId: 'max-a' });
+    expect(w.audits.map((row) => row.action)).toContain('plan-fallback-move');
+    expect(fallback.reports(undefined)[0]).toMatchObject({ employeeId: 'ada', state: 'moving' });
+    expect(w.posts).toEqual([
+      expect.stringMatching(/^The plan “MAX-A” cannot be used: it is signed in nowhere.*is moving Ada to “MAX-B”/),
+    ]);
+  });
+
+  it('moves nobody while the grant is off, and says so', async () => {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
+    w.nowhere.add('max-a');
+    w.granted = false;
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(w.begun).toHaveLength(0);
+    expect(fallback.reports(undefined)[0]).toMatchObject({
+      state: 'waiting',
+      needsOwner: 'Sign the plan “MAX-A” in again (Plans).',
+    });
+    expect(w.posts[0]).toMatch(/supervisorPlanFallback is off, so the office moves nobody/);
+  });
+
+  it('never moves an employee who is out of the office, mid-turn, or beside another step', async () => {
+    const w = world(
+      [employee('ada', 'max-a', { inOffice: false }), employee('bob', 'max-a'), employee('cy', 'max-a')],
+      [reading('max-a'), reading('max-b')]
+    );
+    w.nowhere.add('max-a');
+    w.turns.set('bob', { turn: 'working' });
+    w.turns.set('cy', { turn: 'idle', idleSince: START });
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback); // cy has been quiet for one minute only
+    expect(w.begun).toHaveLength(0);
+    w.busy = 'a laptop operation';
+    await look(w, fallback, 5);
+    expect(w.begun).toHaveLength(0);
+    w.busy = undefined;
+    await look(w, fallback);
+    expect(w.begun.map((row) => row.input.employeeId)).toEqual(['cy']);
+    const reports = Object.fromEntries(fallback.reports(undefined).map((row) => [row.employeeId, row]));
+    expect(reports.ada!.sentence).toMatch(/out of the office/);
+    expect(reports.bob!.sentence).toMatch(/in a turn/);
+  });
+
+  it('moves one employee at a time office-wide, and spreads them across plans', async () => {
+    const w = world(
+      [employee('ada', 'max-a'), employee('bob', 'max-a')],
+      [reading('max-a'), reading('max-b'), reading('max-c')]
+    );
+    w.nowhere.add('max-a');
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    await look(w, fallback);
+    expect(w.begun).toHaveLength(1);
+    finish(w);
+    await look(w, fallback);
+    expect(w.begun).toHaveLength(2);
+    expect(w.begun.map((row) => row.input.toAccount).sort()).toEqual(['max-b', 'max-c']);
+  });
+
+  it('waits, and says once, when no plan qualifies; it says it again only a day later', async () => {
+    const w = world(
+      [employee('ada', 'max-a')],
+      [
+        reading('max-a'),
+        reading('max-b', { fiveHour: 95 }),
+        reading('max-c', { signedIn: false }),
+        reading('api', { payPerUse: true }),
+      ]
+    );
+    w.nowhere.add('max-a');
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    for (let i = 0; i < 30; i++) await look(w, fallback, 30);
+    expect(w.begun).toHaveLength(0);
+    expect(w.posts).toHaveLength(1);
+    expect(w.posts[0]).toMatch(/Ada waits: no other plan qualifies/);
+    const report = fallback.reports(undefined)[0]!;
+    expect(report.state).toBe('waiting');
+    expect(report.sentence).toMatch(
+      /“MAX-B”: it is near its limit.*“MAX-C”: it is not signed in.*“API”: it is billed per use/
+    );
+    await look(w, fallback, 24 * 60);
+    expect(w.posts).toHaveLength(2);
+  });
+
+  it('moves to another provider when no plan of the same one qualifies, with a handoff for a new conversation', async () => {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('codex')]);
+    w.nowhere.add('max-a');
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(w.begun[0]!.input).toMatchObject({ toAccount: 'codex', targetMode: 'codex' });
+    expect(w.begun[0]!.input.handoff).toMatch(/new conversation on another provider/);
+  });
+});
+
+describe('plan fallback: a plan that refuses use, and a limit', () => {
+  const disabled = 'API Error: 403 {"type":"error","error":{"type":"permission_error"}}\n❯ ';
+
+  it('moves only after the refusal was on every look for ten minutes', async () => {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
+    w.screens.set('ada', disabled);
+    const fallback = new PlanFallback(ports(w));
+    for (let i = 0; i < 9; i++) await look(w, fallback);
+    expect(w.begun).toHaveLength(0);
+    await look(w, fallback, 2);
+    expect(w.begun).toHaveLength(1);
+    expect(w.begun[0]!.input.handoff).toMatch(/403/);
+  });
+
+  it('never moves for a usage limit, which resets by itself', async () => {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
+    w.screens.set('ada', "You've hit your limit · resets 3pm (UTC)\n❯ ");
+    const fallback = new PlanFallback(ports(w));
+    for (let i = 0; i < 30; i++) await look(w, fallback);
+    expect(w.begun).toHaveLength(0);
+    expect(w.posts).toHaveLength(0);
+  });
+
+  it('does not take a refusal on one screen for the plan while another agent on it is served', async () => {
+    const w = world([employee('ada', 'max-a'), employee('bob', 'max-a')], [reading('max-a'), reading('max-b')]);
+    w.screens.set('ada', disabled);
+    w.turns.set('bob', { turn: 'working' });
+    const fallback = new PlanFallback(ports(w));
+    for (let i = 0; i < 15; i++) await look(w, fallback);
+    expect(w.begun).toHaveLength(0);
+  });
+});
+
+describe('plan fallback: back to the employee’s own plan', () => {
+  async function movedAway() {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
+    w.nowhere.add('max-a');
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    finish(w);
+    w.nowhere.delete('max-a');
+    await look(w, fallback);
+    return { w, fallback };
+  }
+
+  it('records the original plan, and moves the employee back once the owner signed it in', async () => {
+    const { w, fallback } = await movedAway();
+    expect(fallback.placement('ada')).toMatchObject({ originalAccountId: 'max-a', movedTo: 'max-b' });
+    expect(w.posts.at(-1)).toMatch(/The office moved Ada from “MAX-A” to “MAX-B”/);
+    await look(w, fallback, 120);
+    expect(w.begun).toHaveLength(1);
+    expect(fallback.reports(undefined)[0]).toMatchObject({
+      state: 'moved',
+      needsOwner: expect.stringMatching(/MAX-A/),
+    });
+    w.signInChangedAt.set('max-a', w.now);
+    await look(w, fallback);
+    expect(w.begun).toHaveLength(2);
+    expect(w.begun[1]!.input).toMatchObject({ fromAccount: 'max-b', toAccount: 'max-a', forceBusy: true });
+    expect(w.begun[1]!.input.handoff).toMatch(/moved you back to your own plan “MAX-A”/);
+    finish(w);
+    await look(w, fallback);
+    expect(fallback.placement('ada')).toBeUndefined();
+    expect(w.posts.at(-1)).toMatch(/“MAX-A” can be used again: the office moved Ada back to it from “MAX-B”/);
+  });
+
+  it('leaves the employee where the owner put them when he moved them in between', async () => {
+    const { w, fallback } = await movedAway();
+    w.employees = [employee('ada', 'max-c')];
+    w.plans.push(reading('max-c'));
+    await look(w, fallback, 120);
+    expect(fallback.placement('ada')).toBeUndefined();
+    expect(w.audits.map((row) => row.action)).toContain('plan-fallback-forget');
+    w.signInChangedAt.set('max-a', w.now);
+    await look(w, fallback, 120);
+    expect(w.begun).toHaveLength(1);
+  });
+
+  it('keeps the move and the way back across an office restart in the middle of the move', async () => {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
+    w.nowhere.add('max-a');
+    const first = new PlanFallback(ports(w));
+    await look(w, first);
+    first.close();
+    // A new office process: the move is still open, so nothing more is asked for.
+    const second = new PlanFallback(ports(w));
+    await look(w, second);
+    await look(w, second, 120);
+    expect(w.begun).toHaveLength(1);
+    expect(second.inFlight()).toMatchObject({ employeeId: 'ada', toAccount: 'max-b' });
+    finish(w);
+    const third = new PlanFallback(ports(w));
+    w.nowhere.delete('max-a');
+    await look(w, third);
+    expect(third.placement('ada')).toMatchObject({ originalAccountId: 'max-a', movedTo: 'max-b' });
+  });
+
+  it('remembers a move that failed, and passes over that plan for the employee', async () => {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
+    w.nowhere.add('max-a');
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    finish(w, 'failed');
+    await look(w, fallback, 120);
+    expect(w.begun).toHaveLength(1);
+    expect(w.saved.failed.ada).toHaveProperty('max-b');
+    expect(fallback.reports(undefined)[0]!.sentence).toMatch(/a move there failed recently/);
+  });
+});
+
+describe('plan fallback: requestPlanMove for an appointed caller', () => {
+  it('applies the same checks: a target without room, an employee out of the office, a second move in flight', async () => {
+    const w = world(
+      [employee('ada', 'max-a'), employee('bob', 'max-a', { inOffice: false }), employee('cy', 'max-a')],
+      [reading('max-a'), reading('max-b'), reading('full', { weekly: 99 })]
+    );
+    const fallback = new PlanFallback(ports(w));
+    const actor = ports(w).supervisor;
+    await expect(
+      fallback.requestPlanMove({ employeeId: 'ada', toAccount: 'full', reason: 'test' }, actor)
+    ).rejects.toThrow(/near its limit/);
+    await expect(
+      fallback.requestPlanMove({ employeeId: 'bob', toAccount: 'max-b', reason: 'test' }, actor)
+    ).rejects.toThrow(/out of the office/);
+    await expect(
+      fallback.requestPlanMove({ employeeId: 'ada', toAccount: 'max-b', reason: 'test', kind: 'away' }, actor)
+    ).rejects.toThrow(/can be used/);
+    expect(fallback.inFlight()).toBeUndefined();
+    await fallback.requestPlanMove({ employeeId: 'ada', toAccount: 'max-b', reason: 'a better plan' }, actor);
+    await expect(
+      fallback.requestPlanMove({ employeeId: 'cy', toAccount: 'max-b', reason: 'test' }, actor)
+    ).rejects.toThrow(/still in flight/);
+    expect(w.begun).toHaveLength(1);
+  });
+});
+
+describe('plan fallback: what it keeps and reads', () => {
+  it('keeps its state in a private file, and reads a broken one as nothing remembered', async () => {
+    const { mkdtemp, rm, writeFile, stat } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { PlanFallbackStore } = await import('../src/plan-fallback-store.js');
+    const dir = await mkdtemp(join(tmpdir(), 'plan-fallback-'));
+    try {
+      const store = new PlanFallbackStore(join(dir, 'plan-fallback.json'));
+      const state = {
+        ...emptyPlanFallbackState(),
+        placements: {
+          ada: { originalAccountId: 'max-a', originalLabel: 'A', movedTo: 'max-b', movedToLabel: 'B', movedAt: START },
+        },
+      };
+      await store.save(state);
+      expect(store.load()).toEqual(state);
+      expect((await stat(join(dir, 'plan-fallback.json'))).mode & 0o777).toBe(0o600);
+      await writeFile(join(dir, 'plan-fallback.json'), '{"version":2}');
+      expect(store.load()).toEqual(emptyPlanFallbackState());
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('counts usage only from a fresh reading, and needs all three switches', async () => {
+    const { fallbackPlanReading, planFallbackGranted } = await import('../src/plan-fallback-office.js');
+    const row = {
+      id: 'max-a',
+      label: 'A',
+      provider: 'anthropic',
+      signedIn: true,
+      authState: 'signed-in',
+      usageSource: 'history',
+      usageStale: true,
+      pace: { fiveHour: 10, weekly: 20 },
+    } as unknown as Parameters<typeof fallbackPlanReading>[0];
+    expect(fallbackPlanReading(row)).toMatchObject({ fiveHour: null, weekly: null, payPerUse: false, harness: true });
+    expect(fallbackPlanReading({ ...row, usageSource: 'provider', usageStale: false })).toMatchObject({
+      fiveHour: 10,
+      weekly: 20,
+    });
+    expect(planFallbackGranted({})).toBe(true);
+    expect(planFallbackGranted({ supervisorPlanFallback: false })).toBe(false);
+    expect(planFallbackGranted({ supervisorAutoRepair: false })).toBe(false);
+    expect(planFallbackGranted({ supervisorEnabled: false })).toBe(false);
+  });
+});
+
+describe('plan fallback: the owner’s read', () => {
+  it('shows each plan with why the rule would not choose it, to the signed-in owner only', async () => {
+    const Fastify = (await import('fastify')).default;
+    const { registerPlanFallbackRoutes } = await import('../src/web/routes/plan-fallback-routes.js');
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('full', { fiveHour: 99 })]);
+    const fallback = new PlanFallback(ports(w));
+    let owner = false;
+    const app = Fastify();
+    registerPlanFallbackRoutes(
+      app,
+      () => owner,
+      () => fallback,
+      () => true
+    );
+    try {
+      expect((await app.inject({ method: 'GET', url: '/api/plans/fallback' })).statusCode).toBe(403);
+      owner = true;
+      const body = (await app.inject({ method: 'GET', url: '/api/plans/fallback' })).json();
+      expect(body.data.granted).toBe(true);
+      expect(body.data.inFlight).toBeNull();
+      expect(body.data.plans).toEqual([
+        expect.objectContaining({ id: 'max-a', provider: 'anthropic', payPerUse: false, occupants: 1 }),
+        expect.objectContaining({ id: 'full', notTarget: expect.stringMatching(/near its limit/) }),
+      ]);
+      expect(body.data.plans[0]).not.toHaveProperty('notTarget');
+    } finally {
+      await app.close();
+    }
+  });
+});

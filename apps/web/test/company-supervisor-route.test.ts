@@ -115,3 +115,41 @@ it('leaves the answer unchanged for an office without a supervisor', async () =>
   const { body } = await company(undefined);
   for (const row of body.data.employees) expect(row).not.toHaveProperty('supervisor');
 });
+
+it('shows what the plan fallback found and did for an employee whose own plan cannot be used', async () => {
+  const employees = [employee('a'), employee('b')];
+  const view = () => ({
+    employees,
+    settings: CompanySettingsSchema.parse({}),
+    cycles: [],
+    memories: [],
+    temporaryAgents: [],
+    retired: [],
+  });
+  const app = Fastify();
+  apps.push(app);
+  registerCompanyRoutes(app, {} as SessionPort, { view } as unknown as CompanyService, undefined, undefined, undefined, {
+    planFallback: () => [
+      {
+        employeeId: 'a',
+        state: 'waiting',
+        plan: 'Max A',
+        sentence: 'Their plan “Max A” cannot be used.',
+        since: 1000,
+        needsOwner: 'Sign the plan “Max A” in again (Plans).',
+      },
+    ],
+  });
+  await app.ready();
+  const body = (await app.inject({ method: 'GET', url: '/api/company' })).json() as {
+    data: { employees: Array<Record<string, unknown>> };
+  };
+  expect(body.data.employees[0]!.planFallback).toEqual({
+    state: 'waiting',
+    plan: 'Max A',
+    sentence: 'Their plan “Max A” cannot be used.',
+    since: 1000,
+    needsOwner: 'Sign the plan “Max A” in again (Plans).',
+  });
+  expect(body.data.employees[1]).not.toHaveProperty('planFallback');
+});

@@ -1,5 +1,6 @@
 import type {DockerExistingViewRestoration} from '../../docker-employee-runtime.js';
 import type { SupervisorReport } from '../../employee-supervisor.js';
+import type { PlanFallbackReport } from '../../plan-fallback.js';
 import { NO_OWNER, type OwnerVerifier, type ServiceVerifier } from '../../owner-auth/marks.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -79,6 +80,8 @@ export function registerCompanyRoutes(
     boxedViewRestorations?: () => readonly DockerExistingViewRestoration[];
     /** The office supervisor's latest reading of each employee of one owner. DATA only. */
     employeeSupervisor?: (owner: string | undefined) => readonly SupervisorReport[];
+    /** The plan fallback's latest reading of each employee of one owner it is concerned with. DATA only. */
+    planFallback?: (owner: string | undefined) => readonly PlanFallbackReport[];
     refreshHealth?: () => Promise<void>;
     startEmployee?: (id: string, req: FastifyRequest, reply: import('fastify').FastifyReply, current: () => boolean) => Promise<unknown>;
   } = {}
@@ -215,7 +218,14 @@ export function registerCompanyRoutes(
     const view = service.view(ownerFor(req));
     // What the supervisor found, did last and will do next, for the binding the employee has right now.
     const supervised = new Map((authority.employeeSupervisor?.(ownerFor(req)) ?? []).map((row) => [row.employeeId, row]));
+    // What the plan fallback found of the employee's plan and did about it (plan-fallback.ts).
+    const fallback = new Map((authority.planFallback?.(ownerFor(req)) ?? []).map((row) => [row.employeeId, row]));
     const withSupervisor = <T extends { id: string; sessionId: string; sessionGeneration: number }>(employee: T) => {
+      const plan = fallback.get(employee.id);
+      if (plan) {
+        const { employeeId: _employee, ...planFallback } = plan;
+        employee = { ...employee, planFallback };
+      }
       const report = supervised.get(employee.id);
       if (!report || report.sessionId !== employee.sessionId || report.sessionGeneration !== employee.sessionGeneration)
         return employee;
