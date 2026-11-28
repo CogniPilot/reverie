@@ -3629,7 +3629,7 @@ describe('employee supervisor: a plan move whose new laptop is up is finished be
         startupScreen: { label: "Claude's sign-in screen", kind: 'credential', answering: false },
       }),
       observed({
-        session: { turn: 'unknown' },
+        session: { turn: 'unknown', providerHealth: 'unknown' },
         move: { ...up('x', 'working').move!, error: 'DOCKER_RESOURCE_HELPER_FAILED' },
       }),
     ];
@@ -3639,6 +3639,28 @@ describe('employee supervisor: a plan move whose new laptop is up is finished be
         JSON.stringify(seen.session)
       ).toContain('abandon-move');
     }
+  });
+
+  it('never abandons it for passes whose terminal read could not say, while its provider is read running', () => {
+    // Ada on 2026-11-28: bound to the new session, provider healthy, the turn unread just after an office restart and
+    // while the viewer reconnected, working most of the time and idle now and then.
+    const turn = (minute: number) => (minute % 7 === 3 ? 'unknown' : minute % 20 < 2 ? 'idle' : 'working');
+    const seen = (minute: number) =>
+      observed({
+        session: { turn: turn(minute), ...(minute % 11 === 5 ? { available: false } : {}) },
+        move: { ...up('x', 'working').move!, error: new PlanMoveComposerNotReady().message },
+      });
+    const actions = steps(seen, 24 * 60);
+    expect(actions.map(([, action]) => action)).not.toContain('abandon-move');
+    for (const [minute, action] of actions) {
+      expect(action).toBe('continue-move');
+      expect(turn(minute), String(minute)).toBe('idle');
+    }
+    const unread = seen(3);
+    const history = rollSupervisorHistory(EMPTY_SUPERVISOR_HISTORY, classifyEmployee(unread), START);
+    expect(assessEmployee(unread, history, ON, START + 30 * MINUTE).next.waitingFor).toMatch(
+      /read its agent's turn again/
+    );
   });
 });
 

@@ -1281,7 +1281,8 @@ function continueMoveGate(
   if (pool) return pool;
   // A move whose new laptop is up is finished between its agent's turns: see `moveTargetUp`.
   const up = moveTargetUp(observed);
-  if (up) return up === 'idle' ? { kind: 'ok' } : { kind: 'wait', waitingFor: TARGET_TURN_WAIT };
+  if (up === 'idle') return { kind: 'ok' };
+  if (up) return { kind: 'wait', waitingFor: up === 'working' ? TARGET_TURN_WAIT : TARGET_UNREAD_WAIT };
   const outside = moveCauseOutside(observed);
   if (!outside) return { kind: 'ok' };
   const at = outsideProbeAt(history, policy);
@@ -1292,32 +1293,33 @@ function continueMoveGate(
 const TARGET_TURN_WAIT =
   'the end of the turn the agent is working on in its new laptop: the move is finished between its turns';
 
+/** What it waits for while the office terminal in the new laptop does not read the agent's turn. */
+const TARGET_UNREAD_WAIT =
+  "the office terminal in the new laptop to read its agent's turn again: the move is finished between its turns";
+
 /**
- * Whether the new laptop of a held laptop move is up, and what its agent is doing: `working` or `idle`, or
- * undefined when the office does not see it up. Up means the employee is bound to the move's new session (the
- * move published it), neither that session nor its provider is known dead, no start-up screen is named on it, and
- * the office terminal reads its turn.
+ * Whether the new laptop of a held laptop move is up, and what its agent is doing: `working` or `idle` as the office
+ * terminal reads its turn, `unread` while that terminal does not read it, or undefined when the office does not see
+ * the new laptop up. Up means the employee is bound to the move's new session (the move published it), no start-up
+ * screen is named on it, and nothing says that session or its provider is dead. Without a turn read, as just after
+ * an office restart or while the viewer reconnects, the provider's own health read must say it runs.
  *
  * Such a move stopped after its new laptop was running, at one of the reads that finish it: the composer read
  * before the handoff, or a read of the new laptop's processes, which an agent that compiles makes fail by ending
  * processes while they are read. The agent there may already be working on its own. Such a move is never closed
  * (`abandonMoveGate`): closing it leaves the employee in the laptop of a closed move, which the office then
- * rebuilds, discarding what runs there, and the plan move the owner asked for is not finished. It is continued
- * instead, and only while the agent is idle: the continue reads the new laptop again and types the
- * handoff at an empty composer, so it never lands in the middle of a turn.
+ * rebuilds, discarding what runs there, and the plan move the owner asked for is not finished. One pass whose
+ * terminal read could not say is not enough to close it either. It is continued instead, and only while the agent
+ * is read idle: the continue reads the new laptop again and types the handoff at an empty composer, so it never lands in
+ * the middle of a turn.
  */
-function moveTargetUp(observed: SupervisorObservation): 'working' | 'idle' | undefined {
+function moveTargetUp(observed: SupervisorObservation): 'working' | 'idle' | 'unread' | undefined {
   const move = observed.move,
     session = observed.session;
   if (!move?.docker || move.targetBound !== true || move.phase !== 'recovery-required') return undefined;
-  if (
-    !session.available ||
-    session.providerHealth === 'dead' ||
-    session.runtimeHealth === 'dead' ||
-    session.startupScreen
-  )
-    return undefined;
-  return session.turn === 'working' || session.turn === 'idle' ? session.turn : undefined;
+  if (session.providerHealth === 'dead' || session.runtimeHealth === 'dead' || session.startupScreen) return undefined;
+  if (session.available && (session.turn === 'working' || session.turn === 'idle')) return session.turn;
+  return session.providerHealth === 'healthy' ? 'unread' : undefined;
 }
 
 /**
