@@ -263,6 +263,9 @@ export async function runDockerPlanMove(
       await executor.audit({ ...record, phase: 'stopping' });
       journal.current();
       flight.signal.throwIfAborted();
+      // The last read before the source is stopped. A forced move skips the agent's idle gate above, so a turn that
+      // started since the move was asked for is caught here, and the move is held instead (see `beforeSourceStop`).
+      if (!cursor.sourceStop) executor.beforeSourceStop?.(record);
       await phase('stopping');
       await actor.stopSource(record, journal);
       journal.current();

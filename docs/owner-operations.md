@@ -1606,7 +1606,14 @@ operation or a supervisor step. Only between turns: the office terminal shows
 the pane idle and silent for two minutes (the supervisor's `paneQuiet`), or
 the agent parked on its sign-in screen; work left running in the background
 is given thirty minutes; a pane the office cannot read is waited for. The
-turn is read again immediately before the move is asked for. The move is a
+turn is read again immediately before the move is asked for, and once more
+immediately before the move stops the old laptop, when the move is first run
+and whenever it is continued (`PlanFallback.sourceStopFence`, read by the move
+as `beforeSourceStop`). When a turn has started since, or the pane is no
+longer idle and silent, the move is held there with nothing stopped; the
+supervisor's move ladder continues it later, and it is read again then. This
+applies to every move the plan fallback requested, for itself or for an
+escalation agent; the owner's own forced move is not read. The move is a
 forced move because the agent of an unusable plan cannot approve its own
 switch; the office composes its handoff. At most one move per employee per
 hour, whoever asked for it (the plan fallback itself or an escalation

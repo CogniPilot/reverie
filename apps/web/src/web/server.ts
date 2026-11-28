@@ -2591,6 +2591,9 @@ export class WebServer extends EventEmitter {
       mux: this.mux,
       cleanup: (id, killMux, reason) => this.cleanupSession(id, killMux, reason),
       dockerReplacement: dockerRuntime?.planMoveActor(this.planService, planMoveStore, this.chatroomService),
+      // A move the plan fallback requested (for itself or an escalation agent) is held before its stop once a turn
+      // has started; the owner's own forced move passes unread (PlanFallback.sourceStopFence).
+      sourceStopFence: (record) => this.planFallback?.sourceStopFence(record),
       ...(dockerRuntime ? {
         verifyBoxedLegacyTarget: (record, current) => dockerRuntime.verifyBoxedLegacyTarget(record, current),
       } : {}),

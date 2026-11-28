@@ -474,6 +474,30 @@ describe('plan fallback: one move per employee an hour, whoever asks', () => {
   });
 });
 
+describe('plan fallback: the last read before a move it requested stops the old laptop', () => {
+  it('holds the move once a turn started, and passes a move it did not request', async () => {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
+    const fallback = new PlanFallback(ports(w));
+    const record = await fallback.requestPlanMove(
+      { employeeId: 'ada', toAccount: 'max-b', reason: 'a better plan' },
+      ports(w).supervisor
+    );
+    const stop = { id: record.id, employeeId: 'ada', oldSession: 's-ada' };
+    expect(() => fallback.sourceStopFence(stop)).not.toThrow();
+    w.turns.set('ada', { turn: 'working' });
+    expect(() => fallback.sourceStopFence(stop)).toThrow(
+      /held before the old laptop is stopped: the agent is in a turn/
+    );
+    w.turns.set('ada', { turn: 'idle', idleSince: w.now - 30_000 });
+    expect(() => fallback.sourceStopFence(stop)).toThrow(/idle and silent for two minutes/);
+    expect(w.audits.map((row) => row.action)).toContain('plan-fallback-move-held');
+    // The owner's own forced move is not this office's: it passes unread.
+    expect(() => fallback.sourceStopFence({ ...stop, id: 'owner-move' })).not.toThrow();
+    w.now += 3 * MIN;
+    expect(() => fallback.sourceStopFence(stop)).not.toThrow();
+  });
+});
+
 describe('plan fallback: what it keeps and reads', () => {
   it('keeps its state in a private file, and reads a broken one as nothing remembered', async () => {
     const { mkdtemp, rm, writeFile, stat } = await import('node:fs/promises');

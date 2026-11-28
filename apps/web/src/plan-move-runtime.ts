@@ -72,6 +72,8 @@ export interface PlanMoveRuntime {
   dockerDecision?: unknown;
   capture?: typeof capturePlanProcesses;
   survivors?: typeof survivingPlanProcesses;
+  /** The executor's `beforeSourceStop` (plan-move.ts). Installer-owned, the same for every executor of the office. */
+  sourceStopFence?: (record: Readonly<PlanMoveRecord>) => void;
 }
 
 /** Shared normal-API boundary. Recovery telemetry may only add a hold, never supply forward/cleanup authority. */
@@ -311,7 +313,9 @@ export function planMoveExecutor(runtime: PlanMoveRuntime, owner?: string): Plan
     return state;
   };
 
+  const fence = runtime.sourceStopFence;
   return {
+    ...(fence ? { beforeSourceStop: (record: Readonly<PlanMoveRecord>) => fence(record) } : {}),
     ...(docker
       ? {
           dockerReplacement: docker,

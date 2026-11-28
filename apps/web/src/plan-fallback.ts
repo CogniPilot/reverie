@@ -400,6 +400,38 @@ export class PlanFallback {
     );
   }
 
+  /**
+   * Read by the move immediately before it stops the source laptop of a move requested here (`beforeSourceStop`,
+   * plan-move.ts), also when it is continued later. The move is forced, so the agent's own idle gate is skipped; a
+   * turn that started after the move was asked for would be lost with the laptop. The same rule as before the move is
+   * asked again (`fallbackTurnGate`: between turns, idle and silent for two minutes, work left running given its time,
+   * or parked at the sign-in screen), on the session the move stops. When it does not hold, this throws: the move is
+   * held there with nothing stopped, and the supervisor's move ladder continues it later, when this is read again. A
+   * move this office did not request here (the owner's own forced move) passes unread.
+   */
+  sourceStopFence(record: Readonly<Pick<PlanMoveRecord, 'id' | 'employeeId' | 'oldSession'>>): void {
+    const flight = this.#state.inFlight;
+    if (flight?.moveId !== record.id) return;
+    const employee = this.ports.employees().find((row) => row.id === record.employeeId);
+    const gate: FallbackTurnGate = employee
+      ? this.#gate({ ...employee, sessionId: record.oldSession }, this.ports.now())
+      : { ok: false, waitingFor: 'the employee is not on the books' };
+    if (gate.ok) return;
+    this.ports.log(
+      `[plan-fallback] ${record.employeeId}: the move ${record.id} is held before the stop (${gate.waitingFor})`
+    );
+    this.ports.audit({
+      admin: flight.actor,
+      action: 'plan-fallback-move-held',
+      target: record.employeeId,
+      detail: { moveId: record.id, waitingFor: gate.waitingFor },
+    });
+    throw new PlanMoveError(
+      `The move is held before the old laptop is stopped: ${gate.waitingFor}. Nothing was stopped; the move is continued later.`,
+      409
+    );
+  }
+
   /** A request that failed before the move service recorded its move leaves nothing in flight. */
   async #unreserved(moveId: string, owner: string | undefined): Promise<void> {
     const flight = this.#state.inFlight;
