@@ -74,6 +74,8 @@ interface OfficeSession extends SupervisedScreenTerminal {
   readonly runtimeHealthScope?: 'provider' | 'terminal';
   /** `startupScreen` without holding the event loop while the pane answers. */
   startupScreenAsync?(): Promise<SupervisedStartupScreen | null>;
+  /** Take the launch evidence of the office process before this one (`Session.carryParkedLaunch`). */
+  carryParkedLaunch?(): boolean | undefined;
 }
 
 export interface OfficeSupervisorDeps {
@@ -434,6 +436,14 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     flags,
     glance,
     prepareGlance,
+    carryParkedLaunch: (employee) => {
+      const session = deps.session(employee.sessionId);
+      if (!session) return undefined;
+      const carried = session.carryParkedLaunch ? session.carryParkedLaunch() : false;
+      // A read kept from before would hide the screen for up to a minute.
+      if (carried) screens.delete(employee.sessionId);
+      return carried;
+    },
     openMove,
     planSignedIn: (accountId) => deps.planSignedIn(accountId),
     laptopSignedIn: (employee) => {

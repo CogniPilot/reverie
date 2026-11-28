@@ -3695,3 +3695,48 @@ describe('employee supervisor: an agent parked on a start-up screen after the da
     expect(result.next.at).toBe(first + 24 * HOUR);
   });
 });
+
+describe('employee supervisor: an agent stopped at the usage-limit menu before it reached its composer', () => {
+  const evening = Date.UTC(2026, 10, 28, 19, 7),
+    reset = Date.UTC(2026, 11, 1, 9, 0);
+  const atMenu = observed({
+    name: 'Ada',
+    session: {
+      startupScreen: { label: "the provider's usage-limit menu", kind: 'first-run', answering: false, proof: 'launch', resetAt: reset },
+      turn: 'idle',
+      idleSince: evening - 10 * MINUTE,
+    },
+  });
+  const seen = since(evening - 30 * MINUTE, classifyEmployee(atMenu).fingerprint);
+
+  it('says what holds the employee and when it lifts, and asks nobody', () => {
+    expect(classifyEmployee(atMenu)).toMatchObject({
+      condition: 'stuck-first-run-screen',
+      code: 'usage-limit-screen',
+      sentence:
+        "Ada is stopped at the provider's usage-limit menu: their plan reached a usage limit, which resets at " +
+        '2026-12-01 09:00 UTC. The office never answers that menu, because one of its options buys usage credits.',
+    });
+  });
+
+  it('is not rebuilt before the reset, because a fresh laptop shows the same menu, and is started again after it', () => {
+    for (const flags of [ON, { ...ON, relaunchAvailable: true }]) {
+      const before = assessEmployee(atMenu, seen, flags, evening);
+      expect(before.next).toMatchObject({ action: null, at: reset });
+      expect(before.next.waitingFor).toMatch(/^the plan's usage limit to reset at 2026-12-01 09:00 UTC/);
+      expect(before.needsHuman).toBeUndefined();
+    }
+    const quiet = { ...atMenu, session: { ...atMenu.session, idleSince: reset - 10 * MINUTE } };
+    expect(assessEmployee(quiet, seen, ON, reset).next).toMatchObject({
+      action: 'rebuild-laptop',
+      preconditions: ['agent-parked-at-screen'],
+    });
+  });
+
+  it('is rebuilt as any parked agent is when the menu states no reset that parses', () => {
+    const plain = observed({
+      session: { startupScreen: { label: "the provider's usage-limit menu", kind: 'first-run', answering: false, proof: 'launch' }, turn: 'idle', idleSince: 0 },
+    });
+    expect(assessEmployee(plain, since(MINUTE, classifyEmployee(plain).fingerprint), ON, 10 * MINUTE).next.action).toBe('rebuild-laptop');
+  });
+});

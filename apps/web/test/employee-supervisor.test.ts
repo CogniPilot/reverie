@@ -1919,3 +1919,24 @@ describe('EmployeeSupervisor: the office networks of hires it abandoned', () => 
     expect(w.state.audits.filter((row) => row.action === 'supervisor_release_hire_network')).toHaveLength(1);
   });
 });
+
+describe('EmployeeSupervisor: an agent the office process before this one left parked on a start-up screen', () => {
+  it('hands that proof to the terminal once it is attached, and only for that employee', async () => {
+    const parked: SupervisorHistory = {
+      fingerprint: 'screen:a start-up screen the office does not know',
+      since: MINUTE,
+      attempts: {},
+      rebuilds: [],
+    };
+    const w = world([person('a'), person('b')], { histories: new Map([['a', parked]]) });
+    // Not attached yet at the first look, attached at the second; never asked again after an answer.
+    const answers: Array<boolean | undefined> = [undefined, true];
+    const asked: string[] = [];
+    w.ports.carryParkedLaunch = (employee) => {
+      asked.push(employee.id);
+      return answers.shift();
+    };
+    await w.run(5);
+    expect(asked).toEqual(['a', 'a']);
+  });
+});

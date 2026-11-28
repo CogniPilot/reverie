@@ -417,6 +417,11 @@ export interface SupervisorObservation {
        * the screen shows as well; nothing is then restarted for it.
        */
       readonly proof?: 'widget' | 'launch';
+      /**
+       * The screen is the provider's usage-limit menu, and this is when the limit it states resets (epoch ms). A
+       * fresh start shows the same menu until then.
+       */
+      readonly resetAt?: number;
     };
     /**
      * The office can never type into this terminal again: an input it may have sent was never confirmed, and
@@ -623,6 +628,7 @@ export interface SupervisedScreenTerminal extends SupervisedTerminal {
     readonly kind: 'first-run' | 'credential' | 'decision';
     readonly answering: boolean;
     readonly shown?: 'widget' | 'launch' | 'words';
+    readonly resetAt?: number;
   } | null;
 }
 
@@ -653,7 +659,13 @@ export function readParkedScreen(
   }
   if (!screen || (screen.shown !== 'widget' && screen.shown !== 'launch')) return {};
   return {
-    startupScreen: { label: screen.label, kind: screen.kind, answering: screen.answering, proof: screen.shown },
+    startupScreen: {
+      label: screen.label,
+      kind: screen.kind,
+      answering: screen.answering,
+      proof: screen.shown,
+      ...(screen.resetAt === undefined ? {} : { resetAt: screen.resetAt }),
+    },
   };
 }
 
@@ -1762,6 +1774,19 @@ function withHandoff(observed: SupervisorObservation, base: SupervisorClassifica
   );
 }
 
+/** What the detail of a problem begins with when it is an agent parked on a provider start-up screen. */
+const SCREEN_PROBLEM = 'screen:';
+/** The code of an agent stopped at the provider's usage-limit menu, short of its composer. */
+export const USAGE_LIMIT_SCREEN = 'usage-limit-screen';
+
+/**
+ * The problem a history names is an agent parked on a provider start-up screen, which the office proved by more than
+ * the screen's words when it saw it (`readParkedScreen` reports nothing less).
+ */
+export function parkedScreenProblem(fingerprint: string): boolean {
+  return fingerprint.startsWith(SCREEN_PROBLEM);
+}
+
 function classifyAlone(observed: SupervisorObservation): SupervisorClassification {
   const name = observed.name;
   if (observed.onVacation || observed.desiredRunning !== true)
@@ -1774,7 +1799,7 @@ function classifyAlone(observed: SupervisorObservation): SupervisorClassificatio
   if (move) return move;
   const screen = observed.session.startupScreen;
   if (screen) {
-    const fingerprint = 'screen:' + screen.label;
+    const fingerprint = SCREEN_PROBLEM + screen.label;
     // A sign-in the office puts back and an agent it starts again ask nobody for anything. The one thing it
     // cannot do is sign a plan in that is signed in nowhere, so that alone is said, as soon as it is known.
     if (screen.kind === 'credential')
@@ -1785,6 +1810,13 @@ function classifyAlone(observed: SupervisorObservation): SupervisorClassificatio
       });
     if (screen.kind === 'first-run' && screen.answering)
       return classified('waiting-first-run-screen', `${name} is starting: the office is answering ${screen.label}.`);
+    if (screen.resetAt !== undefined)
+      return classified(
+        'stuck-first-run-screen',
+        `${name} is stopped at ${screen.label}: their plan reached a usage limit, which resets at ${when(screen.resetAt)}. ` +
+          'The office never answers that menu, because one of its options buys usage credits.',
+        { code: USAGE_LIMIT_SCREEN, fingerprint }
+      );
     // No screen is left to the owner. One the office could not answer is cleared by starting the agent again.
     return classified(
       'stuck-first-run-screen',
@@ -2240,6 +2272,14 @@ function signedInNowhere(observed: SupervisorObservation, history: SupervisorHis
   return observed.planSignedIn === false && looked?.outcome !== 'done';
 }
 
+/** What an agent stopped at the usage-limit menu waits for. */
+function limitMenuWait(resetAt: number): string {
+  return (
+    `the plan's usage limit to reset at ${when(resetAt)}: a fresh start shows the same menu until then. The office ` +
+    'moves the employee to a plan with room meanwhile, where one has room, and starts the agent again after the reset'
+  );
+}
+
 /**
  * Starting an agent again that is parked on a provider start-up screen: a relaunch inside its laptop where the
  * office can do that, otherwise a rebuild, which keeps the home directory and continues the saved conversation.
@@ -2258,7 +2298,8 @@ function signedInNowhere(observed: SupervisorObservation, history: SupervisorHis
  * held terminal input. An employee a plan move owns is left to the move.
  *
  * A sign-in screen of a plan that is signed in nowhere is not restarted: the new agent would stop at the same
- * screen. That is the one thing said to a person here, and the office goes on reading.
+ * screen. That is the one thing said to a person here, and the office goes on reading. Nor is the provider's
+ * usage-limit menu before the reset it states: the plan fallback moves the employee to a plan with room meanwhile.
  */
 function parkedScreenGate(
   action: 'relaunch-provider' | 'rebuild-laptop',
@@ -2274,6 +2315,10 @@ function parkedScreenGate(
   if (relaunch && (!flags.relaunchAvailable || observed.laptop.record?.version === 3)) return { kind: 'skip' };
   if (screen.kind === 'credential' && signedInNowhere(observed, history))
     return relaunch ? { kind: 'skip' } : { kind: 'human', needsHuman: signedOutEverywhere(observed) };
+  // A fresh start meets the same menu until the limit resets. The plan fallback moves the employee to a plan with
+  // room meanwhile (plan-fallback.ts reads the same limit off this screen); nothing here would help before then.
+  if (screen.resetAt !== undefined && now < screen.resetAt)
+    return { kind: 'wait', waitingFor: limitMenuWait(screen.resetAt), at: screen.resetAt };
   if (!relaunch) {
     const { turn = 'unknown', idleSince } = observed.session,
       provider = observed.laptop.provider;

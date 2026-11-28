@@ -16,6 +16,7 @@ import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
  */
 import { describe, expect, it, vi, afterEach } from 'vitest';
 import { Session } from '../src/session.js';
+import { readAccountLimit } from '../src/plan-limit-policy.js';
 import {
   FirstRunScan,
   PROVIDER_SCREENS,
@@ -25,6 +26,7 @@ import {
   screenShape,
   showsComposerRow,
   UNKNOWN_STARTUP_SCREEN,
+  USAGE_LIMIT_MENU_SCREEN,
   describeStartupScreen,
   startupScreenStatus,
   compactScreenText,
@@ -765,6 +767,8 @@ const UNNAMED_SCREEN = [
   '',
   ' Enter to confirm · Esc to cancel',
 ].join('\n');
+/** A start-up screen no row names that is not the usage-limit menu either: a notice the office has never seen. */
+const OTHER_UNNAMED_SCREEN = [' A notice this office has never seen', '', ' Read it, then decide what to do next.'].join('\n');
 const REDRAWN_THEME_SCREEN = THEME.replace(' ❯ ✔ Dark mode', ' ❯ ✔ High contrast\n     Dark mode');
 
 /** A scan as a session holds it after a launch (or an attach) and `reads` frames. */
@@ -909,12 +913,14 @@ describe('how the office knows a screen is really up', () => {
   it('names a screen the table does not know only on a launch whose start-up window closed without a composer', () => {
     const closed = scanAfter([UNNAMED_SCREEN], { until: now });
     expect(closed.endReason).toBe('window');
-    expect(at(UNNAMED_SCREEN, closed)).toEqual(UNKNOWN_STARTUP_SCREEN);
+    expect(at(UNNAMED_SCREEN, closed)).toEqual(USAGE_LIMIT_MENU_SCREEN);
+    expect(at(OTHER_UNNAMED_SCREEN, scanAfter([OTHER_UNNAMED_SCREEN], { until: now }))).toEqual(UNKNOWN_STARTUP_SCREEN);
     expect(UNKNOWN_STARTUP_SCREEN).toMatchObject({ kind: 'first-run', answering: false, shown: 'launch' });
     // So does a launch whose scan gave up on a screen that would not answer, and then shows something else.
     const gaveUp = scanAfter(Array(FIRST_RUN_MAX_ATTEMPTS + 1).fill(TRUST));
     expect(gaveUp.endReason).toBe('attempts');
-    expect(at(UNNAMED_SCREEN, gaveUp)).toEqual(UNKNOWN_STARTUP_SCREEN);
+    expect(at(UNNAMED_SCREEN, gaveUp)).toEqual(USAGE_LIMIT_MENU_SCREEN);
+    expect(at(OTHER_UNNAMED_SCREEN, gaveUp)).toEqual(UNKNOWN_STARTUP_SCREEN);
     // Still inside the window: the pane may only be slow.
     expect(at(UNNAMED_SCREEN, scanAfter([UNNAMED_SCREEN]))).toBeNull();
     // Attached to a running pane, at its composer once, at a composer now, blank, or a CLI with no usable mark.
@@ -1038,7 +1044,7 @@ describe('a session parked on a screen the office does not answer', () => {
     launch();
     expect(session.startupScreen()).toBeNull();
     await vi.advanceTimersByTimeAsync(FIRST_RUN_WINDOW_MS + 5000);
-    expect(session.startupScreen()).toEqual(UNKNOWN_STARTUP_SCREEN);
+    expect(session.startupScreen()).toEqual(USAGE_LIMIT_MENU_SCREEN);
     expect(writes).toEqual([]);
   });
 
@@ -1063,5 +1069,80 @@ describe('a session parked on a screen the office does not answer', () => {
     expect(slow.session.startupScreen()).toBeNull();
     late = UNNAMED_SCREEN;
     expect(slow.session.startupScreen()).toBeNull();
+  });
+});
+
+describe('a parked pane after an office restart, and the usage-limit menu', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  const now = 10 * 60_000;
+  const at = (text: string, scan: FirstRunScan, when = now) =>
+    readStartupScreen(text, scan, when, { composerMark: CLAUDE_MARK, composerGlyph: '❯' });
+
+  it('carries the proof of the office process before this one to a pane it only attached to', () => {
+    // An office restart keeps the laptop running: the new process attaches, and the pane proves nothing by itself.
+    const attached = scanAfter([OTHER_UNNAMED_SCREEN], { attached: true, until: now });
+    expect(at(OTHER_UNNAMED_SCREEN, attached)).toBeNull();
+    expect(attached.carried()).toBe(true);
+    expect(at(OTHER_UNNAMED_SCREEN, attached)).toEqual(UNKNOWN_STARTUP_SCREEN);
+    // The frame must still show no composer: a pane that shows one now is no start-up screen, carried or not.
+    expect(at(COMPOSER, attached)).toBeNull();
+    // A composer seen since the attach ends it for good.
+    attached.composerSeen();
+    expect(at(OTHER_UNNAMED_SCREEN, attached)).toBeNull();
+    expect(attached.carried()).toBe(false);
+  });
+
+  it('carries nothing to a pane this process launched, or one that reached its composer before the look', () => {
+    const launched = scanAfter([OTHER_UNNAMED_SCREEN], { until: now });
+    expect(launched.carried()).toBe(false);
+    expect(at(OTHER_UNNAMED_SCREEN, launched)).toEqual(UNKNOWN_STARTUP_SCREEN);
+    const talked = scanAfter([COMPOSER, OTHER_UNNAMED_SCREEN], { attached: true, until: now });
+    expect(talked.carried()).toBe(false);
+    expect(at(OTHER_UNNAMED_SCREEN, talked)).toBeNull();
+    // Never armed at all: nothing was attached to.
+    expect(new FirstRunScan().carried()).toBe(false);
+  });
+
+  it('names the usage-limit menu a launch stopped at, with the reset it states', () => {
+    // Ada on 2026-11-28: her plan was at its weekly limit, and every fresh laptop resumed straight into the menu.
+    const evening = Date.UTC(2026, 10, 28, 19, 7);
+    const weekly = UNNAMED_SCREEN.replace("You've hit your Fable limit · resets Nov 26, 4am (UTC)", "You've hit your weekly limit · resets Dec 1, 9am (UTC)");
+    const closed = scanAfter([weekly], { until: evening });
+    const read = at(weekly, closed, evening);
+    expect(read).toEqual({ ...USAGE_LIMIT_MENU_SCREEN, resetAt: Date.UTC(2026, 11, 1, 9, 0) });
+    expect(describeStartupScreen('Ada', read!)).toBe("Ada is stuck at the provider's usage-limit menu, which the office could not answer on its own.");
+    // The plan fallback reads the same frame as its plan at its weekly limit, and moves the employee off it.
+    expect(readAccountLimit(weekly, evening)).toEqual({ window: 'weekly', resetAt: Date.UTC(2026, 11, 1, 9, 0) });
+    // A menu whose reset does not parse is still named, without a time.
+    expect(at(UNNAMED_SCREEN, closed, evening)).toEqual(USAGE_LIMIT_MENU_SCREEN);
+  });
+
+  it('lets a session take the carried proof only once its pane is attached, and never types', async () => {
+    vi.useFakeTimers();
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const registry = registeredMuxFixture({ mode: 'claude', sessionId: 'carried', muxName: 'reverie-carried', pid: 42 });
+    const writes: string[] = [];
+    const mux = {
+      ...registry,
+      isAvailable: () => true,
+      capturePaneText: () => OTHER_UNNAMED_SCREEN,
+      sendInput: (_id: string, data: string) => {
+        writes.push(data);
+        return Promise.resolve(true);
+      },
+    };
+    const session = new Session({ id: registry.subject.sessionId, workingDir: '/tmp', mode: 'claude', mux, muxSession: registry.subject } as ConstructorParameters<typeof Session>[0]);
+    const internals = session as unknown as { _armFirstRunScan(): void; _firstRunScan: FirstRunScan };
+    internals._armFirstRunScan();
+    internals._firstRunScan.attached();
+    await vi.advanceTimersByTimeAsync(FIRST_RUN_WINDOW_MS + 5000);
+    expect(session.startupScreen()).toBeNull();
+    expect(session.carryParkedLaunch()).toBe(true);
+    expect(session.startupScreen()).toEqual(UNKNOWN_STARTUP_SCREEN);
+    expect(writes).toEqual([]);
   });
 });
