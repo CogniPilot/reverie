@@ -1303,6 +1303,10 @@ export class WebServer extends EventEmitter {
       service: ownerAuth,
       ctx: { sessions: this.sessions } as unknown as OwnerPolicySessions,
     });
+    // Who is told why a store is held (its file, the error and the retry times): the owner, or an admin in multi-user
+    // mode. Everyone else, a guest or a pairing peer included, learns only which feature is held.
+    const heldDetail = (req: FastifyRequest) =>
+      verifiedOwner(req) || (isMultiUserMode() && req.authUser?.role === 'admin');
 
     // WebSocket support (terminal I/O — low-latency bidirectional channel)
     await this.app.register(fastifyWebsocket);
@@ -2232,7 +2236,7 @@ export class WebServer extends EventEmitter {
     });
     // The server's board (one per console): issues, milestones, wins, blockers, decisions, focus. Audited writes.
     const boardStore = new BoardStore(dataPath('board.json'));
-    guardHeldRoutes(this.app, await this.heldStore(new StoreHold('board.json', 'the Board', () => boardStore.init())), ['/api/board']);
+    guardHeldRoutes(this.app, await this.heldStore(new StoreHold('board.json', 'the Board', () => boardStore.init())), ['/api/board'], heldDetail);
     this.boardStore = boardStore;
     // Room views show each member's 'doing' cards: a saved Board write re-announces the rooms whose cards moved.
     boardStore.onChange(() => this.chatroomService.noteBoardChanged());
@@ -2331,7 +2335,7 @@ export class WebServer extends EventEmitter {
         if (this.embassyLoopsStarted) embassyGuest.start();
       })
     );
-    guardHeldRoutes(this.app, guestHold, ['/api/embassy-guest', '/api/embassy-pairing']);
+    guardHeldRoutes(this.app, guestHold, ['/api/embassy-guest', '/api/embassy-pairing'], heldDetail);
     registerEmbassyGuestRoutes(this.app, this.embassyGuestClient, verifiedOwner);
     // Two-scan pairing (contract r2): hosting through the loopback embassy channel, and pairing as a guest. The
     // channel secret stays in this backend. Fresh installations initialize a private built-in room.
@@ -2376,7 +2380,7 @@ export class WebServer extends EventEmitter {
         if (this.embassyLoopsStarted) embassyPairing.start();
       })
     );
-    guardHeldRoutes(this.app, this.embassyPairingHold, ['/api/embassy-pairing']);
+    guardHeldRoutes(this.app, this.embassyPairingHold, ['/api/embassy-pairing'], heldDetail);
     registerEmbassyPairingRoutes(
       this.app,
       this.embassyHost,
@@ -2386,7 +2390,7 @@ export class WebServer extends EventEmitter {
       embassyGuestAvatars
     );
     registerOfficeRoutes(this.app, ownerAuth, this.chatroomService);
-    guardHeldRoutes(this.app, this.chatroomService.chatHold, ['/api/chatrooms']);
+    guardHeldRoutes(this.app, this.chatroomService.chatHold, ['/api/chatrooms'], heldDetail);
     registerChatroomRoutes(
       this.app,
       ctx,
@@ -2486,7 +2490,8 @@ export class WebServer extends EventEmitter {
     guardHeldRoutes(
       this.app,
       await this.heldStore(new StoreHold('routines-grants.json', 'who besides the owner may author routines', () => routinesGrants.init())),
-      ['/api/routines-grants']
+      ['/api/routines-grants'],
+      heldDetail
     );
     this.cronPort.routines = {
       grants: routinesGrants,

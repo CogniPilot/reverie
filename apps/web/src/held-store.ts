@@ -7,7 +7,7 @@
  * owner's status lists it (`heldStores()`, shown in GET /api/status), and the load is tried again on a timer,
  * with backoff, until it succeeds. On the first successful load the feature works again by itself.
  */
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 
 /** One held store, as the owner's status shows it. */
 export interface HeldStoreStatus {
@@ -151,16 +151,39 @@ export class StoreHold {
   }
 }
 
-/** While `hold` is held, every request whose path starts with one of `prefixes` is answered 503 with the reason. */
-export function guardHeldRoutes(app: FastifyInstance, hold: StoreHold, prefixes: readonly string[]): void {
+/**
+ * While `hold` is held, every request whose path starts with one of `prefixes` is answered 503. `admin` says whether
+ * the caller is the owner or an admin: only they are told the file, the reason and the retry times; anyone else, a
+ * guest or a pairing peer included, is told only which feature is held.
+ */
+export function guardHeldRoutes(
+  app: FastifyInstance,
+  hold: StoreHold,
+  prefixes: readonly string[],
+  admin: (request: FastifyRequest) => boolean
+): void {
   app.addHook('onRequest', async (request, reply) => {
     const status = hold.status;
     if (!status) return;
     const path = request.url.split('?')[0];
     if (!prefixes.some((prefix) => path === prefix || path.startsWith(prefix + '/'))) return;
-    return reply
-      .code(503)
-      .header('Cache-Control', 'no-store')
-      .send({ success: false, code: 'STORE_HELD', error: heldSentence(status), held: status });
+    reply.code(503).header('Cache-Control', 'no-store');
+    if (!isAdmin(admin, request))
+      return reply.send({
+        success: false,
+        code: 'STORE_HELD',
+        error: `held: ${status.feature} is unavailable for now and is tried again by itself`,
+        held: heldFeatures([status])[0],
+      });
+    return reply.send({ success: false, code: 'STORE_HELD', error: heldSentence(status), held: status });
   });
+}
+
+/** A predicate that throws answers no. */
+function isAdmin(admin: (request: FastifyRequest) => boolean, request: FastifyRequest): boolean {
+  try {
+    return admin(request) === true;
+  } catch {
+    return false;
+  }
 }

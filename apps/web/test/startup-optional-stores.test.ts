@@ -79,6 +79,12 @@ it.each(rows)('starts with $file damaged ($variant)', { timeout: 60_000 }, async
   if (file === 'board.json') {
     const response = await fetch(`http://127.0.0.1:${started.boundPort}/api/board`);
     expect(response.status).toBe(503);
-    expect(await response.json()).toMatchObject({ code: 'STORE_HELD', held: { store: 'board.json' } });
+    // A caller that is not the owner (this one is not signed in) is told only which feature is held.
+    expect(await response.json()).toEqual({
+      success: false,
+      code: 'STORE_HELD',
+      error: 'held: the Board is unavailable for now and is tried again by itself',
+      held: { feature: 'the Board' },
+    });
   }
 });

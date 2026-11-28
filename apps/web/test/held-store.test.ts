@@ -118,3 +118,41 @@ describe('session lifecycle log trim', () => {
     await expect(new SessionLifecycleLog(folder).trimIfNeeded()).resolves.toBeUndefined();
   });
 });
+
+describe('a held route answered to someone who is not an admin', () => {
+  it('says only which feature is held; the owner is told the file, the reason and the retry time', async () => {
+    const { default: Fastify } = await import('fastify');
+    const { guardHeldRoutes } = await import('../src/held-store.js');
+    const app = Fastify({ logger: false });
+    const hold = new StoreHold(
+      'board.json',
+      'the Board',
+      () => {
+        throw new Error('EIO: i/o error, open /srv/private/data/board.json');
+      },
+      { log: () => undefined }
+    );
+    await hold.attempt();
+    guardHeldRoutes(app, hold, ['/api/board'], (request) => request.headers['x-test-owner'] === '1');
+    app.get('/api/board', async () => ({ ok: true }));
+    try {
+      const guest = await app.inject({ method: 'GET', url: '/api/board' });
+      expect(guest.statusCode).toBe(503);
+      expect(guest.json()).toEqual({
+        success: false,
+        code: 'STORE_HELD',
+        error: 'held: the Board is unavailable for now and is tried again by itself',
+        held: { feature: 'the Board' },
+      });
+      expect(guest.body).not.toContain('/srv/private');
+      expect(guest.body).not.toContain('board.json');
+      const owner = await app.inject({ method: 'GET', url: '/api/board', headers: { 'x-test-owner': '1' } });
+      expect(owner.json()).toMatchObject({
+        held: { store: 'board.json', reason: expect.stringContaining('/srv/private') },
+      });
+    } finally {
+      hold.stop();
+      await app.close();
+    }
+  });
+});
