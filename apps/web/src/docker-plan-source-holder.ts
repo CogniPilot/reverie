@@ -23,11 +23,33 @@ import { dockerPlanContextForProvider, type DockerPlanSourceContext } from './do
 const hash = z.string().regex(/^[a-f0-9]{64}$/),
   decimal = z.string().regex(/^(0|[1-9][0-9]{0,19})$/);
 const native = '/opt/reverie-worker-client/bin/node';
+// A provider folder inside the home, as the read program walks it: plain names, at most 32 of them.
+const configRelative = z
+  .array(
+    z
+      .string()
+      .min(1)
+      .refine(
+        (v) =>
+          Buffer.byteLength(v) <= 255 &&
+          v !== '.' &&
+          v !== '..' &&
+          ![...v].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127 || c === '/' || c === '\\')
+      )
+  )
+  .min(1)
+  .max(32);
 const initSchema = z.object({ startTicks: z.string().regex(/^[1-9][0-9]{0,19}$/) }).strict();
 type V3 = Extract<DockerEmployeeContinuationRecord, { version: 3 }>;
 export type DockerPlanSourceCandidate = Readonly<{ snapshot: DockerPlanAccountSnapshot; account: PlanAccount }>;
 export type DockerPlanSourceContextSelection =
-  | Readonly<{ kind: 'legacy' | 'account'; provider: 'anthropic' | 'openai'; nativeId: string }>
+  | Readonly<{
+      kind: 'legacy' | 'account';
+      provider: 'anthropic' | 'openai';
+      nativeId: string;
+      /** The provider folder inside the home, when it is not the default one (`dockerPlanSourceConfigRelative`). */
+      relative?: readonly string[];
+    }>
   | Readonly<{ kind: 'generation'; row: V3; initial: DockerPlanInitialReceipt; nativeId: string }>;
 type Scope = {
   home: DockerCredentialHome;
@@ -574,7 +596,21 @@ export class DockerPlanSourceHolder {
       refuse('DOCKER_PLAN_SOURCE_HOLDER_RESTARTED');
     if (cursor.phase !== 'running') await this.#publish(journal, { ...cursor, phase: 'running', init }, cursor);
     this.#scopes.set(record.id, scope);
-    const value = await this.#read(record, journal, 'home', seed.target.provider, 'legacy', '', '', '', '', '', '', '');
+    const value = await this.#read(
+      record,
+      journal,
+      'home',
+      seed.target.provider,
+      'legacy',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      ''
+    );
     const home = z
       .object({
         version: z.literal(1),
@@ -616,7 +652,8 @@ export class DockerPlanSourceHolder {
     nativeId: string,
     accountDev: string,
     accountIno: string,
-    historical: string
+    historical: string,
+    configRelative: string
   ): Promise<unknown> {
     const { scope, id } = await this.#active(record, journal),
       args = [
@@ -632,6 +669,7 @@ export class DockerPlanSourceHolder {
         accountDev,
         accountIno,
         historical,
+        configRelative,
       ];
     const text = await this.#native(
       [
@@ -655,6 +693,10 @@ export class DockerPlanSourceHolder {
     } catch {
       return refuse('DOCKER_PLAN_SOURCE_READ_MALFORMED');
     }
+  }
+  #relative(value: readonly string[]): string {
+    const parsed = configRelative.safeParse(value);
+    return parsed.success ? JSON.stringify(parsed.data) : refuse('DOCKER_PLAN_SOURCE_CONFIG_PATH_INVALID');
   }
   #generation(row: V3, initial: DockerPlanInitialReceipt): void {
     const receipt = DockerPlanInitialReceipt.parse(initial),
@@ -704,6 +746,7 @@ export class DockerPlanSourceHolder {
       configDev = selector.initial.configDev;
       configIno = selector.initial.configIno;
     } else provider = selector.provider;
+    const relative = selector.kind === 'legacy' && selector.relative ? this.#relative(selector.relative) : '';
     if (selector.kind === 'account' && (!scope.candidate || scope.candidate.account.provider !== provider))
       refuse('DOCKER_PLAN_SOURCE_ACCOUNT_UNCONFIRMED');
     const root =
@@ -731,7 +774,8 @@ export class DockerPlanSourceHolder {
           selector.nativeId,
           root?.dev ?? configDev,
           root?.ino ?? configIno,
-          historical
+          historical,
+          relative
         )
       );
     const context = dockerPlanContextForProvider(result.context, provider);
@@ -801,7 +845,8 @@ export class DockerPlanSourceHolder {
           '',
           selection.initial.configDev,
           selection.initial.configIno,
-          selection.initial.contextDigest
+          selection.initial.contextDigest,
+          ''
         )
       );
     if (

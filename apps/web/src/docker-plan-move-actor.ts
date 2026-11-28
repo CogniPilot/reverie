@@ -16,6 +16,11 @@ import { DockerEmployeeInspect } from './docker-employee-engine-data.js';
 import { ephemeralRetainedProjection } from './docker-ephemeral-data.js';
 import { DockerPlanMoveWork } from './docker-plan-move-work.js';
 import { DockerPlanSourceHolder } from './docker-plan-source-holder.js';
+import {
+  dockerPlanHistoryNarrowName,
+  dockerPlanSourceConfigRelative,
+  narrowDockerPlanSourceHistory,
+} from './docker-plan-source-history.js';
 import { dockerPlanMaterial, dockerPlanPayload, dockerPlanAuthDigest } from './docker-plan-material.js';
 import { dockerPlanMoveHandoffDigest } from './docker-plan-move-data.js';
 import { nativeThreadProfile } from './utils/native-thread-profile.js';
@@ -862,6 +867,8 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     }
     const nativeId = nativeThreadProfile(source.mode ?? 'claude')?.read(source);
     if (!nativeId) throw new PlanMoveError('The stopped source native conversation is unconfirmed', 409);
+    const relative = await this.#configRelative(record, journal);
+    if (relative) await this.#narrowHistory(record, journal, relative);
     if (seed.source.record.version === 3) {
       await holder.open(record, journal);
       const initial = await this.#d.engine.planReplacementOriginal(seed.source.record, () => journal.current());
@@ -871,11 +878,15 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     const candidate = await this.#candidate(record, journal, source);
     try {
       await holder.open(record, journal, candidate);
-      const result = await holder.context(record, journal, {
-        kind: candidate ? 'account' : 'legacy',
-        provider: seed.target.provider,
-        nativeId,
-      });
+      // A provider folder inside the home is read through the home, also when a bind (a sign-in seat) shows it to
+      // the laptop elsewhere. Only a folder outside the home is an external account intake.
+      const result = await holder.context(
+        record,
+        journal,
+        relative
+          ? { kind: 'legacy', provider: seed.target.provider, nativeId, relative }
+          : { kind: candidate ? 'account' : 'legacy', provider: seed.target.provider, nativeId }
+      );
       journal.current();
       const actual = this.#d.ctx.store.getSession(source.id);
       if (!actual || nativeThreadProfile(actual.mode ?? 'claude')?.read(actual) !== nativeId)
@@ -885,6 +896,51 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
       candidate?.snapshot.close();
       throw error;
     }
+  }
+  /** The stopped source's provider folder as a path inside the employee's home, or undefined when it lies outside
+   * the home (`dockerPlanSourceConfigRelative`). It is read from the laptop's own environment and mounts. */
+  async #configRelative(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal) {
+    const seed = this.#originalRow(record, journal).seed,
+      provider = seed.target.provider,
+      key = provider === 'anthropic' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME';
+    const text = await this.#command.run(['container', 'inspect', seed.source.binding.containerId]);
+    journal.current();
+    const raw = z.array(DockerEmployeeInspect).length(1).parse(JSON.parse(text))[0]!,
+      entries = raw.Config.Env.filter((e) => e.startsWith(key + '='));
+    if (entries.length > 1) throw new PlanMoveError('The source account projection is ambiguous', 409);
+    const path = entries[0]?.slice(key.length + 1) ?? '/home/agent/' + (provider === 'anthropic' ? '.claude' : '.codex');
+    return dockerPlanSourceConfigRelative(path, raw.Mounts, seed.source.record.destination!.home.source);
+  }
+  /** Makes the stopped source's history readable under the read's custody (`DOCKER_PLAN_HISTORY_NARROW_PROGRAM`).
+   * It runs only while the source is stopped and before any target work exists. It only takes write access away
+   * from others, so an attempt whose outcome was lost is settled by running it again. */
+  async #narrowHistory(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal, relative: string[]) {
+    const state = journal.read(),
+      seed = state.seed,
+      current = () => journal.current();
+    if (state.sourceStop?.phase !== 'closed' || state.work || state.paidDispatch)
+      throw new PlanMoveError('The source history is prepared only while the source is stopped', 409);
+    const home = await this.#d.engine.planReplacementHome(
+      seed.source.record,
+      current,
+      'stopped',
+      this.#retainedStorage(journal)
+    );
+    current();
+    const receipt = await narrowDockerPlanSourceHistory(
+      this.#command,
+      dockerPlanHistoryNarrowName(this.#d.boxId, record.id),
+      {
+        imageId: seed.target.workerImage.imageId,
+        user: home.user,
+        homeSource: home.source,
+        relative,
+        provider: seed.target.provider,
+      },
+      current
+    );
+    if (receipt.home.dev !== home.dev || receipt.home.ino !== home.ino)
+      throw new PlanMoveError('The source home changed while its history was prepared', 409);
   }
   async #candidate(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal, source: SessionState) {
     const seed = this.#originalRow(record, journal).seed;

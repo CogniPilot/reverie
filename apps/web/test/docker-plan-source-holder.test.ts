@@ -62,6 +62,7 @@ function fixture(imageEnvironment?: readonly string[]) {
   const home = { source: src.row.destination!.home.source, user: '1000:100', dev: '11', ino: '12' };
   let privateReply: undefined | string;
   let readFailure: undefined | string;
+  let lastRead: string[] = [];
   let active = true,
     ticks = '5000',
     helper: Record<string, unknown> | undefined,
@@ -187,6 +188,7 @@ function fixture(imageEnvironment?: readonly string[]) {
         const values = args.slice(args.lastIndexOf('--') + 1),
           mode = values[0]!;
         reads.push(mode);
+        lastRead = values;
         if (readFailure !== undefined) throw Error(readFailure);
         if (privateReply !== undefined) return privateReply;
         if (mode === 'home')
@@ -382,6 +384,7 @@ function fixture(imageEnvironment?: readonly string[]) {
     home,
     effects,
     reads,
+    lastRead: () => lastRead,
     retained,
     projectAccount,
     privateReply: (text: string) => {
@@ -850,5 +853,26 @@ describe('named source holder refusals', () => {
     const text = fs.readFileSync(new URL('../src/docker-plan-source-holder.ts', import.meta.url), 'utf8');
     expect(text).not.toMatch(/refuse\(\)/);
     expect(text).not.toContain('DOCKER_PLAN_SOURCE_HOLDER_UNCONFIRMED');
+  });
+});
+
+describe('a provider folder inside the home', () => {
+  it('is read through the held home at its own path, not as the office account folder', async () => {
+    const f = fixture();
+    await f.holder.open(f.record, f.journal);
+    expect(f.lastRead()).toHaveLength(13);
+    expect(f.lastRead()[12]).toBe('');
+    await f.holder.context(f.record, f.journal, { ...selected, relative: ['.reverie', 'seat-auth', 'anthropic-a'] });
+    expect(f.lastRead()[4]).toBe('legacy');
+    expect(f.lastRead()[12]).toBe('[".reverie","seat-auth","anthropic-a"]');
+  });
+  it('refuses a folder path that is not plain names, before any read', async () => {
+    const f = fixture();
+    await f.holder.open(f.record, f.journal);
+    f.reads.splice(0);
+    await expect(
+      f.holder.context(f.record, f.journal, { ...selected, relative: ['..', 'escape'] })
+    ).rejects.toMatchObject({ code: 'DOCKER_PLAN_SOURCE_CONFIG_PATH_INVALID' });
+    expect(f.reads).toEqual([]);
   });
 });

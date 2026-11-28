@@ -55,6 +55,7 @@ function run(
     accountDev?: string;
     accountIno?: string;
     historical?: string;
+    relative?: string;
     dev?: string;
     ino?: string;
   } = {}
@@ -84,6 +85,7 @@ function run(
     options.accountDev ?? '',
     options.accountIno ?? '',
     options.historical ?? '',
+    options.relative ?? '',
   ];
   return spawnSync(
     options.protected === false ? process.execPath : 'setpriv',

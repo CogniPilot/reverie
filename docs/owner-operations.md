@@ -1565,6 +1565,36 @@ own recovery and is not touched or shown. A closing step that was refused is not
 again for six hours, and in that time the record does not stand in front of
 the laptop's own repair.
 
+#### Reading the stopped laptop's conversation
+
+A move to a plan of the same provider carries the agent's conversation over.
+After the move has stopped the source laptop, a read-only holder reads it. The
+office finds the provider folder from the laptop's own `CLAUDE_CONFIG_DIR` (or
+`CODEX_HOME`) and mounts:
+
+- A folder inside the employee's home is read through the home at its own path.
+  That covers `~/.claude`, the generation folder an earlier move left, and a
+  sign-in seat (`~/.reverie/seat-auth/<plan>`, which the laptop sees under
+  `/instances/default/console/accounts/<plan>`).
+- Only a folder outside the home is read as an office account folder.
+
+The read refuses a history directory that other users may write. A laptop
+that ran with umask 0 leaves its history directories like that (mode 0777).
+So, before the read, and only while the source is stopped and no target work
+exists, the office runs one fixed helper of the target worker image as the
+laptop user. It has no network and no capabilities, and only the home is
+writable to it. It removes the group and other write bits from the directories
+below that one history folder. It changes no file, no owner and no link, nothing
+on the way to the folder, and not the home. Running it again changes nothing,
+so a continue simply runs it again. It refuses a home that is not private, and
+a provider folder or a folder on the way to it that others may write.
+
+Every refusal of the holder and of its read names the check that failed: the
+move's error is a code such as `DOCKER_PLAN_SOURCE_READ_CUSTODY` (a history
+directory others may write), `DOCKER_PLAN_SOURCE_READ_ROOT_IDENTITY` (the folder
+is not the one selected) or `DOCKER_PLAN_SOURCE_READ_FS_ENOENT` (the folder is
+missing), and a refusal of the narrowing helper is `DOCKER_PLAN_HISTORY_NARROW_<reason>`.
+
 ### Provider start-up screens
 
 An agent CLI can show screens before its composer: a theme chooser, security

@@ -11,7 +11,7 @@ class Refusal extends Error{}
 function no(reason){throw new Refusal(reason);}
 const deadline=performance.now()+8000;function time(){if(performance.now()>deadline)no('deadline');}
 const uuid=/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/,hex=/^[0-9a-f]{64}$/,decimal=/^(0|[1-9][0-9]{0,19})$/;
-const [mode,homeDev,homeIno,provider,kind,operation,projection,accountId,nativeId,accountDev,accountIno,historicalContextDigest]=process.argv.slice(1);
+const [mode,homeDev,homeIno,provider,kind,operation,projection,accountId,nativeId,accountDev,accountIno,historicalContextDigest,configRelative]=process.argv.slice(1);
 function component(s){time();return typeof s==='string'&&s.length>0&&Buffer.byteLength(s)<=255&&s!=='.'&&s!=='..'&&!/[\x00-\x1f\x7f/\\]/.test(s);}
 function mount(fd){const text=fs.readFileSync('/proc/self/fdinfo/'+fd,'utf8'),m=/^mnt_id:\s+([0-9]+)$/m.exec(text);if(!m)no('mount');return m[1];}
 function stamp(s){return[s.dev,s.ino,s.uid,s.gid,s.mode,s.nlink,s.size,s.mtimeNs,s.ctimeNs].join(':');}
@@ -40,7 +40,7 @@ function context(rootFd,source){
  return{source,roles,conversation:found[0]};
 }
 try{
- if(process.argv.length!==13)no('arguments');
+ if(process.argv.length!==14)no('arguments');
  if(fs.statfsSync('/proc').type!==0x9fa0||!decimal.test(homeDev||'')||!decimal.test(homeIno||'')||!['home','context','auth'].includes(mode)||!['anthropic','openai'].includes(provider))no('arguments');
  const status=fs.readFileSync('/proc/self/status','utf8');if(!/^NoNewPrivs:\s+1$/m.test(status)||!['CapInh','CapPrm','CapEff','CapAmb'].every(k=>new RegExp('^'+k+':\\s+0+$','m').test(status)))no('process');
  const home=root(HOME,homeDev,homeIno),homeStat=fs.fstatSync(home,{bigint:true});if((homeStat.mode&0o777n)!==0o700n)no('home-mode');
@@ -49,7 +49,7 @@ try{
   if(kind!=='generation')no('arguments');const g=generation(home),auth=json(g.config,provider==='anthropic'?'.credentials.json':'auth.json',128*1024,true);if(!auth.value||typeof auth.value!=='object'||Array.isArray(auth.value))no('shape');output={version:1,purpose:'reverie-plan-source-auth-v1',operationId:operation,projectionDigest:projection,accountId,provider,installedAuthDigest:g.material.authDigest,observedAuthDigest:hash(auth.text),auth:auth.text};
  }else{
   let rootFd,source;
-  if(kind==='legacy'){const relative=[provider==='anthropic'?'.claude':'.codex'];rootFd=walk(home,relative);const s=fs.fstatSync(rootFd,{bigint:true});source={kind:'home',relative,dev:String(s.dev),ino:String(s.ino)};}
+  if(kind==='legacy'){let relative=[provider==='anthropic'?'.claude':'.codex'];if(configRelative){try{relative=JSON.parse(configRelative);}catch{no('arguments');}}rootFd=walk(home,relative);const s=fs.fstatSync(rootFd,{bigint:true});source={kind:'home',relative,dev:String(s.dev),ino:String(s.ino)};}
   else if(kind==='account'){if(!decimal.test(accountDev||'')||!decimal.test(accountIno||''))no('arguments');rootFd=root(ACCOUNT,accountDev,accountIno);source={kind:'intake',dev:accountDev,ino:accountIno};}
   else if(kind==='generation'){
    const g=generation(home),m=g.material.context;if(!m||!m.source)no('generation');
