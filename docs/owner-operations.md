@@ -379,6 +379,136 @@ employee's own office network is made by the host set-up. The supervisor says
 so, goes on reading, and starts a stopped laptop of that employee as soon as
 one exists.
 
+### When the fixed rules are not enough: another agent is asked
+
+Some problems will always fall outside the fixed rules above. When one has
+outlasted them, the office asks another agent to look into it and fix it, the
+way a person would, through the owner workflows the product already has. The
+company setting `supervisorEscalation` switches this on (absent means on). The
+rules are in `supervisor-escalation-policy.ts`.
+
+When. An escalation opens for an employee who is in the office when, in the
+supervisor's report:
+
+- `needsHuman` has been set for five minutes;
+- the same condition that is not healthy has stood for thirty minutes with no
+  step of the office left in this round (`next` is absent), or for two hours
+  while the office still has steps it will take; or
+- three steps in a row for the same problem came back refused or failed (a
+  step that found the employee busy tried nothing and is not counted).
+
+A healthy employee, one the owner stopped or sent out of the office, one whose
+laptop is starting, one whose plan move is in progress and one with a step of
+the supervisor running never escalate. One escalation is open per employee and
+at most two across the office. The same problem of the same employee is not
+escalated again for six hours after an escalation of it closed, and for a day
+after the agent said that only the owner can settle it.
+
+Who. A colleague of the employee, never the employee itself: the employee named
+in the company setting `supervisorEscalationEmployeeId` when that one is
+healthy and idle, otherwise the employee with the best model among those who
+are in the office, healthy, idle (the office terminal shows them between turns),
+on a subscription plan (no endpoint paid by the token, so the work spends no
+usage credits) and not already part of another escalation. With
+`supervisorEscalationModel` set, only agents running that model are asked.
+When nobody can be asked, the office says so in its log once an hour, its own
+repair steps go on, and it asks again on the next pass.
+
+A temporary agent is not started for this. A laptop exists only for an
+employee (it is made from an earlier laptop's record and an office network the
+host set up), and a session started outside a laptop would run inside the
+office container beside every credential the office holds. An employee already
+has its own laptop, a machine identity the office checks on every request, and
+a plan.
+
+The brief. The office opens a room `Escalation: <name>` with the agent in it and
+sends it a brief there: the employee, the condition and its sentence, what the
+office is waiting for and what it would need a person for, the supervisor's
+last steps and how they ended (codes and short phrases, with anything that
+could be a secret, a token or a home path, removed), the plans the office has,
+what the agent may and may not do, the calls it can make, and how to report
+back. `GET /api/company/escalations/:id` (`reverie agent escalation show <id>`)
+returns the same brief, the plans and what was done so far.
+
+The grant. The escalation carries a grant for exactly one agent binding (its
+employee, session and generation) and exactly the one employee it is about. It
+is checked against the live binding on every use and ends when the escalation
+closes. Titles, room seats and owner-set lists play no part. It covers:
+
+| What | How |
+| --- | --- |
+| Read the employee's status, laptop and supervisor report | `GET /api/company`, `GET …/docker-policy`, `POST …/docker-continuation/observe` |
+| The retries the office makes | `POST …/wake`, `POST …/reconnect`, `POST …/docker-continuation` and `…/repair` (the recovery grant's routes, for this employee only) |
+| The employee's model | `PUT /api/company/employees/:id/model` (the model service types `/model` only at an idle, empty composer) |
+| `/compact`, or Escape on a menu or limit prompt | `POST /api/company/escalations/:id/input` with `key` `compact` or `escape` |
+| Rebuild the laptop | `POST /api/company/escalations/:id/rebuild`: the supervisor's own rebuild step, at its next pass |
+| Move the employee to another plan | `POST /api/company/escalations/:id/plan-choice`, then `POST /api/plans/moves/force` to that plan only |
+| Report back | `POST /api/company/escalations/:id/close` with `fixed` or `needs-owner` and a one-line reason |
+
+Nothing else is granted: no other employee, no credentials, no settings, no
+resource limits, no attendance, no deletes of homes, plans or history, no
+sign-in, no subscription, no usage credits. A route the grant does not cover
+refuses as it refuses any agent without the permission; a refusal for another
+employee says `SUPERVISOR_ESCALATION_SCOPE` and names the employee the grant
+covers. The input route takes only the two keys, so `/clear` cannot be sent.
+`compact` is typed as `/compact` only at an idle, empty composer with no
+dialog, menu or start-up screen up. Escape is sent only while a menu, a dialog
+or a limit prompt is up and no turn runs, since Escape interrupts a turn; it is
+the one key the office answers a limit prompt with, never a digit or Enter.
+
+The rebuild is taken at the start of the supervisor's next pass, as the
+supervisor's own step and under all of its bounds: one step per employee at a
+time, the attempt saved before its effect, two rebuilds per laptop a day, one
+rebuild an hour across the office of a laptop an agent may run in, the owner's
+switch `supervisorAutoRepair`, and the step's own proof. The proof asked is
+that the agent is between turns: the laptop is rebuilt when nothing runs in
+it, or when the office terminal shows its agent idle and silent for two
+minutes, read again immediately before the stop. A turn in progress, or a pane
+the office does not read, refuses; the fixed two-hour rule above still covers
+a pane that cannot be read. The route answers within a minute with the
+outcome, or says that the rebuild is still asked for.
+
+The plan. The agent may choose the plan it judges best for the owner. It reads
+the plans the office has (signed in or not, status and usage, provider) and the
+employee's harness. When it does not know which plan is best, or what a plan
+costs or offers today, it looks the latest plans up on the providers' own
+pricing pages with its own web tools; the office makes no web request of its
+own for this. It chooses among plans the office already has signed in:
+`plan-choice` refuses any other with `ESCALATION_PLAN_NOT_SIGNED_IN`. When the
+best plan is one the office does not have, the agent names it as `better`
+with its label, the provider's `https` link and the reason. The owner is told
+once, in the office room, with that reason and the link (once per escalation,
+and once a day for the same plan), and the agent meanwhile moves the employee
+to the best signed-in plan. The forced move is admitted only to the plan
+recorded as the choice, through the plan-move service; every fence of the
+move, the paid-dispatch fences among them, is unchanged. The choice and its
+reasons are kept on the escalation.
+
+Closing. An escalation closes when the employee has been healthy for ten
+minutes without a break (`recovered`), when the agent reports (`fixed` or
+`needs-owner`), two hours after it opened (`timed-out`), when the agent's
+binding changes or it leaves the office (`fixer-lost`, and another colleague
+may be asked after thirty minutes), when the owner stops the employee or sends
+them out of the office (`withdrawn`), or when the setting is switched off. The
+grant is revoked at that moment: an action captured before refuses its next
+check. The room is archived and stays as a record. For `needs-owner` the office
+posts one message in the owner's office room with the agent's reason. The
+owner, signed in, may read an escalation and close it too.
+
+An open escalation and its grant survive an office restart
+(`supervisor-escalations.json` in the data directory). The grant is not
+renewed by the restart: it still names the one binding it was given to. A
+brief that an office restart interrupted is sent once after it.
+
+Every escalation, grant, use of the grant (at most once a minute per
+permission), action, choice and outcome is in the admin audit log as `office
+supervisor` (`supervisor_escalation_open`, `…_grant`, `…_grant_used`,
+`…_input_compact`, `…_rebuild`, `…_plan_choice`, `…_close`,
+`…_grant_revoked`), with a console line `[escalation] …`, and
+`GET /api/company` shows it on the employee as `supervisor.escalation`: its
+state, trigger, agent, grant, plan choice, last steps and outcome. A closed one
+is shown for a day.
+
 ### The office restarting itself
 
 The laptop runtime is composed once, at start, from the fixed runtime
