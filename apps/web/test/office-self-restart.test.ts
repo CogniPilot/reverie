@@ -8,6 +8,7 @@ import {
   operationHoldsRestart,
   OfficeSelfRestart,
   OfficeSelfRestartRecord,
+  ownCdiDevices,
   ownContainerId,
   ownRestartPolicy,
   type OfficeSelfRestartDeps,
@@ -69,7 +70,7 @@ function office(record: number[] = []) {
       await restart.tick();
     }
   };
-  return { state, restart, run, again: () => new OfficeSelfRestart(deps) };
+  return { state, deps, restart, run, again: () => new OfficeSelfRestart(deps) };
 }
 
 describe('the office restarting itself after its laptop configuration changed', () => {
@@ -428,5 +429,54 @@ describe('a laptop operation that has not returned, as a restart weighs it', () 
     expect(operationHoldsRestart({ limitsSince: now - 10 * MINUTE }, now)).toBe(true);
     expect(operationHoldsRestart({ limitsSince: now - 31 * MINUTE }, now)).toBe(false);
     expect(operationHoldsRestart({ setUpSince: now - MINUTE, rebuildSince: now - 5 * HOUR }, now)).toBe(true);
+  });
+});
+
+describe('the office restarting itself while the container engine refuses the GPU', () => {
+  it('stays up and says why while the GPU it also requests is refused, and restarts once it is not', async () => {
+    const o = office();
+    let refused: string | undefined = 'the container engine could not resolve the GPU device (CDI)';
+    const restart = new OfficeSelfRestart({ ...o.deps, gpuRefusal: async () => refused });
+    for (let look = 0; look < 30; look++) {
+      o.state.now += 30_000;
+      await restart.tick();
+    }
+    expect(o.state.exits).toBe(0);
+    expect(restart.status()).toBe(
+      'the office to restart itself once the container engine attaches the GPU again (it was refused: the ' +
+        'container engine could not resolve the GPU device (CDI)); a restart now would not come back'
+    );
+    refused = undefined;
+    o.state.now += 30_000;
+    await restart.tick();
+    expect(o.state.exits).toBe(1);
+  });
+
+  it('reads the CDI devices of its own container, and knows nothing from an answer it cannot read', async () => {
+    const ID = 'c'.repeat(64);
+    const mounts = `1171 1157 259:2 /var/lib/docker/containers/${ID}/hostname /etc/hostname rw,relatime - ext4 /dev/x rw`;
+    const answering = (answer: string) => async (args: readonly string[]) => {
+      expect(args).toEqual([
+        'container',
+        'inspect',
+        '--format',
+        '{{.Config.Hostname}}|{{json .HostConfig.DeviceRequests}}',
+        ID,
+      ]);
+      return answer;
+    };
+    const device = 'nvidia.com/gpu=GPU-aaaaaaaa-1111-2222-3333-444444444444';
+    expect(
+      await ownCdiDevices(
+        answering(
+          `office-host|[{"Driver":"cdi","Count":0,"DeviceIDs":["${device}"],"Capabilities":null,"Options":null}]\n`
+        ),
+        'office-host',
+        mounts
+      )
+    ).toEqual([device]);
+    expect(await ownCdiDevices(answering('office-host|null\n'), 'office-host', mounts)).toEqual([]);
+    expect(await ownCdiDevices(answering('office-host|{"x":1}\n'), 'office-host', mounts)).toBeNull();
+    expect(await ownCdiDevices(answering('another-host|null\n'), 'office-host', mounts)).toBeNull();
   });
 });

@@ -98,6 +98,75 @@ neither `/host-published` nor a host publisher. `GET /api/system/gpu` answers
 `available: false` with that `reason`, or the telemetry part's own failure,
 and the status bar shows the GPU as unavailable with it.
 
+## When the GPU cannot be attached
+
+Laptops do not depend on the GPU to start. When the container engine refuses a
+laptop its GPU, the office makes that laptop again without it and gives it the
+GPU back later, between its agent's turns; see
+[owner operations](owner-operations.md#a-gpu-that-cannot-be-attached).
+
+### The office container without its GPU
+
+The office container requests the GPU itself, by the same kind of CDI device
+request. What happens on a GPU fault therefore depends on whether Docker has to
+start the office container again:
+
+- **The office keeps running.** Only the model server and GPU telemetry fail;
+  both are started again with backoff, the website, relay, Tailscale and all
+  laptops go on, and the office shows the GPU and the local model as
+  unavailable with the reason.
+- **Docker has to start it again** (a host restart, a Docker restart, an
+  explicit restart, or an exit of the website). Docker resolves the CDI device
+  at every start and refuses the start when it cannot: with the CDI
+  specification missing (“unresolvable CDI devices”), and also with the
+  specification present but the driver not loaded, because the specification
+  lists device nodes such as `/dev/nvidia0` and `/dev/nvidiactl` without device
+  numbers, plus driver files and an `nvidia-cdi-hook` in store paths, and the
+  engine looks each one up on the host. A start that fails is not tried again
+  by the restart policy. The office then stays down until the GPU can be
+  attached. The office never ends itself while a laptop start was refused for
+  that GPU and none has started with it since; nothing in the container can
+  prevent the other causes.
+
+The forms that were considered for starting the office without its GPU:
+
+- *Two recorded container definitions, one without the GPU, and something on
+  the host that switches to it.* Only Docker itself acts on the host, and its
+  restart policy starts the same definition again with no fallback. The office
+  is down at exactly the moment a switch would be needed, the deployment tool
+  runs only when the owner runs it, and Reverie installs no host service. Not
+  possible.
+- *A GPU attachment that does not block the start.* Device requests
+  (`--device`) and bind mounts of device nodes refuse missing nodes too. Binding
+  all of `/dev` and the whole host `/nix/store` with wildcard device rules would
+  not block, but it breaks the reviewed device policy (one selected GPU, no whole
+  store, no whole `/dev/dri`). A CDI specification that always resolves would
+  have to be written under `/etc/cdi` or `/run/cdi`, which needs host
+  administration, and could only point at the same missing nodes. Not
+  acceptable.
+- *A second, always-up container that serves the office while the GPU office
+  cannot start.* A second website would be a second writer of the company data,
+  a page that only says the office is down is not the office, and a container
+  that recreates the office through the Docker socket is a host recovery service
+  in a container. Not acceptable as stated.
+
+The form that keeps every rule is to take the GPU out of the office container:
+the office container requests no GPU, and the GPU work (the llama.cpp server and
+GPU telemetry) runs in a separate model container of the same deployment that
+requests it. The office starts and stops that container through the engine
+socket it already uses for laptops, with the same backoff as today's model
+server, and shows it as unavailable while Docker refuses it. Docker then always
+starts the office; a GPU fault is only a refused start of the model container.
+This is not built yet. It needs the deployment tool to record the office
+container without its device request and the model container beside it (both
+through its reviewed preview, stop, retain and replace workflow, keeping every
+identity, volume and key), a model-only mode of this runtime whose server listens
+on a socket in a private directory shared by the two containers and mounted into
+no laptop, and the runtime's model supervisor starting that container instead of
+a child process. No host change is needed for it. Until it exists, an office
+that Docker cannot start again because the GPU cannot be attached needs the GPU
+(its driver or CDI specification) repaired on the host.
+
 ## Existing offices and updates
 
 The boxed image builder accepts a deployment-wide `runtimeConfiguration.workerGpu`
@@ -105,7 +174,9 @@ profile. Set `device` to the deployment's selected NVIDIA CDI UUID and
 `driverStorePaths` to the installed driver's exact runtime closure on NixOS.
 Each listed store output must exist on the Docker host. Reverie passes the
 selected card and mounts those outputs read-only when it creates or replaces
-an employee container. On platforms where CDI supplies the full driver runtime,
+an employee container, except while the container engine refuses that card
+([when the GPU cannot be attached](#when-the-gpu-cannot-be-attached)). A
+listed store output that is gone counts as such a refusal. On platforms where CDI supplies the full driver runtime,
 use an empty list for `driverStorePaths`. An office without a worker GPU profile
 uses its existing device configuration.
 
