@@ -709,3 +709,21 @@ it('says on the card of a running laptop that its limits were not put back, with
  // A sentence and a tooltip only: the card gains no control.
  expect(limits.controls).toBe(plain.controls);
 });
+
+it('puts what the plan fallback is doing on the card, with the plan to sign in in the tooltip', async () => {
+ const shown=async(state:string)=>{
+  const {h,employee}=await fixture();
+  Object.assign(employee,{dockerBinding:{operationId:'original'},sessionGeneration:3,
+   supervisor:{condition:'needs-sign-in',sentence:"Alex is waiting at Claude's sign-in screen.",code:'plan-signed-out'},
+   planFallback:{state,plan:'Max',since:1,sentence:'Their plan “Max” cannot be used, and no other plan qualifies for a move.',
+    needsOwner:'Sign the plan “Max” in again (Plans).'}});
+  await h.shell.openCompany();
+  return h.document.querySelector('[data-employee-id="expert"] .ca-company-reason');
+ };
+ const waiting=await shown('waiting');
+ expect(waiting.textContent).toBe('Plan unusable; needs a sign-in');
+ expect(waiting.title).toContain('Sign the plan “Max” in again (Plans).');
+ expect((await shown('moving')).textContent).toBe('Moving to another plan');
+ // Moved and working on another plan: the card is the supervisor's again.
+ expect((await shown('moved')).textContent).toBe('Needs a sign-in');
+});

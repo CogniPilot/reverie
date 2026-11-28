@@ -379,6 +379,158 @@ employee's own office network is made by the host set-up. The supervisor says
 so, goes on reading, and starts a stopped laptop of that employee as soon as
 one exists.
 
+### When the fixed rules are not enough: another agent is asked
+
+Some problems will always fall outside the fixed rules above. When one has
+outlasted them, the office asks another agent to look into it and fix it, the
+way a person would, through the owner workflows the product already has. The
+company setting `supervisorEscalation` switches this on (absent means on). The
+rules are in `supervisor-escalation-policy.ts`.
+
+When. An escalation opens for an employee who is in the office when, in the
+supervisor's report:
+
+- `needsHuman` has been set for five minutes;
+- the same condition that is not healthy has stood for thirty minutes with no
+  step of the office left in this round (`next` is absent), or for two hours
+  while the office still has steps it will take; or
+- three steps in a row for the same problem came back refused or failed (a
+  step that found the employee busy tried nothing and is not counted).
+
+A healthy employee, one the owner stopped or sent out of the office, one whose
+laptop is starting, one whose plan move is in progress and one with a step of
+the supervisor running never escalate. One escalation is open per employee and
+at most two across the office. The same problem of the same employee is not
+escalated again for six hours after an escalation of it closed, and for a day
+after the agent said that only the owner can settle it.
+
+Who. A colleague of the employee, never the employee itself: the employee named
+in the company setting `supervisorEscalationEmployeeId` when that one is
+healthy and idle, otherwise the employee with the best model among those who
+are in the office, healthy, idle (the office terminal shows them between turns),
+on a subscription plan (no endpoint paid by the token, so the work spends no
+usage credits) and not already part of another escalation. With
+`supervisorEscalationModel` set, only agents running that model are asked.
+When nobody can be asked, the office says so in its log once an hour, its own
+repair steps go on, and it asks again on the next pass.
+
+A temporary agent is not started for this. A laptop exists only for an
+employee (it is made from an earlier laptop's record and an office network the
+host set up), and a session started outside a laptop would run inside the
+office container beside every credential the office holds. An employee already
+has its own laptop, a machine identity the office checks on every request, and
+a plan.
+
+The brief. The office opens a room `Escalation: <name>` with the agent in it and
+sends it a brief there: the employee, the condition and its sentence, what the
+office is waiting for and what it would need a person for, the supervisor's
+last steps and how they ended (codes and short phrases, with anything that
+could be a secret, a token or a home path, removed), the plans the office has,
+what the agent may and may not do, the calls it can make, and how to report
+back. `GET /api/company/escalations/:id` (`reverie agent escalation show <id>`)
+returns the same brief, the plans and what was done so far.
+
+The grant. The escalation carries a grant for exactly one agent binding (its
+employee, session and generation) and exactly the one employee it is about. It
+is checked against the live binding on every use and ends when the escalation
+closes. Titles, room seats and owner-set lists play no part. It covers:
+
+| What | How |
+| --- | --- |
+| Read the employee's status, laptop and supervisor report | `GET /api/company`, `GET …/docker-policy`, `POST …/docker-continuation/observe` |
+| The retries the office makes | `POST …/wake`, `POST …/reconnect`, `POST …/docker-continuation` and `…/repair` (the recovery grant's routes, for this employee only) |
+| The employee's model | `PUT /api/company/employees/:id/model` (the model service types `/model` only at an idle, empty composer) |
+| `/compact`, or Escape on a menu or limit prompt | `POST /api/company/escalations/:id/input` with `key` `compact` or `escape` |
+| Rebuild the laptop | `POST /api/company/escalations/:id/rebuild`: the supervisor's own rebuild step, at its next pass |
+| Move the employee to another plan | `POST /api/company/escalations/:id/plan-choice`, then `POST /api/company/escalations/:id/plan-move` to that plan only |
+| Report back | `POST /api/company/escalations/:id/close` with `fixed` or `needs-owner` and a one-line reason |
+
+Nothing else is granted: no other employee, no credentials, no settings, no
+resource limits, no attendance, no deletes of homes, plans or history, no
+sign-in, no subscription, no usage credits. A route the grant does not cover
+refuses as it refuses any agent without the permission; a refusal for another
+employee says `SUPERVISOR_ESCALATION_SCOPE` and names the employee the grant
+covers. The input route takes only the two keys, so `/clear` cannot be sent.
+`compact` is typed as `/compact` only at an idle, empty composer with no
+dialog, menu or start-up screen up. Escape is sent only while a menu, a dialog
+or a limit prompt is up and no turn runs, since Escape interrupts a turn; it is
+the one key the office answers a limit prompt with, never a digit or Enter.
+
+The rebuild is taken at the start of the supervisor's next pass, as the
+supervisor's own step and under all of its bounds: one step per employee at a
+time, the attempt saved before its effect, two rebuilds per laptop a day, one
+rebuild an hour across the office of a laptop an agent may run in, the owner's
+switch `supervisorAutoRepair`, and the step's own proof. The proof asked is
+that the agent is between turns: the laptop is rebuilt when nothing runs in
+it, or when the office terminal shows its agent idle and silent for two
+minutes, read again immediately before the stop. A turn in progress, or a pane
+the office does not read, refuses; the fixed two-hour rule above still covers
+a pane that cannot be read. The route answers within a minute with the
+outcome, or says that the rebuild is still asked for.
+
+The plan. The agent may choose the plan it judges best for the owner. It reads
+the plans the office has as the plan fallback reads them (provider, signed in
+or not, both usage windows, how many employees are on each, whether it is
+billed per use or showed extra usage, and why the fallback's fixed rule would
+not move anyone there) and the employee's harness, in its brief and from
+`GET /api/company/escalations/:id`. The owner's `GET /api/plans/fallback` is not
+widened for this: it also lists every other employee, and the escalation read
+gives the agent the same plan data for its one employee. When it does not know
+which plan is best, or what a plan costs or offers today, it looks the latest
+plans up on the providers' own pricing pages with its own web tools; the office
+makes no web request of its own for this. It chooses among plans the office
+already has signed in, under the same money rules as the plan fallback:
+`plan-choice` refuses a plan that is not signed in
+(`ESCALATION_PLAN_NOT_SIGNED_IN`) and one billed per use or with extra (paid)
+usage seen in the last seven days (`ESCALATION_PLAN_SPENDS_MONEY`). When the
+best plan is one the office does not have, the agent names it as `better`
+with its label, the provider's `https` link and the reason. The owner is told
+once, in the office room, with that reason and the link (once per escalation,
+and once a day for the same plan), and the agent meanwhile moves the employee
+to the best signed-in plan.
+
+The move itself is `POST /api/company/escalations/:id/plan-move`, to the plan
+recorded as the choice only. It goes through the plan fallback's one entry for
+a plan move ([below](#an-employee-whose-own-plan-cannot-be-used)), with an executor built
+from the agent's own request, so it meets every check that entry makes: the
+employee in the office and between turns, no other move of theirs open, one
+move the office requested in flight across the office, and a target that is
+signed in, has room (below 80 % of its five-hour window and 90 % of its week)
+and is never billed per use. The agent may choose a different plan than the
+fixed rule would; it may not choose one those rules refuse. Every fence of the
+move service, the paid-dispatch fences among them, is unchanged. The grant
+admits the move only while the escalation's own request is being made and
+while that move is the plan fallback's move in flight, so a move forced by
+hand past the plan fallback is refused. While the move runs the escalation does
+not close as recovered or timed out, and the agent cannot report back; once
+the move has ended it closes as usual. The choice, its reasons and the move are
+kept on the escalation.
+
+Closing. An escalation closes when the employee has been healthy for ten
+minutes without a break (`recovered`), when the agent reports (`fixed` or
+`needs-owner`), two hours after it opened (`timed-out`), when the agent's
+binding changes or it leaves the office (`fixer-lost`, and another colleague
+may be asked after thirty minutes), when the owner stops the employee or sends
+them out of the office (`withdrawn`), or when the setting is switched off. The
+grant is revoked at that moment: an action captured before refuses its next
+check. The room is archived and stays as a record. For `needs-owner` the office
+posts one message in the owner's office room with the agent's reason. The
+owner, signed in, may read an escalation and close it too.
+
+An open escalation and its grant survive an office restart
+(`supervisor-escalations.json` in the data directory). The grant is not
+renewed by the restart: it still names the one binding it was given to. A
+brief that an office restart interrupted is sent once after it.
+
+Every escalation, grant, use of the grant (at most once a minute per
+permission), action, choice and outcome is in the admin audit log as `office
+supervisor` (`supervisor_escalation_open`, `…_grant`, `…_grant_used`,
+`…_input_compact`, `…_rebuild`, `…_plan_choice`, `…_plan_move`, `…_close`,
+`…_grant_revoked`), with a console line `[escalation] …`, and
+`GET /api/company` shows it on the employee as `supervisor.escalation`: its
+state, trigger, agent, grant, plan choice, last steps and outcome. A closed one
+is shown for a day.
+
 ### The office restarting itself
 
 The laptop runtime is composed once, at start, from the fixed runtime
@@ -487,12 +639,14 @@ spends no attempt of a repair step. `GET /api/company` shows the last check as
 and an audit entry `supervisor_keep_limits` are written when limits were put
 back, and once when a check starts to be refused.
 
-Four company settings switch it (`PUT /api/company/settings`, owner only):
+Five company settings switch it (`PUT /api/company/settings`, owner only):
 `supervisorEnabled` (observe, continue, wake, put a sign-in back, record the
 pool's observation), `supervisorAutoRepair` (abandon, rebuild, give standing
-limits, restart the office, recover the stopped pool) and
+limits, restart the office, recover the stopped pool),
 `supervisorStandingDefaults` (limits and layout for an employee who has none)
-are on when absent. `acceptStorageRenumbering` is off when absent: it is the
+and `supervisorPlanFallback` (move an employee whose own plan cannot be used,
+and back; [below](#an-employee-whose-own-plan-cannot-be-used)) are on when
+absent. `acceptStorageRenumbering` is off when absent: it is the
 owner's standing answer to a storage device change and is described
 [below](#the-stored-home-of-a-stopped-laptop). Its pacing state is
 `employee-supervisor.json` in the office data directory; deleting it only
@@ -1220,18 +1374,17 @@ short of that is done:
 - An office that is merely signed out itself is not that case: while the
   laptop still holds a sign-in that works, the agent is started again with it.
 
-The office does not renew a sign-in itself and does not move an employee to
-another plan by itself; see the gaps below.
+The office does not renew a sign-in itself. Under the owner's standing grant
+it moves an employee whose plan cannot be used to another plan, and back once
+their own plan can be used again; see
+[an employee whose own plan cannot be used](#an-employee-whose-own-plan-cannot-be-used).
 
 Current gaps: the reconciler carries Claude plan sign-ins only. A Codex laptop
 at its sign-in screen is repaired by the rebuild, which places the office's
 copy of `auth.json`, but its copies are not kept in step between rebuilds.
 The office holds a sign-in's refresh token inside its copy and never uses it:
 renewal is done by a provider client (a laptop's agent at its next request),
-not by the office. An employee whose plan is signed in nowhere is not moved to
-another plan automatically: a plan move launches a paid session on the
-destination plan and is admitted only for the owner's own request, and the
-supervisor can continue a held move but never choose a plan. The per-model
+not by the office. The per-model
 limit fallback (`modelLimitFallback`) changes the model within the same plan
 and does not help a plan that is signed out. After an office restart the
 office has no record that it launched a pane, so a screen it can only know by
@@ -1243,6 +1396,115 @@ sign-in is not placed for a move that waits at a sign-in screen. A start-up scre
 names is recognised only for a CLI that declares both its composer mark and its
 composer glyph (Claude Code, Codex, OpenCode), because for any other the office
 cannot show that a pane is without a composer.
+
+### An employee whose own plan cannot be used
+
+A plan can stop serving an employee in two ways that the office cannot repair
+itself. The office then moves the employee to another plan through the
+ordinary plan move, under the owner's standing grant, and back to their own
+plan once it can be used again (`plan-fallback.ts`). Signing a plan in stays
+the owner's: the office never signs in, never types at a sign-in screen and
+never automates a provider login.
+
+**What counts as unusable.** Read once a minute for every employee in the
+office who works in a laptop on a plan:
+
+- *Signed in nowhere.* For a Claude plan this is the sign-in reconciler's own
+  verdict above (two reads in a row of every holder, none usable), and only
+  from a read less than three minutes old. For a Codex plan, the Plans page's
+  provider read says signed out on reads five minutes apart.
+- *Refused by the provider* although signed in: the bottom fifteen rows of the
+  employee's own screen show an account disabled or suspended, a subscription
+  that is not active, a demand for credit, or a 403 refusal of the account, on
+  every look for ten minutes while the agent is not in a turn. A refused or
+  revoked copy of a sign-in (401, "Please run /login", a refresh token already
+  used) is not this: the reconciler replaces that copy, and with no working
+  copy anywhere the plan is signed in nowhere. A refusal on one screen does
+  not count while another agent on the same plan is in a turn.
+- *Never a usage limit.* A screen that shows any limit (five-hour, weekly,
+  per-model, rate limited, out of extra usage, "try again in") reads as a
+  limit whatever else it shows. A limit resets by itself; auto-resume and the
+  per-model fallback (`modelLimitFallback`) handle it.
+
+**The grant.** Company setting `supervisorPlanFallback` (absent means on),
+together with `supervisorEnabled` and `supervisorAutoRepair`. It is checked
+by the supervisor's plan fallback requester (`captureDockerPlanMoveFallbackRequester`
+in `docker-plan-move-requester.ts`) at capture and at every later check of the
+move, where the owner's sign-in stands for his own forced move. That requester
+admits only a forced move of the exact current employee, session, generation
+and binding, of an employee in the office, never one that brings an employee
+back into the office, and it can never settle a restored source. Everything
+else is the owner's forced move unchanged: `PlanMoves.begin`, the journal, the
+reservation, the once-only provider launch and its paid-dispatch fences. A
+move lands on a subscription the owner already pays for, with room left on it,
+so it spends no money; the rule below never picks a plan billed per use or one
+on which extra (paid) usage was seen.
+
+**The target**, by one fixed rule (`chooseFallbackTarget`):
+
+1. Another plan of the same provider; the conversation continues there.
+2. Otherwise a plan of another provider the office can start an agent on. The
+   agent starts a new, empty conversation on that provider; its home directory
+   and files are kept, and the handoff tells it so and to read its own notes,
+   the office room and its assigned work.
+
+A plan qualifies only when the Plans page reads it signed in, with a usage
+reading that is not stale showing the five-hour window under 80 % and the week
+under 90 %, not billed per use, without extra usage seen on it in the last
+seven days, not unusable itself, and not a plan a move of this employee failed
+to reach in the last six hours. Among those, the one with the fewest employees
+(counting a move on its way there), then the one with more room. When none
+qualifies, nobody is moved; the employee waits and the office keeps looking.
+
+**When a move is requested.** One at a time, office-wide, counting a move
+until the move service has closed it (a held move counts until the
+supervisor's move ladder has continued or closed it). Never for an employee
+who is out of the office, who has a plan move open, or beside a laptop
+operation or a supervisor step. Only between turns: the office terminal shows
+the pane idle and silent for two minutes (the supervisor's `paneQuiet`), or
+the agent parked on its sign-in screen; work left running in the background
+is given thirty minutes; a pane the office cannot read is waited for. The
+turn is read again immediately before the move is asked for. The move is a
+forced move because the agent of an unusable plan cannot approve its own
+switch; the office composes its handoff. At most one automatic move per
+employee per hour; a request the move service refused is asked again after ten
+minutes.
+
+**Back to their own plan.** The office records the employee's own plan before
+it asks for the first move (`plan-fallback.json`, kept across restarts with
+the move in flight). Their own plan is taken as usable again when an agent on
+it is in a turn, or the reconciler finds a usable sign-in of it (for a plan
+that was signed out), or the office's copy of its sign-in changed after it was
+last found unusable (the owner signed it in). Without any of those it is tried
+again after a day, doubled each time it turned out unusable again within a day
+of being taken as usable, up to eight days. The move back is the same request
+with the same checks, and the plan must qualify by the target rule. An
+employee the owner moved himself in between, to any plan, is left where he
+put them and the record is dropped.
+
+**What the owner is told.** One line in the office room per unusable plan:
+which plan needs his sign-in and why, who is affected, whom the office moved
+or is moving where, who waits and why. It is said again at most once a day
+while it lasts, and the record of when survives a restart. One line for each
+completed move away or back. The employee's card (`GET /api/company`, field
+`planFallback`) says `waiting`, `moving`, `moved` or `moving-back`, the
+sentence, and `needsOwner` naming the plan to sign in. `GET /api/plans/fallback`
+(the signed-in owner) lists each plan as the rule reads it: provider, signed
+in, the two windows, billed per use, employees on it and why the rule would
+not choose it.
+
+Every request, arrival, failure and forgotten record is an admin audit entry
+(`plan-fallback-move`, `plan-fallback-move-back`, `plan-fallback-moved`,
+`plan-fallback-move-failed`, `plan-fallback-forget`), and the move itself
+keeps its journal and audit as every move does.
+
+A caller that chooses a target itself, such as an appointed agent, asks
+through the same `PlanFallback.requestPlanMove(input, actor)` with its own
+actor and executor; it gets every check above, the target rule included, and
+counts toward the one move in flight.
+
+What remains the owner's: signing a plan in. If no plan qualifies, the
+employee waits until he signs one in, and the notice names it.
 
 ## Employee disk budget
 

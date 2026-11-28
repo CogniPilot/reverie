@@ -95,7 +95,7 @@ import { WorkspaceIconStore } from '../workspace-icons.js';
  * @module web/server
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Fastify, { FastifyInstance, type FastifyRequest } from 'fastify';
 import fastifyCompress from '@fastify/compress';
 import fastifyCookie from '@fastify/cookie';
@@ -119,6 +119,10 @@ import { EmployeeSupervisor } from '../employee-supervisor.js';
 import { officeSupervisorPorts } from '../employee-supervisor-office.js';
 import { OfficeSelfRestart, OfficeSelfRestartRecord, operationHoldsRestart, ownRestartPolicy } from '../office-self-restart.js';
 import { EmployeeSupervisorStore } from '../employee-supervisor-store.js';
+import { SupervisorEscalations } from '../supervisor-escalation.js';
+import { officeEscalationPorts } from '../supervisor-escalation-office.js';
+import { SupervisorEscalationStore } from '../supervisor-escalation-store.js';
+import { registerSupervisorEscalationRoutes } from './routes/supervisor-escalation-routes.js';
 import { OfficeSignInCopy } from '../plan-signin-office-copy.js';
 import { PlanSignInReconciler, describePlanSignInNotice, type SignInHolderPort } from '../plan-signin-reconciler.js';
 import { ownerStopPending } from '../owner-stop-journal.js';
@@ -381,8 +385,13 @@ import {
   captureDockerPlanMoveRequester,
   captureDockerPlanMoveOriginalRequester,
   captureDockerPlanMoveSupervisorRequester,
+  captureDockerPlanMoveFallbackRequester,
   requireDockerPlanMoveRequesterSource,
 } from '../docker-plan-move-requester.js';
+import { PlanFallback } from '../plan-fallback.js';
+import { PlanFallbackStore } from '../plan-fallback-store.js';
+import { officePlanFallbackPorts, planFallbackGranted } from '../plan-fallback-office.js';
+import { registerPlanFallbackRoutes } from './routes/plan-fallback-routes.js';
 import { PlanMoveRequests } from '../plan-request.js';
 import { PlanRequestStore } from '../plan-request-store.js';
 import { PlanRequestCapabilities } from '../plan-request-capability.js';
@@ -541,8 +550,12 @@ export class WebServer extends EventEmitter {
   private companyWakeReady = false;
   /** Present only under the boxed laptop runtime. */
   private employeeSupervisor?: EmployeeSupervisor;
+  /** The supervisor's last rung: another agent asked to fix what its fixed rules did not. */
+  private supervisorEscalations?: SupervisorEscalations;
   private officeSelfRestart?: OfficeSelfRestart;
   private planSignIn?: PlanSignInReconciler;
+  /** Present only under the boxed laptop runtime. */
+  private planFallback?: PlanFallback;
   private workerViewerReconnect?: WorkerViewerReconnect;
   private workerProviderHealth?: Pick<WorkerProviderHealth, 'read' | 'refresh' | 'close'>;
   /** The console Board, once created; the chat digest reads it for an agent's own cards. */
@@ -1812,6 +1825,12 @@ export class WebServer extends EventEmitter {
       },
       chatrooms: this.chatroomService,
       research,
+      // An open office supervisor escalation grants its one agent these permissions for its one employee only.
+      escalationGrant: (actor, target, permission) =>
+        this.supervisorEscalations?.permits(actor, target, permission) === true,
+      escalationScope: (actor) => this.supervisorEscalations?.grantScope(actor),
+      escalationPlanMove: (actor, target, toAccount) =>
+        this.supervisorEscalations?.permitsPlanMove(actor, target, toAccount) === true,
       bindIdentity: (employee) => {
         const session = this.sessions.get(employee.sessionId);
         if (!session || session.owner !== employee.owner) return;
@@ -2046,6 +2065,8 @@ export class WebServer extends EventEmitter {
         boxedRuntime: this.dockerEmployeeRuntime !== undefined,
         boxedViewRestorations: () => this.dockerEmployeeRuntime?.restorationReports ?? [],
         employeeSupervisor: (owner) => this.employeeSupervisor?.reports(owner) ?? [],
+        employeeEscalation: (id) => this.supervisorEscalations?.forEmployee(id),
+        planFallback: (owner) => this.planFallback?.reports(owner) ?? [],
         serviceRebind: (req) => !isMultiUserMode() && serviceVerifier({ service: ownerAuth, ctx }, 'watcher')(req),
         boardCoordinator: (sessionId) => isBoardCoordinator(this.chatroomService.rooms(), sessionId),
         publicationTokens: publicationVault,
@@ -2769,7 +2790,97 @@ export class WebServer extends EventEmitter {
           audit: (entry) => void appendAdminAudit(entry),
         })
       );
+      // An employee whose own plan cannot be used is moved to another plan and back, under the owner's standing
+      // grant (company setting supervisorPlanFallback). The move is the owner's forced move with the supervisor's
+      // plan fallback requester where the owner's sign-in stands; a held move is continued and closed by the
+      // supervisor as every other. Signing a plan in stays the owner's (plan-fallback.ts).
+      const planFallbackStore = new PlanFallbackStore(dataPath('plan-fallback.json'));
+      this.planFallback = new PlanFallback(
+        officePlanFallbackPorts({
+          company: this.companyService,
+          session: (id) => this.sessions.get(id),
+          ready: () => this.companyWakeReady && dockerRuntime.current(),
+          ...(this.planSignIn ? { signIn: this.planSignIn } : {}),
+          plans: this.planService,
+          moves: planMoves,
+          supervisorExecutor: (owner, current) =>
+            planMoveExecutor(
+              {
+                ...planMoveRuntime,
+                actor: 'office supervisor',
+                authorized: () => this.companyWakeReady && current(),
+                request: async () => {
+                  throw new PlanMoveError('The office supervisor cannot start or replay a session', 403);
+                },
+                dockerRequester: (target) =>
+                  captureDockerPlanMoveFallbackRequester(target, this.companyService, requirePlanRuntime, {
+                    owner,
+                    current: () => this.companyWakeReady && dockerRuntime.current() && current(),
+                  }),
+                dockerOriginalRequester: (id) =>
+                  captureDockerPlanMoveSupervisorRequester(id, planMoveStore, this.companyService, requirePlanRuntime, {
+                    current: () => this.companyWakeReady && current(),
+                  }),
+              },
+              owner
+            ),
+          busy: (id) =>
+            operationHoldsRestart(dockerRuntime.laptopOperations(id), Date.now())
+              ? 'a laptop operation'
+              : this.employeeSupervisor?.stepInFlight(),
+          post: (owner, text) => {
+            const room = fullAccessAlertRoom(this.chatroomService.rooms(), owner);
+            if (room && !room.archivedAt)
+              this.chatroomService.post(room.id, { kind: 'system', name: 'Plans' }, text, 'all', { deliver: false });
+          },
+          audit: (entry) => void appendAdminAudit(entry),
+          load: () => planFallbackStore.load(),
+          save: (state) => planFallbackStore.save(state),
+        })
+      );
+      // The supervisor's last rung (supervisor-escalation.ts): another agent, under a grant scoped to one employee.
+      const escalationStore = new SupervisorEscalationStore(dataPath('supervisor-escalations.json'));
+      this.supervisorEscalations = new SupervisorEscalations(
+        officeEscalationPorts({
+          company: this.companyService,
+          session: (id) => this.sessions.get(id),
+          ready: () => this.companyWakeReady && dockerRuntime.current(),
+          reports: (owner) => this.employeeSupervisor?.reports(owner) ?? [],
+          rebuild: (id) =>
+            this.employeeSupervisor?.requestRebuild(id) ??
+            Promise.resolve({ outcome: 'refused', detail: 'this office has no supervisor' }),
+          fallback: this.planFallback,
+          glyph: (mode) => getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '❯',
+          chat: this.chatroomService,
+          newId: () => randomUUID(),
+          load: () => escalationStore.load(),
+          save: (state) => escalationStore.save(state),
+          audit: (entry) => void appendAdminAudit(entry),
+          log: (line) => console.log(line),
+        })
+      );
     }
+    registerSupervisorEscalationRoutes(this.app, () => this.supervisorEscalations, {
+      verifiedOwner,
+      owner: (req) => ownerFor(req),
+      // The agent's own request carries its laptop identity into the move service; the escalation's grant is asked
+      // again at every later check of the move (supervisor-escalation.ts).
+      planMoveActor: (request, name, current) => ({
+        name,
+        executor: (owner) =>
+          planMoveExecutor(
+            {
+              ...requestPlanRuntime(request),
+              actor: name,
+              authorized: () => this.companyWakeReady && current(),
+              request: async () => {
+                throw new PlanMoveError('An escalation agent cannot start or replay a session', 403);
+              },
+            },
+            owner
+          ),
+      }),
+    });
     this.workerViewerReconnect = new WorkerViewerReconnect({
       company: this.companyService,
       session: id => this.sessions.get(id),
@@ -2865,6 +2976,8 @@ export class WebServer extends EventEmitter {
       if (!row?.signedIn) throw new PlanMoveError('Sign in to the destination plan before moving an expert');
       return { mode: planMoveHarness(account) };
     };
+    registerPlanFallbackRoutes(this.app, verifiedOwner, () => this.planFallback, (owner) =>
+      planFallbackGranted(this.companyService.view(owner).settings));
     registerPlanMoveRoutes(
       this.app,
       planMoves,
@@ -5011,11 +5124,14 @@ export class WebServer extends EventEmitter {
       const tickRecovery = () =>
         void tickWake()
           .then(() => this.officeSelfRestart?.tick())
-          .then(() => this.employeeSupervisor?.tick());
+          .then(() => this.employeeSupervisor?.tick())
+          .then(() => this.supervisorEscalations?.tick());
       tickRecovery();
       this.cleanup.setInterval(tickRecovery, 30_000, { description: 'Company crash recovery' });
       // Asked often, reads once a minute; every few seconds only around the renewal of a shared sign-in.
       this.cleanup.setInterval(() => void this.planSignIn?.tick(), 5_000, { description: 'Plan sign-in copies' });
+      // Asked often, looks once a minute (plan-fallback.ts).
+      this.cleanup.setInterval(() => void this.planFallback?.tick(), 15_000, { description: 'Plan fallback' });
       void tickCompany();
       this.cleanup.setInterval(() => void tickCompany(), 30_000, { description: 'Company research schedule' });
       void this.refreshCodexPlanUsage();
@@ -6208,6 +6324,7 @@ export class WebServer extends EventEmitter {
     this.companyWakeReady = false;
     this.employeeSupervisor?.close();
     this.planSignIn?.close();
+    this.planFallback?.close();
     this.workerProviderHealth?.close();
     this.hostResumeStream?.close();
     if (this.goalPorts && 'kind' in this.goalPorts) this.goalPorts.close?.();

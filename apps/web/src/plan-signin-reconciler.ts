@@ -149,6 +149,15 @@ export class PlanSignInReconciler {
     return this.#reports.get(accountId);
   }
 
+  /**
+   * The plan is known to be signed in nowhere: the verdict that was told through `notice`, from two passes in a
+   * row that read every holder, and not yet ended by a pass that found a usable sign-in. In memory: an office start
+   * knows it again after two passes.
+   */
+  signedInNowhere(accountId: string): boolean {
+    return this.#noticed.has(accountId);
+  }
+
   #serial<T>(work: () => Promise<T>): Promise<T> {
     const run = this.#queue.then(work, work);
     this.#queue = run.catch(() => undefined);
