@@ -1189,3 +1189,33 @@ describe('a message posted while a terminal is restored', () => {
     expect(f.writes.alice).toHaveLength(1);
   });
 });
+
+describe('a member whose terminal attach was given up, through a storage reopen', () => {
+  it('keeps its deliveries through a full recovery, and has them delivered once its terminal is back by any way', async () => {
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task from before the restart', ['alice']);
+    await f.stop(a);
+    f.ready();
+    const alice = f.sessions.get('alice')!;
+    f.sessions.delete('alice');
+    const restoring = new Set(['alice']);
+    const b = await f.create(true, (id) => restoring.has(id));
+    await b.startDelivery();
+    restoring.delete('alice');
+    await b.resumeDelivery('alice'); // the attach was given up: no terminal
+    // Storage came back: the reopen rebuilds every queue with a full recovery.
+    await (b as unknown as { recoverPendingDeliveries(): Promise<void> }).recoverPendingDeliveries();
+    expect(b.deliveryRestoring('alice')).toBe(true);
+    // Her terminal is back through a wake or a rebuild, which tells chat nothing: the next delivery pass finds it.
+    f.sessions.set('alice', alice);
+    await b.delivery.flushAll();
+    await vi.waitFor(() => expect(b.deliveryRestoring('alice')).toBe(false));
+    f.tick();
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+    expect(f.writes.alice[0]).toContain('task from before the restart');
+  });
+});

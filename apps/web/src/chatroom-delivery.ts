@@ -96,6 +96,8 @@ export interface DeliveredMessage {
 }
 
 export interface DeliveryDeps {
+  /** Called at the start of every pass over the queues (`flushAll`): the owner of delivery looks at what waits. */
+  beforeFlushAll?: () => void;
   /** A seat's waking lines have waited STALLED_ALERT_MS for a reason other than a busy turn (checkStalled). */
   onStalled?: (sessionId: string, stall: DeliveryStall) => void;
   /** When an unconfirmed Claude line is looked for in the session's transcript (TRANSCRIPT_CHECK_DELAYS_MS by default). */
@@ -1238,6 +1240,11 @@ export class ChatroomDelivery {
   }
 
   async flushAll(): Promise<void> {
+    try {
+      this.deps.beforeFlushAll?.();
+    } catch {
+      /* A look at what waits changes no queue. */
+    }
     const sessions = new Set([...this.queues.keys(), ...this.inspectionHolds.keys()]);
     await Promise.all([...sessions].map((id) => this.flush(id)));
   }

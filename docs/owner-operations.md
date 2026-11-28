@@ -847,8 +847,15 @@ it on its ordinary ladder (`reconnect-viewer`, a wake that attaches the
 terminal afresh while the attach given up is told to stop at its next check).
 An attach that ends without the terminal (past its deadline, or failed) drops
 nothing: the employee's deliveries from before the restart, and everything
-posted to it meanwhile, wait for the next attach of that terminal, by the
-restore or by such a wake, and are delivered then. A restore that fails as a
+posted to it meanwhile, wait for the next attach of that terminal, and are
+delivered then. A full recovery after a storage reopen keeps them waiting too.
+However the terminal comes back (the restore, a wake, a rebuild or a
+relaunch), chat delivery finds it on its next pass and delivers what waited.
+An attach that was given up and left no terminal at all, and that this office
+has watched for 30 minutes, takes the path of a terminal whose input is held:
+after the nudge, the laptop is rebuilt under that path's rules, between turns
+when the pane can be read, or once it has been unreadable for the blind wait
+of two hours. A restore that fails as a
 whole is tried again after ten seconds, then at doubling intervals up to every
 five minutes.
 

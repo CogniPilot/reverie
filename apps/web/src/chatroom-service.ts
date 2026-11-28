@@ -413,6 +413,7 @@ export class ChatroomService {
       // A session whose deliveries from before the restart still wait for its terminal is not gone either: what is
       // posted to it meanwhile is kept, not forgotten with everything it is owed.
       restoring: (sessionId) => this.deps.restoring?.(sessionId) === true || this.recoveryWaits.has(sessionId),
+      beforeFlushAll: () => this.resumeReturned(),
       messageVisible: (sessionId, roomId, messageId) => {
         try { this.exactVisibleMessage(sessionId, roomId, messageId); return true; }
         catch { return false; }
@@ -1305,6 +1306,18 @@ export class ChatroomService {
     void this.delivery.flush(sessionId).catch(() => undefined);
   }
 
+  /**
+   * Every member whose deliveries wait for its terminal and whose terminal is back, however it came back (the
+   * restore, a wake, a rebuild or a relaunch): its recovery runs now. Called on every delivery pass.
+   */
+  private resumeReturned(): void {
+    for (const sessionId of this.recoveryWaits)
+      if (this.deps.getSession(sessionId) && this.deps.restoring?.(sessionId) !== true)
+        void this.resumeDelivery(sessionId).catch((error: unknown) =>
+          console.error('[chatroom] delivery recovery after a terminal came back failed:', error)
+        );
+  }
+
   async stop(): Promise<void> {
     this.stopping = true;
     this.chatHold.stop();
@@ -1369,6 +1382,8 @@ export class ChatroomService {
     const uncertain = new Map<string, number>();
     const gone = new Set<string>();
     // A full recovery (at start, or a reopen once storage works) rebuilds every queue: what waits is found again.
+    // Those already waiting for their terminal keep waiting when they still have none: they are not gone.
+    const waiting = new Set(this.recoveryWaits);
     if (only === undefined) this.recoveryWaits.clear();
     for (const entry of pending.list()) {
       if (gone.has(entry.sessionId) || (only !== undefined && entry.sessionId !== only)) continue;
@@ -1383,7 +1398,7 @@ export class ChatroomService {
         gone.add(entry.sessionId);
         // A restore that ended without the terminal (its attach passed its deadline, or failed) is not a session that
         // is gone: its entries wait for the next restore of that terminal, which resumes delivery again.
-        if (only !== undefined) this.recoveryWaits.add(entry.sessionId);
+        if (only !== undefined || waiting.has(entry.sessionId)) this.recoveryWaits.add(entry.sessionId);
         else pending.forget(entry.sessionId);
         continue;
       }
