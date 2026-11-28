@@ -81,6 +81,10 @@ const SAVE_DEBOUNCE_MS = 500;
  */
 /** Maximum consecutive save failures before circuit breaker opens */
 const MAX_CONSECUTIVE_FAILURES = 3;
+/** First wait of an open breaker before it tries one save again; doubles on every failed try. */
+const BREAKER_FIRST_RETRY_MS = 2_000;
+/** Longest wait between two tries of an open breaker. A full disk costs one small failed write per minute. */
+const BREAKER_MAX_RETRY_MS = 60_000;
 
 /** A main-state publication may have reached disk. Retrying this cached writer is unsafe. */
 export class StatePublicationUnconfirmedError extends Error {
@@ -340,6 +344,10 @@ export class StateStore {
   // Circuit breaker for save failures (prevents hammering disk on persistent errors)
   private consecutiveSaveFailures: number = 0;
   private circuitBreakerOpen: boolean = false;
+  // An open breaker is never final: after this wait it lets one save through and closes on success.
+  private breakerRetryDelayMs = 0;
+  private breakerRetryAt = 0;
+  private breakerRetryTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Guard against concurrent saveNowAsync() calls (debounce can race with in-flight write)
   private _saveInFlight: Promise<unknown> | null = null;
@@ -614,10 +622,52 @@ export class StateStore {
 
   private _resetCircuitBreaker(): void {
     this.consecutiveSaveFailures = 0;
+    this.breakerRetryDelayMs = 0;
+    this.breakerRetryAt = 0;
+    if (this.breakerRetryTimer) clearTimeout(this.breakerRetryTimer);
+    this.breakerRetryTimer = undefined;
     if (this.circuitBreakerOpen) {
       console.log('[StateStore] Circuit breaker CLOSED - save succeeded');
       this.circuitBreakerOpen = false;
     }
+  }
+
+  /** True while an open breaker is still inside its wait. After the wait one save is let through. */
+  private breakerHolds(): boolean {
+    return this.circuitBreakerOpen && Date.now() < this.breakerRetryAt;
+  }
+
+  /** Count one failed save; at the threshold open the breaker and schedule its next try. */
+  private recordSaveFailure(what: 'writes' | 'serialization'): void {
+    this.consecutiveSaveFailures++;
+    if (this.consecutiveSaveFailures < MAX_CONSECUTIVE_FAILURES) return;
+    if (!this.circuitBreakerOpen) {
+      this.circuitBreakerOpen = true;
+      try {
+        console.error(`[StateStore] Circuit breaker OPEN - ${what} failing repeatedly; trying again with backoff`);
+      } catch {
+        /* Denial remains installed. */
+      }
+    }
+    this.breakerRetryDelayMs = Math.min(
+      BREAKER_MAX_RETRY_MS,
+      this.breakerRetryDelayMs ? this.breakerRetryDelayMs * 2 : BREAKER_FIRST_RETRY_MS
+    );
+    this.breakerRetryAt = Date.now() + this.breakerRetryDelayMs;
+    this.scheduleBreakerRetry();
+  }
+
+  /** Unsaved state is written by itself once space returns, even when nothing else asks for a save. */
+  private scheduleBreakerRetry(): void {
+    if (this.breakerRetryTimer) clearTimeout(this.breakerRetryTimer);
+    this.breakerRetryTimer = setTimeout(() => {
+      this.breakerRetryTimer = undefined;
+      if (!this.dirty || this.#publicationUncertainty) return;
+      this.saveNowAsync().catch((err) => {
+        console.error('[StateStore] Breaker retry save failed:', err);
+      });
+    }, this.breakerRetryDelayMs);
+    this.breakerRetryTimer.unref?.();
   }
 
   private ensureDir(): void {
@@ -897,7 +947,8 @@ export class StateStore {
       if (!recovery || recovery.uncertainty !== this.#publicationUncertainty) throw this.#publicationUncertainty;
       this.assertStoppedDisk(recovery);
     } else this.assertMainPublication();
-    if (this.circuitBreakerOpen) throw new Error('Acknowledged state publication unavailable');
+    // An acknowledged write is never refused by the save breaker: it is rare, it reports its own failure to its
+    // caller, and its success is the first proof that space has returned, which closes the breaker.
     validate();
     this.saveDeb.cancel();
     const before = this.serializeState();
@@ -1068,11 +1119,7 @@ export class StateStore {
         return JSON.stringify({ ...this.state, [PROVIDER_LAUNCH_DISK_KEY]: this.privateProviderState() });
       } catch (err) {
         console.error('[StateStore] Failed to serialize state (circular reference or invalid data):', err);
-        this.consecutiveSaveFailures++;
-        if (this.consecutiveSaveFailures >= MAX_CONSECUTIVE_FAILURES) {
-          console.error('[StateStore] Circuit breaker OPEN - serialization failing repeatedly');
-          this.circuitBreakerOpen = true;
-        }
+        this.recordSaveFailure('serialization');
         return null;
       }
     }
@@ -1084,8 +1131,8 @@ export class StateStore {
       return;
     }
 
-    // Circuit breaker: stop attempting writes after too many failures
-    if (this.circuitBreakerOpen) {
+    // Circuit breaker: wait out the backoff after repeated failures, then let one save through
+    if (this.breakerHolds()) {
       console.warn('[StateStore] Circuit breaker open - skipping save (too many consecutive failures)');
       return;
     }
@@ -1141,7 +1188,6 @@ export class StateStore {
       }
       // Re-mark dirty so the data is retried on the next save cycle
       this.dirty = true;
-      this.consecutiveSaveFailures++;
 
       // Cleanup never retries a consumed descriptor or replaces the original uncertainty.
       let cleanupError: unknown;
@@ -1160,16 +1206,7 @@ export class StateStore {
       }
 
       if (renameIssued) throw this.holdMainPublication(Object.freeze({ error: err, cleanupError }));
-
-      // Check circuit breaker threshold
-      if (this.consecutiveSaveFailures >= MAX_CONSECUTIVE_FAILURES) {
-        this.circuitBreakerOpen = true;
-        try {
-          console.error('[StateStore] Circuit breaker OPEN - writes failing repeatedly');
-        } catch {
-          /* Denial remains installed. */
-        }
-      }
+      this.recordSaveFailure('writes');
     }
   }
   /**
@@ -1189,7 +1226,7 @@ export class StateStore {
       return;
     }
 
-    if (this.circuitBreakerOpen) {
+    if (this.breakerHolds()) {
       console.warn('[StateStore] Circuit breaker open - skipping save (too many consecutive failures)');
       return;
     }
@@ -1239,7 +1276,6 @@ export class StateStore {
       } catch {
         /* Logging cannot replace the original write outcome. */
       }
-      this.consecutiveSaveFailures++;
       let cleanupError: unknown;
       if (fd !== undefined) {
         try {
@@ -1254,14 +1290,7 @@ export class StateStore {
         cleanupError = cleanupError === undefined ? cleanup : { close: cleanupError, unlink: cleanup };
       }
       if (renameIssued) throw this.holdMainPublication(Object.freeze({ error: err, cleanupError }));
-      if (this.consecutiveSaveFailures >= MAX_CONSECUTIVE_FAILURES) {
-        this.circuitBreakerOpen = true;
-        try {
-          console.error('[StateStore] Circuit breaker OPEN - writes failing repeatedly');
-        } catch {
-          /* Denial remains installed. */
-        }
-      }
+      this.recordSaveFailure('writes');
     }
   }
 
@@ -1288,8 +1317,7 @@ export class StateStore {
         this.dirtySessions.clear();
         console.log('[StateStore] Successfully recovered state from backup');
         // Reset circuit breaker after successful recovery
-        this.circuitBreakerOpen = false;
-        this.consecutiveSaveFailures = 0;
+        this._resetCircuitBreaker();
         this.save();
         return true;
       }
@@ -1304,8 +1332,7 @@ export class StateStore {
    */
   resetCircuitBreaker(): void {
     this.assertMainPublication();
-    this.circuitBreakerOpen = false;
-    this.consecutiveSaveFailures = 0;
+    this._resetCircuitBreaker();
     console.log('[StateStore] Circuit breaker manually reset');
   }
 
