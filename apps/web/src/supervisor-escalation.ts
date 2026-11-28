@@ -869,7 +869,11 @@ function describe(error: unknown): string {
 export interface EscalationTerminal {
   readonly pid: number | null;
   readonly isWorking: boolean;
-  readonly providerDispatchHeld: boolean;
+  /**
+   * Input to the RUNNING provider is not admitted (`Session.providerInputHeld`). Not `providerDispatchHeld`: that
+   * fences only a new launch, and stays set on every attached laptop whose provider the office verified in place.
+   */
+  readonly providerInputHeld: boolean;
   readonly terminalInputHeld: boolean;
   startupScreen(): unknown;
   readScreen(): string | null;
@@ -890,7 +894,7 @@ export async function typeEscalationKey(
 ): Promise<EscalationInputResult> {
   if (!terminal || terminal.pid === null)
     return { outcome: 'refused', detail: "the employee's terminal is not running" };
-  if (terminal.providerDispatchHeld || terminal.terminalInputHeld)
+  if (terminal.providerInputHeld || terminal.terminalInputHeld)
     return {
       outcome: 'refused',
       detail: "the terminal's input is held; a rebuild or the office's own steps settle that",

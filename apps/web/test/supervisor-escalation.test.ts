@@ -804,7 +804,7 @@ describe('typing a key', () => {
     const value: EscalationTerminal = {
       pid: 1,
       isWorking: false,
-      providerDispatchHeld: false,
+      providerInputHeld: false,
       terminalInputHeld: false,
       startupScreen: () => undefined,
       readScreen: () => screen,
@@ -829,6 +829,17 @@ describe('typing a key', () => {
     expect(await typeEscalationKey(held.value, 'compact', glyph)).toMatchObject({ outcome: 'refused' });
     expect(await typeEscalationKey(undefined, 'compact', glyph)).toMatchObject({ outcome: 'refused' });
     expect([...draft.written, ...working.written, ...held.written]).toEqual([]);
+  });
+
+  it('types on an attached laptop whose new launch is fenced, and never while input to its agent is held', async () => {
+    // An attached laptop keeps its launch fence (`providerDispatchHeld`) once the office verified its agent in place.
+    const attached = terminal(IDLE, { providerDispatchHeld: true } as Partial<EscalationTerminal>);
+    expect(await typeEscalationKey(attached.value, 'compact', glyph)).toEqual({ outcome: 'done' });
+    const menu = terminal(MENU, { providerDispatchHeld: true } as Partial<EscalationTerminal>);
+    expect(await typeEscalationKey(menu.value, 'escape', glyph)).toEqual({ outcome: 'done' });
+    const held = terminal(IDLE, { providerInputHeld: true });
+    expect(await typeEscalationKey(held.value, 'compact', glyph)).toMatchObject({ outcome: 'refused' });
+    expect(held.written).toEqual([]);
   });
 
   it('sends Escape only while a menu or limit prompt is up and no turn runs', async () => {
