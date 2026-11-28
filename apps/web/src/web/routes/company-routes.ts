@@ -1,5 +1,6 @@
 import type {DockerExistingViewRestoration} from '../../docker-employee-runtime.js';
 import type { SupervisorReport } from '../../employee-supervisor.js';
+import type { EscalationView } from '../../supervisor-escalation.js';
 import { NO_OWNER, type OwnerVerifier, type ServiceVerifier } from '../../owner-auth/marks.js';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { z } from 'zod';
@@ -54,6 +55,13 @@ const UpdateSchema = EmployeeSchema.pick({ position: true, expertise: true, resp
     'Give a position, expertise, icon, avatar background, reporting parent, pronouns, voice or permissions'
   );
 const RebindSchema = z.object({ sessionId: z.string().min(1).max(100) });
+/** Settings a null clears. */
+const NULLABLE_SETTINGS = new Set([
+  'crashWakeEmployeeId',
+  'modelLimitFallback',
+  'supervisorEscalationEmployeeId',
+  'supervisorEscalationModel',
+]);
 const MemorySchema = z.object({
   text: z.string().trim().min(1).max(16000),
   kind: z.enum(['note', 'imagination']).default('note'),
@@ -79,6 +87,8 @@ export function registerCompanyRoutes(
     boxedViewRestorations?: () => readonly DockerExistingViewRestoration[];
     /** The office supervisor's latest reading of each employee of one owner. DATA only. */
     employeeSupervisor?: (owner: string | undefined) => readonly SupervisorReport[];
+    /** The office's open escalation of one employee, or its last one within a day. DATA only. */
+    employeeEscalation?: (employeeId: string) => EscalationView | undefined;
     refreshHealth?: () => Promise<void>;
     startEmployee?: (id: string, req: FastifyRequest, reply: import('fastify').FastifyReply, current: () => boolean) => Promise<unknown>;
   } = {}
@@ -220,7 +230,8 @@ export function registerCompanyRoutes(
       if (!report || report.sessionId !== employee.sessionId || report.sessionGeneration !== employee.sessionGeneration)
         return employee;
       const { employeeId: _id, sessionId: _session, sessionGeneration: _generation, ...supervisor } = report;
-      return { ...employee, supervisor };
+      const escalation = authority.employeeEscalation?.(employee.id);
+      return { ...employee, supervisor: escalation ? { ...supervisor, escalation } : supervisor };
     };
     return {
       success: true,
@@ -248,8 +259,11 @@ export function registerCompanyRoutes(
       const patch = parseBody(z.record(z.string(), z.unknown()), req.body);
       if (Object.keys(patch).some(key => !Object.hasOwn(CompanySettingsSchema.shape, key)))
         throw new CompanyError('Unknown company setting', 400);
-      if (Object.entries(patch).some(([key, value]) => value === null && key !== 'crashWakeEmployeeId' && key !== 'modelLimitFallback'))
-        throw new CompanyError('Only the crash recovery expert and the model-limit fallback can be cleared with null', 400);
+      if (Object.entries(patch).some(([key, value]) => value === null && !NULLABLE_SETTINGS.has(key)))
+        throw new CompanyError(
+          'Only the crash recovery expert, the model-limit fallback and the escalation choices can be cleared with null',
+          400
+        );
       return { settings: await service.configure(ownerFor(req), patch as CompanySettingsPatch) };
     })
   );

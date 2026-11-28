@@ -345,6 +345,16 @@ export const CompanySettingsSchema = z.object({
    * other employee does not already have, and no number is made up. Absent means on.
    */
   supervisorStandingDefaults: z.boolean().optional(),
+  /**
+   * When the supervisor's fixed rules have not settled a problem within their bounds, the office asks another
+   * agent to look into it, under a grant scoped to that one employee and revoked when the escalation closes
+   * (supervisor-escalation-policy.ts). Absent means on.
+   */
+  supervisorEscalation: z.boolean().optional(),
+  /** The employee asked first when it is healthy and idle; absent or null: the healthiest idle employee on a plan. */
+  supervisorEscalationEmployeeId: z.string().min(1).max(100).nullable().optional(),
+  /** Only agents running this model are asked; absent or null: the best model the office has on a subscription plan. */
+  supervisorEscalationModel: z.string().max(100).regex(SESSION_MODEL_ID_PATTERN).nullable().optional(),
   crashWakeEmployeeId: z.string().min(1).optional(),
   timeZone: z
     .string()

@@ -95,7 +95,7 @@ import { WorkspaceIconStore } from '../workspace-icons.js';
  * @module web/server
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Fastify, { FastifyInstance, type FastifyRequest } from 'fastify';
 import fastifyCompress from '@fastify/compress';
 import fastifyCookie from '@fastify/cookie';
@@ -119,6 +119,10 @@ import { EmployeeSupervisor } from '../employee-supervisor.js';
 import { officeSupervisorPorts } from '../employee-supervisor-office.js';
 import { OfficeSelfRestart, OfficeSelfRestartRecord, operationHoldsRestart, ownRestartPolicy } from '../office-self-restart.js';
 import { EmployeeSupervisorStore } from '../employee-supervisor-store.js';
+import { SupervisorEscalations } from '../supervisor-escalation.js';
+import { officeEscalationPorts } from '../supervisor-escalation-office.js';
+import { SupervisorEscalationStore } from '../supervisor-escalation-store.js';
+import { registerSupervisorEscalationRoutes } from './routes/supervisor-escalation-routes.js';
 import { OfficeSignInCopy } from '../plan-signin-office-copy.js';
 import { PlanSignInReconciler, describePlanSignInNotice, type SignInHolderPort } from '../plan-signin-reconciler.js';
 import { ownerStopPending } from '../owner-stop-journal.js';
@@ -541,6 +545,8 @@ export class WebServer extends EventEmitter {
   private companyWakeReady = false;
   /** Present only under the boxed laptop runtime. */
   private employeeSupervisor?: EmployeeSupervisor;
+  /** The supervisor's last rung: another agent asked to fix what its fixed rules did not. */
+  private supervisorEscalations?: SupervisorEscalations;
   private officeSelfRestart?: OfficeSelfRestart;
   private planSignIn?: PlanSignInReconciler;
   private workerViewerReconnect?: WorkerViewerReconnect;
@@ -1812,6 +1818,12 @@ export class WebServer extends EventEmitter {
       },
       chatrooms: this.chatroomService,
       research,
+      // An open office supervisor escalation grants its one agent these permissions for its one employee only.
+      escalationGrant: (actor, target, permission) =>
+        this.supervisorEscalations?.permits(actor, target, permission) === true,
+      escalationScope: (actor) => this.supervisorEscalations?.grantScope(actor),
+      escalationPlanMove: (actor, target, toAccount) =>
+        this.supervisorEscalations?.permitsPlanMove(actor, target, toAccount) === true,
       bindIdentity: (employee) => {
         const session = this.sessions.get(employee.sessionId);
         if (!session || session.owner !== employee.owner) return;
@@ -2046,6 +2058,7 @@ export class WebServer extends EventEmitter {
         boxedRuntime: this.dockerEmployeeRuntime !== undefined,
         boxedViewRestorations: () => this.dockerEmployeeRuntime?.restorationReports ?? [],
         employeeSupervisor: (owner) => this.employeeSupervisor?.reports(owner) ?? [],
+        employeeEscalation: (id) => this.supervisorEscalations?.forEmployee(id),
         serviceRebind: (req) => !isMultiUserMode() && serviceVerifier({ service: ownerAuth, ctx }, 'watcher')(req),
         boardCoordinator: (sessionId) => isBoardCoordinator(this.chatroomService.rooms(), sessionId),
         publicationTokens: publicationVault,
@@ -2769,7 +2782,32 @@ export class WebServer extends EventEmitter {
           audit: (entry) => void appendAdminAudit(entry),
         })
       );
+      // The supervisor's last rung (supervisor-escalation.ts): another agent, under a grant scoped to one employee.
+      const escalationStore = new SupervisorEscalationStore(dataPath('supervisor-escalations.json'));
+      this.supervisorEscalations = new SupervisorEscalations(
+        officeEscalationPorts({
+          company: this.companyService,
+          session: (id) => this.sessions.get(id),
+          ready: () => this.companyWakeReady && dockerRuntime.current(),
+          reports: (owner) => this.employeeSupervisor?.reports(owner) ?? [],
+          rebuild: (id) =>
+            this.employeeSupervisor?.requestRebuild(id) ??
+            Promise.resolve({ outcome: 'refused', detail: 'this office has no supervisor' }),
+          planRows: async () => (await this.planService.rows()).accounts,
+          glyph: (mode) => getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '❯',
+          chat: this.chatroomService,
+          newId: () => randomUUID(),
+          load: () => escalationStore.load(),
+          save: (state) => escalationStore.save(state),
+          audit: (entry) => void appendAdminAudit(entry),
+          log: (line) => console.log(line),
+        })
+      );
     }
+    registerSupervisorEscalationRoutes(this.app, () => this.supervisorEscalations, {
+      verifiedOwner,
+      owner: (req) => ownerFor(req),
+    });
     this.workerViewerReconnect = new WorkerViewerReconnect({
       company: this.companyService,
       session: id => this.sessions.get(id),
@@ -5011,7 +5049,8 @@ export class WebServer extends EventEmitter {
       const tickRecovery = () =>
         void tickWake()
           .then(() => this.officeSelfRestart?.tick())
-          .then(() => this.employeeSupervisor?.tick());
+          .then(() => this.employeeSupervisor?.tick())
+          .then(() => this.supervisorEscalations?.tick());
       tickRecovery();
       this.cleanup.setInterval(tickRecovery, 30_000, { description: 'Company crash recovery' });
       // Asked often, reads once a minute; every few seconds only around the renewal of a shared sign-in.
