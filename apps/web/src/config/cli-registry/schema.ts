@@ -355,6 +355,7 @@ const capabilitiesSchema = z
     accountReplacementProfile: z.enum(ACCOUNT_REPLACEMENT_PROFILE_NAMES).optional(),
     accountReplacementRefusal: z.string().min(1).max(240).optional(),
     chatDelivery: z.literal('poll').optional(),
+    nativeGoal: z.literal('claude-slash-goal').optional(),
     external: z.boolean(),
     requiresMux: z.boolean(),
     hooks: z.enum(['none', 'always', 'supervised']),

@@ -1,0 +1,182 @@
+/**
+ * The pure rules of the assignment goal and the rules reminder: the goal line, the indicator Claude Code shows, which goal
+ * is the office's, and the reminder line. Frames: test/fixtures/claude-model-frames.ts (IDLE carries the indicator as a
+ * live pane showed it, `◎ /goal active (3h)`); the other indicator states are built from Claude Code's documentation.
+ */
+import { describe, expect, it } from 'vitest';
+import {
+  GOAL_TEXT_MAX,
+  assignmentGoalText,
+  openAssignments,
+  planAssignmentGoal,
+  readGoalIndicator,
+  rulesReminderLine,
+  rulesRoom,
+  type AssignmentGoalRecord,
+  type GoalPlanInput,
+} from '../src/assignment-goal-policy.js';
+import { HOUR, NO_GOAL, issue, room, withGoal } from './fixtures/assignment-goal-fixtures.js';
+import { IDLE, NOW, WORKING, frame } from './fixtures/claude-model-frames.js';
+
+describe('the goal line', () => {
+  it('names every open item the employee owns: in progress first, then by due time, then oldest first', () => {
+    const open = openAssignments(
+      [
+        issue('i-old', { createdAt: NOW - 30 * HOUR }),
+        issue('i-new', { createdAt: NOW - HOUR }),
+        issue('i-due', { end: NOW + 5 * HOUR }),
+        issue('i-doing', { status: 'doing' }),
+        issue('i-done', { status: 'done' }),
+        issue('i-wontdo', { status: 'wontdo', reason: 'no' }),
+        issue('i-blocked', { status: 'blocked', reason: 'waits' }),
+        issue('i-other', { owner: 'burt' }),
+        issue('i-triage', { status: 'triage', owner: undefined }),
+      ],
+      'ada'
+    );
+    expect(open.map((i) => i.id)).toEqual(['i-doing', 'i-due', 'i-old', 'i-new']);
+    const goal = assignmentGoalText(open)!;
+    expect(goal.items).toEqual(['i-doing', 'i-due', 'i-old', 'i-new']);
+    expect(goal.text).toBe(
+      'Each of your open Reverie Board assignments is finished and moved to done (reverie board issue move <id> done): ' +
+        'i-doing "Task i-doing" (doing); i-due "Task i-due"; i-old "Task i-old"; i-new "Task i-new".'
+    );
+  });
+
+  it('is one bounded line: titles shortened, quotes, line breaks and secrets taken out, the rest counted', () => {
+    const many = Array.from({ length: 30 }, (_, n) =>
+      issue(`i-${String(n).padStart(2, '0')}`, {
+        title: `Fix "the" thing\nnumber ${n} token=abc123secret ${'x'.repeat(90)}`,
+        createdAt: NOW - (30 - n) * HOUR,
+      })
+    );
+    const goal = assignmentGoalText(many)!;
+    expect(goal.text.length).toBeLessThanOrEqual(GOAL_TEXT_MAX);
+    expect(goal.text).not.toMatch(/[\n\r]/);
+    expect(goal.text).not.toContain('abc123secret');
+    expect(goal.text).not.toContain('"the"');
+    expect(goal.total).toBe(30);
+    expect(goal.items.length).toBeLessThan(30);
+    expect(goal.text).toMatch(new RegExp(`; and ${30 - goal.items.length} more \\(reverie board show --mine\\)\\.$`));
+  });
+
+  it('is nothing when nothing is open', () => {
+    expect(assignmentGoalText(openAssignments([issue('i-1', { status: 'done' })], 'ada'))).toBeNull();
+  });
+});
+
+describe('the goal indicator', () => {
+  it('reads the indicator a live pane showed, and how old its goal can be at most', () => {
+    expect(readGoalIndicator(IDLE)).toEqual({ state: 'set', maxAgeMs: 4 * HOUR });
+    expect(readGoalIndicator(withGoal('1d'))).toEqual({ state: 'set', maxAgeMs: 2 * 24 * HOUR });
+    expect(readGoalIndicator(withGoal('12s'))).toEqual({ state: 'set', maxAgeMs: 13_000 });
+  });
+
+  it('reads no goal on a pane without one, and nothing from an unreadable pane', () => {
+    expect(readGoalIndicator(NO_GOAL)).toEqual({ state: 'none' });
+    expect(readGoalIndicator(WORKING)).toEqual({ state: 'none' });
+    expect(readGoalIndicator(null)).toBeNull();
+  });
+
+  it('does not take the words in the transcript for the indicator', () => {
+    expect(readGoalIndicator(frame(['● I will run /goal active later.']))).toEqual({ state: 'none' });
+  });
+});
+
+describe('which step the goal takes', () => {
+  const goal = assignmentGoalText([issue('i-1', { status: 'doing' })])!;
+  const other = assignmentGoalText([issue('i-1', { status: 'doing' }), issue('i-2')])!;
+  const record = (
+    state: AssignmentGoalRecord['state'],
+    text = goal.text,
+    at = NOW - 3 * HOUR
+  ): AssignmentGoalRecord => ({
+    text,
+    items: ['i-1'],
+    state,
+    at,
+  });
+  const plan = (input: Partial<GoalPlanInput>) =>
+    planAssignmentGoal({
+      desired: goal,
+      record: undefined,
+      indicator: { state: 'none' },
+      now: NOW,
+      newConversationAt: 0,
+      ...input,
+    });
+  const shown = (hours: number) => ({ state: 'set' as const, maxAgeMs: (hours + 1) * HOUR });
+
+  it('sets the goal when none is set', () => {
+    expect(plan({})).toEqual({ kind: 'set', goal, replaces: false });
+  });
+
+  it('never touches a goal it did not set, and gives up its own once someone else set one', () => {
+    expect(plan({ indicator: shown(1) })).toMatchObject({ kind: 'leave' });
+    expect(plan({ indicator: shown(1), desired: null })).toMatchObject({ kind: 'leave' });
+    // Its own goal was typed three hours ago; the one on screen is under an hour old.
+    expect(plan({ record: record('set'), indicator: shown(0), desired: other })).toMatchObject({
+      kind: 'leave',
+      record: 'superseded',
+    });
+    expect(plan({ record: record('superseded'), indicator: shown(3) })).toMatchObject({ kind: 'leave' });
+  });
+
+  it('takes over once the goal set by hand is gone', () => {
+    expect(plan({ record: record('superseded') })).toEqual({ kind: 'set', goal, replaces: false });
+  });
+
+  it('replaces its own goal only when the line changed, and clears it when nothing is open', () => {
+    expect(plan({ record: record('set'), indicator: shown(3) })).toMatchObject({ kind: 'none' });
+    expect(plan({ record: record('set'), indicator: shown(3), desired: other })).toEqual({
+      kind: 'set',
+      goal: other,
+      replaces: true,
+    });
+    expect(plan({ record: record('set'), indicator: shown(3), desired: null })).toEqual({ kind: 'clear' });
+    expect(plan({ record: record('typed'), indicator: shown(3) })).toMatchObject({ kind: 'none', record: 'set' });
+  });
+
+  it('does not type the same goal again after it ended by itself, unless a new conversation removed it', () => {
+    expect(plan({ record: record('set') })).toMatchObject({ kind: 'none', record: 'ended' });
+    expect(plan({ record: record('ended') })).toMatchObject({ kind: 'none' });
+    expect(plan({ record: record('ended'), desired: other })).toEqual({ kind: 'set', goal: other, replaces: false });
+    expect(plan({ record: record('ended'), newConversationAt: NOW - HOUR })).toEqual({
+      kind: 'set',
+      goal,
+      replaces: false,
+    });
+    expect(plan({ record: record('cleared') })).toEqual({ kind: 'set', goal, replaces: false });
+  });
+
+  it('lets go of a typed goal it never saw once nothing is open', () => {
+    expect(plan({ record: record('typed'), desired: null })).toMatchObject({ kind: 'none', record: 'ended' });
+  });
+});
+
+describe('the rules reminder', () => {
+  it('finds the live rules room of the owner by name, only when it has something in it', () => {
+    expect(rulesRoom([room({ name: 'Rules' })], undefined)?.id).toBe('room-rules');
+    expect(rulesRoom([room({ archivedAt: NOW })], undefined)).toBeUndefined();
+    expect(rulesRoom([room({ owner: 'someone-else' })], undefined)).toBeUndefined();
+    expect(rulesRoom([room({ name: 'general' })], undefined)).toBeUndefined();
+    expect(rulesRoom([room({ messages: [] })], undefined)).toBeUndefined();
+    const system = room().messages[0];
+    expect(
+      rulesRoom([room({ messages: [{ ...system, from: { kind: 'system', name: 'Office' } }] })], undefined)
+    ).toBeUndefined();
+    expect(
+      rulesRoom([room({ messages: [{ ...system, deleted: { at: NOW, by: 'user' } }] })], undefined)
+    ).toBeUndefined();
+  });
+
+  it('names the agents’ own read command, with a limit only when the room holds more than it reads by default', () => {
+    expect(rulesReminderLine('compaction', room())).toBe(
+      'Reverie: your context was compacted. Reread the rules channel first with reverie agent chat read --room rules, then carry on.'
+    );
+    const many = room({ messages: Array.from({ length: 45 }, (_, n) => ({ ...room().messages[0], id: `m${n}` })) });
+    expect(rulesReminderLine('new-conversation', many)).toBe(
+      'Reverie: you are starting from a new context. Reread the rules channel first with reverie agent chat read --room rules --limit 45, then carry on.'
+    );
+  });
+});

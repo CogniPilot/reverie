@@ -1,0 +1,214 @@
+/**
+ * @fileoverview Pure rules for an employee's goal and for the rules-room reminder. No I/O.
+ *
+ * - `openAssignments` / `assignmentGoalText`: one goal line built from every open Board item an employee owns (`doing`
+ *   first, then by due time, then oldest first), each as its id and a short title, bounded in length.
+ * - `readGoalIndicator`: does the pane show Claude Code's `◎ /goal active (3h)` indicator, and how old is that goal?
+ * - `planAssignmentGoal`: set, replace, clear or leave the goal, given what the office set before and what the pane shows.
+ *   A goal the office did not set is never touched.
+ * - `rulesRoom` / `rulesReminderLine`: the one line that tells an agent with a new or shortened context to reread the
+ *   rules room, or nothing when there is no such room or it is empty.
+ *
+ * Claude Code's goal loop (code.claude.com/docs/en/goal): `/goal <condition>` sets a goal and starts a turn at once;
+ * typed while a goal is set, it replaces that goal. `/goal clear` removes it (`Goal cleared: …` or `No goal set`).
+ * The loop ends by itself when its condition is met or cannot be met, and `/clear` also removes it.
+ *
+ * Tests: `test/assignment-goal-policy.test.ts`.
+ *
+ * @module assignment-goal-policy
+ */
+import type { Issue } from './board-types.js';
+import type { ChatRoom } from './chatroom-store.js';
+import { redact } from './supervisor-escalation-policy.js';
+import { stripAnsi } from './utils/index.js';
+
+/** The longest goal line the office types. Claude takes 4,000 characters; a goal is read on every turn. */
+export const GOAL_TEXT_MAX = 600;
+/** The longest title of one item inside the goal line. */
+export const GOAL_TITLE_MAX = 80;
+/** How the office reads the full list when the line names only the first items. */
+export const GOAL_LIST_COMMAND = 'reverie board show --mine';
+/** How an agent closes an item: the goal's condition names it, so the loop knows what "met" is. */
+export const GOAL_CLOSE_COMMAND = 'reverie board issue move <id> done';
+/** The rules room, found by name, never by id. */
+export const RULES_ROOM_NAME = 'rules';
+/** The agents' own command to read a room; more than this many messages needs `--limit`. */
+const CHAT_READ_DEFAULT_LIMIT = 30;
+const CHAT_READ_MAX_LIMIT = 200;
+/** A visible goal younger than the office's own by more than this was set by someone else. */
+const OWN_GOAL_MARGIN_MS = 2 * 60_000;
+
+const OPEN_STATUSES = new Set<Issue['status']>(['todo', 'doing']);
+
+/** An employee's open Board items in the goal's order: in progress first, then by due time, then oldest first. */
+export function openAssignments(issues: readonly Issue[], employeeId: string): Issue[] {
+  return issues
+    .filter((issue) => issue.owner === employeeId && OPEN_STATUSES.has(issue.status))
+    .sort(
+      (a, b) =>
+        Number(b.status === 'doing') - Number(a.status === 'doing') ||
+        (a.end ?? Number.MAX_SAFE_INTEGER) - (b.end ?? Number.MAX_SAFE_INTEGER) ||
+        a.createdAt - b.createdAt ||
+        a.id.localeCompare(b.id)
+    );
+}
+
+/** One item as the goal names it: its id, a short title with no secrets, quotes or line breaks, and `doing` if so. */
+function goalItem(issue: Issue): string {
+  const title = redact(issue.title, GOAL_TITLE_MAX).replace(/["“”]/g, "'").replace(/\s+/g, ' ');
+  return `${issue.id} "${title}"${issue.status === 'doing' ? ' (doing)' : ''}`;
+}
+
+export interface AssignmentGoal {
+  /** The one line typed after `/goal `. */
+  readonly text: string;
+  /** The Board items it names, in order. */
+  readonly items: readonly string[];
+  /** All of the employee's open items, named or not. */
+  readonly total: number;
+}
+
+/**
+ * The goal for an employee's open items, or null when there are none. Items are added in order while the line stays
+ * within GOAL_TEXT_MAX; the rest are counted, with the command that lists them.
+ */
+export function assignmentGoalText(open: readonly Issue[]): AssignmentGoal | null {
+  if (open.length === 0) return null;
+  const head = `Each of your open Reverie Board assignments is finished and moved to done (${GOAL_CLOSE_COMMAND}):`;
+  const named: Issue[] = [];
+  const line = (count: number, items: readonly Issue[]) => {
+    const rest = open.length - count;
+    const more = rest > 0 ? `; and ${rest} more (${GOAL_LIST_COMMAND})` : '';
+    return `${head} ${items.map(goalItem).join('; ')}${more}.`;
+  };
+  for (const issue of open) {
+    if (named.length > 0 && line(named.length + 1, [...named, issue]).length > GOAL_TEXT_MAX) break;
+    named.push(issue);
+  }
+  let text = line(named.length, named);
+  // One item whose title alone is too long still fits: the line is cut, never dropped.
+  if (text.length > GOAL_TEXT_MAX) text = text.slice(0, GOAL_TEXT_MAX - 1) + '…';
+  return { text, items: named.map((issue) => issue.id), total: open.length };
+}
+
+/** What the pane shows of the provider's goal loop. */
+export type GoalIndicator =
+  | { readonly state: 'none' }
+  /** `maxAgeMs`: the most the shown elapsed time can mean (`(3h)` is under four hours); absent when none is shown. */
+  | { readonly state: 'set'; readonly maxAgeMs?: number };
+
+const UNIT_MS: Readonly<Record<string, number>> = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000 };
+/** Claude's indicator, right-aligned on its own row above the composer or among the footer items. */
+const INDICATOR = /◎\s*\/goal\s+(?:active|paused)\b(?:\s*\((\d+)\s*([smhd]))?/i;
+const INDICATOR_ROWS = 15;
+
+/** Read the goal indicator from the bottom of a pane; null when the pane could not be read. */
+export function readGoalIndicator(screen: string | null | undefined): GoalIndicator | null {
+  if (screen === null || screen === undefined) return null;
+  const rows = stripAnsi(screen).split('\n').slice(-INDICATOR_ROWS);
+  for (const row of rows.reverse()) {
+    const match = INDICATOR.exec(row);
+    if (!match) continue;
+    if (!match[1] || !match[2]) return { state: 'set' };
+    return { state: 'set', maxAgeMs: (Number(match[1]) + 1) * UNIT_MS[match[2].toLowerCase()] };
+  }
+  return { state: 'none' };
+}
+
+/** What the office remembers about the goal it set for one employee. */
+export interface AssignmentGoalRecord {
+  /** The goal line the office typed. */
+  readonly text: string;
+  /** The Board items it named. */
+  readonly items: readonly string[];
+  /**
+   * typed: typed, not yet seen on screen. set: seen. ended: it went away by itself (met, impossible, or cleared by
+   * someone). superseded: a goal the office did not set took its place. cleared: the office cleared it.
+   */
+  readonly state: 'typed' | 'set' | 'ended' | 'superseded' | 'cleared';
+  /** When the office typed it (or, for cleared, cleared it). */
+  readonly at: number;
+}
+
+export type GoalPlan =
+  | { readonly kind: 'none'; readonly why: string; readonly record?: AssignmentGoalRecord['state'] }
+  | { readonly kind: 'set'; readonly goal: AssignmentGoal; readonly replaces: boolean }
+  | { readonly kind: 'clear' }
+  | { readonly kind: 'leave'; readonly why: string; readonly record?: AssignmentGoalRecord['state'] };
+
+export interface GoalPlanInput {
+  readonly desired: AssignmentGoal | null;
+  readonly record: AssignmentGoalRecord | undefined;
+  readonly indicator: GoalIndicator;
+  readonly now: number;
+  /** When the agent last started a new conversation (fresh launch, `/clear`), which removes any goal; 0 when never. */
+  readonly newConversationAt: number;
+}
+
+/** Is the goal on screen the one the office set? Only a goal it typed and has not seen replaced. */
+function officeOwns(input: GoalPlanInput): boolean {
+  const { record, indicator, now } = input;
+  if (!record || (record.state !== 'typed' && record.state !== 'set') || indicator.state !== 'set') return false;
+  // A goal that has run for less time than the office's has been set since, by someone else.
+  return indicator.maxAgeMs === undefined || indicator.maxAgeMs >= now - record.at - OWN_GOAL_MARGIN_MS;
+}
+
+/**
+ * The next step for one employee's goal. The office sets the goal to all of the employee's open items; replaces it only
+ * when that line changed; clears it when nothing is open; and never touches a goal it did not set. A goal of its own
+ * that went away by itself is not typed again with the same text, unless the agent has started a new conversation since.
+ */
+export function planAssignmentGoal(input: GoalPlanInput): GoalPlan {
+  const { desired, record, indicator } = input;
+  const live = record && (record.state === 'typed' || record.state === 'set');
+  if (indicator.state === 'set') {
+    if (!officeOwns(input))
+      return {
+        kind: 'leave',
+        why: 'a goal the office did not set is active',
+        ...(live ? { record: 'superseded' } : {}),
+      };
+    if (!desired) return { kind: 'clear' };
+    if (desired.text !== record!.text) return { kind: 'set', goal: desired, replaces: true };
+    return { kind: 'none', why: 'the goal is current', ...(record!.state === 'typed' ? { record: 'set' } : {}) };
+  }
+  // No goal on screen. One the office saw before has ended: met, found impossible, cleared by someone, or by /clear.
+  const state = record?.state === 'set' ? 'ended' : record?.state;
+  // A typed goal never seen is let go once nothing is open, so a later goal set by hand is never taken for it.
+  const ended = record?.state === 'set' || (record?.state === 'typed' && !desired) ? { record: 'ended' as const } : {};
+  if (!desired) return { kind: 'none', why: 'no open assignments', ...ended };
+  if (state === 'ended' && record!.text === desired.text && input.newConversationAt <= record!.at)
+    return {
+      kind: 'none',
+      why: 'the same goal ended by itself; it is set again once the assignments change',
+      ...ended,
+    };
+  return { kind: 'set', goal: desired, replaces: false };
+}
+
+/** The room named `rules` of this owner, when it is live and has something in it; undefined otherwise. */
+export function rulesRoom(rooms: readonly ChatRoom[], owner: string | undefined): ChatRoom | undefined {
+  return rooms.find(
+    (room) =>
+      room.kind !== 'dm' &&
+      !room.archivedAt &&
+      room.owner === owner &&
+      room.name.trim().toLowerCase() === RULES_ROOM_NAME &&
+      ruleMessages(room) > 0
+  );
+}
+
+function ruleMessages(room: ChatRoom): number {
+  return room.messages.filter((message) => !message.deleted && message.from.kind !== 'system').length;
+}
+
+/** Why the agent's context is new, as the reminder says it. */
+export type ContextResetCause = 'compaction' | 'new-conversation' | 'session-start';
+
+/** The one line typed into the pane: reread the rules room with the agents' own command, then carry on. */
+export function rulesReminderLine(cause: ContextResetCause, room: ChatRoom): string {
+  const count = ruleMessages(room);
+  const limit = count > CHAT_READ_DEFAULT_LIMIT ? ` --limit ${Math.min(count, CHAT_READ_MAX_LIMIT)}` : '';
+  const what = cause === 'compaction' ? 'your context was compacted' : 'you are starting from a new context';
+  return `Reverie: ${what}. Reread the rules channel first with reverie agent chat read --room ${RULES_ROOM_NAME}${limit}, then carry on.`;
+}

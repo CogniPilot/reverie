@@ -23,6 +23,7 @@ import { humanTransportContinuation } from '../middleware/auth.js';
 import { ownerAvatarKey, ownerAvatarUrl } from '../../owner-avatar.js';
 import { EmployeeVoiceSchema } from '../../employee-voice.js';
 import type { CompanyWakeReport } from '../../company-wake.js';
+import type { AssignmentGoalView } from '../../assignment-goal-service.js';
 import { effectiveBoardPermissions } from '../../board-permissions.js';
 import { effectiveCoreBeliefs, type CompanyEmployee, type CompanySettingsPatch } from '../../company-types.js';
 
@@ -90,6 +91,8 @@ export function registerCompanyRoutes(
     employeeSupervisor?: (owner: string | undefined) => readonly SupervisorReport[];
     /** The office's open escalation of one employee, or its last one within a day. DATA only. */
     employeeEscalation?: (employeeId: string) => EscalationView | undefined;
+    /** The goal the office set for one employee from their open Board assignments (assignment-goal-service.ts). DATA only. */
+    assignmentGoal?: (employeeId: string) => AssignmentGoalView | undefined;
     /** The plan fallback's latest reading of each employee of one owner it is concerned with. DATA only. */
     planFallback?: (owner: string | undefined) => readonly PlanFallbackReport[];
     /** Something the office model's demand is made of changed (local-model-demand.ts). */
@@ -233,6 +236,8 @@ export function registerCompanyRoutes(
     // What the plan fallback found of the employee's plan and did about it (plan-fallback.ts).
     const fallback = new Map((authority.planFallback?.(ownerFor(req)) ?? []).map((row) => [row.employeeId, row]));
     const withSupervisor = <T extends { id: string; sessionId: string; sessionGeneration: number }>(employee: T) => {
+      const assignmentGoal = authority.assignmentGoal?.(employee.id);
+      if (assignmentGoal && (assignmentGoal.state !== 'none' || assignmentGoal.waiting)) employee = { ...employee, assignmentGoal };
       const plan = fallback.get(employee.id);
       if (plan) {
         const { employeeId: _employee, ...planFallback } = plan;

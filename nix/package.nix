@@ -125,6 +125,7 @@ let
         test/docker-first-laptop.test.ts test/docker-first-laptop-hire.test.ts \
         test/employee-disk-budget.test.ts test/employee-disk-budget-service.test.ts \
         test/employee-model-policy.test.ts test/employee-model-service.test.ts test/routes/employee-model-routes.test.ts \
+        test/assignment-goal-policy.test.ts test/assignment-goal-service.test.ts \
         test/pane-turn-outcome.test.ts test/chatroom-delivery-wake-backoff.test.ts test/init-wave.test.ts \
         test/chat-rooms-stale.test.ts test/client-churn.test.ts \
         test/docker-employee-continuation.test.ts \

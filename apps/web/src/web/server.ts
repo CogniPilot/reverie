@@ -52,6 +52,8 @@ import { EmployeeDiskBudgetService, caseFolderMeasurer } from '../employee-disk-
 import { registerEmployeeDiskBudgetRoutes } from './routes/employee-disk-budget-routes.js';
 import { EmployeeModelService } from '../employee-model-service.js';
 import { EmployeeModelStore } from '../employee-model-store.js';
+import { AssignmentGoalService } from '../assignment-goal-service.js';
+import { AssignmentGoalStore } from '../assignment-goal-store.js';
 import { modelEmployee, registerEmployeeModelRoutes } from './routes/employee-model-routes.js';
 import { type SleepingEndpoint } from './routes/custom-model-routes.js';
 import { servedByOfficeModel } from '../docker-employee-local-model.js';
@@ -558,6 +560,8 @@ export class WebServer extends EventEmitter {
   private employeeSupervisor?: EmployeeSupervisor;
   /** The supervisor's last rung: another agent asked to fix what its fixed rules did not. */
   private supervisorEscalations?: SupervisorEscalations;
+  /** Each employee's goal set from their open Board assignments, and the rules-room reminder. */
+  private assignmentGoals?: AssignmentGoalService;
   /** The office model server loaded on demand (local-model-on-demand.ts), when this office manages one. */
   private localModel?: LocalModelOnDemand;
   /** The office model is unloaded: the periodic endpoint sweeps must not load it for nothing. */
@@ -2097,6 +2101,7 @@ export class WebServer extends EventEmitter {
         boxedViewRestorations: () => this.dockerEmployeeRuntime?.restorationReports ?? [],
         employeeSupervisor: (owner) => this.employeeSupervisor?.reports(owner) ?? [],
         employeeEscalation: (id) => this.supervisorEscalations?.forEmployee(id),
+        assignmentGoal: (id) => this.assignmentGoals?.status(id),
         planFallback: (owner) => this.planFallback?.reports(owner) ?? [],
         demandChanged: () => this.localModel?.nudge(),
         serviceRebind: (req) => !isMultiUserMode() && serviceVerifier({ service: ownerAuth, ctx }, 'watcher')(req),
@@ -2194,6 +2199,26 @@ export class WebServer extends EventEmitter {
     this.boardStore = boardStore;
     // Room views show each member's 'doing' cards: a saved Board write re-announces the rooms whose cards moved.
     boardStore.onChange(() => this.chatroomService.noteBoardChanged());
+    // Each employee's own goal loop follows their open Board items, and an agent with a new or shortened context is told
+    // to reread the rules room; both typed only at an idle empty composer (assignment-goal-service.ts).
+    const assignmentGoals = new AssignmentGoalService({
+      store: new AssignmentGoalStore(dataPath('assignment-goals.json')),
+      employees: () => this.companyService.registeredEmployees().map(modelEmployee),
+      session: (id) => this.sessions.get(id),
+      issues: () => boardStore.committed().issues,
+      rooms: () => this.chatroomService.rooms(),
+      settings: (owner) => this.companyService.settings(owner),
+      takesGoal: (mode) => getCli(mode)?.capabilities.nativeGoal === 'claude-slash-goal',
+      takesTypedLine: (mode) => {
+        const capabilities = getCli(mode)?.capabilities;
+        return !!capabilities?.workDetect?.promptGlyph && capabilities.chatDelivery !== 'poll';
+      },
+      glyph: (mode) => getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '❯',
+      audit: (entry) => this.chatroomService.auditEntry({ ...entry }),
+    });
+    this.assignmentGoals = assignmentGoals;
+    assignmentGoals.start();
+    this.app.addHook('onClose', async () => assignmentGoals.stop());
     registerBoardRoutes(this.app, ctx, {
       verifiedOwner,
       store: boardStore,

@@ -242,6 +242,9 @@ const CLAUDE: CliEntry = {
     accountReplacementProfile: 'anthropic-account-v1',
     startupAccountProfile: 'anthropic-local-account-v1',
     rebootRestore: 'native-required',
+    // `/goal <condition>` sets, replaces and starts a goal loop, `/goal clear` ends it, and `◎ /goal active (3h)` shows
+    // above the composer while one is set (code.claude.com/docs/en/goal, since 2.1.139).
+    nativeGoal: 'claude-slash-goal',
     // Claude indents its transcript body two columns and puts its own ●/✻/❯ markers
     // in them, so a copy can drop two and paste flush. Claude and codex are the only
     // entries that declare this, because theirs are the only gutters that have been measured.
