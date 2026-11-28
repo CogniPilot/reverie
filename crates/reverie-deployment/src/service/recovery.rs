@@ -18,16 +18,19 @@ use super::*;
 pub(super) const ENGINE_RESTART_BOUND: Duration = Duration::from_secs(300);
 
 impl DeploymentService {
-    /// The operation with the Engine's recreated default bridge in place of
-    /// the frozen one, in memory only.
+    /// The operation as a return to the original office checks it, in memory
+    /// only: without the worker bridges the office has left since the
+    /// preview, and with the Engine's recreated default bridge in place of the
+    /// frozen one.
     pub(super) fn recovery_operation(&self, operation: &Operation) -> Result<Operation> {
         let mut recovered = Operation::open(&self.installation.state, &operation.plan.operation)?;
-        let recreated = match &recovered.plan.network_topology {
-            Some(topology) => topology.after_engine_restart(&self.engine)?,
-            None => None,
-        };
-        if recreated.is_some() {
-            recovered.plan.network_topology = recreated;
+        if let Some(frozen) = &recovered.plan.network_topology {
+            let source = self
+                .engine
+                .container(model::string(&recovered.plan.source, "Id")?)?;
+            let kept = frozen.without_departed_workers(&source)?;
+            let recreated = kept.after_engine_restart(&self.engine)?;
+            recovered.plan.network_topology = Some(recreated.unwrap_or(kept));
         }
         Ok(recovered)
     }
@@ -58,7 +61,7 @@ impl DeploymentService {
         frozen.require_current(&self.engine)?;
         if joined {
             let observed = crate::networks::Topology::capture(current, &self.engine)?;
-            frozen.require_claim_successor(&observed, current, &self.engine)?;
+            frozen.require_return_successor(&observed, current, &self.engine)?;
         }
         Ok(())
     }

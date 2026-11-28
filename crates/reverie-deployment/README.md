@@ -280,9 +280,17 @@ of the following twice, before and after it journals its one attempt:
   inode, owner and mode (a bound file the office writes may have another size
   and times; the Engine socket may have been created again, see below);
 - every user-defined network of the preview is unchanged (the default bridge
-  may have been recreated, see below); a worker bridge that the running office
-  has joined since, as it does when an employee enters, is accepted only when
-  it passes the checks a ready handover applies to it (`networks/worker.rs`);
+  may have been recreated, see below), except that an employee's bridge the
+  office has left since, as when a laptop is removed, is accepted as gone; an
+  employee's bridge is known by its `reverie-boxed-api-` name, its employee
+  label and the office's alias on it. A bridge the running office has joined
+  since, as it does when an employee enters, is accepted only when it passes
+  the checks a ready handover applies to it (`networks/worker.rs`) or, when
+  its laptop is stopped and the office is its only member, carries an
+  employee's bridge name, the employee label as its only label and the
+  office's alias. Every other network must match exactly. An office may be on
+  up to 64 networks; the bound only keeps each check to a fixed number of
+  Engine reads;
 - for an office that requests its GPU itself, the newer office's model
   container is absent or stopped.
 

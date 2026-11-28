@@ -371,3 +371,112 @@ fn an_office_that_joined_an_employee_bridge_since_the_preview_is_still_recorded(
         },
     );
 }
+
+const EMPLOYEE: &str = "12345678-1111-4111-8111-111111111111";
+/// An employee's bridge the office was on at preview, with the laptop stopped.
+fn worker_bridge(f: &Fixture, name: &str, id: &str) {
+    f.port.set(
+        format!("/networks/{id}"),
+        json!({"Id":id,"Name":name,"Driver":"bridge","Scope":"local","Ingress":false,
+            "ConfigOnly":false,"Labels":{"reverie.boxed.employee":EMPLOYEE},
+            "Containers":{source_id():{"Name":"fixture"}}}),
+    );
+}
+/// An update whose preview saw the office on an employee's bridge as well,
+/// stuck at its stop and holding the claim.
+fn stuck_with_worker_bridge(f: &Fixture) -> Operation {
+    use crate::service::rollback::network_tests::fixture::{candidate, planned};
+    let (name, id) = (
+        "reverie-boxed-api-12345678111141118111111111111111",
+        "6".repeat(64),
+    );
+    worker_bridge(f, name, &id);
+    let mut previewed = f.source.clone();
+    previewed["NetworkSettings"]["Networks"][name] = json!({"NetworkID":id,"Aliases":["fixture"]});
+    let topology = crate::networks::Topology::capture(&previewed, &f.service.engine).unwrap();
+    let operation = planned(&f.service, &previewed, topology, None, "e".repeat(32));
+    operation
+        .record("candidate", &json!({"id":candidate_id()}))
+        .unwrap();
+    operation
+        .record(
+            "prepared",
+            &json!({"candidateId":candidate_id(),"validated":true}),
+        )
+        .unwrap();
+    observe(f, &candidate_id(), candidate(&operation));
+    fs::write(
+        f.service
+            .installation
+            .state
+            .join("console-deployment-active.json"),
+        serde_json::to_vec(&json!({"operation":operation.plan.operation})).unwrap(),
+    )
+    .unwrap();
+    operation.attempt("stop-attempt").unwrap();
+    operation
+}
+
+#[test]
+fn an_office_that_left_an_employee_bridge_since_the_preview_is_still_recorded() {
+    namespace(
+        "an_office_that_left_an_employee_bridge_since_the_preview_is_still_recorded",
+        || {
+            let f = Fixture::engine_bind();
+            let operation = stuck_with_worker_bridge(&f);
+            f.port.restart_engine(&bridge());
+            // The laptop was removed, and its bridge with it.
+            f.port.statuses(
+                &format!("/networks/{}", "6".repeat(64)),
+                vec![(404, json!({"message":"network not found"}))],
+            );
+            let current = started_by_hand(&f);
+            observe(&f, &source_id(), current.clone());
+            f.ready_source();
+            let mut without_api = current.clone();
+            without_api["NetworkSettings"]["Networks"]
+                .as_object_mut()
+                .unwrap()
+                .remove("api");
+            observe(&f, &source_id(), without_api);
+            f.port.clear();
+            // Any other network the office left still refuses.
+            let refused = f.service.rollback(&operation.plan.operation).err().unwrap();
+            assert_eq!(refused.code(), "DEPLOYMENT_NETWORK_CHANGED");
+            assert!(!operation.exists("rollback-attempt"));
+            observe(&f, &source_id(), current.clone());
+            let status = f.service.rollback(&operation.plan.operation).unwrap();
+            assert_eq!(status.stage, "RESTORED");
+            assert!(f.port.posts().is_empty());
+            let topology = crate::networks::Topology::capture(&current, &f.service.engine).unwrap();
+            assert_eq!(
+                operation
+                    .claim_terminal(&current, Some(&topology), &f.service.engine)
+                    .unwrap(),
+                "RESTORED"
+            );
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn an_employee_bridge_joined_while_its_laptop_is_stopped_is_accepted() {
+    namespace(
+        "an_employee_bridge_joined_while_its_laptop_is_stopped_is_accepted",
+        || {
+            let f = Fixture::engine_bind();
+            stuck(&f);
+            // Not the bridge of a hire in progress: its laptop exists and is stopped.
+            let (name, id) = ("reverie-boxed-api-12345678-bootstrap", "7".repeat(64));
+            worker_bridge(&f, name, &id);
+            let mut current = started_by_hand(&f);
+            current["NetworkSettings"]["Networks"][name] =
+                json!({"NetworkID":id,"Aliases":["fixture"]});
+            observe(&f, &source_id(), current);
+            assert_eq!(rollback(&f).unwrap().stage, "RESTORED");
+            assert!(f.port.posts().is_empty());
+            f.close_adoption();
+        },
+    );
+}

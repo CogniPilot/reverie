@@ -219,9 +219,11 @@ fn missing_candidate_final_source_bookend_refuses_late_epoch_drift() {
                     "Pid" => changed["State"][field] = json!(1),
                     _ => changed[field] = json!("/foreign"),
                 }
+                // The first read is the return view's: which networks the office still has.
                 fixture.port.set_sequence(
                     format!("/containers/{}/json", "a".repeat(64)),
                     vec![
+                        fixture.source.clone(),
                         fixture.source.clone(),
                         fixture.source.clone(),
                         fixture.source.clone(),
@@ -412,13 +414,13 @@ fn restored_status_is_unconfirmed_at_endpoint_drift_before_health_reads() {
                 failure.diagnostic["error"]["code"],
                 "DEPLOYMENT_NETWORK_CHANGED"
             );
-            // The default bridge is read first: the Engine may have recreated it.
+            // The return view reads the office's networks and the default bridge
+            // first: the office may have left a worker bridge, and the Engine may
+            // have recreated the default bridge.
+            let source = format!("GET /containers/{}/json", "a".repeat(64));
             assert_eq!(
                 fixture.port.calls(),
-                vec![
-                    "GET /networks/bridge".to_owned(),
-                    format!("GET /containers/{}/json", "a".repeat(64))
-                ]
+                vec![source.clone(), "GET /networks/bridge".to_owned(), source]
             );
             fixture.close();
         },

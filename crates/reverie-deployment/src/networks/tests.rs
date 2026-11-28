@@ -117,7 +117,7 @@ fn ready_claim_handover_accepts_only_recreation_of_the_default_bridge() {
     facts[0]["Id"] = new_bridge;
     facts[0]["Created"] = json!("second");
     let current = Topology::observed(&source, facts.clone()).unwrap();
-    assert!(previous.claim_additions(&current).unwrap().is_empty());
+    assert!(previous.claim_additions(&current, None).unwrap().is_empty());
     assert!(previous.require_container(&source).is_err());
     current.require_container(&source).unwrap();
 
@@ -135,7 +135,7 @@ fn ready_claim_handover_accepts_only_recreation_of_the_default_bridge() {
                 value;
         }
         let changed = Topology::observed(&changed_source, changed_facts).unwrap();
-        assert!(previous.claim_additions(&changed).is_err(), "{field}");
+        assert!(previous.claim_additions(&changed, None).is_err(), "{field}");
     }
 }
 
@@ -262,4 +262,20 @@ fn fresh_network_observation_rejects_id_aba_and_configuration_drift_but_allows_m
         };
         assert!(topology.require_observations(changed).is_err(), "{field}");
     }
+}
+
+#[test]
+fn an_office_on_more_than_sixteen_networks_is_observed() {
+    let (mut source, mut facts) = fixture();
+    for index in 8..=40 {
+        let key = format!("reverie-boxed-api-{index}");
+        let id = format!("{:0>64}", format!("{index:x}"));
+        source["NetworkSettings"]["Networks"][&key] = json!({"NetworkID":id,"Aliases":["reverie"],"IPAMConfig":{},"Links":null,"DriverOpts":null,"GwPriority":0});
+        facts.push(json!({"Id":id,"Name":key,"Driver":"bridge","Scope":"local",
+            "Ingress":false,"ConfigOnly":false,"Internal":true,"Options":{},"IPAM":{}}));
+    }
+    let topology = Topology::observed(&source, facts.clone()).unwrap();
+    topology.validate().unwrap();
+    topology.require_container(&source).unwrap();
+    topology.require_observations(facts).unwrap();
 }

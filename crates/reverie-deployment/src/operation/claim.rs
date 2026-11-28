@@ -108,14 +108,13 @@ impl Operation {
             (Some(previous), Some(current_topology)) => {
                 self.plan.source_matches_topology(current, None)?;
                 current_topology.require_container(current)?;
-                previous.require_claim_successor(current_topology, current, engine)?;
+                previous.require_return_successor(current_topology, current, engine)?;
             }
             (Some(previous), None) => {
-                let recreated = previous.after_engine_restart(engine)?;
-                self.plan.source_matches_topology(
-                    current,
-                    Some(recreated.as_ref().unwrap_or(previous)),
-                )?;
+                let kept = previous.without_departed_workers(current)?;
+                let recreated = kept.after_engine_restart(engine)?;
+                self.plan
+                    .source_matches_topology(current, Some(recreated.as_ref().unwrap_or(&kept)))?;
             }
             (None, _) => self.plan.source_matches(current)?,
         }
