@@ -256,24 +256,7 @@ impl Fixture {
             fs::create_dir_all(root.join("data/console")).unwrap();
         }
         if live_accounts {
-            fs::create_dir_all(root.join("data/console/accounts/profile")).unwrap();
-            fs::remove_file(root.join("data/disjoint-source")).unwrap();
-            fs::create_dir(root.join("data/disjoint-source")).unwrap();
-            source["Mounts"][0]["Destination"] = json!("/instances/default");
-            source["Mounts"][0]["RW"] = json!(true);
-            source["HostConfig"]["Binds"] = json!(["/tmp/deployment/data:/instances/default:rw"]);
-            source["State"]["Running"] = json!(true);
-            source["State"]["Status"] = json!("running");
-            source["State"]["Pid"] = json!(std::process::id());
-            let worker = worker();
-            port.set(
-                format!("/containers/{}/json", "d".repeat(64)),
-                worker.clone(),
-            );
-            port.set("/containers/json".into(), json!([
-                {"Id":"a".repeat(64),"State":"running","ImageID":source["Image"],"Mounts":source["Mounts"]},
-                {"Id":"d".repeat(64),"State":"running","ImageID":worker["Image"],"Mounts":worker["Mounts"]}
-            ]));
+            live_accounts_source(root, &port, &mut source);
         }
         for (name, id) in [("bridge", "1".repeat(64)), ("api", "2".repeat(64))] {
             port.set(
@@ -301,22 +284,7 @@ impl Fixture {
             &json!({"operation":operation.plan.operation}),
         )
         .unwrap();
-        port.set(
-            format!("/containers/{}/json", "a".repeat(64)),
-            source.clone(),
-        );
-        port.set(
-            format!("/containers/{}/json", "b".repeat(64)),
-            candidate(&operation),
-        );
-        // The candidate image predates the data check, so updates proceed as they did before it.
-        port.set(
-            format!(
-                "/images/{}/json",
-                operation.plan.body["Image"].as_str().unwrap()
-            ),
-            image('f'),
-        );
+        serve_source_and_candidate(&port, &source, &operation);
         if adopting {
             configure_adoption(&port, &health, &operation, &mut source);
         }
@@ -361,6 +329,46 @@ impl Fixture {
     pub(in crate::service) fn refuse_health(&self) {
         self.health.refuse();
     }
+}
+/// A source that writes live account data, beside a running worker that mounts it too.
+fn live_accounts_source(root: &Path, port: &Port, source: &mut Value) {
+    fs::create_dir_all(root.join("data/console/accounts/profile")).unwrap();
+    fs::remove_file(root.join("data/disjoint-source")).unwrap();
+    fs::create_dir(root.join("data/disjoint-source")).unwrap();
+    source["Mounts"][0]["Destination"] = json!("/instances/default");
+    source["Mounts"][0]["RW"] = json!(true);
+    source["HostConfig"]["Binds"] = json!(["/tmp/deployment/data:/instances/default:rw"]);
+    source["State"]["Running"] = json!(true);
+    source["State"]["Status"] = json!("running");
+    source["State"]["Pid"] = json!(std::process::id());
+    let worker = worker();
+    port.set(
+        format!("/containers/{}/json", "d".repeat(64)),
+        worker.clone(),
+    );
+    port.set("/containers/json".into(), json!([
+        {"Id":"a".repeat(64),"State":"running","ImageID":source["Image"],"Mounts":source["Mounts"]},
+        {"Id":"d".repeat(64),"State":"running","ImageID":worker["Image"],"Mounts":worker["Mounts"]}
+    ]));
+}
+/// The source, the candidate and the candidate's image as the Engine reports them.
+fn serve_source_and_candidate(port: &Port, source: &Value, operation: &Operation) {
+    port.set(
+        format!("/containers/{}/json", "a".repeat(64)),
+        source.clone(),
+    );
+    port.set(
+        format!("/containers/{}/json", "b".repeat(64)),
+        candidate(operation),
+    );
+    // The candidate image predates the data check, so updates proceed as they did before it.
+    port.set(
+        format!(
+            "/images/{}/json",
+            operation.plan.body["Image"].as_str().unwrap()
+        ),
+        image('f'),
+    );
 }
 fn configure_adoption(
     port: &Port,
