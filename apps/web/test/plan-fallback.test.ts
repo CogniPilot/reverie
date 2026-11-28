@@ -1138,3 +1138,23 @@ describe('plan fallback: a plan at its usage limit, over hours', () => {
     expect(fallback.escalationReports(undefined)[0]).toMatchObject({ condition: 'unknown', since: START + MIN });
   });
 });
+
+describe('plan fallback: ahead of a limit, those moved off a plan at its limit count too', () => {
+  it('counts an employee the office moved to the target off a limit as one more share there', async () => {
+    const limit = reading('max-c', { fiveHour: 0, weekly: 100, weeklyResetAt: START + 86 * HOUR });
+    // One share (0.3 an hour for 60 hours) takes max-b from 60 % to 78 %; two would take it to 96 %.
+    const from = reading('max-a', { fiveHour: 0, weekly: 70, weeklyPerHour: 0.9, weeklyResetAt: START + 60 * HOUR });
+    const to = reading('max-b', { fiveHour: 0, weekly: 60, weeklyPerHour: 0, weeklyResetAt: START + 60 * HOUR });
+    const w = world(
+      [employee('ada', 'max-a'), employee('burt', 'max-a'), employee('cleo', 'max-a'), employee('dora', 'max-c')],
+      [from, to, limit]
+    );
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(w.begun.map((row) => [row.input.employeeId, row.input.toAccount])).toEqual([['dora', 'max-b']]);
+    finish(w);
+    await look(w, fallback);
+    await look(w, fallback, 5);
+    expect(w.begun).toHaveLength(1);
+  });
+});

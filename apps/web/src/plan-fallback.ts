@@ -688,20 +688,19 @@ export class PlanFallback {
     now: number
   ): string | undefined {
     if (target.provider !== from.provider) return 'another provider: a move ahead of a limit keeps the conversation';
-    // Those moved there ahead of a limit lately are not in its rate yet: each counts with the same share.
+    // Those the office moved there lately are not in its rate yet: each counts with the same share.
     const times = 1 + this.#arrivedAt(target.id, now);
     const share = { weekly: spread.share.weekly * times, fiveHour: spread.share.fiveHour * times };
     return fitRefusal(target, share, now, this.policy, this.forecastPolicy);
   }
 
-  /** Employees moved to this plan ahead of a limit within `settleMs`, or on their way. */
+  /** Employees the office moved to this plan within `settleMs`, for any reason, or on their way there. */
   #arrivedAt(accountId: string, now: number): number {
     const flight = this.#state.inFlight;
     const placed = Object.values(this.#state.placements).filter(
-      (row) =>
-        row.movedTo === accountId && row.movedFrom !== undefined && now - row.movedAt < this.forecastPolicy.settleMs
+      (row) => row.movedTo === accountId && now - row.movedAt < this.forecastPolicy.settleMs
     ).length;
-    return placed + (flight?.kind === 'rebalance' && flight.toAccount === accountId ? 1 : 0);
+    return placed + (flight && flight.kind !== 'back' && flight.toAccount === accountId ? 1 : 0);
   }
 
   #spreadRefusal(from: NonNullable<FallbackEmployee['plan']>, target: FallbackPlan, now: number): string | undefined {

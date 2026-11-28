@@ -1959,8 +1959,8 @@ fallback above, between turns:
 
 - only to a plan of the same provider, so the conversation continues;
 - only to a plan that keeps room with them: at its own rate plus their share
-  (times the employees sent there within six hours, whose use its rate does not
-  show yet), the week stays under 90 % and the five-hour window under 80 %
+  (times every employee the office moved there within six hours, for any
+  reason, whose use its rate does not show yet), the week stays under 90 % and the five-hour window under 80 %
   until their resets. A share is in points of the plan it leaves; plans of one
   provider and tier are alike, and the margin covers a target somewhat smaller
   than the plan it leaves;
