@@ -1,3 +1,4 @@
+import { guardedCallback } from './utils/guarded-callback.js';
 import { DockerPlanLocalClient } from './docker-plan-local-client.js';
 import { dockerProviderHookPolicy } from './docker-employee-provider-hooks.js';
 import type { DockerEmployeeProviderRecipe } from './docker-employee-provider-recipe.js';
@@ -5488,9 +5489,7 @@ export class Session extends EventEmitter {
 
   private _ensurePaneDialogScan(): void {
     if (this._paneDialogScanTimer || this._isStopped) return;
-    this._paneDialogScanTimer = setInterval(() => {
-      this._refreshPaneDialog(true);
-    }, PANE_DIALOG_SCAN_MS);
+    this._paneDialogScanTimer = setInterval(guardedCallback('pane dialog scan', () => this._refreshPaneDialog(true)), PANE_DIALOG_SCAN_MS);
     this._paneDialogScanTimer.unref?.();
   }
 

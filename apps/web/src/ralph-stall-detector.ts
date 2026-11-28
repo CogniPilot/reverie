@@ -9,6 +9,7 @@
  * @module ralph-stall-detector
  */
 
+import { guardedCallback } from './utils/guarded-callback.js';
 import { EventEmitter } from 'node:events';
 import { CLEANUP_CHECK_INTERVAL_MS } from './config/server-timing.js';
 
@@ -56,9 +57,10 @@ export class RalphStallDetector extends EventEmitter {
     this._iterationStallWarned = false;
 
     // Check every minute
-    this._iterationStallTimer = setInterval(() => {
-      this.checkIterationStall();
-    }, CLEANUP_CHECK_INTERVAL_MS);
+    this._iterationStallTimer = setInterval(
+      guardedCallback('iteration stall check', () => this.checkIterationStall()),
+      CLEANUP_CHECK_INTERVAL_MS
+    );
   }
 
   /**

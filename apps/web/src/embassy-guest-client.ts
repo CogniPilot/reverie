@@ -1,3 +1,4 @@
+import { guardedCallback } from './utils/guarded-callback.js';
 import fs from 'node:fs/promises';
 import https from 'node:https';
 import net from 'node:net';
@@ -422,7 +423,7 @@ export class EmbassyGuestClient {
   }
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => void this.tick(), this.deps.pollMs ?? EMBASSY_GUEST_POLL_MS);
+    this.timer = setInterval(guardedCallback('embassy guest poll', () => this.tick()), this.deps.pollMs ?? EMBASSY_GUEST_POLL_MS);
     this.timer.unref?.();
   }
   async stop(): Promise<void> {

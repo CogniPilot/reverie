@@ -10,6 +10,7 @@
 
 import { v4 as uuidv4 } from 'uuid';
 import type { Disposable, CleanupRegistration, CleanupResourceType } from '../types.js';
+import { guardedCallback } from './guarded-callback.js';
 
 /**
  * Options for setTimeout/setInterval with automatic cleanup.
@@ -115,20 +116,23 @@ export class CleanupManager implements Disposable {
    * @param options - Optional configuration
    * @returns Timer ID for manual clearing if needed
    */
-  setTimeout(callback: () => void, delay: number, options?: TimerOptions): string {
+  setTimeout(callback: () => unknown, delay: number, options?: TimerOptions): string {
     const id = uuidv4();
+    const description = options?.description || `setTimeout(${delay}ms)`;
+    // What the callback throws or rejects with is logged under its description and goes no further.
+    const run = guardedCallback(description, callback);
     const timeoutId = setTimeout(() => {
       // Remove registration when timer fires naturally
       this.registrations.delete(id);
       // Don't execute if already stopped
       if (this._isDisposed) return;
-      callback();
+      run();
     }, delay);
 
     this.register({
       id,
       type: 'timer',
-      description: options?.description || `setTimeout(${delay}ms)`,
+      description,
       cleanup: () => clearTimeout(timeoutId),
       registeredAt: Date.now(),
     });
@@ -144,18 +148,21 @@ export class CleanupManager implements Disposable {
    * @param options - Optional configuration
    * @returns Interval ID for manual clearing if needed
    */
-  setInterval(callback: () => void, delay: number, options?: TimerOptions): string {
+  setInterval(callback: () => unknown, delay: number, options?: TimerOptions): string {
     const id = uuidv4();
+    const description = options?.description || `setInterval(${delay}ms)`;
+    // One failed firing is logged under the interval's description; the interval keeps firing.
+    const run = guardedCallback(description, callback);
     const intervalId = setInterval(() => {
       // Don't execute if stopped
       if (this._isDisposed) return;
-      callback();
+      run();
     }, delay);
 
     this.register({
       id,
       type: 'interval',
-      description: options?.description || `setInterval(${delay}ms)`,
+      description,
       cleanup: () => clearInterval(intervalId),
       registeredAt: Date.now(),
     });

@@ -1,3 +1,4 @@
+import { guardedCallback } from '../utils/guarded-callback.js';
 import { dockerWorkerIdentityOf, dockerWorkerIdentityPresented } from '../docker-worker-identity.js';
 import { LIMITED_ROUTES, limitedAsset } from './limited-access.js';
 import { isEmbassyProtocolRoute } from '../embassy-public-routes.js';
@@ -486,7 +487,10 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
   deps.service.policy();
 
   // Long-lived owner connections are re-checked every minute (expiry, a CLI epoch bump).
-  const sweep = setInterval(() => deps.service.closeEnded(), 60_000);
+  const sweep = setInterval(
+    guardedCallback('owner session sweep', () => deps.service.closeEnded()),
+    60_000
+  );
   sweep.unref?.();
   app.addHook('onClose', async () => clearInterval(sweep));
 

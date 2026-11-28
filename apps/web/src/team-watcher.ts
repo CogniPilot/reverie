@@ -8,6 +8,7 @@
  * @module team-watcher
  */
 
+import { guardedCallback } from './utils/guarded-callback.js';
 import { EventEmitter } from 'node:events';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -47,7 +48,10 @@ export class TeamWatcher extends EventEmitter {
   start(): void {
     if (this.pollTimer) return;
     this.poll();
-    this.pollTimer = setInterval(() => this.poll(), TEAM_POLL_INTERVAL_MS);
+    this.pollTimer = setInterval(
+      guardedCallback('team watcher', () => this.poll()),
+      TEAM_POLL_INTERVAL_MS
+    );
     this.setupFsWatchers();
   }
 

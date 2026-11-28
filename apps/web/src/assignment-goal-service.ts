@@ -29,6 +29,7 @@
  *
  * @module assignment-goal-service
  */
+import { guardedCallback } from './utils/guarded-callback.js';
 import {
   assignmentGoalText,
   openAssignments,
@@ -137,7 +138,10 @@ export class AssignmentGoalService {
     this.firstTick = setTimeout(() => {
       this.firstTick = undefined;
       void this.tick();
-      this.interval = setInterval(() => void this.tick(), GOAL_TICK_MS);
+      this.interval = setInterval(
+        guardedCallback('assignment goals', () => this.tick()),
+        GOAL_TICK_MS
+      );
       this.interval.unref?.();
     }, GOAL_FIRST_TICK_MS);
     this.firstTick.unref?.();

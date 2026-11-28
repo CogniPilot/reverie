@@ -30,6 +30,7 @@
  *
  * @module employee-model-service
  */
+import { guardedCallback } from './utils/guarded-callback.js';
 import {
   fallbackNudge,
   fallbackRestoreAt,
@@ -220,7 +221,10 @@ export class EmployeeModelService {
     this.firstTick = setTimeout(() => {
       this.firstTick = undefined;
       void this.tick();
-      this.interval = setInterval(() => void this.tick(), MODEL_TICK_MS);
+      this.interval = setInterval(
+        guardedCallback('employee models', () => this.tick()),
+        MODEL_TICK_MS
+      );
       this.interval.unref?.();
     }, MODEL_FIRST_TICK_MS);
     this.firstTick.unref?.();

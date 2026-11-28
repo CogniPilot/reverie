@@ -27,23 +27,21 @@ if (isWebMode) {
   delete process.env.TMUX_PANE;
 }
 
-import { MAX_CONSECUTIVE_ERRORS, ERROR_RESET_MS } from './config/server-timing.js';
+import { dataPath } from './config/instance.js';
+import { ProcessFaultBudget, recordFaultExit } from './process-fault-budget.js';
 
-// Track consecutive unhandled errors in web mode — restart after too many
-let consecutiveErrors = 0;
-let errorResetTimer: ReturnType<typeof setTimeout> | null = null;
+// In web mode an uncaught error is logged and the server keeps running. It ends only when one source of error
+// repeats at a rate that shows the process itself is broken (process-fault-budget.ts), after recording why.
+const faults = new ProcessFaultBudget();
 
-function trackError(): void {
-  consecutiveErrors++;
-  if (errorResetTimer) clearTimeout(errorResetTimer);
-  errorResetTimer = setTimeout(() => {
-    consecutiveErrors = 0;
-  }, ERROR_RESET_MS);
-
-  if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
-    console.error(`[FATAL] ${MAX_CONSECUTIVE_ERRORS} consecutive unhandled errors — exiting for systemd restart`);
-    process.exit(1);
-  }
+function trackError(error: unknown): void {
+  const now = Date.now();
+  const verdict = faults.note(error, now);
+  if (!verdict.exit) return;
+  const record = dataPath('process-fault-exit.json');
+  console.error(`[FATAL] ${verdict.reason}; exiting so that a fresh process is started (recorded in ${record})`);
+  recordFaultExit(record, verdict, error, now);
+  process.exit(1);
 }
 
 // Handle uncaught errors
@@ -51,7 +49,7 @@ process.on('uncaughtException', (err) => {
   console.error('Uncaught exception:', err.message);
   if (isWebMode) {
     console.error('[RECOVERED] Server continuing after uncaught exception:', err.stack);
-    trackError();
+    trackError(err);
   } else {
     process.exit(1);
   }
@@ -61,7 +59,7 @@ process.on('unhandledRejection', (reason) => {
   console.error('Unhandled rejection:', reason);
   if (isWebMode) {
     console.error('[RECOVERED] Server continuing after unhandled rejection');
-    trackError();
+    trackError(reason);
   } else {
     process.exit(1);
   }

@@ -1,3 +1,4 @@
+import { guardedCallback } from './utils/guarded-callback.js';
 import { DOCKER_CODEX_WORKSPACE_PROGRAM } from './docker-employee-codex-workspace.js';
 import { dockerPlanDestinationEnvironment, dockerPlanGeneration } from './docker-plan-install-data.js';
 import { DockerEmployeeProviderView } from './docker-employee-engine.js';
@@ -4020,7 +4021,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       clearInterval(this.mouseSyncInterval);
     }
 
-    this.mouseSyncInterval = setInterval(async () => {
+    this.mouseSyncInterval = setInterval(guardedCallback('mouse mode sync', async () => {
       if (IS_TEST_MODE) return;
 
       for (const session of this.sessions.values()) {
@@ -4043,7 +4044,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
           }
         }
       }
-    }, intervalMs);
+    }), intervalMs);
   }
 
   stopMouseModeSync(): void {

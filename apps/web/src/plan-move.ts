@@ -1,3 +1,4 @@
+import { guardedCallback } from './utils/guarded-callback.js';
 import type { PlanMoveDockerActor, PlanMoveDockerJournalStore } from './plan-move-docker.js';
 import { dockerPlanMoveNotIssuedOf } from './plan-move-store.js';
 import {
@@ -1616,7 +1617,7 @@ export class PlanMoves {
       clearInterval(timer);
       void this.releaseStuckStep(record, abort, executor, reason);
     };
-    const timer = setInterval(look, limits.checkMs);
+    const timer: ReturnType<typeof setInterval> = setInterval(guardedCallback('plan move step watch', look), limits.checkMs);
     timer.unref?.();
     return {
       progress: () => {

@@ -1,3 +1,4 @@
+import { guardedCallback } from './utils/guarded-callback.js';
 import fs from 'node:fs/promises';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -206,7 +207,7 @@ export class EmbassyPairing {
   }
   start(): void {
     if (this.timer) return;
-    this.timer = setInterval(() => void this.tick(), this.deps.tickMs ?? EMBASSY_PAIRING_TICK_MS);
+    this.timer = setInterval(guardedCallback('embassy pairing', () => this.tick()), this.deps.tickMs ?? EMBASSY_PAIRING_TICK_MS);
     this.timer.unref?.();
   }
   async stop(): Promise<void> {

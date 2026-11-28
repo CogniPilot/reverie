@@ -12,6 +12,7 @@
  * considered, and we lstat (not stat) so a planted symlink cannot escape the
  * upload dir.
  */
+import { guardedCallback } from '../utils/guarded-callback.js';
 import fs from 'node:fs/promises';
 import { realpathSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
@@ -200,9 +201,10 @@ export function startPasteImageGc(ctx: Pick<SessionPort, 'sessions'>): () => voi
   const initial = setTimeout(() => {
     void sweepPasteImagesOnce(ctx);
   }, INITIAL_DELAY_MS);
-  const interval = setInterval(() => {
-    void sweepPasteImagesOnce(ctx);
-  }, SWEEP_INTERVAL_MS);
+  const interval = setInterval(
+    guardedCallback('paste image sweep', () => sweepPasteImagesOnce(ctx)),
+    SWEEP_INTERVAL_MS
+  );
   if (typeof initial.unref === 'function') initial.unref();
   if (typeof interval.unref === 'function') interval.unref();
   return (): void => {

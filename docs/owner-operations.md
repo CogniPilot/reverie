@@ -795,6 +795,21 @@ restarts the waits. The waits of the pool step are kept in memory, so an office
 restart starts them over, like the clocks above; every recovery it issues is in
 the pool's own journal.
 
+### Faults of the office's own loops
+
+The office runs its background work on timers: the supervisor, chat delivery,
+plan sign-ins and many smaller loops. An error in one firing of a timer is
+logged with the loop's name (`[timer] <loop> failed; it runs again at its next
+turn`) and the loop fires again at its next turn; it reaches nothing else. An
+uncaught error that does not come from a timer is logged as recovered and the
+office keeps running. The office ends its own process, so that Docker starts a
+fresh one, only when the same uncaught error, raised at the same place in the
+code, comes back sixty times within one minute: once a second for a whole
+minute is faster than any of the office's timers fires, so only a fault that
+every event hits keeps that rate, and a fresh process clears it. Errors from
+different places never add up. Before it exits, the office writes the reason,
+the place and the error to `process-fault-exit.json` in its data directory.
+
 ### A GPU that cannot be attached
 
 Every laptop of a deployment with a `workerGpu` profile is given that GPU by a

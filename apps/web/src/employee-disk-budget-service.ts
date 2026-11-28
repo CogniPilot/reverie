@@ -23,6 +23,7 @@
  * @module employee-disk-budget-service
  */
 
+import { guardedCallback } from './utils/guarded-callback.js';
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
 import fs from 'node:fs/promises';
@@ -127,7 +128,10 @@ export class EmployeeDiskBudgetService {
     this.firstRun = setTimeout(() => {
       this.firstRun = undefined;
       void this.runOnce();
-      this.interval = setInterval(() => void this.runOnce(), DISK_BUDGET_INTERVAL_MS);
+      this.interval = setInterval(
+        guardedCallback('employee disk budget', () => this.runOnce()),
+        DISK_BUDGET_INTERVAL_MS
+      );
       this.interval.unref?.();
     }, DISK_BUDGET_FIRST_RUN_DELAY_MS);
     this.firstRun.unref?.();
