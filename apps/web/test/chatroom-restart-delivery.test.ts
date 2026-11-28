@@ -1103,3 +1103,25 @@ describe('restart delivery while a terminal is restored and storage is down', ()
     expect(f.writes.alice).toHaveLength(1);
   });
 });
+
+describe('what other services wait for after a restart', () => {
+  it('says a session is still being restored until its deliveries from before the restart are queued again', async () => {
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    a.addMember(room.id, 'bob', {});
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task from before the restart', ['alice', 'bob']);
+    await f.stop(a);
+    f.ready();
+    const restoring = new Set(['alice']);
+    const b = await f.create(true, (id) => restoring.has(id));
+    expect(b.deliveryRestoring('bob')).toBe(true);
+    await b.startDelivery();
+    expect(b.deliveryRestoring('bob')).toBe(false);
+    expect(b.deliveryRestoring('alice')).toBe(true);
+    restoring.delete('alice');
+    await b.resumeDelivery('alice');
+    expect(b.deliveryRestoring('alice')).toBe(false);
+  });
+});

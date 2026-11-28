@@ -106,6 +106,11 @@ export interface AssignmentGoalDeps {
   glyph(mode: string): string;
   /** What this employee's turns cost (goalBillingRefusal): no goal is set or replaced where they could cost money. */
   billing(employee: ModelEmployee): GoalBilling;
+  /**
+   * Why the office is still restoring this session after it started, or undefined when it is not: its terminal is still
+   * being attached, or chat delivery has not put back what it owed from before the restart.
+   */
+  restoring?(sessionId: string): string | undefined;
   /** Append to the office audit trail; may reject, never throws synchronously. */
   audit(entry: AssignmentGoalAuditEntry): Promise<void> | void;
   now?(): number;
@@ -232,6 +237,12 @@ export class AssignmentGoalService {
     this.busy.add(employee.id);
     try {
       this.noteContextResets(employee, session);
+      // Nothing is typed before the office has attached the terminal again and put back the chat owed from before.
+      const restoring = this.deps.restoring?.(employee.sessionId);
+      if (restoring) {
+        this.waits.set(employee.id, `waits until ${restoring}`);
+        return;
+      }
       const settings = this.deps.settings(employee.owner);
       if (await this.remindRules(employee, session, settings.rulesReminder !== false)) return;
       if (settings.assignmentGoals !== false && this.deps.takesGoal(session.mode))

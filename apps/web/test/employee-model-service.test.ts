@@ -67,7 +67,7 @@ class FakeSession implements ModelSession {
   }
 }
 
-function harness(options: { fallback?: string | null; mode?: string } = {}) {
+function harness(options: { fallback?: string | null; mode?: string; restoring?: () => boolean } = {}) {
   let now = NOW;
   const session = new FakeSession();
   if (options.mode) session.mode = options.mode;
@@ -95,6 +95,7 @@ function harness(options: { fallback?: string | null; mode?: string } = {}) {
       now += ms;
     },
     log: (line) => logs.push(line),
+    ...(options.restoring ? { restoring: options.restoring } : {}),
   });
   return { service, session, store, posts, logs, employee, advance: (ms: number) => (now += ms), at: () => now };
 }
@@ -376,5 +377,21 @@ describe('a conversation too long for the model switched to', () => {
     await h.service.tick();
     expect(typed(h.session)).not.toContain('/compact\r');
     expect(h.service.status(h.employee)).toMatchObject({ state: 'applied' });
+  });
+});
+
+describe('after an office start', () => {
+  it('types no /model into a terminal the office is still attaching, and types it once that is done', async () => {
+    let restoring = true;
+    const h = harness({ restoring: () => restoring });
+    const status = await h.service.choose(h.employee, { model: 'claude-opus-5-5' }, 'owner');
+    expect(h.session.writes).toEqual([]);
+    expect(status).toMatchObject({
+      state: 'pending',
+      reason: 'the office is still attaching its terminal after the office started',
+    });
+    restoring = false;
+    await h.service.tick();
+    expect(typed(h.session)).toEqual(['/model claude-opus-5-5\r']);
   });
 });

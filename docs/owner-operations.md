@@ -831,7 +831,11 @@ returned, that employee alone waits: chat delivery keeps the employee's
 messages, including those queued before the restart, and shows `waitingFor:
 the office is still attaching its terminal after a restart`; the supervisor
 reports it as busy and takes no step; the plan fallback and the crash wake
-leave it alone. A restore that fails as a whole is tried again after ten
+leave it alone; the model service types no `/model`; and the assignment goal
+service types neither a rules reminder nor a goal, and waits further until
+chat delivery has put that employee's deliveries from before the restart back
+in its queue (the employee's `assignmentGoal.waiting` says which). A restore
+that fails as a whole is tried again after ten
 seconds, then at doubling intervals up to every five minutes.
 
 Nothing the office does on a timer should hold everyone else up while it

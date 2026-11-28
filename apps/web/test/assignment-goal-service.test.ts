@@ -465,3 +465,23 @@ describe('goals and money', () => {
     expect(h.session.writes).toHaveLength(1);
   });
 });
+
+describe('after an office start', () => {
+  it('types nothing, neither reminder nor goal, until the terminal is attached again and chat is put back', async () => {
+    let restoring: string | undefined = 'the office has attached its terminal again after the start';
+    const h = harness({ deps: { restoring: () => restoring } });
+    h.session.reset('compaction', NOW);
+    await h.service.tick();
+    expect(h.session.writes).toEqual([]);
+    expect(h.service.status('ada').waiting).toBe(
+      'waits until the office has attached its terminal again after the start'
+    );
+    restoring = 'chat delivery has put back what it owed from before the restart';
+    await h.service.tick();
+    expect(h.session.writes).toEqual([]);
+    restoring = undefined;
+    await h.service.tick();
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([expect.stringContaining('Reread the rules channel'), GOAL_1]);
+  });
+});

@@ -2111,6 +2111,8 @@ export class WebServer extends EventEmitter {
         const room = fullAccessAlertRoom(this.chatroomService.rooms(), owner);
         if (room && !room.archivedAt) this.chatroomService.post(room.id, { kind: 'system', name: 'Models' }, text, 'all', { deliver: false });
       },
+      // As chat delivery: nothing is typed into a terminal the office is still attaching after it started.
+      restoring: (id) => this.dockerEmployeeRuntime?.viewRestoringSession(id) === true,
     });
     registerEmployeeModelRoutes(this.app, { ctx, company: this.companyService, models: employeeModels, verifiedOwner });
     employeeModels.start();
@@ -2241,6 +2243,13 @@ export class WebServer extends EventEmitter {
         return !!capabilities?.workDetect?.promptGlyph && capabilities.chatDelivery !== 'poll';
       },
       glyph: (mode) => getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '❯',
+      // Nothing is typed before the terminal is attached again and chat has put back what it owed from before the start.
+      restoring: (id) =>
+        this.dockerEmployeeRuntime?.viewRestoringSession(id)
+          ? 'the office has attached its terminal again after the start'
+          : this.chatroomService.deliveryRestoring(id)
+            ? 'chat delivery has put back what it owed from before the restart'
+            : undefined,
       // The plan fallback's money facts: a goal loop is started only where its turns cannot cost money.
       billing: (employee) => {
         const recipe = this.companyService.registeredEmployees().find((e) => e.id === employee.id)?.runtimeRecipe;

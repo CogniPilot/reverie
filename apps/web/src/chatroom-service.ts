@@ -349,6 +349,8 @@ export class ChatroomService {
   private deliveryStart: Promise<void> | undefined;
   /** Sessions whose deliveries from before the restart wait for their terminal to be restored. */
   private readonly recoveryWaits = new Set<string>();
+  /** A full recovery of the pending deliveries (at start, or a reopen) is running. */
+  private recoveringAll = false;
   private uncertainNotices = new Map<string, { at: number; count: number }>();
   /**
    * Owed replies, one per request: the owner @mentioned or addressed an agent (or @everyone). Settled only by that agent's post
@@ -1341,6 +1343,25 @@ export class ChatroomService {
    * session. A session whose terminal is still being restored keeps its entries until `resumeDelivery`.
    */
   private async recoverPendingDeliveries(only?: string): Promise<void> {
+    if (only !== undefined) return this.recoverPending(only);
+    this.recoveringAll = true;
+    try {
+      await this.recoverPending(undefined);
+    } finally {
+      this.recoveringAll = false;
+    }
+  }
+
+  /**
+   * Chat delivery has not yet put this session's deliveries from before the restart back in its queue: delivery has not
+   * started, a full recovery is running, or the session waits for its terminal to be restored. Other services that type
+   * into the pane wait for it, so what was owed from before the restart goes first.
+   */
+  deliveryRestoring(sessionId: string): boolean {
+    return !this.deliveryRequested || this.recoveringAll || this.recoveryWaits.has(sessionId);
+  }
+
+  private async recoverPending(only: string | undefined): Promise<void> {
     const pending = this.pendingStore!;
     const uncertain = new Map<string, number>();
     const gone = new Set<string>();

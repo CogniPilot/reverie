@@ -64,6 +64,8 @@ const MAX_ESCAPES = 2;
 const ESCAPE_SETTLE_MS = 800;
 /** How long a refused resume nudge is retried. */
 const NUDGE_WINDOW_MS = 10 * 60_000;
+/** Why nothing is typed while the office attaches a terminal again after it started; chat delivery waits for it too. */
+export const RESTORING_WAIT = 'the office is still attaching its terminal after the office started';
 
 export class EmployeeModelError extends Error {
   constructor(
@@ -121,6 +123,8 @@ export interface EmployeeModelDeps {
   timeZone(owner: string | undefined): string;
   /** Post one line in the company's office room; must not throw. */
   post?(owner: string | undefined, text: string): void;
+  /** The office is still attaching this session's terminal after it started: nothing is typed into it yet. */
+  restoring?(sessionId: string): boolean;
   now?(): number;
   sleep?(ms: number): Promise<void>;
   log?(line: string): void;
@@ -340,6 +344,10 @@ export class EmployeeModelService {
     if (this.busy.has(employee.id)) return;
     const session = this.deps.session(employee.sessionId);
     if (!session || !this.deps.takesModel(session.mode)) return;
+    if (this.deps.restoring?.(employee.sessionId)) {
+      this.waits.set(employee.id, RESTORING_WAIT);
+      return;
+    }
     this.busy.add(employee.id);
     try {
       await this.step(employee, session, waitMs);
