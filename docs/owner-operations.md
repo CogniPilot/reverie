@@ -1355,6 +1355,17 @@ record offers. No sentence about a held move asks for a person.
 | A closed move that switched the employee to the session they are on and never typed its handoff | Types the handoff once, when the agent is idle at an empty composer (below) | Three attempts in a round, again every round; never closed |
 | A step of the move is running | Nothing, while the step comes back. A step that does not is given up by the move service itself (below), and the move is then held like any other | After 10 minutes without a sign of life, or when its phase has lasted 15 or 45 minutes |
 
+A move whose new laptop is already up can stop at one of its last reads: the
+composer read before the handoff, when the agent there is already working (the
+move is then held with "… is up and working on a turn; the move is finished at
+its next idle composer"), or a read of the new laptop's processes
+(`DOCKER_RESOURCE_PROBE_PROCESS_EXITED`), which an agent that compiles makes
+fail by ending processes while they are read. Such a read is repeated up to
+eight times within its thirty-second limit, with pauses of 25 ms doubling to
+1.6 s between the repeats, so that the repeats fall at different moments of the
+agent's work. If every repeat still loses a process, the move is held, and the
+office continues it at the agent's next idle moment, when nothing compiles.
+
 The thirty minutes cover the repair of the pool's limits and the other causes
 the office does not see directly.
 Only a continue can tell whether such a cause is gone, so the three continues

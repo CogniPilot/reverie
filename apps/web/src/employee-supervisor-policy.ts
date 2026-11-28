@@ -1106,6 +1106,8 @@ export function classifyMoveError(error: string | undefined): SupervisorMoveErro
     text === 'The existing candidate is not at its verified composer'
   )
     return 'first-run';
+  // `planMoveTargetWorkingMessage`: the new session is up and its agent was working; that turn only has to end.
+  if (text.includes('is up and working on a turn')) return 'wait';
   if (/^DOCKER_[A-Z0-9_]{1,96}$/.test(text)) {
     const kind = supervisorCodeKind(text);
     if (kind === 'retry' || kind === 'rebuild' || kind === 'stopped' || kind === 'provider') return 'laptop-step';

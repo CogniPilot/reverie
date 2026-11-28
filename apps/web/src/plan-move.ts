@@ -331,10 +331,29 @@ export interface PlanMoveWaitingAt extends Pick<StartupScreenStatus, 'label' | '
  * instead of only that it is not at its composer. It grants nothing and never makes a refusal retryable.
  */
 export class PlanMoveComposerNotReady extends PlanMoveError {
-  constructor(readonly waitingAt?: Readonly<PlanMoveWaitingAt>) {
-    super(waitingAt ? describeStartupScreen(waitingAt.who, waitingAt) : 'The existing candidate is not at its verified composer');
+  /**
+   * `working` is description only, like `waitingAt`: the owner-facing name of the new session, given when its agent
+   * was read working on a turn there instead of idle at its composer. Such a session is up; the move is finished at
+   * its next idle composer. It grants nothing and never makes a refusal retryable.
+   */
+  constructor(
+    readonly waitingAt?: Readonly<PlanMoveWaitingAt>,
+    readonly working?: string
+  ) {
+    super(
+      waitingAt
+        ? describeStartupScreen(waitingAt.who, waitingAt)
+        : working
+          ? planMoveTargetWorkingMessage(working)
+          : 'The existing candidate is not at its verified composer'
+    );
     this.name = 'PlanMoveComposerNotReady';
   }
+}
+
+/** The sentence a move is held with when its new session was read working on a turn instead of at its composer. */
+export function planMoveTargetWorkingMessage(who: string): string {
+  return `${who} is up and working on a turn; the move is finished at its next idle composer`;
 }
 
 /** How long a candidate's composer is waited for before the move asks for the owner. */
