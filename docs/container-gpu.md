@@ -273,8 +273,11 @@ target selection, not a rewrite of existing employee bindings. Keep the accepted
 global helper image, existing source image IDs and other configuration values;
 include the retained worker image among allowed source IDs for future moves.
 Existing Ready employees retain their own worker image and manifest bindings. A
-website update does not replace their immutable clients, repair their old CLI
-behavior, or qualify them for a future plan transfer.
+website update does not replace their immutable clients or qualify them for a
+future plan transfer. Their agent and board commands run the office's own
+client, which the office serves from this capsule; a laptop whose client is
+from before that is rebuilt between turns by the supervisor (see
+[the reverie command in a laptop](owner-operations.md#the-reverie-command-in-a-laptop)).
 
 The capsule files are copied as root-owned read-only regular files. An
 [OCI opaque directory marker](https://github.com/opencontainers/image-spec/blob/v1.1.1/layer.md#opaque-whiteout)
