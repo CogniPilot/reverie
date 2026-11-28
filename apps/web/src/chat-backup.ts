@@ -3,8 +3,14 @@
  * the live chat.db is copied with SQLite's online backup to `chat-backups/chat-<UTC stamp>.db` (dir
  * 0700, files 0600) and checked (it opens, passes the integrity check, holds every message the source
  * held). On start, if the newest backup is more than a day old (or there is none), one catch-up run
- * goes first. Every copy is kept: pruning is the owner's call. Each run posts the result (or the
- * failure) to the coordination room.
+ * goes first. Each run posts the result (or the failure) to the coordination room.
+ *
+ * Retention (`retiredBackups`): after a backup was written and checked, the newest backup of each of
+ * the last 7 days that have one and of each of the last 4 weeks that have one are kept, and older
+ * copies are removed, so the folder no longer grows without bound on a full disk. Nothing is removed
+ * after a failed run, the newest checked backup is never removed, and nothing is removed while another
+ * copy may still be being written (a `.partial` file younger than an hour). Of the copies that failed
+ * their check (`.failed`) only the newest is kept.
  */
 
 import fs from 'node:fs';
@@ -13,10 +19,50 @@ import { backupChatDb } from './chat-db.js';
 
 const DAY_MS = 86_400_000;
 const NAME = /^chat-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z\.db$/;
+const FAILED = /^chat-\d{8}T\d{6}Z\.db\.failed$/;
+const PARTIAL = /^chat-\d{8}T\d{6}Z\.db\.partial$/;
+/** A `.partial` file younger than this may still be written by another process; nothing is removed beside it. */
+const PARTIAL_IN_USE_MS = 3_600_000;
+
+/** How many backups retention keeps: the newest of each of the last `daily` days and `weekly` weeks that have one. */
+export interface ChatBackupRetention {
+  readonly daily: number;
+  readonly weekly: number;
+}
+export const CHAT_BACKUP_RETENTION: ChatBackupRetention = { daily: 7, weekly: 4 };
+
+/**
+ * The backups retention removes, by name. Days and weeks are UTC (the stamp in the name); a week starts on
+ * Monday. The newest backup is always kept, whatever the limits say.
+ */
+export function retiredBackups(
+  backups: ReadonlyArray<{ name: string; at: number }>,
+  keep: ChatBackupRetention = CHAT_BACKUP_RETENTION
+): string[] {
+  const newestFirst = [...backups].sort((a, b) => b.at - a.at);
+  const kept = new Set<string>(newestFirst.slice(0, 1).map((b) => b.name));
+  const keepNewestOf = (period: (at: number) => number, count: number) => {
+    const seen = new Set<number>();
+    for (const backup of newestFirst) {
+      const key = period(backup.at);
+      if (seen.has(key)) continue;
+      if (seen.size >= count) break;
+      seen.add(key);
+      kept.add(backup.name);
+    }
+  };
+  const day = (at: number) => Math.floor(at / DAY_MS);
+  // 1970-01-01 was a Thursday: three days on, every week starts on a Monday.
+  keepNewestOf(day, keep.daily);
+  keepNewestOf((at) => Math.floor((day(at) + 3) / 7), keep.weekly);
+  return newestFirst.filter((b) => !kept.has(b.name)).map((b) => b.name);
+}
 
 export interface ChatBackupDeps {
   database: string;
   dir: string;
+  /** Defaults to `CHAT_BACKUP_RETENTION`. */
+  retention?: ChatBackupRetention;
   now?: () => number;
   timeZone?: () => string | undefined;
   /** Post the nightly result; `failed` marks an alert. */
@@ -149,11 +195,13 @@ export class ChatBackupScheduler {
       }
       fs.renameSync(partial, join(this.deps.dir, name));
       const { rooms, messages } = counts;
+      const removed = this.prune(name);
       const all = this.list();
       const size = all.find((b) => b.name === name)?.bytes ?? 0;
       const total = all.reduce((sum, b) => sum + b.bytes, 0);
       this.notify(
-        `Nightly chat backup: ${name} (${rooms} rooms, ${messages} messages, ${mb(size)}), checked. ${all.length} backup(s) kept, ${mb(total)} in all.`,
+        `Nightly chat backup: ${name} (${rooms} rooms, ${messages} messages, ${mb(size)}), checked. ${all.length} backup(s) kept, ${mb(total)} in all.` +
+          (removed ? ` ${removed} older backup(s) removed by retention.` : ''),
         false
       );
     } catch (err) {
@@ -162,6 +210,43 @@ export class ChatBackupScheduler {
         `⚠️ Nightly chat backup FAILED (${name}): ${err instanceof Error ? err.message : String(err)}. Earlier backups are untouched; the next try is at 03:30 or the next console start.`,
         true
       );
+    }
+  }
+
+  /**
+   * Retention, right after `newest` was written and checked. Never throws: a copy that cannot be removed is
+   * logged and tried again after the next backup. Returns how many backups were removed.
+   */
+  private prune(newest: string): number {
+    try {
+      const names = fs.readdirSync(this.deps.dir);
+      const now = this.now();
+      const writing = names.some((n) => {
+        if (!PARTIAL.test(n)) return false;
+        try {
+          return now - fs.statSync(join(this.deps.dir, n)).mtimeMs < PARTIAL_IN_USE_MS;
+        } catch {
+          return false;
+        }
+      });
+      if (writing) return 0;
+      const backups = this.list();
+      if (backups.at(-1)?.name !== newest) return 0;
+      const failed = names.filter((n) => FAILED.test(n)).sort();
+      const doomed = [...retiredBackups(backups, this.deps.retention ?? CHAT_BACKUP_RETENTION), ...failed.slice(0, -1)];
+      let removed = 0;
+      for (const name of doomed) {
+        try {
+          fs.unlinkSync(join(this.deps.dir, name));
+          if (NAME.test(name)) removed++;
+        } catch (err) {
+          console.error(`[chat-backup] retention could not remove ${name}:`, err);
+        }
+      }
+      return removed;
+    } catch (err) {
+      console.error('[chat-backup] retention skipped:', err);
+      return 0;
     }
   }
 
