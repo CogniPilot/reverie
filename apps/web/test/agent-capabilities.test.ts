@@ -255,7 +255,7 @@ describe('seat CLI compatibility', () => {
     human.deps.json = false;
     human.set({ ...snapshot(), cli: { commands: [...local, 'agent absent-a'] } });
     expect(await agentCapabilities(human.deps, refs)).toBe(0);
-    expect(human.output.join('\n')).toContain('lacks 1 command: agent absent-a. Ask the operator to refresh the seat CLI.');
+    expect(human.output.join('\n')).toContain('lacks 1 command: agent absent-a. reverie agent api <METHOD> <route> calls the route a missing command would.');
   });
 
   it('reports nothing missing when the lists match or the server predates the check', async () => {

@@ -89,7 +89,7 @@ export async function agentCapabilities(deps: AgentDeps, references = githubCred
   const cliCompatibility = {
     missing,
     note: missing.length
-      ? 'This CLI is older than the server: it lacks the commands listed. Ask the operator to refresh the seat CLI; meanwhile /bin/reverie or the handbook API may have them.'
+      ? "This CLI is older than the server: it lacks the commands listed. In a laptop, reverie runs the office's own client whenever the office can hand it over, and the office rebuilds a laptop whose client cannot follow it between turns; meanwhile reverie agent api <METHOD> <route> calls the route a missing command would."
       : 'This CLI has every command the server CLI has (or the server predates this check).',
   };
   const report = {
@@ -145,7 +145,7 @@ export async function agentCapabilities(deps: AgentDeps, references = githubCred
   else {
     deps.io.out(`${capabilities.identity.name} · current session ${capabilities.identity.sessionId}`);
     if (missing.length)
-      deps.io.out(`! This CLI is older than the server and lacks ${missing.length} command${missing.length === 1 ? '' : 's'}: ${missing.slice(0, 12).join(', ')}${missing.length > 12 ? ', ...' : ''}. Ask the operator to refresh the seat CLI.`);
+      deps.io.out(`! This CLI is older than the server and lacks ${missing.length} command${missing.length === 1 ? '' : 's'}: ${missing.slice(0, 12).join(', ')}${missing.length > 12 ? ', ...' : ''}. reverie agent api <METHOD> <route> calls the route a missing command would.`);
     deps.io.out(
       `Board decision cards: ${capabilities.board.createDecision ? 'allowed' : 'denied'}; clear: ${capabilities.board.clearDecision ? 'allowed' : 'denied'} — ${capabilities.board.reason}`
     );
