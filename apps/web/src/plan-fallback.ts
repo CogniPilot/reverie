@@ -128,8 +128,11 @@ export interface PlanFallbackPorts {
   /** The sign-in reconciler's fresh read found a usable sign-in of this Claude plan. */
   signedInSomewhere(accountId: string): boolean;
   plans(): Promise<readonly FallbackPlanReading[]>;
-  /** When the office's own copy of the plan's sign-in last changed (the owner signs in there). */
-  signInChangedAt(accountId: string): Promise<number | undefined>;
+  /**
+   * When the owner last signed the plan in (a sign-in on the Plans page that ended signed in). A token refresh or a
+   * copy of the sign-in placed by the office is not one, though it rewrites the credential file.
+   */
+  ownerSignedInAt(accountId: string): number | undefined;
   readonly moves: Pick<PlanMoves, 'list' | 'get' | 'begin'>;
   /** The harness a move to this plan starts (`planMoveHarness`). */
   targetMode(accountId: string): Promise<'codex' | 'claude'>;
@@ -697,22 +700,30 @@ export class PlanFallback {
   }
 
   /**
-   * An unusable plan nobody can be watched on is taken as usable again once its sign-in at the office changed after
-   * it was last found unusable (the owner signed it in), or, without that, after a long wait that doubles with each
+   * An unusable plan nobody can be watched on is taken as usable again once the owner signed it in on the Plans page
+   * after it was last found unusable (`ownerSignedInAt`; a token refresh does not count), or, without that, after a long wait that doubles with each
    * time it turned out unusable again soon after: the move back is then the only way to find out.
    */
   async #signedInAgain(id: string, mark: PlanFallbackMark, now: number): Promise<boolean> {
     const wait = Math.min(mark.strikes, 8) * 6 * HOUR;
     if (now - mark.lastAt < wait) return false;
-    const changed = await this.ports.signInChangedAt(id).catch(() => undefined);
-    if (changed !== undefined && changed > mark.lastAt) return true;
+    const signedIn = this.#ownerSignedInAt(id);
+    if (signedIn !== undefined && signedIn > mark.lastAt) return true;
     return now - mark.lastAt >= PROBE_MS * 2 ** Math.min(mark.strikes, 3);
   }
 
-  /** A refusal on screen from before the plan's latest sign-in says nothing about it now. */
+  #ownerSignedInAt(accountId: string): number | undefined {
+    try {
+      return this.ports.ownerSignedInAt(accountId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** A refusal on screen from before the owner's latest sign-in of the plan says nothing about it now. */
   async #dropStaleRefusals(employees: readonly FallbackEmployee[], marks: PlanFallbackState['marks']): Promise<void> {
     for (const [employeeId, run] of this.#runs) {
-      const changed = await this.ports.signInChangedAt(run.accountId).catch(() => undefined);
+      const changed = this.#ownerSignedInAt(run.accountId);
       if (changed === undefined || changed <= run.since) continue;
       this.#runs.delete(employeeId);
       const employee = employees.find((row) => row.id === employeeId);

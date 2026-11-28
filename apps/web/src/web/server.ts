@@ -2852,6 +2852,7 @@ export class WebServer extends EventEmitter {
           ...(this.planSignIn ? { signIn: this.planSignIn } : {}),
           plans: this.planService,
           moves: planMoves,
+          ...(this.accountLogins ? { logins: this.accountLogins } : {}),
           supervisorExecutor: (owner, current) =>
             planMoveExecutor(
               {

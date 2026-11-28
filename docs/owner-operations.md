@@ -1623,8 +1623,11 @@ agent); a request the move service refused is asked again after ten minutes.
 it asks for the first move (`plan-fallback.json`, kept across restarts with
 the move in flight). Their own plan is taken as usable again when an agent on
 it is in a turn, or the reconciler finds a usable sign-in of it (for a plan
-that was signed out), or the office's copy of its sign-in changed after it was
-last found unusable (the owner signed it in). Without any of those it is tried
+that was signed out), or the owner signed it in on the Plans page after it was
+last found unusable (a sign-in started there that ended signed in,
+`AccountLoginService.signedInAt`). A token refresh, or a copy of the sign-in
+the office placed, rewrites the credential file but is no sign-in and clears
+nothing. Without any of those it is tried
 again after a day, doubled each time it turned out unusable again within a day
 of being taken as usable, up to eight days. The move back is the same request
 with the same checks, and the plan must qualify by the target rule. An

@@ -21,7 +21,7 @@ interface World {
   turns: Map<string, FallbackTurnReading>;
   nowhere: Set<string>;
   somewhere: Set<string>;
-  signInChangedAt: Map<string, number>;
+  ownerSignedInAt: Map<string, number>;
   granted: boolean;
   records: Map<string, PlanMoveRecord>;
   begun: { input: PlanMoveInput; owner: string | undefined; state: PlanFallbackState }[];
@@ -64,7 +64,7 @@ function world(employees: FallbackEmployee[], plans: FallbackPlanReading[], save
     turns: new Map(),
     nowhere: new Set(),
     somewhere: new Set(),
-    signInChangedAt: new Map(),
+    ownerSignedInAt: new Map(),
     granted: true,
     records: new Map(),
     begun: [],
@@ -99,7 +99,7 @@ function ports(w: World): PlanFallbackPorts {
     signedInNowhere: (id) => w.nowhere.has(id),
     signedInSomewhere: (id) => w.somewhere.has(id),
     plans: async () => w.plans,
-    signInChangedAt: async (id) => w.signInChangedAt.get(id),
+    ownerSignedInAt: (id) => w.ownerSignedInAt.get(id),
     moves: {
       list: async () => [...w.records.values()],
       get: async (id) => w.records.get(id),
@@ -368,7 +368,7 @@ describe('plan fallback: back to the employee’s own plan', () => {
       state: 'moved',
       needsOwner: expect.stringMatching(/MAX-A/),
     });
-    w.signInChangedAt.set('max-a', w.now);
+    w.ownerSignedInAt.set('max-a', w.now);
     await look(w, fallback);
     expect(w.begun).toHaveLength(2);
     expect(w.begun[1]!.input).toMatchObject({ fromAccount: 'max-b', toAccount: 'max-a', forceBusy: true });
@@ -386,7 +386,7 @@ describe('plan fallback: back to the employee’s own plan', () => {
     await look(w, fallback, 120);
     expect(fallback.placement('ada')).toBeUndefined();
     expect(w.audits.map((row) => row.action)).toContain('plan-fallback-forget');
-    w.signInChangedAt.set('max-a', w.now);
+    w.ownerSignedInAt.set('max-a', w.now);
     await look(w, fallback, 120);
     expect(w.begun).toHaveLength(1);
   });
@@ -518,6 +518,41 @@ describe('plan fallback: what it keeps and reads', () => {
       expect((await stat(join(dir, 'plan-fallback.json'))).mode & 0o777).toBe(0o600);
       await writeFile(join(dir, 'plan-fallback.json'), '{"version":2}');
       expect(store.load()).toEqual(emptyPlanFallbackState());
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('takes a sign-in of a plan only from the owner’s sign-in on the Plans page, never from a credential rewrite', async () => {
+    const { mkdtemp, rm, writeFile } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { officePlanFallbackPorts } = await import('../src/plan-fallback-office.js');
+    const dir = await mkdtemp(join(tmpdir(), 'plan-fallback-signin-'));
+    try {
+      // A token refresh rewrites the office's credential file just now.
+      await writeFile(join(dir, '.credentials.json'), '{}');
+      const signIn: { at?: number } = {};
+      const office = officePlanFallbackPorts({
+        company: { registeredEmployees: () => [], view: () => ({ settings: {} }) } as never,
+        session: () => undefined,
+        ready: () => true,
+        plans: {
+          rows: async () => ({ accounts: [] }),
+          account: async () => ({ id: 'max-a', provider: 'anthropic', realDir: dir }) as never,
+        },
+        logins: { signedInAt: () => signIn.at },
+        moves: { list: async () => [], get: async () => undefined, begin: async () => ({}) as never },
+        supervisorExecutor: () => ({}) as never,
+        busy: () => undefined,
+        post: () => {},
+        audit: () => {},
+        load: () => emptyPlanFallbackState(),
+        save: async () => {},
+      });
+      expect(office.ownerSignedInAt('max-a')).toBeUndefined();
+      signIn.at = START;
+      expect(office.ownerSignedInAt('max-a')).toBe(START);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

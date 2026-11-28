@@ -6,8 +6,6 @@
  * read of a Claude plan, and the Plans page's own rows. The one effect is a plan move, through the server's
  * `supervisorExecutor`, which carries the supervisor's plan fallback requester.
  */
-import fs from 'node:fs/promises';
-import { join } from 'node:path';
 import type { CompanyService } from './company-service.js';
 import type { CompanySettings } from './company-types.js';
 import { getCli } from './config/cli-registry/registry.js';
@@ -41,6 +39,8 @@ export interface OfficePlanFallbackDeps {
     account(id: string): Promise<PlanAccount | undefined>;
   };
   readonly moves: Pick<PlanMoves, 'list' | 'get' | 'begin'>;
+  /** The Plans page's sign-ins (account-login.ts): when the owner last signed each plan in there. */
+  readonly logins?: { signedInAt(accountId: string): number | undefined };
   /** The supervisor's executor for a new move under the plan fallback grant, while `current` holds. */
   supervisorExecutor(owner: string | undefined, current: () => boolean): PlanMoveExecutor;
   busy(employeeId: string): string | undefined;
@@ -124,12 +124,7 @@ export function officePlanFallbackPorts(deps: OfficePlanFallbackDeps): PlanFallb
     },
     signedInSomewhere: (accountId) => fresh(accountId)?.usable === true,
     plans: async () => (await deps.plans.rows()).accounts.map(fallbackPlanReading),
-    signInChangedAt: async (accountId) => {
-      const account = await deps.plans.account(accountId);
-      if (!account) return undefined;
-      const file = join(account.realDir, account.provider === 'anthropic' ? '.credentials.json' : 'auth.json');
-      return (await fs.stat(file).catch(() => undefined))?.mtimeMs;
-    },
+    ownerSignedInAt: (accountId) => deps.logins?.signedInAt(accountId),
     moves: deps.moves,
     targetMode: async (accountId) => {
       const account = await deps.plans.account(accountId);
