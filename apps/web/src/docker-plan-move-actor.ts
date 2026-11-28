@@ -741,6 +741,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
           memoryHighHelperImageId: this.#d.configuration.memoryHighHelperImageId,
           poolRestoreHelperImageId: this.#d.configuration.poolRestoreHelperImageId,
           leafWriterHelperImageId: this.#d.configuration.leafWriterHelperImageId,
+          previousLeafWriterHelperImageIds: this.#d.configuration.previousLeafWriterHelperImageIds,
           target: {
             imageId: state.seed.target.workerImage.imageId,
             clientManifestDigest: state.seed.target.workerImage.clientManifestDigest,

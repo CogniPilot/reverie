@@ -64,6 +64,18 @@ import type {
 const cid = z.string().regex(/^[a-f0-9]{64}$/);
 /** Leaf writers one request may issue before it holds and asks to be repeated. */
 export const DOCKER_LEAF_ATTEMPTS_PER_REQUEST = 3;
+/** How many leaf writer pins of earlier releases an office keeps reading acknowledgements under. */
+export const DOCKER_PREVIOUS_LEAF_WRITER_IMAGES = 8;
+/** At most `DOCKER_PREVIOUS_LEAF_WRITER_IMAGES` distinct immutable image IDs, or none. */
+function previousLeafWritersWellFormed(images: readonly string[] | undefined): boolean {
+  if (images === undefined) return true;
+  return (
+    Array.isArray(images) &&
+    images.length <= DOCKER_PREVIOUS_LEAF_WRITER_IMAGES &&
+    new Set(images).size === images.length &&
+    images.every((image) => typeof image === 'string' && /^sha256:[a-f0-9]{64}$/.test(image))
+  );
+}
 type Config = Readonly<Record<string, unknown>>;
 type Init = { id: string; pid: number; startTicks: string };
 const poolObservationOrigin = Symbol('actual native pool observation');
@@ -108,6 +120,11 @@ export interface DockerContainedResourcesConfiguration {
    * replaces the anchor, probe, storage or pool pin, and a writer that is already
    * journaled is read under the image it was issued with. */
   readonly leafWriterHelperImageId?: string;
+  /** The leaf writer images earlier releases of this office pinned, at most
+   * `DOCKER_PREVIOUS_LEAF_WRITER_IMAGES`. A writer that one of them ran is
+   * still read and acknowledged under its own image after an update changed
+   * the pin. No writer is ever created or started with one of them. */
+  readonly previousLeafWriterHelperImageIds?: readonly string[];
   /** Canonical selected bindings AND retained destinations. These IDs are DATA;
    * Engine/current kernel observations must independently validate every one. */
   selectedWorkerContainerIds(): readonly string[] | Promise<readonly string[]>;
@@ -310,6 +327,7 @@ export class DockerContainedResources implements DockerContainedResourceControll
         !/^sha256:[a-f0-9]{64}$/.test(configuration.poolRestoreHelperImageId)) ||
       (configuration.leafWriterHelperImageId !== undefined &&
         !/^sha256:[a-f0-9]{64}$/.test(configuration.leafWriterHelperImageId)) ||
+      !previousLeafWritersWellFormed(configuration.previousLeafWriterHelperImageIds) ||
       !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(configuration.deployment)
     )
       throw Error('Fixed contained resource configuration required');
@@ -659,7 +677,8 @@ export class DockerContainedResources implements DockerContainedResourceControll
   ): Promise<boolean> {
     const restore = !worker && task.imageId === this.configuration.poolRestoreHelperImageId;
     // A leaf writer is read under the image it was issued with, when that is
-    // the baseline pin or the separately pinned leaf writer image.
+    // the baseline pin, the separately pinned leaf writer image or the leaf
+    // writer pin of an earlier release (`#leafWriterImages`).
     const leaf = worker && !revisionImage && this.#leafWriterImages().includes(task.imageId);
     if (
       !('containerId' in task) ||
@@ -881,12 +900,24 @@ export class DockerContainedResources implements DockerContainedResourceControll
     // here, before anything of the operation is issued.
     await this.#leafWriterImage(() => {});
   }
-  /** Images a `configure-high` leaf writer of this box may have been issued with. */
+  /** Images a `configure-high` or `restore-high` leaf writer of this box may have been issued with: the baseline
+   * pin, the selected leaf writer pin, and the leaf writer pins of earlier releases. A writer of any of them is read
+   * under its own image; a new writer only ever gets `#leafWriterImage`. */
   #leafWriterImages(): string[] {
     const selected = this.configuration.leafWriterHelperImageId;
-    return selected && selected !== this.configuration.helperImageId
-      ? [this.configuration.helperImageId, selected]
-      : [this.configuration.helperImageId];
+    return [
+      ...new Set([
+        this.configuration.helperImageId,
+        ...(selected ? [selected] : []),
+        ...(this.configuration.previousLeafWriterHelperImageIds ?? []),
+      ]),
+    ];
+  }
+  /** Images a leaf writer may still be created or started with, when its intent is already journaled. A pin of an
+   * earlier release is not one of them: such a writer is only ever read. */
+  #leafWriterIssueImages(): string[] {
+    const selected = this.configuration.leafWriterHelperImageId;
+    return selected ? [this.configuration.helperImageId, selected] : [this.configuration.helperImageId];
   }
   /** The image a NEW leaf writer is issued with. No fallback to the baseline pin. */
   async #leafWriterImage(current: () => void): Promise<string> {
@@ -1213,8 +1244,13 @@ export class DockerContainedResources implements DockerContainedResourceControll
         task.phase === 'completed'
           ? Array.from({ length: DOCKER_TASK_ATTEMPT_LIMIT }, (_unused, index) => index + 1)
           : [dockerTaskAttempt(task)];
+      // One that may still be created or started keeps to the images a new writer may have.
+      const images =
+        task.phase === 'create-issued' || task.phase === 'created'
+          ? this.#leafWriterIssueImages()
+          : this.#leafWriterImages();
       if (
-        !this.#leafWriterImages().includes(task.imageId) ||
+        !images.includes(task.imageId) ||
         !attempts.some((attempt) => task.name === this.#taskName(row, 'leaf-helper', undefined, attempt))
       )
         refuse('DOCKER_RESOURCE_ORIGINAL_TASK_CHANGED');

@@ -57,6 +57,7 @@ export interface DockerPlanWorkComposition {
   readonly memoryHighHelperImageId?: string;
   readonly poolRestoreHelperImageId?: string;
   readonly leafWriterHelperImageId?: string;
+  readonly previousLeafWriterHelperImageIds?: readonly string[];
   readonly target: DockerEmployeeImageConfiguration;
   readonly canonical: CompanyDockerContinuationStore;
   readonly moves: PlanMoveStore;
@@ -114,6 +115,7 @@ export class DockerPlanMoveWork {
         memoryHighHelperImageId: d.memoryHighHelperImageId,
         poolRestoreHelperImageId: d.poolRestoreHelperImageId,
         leafWriterHelperImageId: d.leafWriterHelperImageId,
+        previousLeafWriterHelperImageIds: d.previousLeafWriterHelperImageIds,
         selectedWorkerContainerIds: () =>
           dockerPlanWorkerContainerIds(
             () => d.canonical.resourceInventory(),

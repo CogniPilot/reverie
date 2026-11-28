@@ -432,6 +432,7 @@ export function fixture(
     helperImageId: helper,
     memoryHighHelperImageId: writeImage,
     leafWriterHelperImageId: leafWriterImage,
+    previousLeafWriterHelperImageIds: undefined as readonly string[] | undefined,
     poolRestoreHelperImageId: repair?.restoreImage,
     repairs: repair?.journal,
     selectedWorkerContainerIds: () => members,
@@ -527,6 +528,10 @@ export function fixture(
     },
     changeLeafWriterPin: (image: string | undefined) => {
       configuration.leafWriterHelperImageId = image;
+    },
+    /** The leaf writer pins of earlier releases that this office reads acknowledgements under. */
+    changePreviousLeafWriterPins: (images: readonly string[] | undefined) => {
+      configuration.previousLeafWriterHelperImageIds = images;
     },
     setHigh: (value: number) => {
       high = value;

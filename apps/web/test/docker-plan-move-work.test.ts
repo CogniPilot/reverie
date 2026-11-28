@@ -46,6 +46,7 @@ vi.mock('../src/docker-contained-resource-controller.js', async (original) => {
 it.each([
   'poolRestoreHelperImageId',
   'leafWriterHelperImageId',
+  'previousLeafWriterHelperImageIds',
 ])('forwards the optional %s at the actual Actor work-construction boundary', (pin) => {
   const file = new URL('../src/docker-plan-move-actor.ts', import.meta.url);
   const source = ts.createSourceFile(file.pathname, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
