@@ -718,10 +718,30 @@ function caSupervisorCheck(employee) {
     ...(limitsHeld ? { whileRunning: true } : {}),
   };
 }
+// What the plan fallback is doing for an employee whose own plan cannot be used, short enough for a card.
+const CA_PLAN_FALLBACK_SHORT = {
+  waiting: 'Plan unusable; needs a sign-in',
+  moving: 'Moving to another plan',
+  'moving-back': 'Moving back to own plan',
+};
+/** The plan fallback's reading of an employee, while their own plan cannot be used or they are being moved. */
+function caPlanFallbackCheck(employee) {
+  const seen = employee?.planFallback;
+  if (!seen || typeof seen.sentence !== 'string' || !Object.hasOwn(CA_PLAN_FALLBACK_SHORT, seen.state)) return;
+  return {
+    text: seen.sentence.replace(/\.$/, ''),
+    more: typeof seen.needsOwner === 'string' ? seen.needsOwner : '',
+    short: CA_PLAN_FALLBACK_SHORT[seen.state],
+    code: 'plan-fallback-' + seen.state,
+  };
+}
 /** The held recovery check for an employee's current binding, in plain words; the raw `code` is for tooltips only. */
 function caLastRecoveryCheck(company, employee) {
-  // The supervisor reads more than the last attach attempt, so its sentence wins when it has one.
+  // The supervisor reads more than the last attach attempt, so its sentence wins when it has one. The plan fallback
+  // knows more than either about a plan that cannot be used.
   if (employee?.desiredRunning && !employee.onVacation && !employee.bindingMigration) {
+    const moving = caPlanFallbackCheck(employee);
+    if (moving) return moving;
     const supervised = caSupervisorCheck(employee);
     if (supervised) return supervised;
   }

@@ -1,0 +1,892 @@
+/**
+ * @fileoverview The plan fallback: an employee whose own plan cannot be used keeps working (the driver).
+ *
+ * Once a minute it looks at every employee on a plan, decides which plans cannot be used (plan-fallback-policy.ts
+ * says what that is, and what it is not: a usage limit), and, under the owner's standing grant (company setting
+ * `supervisorPlanFallback`, with `supervisorEnabled` and `supervisorAutoRepair`; absent means on), moves one
+ * employee at a time off such a plan, and back to their own plan once it can be used again.
+ *
+ * Every move is `requestPlanMove`, the one entry for a plan move the office or an appointed caller asks for itself.
+ * It checks the employee (in the office, in a laptop, no move open, no other step of theirs running, between turns),
+ * the target (the fixed safe rule: signed in, room, never billed per use), and then calls `PlanMoves.begin` exactly
+ * as the owner's forced move does, with the caller's executor. For the office that executor carries the supervisor's
+ * plan fallback requester (`captureDockerPlanMoveFallbackRequester`), which checks the grant at capture and at every
+ * later check of the move. The move service's own checks and its paid-dispatch fences are not touched: a move that
+ * stops part-way is held and closed by the supervisor's existing move ladder, and is counted as in flight until then.
+ *
+ * Bounds it keeps itself:
+ * - one move it requested in flight office-wide, remembered across an office restart (`plan-fallback.json`);
+ * - one automatic move per employee per `employeeSpacingMs`; a plan a move of theirs failed to reach is passed over
+ *   for `failedTargetMs`;
+ * - the notice about one plan once, then at most once per `noticeRepeatMs` while it lasts.
+ *
+ * It never signs a plan in, never types into a sign-in screen and never automates a provider login: that stays the
+ * owner's. What it asks of him is said in the office room and in the employee's report.
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import { PlanMoveError, type PlanMoveExecutor, type PlanMoveRecord, type PlanMoves } from './plan-move.js';
+import {
+  PLAN_FALLBACK_POLICY,
+  bottomRows,
+  chooseFallbackTarget,
+  describePlanUnusable,
+  describeWaiting,
+  fallbackHandoff,
+  fallbackTurnGate,
+  nextRefusalRun,
+  readPlanScreen,
+  refusalHolds,
+  targetRefusal,
+  type FallbackPlan,
+  type FallbackTurnGate,
+  type FallbackTurnReading,
+  type NoticeEmployee,
+  type PlanFallbackPolicy,
+  type PlanUnusable,
+  type RefusalRun,
+  unusableWords,
+} from './plan-fallback-policy.js';
+import {
+  emptyPlanFallbackState,
+  type PlanFallbackInFlight,
+  type PlanFallbackMark,
+  type PlanFallbackState,
+} from './plan-fallback-store.js';
+
+const HOUR = 3_600_000;
+/** How long a read of the office's plans is reused for looking (a move reads them again). */
+const PLANS_REUSE_MS = 2 * 60_000;
+/** A request the move service refused is asked again no sooner than this. */
+const REFUSED_RETRY_MS = 10 * 60_000;
+/** A plan found unusable again within this long of being taken as usable earns a strike (a longer wait next time). */
+const STRIKE_WINDOW_MS = 24 * HOUR;
+/** Without a new sign-in, an unusable plan nobody is on is tried again after this, doubled per strike. */
+const PROBE_MS = 24 * HOUR;
+const CLOSED = new Set(['completed', 'failed']);
+
+/** What a pass saw that says a plan works. */
+type Evidence = 'working' | 'signed-in';
+
+/** One employee, as the fallback reads them from the company. */
+export interface FallbackEmployee {
+  readonly id: string;
+  readonly name: string;
+  readonly owner?: string;
+  readonly sessionId: string;
+  readonly sessionGeneration: number;
+  /** In the office: not on vacation and meant to be running. */
+  readonly inOffice: boolean;
+  readonly bindingMigration: boolean;
+  /** Works in a laptop (a Docker binding). */
+  readonly docker: boolean;
+  readonly plan?: { readonly id: string; readonly label: string; readonly provider: string };
+}
+
+/** One plan as the office's Plans page reads it, before the fallback adds what it knows. */
+export type FallbackPlanReading = Omit<FallbackPlan, 'unusable' | 'extraUsageAt' | 'occupants'> & {
+  /** The provider read says this plan is signed out. */
+  readonly signedOut: boolean;
+};
+
+/** Who asks for a move: their name for the audit, and an executor that carries their own plan move authority. */
+export interface PlanMoveActor {
+  readonly name: string;
+  executor(owner: string | undefined): PlanMoveExecutor;
+}
+
+export interface PlanMoveRequestInput {
+  readonly employeeId: string;
+  readonly toAccount: string;
+  /** In words, for the audit, the handoff and the office room. */
+  readonly reason: string;
+  /** `away` is allowed only off a plan that cannot be used, `back` only to the employee's own plan. */
+  readonly kind?: 'away' | 'back' | 'choice';
+}
+
+export interface PlanFallbackAuditEntry {
+  readonly admin: string;
+  readonly action: string;
+  readonly target: string;
+  readonly detail: Record<string, unknown>;
+}
+
+export interface PlanFallbackPorts {
+  now(): number;
+  /** The office has restored its sessions and its laptop runtime is current. */
+  ready(): boolean;
+  /** The owner's standing grant, with the supervisor's two switches. */
+  granted(owner: string | undefined): boolean;
+  employees(): readonly FallbackEmployee[];
+  /** The agent's screen, or null when it cannot be read. */
+  screen(employee: FallbackEmployee): Promise<string | null>;
+  /** What the office's terminal shows of the agent's turn. From memory. */
+  turn(employee: FallbackEmployee): FallbackTurnReading;
+  /** The sign-in reconciler's fresh verdict that this Claude plan is signed in nowhere. */
+  signedInNowhere(accountId: string): boolean;
+  /** The sign-in reconciler's fresh read found a usable sign-in of this Claude plan. */
+  signedInSomewhere(accountId: string): boolean;
+  plans(): Promise<readonly FallbackPlanReading[]>;
+  /** When the office's own copy of the plan's sign-in last changed (the owner signs in there). */
+  signInChangedAt(accountId: string): Promise<number | undefined>;
+  readonly moves: Pick<PlanMoves, 'list' | 'get' | 'begin'>;
+  /** The harness a move to this plan starts (`planMoveHarness`). */
+  targetMode(accountId: string): Promise<'codex' | 'claude'>;
+  /** Another step for this employee that a move must not run beside, in words. */
+  busy(employee: FallbackEmployee): string | undefined;
+  /** The office's own actor: the supervisor's executor under the plan fallback grant. */
+  readonly supervisor: PlanMoveActor;
+  /** One line in the owner's office room. Must not throw. */
+  post(owner: string | undefined, text: string): void;
+  audit(entry: PlanFallbackAuditEntry): void;
+  log(line: string): void;
+  load(): PlanFallbackState;
+  save(state: PlanFallbackState): Promise<void>;
+}
+
+/** What `GET /api/company` shows for one employee the fallback is concerned with. */
+export interface PlanFallbackReport {
+  readonly employeeId: string;
+  readonly state: 'waiting' | 'moving' | 'moved' | 'moving-back';
+  /** The plan that cannot be used, or the employee's own plan they were moved off. */
+  readonly plan: string;
+  readonly sentence: string;
+  readonly since: number;
+  /** What only the owner can do, while it is needed: sign which plan in. Information; the office keeps trying. */
+  readonly needsOwner?: string;
+}
+
+/** One plan for the owner's read and for an appointed caller choosing a target. */
+export interface PlanFallbackPlanView extends FallbackPlan {
+  /** Why the fixed rule would not move an employee there, or absent when it would. */
+  readonly notTarget?: string;
+  readonly unusableReason?: string;
+}
+
+const quoted = (label: string) => `“${label}”`;
+const digest = (text: string) => createHash('sha256').update(text).digest('hex').slice(0, 32);
+
+export class PlanFallback {
+  #state: PlanFallbackState;
+  readonly #runs = new Map<string, RefusalRun>();
+  /** A refusal screen that predates a new sign-in of its plan: it is not read again until it changes. */
+  readonly #stale = new Map<string, string>();
+  readonly #signedOutSince = new Map<string, number>();
+  readonly #background = new Map<string, number>();
+  readonly #retryAt = new Map<string, number>();
+  readonly #reports = new Map<string, PlanFallbackReport>();
+  #open = new Map<string, PlanMoveRecord>();
+  #plansRead?: { at: number; rows: readonly FallbackPlanReading[] };
+  #requesting: string | undefined;
+  #queue: Promise<unknown> = Promise.resolve();
+  #nextAt = 0;
+  #dirty = false;
+  #closed = false;
+
+  constructor(
+    private readonly ports: PlanFallbackPorts,
+    private readonly policy: PlanFallbackPolicy = PLAN_FALLBACK_POLICY
+  ) {
+    this.#state = ports.load();
+  }
+
+  close(): void {
+    this.#closed = true;
+  }
+
+  /** The latest report for each employee of one owner. DATA only. */
+  reports(owner: string | undefined): readonly PlanFallbackReport[] {
+    const ids = new Set(
+      this.ports
+        .employees()
+        .filter((employee) => employee.owner === owner)
+        .map((employee) => employee.id)
+    );
+    return [...this.#reports.values()].filter((report) => ids.has(report.employeeId));
+  }
+
+  /** What is remembered of one employee the office moved: their own plan and where they are now. DATA only. */
+  placement(employeeId: string): PlanFallbackState['placements'][string] | undefined {
+    const value = this.#state.placements[employeeId];
+    return value ? { ...value } : undefined;
+  }
+
+  /** The move requested here that has not closed yet. DATA only. */
+  inFlight(): PlanFallbackInFlight | undefined {
+    return this.#state.inFlight ? { ...this.#state.inFlight } : undefined;
+  }
+
+  /**
+   * Every plan as the target rule reads it, with why the rule would not choose it. For the owner's read and for an
+   * appointed caller that chooses a target itself: `requestPlanMove` checks its choice by the same rule.
+   */
+  async planView(): Promise<readonly PlanFallbackPlanView[]> {
+    const now = this.ports.now();
+    return (await this.#plans(this.ports.employees(), true)).map((plan) => {
+      const notTarget = targetRefusal(plan, undefined, now, this.policy),
+        mark = this.#active(plan.id);
+      return { ...plan, ...(notTarget ? { notTarget } : {}), ...(mark ? { unusableReason: mark.reason } : {}) };
+    });
+  }
+
+  /** Called often; does nothing until the next look is due. Never rejects. */
+  tick(): Promise<void> {
+    const run = this.#queue.then(async () => {
+      const now = this.ports.now();
+      if (this.#closed || !this.ports.ready() || now < this.#nextAt) return;
+      this.#nextAt = now + this.policy.lookMs;
+      try {
+        await this.#pass(now);
+      } catch (error) {
+        this.ports.log(`[plan-fallback] pass failed: ${describe(error)}`);
+      }
+      if (this.#dirty) await this.#save();
+    });
+    this.#queue = run.catch(() => undefined);
+    return run.catch(() => undefined);
+  }
+
+  /**
+   * Request one plan move, applying every check this office makes before the move service's own: the employee is
+   * registered once, in the office, in a laptop, not between bindings, with no move open and no other step of theirs
+   * running, and between turns (`fallbackTurnGate`, read again just before the move starts); no other move requested
+   * here is in flight; the target is signed in, has room and is never billed per use (`targetRefusal`); `away` only
+   * off a plan that cannot be used, `back` only to the employee's own plan. The move is then `PlanMoves.begin` with
+   * the actor's executor, as the owner's forced move: the agent of a plan that cannot be used cannot approve its own
+   * switch, so the move does not ask it to. Rejects with a `PlanMoveError` and changes nothing when a check fails.
+   */
+  async requestPlanMove(
+    input: PlanMoveRequestInput,
+    actor: PlanMoveActor = this.ports.supervisor
+  ): Promise<PlanMoveRecord> {
+    const now = this.ports.now(),
+      kind = input.kind ?? 'choice';
+    if (!this.ports.ready()) throw new PlanMoveError('The office is not ready to move anybody', 503);
+    if (this.#state.inFlight || this.#requesting)
+      throw new PlanMoveError('Another plan move the office requested is still in flight', 409);
+    const employee = this.#employee(input.employeeId);
+    // The office's own requests stand on the owner's standing grant; an appointed caller brings its own.
+    if (actor === this.ports.supervisor && !this.ports.granted(employee.owner))
+      throw new PlanMoveError('The company setting supervisorPlanFallback is off', 403);
+    this.#admitEmployee(employee, input, kind, now);
+    const moveId = randomUUID();
+    this.#requesting = moveId;
+    try {
+      return await this.#begin(employee, input, kind, actor, moveId);
+    } catch (error) {
+      await this.#unreserved(moveId, employee.owner);
+      throw error;
+    } finally {
+      this.#requesting = undefined;
+    }
+  }
+
+  #employee(id: string): FallbackEmployee {
+    const rows = this.ports.employees().filter((row) => row.id === id);
+    if (rows.length !== 1) throw new PlanMoveError('Unknown employee', 404);
+    return rows[0]!;
+  }
+
+  #admitEmployee(employee: FallbackEmployee, input: PlanMoveRequestInput, kind: string, now: number): void {
+    const refuse = (why: string): never => {
+      throw new PlanMoveError(why, 409);
+    };
+    if (!employee.inOffice) refuse('The employee is out of the office; the office never moves them there');
+    if (!employee.docker || employee.bindingMigration || !employee.plan)
+      refuse('The employee does not work on a plan in a laptop of their own right now');
+    if (employee.plan!.id === input.toAccount) refuse('The employee is already on that plan');
+    if (kind === 'away' && !this.#active(employee.plan!.id)) refuse('The employee’s plan can be used');
+    if (kind === 'back' && this.#state.placements[employee.id]?.originalAccountId !== input.toAccount)
+      refuse('That is not the plan the office moved the employee off');
+    const busy = this.ports.busy(employee);
+    if (busy) refuse(`Another step for the employee is running: ${busy}`);
+    const gate = this.#gate(employee, now);
+    if (!gate.ok) refuse(`Not between turns: ${gate.waitingFor}`);
+  }
+
+  async #begin(
+    employee: FallbackEmployee,
+    input: PlanMoveRequestInput,
+    kind: 'away' | 'back' | 'choice',
+    actor: PlanMoveActor,
+    moveId: string
+  ): Promise<PlanMoveRecord> {
+    const owner = employee.owner,
+      plan = employee.plan!;
+    if ((await this.ports.moves.list(owner)).some((row) => row.employeeId === employee.id && !CLOSED.has(row.phase)))
+      throw new PlanMoveError('The employee already has a plan move open', 409);
+    const target = (await this.#plans(this.ports.employees(), true)).find((row) => row.id === input.toAccount);
+    if (!target) throw new PlanMoveError('Unknown destination plan', 404);
+    const refusal = targetRefusal(target, undefined, this.ports.now(), this.policy);
+    if (refusal) throw new PlanMoveError(`The plan ${quoted(target.label)} cannot take them: ${refusal}`, 409);
+    const executor = actor.executor(owner);
+    const snapshot = await executor.snapshot(employee.id, owner);
+    if (
+      snapshot.backend !== 'docker' ||
+      snapshot.sessionId !== employee.sessionId ||
+      snapshot.account !== plan.id ||
+      snapshot.working
+    )
+      throw new PlanMoveError('The employee changed or is working; nothing was moved', 409);
+    const gate = this.#gate(employee, this.ports.now());
+    if (!gate.ok) throw new PlanMoveError(`Not between turns: ${gate.waitingFor}`, 409);
+    const mode = await this.ports.targetMode(target.id);
+    const placement = this.#state.placements[employee.id];
+    const flight: PlanFallbackInFlight = {
+      moveId,
+      employeeId: employee.id,
+      ...(owner === undefined ? {} : { owner }),
+      kind,
+      actor: actor.name.slice(0, 100),
+      fromAccount: plan.id,
+      fromLabel: plan.label,
+      toAccount: target.id,
+      toLabel: target.label,
+      originalAccountId: placement?.originalAccountId ?? plan.id,
+      originalLabel: placement?.originalLabel ?? plan.label,
+      reason: input.reason.slice(0, 300),
+      at: this.ports.now(),
+    };
+    // Recorded before the move is asked for, so an office restart in the middle of it neither loses the way back
+    // nor starts a second move.
+    this.#state = {
+      ...this.#state,
+      inFlight: flight,
+      lastMoveAt: { ...this.#state.lastMoveAt, [employee.id]: flight.at },
+    };
+    await this.#save();
+    const otherProvider = target.provider !== plan.provider;
+    this.ports.audit({
+      admin: flight.actor,
+      action:
+        kind === 'back' ? 'plan-fallback-move-back' : kind === 'away' ? 'plan-fallback-move' : 'plan-move-request',
+      target: employee.id,
+      detail: { moveId, from: plan.id, to: target.id, reason: flight.reason, otherProvider, proof: gate.proof },
+    });
+    this.ports.log(
+      `[plan-fallback] ${employee.name} (${employee.id}): moving from ${plan.id} to ${target.id} (${flight.reason})`
+    );
+    return this.ports.moves.begin(
+      {
+        id: moveId,
+        employeeId: employee.id,
+        sessionId: snapshot.sessionId,
+        ...(snapshot.sessionGeneration === undefined ? {} : { sessionGeneration: snapshot.sessionGeneration }),
+        fromAccount: snapshot.account,
+        toAccount: target.id,
+        forceBusy: true,
+        targetMode: mode,
+        ...(snapshot.model ? { model: snapshot.model } : {}),
+        handoff: fallbackHandoff({
+          fromLabel: plan.label,
+          toLabel: target.label,
+          back: kind === 'back',
+          otherProvider,
+          reason: input.reason,
+        }),
+      },
+      owner,
+      executor
+    );
+  }
+
+  /** A request that failed before the move service recorded its move leaves nothing in flight. */
+  async #unreserved(moveId: string, owner: string | undefined): Promise<void> {
+    const flight = this.#state.inFlight;
+    if (flight?.moveId !== moveId) return;
+    const record = await this.ports.moves.get(moveId, owner).catch(() => null);
+    if (record !== undefined) return;
+    const { inFlight: _gone, ...rest } = this.#state;
+    this.#state = rest;
+    this.#retryAt.set(flight.employeeId, this.ports.now() + REFUSED_RETRY_MS);
+    await this.#save();
+  }
+
+  #gate(employee: FallbackEmployee, now: number): FallbackTurnGate {
+    const reading = this.ports.turn(employee);
+    if (!reading.background) this.#background.delete(employee.id);
+    else if (!this.#background.has(employee.id)) this.#background.set(employee.id, now);
+    return fallbackTurnGate(reading, this.#background.get(employee.id), now, this.policy);
+  }
+
+  #active(accountId: string): PlanFallbackMark | undefined {
+    const mark = this.#state.marks[accountId];
+    return mark && mark.clearedAt === undefined ? mark : undefined;
+  }
+
+  #unusable(mark: PlanFallbackMark): PlanUnusable {
+    return mark.kind === 'signed-out'
+      ? { kind: 'signed-out' }
+      : { kind: 'refused', reason: mark.reason, since: mark.since };
+  }
+
+  async #save(): Promise<void> {
+    this.#dirty = false;
+    try {
+      await this.ports.save(this.#state);
+    } catch (error) {
+      this.#dirty = true;
+      this.ports.log(`[plan-fallback] could not save: ${describe(error)}`);
+    }
+  }
+
+  async #plans(employees: readonly FallbackEmployee[], fresh: boolean): Promise<FallbackPlan[]> {
+    const now = this.ports.now();
+    if (fresh || !this.#plansRead || now - this.#plansRead.at >= PLANS_REUSE_MS)
+      this.#plansRead = { at: now, rows: await this.ports.plans() };
+    const flight = this.#state.inFlight;
+    return this.#plansRead.rows.map(({ signedOut: _s, ...row }) => ({
+      ...row,
+      unusable: !!this.#active(row.id),
+      ...(this.#state.extraUsage[row.id] === undefined ? {} : { extraUsageAt: this.#state.extraUsage[row.id] }),
+      occupants:
+        employees.filter((employee) => employee.plan?.id === row.id).length + (flight?.toAccount === row.id ? 1 : 0),
+    }));
+  }
+
+  async #pass(now: number): Promise<void> {
+    const employees = this.ports.employees();
+    this.#open = await this.#openMoves(employees);
+    await this.#settle(employees, now);
+    await this.#look(employees, now);
+    if (this.#needsPlans(employees)) await this.#plans(employees, false);
+    const readings = this.#plansRead && this.#plansRead.at >= now - PLANS_REUSE_MS ? this.#plansRead.rows : undefined;
+    await this.#updateMarks(employees, readings, now);
+    this.#forgetMovedByOthers(employees);
+    this.#reports.clear();
+    await this.#decide(employees, now);
+    this.#tell(employees, now);
+  }
+
+  async #openMoves(employees: readonly FallbackEmployee[]): Promise<Map<string, PlanMoveRecord>> {
+    const open = new Map<string, PlanMoveRecord>();
+    for (const owner of new Set(employees.map((employee) => employee.owner)))
+      for (const row of await this.ports.moves.list(owner)) if (!CLOSED.has(row.phase)) open.set(row.employeeId, row);
+    return open;
+  }
+
+  /** The move in flight, once the move service closed it: where the employee is now decides what is remembered. */
+  async #settle(employees: readonly FallbackEmployee[], now: number): Promise<void> {
+    const flight = this.#state.inFlight;
+    if (!flight || this.#requesting === flight.moveId) return;
+    let record: PlanMoveRecord | undefined;
+    try {
+      record = await this.ports.moves.get(flight.moveId, flight.owner);
+    } catch {
+      return;
+    }
+    if (record && !CLOSED.has(record.phase)) return;
+    const employee = employees.find((row) => row.id === flight.employeeId);
+    const { inFlight: _done, ...rest } = this.#state;
+    this.#state = rest;
+    this.#dirty = true;
+    if (record && employee?.plan?.id === flight.toAccount) this.#arrived(employee, flight, now);
+    else if (record) this.#failedMove(flight, record, now);
+  }
+
+  #arrived(employee: FallbackEmployee, flight: PlanFallbackInFlight, now: number): void {
+    const placements = { ...this.#state.placements };
+    if (flight.kind === 'away')
+      placements[employee.id] = {
+        originalAccountId: flight.originalAccountId,
+        originalLabel: flight.originalLabel,
+        movedTo: flight.toAccount,
+        movedToLabel: flight.toLabel,
+        movedAt: now,
+      };
+    else delete placements[employee.id];
+    this.#state = { ...this.#state, placements };
+    const line =
+      flight.kind === 'back'
+        ? `The plan ${quoted(flight.toLabel)} can be used again: the office moved ${employee.name} back to it from ` +
+          `${quoted(flight.fromLabel)}.`
+        : flight.kind === 'away'
+          ? `The office moved ${employee.name} from ${quoted(flight.fromLabel)} to ${quoted(flight.toLabel)} because ` +
+            `${quoted(flight.fromLabel)} cannot be used (${flight.reason}).`
+          : `${employee.name} was moved from ${quoted(flight.fromLabel)} to ${quoted(flight.toLabel)} at the request ` +
+            `of ${flight.actor}: ${flight.reason}.`;
+    this.ports.post(employee.owner, line);
+    this.ports.audit({
+      admin: flight.actor,
+      action: 'plan-fallback-moved',
+      target: employee.id,
+      detail: { moveId: flight.moveId, kind: flight.kind, from: flight.fromAccount, to: flight.toAccount },
+    });
+  }
+
+  #failedMove(flight: PlanFallbackInFlight, record: PlanMoveRecord, now: number): void {
+    const failed = { ...this.#state.failed, [flight.employeeId]: { ...this.#state.failed[flight.employeeId] } };
+    failed[flight.employeeId]![flight.toAccount] = now;
+    this.#state = { ...this.#state, failed };
+    this.ports.log(
+      `[plan-fallback] the move of ${flight.employeeId} to ${flight.toAccount} ended without moving them (${record.phase})`
+    );
+    this.ports.audit({
+      admin: flight.actor,
+      action: 'plan-fallback-move-failed',
+      target: flight.employeeId,
+      detail: { moveId: flight.moveId, kind: flight.kind, to: flight.toAccount, phase: record.phase },
+    });
+  }
+
+  /** Who may be looked at: in the office, in a laptop, on a plan, and not being moved. */
+  #watched(employee: FallbackEmployee): boolean {
+    return (
+      employee.inOffice &&
+      employee.docker &&
+      !employee.bindingMigration &&
+      !!employee.plan &&
+      !this.#open.has(employee.id) &&
+      this.#state.inFlight?.employeeId !== employee.id
+    );
+  }
+
+  /** One read of each watched agent's screen: refusals, and extra (paid) usage on its plan. */
+  async #look(employees: readonly FallbackEmployee[], now: number): Promise<void> {
+    for (const employee of employees) {
+      if (!this.#watched(employee)) {
+        this.#runs.delete(employee.id);
+        continue;
+      }
+      if (this.ports.turn(employee).turn === 'working') {
+        this.#runs.delete(employee.id);
+        this.#stale.delete(employee.id);
+        continue;
+      }
+      const screen = await this.ports.screen(employee).catch(() => null);
+      const stale = screen !== null && this.#stale.get(employee.id) === digest(bottomRows(screen));
+      if (!stale) this.#stale.delete(employee.id);
+      const reading = stale ? null : readPlanScreen(screen, now);
+      const run = nextRefusalRun(this.#runs.get(employee.id), reading, employee.plan!.id, now);
+      if (run) this.#runs.set(employee.id, run);
+      else this.#runs.delete(employee.id);
+      if (reading && reading.kind !== 'limit' && reading.extraUsage) this.#extraUsage(employee.plan!.id, now);
+    }
+  }
+
+  #extraUsage(accountId: string, now: number): void {
+    const last = this.#state.extraUsage[accountId];
+    if (last !== undefined && now - last < HOUR) return;
+    this.#state = { ...this.#state, extraUsage: { ...this.#state.extraUsage, [accountId]: now } };
+    this.#dirty = true;
+  }
+
+  #needsPlans(employees: readonly FallbackEmployee[]): boolean {
+    return (
+      Object.keys(this.#state.placements).length > 0 ||
+      Object.values(this.#state.marks).some((mark) => mark.clearedAt === undefined) ||
+      [...this.#runs.values()].some((run) => refusalHolds(run, this.policy)) ||
+      employees.some((employee) => this.#watched(employee) && employee.plan!.provider !== 'anthropic')
+    );
+  }
+
+  /** What this pass found of each plan that someone works on: unusable (and why), usable, or nothing either way. */
+  #evidence(
+    employees: readonly FallbackEmployee[],
+    readings: readonly FallbackPlanReading[] | undefined,
+    now: number
+  ): { bad: Map<string, { kind: 'signed-out' | 'refused'; reason: string }>; good: Map<string, Evidence> } {
+    const bad = new Map<string, { kind: 'signed-out' | 'refused'; reason: string }>(),
+      good = new Map<string, Evidence>();
+    // `working`: an agent on the plan is in a turn, so the provider serves it. `signed-in`: a sign-in of it works,
+    // which says nothing of a provider that refuses a signed-in plan.
+    const better = (id: string, value: Evidence) => good.set(id, good.get(id) === 'working' ? 'working' : value);
+    for (const employee of employees.filter((row) => this.#watched(row))) {
+      const plan = employee.plan!;
+      if (this.ports.turn(employee).turn === 'working') better(plan.id, 'working');
+      if (plan.provider === 'anthropic' && this.ports.signedInSomewhere(plan.id)) better(plan.id, 'signed-in');
+      if (plan.provider === 'anthropic' && this.ports.signedInNowhere(plan.id))
+        bad.set(plan.id, { kind: 'signed-out', reason: 'signed in nowhere' });
+      const run = this.#runs.get(employee.id);
+      if (refusalHolds(run, this.policy) && run!.accountId === plan.id && bad.get(plan.id)?.kind !== 'signed-out')
+        bad.set(plan.id, { kind: 'refused', reason: run!.reason });
+    }
+    for (const reading of readings ?? []) {
+      if (reading.provider === 'anthropic') continue;
+      const watched = employees.some((row) => this.#watched(row) && row.plan!.id === reading.id);
+      if (!reading.signedOut || !watched) this.#signedOutSince.delete(reading.id);
+      else if (!this.#signedOutSince.has(reading.id)) this.#signedOutSince.set(reading.id, now);
+      if (reading.signedIn && watched) better(reading.id, 'signed-in');
+      const since = this.#signedOutSince.get(reading.id);
+      if (since !== undefined && now - since >= this.policy.signedOutPersistMs)
+        bad.set(reading.id, { kind: 'signed-out', reason: 'signed out' });
+    }
+    // A plan signed in nowhere is so whatever runs on it: a running client goes on until its next request. A
+    // refusal on one screen is not the plan's while another agent on it is served.
+    for (const [id, found] of bad)
+      if (found.kind === 'refused' && good.get(id) === 'working') bad.delete(id);
+      else good.delete(id);
+    return { bad, good };
+  }
+
+  async #updateMarks(
+    employees: readonly FallbackEmployee[],
+    readings: readonly FallbackPlanReading[] | undefined,
+    now: number
+  ): Promise<void> {
+    const { bad, good } = this.#evidence(employees, readings, now);
+    const marks = { ...this.#state.marks };
+    for (const [id, found] of bad) marks[id] = raise(marks[id], found, now);
+    for (const [id, mark] of Object.entries(marks)) {
+      if (mark.clearedAt !== undefined) {
+        if (now - mark.clearedAt > 7 * 24 * HOUR) delete marks[id];
+        continue;
+      }
+      if (bad.has(id)) continue;
+      const seen = good.get(id),
+        usable = seen === 'working' || (seen === 'signed-in' && mark.kind === 'signed-out');
+      if (usable || (await this.#signedInAgain(id, mark, now))) marks[id] = { ...mark, clearedAt: now };
+    }
+    await this.#dropStaleRefusals(employees, marks);
+    if (JSON.stringify(marks) !== JSON.stringify(this.#state.marks)) {
+      this.#state = { ...this.#state, marks };
+      this.#dirty = true;
+    }
+  }
+
+  /**
+   * An unusable plan nobody can be watched on is taken as usable again once its sign-in at the office changed after
+   * it was last found unusable (the owner signed it in), or, without that, after a long wait that doubles with each
+   * time it turned out unusable again soon after: the move back is then the only way to find out.
+   */
+  async #signedInAgain(id: string, mark: PlanFallbackMark, now: number): Promise<boolean> {
+    const wait = Math.min(mark.strikes, 8) * 6 * HOUR;
+    if (now - mark.lastAt < wait) return false;
+    const changed = await this.ports.signInChangedAt(id).catch(() => undefined);
+    if (changed !== undefined && changed > mark.lastAt) return true;
+    return now - mark.lastAt >= PROBE_MS * 2 ** Math.min(mark.strikes, 3);
+  }
+
+  /** A refusal on screen from before the plan's latest sign-in says nothing about it now. */
+  async #dropStaleRefusals(employees: readonly FallbackEmployee[], marks: PlanFallbackState['marks']): Promise<void> {
+    for (const [employeeId, run] of this.#runs) {
+      const changed = await this.ports.signInChangedAt(run.accountId).catch(() => undefined);
+      if (changed === undefined || changed <= run.since) continue;
+      this.#runs.delete(employeeId);
+      const employee = employees.find((row) => row.id === employeeId);
+      const screen = employee ? await this.ports.screen(employee).catch(() => null) : null;
+      if (screen !== null) this.#stale.set(employeeId, digest(bottomRows(screen)));
+      const mark = marks[run.accountId];
+      if (mark && mark.clearedAt === undefined && mark.kind === 'refused' && changed > mark.lastAt)
+        marks[run.accountId] = { ...mark, clearedAt: this.ports.now() };
+    }
+  }
+
+  /** An employee the office moved who is now on another plan was moved by someone else: they stay there. */
+  #forgetMovedByOthers(employees: readonly FallbackEmployee[]): void {
+    const placements = { ...this.#state.placements };
+    for (const [id, placement] of Object.entries(placements)) {
+      const employee = employees.find((row) => row.id === id);
+      if (employee && (this.#state.inFlight?.employeeId === id || this.#open.has(id))) continue;
+      if (employee?.plan?.id === placement.movedTo) continue;
+      delete placements[id];
+      const where = !employee
+        ? 'is no longer registered'
+        : employee.plan?.id === placement.originalAccountId
+          ? 'is on their own plan again'
+          : 'was moved by someone else; the office leaves them where they are';
+      this.ports.log(`[plan-fallback] ${id} ${where}`);
+      this.ports.audit({
+        admin: 'office supervisor',
+        action: 'plan-fallback-forget',
+        target: id,
+        detail: { original: placement.originalAccountId, movedTo: placement.movedTo, now: employee?.plan?.id ?? null },
+      });
+    }
+    if (Object.keys(placements).length !== Object.keys(this.#state.placements).length) {
+      this.#state = { ...this.#state, placements };
+      this.#dirty = true;
+    }
+  }
+
+  /** Why the office does not move this employee now, or undefined when it may try. */
+  #held(employee: FallbackEmployee, now: number): string | undefined {
+    if (!this.ports.granted(employee.owner))
+      return 'the company setting supervisorPlanFallback (or supervisorEnabled or supervisorAutoRepair) is off';
+    if (!employee.inOffice) return 'they are out of the office, and the office moves nobody who is';
+    if (!employee.docker || employee.bindingMigration) return 'they do not work in a laptop of their own right now';
+    if (this.#open.has(employee.id)) return 'a plan move of theirs is open';
+    if (this.#state.inFlight || this.#requesting) return 'another move the office requested has to finish first';
+    const busy = this.ports.busy(employee);
+    if (busy) return `another step is running: ${busy}`;
+    const last = this.#state.lastMoveAt[employee.id];
+    if (last !== undefined && now - last < this.policy.employeeSpacingMs)
+      return 'the office moves one employee at most once an hour';
+    if ((this.#retryAt.get(employee.id) ?? 0) > now) return 'the last request was refused; it is asked again shortly';
+    const gate = this.#gate(employee, now);
+    return gate.ok ? undefined : gate.waitingFor;
+  }
+
+  async #decide(employees: readonly FallbackEmployee[], now: number): Promise<void> {
+    let plans: FallbackPlan[] | undefined;
+    const read = async () => (plans ??= await this.#plans(employees, false));
+    for (const employee of [...employees].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))) {
+      const plan = employee.plan;
+      if (!plan) continue;
+      const mark = this.#active(plan.id),
+        placement = this.#state.placements[employee.id];
+      if (this.#state.inFlight?.employeeId === employee.id) this.#reportMoving(employee, this.#state.inFlight);
+      else if (mark) await this.#away(employee, mark, await read(), now);
+      else if (placement && placement.movedTo === plan.id) await this.#back(employee, placement, await read(), now);
+    }
+  }
+
+  #reportMoving(employee: FallbackEmployee, flight: PlanFallbackInFlight): void {
+    this.#reports.set(employee.id, {
+      employeeId: employee.id,
+      state: flight.kind === 'back' ? 'moving-back' : 'moving',
+      plan: flight.kind === 'back' ? flight.toLabel : flight.fromLabel,
+      sentence: `The office is moving them from ${quoted(flight.fromLabel)} to ${quoted(flight.toLabel)} (${flight.reason}).`,
+      since: flight.at,
+    });
+  }
+
+  async #away(employee: FallbackEmployee, mark: PlanFallbackMark, plans: FallbackPlan[], now: number): Promise<void> {
+    const plan = employee.plan!,
+      unusable = this.#unusable(mark);
+    const choice = chooseFallbackTarget({
+      currentAccountId: plan.id,
+      currentProvider: plan.provider,
+      plans,
+      failed: new Map(Object.entries(this.#state.failed[employee.id] ?? {})),
+      now,
+      policy: this.policy,
+    });
+    const needsOwner = `Sign the plan ${quoted(plan.label)} in again (Plans).`;
+    const held = choice.target ? this.#held(employee, now) : undefined;
+    if (choice.target && !held) {
+      const reason = mark.kind === 'signed-out' ? 'it is signed in nowhere' : mark.reason;
+      try {
+        await this.requestPlanMove({ employeeId: employee.id, toAccount: choice.target.id, reason, kind: 'away' });
+        if (this.#state.inFlight) return this.#reportMoving(employee, this.#state.inFlight);
+      } catch (error) {
+        this.ports.log(`[plan-fallback] ${employee.id}: the move was not started (${describe(error)})`);
+      }
+    }
+    const sentence = choice.target
+      ? `Their plan ${quoted(plan.label)} cannot be used (${unusableWords(unusable)}). The office moves them to ` +
+        `${quoted(choice.target.label)}; it is waiting because ${held ?? 'the move service did not accept the move yet'}.`
+      : describeWaiting(plan.label, unusable, choice);
+    this.#reports.set(employee.id, {
+      employeeId: employee.id,
+      state: 'waiting',
+      plan: plan.label,
+      sentence,
+      since: mark.since,
+      needsOwner,
+    });
+  }
+
+  async #back(
+    employee: FallbackEmployee,
+    placement: PlanFallbackState['placements'][string],
+    plans: FallbackPlan[],
+    now: number
+  ): Promise<void> {
+    const original = plans.find((row) => row.id === placement.originalAccountId);
+    const originalMark = this.#active(placement.originalAccountId);
+    const refusal = original
+      ? targetRefusal(original, this.#state.failed[employee.id]?.[original.id], now, this.policy)
+      : 'it is no longer listed';
+    const report = (sentence: string, needsOwner?: string): void => {
+      this.#reports.set(employee.id, {
+        employeeId: employee.id,
+        state: 'moved',
+        plan: placement.originalLabel,
+        sentence,
+        since: placement.movedAt,
+        ...(needsOwner ? { needsOwner } : {}),
+      });
+    };
+    const moved = `The office moved them off their own plan ${quoted(placement.originalLabel)} to ${quoted(placement.movedToLabel)}.`;
+    if (originalMark)
+      return report(
+        `${moved} It moves them back once ${quoted(placement.originalLabel)} can be used again.`,
+        `Sign the plan ${quoted(placement.originalLabel)} in again (Plans).`
+      );
+    const held = refusal ?? this.#held(employee, now);
+    if (!held)
+      try {
+        await this.requestPlanMove({
+          employeeId: employee.id,
+          toAccount: placement.originalAccountId,
+          reason: 'their own plan can be used again',
+          kind: 'back',
+        });
+        if (this.#state.inFlight) return this.#reportMoving(employee, this.#state.inFlight);
+      } catch (error) {
+        this.ports.log(`[plan-fallback] ${employee.id}: the move back was not started (${describe(error)})`);
+      }
+    report(
+      `${moved} Their own plan can be used again. The move back is waiting because ` +
+        `${held ?? 'the move service did not accept it yet'}.`
+    );
+  }
+
+  /** The owner is told about each unusable plan once, and again at most once a day while it lasts. */
+  #tell(employees: readonly FallbackEmployee[], now: number): void {
+    for (const [id, mark] of Object.entries(this.#state.marks)) {
+      if (mark.clearedAt !== undefined) continue;
+      const notice = this.#state.notices[id];
+      if (notice && notice.since === mark.since && now - notice.at < this.policy.noticeRepeatMs) continue;
+      const affected = employees.filter(
+        (row) => row.plan?.id === id || this.#state.placements[row.id]?.originalAccountId === id
+      );
+      if (!affected.length) continue;
+      const label = affected.find((row) => row.plan?.id === id)?.plan?.label ?? this.#labelOf(id, affected);
+      for (const owner of new Set(affected.map((row) => row.owner))) {
+        const rows = affected.filter((row) => row.owner === owner).map((row) => this.#noticeRow(row));
+        this.ports.post(owner, describePlanUnusable(label, this.#unusable(mark), rows, !this.ports.granted(owner)));
+      }
+      this.#state = { ...this.#state, notices: { ...this.#state.notices, [id]: { since: mark.since, at: now } } };
+      this.#dirty = true;
+    }
+  }
+
+  #labelOf(id: string, affected: readonly FallbackEmployee[]): string {
+    for (const row of affected) {
+      const placement = this.#state.placements[row.id];
+      if (placement?.originalAccountId === id) return placement.originalLabel;
+    }
+    return id;
+  }
+
+  #noticeRow(employee: FallbackEmployee): NoticeEmployee {
+    const flight = this.#state.inFlight,
+      placement = this.#state.placements[employee.id];
+    if (flight?.employeeId === employee.id && flight.kind === 'away')
+      return { name: employee.name, movedTo: flight.toLabel, moving: true, otherProvider: this.#otherProvider(flight) };
+    if (placement && employee.plan?.id === placement.movedTo)
+      return { name: employee.name, movedTo: placement.movedToLabel, otherProvider: false };
+    return { name: employee.name };
+  }
+
+  #otherProvider(flight: PlanFallbackInFlight): boolean {
+    const rows = this.#plansRead?.rows ?? [];
+    const from = rows.find((row) => row.id === flight.fromAccount)?.provider,
+      to = rows.find((row) => row.id === flight.toAccount)?.provider;
+    return !!from && !!to && from !== to;
+  }
+}
+
+/** A plan found unusable on this pass. A plan found so again within a day of being taken as usable earns a strike. */
+function raise(
+  mark: PlanFallbackMark | undefined,
+  found: { kind: 'signed-out' | 'refused'; reason: string },
+  now: number
+): PlanFallbackMark {
+  if (mark && mark.clearedAt === undefined) return { ...mark, kind: found.kind, reason: found.reason, lastAt: now };
+  const strikes = mark?.clearedAt !== undefined && now - mark.clearedAt < STRIKE_WINDOW_MS ? mark.strikes + 1 : 0;
+  return { kind: found.kind, reason: found.reason, since: now, lastAt: now, strikes };
+}
+
+/** The type of a failure and its message when it is the move service's own sentence. Never a path. */
+function describe(error: unknown): string {
+  if (error instanceof PlanMoveError) return error.message.slice(0, 300);
+  if (!error || typeof error !== 'object') return 'unknown failure';
+  const value = error as { name?: unknown; code?: unknown };
+  const code = typeof value.code === 'string' && /^[A-Z][A-Z0-9_]{1,96}$/.test(value.code) ? value.code : undefined;
+  const name = typeof value.name === 'string' && /^[A-Za-z]{1,40}$/.test(value.name) ? value.name : 'Error';
+  return code ?? name;
+}
+
+export { emptyPlanFallbackState };

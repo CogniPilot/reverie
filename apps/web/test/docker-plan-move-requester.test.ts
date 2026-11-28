@@ -21,6 +21,7 @@ import {
   captureDockerPlanMoveOriginalRequester,
   captureDockerPlanMoveRequester,
   captureDockerPlanMoveSupervisorRequester,
+  captureDockerPlanMoveFallbackRequester,
   requireDockerPlanMoveRequesterSource,
   requireDockerPlanMoveRequesterReservation,
   requireDockerPlanMoveRequesterCurrent,
@@ -933,5 +934,80 @@ describe('a plan move asked by the agent of an office supervisor escalation', ()
       choice: { moveId: f.record.id, toAccount: f.record.toAccount, forceBusy: false },
     });
     expect(await f.capture(headers)).toBe(403);
+  });
+});
+
+describe('the office supervisor under the owner’s standing plan fallback grant', () => {
+  const forced = (f: Awaited<ReturnType<typeof fixture>>) => ({
+    target: {
+      employeeId: f.record.employeeId,
+      sessionId: f.record.oldSession,
+      sessionGeneration: 1,
+      choice: { moveId: f.record.id, toAccount: f.record.toAccount, forceBusy: true },
+    },
+    input: { ...f.input, forceBusy: true },
+  });
+
+  it('reserves exactly the forced choice it was captured for, while the grant holds', async () => {
+    const f = await fixture();
+    let on = true;
+    const { target, input } = forced(f);
+    const proof = captureDockerPlanMoveFallbackRequester(target, f.company, () => {}, {
+      owner: undefined,
+      current: () => on,
+    });
+    expect(requireDockerPlanMoveRequesterReservation(proof, input, undefined)).toMatchObject({
+      requester: { kind: 'supervisor', grant: 'plan-fallback' },
+      purpose: 'choice',
+      employeeId: f.record.employeeId,
+    });
+    expect(() => requireDockerPlanMoveRequesterReservation(proof, { ...input, toAccount: 'other' }, undefined)).toThrow();
+    on = false;
+    expect(() => requireDockerPlanMoveRequesterSource(proof, f.record.employeeId, undefined)).toThrow();
+    on = true;
+    expect(() => requireDockerPlanMoveRequesterSource(proof, f.record.employeeId, undefined)).toThrow();
+  });
+
+  it('is refused while the grant is off, for a move that is not forced, one back into the office, or an original', async () => {
+    const f = await fixture();
+    const { target } = forced(f);
+    const grant = { owner: undefined, current: () => true };
+    expect(() =>
+      captureDockerPlanMoveFallbackRequester(target, f.company, () => {}, { ...grant, current: () => false })
+    ).toThrow(/grant is off/);
+    expect(() =>
+      captureDockerPlanMoveFallbackRequester(
+        { ...target, choice: { ...target.choice, forceBusy: false } },
+        f.company,
+        () => {},
+        grant
+      )
+    ).toThrow(/only continue/);
+    expect(() =>
+      captureDockerPlanMoveFallbackRequester(
+        { ...target, choice: { ...target.choice, returnToOffice: true } },
+        f.company,
+        () => {},
+        grant
+      )
+    ).toThrow(/only continue/);
+    expect(() =>
+      captureDockerPlanMoveFallbackRequester({ ...target, purpose: 'original' }, f.company, () => {}, grant)
+    ).toThrow(/retained journal/);
+    expect(() =>
+      captureDockerPlanMoveFallbackRequester({ ...target, sessionGeneration: 2 }, f.company, () => {}, grant)
+    ).toThrow(/Exact current/);
+  });
+
+  it('never captures an employee who is out of the office, and ends once the owner stops them', async () => {
+    const away = await fixture(undefined, true);
+    const grant = { owner: undefined, current: () => true };
+    expect(() => captureDockerPlanMoveFallbackRequester(forced(away).target, away.company, () => {}, grant)).toThrow();
+    const f = await fixture();
+    const proof = captureDockerPlanMoveFallbackRequester(forced(f).target, f.company, () => {}, grant);
+    await f.store.update((state) => {
+      state.employees[0]!.desiredRunning = false;
+    });
+    expect(() => requireDockerPlanMoveRequesterSource(proof, f.record.employeeId, undefined)).toThrow();
   });
 });

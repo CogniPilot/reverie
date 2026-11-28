@@ -371,12 +371,15 @@ describe('a plan that is signed in nowhere', () => {
   it('is told once more when a sign-in is held again, and the laptops get it without anybody asking', async () => {
     const office = new Copy('office', emptied),
       burt = new Copy('laptop:burt', emptied);
-    const { state, pass } = watched([office, burt]);
+    const { state, pass, reconciler } = watched([office, burt]);
     await pass(3);
+    // What the plan fallback reads: the verdict that was told, until a pass finds a usable sign-in.
+    expect(reconciler.signedInNowhere(plan)).toBe(true);
     // The account holder signs the plan in at the office.
     const signedIn = file(state.now + 8 * HOUR, 9);
     office.text = signedIn;
     await pass();
+    expect(reconciler.signedInNowhere(plan)).toBe(false);
     expect(burt.text).toBe(signedIn);
     expect(state.events).toEqual([
       { accountId: plan, usable: false },

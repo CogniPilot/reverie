@@ -36,8 +36,9 @@ export interface DockerPlanMoveRequesterScope {
   /** Correlation/audit DATA only; current permissions are checked independently. */
   readonly requester:
     | { readonly kind: 'owner' }
-    /** The office supervisor continuing an original held move. Never a new choice. */
-    | { readonly kind: 'supervisor' }
+    /** The office supervisor continuing an original held move. With `grant`, a new choice under the owner's
+     * standing plan fallback grant (company setting `supervisorPlanFallback`); never one without it. */
+    | { readonly kind: 'supervisor'; readonly grant?: 'plan-fallback' }
     | {
         readonly kind: 'agent';
         readonly employeeId: string;
@@ -126,6 +127,24 @@ export function requireDockerPlanMoveRequesterCurrent(
 ): void {
   DockerPlanMoveRequester.prototype.current.call(genuine(proof), record, state);
 }
+/**
+ * What the office supervisor, which carries no request, may capture. The original of a held move, as before; and,
+ * only under the owner's standing plan fallback grant, a new choice that is a forced move (the agent of a plan that
+ * cannot be used cannot approve its own switch) and never one that brings an employee back into the office.
+ */
+function supervisorAdmitted(
+  target: z.output<typeof targetSchema>,
+  original: Readonly<PlanMoveRecord> | undefined,
+  supervisor: { readonly grant?: 'plan-fallback' } | undefined
+): boolean {
+  if (!supervisor || isMultiUserMode()) return false;
+  if (original) return target.purpose === 'original' && supervisor.grant === undefined;
+  return (
+    supervisor.grant === 'plan-fallback' &&
+    target.purpose === 'choice' &&
+    (!target.choice || (target.choice.forceBusy && !target.choice.returnToOffice))
+  );
+}
 function captureRequester(
   request: FastifyRequest | undefined,
   input: DockerPlanMoveRequesterTarget,
@@ -134,14 +153,15 @@ function captureRequester(
   ownerAuth: Pick<OwnerAuthService, 'session'> | undefined,
   runtimeCurrent: () => void,
   original?: Readonly<PlanMoveRecord>,
-  /** In place of a request: the office supervisor, for the original of a held move only. */
-  supervisor?: { readonly owner: string | undefined; current(): boolean }
+  /** In place of a request: the office supervisor, for the original of a held move, or for a new choice under the
+   * owner's standing plan fallback grant (`grant`), which its `current` checks. */
+  supervisor?: { readonly owner: string | undefined; current(): boolean; readonly grant?: 'plan-fallback' }
 ): DockerPlanMoveRequester {
   if (!(company instanceof CompanyService)) throw new PlanMoveError('Actual company plan authority required', 403);
   const target = targetSchema.parse(input),
     identity = request ? dockerWorkerIdentityOf(request) : undefined,
     owner = request ? ownerFor(request) : supervisor?.owner;
-  if (!request && (!supervisor || !original || target.purpose !== 'original' || isMultiUserMode()))
+  if (!request && !supervisorAdmitted(target, original, supervisor))
     throw new PlanMoveError('The office supervisor may only continue the original of a held move', 403);
   if (
     request &&
@@ -196,7 +216,9 @@ function captureRequester(
         }
       : request
         ? { kind: 'owner' }
-        : { kind: 'supervisor' },
+        : supervisor?.grant
+          ? { kind: 'supervisor', grant: supervisor.grant }
+          : { kind: 'supervisor' },
     employeeId: employee.id,
     owner,
     sessionId: sourceBinding.sessionId,
@@ -406,5 +428,32 @@ export async function captureDockerPlanMoveSupervisorRequester(
     runtimeCurrent,
     record,
     { owner: record.owner, current: () => supervisor.current() }
+  );
+}
+/** The office supervisor requesting a NEW move of an employee whose own plan cannot be used, under the owner's
+ * standing grant (company setting `supervisorPlanFallback`), which `supervisor.current` checks together with the
+ * office's readiness, at capture and at every later check of the move. It is the same requester as an owner's
+ * forced move in everything else: the exact current employee, session, generation and binding, an employee in the
+ * office, the exact reserved choice, and a forced move only (the agent cannot approve its own switch). It carries
+ * no request, so it never settles a restored source and never brings an employee back into the office. */
+export function captureDockerPlanMoveFallbackRequester(
+  input: DockerPlanMoveRequesterTarget,
+  company: CompanyService,
+  runtimeCurrent: () => void,
+  supervisor: { readonly owner: string | undefined; current(): boolean }
+): DockerPlanMoveRequester {
+  if (input.purpose === 'original')
+    throw new PlanMoveError('Original recovery requires the actual retained journal', 403);
+  runtimeCurrent();
+  if (!supervisor.current()) throw new PlanMoveError('The plan fallback grant is off or the office is not ready', 403);
+  return captureRequester(
+    undefined,
+    input,
+    company,
+    { authSessions: null },
+    undefined,
+    runtimeCurrent,
+    undefined,
+    { owner: supervisor.owner, current: () => supervisor.current(), grant: 'plan-fallback' }
   );
 }
