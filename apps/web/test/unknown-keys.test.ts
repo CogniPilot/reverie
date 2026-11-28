@@ -97,18 +97,25 @@ describe('an unknown key inside an array whose elements have no id', () => {
     expect(withUnknownKeys(moved, unknown)).toEqual({
       value: { ...moved, plain: [{ n: 3 }, { n: 1, extra: 'of one' }, { n: 2 }] },
       dropped: [],
+      apart: [],
     });
     // Its own element edited, nothing else moved: the same element.
     const edited = { ...value, plain: [{ n: 10 }, { n: 2 }, { n: 3 }] };
     expect(withUnknownKeys(edited, unknown).value.plain[0]).toEqual({ n: 10, extra: 'of one' });
   });
 
-  it('is never put into a different element: such a write is refused', () => {
+  it('is never put into a different element: it is set apart, not lost, and the write goes on', () => {
     const { value, unknown } = read();
     // The element that held it was removed and another added: same length, every place now another element.
     const replaced = { ...value, plain: [{ n: 2 }, { n: 3 }, { n: 4 }] };
-    expect(withUnknownKeys(replaced, unknown)).toMatchObject({ dropped: ['plain[0].extra'] });
-    expect(withUnknownKeys(replaced, unknown).value.plain).toEqual([{ n: 2 }, { n: 3 }, { n: 4 }]);
+    const kept = withUnknownKeys(replaced, unknown);
+    expect(kept.dropped).toEqual([]);
+    expect(kept.apart).toEqual([expect.objectContaining({ key: 'extra', value: 'of one' })]);
+    expect(kept.value.plain).toEqual([{ n: 2 }, { n: 3 }, { n: 4 }]);
+    // Two elements changed at once (an office rolled back, editing as it always did): the same.
+    const twoEdits = { ...value, plain: [{ n: 10 }, { n: 20 }, { n: 3 }] };
+    expect(withUnknownKeys(twoEdits, unknown)).toMatchObject({ dropped: [], apart: [{ key: 'extra' }] });
+    expect(withUnknownKeys(twoEdits, unknown).value.plain).toEqual([{ n: 10 }, { n: 20 }, { n: 3 }]);
   });
 });
 

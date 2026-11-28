@@ -276,15 +276,46 @@ export class CompanyStore {
     this.#unknownKeysLogged = names;
     return value;
   }
-  /** What a write stores: `state` with the unknown keys read from the file put back. A write that would lose one is refused. */
-  #keepingUnknownKeys(state: CompanyState, unknown: readonly UnknownKey[]): CompanyState {
+  /**
+   * What a write stores: `state` with the unknown keys read from the file put back. A write that would lose one is
+   * refused. Keys of list elements without an `id` that this write changed beyond telling which element is which are
+   * kept in their own record beside the file (`#keepApart`), never put into another element, and the write goes on.
+   */
+  async #keepingUnknownKeys(state: CompanyState, unknown: readonly UnknownKey[]): Promise<CompanyState> {
     const kept = withUnknownKeys(state, unknown);
     if (kept.dropped.length > 0)
       throw new Error(
         `This change was not saved: it removes records that hold keys a newer version wrote (${kept.dropped.join(', ')}), ` +
           'and this version cannot keep them.'
       );
+    if (kept.apart.length > 0) await this.#keepApart(kept.apart);
     return kept.value;
+  }
+
+  /** The side record of keys a newer version wrote that this one could not put back: `company.json.kept-keys.json`. */
+  get keptKeysFile(): string {
+    return `${this.file}.kept-keys.json`;
+  }
+
+  /**
+   * Add keys to the side record, with where they were and when they were set apart. Written whole and renamed into
+   * place; a record that cannot be written refuses the save, so nothing is lost.
+   */
+  async #keepApart(entries: readonly UnknownKey[]): Promise<void> {
+    let earlier: unknown[] = [];
+    try {
+      const parsed: unknown = JSON.parse(await fs.readFile(this.keptKeysFile, 'utf8'));
+      if (Array.isArray(parsed)) earlier = parsed;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    const now = Date.now();
+    const added = entries.map((entry) => ({ where: describeUnknownKey(entry), key: entry.key, value: entry.value, at: entry.at, keptAt: now }));
+    await writeCompanyStateFile(this.keptKeysFile, JSON.stringify([...earlier, ...added].slice(-1000), null, 2));
+    console.warn(
+      `[company] ${this.file}: keys a newer version wrote could not be put back into the same list element ` +
+        `(${added.map((row) => row.where).join(', ')}); they are kept in ${this.keptKeysFile}`
+    );
   }
 
   async init(): Promise<void> {
@@ -625,7 +656,7 @@ export class CompanyStore {
               const validation = validateAuthority();
               if (validation !== undefined) await validation;
             }
-            const serialized = JSON.stringify(this.#keepingUnknownKeys(current, unknown));
+            const serialized = JSON.stringify(await this.#keepingUnknownKeys(current, unknown));
             if (observation || stopped) observationAttempted = JSON.stringify(CompanyStateSchema.parse(current));
             await writeCanonicalState(this.file, serialized, validateAuthority, () => {
               issued = true;

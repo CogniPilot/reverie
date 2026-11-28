@@ -177,16 +177,30 @@ export function describeUnknownKey(entry: UnknownKey): string {
 
 /**
  * A copy of `value` with every remembered key put back where it was. `dropped` names those whose object this write
- * no longer has (a removed record); a writer must refuse such a write rather than lose them.
+ * no longer has (a removed record); a writer must refuse such a write rather than lose them. `apart`: keys of a list
+ * element without an `id` that this write changed beyond telling which element it is (two or more elements changed,
+ * or it moved among changed ones). They are put into no element; a writer keeps them in a record of their own and
+ * lets the write go through.
  */
-export function withUnknownKeys<T>(value: T, unknown: readonly UnknownKey[]): { value: T; dropped: string[] } {
-  if (unknown.length === 0) return { value, dropped: [] };
+export function withUnknownKeys<T>(
+  value: T,
+  unknown: readonly UnknownKey[]
+): { value: T; dropped: string[]; apart: UnknownKey[] } {
+  if (unknown.length === 0) return { value, dropped: [], apart: [] };
   const copy = structuredClone(value);
   const dropped: string[] = [];
+  const apart: UnknownKey[] = [];
   for (const entry of unknown) {
     const holder = find(copy, entry.at);
-    if (!holder) dropped.push(describeUnknownKey(entry));
-    else if (!(entry.key in holder)) holder[entry.key] = structuredClone(entry.value);
+    if (holder) {
+      if (!(entry.key in holder)) holder[entry.key] = structuredClone(entry.value);
+    } else if (knownByContent(entry)) apart.push(entry);
+    else dropped.push(describeUnknownKey(entry));
   }
-  return { value: copy, dropped };
+  return { value: copy, dropped, apart };
+}
+
+/** The key sat in a list element without an `id`, known only by what it held. */
+function knownByContent(entry: UnknownKey): boolean {
+  return entry.at.some((step) => typeof step !== 'string' && step.id === undefined && step.element !== undefined);
 }

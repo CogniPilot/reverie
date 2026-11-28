@@ -2015,9 +2015,13 @@ row, say) is refused, with a sentence naming the keys; other saves continue.
 A record found by its `id` keeps its keys wherever it moves. A record without
 an `id` (a company's settings, for one) is known by what it held: its keys go
 back to the one record that still holds exactly that, or, when it was edited,
-to its place while no other record of its list moved or changed. A save that
-would leave the office unable to tell which record is the one (it was removed,
-or others moved around it) is refused, never written into another record.
+to its place while no other record of its list moved or changed. When a save
+leaves the office unable to tell which record is the one (it was removed, or
+two or more records of the list changed, as an office rolled back to an older
+version edits them), the keys are written into no record: they are kept, with
+where they were, in `company.json.kept-keys.json` beside the file, the save
+goes through, and the console log says so. A side record that cannot be
+written refuses the save, so nothing is lost.
 Unknown settings in the image's runtime configuration are logged and ignored.
 
 **An update the new image cannot start on.** Before an update stops the
