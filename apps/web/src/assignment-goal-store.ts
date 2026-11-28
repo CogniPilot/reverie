@@ -16,14 +16,18 @@ import { z } from 'zod';
 import type { AssignmentGoalRecord } from './assignment-goal-policy.js';
 import { writeCompanyStateFile } from './company-store.js';
 
-const Record_ = z
+const Shown = z
   .object({
     text: z.string().min(1).max(4000),
     items: z.array(z.string().min(1).max(64)).max(100),
-    state: z.enum(['typed', 'set', 'ended', 'superseded', 'cleared']),
     at: z.number().int().nonnegative().safe(),
   })
   .strict();
+const Record_ = Shown.extend({
+  state: z.enum(['typed', 'set', 'ended', 'superseded', 'cleared']),
+  /** A replacement still typed: the office's goal it replaces, on screen until the replacement shows. */
+  previous: Shown.optional(),
+}).strict();
 const File = z
   .object({
     version: z.literal(1),

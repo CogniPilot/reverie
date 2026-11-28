@@ -40,6 +40,7 @@ import {
   type AssignmentGoal,
   type AssignmentGoalRecord,
   type ContextResetCause,
+  type ShownGoal,
 } from './assignment-goal-policy.js';
 import type { AssignmentGoalStore } from './assignment-goal-store.js';
 import type { Issue } from './board-types.js';
@@ -280,7 +281,7 @@ export class AssignmentGoalService {
       newConversationAt: this.newConversationAt.get(employee.id) ?? 0,
     });
     if ((plan.kind === 'none' || plan.kind === 'leave') && plan.record && record)
-      await this.mark(employee, record, plan.record);
+      await this.mark(employee, plan.record);
     switch (plan.kind) {
       case 'none':
       case 'leave':
@@ -289,13 +290,14 @@ export class AssignmentGoalService {
       case 'clear':
         return this.clearGoal(employee, session, record!, waitMs);
       case 'set':
-        return this.setGoal(employee, session, plan.goal, record, plan.replaces, waitMs);
+        return this.setGoal(employee, session, plan.goal, record, plan.shown, waitMs);
     }
   }
 
   /** Record a change the screen showed: the office's goal confirmed, ended by itself, or replaced by someone else. */
-  private async mark(employee: ModelEmployee, record: AssignmentGoalRecord, state: AssignmentGoalRecord['state']) {
-    await this.deps.store.set(employee.id, { ...record, state });
+  private async mark(employee: ModelEmployee, record: AssignmentGoalRecord) {
+    const state = record.state;
+    await this.deps.store.set(employee.id, record);
     const action = state === 'set' ? 'assignment_goal_set' : `assignment_goal_${state}`;
     this.log(`${employee.name}: goal ${state}: ${record.text}`);
     this.audit(employee, action, { text: record.text, items: record.items });
@@ -320,13 +322,21 @@ export class AssignmentGoalService {
     session: GoalSession,
     goal: AssignmentGoal,
     previous: AssignmentGoalRecord | undefined,
-    replaces: boolean,
+    shown: ShownGoal | undefined,
     waitMs: number
   ): Promise<void> {
     const command = `/goal ${goal.text}`;
+    const replaces = shown !== undefined;
     if (!this.mayType(employee, command, true)) return;
     // Recorded before anything is typed, so an office restart in between still knows the goal is the office's.
-    const record: AssignmentGoalRecord = { text: goal.text, items: goal.items, state: 'typed', at: this.now() };
+    // A replacement keeps the goal it replaces, which stays the one on screen until the new one shows there.
+    const record: AssignmentGoalRecord = {
+      text: goal.text,
+      items: goal.items,
+      state: 'typed',
+      at: this.now(),
+      ...(shown ? { previous: shown } : {}),
+    };
     await this.deps.store.set(employee.id, record);
     if (!(await this.type(employee, session, command))) {
       // Nothing was typed: what the office owned before stands, and a goal typed by hand now is never taken for its own.
@@ -337,21 +347,21 @@ export class AssignmentGoalService {
     // A replacement shows as the indicator with a fresh elapsed time, or as the turn a new goal starts at once.
     const started = this.now();
     let turnStarted = false;
-    const shown = await this.watch(session, waitMs, (screen) => {
+    const seen = await this.watch(session, waitMs, (screen) => {
       turnStarted ||= session.isWorking;
       const indicator = readGoalIndicator(screen);
       const fresh = (indicator?.state === 'set' && indicator.maxAgeMs) || 0;
       return indicator?.state === 'set' && (!replaces || turnStarted || fresh <= this.now() - started + 60_000);
     });
-    if (shown) {
-      await this.deps.store.set(employee.id, { ...record, state: 'set' });
+    if (seen) {
+      await this.deps.store.set(employee.id, { text: goal.text, items: goal.items, state: 'set', at: record.at });
       this.attempts.delete(employee.id);
       this.log(`${employee.name}: goal ${replaces ? 'replaced' : 'set'}: ${goal.text}`);
       this.audit(employee, replaces ? 'assignment_goal_replaced' : 'assignment_goal_set', {
         text: goal.text,
         items: goal.items,
         total: goal.total,
-        ...(previous ? { previous: previous.text } : {}),
+        ...((shown ?? previous) ? { previous: (shown ?? previous)!.text } : {}),
       });
       return;
     }

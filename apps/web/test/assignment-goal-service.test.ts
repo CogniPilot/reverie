@@ -191,6 +191,28 @@ describe('setting the goal of an employee with open assignments', () => {
     expect(h.session.writes).toHaveLength(2);
   });
 
+  it('does not take its earlier goal, still on screen, for a replacement that never showed, and types it again', async () => {
+    const h = harness();
+    await h.service.tick();
+    h.advance(GOAL_MIN_INTERVAL_MS);
+    h.session.screen = withGoal('5m'); // the first goal
+    h.session.knowsGoal = false; // the replacement does not take
+    h.issues.push(issue('i-2'));
+    await h.service.tick();
+    expect(h.session.writes).toHaveLength(2);
+    await h.service.tick();
+    expect(h.service.status('ada').state).toBe('typed');
+    expect(h.audits.map((a) => a.action)).toEqual(['assignment_goal_set']);
+    h.advance(GOAL_MIN_INTERVAL_MS);
+    h.session.screen = withGoal('10m');
+    h.session.knowsGoal = true;
+    await h.service.tick();
+    expect(typed(h.session)).toHaveLength(3);
+    expect(typed(h.session)[2]).toBe(typed(h.session)[1]);
+    expect(h.service.status('ada')).toMatchObject({ state: 'set', items: ['i-1', 'i-2'] });
+    expect(h.audits.map((a) => a.action)).toEqual(['assignment_goal_set', 'assignment_goal_replaced']);
+  });
+
   it('clears its own goal when nothing is open any more, and sets one again when something is', async () => {
     const h = harness();
     await h.service.tick();

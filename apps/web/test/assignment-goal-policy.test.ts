@@ -117,7 +117,7 @@ describe('which step the goal takes', () => {
     // Its own goal was typed three hours ago; the one on screen is under an hour old.
     expect(plan({ record: record('set'), indicator: shown(0), desired: other })).toMatchObject({
       kind: 'leave',
-      record: 'superseded',
+      record: { state: 'superseded' },
     });
     expect(plan({ record: record('superseded'), indicator: shown(3) })).toMatchObject({ kind: 'leave' });
   });
@@ -132,13 +132,17 @@ describe('which step the goal takes', () => {
       kind: 'set',
       goal: other,
       replaces: true,
+      shown: { text: goal.text, items: ['i-1'], at: NOW - 3 * HOUR },
     });
     expect(plan({ record: record('set'), indicator: shown(3), desired: null })).toEqual({ kind: 'clear' });
-    expect(plan({ record: record('typed'), indicator: shown(3) })).toMatchObject({ kind: 'none', record: 'set' });
+    expect(plan({ record: record('typed'), indicator: shown(3) })).toMatchObject({
+      kind: 'none',
+      record: { state: 'set' },
+    });
   });
 
   it('does not type the same goal again after it ended by itself, unless a new conversation removed it', () => {
-    expect(plan({ record: record('set') })).toMatchObject({ kind: 'none', record: 'ended' });
+    expect(plan({ record: record('set') })).toMatchObject({ kind: 'none', record: { state: 'ended' } });
     expect(plan({ record: record('ended') })).toMatchObject({ kind: 'none' });
     expect(plan({ record: record('ended'), desired: other })).toEqual({ kind: 'set', goal: other, replaces: false });
     expect(plan({ record: record('ended'), newConversationAt: NOW - HOUR })).toEqual({
@@ -149,8 +153,47 @@ describe('which step the goal takes', () => {
     expect(plan({ record: record('cleared') })).toEqual({ kind: 'set', goal, replaces: false });
   });
 
+  it('keeps its earlier goal until a replacement it typed shows on screen', () => {
+    const earlier = { text: goal.text, items: ['i-1'], at: NOW - 3 * HOUR };
+    const replacement: AssignmentGoalRecord = {
+      text: other.text,
+      items: ['i-1', 'i-2'],
+      state: 'typed',
+      at: NOW - 60_000,
+      previous: earlier,
+    };
+    // Three hours old: still the earlier goal. The replacement is typed again, never recorded as set.
+    expect(plan({ record: replacement, indicator: shown(3), desired: other })).toEqual({
+      kind: 'set',
+      goal: other,
+      replaces: true,
+      shown: earlier,
+    });
+    // The open items went back to what the earlier goal names: it is current again.
+    expect(plan({ record: replacement, indicator: shown(3), desired: goal })).toEqual({
+      kind: 'none',
+      why: 'the earlier goal is still on screen and current again',
+      record: { text: goal.text, items: ['i-1'], state: 'set', at: earlier.at },
+    });
+    // Under a minute old: the replacement showed.
+    expect(plan({ record: replacement, indicator: { state: 'set', maxAgeMs: 60_000 }, desired: other })).toEqual({
+      kind: 'none',
+      why: 'the goal is current',
+      record: { text: other.text, items: ['i-1', 'i-2'], state: 'set', at: replacement.at },
+    });
+    // A replacement of a replacement still names what is on screen.
+    const newest = assignmentGoalText([issue('i-1', { status: 'doing' }), issue('i-3')])!;
+    expect(plan({ record: replacement, indicator: shown(3), desired: newest })).toMatchObject({ shown: earlier });
+    expect(plan({ record: record('set'), indicator: shown(3), desired: other })).toMatchObject({
+      shown: { text: goal.text, items: ['i-1'], at: NOW - 3 * HOUR },
+    });
+  });
+
   it('lets go of a typed goal it never saw once nothing is open', () => {
-    expect(plan({ record: record('typed'), desired: null })).toMatchObject({ kind: 'none', record: 'ended' });
+    expect(plan({ record: record('typed'), desired: null })).toMatchObject({
+      kind: 'none',
+      record: { state: 'ended' },
+    });
   });
 });
 

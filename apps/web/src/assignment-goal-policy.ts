@@ -128,13 +128,34 @@ export interface AssignmentGoalRecord {
   readonly state: 'typed' | 'set' | 'ended' | 'superseded' | 'cleared';
   /** When the office typed it (or, for cleared, cleared it). */
   readonly at: number;
+  /**
+   * Only while a replacement is `typed`: the office's own goal that was on screen when it was typed. It stays the goal
+   * on screen until the replacement is seen there, so a replacement that never showed is typed again, never taken as set.
+   */
+  readonly previous?: ShownGoal;
+}
+
+/** A goal of the office's that is on screen: its line, its items and when it was typed. */
+export interface ShownGoal {
+  readonly text: string;
+  readonly items: readonly string[];
+  readonly at: number;
 }
 
 export type GoalPlan =
-  | { readonly kind: 'none'; readonly why: string; readonly record?: AssignmentGoalRecord['state'] }
-  | { readonly kind: 'set'; readonly goal: AssignmentGoal; readonly replaces: boolean }
+  | { readonly kind: 'none'; readonly why: string; readonly record?: AssignmentGoalRecord }
+  /** `shown`: for a replacement, the office's goal on screen that it replaces. */
+  | { readonly kind: 'set'; readonly goal: AssignmentGoal; readonly replaces: boolean; readonly shown?: ShownGoal }
   | { readonly kind: 'clear' }
-  | { readonly kind: 'leave'; readonly why: string; readonly record?: AssignmentGoalRecord['state'] };
+  | { readonly kind: 'leave'; readonly why: string; readonly record?: AssignmentGoalRecord };
+
+/** The record in a new state; a replacement's earlier goal is dropped with it. */
+function withState(
+  record: AssignmentGoalRecord | ShownGoal,
+  state: AssignmentGoalRecord['state']
+): AssignmentGoalRecord {
+  return { text: record.text, items: record.items, state, at: record.at };
+}
 
 export interface GoalPlanInput {
   readonly desired: AssignmentGoal | null;
@@ -166,16 +187,15 @@ export function planAssignmentGoal(input: GoalPlanInput): GoalPlan {
       return {
         kind: 'leave',
         why: 'a goal the office did not set is active',
-        ...(live ? { record: 'superseded' } : {}),
+        ...(live ? { record: withState(record, 'superseded') } : {}),
       };
-    if (!desired) return { kind: 'clear' };
-    if (desired.text !== record!.text) return { kind: 'set', goal: desired, replaces: true };
-    return { kind: 'none', why: 'the goal is current', ...(record!.state === 'typed' ? { record: 'set' } : {}) };
+    return planOwnGoal(desired, record!, indicator, input.now);
   }
   // No goal on screen. One the office saw before has ended: met, found impossible, cleared by someone, or by /clear.
   const state = record?.state === 'set' ? 'ended' : record?.state;
   // A typed goal never seen is let go once nothing is open, so a later goal set by hand is never taken for it.
-  const ended = record?.state === 'set' || (record?.state === 'typed' && !desired) ? { record: 'ended' as const } : {};
+  const ended =
+    record?.state === 'set' || (record?.state === 'typed' && !desired) ? { record: withState(record, 'ended') } : {};
   if (!desired) return { kind: 'none', why: 'no open assignments', ...ended };
   if (state === 'ended' && record!.text === desired.text && input.newConversationAt <= record!.at)
     return {
@@ -184,6 +204,40 @@ export function planAssignmentGoal(input: GoalPlanInput): GoalPlan {
       ...ended,
     };
   return { kind: 'set', goal: desired, replaces: false };
+}
+
+/**
+ * The step for a goal of the office's own on screen. A replacement still `typed` counts as shown only when the goal on
+ * screen is younger than the one it replaces; until then the earlier goal is what the agent pursues.
+ */
+function planOwnGoal(
+  desired: AssignmentGoal | null,
+  record: AssignmentGoalRecord,
+  indicator: Extract<GoalIndicator, { state: 'set' }>,
+  now: number
+): GoalPlan {
+  const earlier = record.state === 'typed' ? record.previous : undefined;
+  const newer = indicator.maxAgeMs !== undefined && indicator.maxAgeMs < now - (earlier?.at ?? 0) - OWN_GOAL_MARGIN_MS;
+  const onScreen: ShownGoal = earlier && !newer ? earlier : record;
+  if (!desired) return { kind: 'clear' };
+  if (desired.text !== onScreen.text)
+    return {
+      kind: 'set',
+      goal: desired,
+      replaces: true,
+      shown: { text: onScreen.text, items: onScreen.items, at: onScreen.at },
+    };
+  if (onScreen !== record)
+    return {
+      kind: 'none',
+      why: 'the earlier goal is still on screen and current again',
+      record: withState(onScreen, 'set'),
+    };
+  return {
+    kind: 'none',
+    why: 'the goal is current',
+    ...(record.state === 'typed' ? { record: withState(record, 'set') } : {}),
+  };
 }
 
 /** The room named `rules` of this owner, when it is live and has something in it; undefined otherwise. */
