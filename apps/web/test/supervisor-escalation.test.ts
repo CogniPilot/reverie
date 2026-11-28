@@ -121,6 +121,7 @@ function office(options: { state?: EscalationState; idle?: Set<string> } = {}) {
     rooms: [] as Array<{ id: string; owner?: string; name: string; member: string; archived: boolean }>,
     notices: [] as Array<{ roomId: string; sessionId: string; text: string }>,
     owner: [] as string[],
+    ownerFrom: [] as string[],
     rebuilds: [] as string[],
     rebuildResult: { outcome: 'done', detail: 'rebuilt op-1' } as SupervisorActionResult,
     inputs: [] as string[],
@@ -148,7 +149,10 @@ function office(options: { state?: EscalationState; idle?: Set<string> } = {}) {
     closeRoom: (roomId) => {
       w.rooms.find((room) => room.id === roomId)!.archived = true;
     },
-    tellOwner: (_owner, text) => void w.owner.push(text),
+    tellOwner: (_owner, text, from) => {
+      w.owner.push(text);
+      w.ownerFrom.push(from?.name ?? 'Office supervisor');
+    },
     rebuild: async (id) => {
       w.rebuilds.push(id);
       return w.rebuildResult;
@@ -487,6 +491,7 @@ describe('an escalation, start to finish', () => {
     });
     await f.escalations.close(id, f.agent, 'needs-owner', 'the plan needs a new sign-in on the provider page');
     expect(f.w.owner).toEqual([expect.stringContaining('the plan needs a new sign-in on the provider page')]);
+    expect(f.w.ownerFrom).toEqual(['Ada']);
     await expect(f.escalations.close(id, f.agent, 'fixed', 'again')).rejects.toMatchObject({
       code: 'ESCALATION_CLOSED',
     });
@@ -669,12 +674,38 @@ describe('what the agent may do', () => {
     expect(choice).toMatchObject({ accountId: 'plan-pro', label: 'Claude Pro', better, ownerTold: true });
     expect(f.w.owner).toEqual([expect.stringContaining('https://www.anthropic.com/pricing')]);
     expect(f.w.owner[0]).toContain('Meanwhile Burt uses Claude Pro');
+    // The agent's words and link are shown as the agent's message, never the office supervisor's.
+    expect(f.w.ownerFrom).toEqual(['Ada']);
     // Choosing again with the same advice tells nobody twice.
     await f.escalations.choosePlan(id, f.agent, { accountId: 'plan-pro', reason: 'still', better });
     expect(f.w.owner).toHaveLength(1);
     // A recorded choice alone opens no move: only the escalation's own request through the plan fallback does.
     expect(f.escalations.permitsPlanMove(f.fixer, STUCK, 'plan-pro')).toBe(false);
     expect(f.escalations.forEmployee(STUCK)?.planChoice).toMatchObject({ accountId: 'plan-pro' });
+  });
+
+  it('takes a better-plan link only to a provider’s own domain', () => {
+    const plans = PLANS.map((p) => ({ ...p, current: false }));
+    const link = (url: string) =>
+      checkPlanChoice(plans, { accountId: 'plan-pro', reason: 'x', better: { label: 'Max', url, reason: 'y' } });
+    for (const url of [
+      'https://www.anthropic.com/pricing',
+      'https://claude.com/pricing',
+      'https://openai.com/chatgpt/pricing',
+      'https://chatgpt.com/pricing',
+      'https://gemini.google.com/subscriptions',
+    ])
+      expect(link(url)).toMatchObject({ ok: true });
+    for (const url of [
+      'https://example.com/pricing',
+      'https://anthropic.com.example.net/pricing',
+      'https://notanthropic.com/pricing',
+      'https://www.anthropic.com:8443/pricing',
+      'https://user@anthropic.com/pricing',
+      'http://www.anthropic.com/pricing',
+      'https://claude.ai.example.com/upgrade',
+    ])
+      expect(link(url)).toMatchObject({ ok: false, code: 'ESCALATION_PLAN_LINK' });
   });
 
   it('never chooses a plan billed per use or one where extra usage was seen', async () => {

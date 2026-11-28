@@ -111,8 +111,15 @@ export interface SupervisorEscalationPorts {
   notice(roomId: string, sessionId: string, text: string): void;
   /** The escalation is over: the room is archived and stays as a record. */
   closeRoom(roomId: string): void;
-  /** One message in the owner's office room. */
-  tellOwner(owner: string | undefined, text: string): void;
+  /**
+   * One message in the owner's office room. `from`: the agent whose words it carries, who is shown as its sender;
+   * without it the message is the office supervisor's own.
+   */
+  tellOwner(
+    owner: string | undefined,
+    text: string,
+    from?: { readonly employeeId: string; readonly sessionId: string; readonly name: string }
+  ): void;
   /** The supervisor's own rebuild step for this employee (`EmployeeSupervisor.requestRebuild`). */
   rebuild(employeeId: string): Promise<SupervisorActionResult>;
   /** Type one key into this session's terminal (`typeEscalationKey`). */
@@ -448,7 +455,8 @@ export class SupervisorEscalations {
       });
     this.#record(closed, 'supervisor_escalation_close', { outcome, reason: closed.reason, by });
     this.#record(closed, 'supervisor_escalation_grant_revoked', { grantId: closed.grant.id });
-    if (outcome === 'needs-owner') this.#tellOwner(closed, needsOwnerNotice(closed, reason));
+    if (outcome === 'needs-owner')
+      this.#tellOwner(closed, needsOwnerNotice(closed, reason), by === closed.fixer.name ? closed.fixer : undefined);
     this.ports.log(`[escalation] ${closed.employeeName}: closed (${outcome}): ${closed.reason}`);
     if (!closed.roomId) return;
     try {
@@ -463,9 +471,13 @@ export class SupervisorEscalations {
     }
   }
 
-  #tellOwner(escalation: SupervisorEscalation, text: string): void {
+  #tellOwner(escalation: SupervisorEscalation, text: string, from?: SupervisorEscalation['fixer']): void {
     try {
-      this.ports.tellOwner(escalation.owner, text);
+      this.ports.tellOwner(
+        escalation.owner,
+        text,
+        from ? { employeeId: from.employeeId, sessionId: from.sessionId, name: from.name } : undefined
+      );
     } catch (error) {
       this.ports.log(`[escalation] the owner could not be told: ${describe(error)}`);
     }
@@ -682,7 +694,8 @@ export class SupervisorEscalations {
     const told = this.#state.planNotices[better.label];
     if (escalation.planChoice?.ownerTold || (told !== undefined && now - told < this.policy.ownerPlanNoticeMs))
       return choice;
-    this.#tellOwner(escalation, betterPlanNotice(escalation, choice));
+    // The agent's own words and link: shown as the agent's message, never as the office's.
+    this.#tellOwner(escalation, betterPlanNotice(escalation, choice), escalation.fixer);
     const marked = { ...choice, ownerTold: true as const };
     this.#set({ planNotices: { ...this.#state.planNotices, [better.label]: now } });
     this.#replace(

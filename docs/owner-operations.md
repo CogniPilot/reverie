@@ -603,10 +603,17 @@ already has signed in, under the same money rules as the plan fallback:
 (`ESCALATION_PLAN_NOT_SIGNED_IN`) and one billed per use or with extra (paid)
 usage seen in the last seven days (`ESCALATION_PLAN_SPENDS_MONEY`). When the
 best plan is one the office does not have, the agent names it as `better`
-with its label, the provider's `https` link and the reason. The owner is told
-once, in the office room, with that reason and the link (once per escalation,
-and once a day for the same plan), and the agent meanwhile moves the employee
-to the best signed-in plan.
+with its label, an `https` link and the reason. The link must point to a
+provider's own domain: `anthropic.com` or `claude.com` (Claude),
+`openai.com` or `chatgpt.com` (Codex), `google.com` (Gemini), or a
+subdomain of one, on the standard port and without a user name
+(`PROVIDER_PRICING_DOMAINS` in `supervisor-escalation-policy.ts`, kept for the
+CLIs the registry knows); any other link is refused with
+`ESCALATION_PLAN_LINK`. The owner is told once, in the office room, with that
+reason and the link (once per escalation, and once a day for the same plan).
+The message is shown as the agent's own, under its name, never as the office
+supervisor's; so is the message of an agent that reports `needs-owner`. The
+agent meanwhile moves the employee to the best signed-in plan.
 
 The move itself is `POST /api/company/escalations/:id/plan-move`, to the plan
 recorded as the choice only. It goes through the plan fallback's one entry for
@@ -639,7 +646,8 @@ may be asked after thirty minutes), when the owner stops the employee or sends
 them out of the office (`withdrawn`), or when the setting is switched off. The
 grant is revoked at that moment: an action captured before refuses its next
 check. The room is archived and stays as a record. For `needs-owner` the office
-posts one message in the owner's office room with the agent's reason. The
+posts one message in the owner's office room with the agent's reason, shown as
+the agent's message. The
 owner, signed in, may read an escalation and close it too.
 
 An open escalation and its grant survive an office restart
