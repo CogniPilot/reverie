@@ -189,6 +189,8 @@ export class SupervisorEscalations {
   readonly #healthySince = new Map<string, number>();
   /** Escalations whose own plan move request is being made right now. */
   readonly #requesting = new Set<string>();
+  /** Keys being typed into a terminal right now. */
+  #typing = 0;
   #flight?: Promise<void>;
   #dirty = false;
 
@@ -626,9 +628,20 @@ export class SupervisorEscalations {
     const escalation = this.#authorize(id, caller, 'input');
     this.#refuseWhileHealthy(escalation);
     const employee = this.ports.employees().find((row) => row.employeeId === escalation.employeeId)!;
-    const result = await this.ports.input(employee.sessionId, key);
+    this.#typing++;
+    let result: EscalationInputResult;
+    try {
+      result = await this.ports.input(employee.sessionId, key);
+    } finally {
+      this.#typing--;
+    }
     this.#acted(escalation.id, `input-${key}`, result);
     return result;
+  }
+
+  /** A key an escalation asked for is being typed now: an office restart would cut it off. */
+  typing(): string | undefined {
+    return this.#typing > 0 ? 'a key an escalation asked for that is being typed' : undefined;
   }
 
   /** The supervisor's own rebuild step, asked for now. Resolves with how it ended, or `busy`. */

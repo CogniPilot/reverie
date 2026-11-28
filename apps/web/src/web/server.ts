@@ -2848,7 +2848,15 @@ export class WebServer extends EventEmitter {
           // The supervisor's own steps: one for the pool every laptop shares belongs to no employee, and a wake, a
           // sign-in put back or an owed handoff being typed is no laptop operation, so neither of the two checks
           // above sees them. A handoff cut off while it is typed can never be typed again.
-          return this.employeeSupervisor?.stepInFlight();
+          // The passes on their own timers that type into a pane or start an agent: a crash wake or owner start, a key
+          // an escalation asked for, a rules reminder or goal, a model switch. Each runs for seconds, so it is waited for.
+          return (
+            this.employeeSupervisor?.stepInFlight() ??
+            this.companyWake.passRunning() ??
+            this.supervisorEscalations?.typing() ??
+            this.assignmentGoals?.typing() ??
+            employeeModels.typing()
+          );
         },
         restartPolicy: () => ownRestartPolicy((args) => dockerRuntime.engineRead(args), getHostname(), ownMounts()),
         // The engine refused a laptop the GPU a moment ago. Docker would refuse the office container the same way

@@ -703,7 +703,11 @@ was first made, and lapses when it is not repeated):
   no step for the shared pool that the supervisor is taking right now (the
   start of the stopped anchor, the end of a recovery, the removal of a dead
   anchor), and no repair step of the supervisor that is running (a wake, a
-  sign-in put back, an owed handoff being typed, a rebuild), whoever asked for
+  sign-in put back, an owed handoff being typed, a rebuild), and none of the
+  passes on their own timers that type into a pane or start an agent (a crash
+  wake or owner start pass, until its ten-minute deadline; a key an escalation
+  asked for; a rules reminder or an assignment goal being typed or watched
+  for; a model switch being typed or confirmed), whoever asked for
   the restart: the supervisor's own request stays valid for two minutes after
   it last asked, and a handoff cut off while it is typed can never be typed
   again. A step that has not returned after thirty minutes no longer counts,

@@ -404,3 +404,19 @@ describe('crash wake pass deadline', () => {
     expect(f.deps.kickoff).toHaveBeenCalledOnce();
   });
 });
+
+describe('what an office restart waits for', () => {
+  it('reports a wake pass as running until it has ended', async () => {
+    const f = fixture();
+    let attach!: () => void;
+    const started = vi.fn(() => new Promise<boolean>((resolve) => (attach = () => resolve(true))));
+    const wake = new CompanyWake({ ...f.deps, wake: started });
+    expect(wake.passRunning()).toBeUndefined();
+    const pass = wake.wakeOne(f.root.id);
+    await vi.waitFor(() => expect(started).toHaveBeenCalled());
+    expect(wake.passRunning()).toBe('a wake pass that is running');
+    attach();
+    await pass;
+    expect(wake.passRunning()).toBeUndefined();
+  });
+});

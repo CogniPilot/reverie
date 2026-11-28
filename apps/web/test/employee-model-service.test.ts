@@ -395,3 +395,19 @@ describe('after an office start', () => {
     expect(typed(h.session)).toEqual(['/model claude-opus-5-5\r']);
   });
 });
+
+describe('what an office restart waits for', () => {
+  it('reports a /model being typed and confirmed as running, and nothing once it is done', async () => {
+    const h = harness();
+    const seen: Array<string | undefined> = [];
+    const write = h.session.writeViaMux.bind(h.session);
+    h.session.writeViaMux = async (data, options) => {
+      seen.push(h.service.typing());
+      return write(data, options);
+    };
+    expect(h.service.typing()).toBeUndefined();
+    await h.service.choose(h.employee, { model: 'claude-opus-5-5' }, 'owner');
+    expect(seen).toEqual(['a model switch that is being typed']);
+    expect(h.service.typing()).toBeUndefined();
+  });
+});

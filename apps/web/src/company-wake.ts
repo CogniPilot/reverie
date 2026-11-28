@@ -71,6 +71,11 @@ export class CompanyWake {
   private flight?: Promise<CompanyWakeReport>;
   constructor(private readonly deps: CompanyWakeDeps) {}
 
+  /** A crash wake or owner start pass is running and not past its deadline: an office restart would cut it off. */
+  passRunning(): string | undefined {
+    return this.flight ? 'a wake pass that is running' : undefined;
+  }
+
   /** Startup and timer passes share one flight, including all awaited process starts, until its deadline. */
   tick(): Promise<CompanyWakeReport> {
     return this.flight ?? this.fly((stillCurrent, progress) => this.run(undefined, false, stillCurrent, progress));

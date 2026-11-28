@@ -610,7 +610,15 @@ describe('what the agent may do', () => {
     const f = office();
     await f.tick(30);
     const id = f.open()!.id;
+    expect(f.escalations.typing()).toBeUndefined();
+    const input = f.ports.input;
+    f.ports.input = async (sessionId, key) => {
+      // An office restart now would cut the key off.
+      expect(f.escalations.typing()).toBe('a key an escalation asked for that is being typed');
+      return input(sessionId, key);
+    };
     expect(await f.escalations.input(id, f.agent, 'compact')).toEqual({ outcome: 'done' });
+    expect(f.escalations.typing()).toBeUndefined();
     expect(await f.escalations.rebuild(id, f.agent)).toEqual({ outcome: 'done', detail: 'rebuilt op-1' });
     expect(f.w.inputs).toEqual(['session-' + STUCK + ':compact']);
     expect(f.w.rebuilds).toEqual([STUCK]);

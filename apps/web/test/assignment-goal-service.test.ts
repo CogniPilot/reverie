@@ -561,3 +561,19 @@ describe('a rules reminder whose write was not confirmed', () => {
     expect(h.audits.map((a) => a.action)).toEqual(['rules_reminder_sent']);
   });
 });
+
+describe('what an office restart waits for', () => {
+  it('reports a goal or reminder being typed and watched as running, and nothing once the look is over', async () => {
+    const h = harness();
+    const seen: Array<string | undefined> = [];
+    const write = h.session.writeViaMux.bind(h.session);
+    h.session.writeViaMux = async (data, options) => {
+      seen.push(h.service.typing());
+      return write(data, options);
+    };
+    expect(h.service.typing()).toBeUndefined();
+    await h.service.tick();
+    expect(seen).toEqual(['a rules reminder or an assignment goal that is being typed']);
+    expect(h.service.typing()).toBeUndefined();
+  });
+});

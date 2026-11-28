@@ -277,6 +277,11 @@ export class EmployeeModelService {
     return !!mode && this.deps.takesModel(mode);
   }
 
+  /** A `/model`, `/compact`, effort or resume line is being typed or confirmed now: an office restart would cut it off. */
+  typing(): string | undefined {
+    return this.busy.size > 0 ? 'a model switch that is being typed' : undefined;
+  }
+
   /** What the office knows about one employee's model. Read-only. */
   status(employee: ModelEmployee): EmployeeModelStatus {
     const entry = this.deps.store.get(employee.id);

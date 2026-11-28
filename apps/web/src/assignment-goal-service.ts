@@ -199,6 +199,14 @@ export class AssignmentGoalService {
     }
   }
 
+  /**
+   * A rules reminder or a goal is being typed or watched for now, for anyone: an office restart would cut it off between
+   * its record and its keys, or between its keys and what the screen showed.
+   */
+  typing(): string | undefined {
+    return this.busy.size > 0 ? 'a rules reminder or an assignment goal that is being typed' : undefined;
+  }
+
   /** What the office set as this employee's goal, and what it waits for. Read-only. */
   status(employeeId: string): AssignmentGoalView {
     const record = this.deps.store.get(employeeId);
