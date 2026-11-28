@@ -243,6 +243,28 @@ describe('AccountLoginService', () => {
     expect(h.svc.get(view.id)?.state).toBe('signed_in');
   });
 
+  it('records when the owner signed an account in, and nothing for a sign-in that did not finish', async () => {
+    const h = harness('openai');
+    expect(h.svc.signedInAt(h.account.id)).toBeUndefined();
+    const view = await h.svc.start(h.account);
+    h.state.screen = CODEX_SCREEN;
+    h.state.now = 2_000;
+    h.tick();
+    await flush();
+    expect(h.svc.signedInAt(h.account.id)).toBeUndefined();
+    h.state.mtime = 9;
+    h.state.loggedIn = true;
+    h.state.now = 3_000;
+    h.tick();
+    await flush();
+    expect(h.svc.get(view.id)?.state).toBe('signed_in');
+    expect(h.svc.signedInAt(h.account.id)).toBe(3_000);
+    const g = harness('anthropic');
+    const cancelled = await g.svc.start(g.account);
+    await g.svc.cancel(cancelled.id);
+    expect(g.svc.signedInAt(g.account.id)).toBeUndefined();
+  });
+
   it('times out, and a vanished pane is a failure', async () => {
     const h = harness('openai');
     const a = await h.svc.start(h.account);

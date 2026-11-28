@@ -53,6 +53,7 @@ import {
   moveOwnsLaptop,
   newSupervisorRound,
   officeReading,
+  requestedRebuildWait,
   resumeSupervisorHistory,
   sightEmployee,
   rollSupervisorHistory,
@@ -230,6 +231,14 @@ export interface EmployeeSupervisorPorts {
     guard: SupervisorPoolGuard,
     step?: SupervisorPoolStep
   ): Promise<SupervisorPoolResult>;
+  /**
+   * Take down the office network of every hire the office abandoned before any laptop of the employee was made
+   * (`DockerFirstLaptop.releaseAbandoned`), where `allowed` holds for the hire's owner. Returns those taken down.
+   * Absent where the office makes no first laptops.
+   */
+  releaseAbandonedHires?(
+    allowed: (owner: string | undefined) => boolean
+  ): Promise<readonly { readonly employeeId: string; readonly owner?: string }[]>;
   /** A fresh read of the stored home of this employee's stopped laptop. Absent where the office cannot read one. */
   readStoredHome?(employee: SupervisedEmployee, guard: SupervisorGuard): Promise<SupervisorStoredHomeReading>;
   /**
@@ -319,6 +328,8 @@ export interface EmployeeSupervisorLimits {
   readonly stepDeadlineMs?: number;
   /** After this long without reading any laptop, the office asks for its own restart. */
   readonly officeBlindRestartMs?: number;
+  /** How often the office looks for the office networks of hires it abandoned (`releaseAbandonedHires`). */
+  readonly abandonedHireSweepMs?: number;
   /** A restart of the office no longer ago than this counts as tried for the fault that stands now. */
   readonly officeRestartTriedMs?: number;
 }
@@ -343,6 +354,7 @@ export const SUPERVISOR_LIMITS: Required<EmployeeSupervisorLimits> = {
   occupiedRebuildSpacingMs: 60 * 60_000,
   sharedCauseProbeMs: 30 * 60_000,
   officeBlindRestartMs: 30 * 60_000,
+  abandonedHireSweepMs: 30 * 60_000,
   officeRestartTriedMs: 6 * 60 * 60_000,
   stepDeadlineMs: OVERDUE_OPERATION_MS,
 };
@@ -534,6 +546,9 @@ export class EmployeeSupervisor {
   readonly #operating = new Set<string>();
   /** Rebuilds an escalation agent asked for, taken at the start of the next pass (`requestRebuild`). In memory. */
   readonly #rebuildRequests = new Map<string, (result: SupervisorActionResult) => void>();
+  /** When the office next looks for the networks of abandoned hires, and the look that is running. In memory. */
+  #hireSweepDue = 0;
+  #hireSweep?: Promise<void>;
   readonly #startedAt: number;
   #flight?: Promise<void>;
   #closed = false;
@@ -606,10 +621,12 @@ export class EmployeeSupervisor {
    * ladder's own step, taken at the start of the next pass instead of when the ladder would take it, and under every
    * bound the ladder keeps: one step per employee at a time, the attempt saved before its effect, the daily limit
    * per laptop, the office-wide limit of one rebuild an hour of a laptop an agent may run in, the owner's switch
-   * for repairs, and the step's own proofs. It is asked to prove only `agent-between-turns`: the laptop is rebuilt
-   * when nothing runs in it, or when the office terminal shows its agent idle and silent for two minutes, read
-   * again by the step itself immediately before the stop. A turn in progress, or a pane the office does not read,
-   * refuses. Resolves with how the step ended, or `busy` when it did not run.
+   * for repairs, and the step's own proofs. Every rule of the ladder's own rebuild of a laptop an agent may run in
+   * is applied on a read made then (`requestedRebuildWait`), work left running in the background or beside the
+   * agent and its grace among them. It is asked to prove only `agent-between-turns`: the laptop is rebuilt when the
+   * office terminal shows its agent idle and silent for two minutes, read again by the step itself immediately
+   * before the stop. A turn in progress, or a pane the office does not read, refuses. Resolves with how the step
+   * ended, or `busy` when it did not run.
    */
   requestRebuild(employeeId: string): Promise<SupervisorActionResult> {
     if (this.#closed) return Promise.resolve({ outcome: 'busy', detail: 'the office supervisor has stopped' });
@@ -629,7 +646,11 @@ export class EmployeeSupervisor {
       const refused =
         used >= seats
           ? { outcome: 'busy' as const, detail: 'the office took as many steps as it takes in one pass; ask again' }
-          : this.#requestedRebuildRefusal(employee, this.ports.now());
+          : (this.#requestedRebuildRefusal(employee, this.ports.now()) ??
+            (await this.#requestedRebuildWait(employee!).catch((error: unknown) => ({
+              outcome: 'busy' as const,
+              detail: describe(error),
+            }))));
       if (refused || !employee) {
         resolve(refused ?? { outcome: 'refused', detail: 'the employee is not on the books' });
         continue;
@@ -656,6 +677,9 @@ export class EmployeeSupervisor {
     if (!report || report.sessionId !== employee.sessionId || report.sessionGeneration !== employee.sessionGeneration)
       return { outcome: 'busy', detail: 'the office has not looked at this binding of the employee yet' };
     const history = this.#histories.get(employee.id) ?? EMPTY_SUPERVISOR_HISTORY;
+    // A laptop is rebuilt for a problem; an employee who is healthy again has none for it to settle.
+    if (report.condition === 'healthy' || history.healthySince !== undefined)
+      return { outcome: 'refused', detail: 'the employee is healthy again; nothing was rebuilt' };
     const day = 24 * 60 * 60_000;
     if (history.rebuilds.filter((at) => now - at < day).length >= this.policy.rebuildsPerDay)
       return { outcome: 'busy', detail: `the daily limit on rebuilds of one laptop (${this.policy.rebuildsPerDay})` };
@@ -669,7 +693,39 @@ export class EmployeeSupervisor {
     return undefined;
   }
 
-  /** The requested rebuild, after `#requestedRebuildRefusal` found nothing against it. */
+  /**
+   * The rules of the ladder's own rebuild of a laptop an agent may run in, applied to a requested one on a read made
+   * now (`requestedRebuildWait`): what the office terminal shows, what runs in the laptop and whether anything else
+   * of the employee's runs beside the agent, as the ladder reads them immediately before its own rebuild. Work left
+   * running that was not seen before starts its grace now. Undefined when the rebuild may run.
+   */
+  async #requestedRebuildWait(employee: SupervisedEmployee): Promise<SupervisorActionResult | undefined> {
+    const now = this.ports.now();
+    const glance = this.ports.glance(employee);
+    const move = await this.ports.openMove(employee);
+    const provider = await this.ports
+      .readProvider(employee, this.#guard(employee, 'repair'))
+      .catch(() => 'unknown' as const);
+    await this.#readOtherWork(employee, provider, now);
+    const observed: SupervisorObservation = {
+      ...glance,
+      ...(move ? { move } : {}),
+      laptop: {
+        ...glance.laptop,
+        provider,
+        ...this.#otherWorkSeen(employee.id, now, glance.laptop.record?.operationId),
+      },
+    };
+    let history = this.#histories.get(employee.id) ?? EMPTY_SUPERVISOR_HISTORY;
+    if (sightEmployee(observed).background === true && history.backgroundSince === undefined) {
+      history = { ...history, backgroundSince: now };
+      this.#remember(employee.id, history);
+    }
+    const wait = requestedRebuildWait(observed, history, now, this.policy);
+    return wait === undefined ? undefined : { outcome: 'busy', detail: wait };
+  }
+
+  /** The requested rebuild, after `#requestedRebuildRefusal` and `#requestedRebuildWait` found nothing against it. */
   async #requestedRebuild(employee: SupervisedEmployee): Promise<SupervisorActionResult> {
     const now = this.ports.now();
     const report = this.#reports.get(employee.id)!;
@@ -753,7 +809,40 @@ export class EmployeeSupervisor {
     }
     if (!this.#closed) await this.#keepLimits(employees);
     if (!this.#closed) await this.#keepHomeRecords(employees);
+    if (!this.#closed) this.#releaseAbandonedHires();
     await this.#persist();
+  }
+
+  /**
+   * At most once per `abandonedHireSweepMs`, and never beside a look that is still running: the office network of a
+   * hire the office abandoned is taken down, under the owner's switch for repairs. The pass does not wait for it.
+   * Each bridge taken down is recorded in the audit trail.
+   */
+  #releaseAbandonedHires(): void {
+    const release = this.ports.releaseAbandonedHires?.bind(this.ports);
+    const now = this.ports.now();
+    if (!release || this.#hireSweep || now < this.#hireSweepDue) return;
+    this.#hireSweepDue = now + this.#resolved.abandonedHireSweepMs;
+    const allowed = (owner: string | undefined) => {
+      const flags = this.ports.flags(owner);
+      return !this.#closed && this.ports.ready() && flags.enabled && flags.autoRepair;
+    };
+    this.#hireSweep = release(allowed)
+      .then((removed) => {
+        for (const row of removed) {
+          this.ports.log(`[supervisor] took down the office network of an abandoned hire (${row.employeeId})`);
+          this.ports.audit({
+            admin: 'office supervisor',
+            action: 'supervisor_release_hire_network',
+            target: row.employeeId,
+            detail: { id: row.employeeId, ...(row.owner === undefined ? {} : { owner: row.owner }) },
+          });
+        }
+      })
+      .catch((error: unknown) => this.ports.log(`[supervisor] abandoned hires: ${describe(error)}`))
+      .finally(() => {
+        this.#hireSweep = undefined;
+      });
   }
 
   /**

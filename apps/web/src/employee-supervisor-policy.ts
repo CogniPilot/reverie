@@ -2005,6 +2005,42 @@ function heldInputRebuildGate(
   return betweenTurnsGate(observed, history, now, policy, ['terminal-input-held']);
 }
 
+/**
+ * Why a rebuild an escalation agent asked for may not run now, in words, or undefined when it may. The agent judges
+ * the cause; every rule that keeps a ladder's own rebuild of a laptop an agent may run in from costing work is kept
+ * here as it is there:
+ *
+ * - no operation of the office's own holds the employee, no rebuild is pending, and no plan move owns the laptop;
+ * - the laptop layout and the limit per day (`rebuildLimit`);
+ * - an agent runs in the laptop, or may: an empty or stopped laptop is left to the ladder, whose own rules for it
+ *   (the stored home, the shared pool, work beside an exited agent) decide;
+ * - between turns (`betweenTurnsGate`): the pane idle and silent for two minutes, and work left running, whether the
+ *   pane shows it or the read inside the laptop found it (`mayHoldOtherWork`), given `backgroundGraceMs` from when
+ *   it was first seen (`backgroundSince`). Only that proof is accepted: a pane the office does not read refuses.
+ *
+ * The office-wide spacing of such rebuilds, the owner's switch for repairs and the step's own proofs are kept by the
+ * driver and the step, as for the ladder.
+ */
+export function requestedRebuildWait(
+  observed: SupervisorObservation,
+  history: SupervisorHistory,
+  now: number,
+  policy: SupervisorPolicy = SUPERVISOR_POLICY
+): string | undefined {
+  if (observed.busy) return 'an operation of the office holds this employee';
+  if (observed.laptop.rebuildPending) return 'a rebuild of this laptop is already pending';
+  if (moveOwnsLaptop(observed.move)) return 'a plan move owns this laptop';
+  const limit = rebuildLimit(observed, history, now, policy, REBUILD_RUNNING_BY_HAND);
+  if (limit?.kind === 'wait') return limit.waitingFor;
+  if (limit?.kind === 'human') return limit.needsHuman;
+  const provider = observed.laptop.provider;
+  if (provider !== 'running' && provider !== 'unknown')
+    return 'no agent is shown to run in the laptop; the office rebuilds an empty laptop itself, under its own rules';
+  const between = betweenTurnsGate(observed, history, now, policy, ['agent-between-turns']);
+  if (between.kind === 'ok' && between.preconditions?.includes('agent-between-turns')) return undefined;
+  return between.kind === 'wait' ? between.waitingFor : "the office is not reading the agent's terminal";
+}
+
 /** Details of a `replace-sign-in` step that the policy reads. Written by the office's step, compared here. */
 export const SIGN_IN_NO_FOLDER = 'the laptop has no sign-in folder of this plan to read';
 export const SIGN_IN_NOWHERE = 'no usable sign-in of this plan is held anywhere';

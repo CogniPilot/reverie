@@ -16,7 +16,7 @@ import { DockerEmployeeContinuationRecord } from '../../src/docker-employee-cont
 import { DockerFirstLaptop } from '../../src/docker-first-laptop.js';
 import { DockerFirstLaptopJournal } from '../../src/docker-first-laptop-journal.js';
 import { prepareNewEmployeeStorage } from '../../src/docker-new-employee-storage.js';
-import { prepareOfficeNetwork } from '../../src/docker-office-network.js';
+import { prepareOfficeNetwork, releaseOfficeNetwork } from '../../src/docker-office-network.js';
 import type { DockerSeatDirectorySpec } from '../../src/docker-seat-directory.js';
 import type { SessionState } from '../../src/types.js';
 
@@ -84,6 +84,7 @@ export class FakeEngine {
     const filters = args.flatMap((value, index) => (args[index - 1] === '--filter' ? [value] : []));
     const rows = [...(kind === 'network' ? this.networks : this.containers).values()].filter((row) =>
       filters.every((filter) => {
+        if (filter.startsWith('network=')) return this.#attachedTo(row, filter.slice('network='.length));
         if (filter.startsWith('name=^/')) return row.Name === '/' + filter.slice(7, -1);
         if (filter.startsWith('name=')) return String(row.Name).includes(filter.slice(5));
         const [key, ...value] = filter.slice('label='.length).split('=');
@@ -91,7 +92,19 @@ export class FakeEngine {
         return labels?.[key!] === value.join('=');
       })
     );
-    return rows.map((row) => (kind === 'network' ? `${row.Id} ${row.Name}` : String(row.Id))).join('\n') + '\n';
+    const network = filters.find((filter) => filter.startsWith('network='))?.slice('network='.length);
+    // The office's own container is not in the inventory; it is listed where it is a member.
+    const officeRow = network && (this.networks.get(network)?.Containers as Json | undefined)?.[office] ? [office] : [];
+    return (
+      [...rows.map((row) => (kind === 'network' ? `${row.Id} ${row.Name}` : String(row.Id))), ...officeRow].join('\n') +
+      '\n'
+    );
+  }
+  /** A container of any state the network is configured on: by its network mode, the way a created source has it. */
+  #attachedTo(row: Json, networkId: string): boolean {
+    const name = this.networks.get(networkId)?.Name;
+    const mode = (row.HostConfig as Json | undefined)?.NetworkMode;
+    return mode !== undefined && (mode === name || mode === networkId);
   }
   async run(args: readonly string[]): Promise<string> {
     this.commands.push([...args]);
@@ -176,9 +189,19 @@ export class FakeEngine {
       });
       return id + '\n';
     }
-    const row = this.networks.get(args.at(verb === 'connect' ? -2 : -1)!);
+    const row = this.networks.get(args.at(verb === 'connect' || verb === 'disconnect' ? -2 : -1)!);
     if (!row) throw Error('No such network');
     if (verb === 'inspect') return JSON.stringify([row]);
+    if (verb === 'disconnect') {
+      delete (row.Containers as Json)[args.at(-1)!];
+      if (args.at(-1) === office) delete this.officeNetworks[row.Name as string];
+      return '';
+    }
+    if (verb === 'rm') {
+      if (Object.keys((row.Containers as Json | null) ?? {}).length) throw Error('network has active endpoints');
+      this.networks.delete(row.Id as string);
+      return '';
+    }
     if (verb === 'connect') {
       (row.Containers as Json)[office] = { Name: deployment };
       this.officeNetworks[row.Name as string] = { NetworkID: row.Id as string, Aliases: [args[3]!] };
@@ -238,6 +261,9 @@ export class FakeEngine {
   }
   prepareOfficeNetwork(employeeId: string, name: string, current: () => void) {
     return prepareOfficeNetwork(this, { employeeId, deployment: name, office }, current);
+  }
+  releaseOfficeNetwork(employeeId: string, _deployment: string, current: () => void) {
+    return releaseOfficeNetwork(this, { employeeId, office }, current);
   }
   async prepareWorkerStore(name: string, spec: Json, current: () => void): Promise<void> {
     current();

@@ -52,6 +52,8 @@ pub(super) async fn serve(listener: UnixListener, shared: Arc<Shared>, upstream:
 }
 
 async fn relay(mut client: UnixStream, shared: Arc<Shared>, upstream: Arc<Path>) {
+    // Counted open before the phase is read: a stop that misses this count has already closed the
+    // front (`Shared::close`), so this request waits for the next start.
     let _open = Count::new(&shared, |shared| &shared.open);
     let Some(mut server) = connect_when_ready(&shared, &upstream).await else {
         return;
@@ -60,7 +62,10 @@ async fn relay(mut client: UnixStream, shared: Arc<Shared>, upstream: Arc<Path>)
 }
 
 /// A connection to the server once it is ready, or nothing when it is not ready in time.
-async fn connect_when_ready(shared: &Arc<Shared>, upstream: &Path) -> Option<UnixStream> {
+pub(super) async fn connect_when_ready(
+    shared: &Arc<Shared>,
+    upstream: &Path,
+) -> Option<UnixStream> {
     let _held = Count::new(shared, |shared| &shared.held);
     shared.arrival.notify_one();
     let mut phase = shared.phase.subscribe();

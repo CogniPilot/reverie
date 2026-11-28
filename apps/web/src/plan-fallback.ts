@@ -119,6 +119,8 @@ export interface PlanFallbackPorts {
   employees(): readonly FallbackEmployee[];
   /** The agent's screen, or null when it cannot be read. */
   screen(employee: FallbackEmployee): Promise<string | null>;
+  /** The composer glyph of the agent's CLI, by which its turns are told apart on the screen. */
+  glyph(employee: FallbackEmployee): string;
   /** What the office's terminal shows of the agent's turn. From memory. */
   turn(employee: FallbackEmployee): FallbackTurnReading;
   /** The sign-in reconciler's fresh verdict that this Claude plan is signed in nowhere. */
@@ -126,8 +128,11 @@ export interface PlanFallbackPorts {
   /** The sign-in reconciler's fresh read found a usable sign-in of this Claude plan. */
   signedInSomewhere(accountId: string): boolean;
   plans(): Promise<readonly FallbackPlanReading[]>;
-  /** When the office's own copy of the plan's sign-in last changed (the owner signs in there). */
-  signInChangedAt(accountId: string): Promise<number | undefined>;
+  /**
+   * When the owner last signed the plan in (a sign-in on the Plans page that ended signed in). A token refresh or a
+   * copy of the sign-in placed by the office is not one, though it rewrites the credential file.
+   */
+  ownerSignedInAt(accountId: string): number | undefined;
   readonly moves: Pick<PlanMoves, 'list' | 'get' | 'begin'>;
   /** The harness a move to this plan starts (`planMoveHarness`). */
   targetMode(accountId: string): Promise<'codex' | 'claude'>;
@@ -248,8 +253,8 @@ export class PlanFallback {
   /**
    * Request one plan move, applying every check this office makes before the move service's own: the employee is
    * registered once, in the office, in a laptop, not between bindings, with no move open and no other step of theirs
-   * running, and between turns (`fallbackTurnGate`, read again just before the move starts); no other move requested
-   * here is in flight; the target is signed in, has room and is never billed per use (`targetRefusal`); `away` only
+   * running, no move requested here of this employee within `employeeSpacingMs`, and between turns
+   * (`fallbackTurnGate`, read again just before the move starts); no other move requested here is in flight; the target is signed in, has room and is never billed per use (`targetRefusal`); `away` only
    * off a plan that cannot be used, `back` only to the employee's own plan. The move is then `PlanMoves.begin` with
    * the actor's executor, as the owner's forced move: the agent of a plan that cannot be used cannot approve its own
    * switch, so the move does not ask it to. Rejects with a `PlanMoveError` and changes nothing when a check fails.
@@ -294,11 +299,20 @@ export class PlanFallback {
     if (!employee.docker || employee.bindingMigration || !employee.plan)
       refuse('The employee does not work on a plan in a laptop of their own right now');
     if (employee.plan!.id === input.toAccount) refuse('The employee is already on that plan');
-    if (kind === 'away' && !this.#active(employee.plan!.id)) refuse('The employee’s plan can be used');
+    const mark = this.#active(employee.plan!.id);
+    if (kind === 'away' && !mark) refuse('The employee’s plan can be used');
+    if (kind === 'away' && mark!.kind === 'refused' && !this.#showsRefusal(employee, mark!))
+      refuse('The employee’s own screen does not show the provider’s refusal');
     if (kind === 'back' && this.#state.placements[employee.id]?.originalAccountId !== input.toAccount)
       refuse('That is not the plan the office moved the employee off');
     const busy = this.ports.busy(employee);
     if (busy) refuse(`Another step for the employee is running: ${busy}`);
+    // Every move requested here counts, whoever asked for it and of whatever kind.
+    const last = this.#state.lastMoveAt[employee.id];
+    if (last !== undefined && now - last < this.policy.employeeSpacingMs)
+      refuse(
+        `The office moves one employee at most once an hour; the next move may be asked for at ${iso(last + this.policy.employeeSpacingMs)}`
+      );
     const gate = this.#gate(employee, now);
     if (!gate.ok) refuse(`Not between turns: ${gate.waitingFor}`);
   }
@@ -389,6 +403,38 @@ export class PlanFallback {
     );
   }
 
+  /**
+   * Read by the move immediately before it stops the source laptop of a move requested here (`beforeSourceStop`,
+   * plan-move.ts), also when it is continued later. The move is forced, so the agent's own idle gate is skipped; a
+   * turn that started after the move was asked for would be lost with the laptop. The same rule as before the move is
+   * asked again (`fallbackTurnGate`: between turns, idle and silent for two minutes, work left running given its time,
+   * or parked at the sign-in screen), on the session the move stops. When it does not hold, this throws: the move is
+   * held there with nothing stopped, and the supervisor's move ladder continues it later, when this is read again. A
+   * move this office did not request here (the owner's own forced move) passes unread.
+   */
+  sourceStopFence(record: Readonly<Pick<PlanMoveRecord, 'id' | 'employeeId' | 'oldSession'>>): void {
+    const flight = this.#state.inFlight;
+    if (flight?.moveId !== record.id) return;
+    const employee = this.ports.employees().find((row) => row.id === record.employeeId);
+    const gate: FallbackTurnGate = employee
+      ? this.#gate({ ...employee, sessionId: record.oldSession }, this.ports.now())
+      : { ok: false, waitingFor: 'the employee is not on the books' };
+    if (gate.ok) return;
+    this.ports.log(
+      `[plan-fallback] ${record.employeeId}: the move ${record.id} is held before the stop (${gate.waitingFor})`
+    );
+    this.ports.audit({
+      admin: flight.actor,
+      action: 'plan-fallback-move-held',
+      target: record.employeeId,
+      detail: { moveId: record.id, waitingFor: gate.waitingFor },
+    });
+    throw new PlanMoveError(
+      `The move is held before the old laptop is stopped: ${gate.waitingFor}. Nothing was stopped; the move is continued later.`,
+      409
+    );
+  }
+
   /** A request that failed before the move service recorded its move leaves nothing in flight. */
   async #unreserved(moveId: string, owner: string | undefined): Promise<void> {
     const flight = this.#state.inFlight;
@@ -406,6 +452,16 @@ export class PlanFallback {
     if (!reading.background) this.#background.delete(employee.id);
     else if (!this.#background.has(employee.id)) this.#background.set(employee.id, now);
     return fallbackTurnGate(reading, this.#background.get(employee.id), now, this.policy);
+  }
+
+  /**
+   * The employee's own screen shows the provider's refusal of their plan now: the newest turn on it failed at once on
+   * a refusal row at the last look. A plan another employee's screen marked refused moves only such an employee.
+   */
+  #showsRefusal(employee: FallbackEmployee, mark: PlanFallbackMark): boolean {
+    if (mark.kind !== 'refused') return true;
+    const run = this.#runs.get(employee.id);
+    return !!run && run.accountId === employee.plan?.id;
   }
 
   #active(accountId: string): PlanFallbackMark | undefined {
@@ -555,7 +611,7 @@ export class PlanFallback {
       const screen = await this.ports.screen(employee).catch(() => null);
       const stale = screen !== null && this.#stale.get(employee.id) === digest(bottomRows(screen));
       if (!stale) this.#stale.delete(employee.id);
-      const reading = stale ? null : readPlanScreen(screen, now);
+      const reading = stale ? null : readPlanScreen(screen, now, this.ports.glyph(employee));
       const run = nextRefusalRun(this.#runs.get(employee.id), reading, employee.plan!.id, now);
       if (run) this.#runs.set(employee.id, run);
       else this.#runs.delete(employee.id);
@@ -644,22 +700,30 @@ export class PlanFallback {
   }
 
   /**
-   * An unusable plan nobody can be watched on is taken as usable again once its sign-in at the office changed after
-   * it was last found unusable (the owner signed it in), or, without that, after a long wait that doubles with each
+   * An unusable plan nobody can be watched on is taken as usable again once the owner signed it in on the Plans page
+   * after it was last found unusable (`ownerSignedInAt`; a token refresh does not count), or, without that, after a long wait that doubles with each
    * time it turned out unusable again soon after: the move back is then the only way to find out.
    */
   async #signedInAgain(id: string, mark: PlanFallbackMark, now: number): Promise<boolean> {
     const wait = Math.min(mark.strikes, 8) * 6 * HOUR;
     if (now - mark.lastAt < wait) return false;
-    const changed = await this.ports.signInChangedAt(id).catch(() => undefined);
-    if (changed !== undefined && changed > mark.lastAt) return true;
+    const signedIn = this.#ownerSignedInAt(id);
+    if (signedIn !== undefined && signedIn > mark.lastAt) return true;
     return now - mark.lastAt >= PROBE_MS * 2 ** Math.min(mark.strikes, 3);
   }
 
-  /** A refusal on screen from before the plan's latest sign-in says nothing about it now. */
+  #ownerSignedInAt(accountId: string): number | undefined {
+    try {
+      return this.ports.ownerSignedInAt(accountId);
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** A refusal on screen from before the owner's latest sign-in of the plan says nothing about it now. */
   async #dropStaleRefusals(employees: readonly FallbackEmployee[], marks: PlanFallbackState['marks']): Promise<void> {
     for (const [employeeId, run] of this.#runs) {
-      const changed = await this.ports.signInChangedAt(run.accountId).catch(() => undefined);
+      const changed = this.#ownerSignedInAt(run.accountId);
       if (changed === undefined || changed <= run.since) continue;
       this.#runs.delete(employeeId);
       const employee = employees.find((row) => row.id === employeeId);
@@ -725,7 +789,7 @@ export class PlanFallback {
       const mark = this.#active(plan.id),
         placement = this.#state.placements[employee.id];
       if (this.#state.inFlight?.employeeId === employee.id) this.#reportMoving(employee, this.#state.inFlight);
-      else if (mark) await this.#away(employee, mark, await read(), now);
+      else if (mark && this.#showsRefusal(employee, mark)) await this.#away(employee, mark, await read(), now);
       else if (placement && placement.movedTo === plan.id) await this.#back(employee, placement, await read(), now);
     }
   }
@@ -829,7 +893,9 @@ export class PlanFallback {
       const notice = this.#state.notices[id];
       if (notice && notice.since === mark.since && now - notice.at < this.policy.noticeRepeatMs) continue;
       const affected = employees.filter(
-        (row) => row.plan?.id === id || this.#state.placements[row.id]?.originalAccountId === id
+        (row) =>
+          (row.plan?.id === id && this.#showsRefusal(row, mark)) ||
+          this.#state.placements[row.id]?.originalAccountId === id
       );
       if (!affected.length) continue;
       const label = affected.find((row) => row.plan?.id === id)?.plan?.label ?? this.#labelOf(id, affected);
@@ -878,6 +944,8 @@ function raise(
   const strikes = mark?.clearedAt !== undefined && now - mark.clearedAt < STRIKE_WINDOW_MS ? mark.strikes + 1 : 0;
   return { kind: found.kind, reason: found.reason, since: now, lastAt: now, strikes };
 }
+
+const iso = (at: number) => new Date(at).toISOString();
 
 /** The type of a failure and its message when it is the move service's own sentence. Never a path. */
 function describe(error: unknown): string {

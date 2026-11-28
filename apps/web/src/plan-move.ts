@@ -188,6 +188,13 @@ export interface PlanMovePort {
   start(sessionId: string): Promise<void>;
   ready(sessionId: string): Promise<void>;
   beforeStop(input: PlanMoveInput): Promise<void>;
+  /**
+   * Read immediately before a laptop move publishes the stop of its source laptop, while no stop was issued. Throws
+   * to hold the move there, as any failed step holds it: nothing is stopped, and the move is continued later. The
+   * office's plan fallback refuses here a move it requested (for itself or for an escalation agent) once a turn has
+   * started since the move was asked for (`PlanFallback.sourceStopFence`). Absent: nothing is read.
+   */
+  beforeSourceStop?(record: Readonly<PlanMoveRecord>): void;
   binding(employeeId: string, owner?: string): string | undefined;
   exists(sessionId: string): boolean;
   rebind(employeeId: string, sessionId: string, owner?: string): Promise<void>;

@@ -16,7 +16,7 @@
 import { stripAnsi } from './utils/index.js';
 
 /** A provider error a turn ended with. */
-export type ProviderErrorKind = 'usage-limit' | 'prompt-too-long' | 'api-error';
+export type ProviderErrorKind = 'usage-limit' | 'prompt-too-long' | 'api-error' | 'account-refused';
 
 /** One submitted prompt on screen and what its turn showed. */
 export interface PaneTurn {
@@ -26,20 +26,59 @@ export interface PaneTurn {
   errors: ProviderErrorKind[];
   /** True when the turn showed a tool call or an answer (a `●` row). */
   acted: boolean;
+  /** The text of the turn's `⎿` rows, without the glyph, one entry per row. */
+  errorRows: string[];
 }
 
-const PROVIDER_ERRORS: ReadonlyArray<readonly [ProviderErrorKind, RegExp]> = [
+/**
+ * The provider's refusals of the account behind a signed-in plan, each with the plain reason the owner reads. Most
+ * specific first. Read only on a turn's `⎿` rows, where the provider's own error is drawn; an agent's answer is on
+ * `●` rows and never matches here. A refused or revoked sign-in (401, "Please run /login") is not one: that is one copy
+ * of the sign-in, which the sign-in reconciler replaces.
+ */
+export const ACCOUNT_REFUSALS: readonly { readonly pattern: RegExp; readonly reason: string }[] = [
+  {
+    pattern:
+      /\b(?:account|organi[sz]ation|workspace)\b[^\n]{0,40}\b(?:disabled|suspended|deactivated|banned|terminated)\b/i,
+    reason: 'the provider reports the account disabled or suspended',
+  },
+  {
+    pattern:
+      /\b(?:subscription|plan)\b[^\n]{0,40}\b(?:expired|lapsed|ended|cancell?ed|not active|inactive)\b|\bno active subscription\b/i,
+    reason: 'the provider reports the subscription is not active',
+  },
+  {
+    pattern: /\bcredit balance is too low\b/i,
+    reason: 'the provider asks for credit, which the office never buys',
+  },
+  {
+    pattern: /\bAPI Error:?\s*403\b|\bpermission_error\b|\b403 Forbidden\b/i,
+    reason: 'the provider refuses use of the account (403)',
+  },
+];
+
+/** The reason of the first refusal in `text`, or undefined. */
+export function accountRefusal(text: string): string | undefined {
+  return ACCOUNT_REFUSALS.find((row) => row.pattern.test(text))?.reason;
+}
+
+const PROVIDER_ERRORS: ReadonlyArray<readonly [ProviderErrorKind, { test(text: string): boolean }]> = [
   ['prompt-too-long', /\bprompt is too long\b/i],
   ['usage-limit', /\b(?:hit|reached)\s+your\s+(?:\w+\s+)?limit\b|\blimit\s+reached\b|\bout\s+of\s+extra\s+usage\b/i],
   ['api-error', /\bAPI\s+Error\b/i],
+  ['account-refused', { test: (text) => accountRefusal(text) !== undefined }],
 ];
 
 const RULE = /^[─━═]/u;
 /** Rows that end a wrapped prompt: a turn's own rows, a status row, a rule. */
 const TURN_ROW = /^\s*(?:⎿|●|✻|⏺|[─━═])/u;
 
-function errorsOf(rows: readonly string[]): ProviderErrorKind[] {
-  const text = rows.filter((row) => row.trimStart().startsWith('⎿')).join('\n');
+function errorRowsOf(rows: readonly string[]): string[] {
+  return rows.filter((row) => row.trimStart().startsWith('⎿')).map((row) => row.trimStart().slice(1).trim());
+}
+
+function errorsOf(errorRows: readonly string[]): ProviderErrorKind[] {
+  const text = errorRows.join('\n');
   return PROVIDER_ERRORS.filter(([, pattern]) => pattern.test(text)).map(([kind]) => kind);
 }
 
@@ -48,10 +87,12 @@ function turnOf(rows: readonly string[], glyph: string): PaneTurn {
   let at = 1;
   for (; at < rows.length && rows[at]!.trim() !== '' && !TURN_ROW.test(rows[at]!); at++) head.push(rows[at]!.trim());
   const body = rows.slice(at);
+  const errorRows = errorRowsOf(body);
   return {
     prompt: head.join(' ').replace(/\s+/g, ' ').trim(),
-    errors: errorsOf(body),
+    errors: errorsOf(errorRows),
     acted: body.some((row) => /^\s*[●⏺]/u.test(row)),
+    errorRows,
   };
 }
 

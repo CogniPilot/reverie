@@ -63,7 +63,10 @@ with one JSON line: `state` (`stopped`, `loading`, `ready`, `stopping`,
 `restarting`), `wanted`, `connections`, `waiting`, `restarts`, `nextStartAt`,
 `lastExit`, `since` and `accepted`. `stop` is refused (`accepted: false`) while
 any connection is open on the model socket; otherwise it stops the server with
-SIGTERM and, after 25 seconds, SIGKILL. The office decides when to send them;
+SIGTERM and, after 25 seconds, SIGKILL. Before it counts the connections it
+publishes `stopping`, so that a connection that arrives in that moment never
+reaches the server being stopped: it waits, under the usual three-minute hold,
+for the server to start again for it. The office decides when to send them;
 see [owner operations](owner-operations.md#the-office-model-server-loaded-on-demand).
 
 A server that exits on its own, fails to start, or does not answer its health

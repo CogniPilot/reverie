@@ -121,6 +121,7 @@ function office(options: { state?: EscalationState; idle?: Set<string> } = {}) {
     rooms: [] as Array<{ id: string; owner?: string; name: string; member: string; archived: boolean }>,
     notices: [] as Array<{ roomId: string; sessionId: string; text: string }>,
     owner: [] as string[],
+    ownerFrom: [] as string[],
     rebuilds: [] as string[],
     rebuildResult: { outcome: 'done', detail: 'rebuilt op-1' } as SupervisorActionResult,
     inputs: [] as string[],
@@ -148,7 +149,10 @@ function office(options: { state?: EscalationState; idle?: Set<string> } = {}) {
     closeRoom: (roomId) => {
       w.rooms.find((room) => room.id === roomId)!.archived = true;
     },
-    tellOwner: (_owner, text) => void w.owner.push(text),
+    tellOwner: (_owner, text, from) => {
+      w.owner.push(text);
+      w.ownerFrom.push(from?.name ?? 'Office supervisor');
+    },
     rebuild: async (id) => {
       w.rebuilds.push(id);
       return w.rebuildResult;
@@ -394,6 +398,10 @@ describe('the grant', () => {
     expect(f.open()?.fixer.employeeId).toBe(FIXER);
     expect(refuse(() => company.recoveryAction(STUCK, undefined, 'session-' + FIXER).require())).toBe('allowed');
     expect(refuse(() => company.modelAction(STUCK, undefined, 'session-' + FIXER).require())).toBe('allowed');
+    // The pool every laptop shares is never reached through it: the supervisor repairs that by itself.
+    expect(refuse(() => company.sharedPoolRecoveryAction(STUCK, undefined, 'session-' + FIXER))).toBe(
+      'Employee recovery permission is required (SUPERVISOR_ESCALATION_SCOPE: your escalation grant covers only Burt)'
+    );
     // Attendance is never granted, and nobody else is reachable through it.
     expect(refuse(() => company.officeAction(STUCK, undefined, 'session-' + FIXER))).toBe(
       'Office management permission is required (SUPERVISOR_ESCALATION_SCOPE: your escalation grant covers only Burt)'
@@ -487,6 +495,7 @@ describe('an escalation, start to finish', () => {
     });
     await f.escalations.close(id, f.agent, 'needs-owner', 'the plan needs a new sign-in on the provider page');
     expect(f.w.owner).toEqual([expect.stringContaining('the plan needs a new sign-in on the provider page')]);
+    expect(f.w.ownerFrom).toEqual(['Ada']);
     await expect(f.escalations.close(id, f.agent, 'fixed', 'again')).rejects.toMatchObject({
       code: 'ESCALATION_CLOSED',
     });
@@ -495,6 +504,34 @@ describe('an escalation, start to finish', () => {
     await f.tick(18 * 60);
     expect(f.open()).toBeDefined();
     expect(f.w.owner).toHaveLength(1);
+  });
+
+  it('does not escalate the same employee again soon after a timeout, though the problem’s code drifted', async () => {
+    const f = office();
+    await f.tick(30);
+    await f.tick(120);
+    expect(f.w.stored.escalations[0]).toMatchObject({ outcome: 'timed-out' });
+    // The same employee, still not healthy, under another code: a new problem by its fingerprint.
+    f.w.reports.set(STUCK, report(STUCK, { code: 'DOCKER_CONTINUATION_OTHER', since: f.w.now }));
+    await f.tick(31);
+    expect(f.open()).toBeUndefined();
+    await f.tick(88);
+    expect(f.open()).toBeUndefined();
+    // Two hours after it closed, the floor is over.
+    await f.tick(2);
+    expect(f.open()).toBeDefined();
+    expect(f.w.stored.escalations).toHaveLength(2);
+  });
+
+  it('keeps a day’s floor for the employee after the agent said only the owner can settle it', async () => {
+    const f = office();
+    await f.tick(30);
+    await f.escalations.close(f.open()!.id, f.agent, 'needs-owner', 'only the owner can renew the plan');
+    f.w.reports.set(STUCK, report(STUCK, { code: 'DOCKER_CONTINUATION_OTHER', since: f.w.now }));
+    await f.tick(23 * 60);
+    expect(f.open()).toBeUndefined();
+    await f.tick(61);
+    expect(f.open()).toBeDefined();
   });
 
   it('closes after two hours, when the agent goes away, and when the owner stops the employee', async () => {
@@ -596,6 +633,34 @@ describe('what the agent may do', () => {
     expect(f.escalations.read(id, { kind: 'owner' }).brief).toContain('Burt');
   });
 
+  it('acts on nobody who is healthy again: no key, no rebuild and no plan move while the escalation waits', async () => {
+    const f = office();
+    await f.tick(30);
+    const id = f.open()!.id;
+    await f.escalations.choosePlan(id, f.agent, { accountId: 'plan-pro', reason: 'Pro has room' });
+    const actor = (name: string) => ({ name, executor: () => ({}) as never });
+    const refusedAll = async () => {
+      await expect(f.escalations.input(id, f.agent, 'compact')).rejects.toMatchObject({
+        code: 'ESCALATION_EMPLOYEE_HEALTHY',
+      });
+      await expect(f.escalations.rebuild(id, f.agent)).rejects.toMatchObject({ code: 'ESCALATION_EMPLOYEE_HEALTHY' });
+      await expect(
+        f.escalations.movePlan(id, f.agent, { accountId: 'plan-pro', reason: 'room' }, actor)
+      ).rejects.toMatchObject({ code: 'ESCALATION_EMPLOYEE_HEALTHY' });
+    };
+    // The report says healthy now, before the escalation's own pass has seen it.
+    f.w.reports.set(STUCK, healthy(STUCK, f.w.now));
+    await refusedAll();
+    // The escalation's healthy clock runs: it stays open to see that it holds, and still nothing is done.
+    await f.tick(1);
+    expect(f.open()?.healthySince).toBeDefined();
+    await refusedAll();
+    expect([f.w.inputs, f.w.rebuilds, f.w.moves]).toEqual([[], [], []]);
+    // The agent may still read and report back.
+    expect(f.escalations.read(id, f.agent).brief).toContain('Burt');
+    await f.escalations.close(id, f.agent, 'fixed', 'healthy again');
+  });
+
   it('chooses among the plans the office has: never one that is not signed in, and tells the owner once of a better one', async () => {
     expect(
       checkPlanChoice(
@@ -641,12 +706,38 @@ describe('what the agent may do', () => {
     expect(choice).toMatchObject({ accountId: 'plan-pro', label: 'Claude Pro', better, ownerTold: true });
     expect(f.w.owner).toEqual([expect.stringContaining('https://www.anthropic.com/pricing')]);
     expect(f.w.owner[0]).toContain('Meanwhile Burt uses Claude Pro');
+    // The agent's words and link are shown as the agent's message, never the office supervisor's.
+    expect(f.w.ownerFrom).toEqual(['Ada']);
     // Choosing again with the same advice tells nobody twice.
     await f.escalations.choosePlan(id, f.agent, { accountId: 'plan-pro', reason: 'still', better });
     expect(f.w.owner).toHaveLength(1);
     // A recorded choice alone opens no move: only the escalation's own request through the plan fallback does.
     expect(f.escalations.permitsPlanMove(f.fixer, STUCK, 'plan-pro')).toBe(false);
     expect(f.escalations.forEmployee(STUCK)?.planChoice).toMatchObject({ accountId: 'plan-pro' });
+  });
+
+  it('takes a better-plan link only to a provider’s own domain', () => {
+    const plans = PLANS.map((p) => ({ ...p, current: false }));
+    const link = (url: string) =>
+      checkPlanChoice(plans, { accountId: 'plan-pro', reason: 'x', better: { label: 'Max', url, reason: 'y' } });
+    for (const url of [
+      'https://www.anthropic.com/pricing',
+      'https://claude.com/pricing',
+      'https://openai.com/chatgpt/pricing',
+      'https://chatgpt.com/pricing',
+      'https://gemini.google.com/subscriptions',
+    ])
+      expect(link(url)).toMatchObject({ ok: true });
+    for (const url of [
+      'https://example.com/pricing',
+      'https://anthropic.com.example.net/pricing',
+      'https://notanthropic.com/pricing',
+      'https://www.anthropic.com:8443/pricing',
+      'https://user@anthropic.com/pricing',
+      'http://www.anthropic.com/pricing',
+      'https://claude.ai.example.com/upgrade',
+    ])
+      expect(link(url)).toMatchObject({ ok: false, code: 'ESCALATION_PLAN_LINK' });
   });
 
   it('never chooses a plan billed per use or one where extra usage was seen', async () => {
@@ -776,7 +867,7 @@ describe('typing a key', () => {
     const value: EscalationTerminal = {
       pid: 1,
       isWorking: false,
-      providerDispatchHeld: false,
+      providerInputHeld: false,
       terminalInputHeld: false,
       startupScreen: () => undefined,
       readScreen: () => screen,
@@ -801,6 +892,17 @@ describe('typing a key', () => {
     expect(await typeEscalationKey(held.value, 'compact', glyph)).toMatchObject({ outcome: 'refused' });
     expect(await typeEscalationKey(undefined, 'compact', glyph)).toMatchObject({ outcome: 'refused' });
     expect([...draft.written, ...working.written, ...held.written]).toEqual([]);
+  });
+
+  it('types on an attached laptop whose new launch is fenced, and never while input to its agent is held', async () => {
+    // An attached laptop keeps its launch fence (`providerDispatchHeld`) once the office verified its agent in place.
+    const attached = terminal(IDLE, { providerDispatchHeld: true } as Partial<EscalationTerminal>);
+    expect(await typeEscalationKey(attached.value, 'compact', glyph)).toEqual({ outcome: 'done' });
+    const menu = terminal(MENU, { providerDispatchHeld: true } as Partial<EscalationTerminal>);
+    expect(await typeEscalationKey(menu.value, 'escape', glyph)).toEqual({ outcome: 'done' });
+    const held = terminal(IDLE, { providerInputHeld: true });
+    expect(await typeEscalationKey(held.value, 'compact', glyph)).toMatchObject({ outcome: 'refused' });
+    expect(held.written).toEqual([]);
   });
 
   it('sends Escape only while a menu or limit prompt is up and no turn runs', async () => {
@@ -877,6 +979,8 @@ it('keeps its bounds in one place', () => {
     maxOpen: 2,
     cooldownMs: 6 * HOUR,
     needsOwnerCooldownMs: 24 * HOUR,
+    employeeFloorMs: 2 * HOUR,
+    needsOwnerEmployeeFloorMs: 24 * HOUR,
     healthyCloseMs: 10 * MINUTE,
     deadlineMs: 2 * HOUR,
   });

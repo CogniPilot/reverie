@@ -43,7 +43,7 @@ export interface OfficeEscalationDeps {
     archiveRoom(roomId: string, archived: boolean): unknown;
     post(
       roomId: string,
-      from: { kind: 'system'; name: string },
+      from: { kind: 'system'; name: string } | { kind: 'agent'; sessionId: string; name: string; employeeId: string },
       text: string,
       to: 'all',
       options: { deliver: false }
@@ -126,10 +126,18 @@ export function officeEscalationPorts(deps: OfficeEscalationDeps): SupervisorEsc
     },
     notice: (roomId, sessionId, text) => void deps.chat.noticeMember(roomId, sessionId, text),
     closeRoom: (roomId) => void deps.chat.archiveRoom(roomId, true),
-    tellOwner: (owner, text) => {
+    tellOwner: (owner, text, from) => {
       const room = fullAccessAlertRoom(deps.chat.rooms(), owner);
       if (room && !room.archivedAt)
-        deps.chat.post(room.id, { kind: 'system', name: 'Office supervisor' }, text, 'all', { deliver: false });
+        deps.chat.post(
+          room.id,
+          from
+            ? { kind: 'agent', sessionId: from.sessionId, name: from.name, employeeId: from.employeeId }
+            : { kind: 'system', name: 'Office supervisor' },
+          text,
+          'all',
+          { deliver: false }
+        );
     },
     rebuild: deps.rebuild,
     input: (sessionId, key) => {

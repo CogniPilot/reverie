@@ -20,7 +20,12 @@ describe('the turns on a pane', () => {
     const turns = paneTurns(incidentFrame(), glyph);
     expect(turns).toHaveLength(12);
     for (const turn of turns)
-      expect(turn).toEqual({ prompt: WAKE, errors: ['prompt-too-long', 'usage-limit'], acted: false });
+      expect(turn).toEqual({
+        prompt: WAKE,
+        errors: ['prompt-too-long', 'usage-limit'],
+        acted: false,
+        errorRows: [expect.stringMatching(/^Prompt is too long · automatic compaction failed/)],
+      });
     expect(failedAtOnce(lastPaneTurn(incidentFrame(), glyph))).toBe(true);
   });
 
@@ -58,5 +63,19 @@ describe('the turns on a pane', () => {
     expect(paneTurns(NOTICE, glyph)).toEqual([]);
     expect(paneTurns(null, glyph)).toEqual([]);
     expect(paneTurns(incidentFrame(), '›')).toEqual([]);
+  });
+});
+
+describe('a refusal of the account on a turn', () => {
+  it('reads the provider’s refusal on a turn’s error row, and never an answer that quotes one', () => {
+    const refused = frame([WAKE_ROW, '  ⎿  Credit balance is too low']);
+    expect(lastPaneTurn(refused, glyph)).toMatchObject({
+      errors: ['account-refused'],
+      errorRows: ['Credit balance is too low'],
+      acted: false,
+    });
+    expect(failedAtOnce(lastPaneTurn(refused, glyph))).toBe(true);
+    const answer = frame([WAKE_ROW, '● The organization is disabled in the fixture, as the test expects.']);
+    expect(lastPaneTurn(answer, glyph)).toMatchObject({ errors: [], errorRows: [], acted: true });
   });
 });

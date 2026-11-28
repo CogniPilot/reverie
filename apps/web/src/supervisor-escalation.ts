@@ -27,6 +27,8 @@ import {
   checkPlanChoice,
   chooseFixer,
   cooldownAfter,
+  EMPLOYEE_FLOOR,
+  employeeFloorAfter,
   escalationBrief,
   escalationClosing,
   escalationFingerprint,
@@ -111,8 +113,15 @@ export interface SupervisorEscalationPorts {
   notice(roomId: string, sessionId: string, text: string): void;
   /** The escalation is over: the room is archived and stays as a record. */
   closeRoom(roomId: string): void;
-  /** One message in the owner's office room. */
-  tellOwner(owner: string | undefined, text: string): void;
+  /**
+   * One message in the owner's office room. `from`: the agent whose words it carries, who is shown as its sender;
+   * without it the message is the office supervisor's own.
+   */
+  tellOwner(
+    owner: string | undefined,
+    text: string,
+    from?: { readonly employeeId: string; readonly sessionId: string; readonly name: string }
+  ): void;
   /** The supervisor's own rebuild step for this employee (`EmployeeSupervisor.requestRebuild`). */
   rebuild(employeeId: string): Promise<SupervisorActionResult>;
   /** Type one key into this session's terminal (`typeEscalationKey`). */
@@ -436,19 +445,12 @@ export class SupervisorEscalations {
       { kind: 'closed', outcome, detail: `${by}: ${redact(reason, 300)}` }
     );
     this.#replace(closed);
-    const wait = cooldownAfter(outcome, this.policy);
-    if (wait > 0)
-      this.#set({
-        cooldowns: [
-          ...this.#state.cooldowns.filter(
-            (row) => !(row.employeeId === escalation.employeeId && row.fingerprint === escalation.fingerprint)
-          ),
-          { employeeId: escalation.employeeId, fingerprint: escalation.fingerprint, until: now + wait },
-        ],
-      });
+    this.#coolDown(escalation.employeeId, escalation.fingerprint, now + cooldownAfter(outcome, this.policy));
+    this.#coolDown(escalation.employeeId, EMPLOYEE_FLOOR, now + employeeFloorAfter(outcome, this.policy));
     this.#record(closed, 'supervisor_escalation_close', { outcome, reason: closed.reason, by });
     this.#record(closed, 'supervisor_escalation_grant_revoked', { grantId: closed.grant.id });
-    if (outcome === 'needs-owner') this.#tellOwner(closed, needsOwnerNotice(closed, reason));
+    if (outcome === 'needs-owner')
+      this.#tellOwner(closed, needsOwnerNotice(closed, reason), by === closed.fixer.name ? closed.fixer : undefined);
     this.ports.log(`[escalation] ${closed.employeeName}: closed (${outcome}): ${closed.reason}`);
     if (!closed.roomId) return;
     try {
@@ -463,9 +465,24 @@ export class SupervisorEscalations {
     }
   }
 
-  #tellOwner(escalation: SupervisorEscalation, text: string): void {
+  /** One cooldown of one employee, replacing an earlier one of the same fingerprint. One that has ended adds none. */
+  #coolDown(employeeId: string, fingerprint: string, until: number): void {
+    if (until <= this.ports.now()) return;
+    this.#set({
+      cooldowns: [
+        ...this.#state.cooldowns.filter((row) => !(row.employeeId === employeeId && row.fingerprint === fingerprint)),
+        { employeeId, fingerprint, until },
+      ],
+    });
+  }
+
+  #tellOwner(escalation: SupervisorEscalation, text: string, from?: SupervisorEscalation['fixer']): void {
     try {
-      this.ports.tellOwner(escalation.owner, text);
+      this.ports.tellOwner(
+        escalation.owner,
+        text,
+        from ? { employeeId: from.employeeId, sessionId: from.sessionId, name: from.name } : undefined
+      );
     } catch (error) {
       this.ports.log(`[escalation] the owner could not be told: ${describe(error)}`);
     }
@@ -581,6 +598,21 @@ export class SupervisorEscalations {
     return escalation;
   }
 
+  /**
+   * The employee is healthy again: their report says so now, or the escalation's healthy clock runs. The escalation
+   * stays open for a while to see that it holds, and nothing that acts on the employee (a key typed, a rebuild, a
+   * plan move) is taken meanwhile; the agent may still read and report back.
+   */
+  #refuseWhileHealthy(escalation: SupervisorEscalation): void {
+    const report = this.ports.reports(escalation.owner).find((row) => row.employeeId === escalation.employeeId);
+    if (report?.condition !== 'healthy' && escalation.healthySince === undefined) return;
+    throw new EscalationError(
+      'ESCALATION_EMPLOYEE_HEALTHY',
+      409,
+      `${escalation.employeeName} is healthy again; nothing was done. Report back with close if the problem is fixed`
+    );
+  }
+
   /** What the agent (or the owner) reads: the escalation, the brief and the plans. */
   read(id: string, caller: EscalationCaller): { escalation: EscalationView; brief: string; plans: EscalationPlan[] } {
     const escalation = this.#authorize(id, caller);
@@ -592,6 +624,7 @@ export class SupervisorEscalations {
   /** Type `compact` or `escape` into the employee's terminal, as the office types its own commands. */
   async input(id: string, caller: EscalationCaller, key: EscalationKey): Promise<EscalationInputResult> {
     const escalation = this.#authorize(id, caller, 'input');
+    this.#refuseWhileHealthy(escalation);
     const employee = this.ports.employees().find((row) => row.employeeId === escalation.employeeId)!;
     const result = await this.ports.input(employee.sessionId, key);
     this.#acted(escalation.id, `input-${key}`, result);
@@ -601,6 +634,7 @@ export class SupervisorEscalations {
   /** The supervisor's own rebuild step, asked for now. Resolves with how it ended, or `busy`. */
   async rebuild(id: string, caller: EscalationCaller): Promise<SupervisorActionResult> {
     const escalation = this.#authorize(id, caller, 'rebuild');
+    this.#refuseWhileHealthy(escalation);
     const result = await this.ports.rebuild(escalation.employeeId);
     this.#acted(escalation.id, 'rebuild', result);
     return result;
@@ -665,7 +699,8 @@ export class SupervisorEscalations {
     const told = this.#state.planNotices[better.label];
     if (escalation.planChoice?.ownerTold || (told !== undefined && now - told < this.policy.ownerPlanNoticeMs))
       return choice;
-    this.#tellOwner(escalation, betterPlanNotice(escalation, choice));
+    // The agent's own words and link: shown as the agent's message, never as the office's.
+    this.#tellOwner(escalation, betterPlanNotice(escalation, choice), escalation.fixer);
     const marked = { ...choice, ownerTold: true as const };
     this.#set({ planNotices: { ...this.#state.planNotices, [better.label]: now } });
     this.#replace(
@@ -708,6 +743,7 @@ export class SupervisorEscalations {
   ): Promise<{ readonly moveId: string; readonly phase: string }> {
     if (caller.kind !== 'agent') throw new EscalationError('ESCALATION_AGENT_ONLY', 403, 'Only the agent asked moves');
     const escalation = this.#authorize(id, caller);
+    this.#refuseWhileHealthy(escalation);
     if (escalation.planChoice?.accountId !== input.accountId)
       throw new EscalationError(
         'ESCALATION_PLAN_NOT_CHOSEN',
@@ -851,7 +887,11 @@ function describe(error: unknown): string {
 export interface EscalationTerminal {
   readonly pid: number | null;
   readonly isWorking: boolean;
-  readonly providerDispatchHeld: boolean;
+  /**
+   * Input to the RUNNING provider is not admitted (`Session.providerInputHeld`). Not `providerDispatchHeld`: that
+   * fences only a new launch, and stays set on every attached laptop whose provider the office verified in place.
+   */
+  readonly providerInputHeld: boolean;
   readonly terminalInputHeld: boolean;
   startupScreen(): unknown;
   readScreen(): string | null;
@@ -872,7 +912,7 @@ export async function typeEscalationKey(
 ): Promise<EscalationInputResult> {
   if (!terminal || terminal.pid === null)
     return { outcome: 'refused', detail: "the employee's terminal is not running" };
-  if (terminal.providerDispatchHeld || terminal.terminalInputHeld)
+  if (terminal.providerInputHeld || terminal.terminalInputHeld)
     return {
       outcome: 'refused',
       detail: "the terminal's input is held; a rebuild or the office's own steps settle that",

@@ -9,10 +9,13 @@
  * - `signed-out`: the plan is signed in nowhere. For a Claude plan that is the sign-in reconciler's own verdict
  *   (every holder was read on two passes in a row and none holds a sign-in that works); for another plan, the
  *   office's provider read says it is signed out on reads `signedOutPersistMs` apart.
- * - `refused`: the plan is signed in but the provider refuses to serve it: the employee's own screen shows a refusal
- *   (`readPlanScreen`: a disabled or suspended account, a subscription that is not active, a demand for credit, a
- *   403 refusal of the account) on every look for `refusalPersistMs`. A refused copy of the sign-in is not this: the
- *   sign-in reconciler replaces it, and with no working copy left anywhere the plan is `signed-out`.
+ * - `refused`: the plan is signed in but the provider refuses to serve it: the newest turn on the employee's own
+ *   screen failed at once, and the provider's own error row of it is a refusal (`readPlanScreen`: a disabled or
+ *   suspended account, a subscription that is not active, a demand for credit, a 403 refusal of the account), on
+ *   every look for `refusalPersistMs` and on at least `refusalTurns` separate turns. What an agent writes in an
+ *   answer is never read for this: only the provider's error rows of a turn that did nothing else count. A refused
+ *   copy of the sign-in is not this: the sign-in reconciler replaces it, and with no working copy left anywhere the
+ *   plan is `signed-out`.
  *
  * A usage limit is never "unusable": it resets by itself, auto-resume and the per-model fallback handle it, and a
  * screen that shows one is read as `limit` whatever else it shows.
@@ -20,9 +23,11 @@
  * The target of a move is chosen by one fixed rule (`chooseFallbackTarget`), and every move goes through
  * `PlanMoveRequests.requestPlanMove`, which checks it again.
  */
+import { createHash } from 'node:crypto';
 import { detectUsageLimitPause } from './usage-limit-patterns.js';
 import { limitPromptSurface, readModelLimit } from './employee-model-policy.js';
 import { paneQuiet, type SupervisorTurn } from './employee-supervisor-policy.js';
+import { accountRefusal, failedAtOnce, paneTurns, type PaneTurn } from './pane-turn-outcome.js';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -32,6 +37,8 @@ export interface PlanFallbackPolicy {
   readonly lookMs: number;
   /** A refusal must be on the employee's screen at every look for this long. */
   readonly refusalPersistMs: number;
+  /** ... and on at least this many separate turns that failed at once on it. */
+  readonly refusalTurns: number;
   /** A plan that is not a Claude plan must read signed out for this long. */
   readonly signedOutPersistMs: number;
   /** Work an agent left running after its turn is waited for this long before a move stops it. */
@@ -52,6 +59,7 @@ export interface PlanFallbackPolicy {
 export const PLAN_FALLBACK_POLICY: PlanFallbackPolicy = {
   lookMs: MINUTE,
   refusalPersistMs: 10 * MINUTE,
+  refusalTurns: 2,
   signedOutPersistMs: 5 * MINUTE,
   backgroundMs: 30 * MINUTE,
   employeeSpacingMs: HOUR,
@@ -70,7 +78,15 @@ export type PlanUnusable =
 /** What the bottom of one agent screen says about its plan. */
 export type PlanScreenReading =
   | { readonly kind: 'limit' }
-  | { readonly kind: 'refused'; readonly reason: string; readonly extraUsage: boolean }
+  | {
+      readonly kind: 'refused';
+      readonly reason: string;
+      readonly extraUsage: boolean;
+      /** How many of the newest turns on screen, in a row, failed at once on a refusal. */
+      readonly turns: number;
+      /** Tells the turns on screen apart from those of an earlier look. */
+      readonly turnKey: string;
+    }
   | { readonly kind: 'clear'; readonly extraUsage: boolean };
 
 /** Only the last rows count: a refusal further up is history the agent may have worked past. */
@@ -79,33 +95,6 @@ const SCREEN_ROWS = 15;
 /** Words of a limit that resets by itself, in any provider's phrasing. Read before any refusal. */
 const LIMIT_WORDS =
   /\b(?:usage limit|rate limit(?:ed)?|limit reached|hit your (?:\w+ )?limit|out of extra usage|try again (?:in|at)|resets? (?:at|in|on)?\s*\d|rate_limit_error|overloaded(?:_error)?|API Error:?\s*(?:429|529))\b/i;
-
-/**
- * Refusals of the account behind a plan that is signed in, each with the plain reason the owner reads. Most
- * specific first. A refused or revoked sign-in (401, "Please run /login", a refresh token already used) is NOT one:
- * it is one copy of the sign-in, which the sign-in reconciler replaces from another holder, and when no holder has
- * one that works the plan is signed in nowhere, which is the other way a plan is unusable.
- */
-const REFUSALS: readonly { readonly pattern: RegExp; readonly reason: string }[] = [
-  {
-    pattern:
-      /\b(?:account|organi[sz]ation|workspace)\b[^\n]{0,40}\b(?:disabled|suspended|deactivated|banned|terminated)\b/i,
-    reason: 'the provider reports the account disabled or suspended',
-  },
-  {
-    pattern:
-      /\b(?:subscription|plan)\b[^\n]{0,40}\b(?:expired|lapsed|ended|cancell?ed|not active|inactive)\b|\bno active subscription\b/i,
-    reason: 'the provider reports the subscription is not active',
-  },
-  {
-    pattern: /\bcredit balance is too low\b/i,
-    reason: 'the provider asks for credit, which the office never buys',
-  },
-  {
-    pattern: /\bAPI Error:?\s*403\b|\bpermission_error\b|\b403 Forbidden\b/i,
-    reason: 'the provider refuses use of the account (403)',
-  },
-];
 
 const EXTRA_USAGE = /\bextra usage\b/i;
 
@@ -119,11 +108,24 @@ export function bottomRows(screen: string): string {
     .join('\n');
 }
 
+/** The provider's refusal on a turn that failed at once, or undefined. */
+function turnRefusal(turn: PaneTurn | undefined): string | undefined {
+  if (!failedAtOnce(turn) || !turn!.errors.includes('account-refused')) return undefined;
+  return accountRefusal(turn!.errorRows.join('\n'));
+}
+
 /**
  * What the bottom of one agent screen says about its plan. A limit wins over everything: a plan at its limit works
- * and resets by itself. `null` for a screen that could not be read.
+ * and resets by itself. A refusal counts only as the provider's own error row of the newest turn, a turn that failed
+ * at once (`failedAtOnce`): an agent's answer that quotes a 403 or says an account is disabled is clear. `glyph` is
+ * the CLI's composer glyph; a CLI whose turns `paneTurns` cannot read never reads refused. `null` for a screen that
+ * could not be read.
  */
-export function readPlanScreen(screen: string | null | undefined, now: number): PlanScreenReading | null {
+export function readPlanScreen(
+  screen: string | null | undefined,
+  now: number,
+  glyph: string
+): PlanScreenReading | null {
   if (typeof screen !== 'string') return null;
   const text = bottomRows(screen);
   const extraUsage = EXTRA_USAGE.test(text);
@@ -134,8 +136,14 @@ export function readPlanScreen(screen: string | null | undefined, now: number): 
     readModelLimit(screen, now) !== null
   )
     return { kind: 'limit' };
-  const refusal = REFUSALS.find((row) => row.pattern.test(text));
-  return refusal ? { kind: 'refused', reason: refusal.reason, extraUsage } : { kind: 'clear', extraUsage };
+  const turns = paneTurns(screen, glyph);
+  const reason = turnRefusal(turns.at(-1));
+  if (reason === undefined) return { kind: 'clear', extraUsage };
+  let refusedTurns = 0;
+  while (refusedTurns < turns.length && turnRefusal(turns[turns.length - 1 - refusedTurns]) !== undefined)
+    refusedTurns++;
+  const turnKey = createHash('sha256').update(JSON.stringify(turns)).digest('hex').slice(0, 32);
+  return { kind: 'refused', reason, extraUsage, turns: refusedTurns, turnKey };
 }
 
 /** A refusal one employee's screen has shown on every look since `since`. */
@@ -144,11 +152,15 @@ export interface RefusalRun {
   readonly reason: string;
   readonly since: number;
   readonly lastAt: number;
+  /** Separate turns seen failing on the refusal during the run. */
+  readonly turns: number;
+  readonly turnKey: string;
 }
 
 /**
  * The next run of refusals for one employee after one look. A look that shows the plan working (clear or at a
- * limit) ends it; an unreadable look keeps it as it was; a look at another plan starts again.
+ * limit) ends it; an unreadable look keeps it as it was; a look at another plan starts again. A look whose turns
+ * differ from the last look's adds one separate turn; one that shows more refused turns in a row counts those.
  */
 export function nextRefusalRun(
   run: RefusalRun | undefined,
@@ -158,13 +170,15 @@ export function nextRefusalRun(
 ): RefusalRun | undefined {
   if (reading === null) return run && run.accountId === accountId ? run : undefined;
   if (reading.kind !== 'refused') return undefined;
-  if (run && run.accountId === accountId) return { ...run, reason: reading.reason, lastAt: now };
-  return { accountId, reason: reading.reason, since: now, lastAt: now };
+  const fresh = { reason: reading.reason, lastAt: now, turnKey: reading.turnKey };
+  if (!run || run.accountId !== accountId) return { accountId, since: now, turns: reading.turns, ...fresh };
+  const turns = Math.max(run.turns + (run.turnKey === reading.turnKey ? 0 : 1), reading.turns);
+  return { ...run, ...fresh, turns };
 }
 
-/** The refusal run has lasted long enough to call the plan unusable. */
+/** The refusal run has lasted long enough, over enough separate turns, to call the plan unusable. */
 export function refusalHolds(run: RefusalRun | undefined, policy: PlanFallbackPolicy = PLAN_FALLBACK_POLICY): boolean {
-  return !!run && run.lastAt - run.since >= policy.refusalPersistMs;
+  return !!run && run.turns >= policy.refusalTurns && run.lastAt - run.since >= policy.refusalPersistMs;
 }
 
 /** One plan as the target rule reads it. */

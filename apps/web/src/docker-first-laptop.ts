@@ -36,6 +36,13 @@
  *
  * This never acts for an employee who has, or has had, a laptop record, a published laptop or any container labelled
  * as theirs: those are rebuilt, never made again (SPEC_0007). It never changes the employee record.
+ *
+ * A hire the office abandoned (the employee was removed, or sent out of the office, before any laptop of theirs was
+ * made) leaves the office network of step 2 behind, with the office as its only member. The office takes that bridge
+ * down again (`releaseAbandoned`): the employee never had a laptop record or a container labelled as theirs, and the
+ * bridge is exactly the one step 2 makes, with nothing but the office attached to it in any state. A hire that is
+ * only stuck (an image that is not there yet, a store preparation that failed) is not abandoned: its bridge stays
+ * for the next attempt, and an office update carries it (crates/reverie-deployment, `networks/worker.rs`).
  */
 import { isDeepStrictEqual } from 'node:util';
 import { posix } from 'node:path';
@@ -91,6 +98,7 @@ export interface DockerFirstLaptopDeps {
     | 'prepareSeatDirectory'
     | 'prepareNewEmployeeStorage'
     | 'prepareOfficeNetwork'
+    | 'releaseOfficeNetwork'
     | 'removeCreatedSource'
   >;
   readonly configuration: DockerAbsentReprovisionConfiguration;
@@ -280,6 +288,58 @@ export class DockerFirstLaptop {
     } finally {
       this.#flights.delete(employeeId);
     }
+  }
+
+  /**
+   * The office network of every hire the office abandoned, taken down (see the file comment). `allowed` is the
+   * owner's switch for repairs, asked for the owner the hire was made for. Returns the hires whose bridge was
+   * removed; a bridge that is absent, or a step that is refused, changes nothing and is asked again by the next call.
+   */
+  async releaseAbandoned(
+    allowed: (owner: string | undefined) => boolean
+  ): Promise<{ readonly employeeId: string; readonly owner?: string }[]> {
+    const release = this.deps.command.releaseOfficeNetwork?.bind(this.deps.command);
+    if (!release) return [];
+    this.deps.runtimeCurrent();
+    const removed: { employeeId: string; owner?: string }[] = [];
+    for (const entry of this.deps.journal.planned()) {
+      const employeeId = entry.plan!.employeeId;
+      if (!allowed(entry.owner) || !this.#abandoned(entry) || this.#flights.has(employeeId)) continue;
+      if (this.deps.busy(employeeId)) continue;
+      this.#flights.set(employeeId, Date.now());
+      try {
+        const current = () => {
+          this.deps.runtimeCurrent();
+          if (!allowed(entry.owner) || !this.#abandoned(entry)) refuse('DOCKER_FIRST_LAPTOP_TARGET_CHANGED');
+        };
+        if ((await this.#sources(employeeId)).length) continue;
+        current();
+        const outcome = await release(employeeId, this.deps.configuration.deployment, current);
+        if (outcome === 'removed')
+          removed.push({ employeeId, ...(entry.owner === undefined ? {} : { owner: entry.owner }) });
+      } catch {
+        // Refused or unconfirmed: nothing was taken down that is not proved; the next call asks again.
+      } finally {
+        this.#flights.delete(employeeId);
+      }
+    }
+    return removed;
+  }
+
+  /** The hire of this journal entry was abandoned before any laptop of the employee was made. From the records only. */
+  #abandoned(entry: DockerFirstLaptopEntry): boolean {
+    const state = this.deps.company.store.snapshot(),
+      employeeId = entry.plan!.employeeId;
+    if (state.employees.filter((value) => value.id === employeeId).length > 1) return false;
+    if (
+      state.dockerEmployeeContinuations?.some((row) => row.employeeId === employeeId) ||
+      state.retiredDockerEmployeeContinuations?.some((row) => row.employeeId === employeeId)
+    )
+      return false;
+    const employee = state.employees.find((value) => value.id === employeeId);
+    if (!employee) return true;
+    if (employee.dockerBinding || employee.sessionId !== entry.sessionId) return false;
+    return employee.onVacation === true || employee.desiredRunning === false;
   }
 
   /** Containers labelled as this employee's laptop. Positive inventory only: a failed listing is unknown. */

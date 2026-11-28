@@ -73,12 +73,15 @@ export function registerDockerEmployeeContinuationRoutes(
     req.headers['x-reverie-worker-identity'] === undefined &&
     req.headers['x-reverie-service-token'] === undefined &&
     auth.verifiedOwner(req);
-  const capture = (req: FastifyRequest, employeeId: string): DockerContinuationAuthority => {
+  /** `shared`: a step on the pool every laptop shares, which a supervisor escalation's grant never covers. */
+  const capture = (req: FastifyRequest, employeeId: string, shared = false): DockerContinuationAuthority => {
     const worker = auth.worker(req),
       owner = worker ? worker.owner : auth.owner(req);
     if (!worker && !human(req))
       throw new CompanyError('Verified owner or scoped worker recovery permission required', 403);
-    const recovery = company.recoveryAction(employeeId, owner, worker?.sessionId);
+    const recovery = shared
+      ? company.sharedPoolRecoveryAction(employeeId, owner, worker?.sessionId)
+      : company.recoveryAction(employeeId, owner, worker?.sessionId);
     const requireIdentity = () => {
       if (worker) worker.require();
       else if (!human(req)) throw new CompanyError('Owner authorization changed', 403);
@@ -228,7 +231,7 @@ export function registerDockerEmployeeContinuationRoutes(
       run(reply, async () => {
         if (!human(req)) throw new CompanyError('Verified owner required for shared pool recovery', 403);
         const id = uuid.parse((req.params as { id: string }).id);
-        return pool.coldPreview(id, capture(req, id));
+        return pool.coldPreview(id, capture(req, id, true));
       })
     );
     app.post('/api/company/employees/:id/docker-pool/cold-recover', async (req, reply) =>
@@ -242,7 +245,7 @@ export function registerDockerEmployeeContinuationRoutes(
           sessionGeneration: z.number().int().positive().safe(),
           expectedScopeDigest: digest,
         }).strict().parse(req.body);
-        return pool.coldRecover(id, input, capture(req, id));
+        return pool.coldRecover(id, input, capture(req, id, true));
       })
     );
     // Finishes a recovery that was issued and has not finished, as itself. It
@@ -254,7 +257,7 @@ export function registerDockerEmployeeContinuationRoutes(
           throw new CompanyError('Verified same-origin owner required for shared pool recovery', 403);
         const id = uuid.parse((req.params as { id: string }).id);
         z.object({}).strict().parse(req.body ?? {});
-        return pool.coldResume(id, capture(req, id));
+        return pool.coldResume(id, capture(req, id, true));
       })
     );
     // Removes the pool's anchor while the Engine reports it dead, which the
@@ -265,13 +268,13 @@ export function registerDockerEmployeeContinuationRoutes(
           throw new CompanyError('Verified same-origin owner required for shared pool recovery', 403);
         const id = uuid.parse((req.params as { id: string }).id);
         z.object({}).strict().parse(req.body ?? {});
-        return pool.removeDeadAnchor(id, capture(req, id));
+        return pool.removeDeadAnchor(id, capture(req, id, true));
       })
     );
     app.get('/api/company/employees/:id/docker-pool/status', async (req, reply) =>
       run(reply, async () => {
         const id = uuid.parse((req.params as { id: string }).id);
-        return pool.status(id, capture(req, id));
+        return pool.status(id, capture(req, id, true));
       })
     );
     // Puts the already approved limits of the running pool back in place. It
@@ -288,7 +291,7 @@ export function registerDockerEmployeeContinuationRoutes(
           })
           .strict()
           .parse(req.body);
-        return pool.repair(id, input, capture(req, id));
+        return pool.repair(id, input, capture(req, id, true));
       })
     );
     app.post('/api/company/employees/:id/docker-pool/reconcile', async (req, reply) =>
@@ -302,7 +305,7 @@ export function registerDockerEmployeeContinuationRoutes(
           })
           .strict()
           .parse(req.body);
-        return pool.reconcile(id, input, capture(req, id));
+        return pool.reconcile(id, input, capture(req, id, true));
       })
     );
   }

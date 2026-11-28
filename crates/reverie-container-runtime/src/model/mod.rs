@@ -4,8 +4,10 @@
 //! request that arrives there waits until the server answers its health check, for at most
 //! [`front::HOLD_LIMIT`], and is then relayed byte for byte to the server's private socket. The
 //! office sends `start`, `stop` and `status` over a control socket in the private runtime
-//! directory. `stop` is refused while any request is open at the front. A server that exits on
-//! its own is restarted with backoff while anyone still wants it, and never ends the container.
+//! directory. `stop` is refused while any request is open at the front; it closes the front to new
+//! connections before it counts them, so a request that arrives while the server stops waits for
+//! the next start instead of being cut. A server that exits on its own is restarted with backoff
+//! while anyone still wants it, and never ends the container.
 mod backoff;
 mod control;
 mod front;
@@ -62,6 +64,22 @@ impl Shared {
     fn held(&self) -> usize {
         self.held.load(Ordering::SeqCst)
     }
+
+    /// Closes the front to new connections before a stop, and says whether the stop may go on.
+    ///
+    /// `Stopping` is published first and the open requests are counted after that. A request
+    /// counts itself open before it reads the phase (`front::relay`), so one that this count
+    /// misses reads `Stopping`: it does not connect to the server about to stop, and waits for
+    /// the next start under its hold. One that the count sees may already be connected: then
+    /// `previous` is published again and nothing is stopped.
+    fn close(&self, previous: Phase) -> bool {
+        self.phase.send_replace(Phase::Stopping);
+        if self.open() == 0 {
+            return true;
+        }
+        self.phase.send_replace(previous);
+        false
+    }
 }
 
 /// The running front, control socket and supervisor.
@@ -116,3 +134,6 @@ impl Service {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

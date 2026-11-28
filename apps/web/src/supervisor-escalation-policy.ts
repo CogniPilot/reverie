@@ -18,6 +18,7 @@
  * credentials, no settings, no deletes, no sign-in, no usage credits, never `/clear` (the input it may send is a
  * closed set of keys, so `/clear` cannot be expressed).
  */
+import { STOCK_CLIS } from './config/cli-registry/stock.js';
 import type { SupervisorReport } from './employee-supervisor.js';
 import type { SupervisorCondition } from './employee-supervisor-policy.js';
 
@@ -41,6 +42,13 @@ export const ESCALATION_POLICY = {
   needsOwnerCooldownMs: 24 * HOUR,
   /** After the agent that was asked went away (its binding changed, it left the office). */
   fixerLostCooldownMs: 30 * MINUTE,
+  /**
+   * After any escalation of an employee closed, no problem of theirs is escalated for this long: the code of a
+   * problem drifts, so a cooldown kept per problem alone lets the same employee be escalated again soon.
+   */
+  employeeFloorMs: 2 * HOUR,
+  /** The same floor after the agent said that only the owner can settle it. */
+  needsOwnerEmployeeFloorMs: 24 * HOUR,
   /** Healthy this long without a break closes the escalation as recovered. */
   healthyCloseMs: 10 * MINUTE,
   /** An escalation that is still open this long after it opened closes as timed out. */
@@ -70,7 +78,9 @@ export type EscalationOutcome =
  * What the grant of an escalation covers, for its one employee:
  * - `recoverEmployees`: the reads and retries of the recovery grant (`CompanyService.recoveryAction`): the laptop
  *   read (`docker-policy`, `docker-continuation/observe`), a wake, a terminal reconnect, continuing or repairing the
- *   recorded laptop operation. Never attendance, never resource limits, never another employee;
+ *   recorded laptop operation. Never attendance, never a change to resource limits, never the pool every laptop
+ *   shares (`CompanyService.sharedPoolRecoveryAction` takes the owner-granted permission only), never another
+ *   employee;
  * - `manageModels`: the employee's model through the model service (it types `/model` only at an idle, empty
  *   composer);
  * - `movePlan`: a forced plan move through the plan-move service, only to the plan recorded as the escalation's
@@ -165,9 +175,13 @@ export interface EscalationStreak {
 }
 export interface EscalationCooldown {
   readonly employeeId: string;
+  /** The problem, or `EMPLOYEE_FLOOR` for every problem of the employee. */
   readonly fingerprint: string;
   readonly until: number;
 }
+
+/** The fingerprint of a cooldown that holds for every problem of one employee. No problem has it. */
+export const EMPLOYEE_FLOOR = '*';
 export interface EscalationState {
   readonly escalations: readonly SupervisorEscalation[];
   readonly cooldowns: readonly EscalationCooldown[];
@@ -252,10 +266,22 @@ export function escalationRefusal(
   if (open.some((row) => row.employeeId === employeeId)) return 'open';
   if (open.length >= policy.maxOpen) return 'office-limit';
   if (
-    state.cooldowns.some((row) => row.employeeId === employeeId && row.fingerprint === fingerprint && row.until > now)
+    state.cooldowns.some(
+      (row) =>
+        row.employeeId === employeeId &&
+        (row.fingerprint === fingerprint || row.fingerprint === EMPLOYEE_FLOOR) &&
+        row.until > now
+    )
   )
     return 'cooldown';
   return undefined;
+}
+
+/** How long no problem of the employee is escalated after an escalation of theirs ended this way. */
+export function employeeFloorAfter(outcome: EscalationOutcome, policy: EscalationPolicy = ESCALATION_POLICY): number {
+  if (outcome === 'needs-owner') return policy.needsOwnerEmployeeFloorMs;
+  if (outcome === 'fixer-lost' || outcome === 'withdrawn' || outcome === 'switched-off') return 0;
+  return policy.employeeFloorMs;
 }
 
 /** How long the same problem is not escalated again after an escalation ended this way. */
@@ -456,19 +482,38 @@ export function checkPlanChoice(plans: readonly EscalationPlan[], input: PlanCho
         'That plan is billed per use, or extra (paid) usage was seen on it this week. The office never spends money on ' +
         'a move: choose a subscription plan with no extra usage.',
     };
-  if (input.better && !httpsLink(input.better.url))
+  if (input.better && !pricingLink(input.better.url))
     return {
       ok: false,
       code: 'ESCALATION_PLAN_LINK',
-      message: 'Give the better plan as an https link to its provider page.',
+      message: `Give the better plan as an https link to its provider's own page, on ${pricingDomains().join(', ')}.`,
     };
   return { ok: true, plan };
 }
 
-function httpsLink(value: string): boolean {
+/**
+ * The providers' own domains a better-plan link may point to, by the stock CLI that runs on that provider's plans.
+ * Data, kept short on purpose: the owner opens this link from a message in his own office room, so a link anywhere
+ * else is refused. A subdomain counts (`www.anthropic.com`, `gemini.google.com`).
+ */
+export const PROVIDER_PRICING_DOMAINS: Readonly<Record<string, readonly string[]>> = Object.freeze({
+  claude: Object.freeze(['anthropic.com', 'claude.com']),
+  codex: Object.freeze(['openai.com', 'chatgpt.com']),
+  gemini: Object.freeze(['google.com']),
+});
+
+/** The domains of `PROVIDER_PRICING_DOMAINS` for the providers the CLI registry knows. */
+export function pricingDomains(): string[] {
+  return STOCK_CLIS.flatMap((entry) => PROVIDER_PRICING_DOMAINS[entry.id as string] ?? []);
+}
+
+/** An https link to a provider's own page: no credentials, the standard port, a host on `pricingDomains`. */
+export function pricingLink(value: string): boolean {
   try {
     const url = new URL(value);
-    return url.protocol === 'https:' && !url.username && !url.password && value.length <= 300;
+    if (url.protocol !== 'https:' || url.username || url.password || url.port || value.length > 300) return false;
+    const host = url.hostname.toLowerCase();
+    return pricingDomains().some((domain) => host === domain || host.endsWith('.' + domain));
   } catch {
     return false;
   }
@@ -579,7 +624,7 @@ function briefRules(e: SupervisorEscalation): string[] {
     `- Model: PUT /api/company/employees/${id}/model {model} (reverie agent model ${id} <model>). The office types /model only at an idle, empty composer.`,
     `- Input: POST /api/company/escalations/${e.id}/input {key: "compact" | "escape"} (reverie agent escalation input ${e.id} compact). Escape closes a menu or a limit prompt; it is refused while a turn runs.`,
     `- Rebuild the laptop: POST /api/company/escalations/${e.id}/rebuild (reverie agent escalation rebuild ${e.id}). The office does it between turns only, under its own limits (two a day, one an hour across the office); the home directory and the conversation are kept.`,
-    `- Plan: decide which plan is best for the owner. Read the plans above; if you do not know which is best, or what a plan costs or offers now, look the latest plans up on the providers' own pricing pages with your own web tools. Record your choice first: POST /api/company/escalations/${e.id}/plan-choice {accountId, reason, better?: {label, url, reason}} (reverie agent escalation plan-choice ${e.id} <account-id> --reason "…"). Only a signed-in subscription plan can be chosen: never one billed per use or with extra usage seen. If the best plan is one the office does not have, name it as "better" with the provider's link: the owner is told once, and you choose the best signed-in plan meanwhile. Then move the employee: POST /api/company/escalations/${e.id}/plan-move {accountId, reason} (reverie agent escalation plan-move ${e.id} <account-id> --reason "…"), only to the plan you recorded. The office moves them through its plan fallback, between turns, one move at a time, to a plan with room (below 80% of the five-hour window and 90% of the week).`,
+    `- Plan: decide which plan is best for the owner. Read the plans above; if you do not know which is best, or what a plan costs or offers now, look the latest plans up on the providers' own pricing pages with your own web tools. Record your choice first: POST /api/company/escalations/${e.id}/plan-choice {accountId, reason, better?: {label, url, reason}} (reverie agent escalation plan-choice ${e.id} <account-id> --reason "…"). Only a signed-in subscription plan can be chosen: never one billed per use or with extra usage seen. If the best plan is one the office does not have, name it as "better" with a link to the provider's own page (${pricingDomains().join(', ')} only): the owner is told once, as a message from you, and you choose the best signed-in plan meanwhile. Then move the employee: POST /api/company/escalations/${e.id}/plan-move {accountId, reason} (reverie agent escalation plan-move ${e.id} <account-id> --reason "…"), only to the plan you recorded. The office moves them through its plan fallback, between turns, one move at a time, to a plan with room (below 80% of the five-hour window and 90% of the week).`,
     "- Never: another employee, credentials, settings, resource limits, attendance, deleting a home, plan or history, /clear, signing a plan in, subscribing, buying or enabling usage credits. Those are refused or are the owner's.",
     `Report back when done: POST /api/company/escalations/${e.id}/close {outcome: "fixed" | "needs-owner", reason} (reverie agent escalation close ${e.id} --outcome fixed --reason "…"). "needs-owner" with a one-line reason tells the owner once; the office then does not ask again about this for a day.`,
   ];
