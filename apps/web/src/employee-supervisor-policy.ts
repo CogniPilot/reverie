@@ -491,6 +491,11 @@ export interface SupervisorObservation {
     };
     /** A rebuild of this laptop is recorded but not finished. The same request sent again finishes it. */
     readonly rebuildPending?: boolean;
+    /**
+     * The employee was hired into the laptop runtime and has no laptop record yet: the start step makes their first
+     * laptop's source before it starts the laptop (docker-first-laptop.ts).
+     */
+    readonly firstLaptop?: boolean;
   };
   /** The employee's open plan move, when there is one. */
   readonly move?: {
@@ -1358,9 +1363,9 @@ function classifyCode(
  * The office goes on reading, and starts a stopped laptop of this employee as soon as one exists.
  */
 const NO_FIRST_LAPTOP =
-  'This employee has never had a laptop in this office, and the office has no operation that makes a first one: ' +
-  'every laptop is made from the record of an earlier one. Create the first laptop once with the host set-up; the ' +
-  'office starts it by itself as soon as it exists.';
+  'This employee has never had a laptop in this office and was not hired into the laptop runtime, so the office ' +
+  'does not know that a new, empty home is theirs: it makes a first laptop only for an employee it hired itself. ' +
+  'Create the first laptop once with the host set-up; the office starts it by itself as soon as it exists.';
 
 function classifyLaptop(observed: SupervisorObservation): SupervisorClassification {
   const { laptop, session, name } = observed;
@@ -1380,6 +1385,12 @@ function classifyLaptop(observed: SupervisorObservation): SupervisorClassificati
       return classified('laptop-not-started', `${name} has a fresh laptop that has not been started yet.`, {
         code: 'source-stopped',
         fingerprint: 'source-stopped',
+      });
+    // A new hire's first source is made, and replaced when it was made for an outdated image, by the start step.
+    if (laptop.firstLaptop)
+      return classified('laptop-not-started', `${name} was hired and the office is making their first laptop.`, {
+        code: 'first-laptop',
+        fingerprint: 'first-laptop',
       });
     // An unused laptop holds nothing, so replacing it loses nothing: the rebuild rung takes it, under the same
     // switch, limits and proofs as every other rebuild. With repairs switched off the owner is told the calls.
@@ -1756,6 +1767,11 @@ function when(at: number): string {
 
 /** The owner's own switch for the two standing defaults. Naming it is the only refusal the office gives here. */
 const STANDING_OFF = 'The standing defaults are switched off (company setting supervisorStandingDefaults).';
+
+/** What is left to a person when the office has nothing approved to build a new hire's first laptop with. */
+const FIRST_LAPTOP_BY_HAND =
+  'Create the first laptop of this office once with the host set-up; the office starts it by itself, and builds ' +
+  'the laptops of later hires from what is approved for it.';
 
 const REBUILD_BY_HAND =
   'Rebuild the laptop: POST /api/company/employees/:id/docker-rebuild/preview, then /apply, then continue it.';
@@ -2470,7 +2486,11 @@ function gate(
       // in the minutes after a host restart; after that it is tried, as it always was.
       const pool = poolWait(observed, now, policy, true);
       if (pool) return pool;
-      return observed.laptop.source === 'stopped' && observed.laptop.policyApproved
+      // A new hire's first laptop is built with the standing layout; an office with none has nothing to build with.
+      const first = observed.laptop.firstLaptop && observed.laptop.source !== 'stopped';
+      const layout = first ? layoutGate(observed, FIRST_LAPTOP_BY_HAND) : undefined;
+      if (layout) return layout;
+      return (observed.laptop.source === 'stopped' || observed.laptop.firstLaptop) && observed.laptop.policyApproved
         ? { kind: 'ok' }
         : { kind: 'wait', waitingFor: 'a stopped laptop source and approved resource limits' };
     }

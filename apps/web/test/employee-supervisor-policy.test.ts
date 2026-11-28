@@ -2714,7 +2714,7 @@ describe('employee supervisor: no path ends for good', () => {
     it('says exactly what is missing for an employee who never had one, and goes on reading', () => {
       const result = assessEmployee(gone(false), since(0, 'no-laptop'), ON, 3 * MINUTE);
       expect(result).toMatchObject({ condition: 'unknown', code: 'no-laptop', next: { action: null } });
-      expect(result.needsHuman).toMatch(/^This employee has never had a laptop in this office, and the office has no operation that makes a first one/);
+      expect(result.needsHuman).toMatch(/^This employee has never had a laptop in this office and was not hired into the laptop runtime/);
       // The moment a stopped laptop of this employee exists, it is started.
       const made = observed({ laptop: { record: null, bound: false, restoration: undefined, source: 'stopped', templateOnRecord: false } });
       expect(assessEmployee(made, since(0, 'source-stopped'), ON, MINUTE).next.action).toBe('start-continuation');

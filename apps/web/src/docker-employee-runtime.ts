@@ -71,6 +71,8 @@ import type { DockerEmployeeBinding, DockerEmployeeContinuationRecord } from './
 import { DockerOwnerStopDiagnostic, DockerOwnerStopDiagnosticError } from './docker-owner-stop-status.js';
 import { registerDockerOwnerStopRoutes } from './web/routes/docker-owner-stop-routes.js';
 import { DockerEmployeeSessionProvider } from './docker-employee-session-provider.js';
+import { DockerFirstLaptop } from './docker-first-laptop.js';
+import { DockerFirstLaptopJournal } from './docker-first-laptop-journal.js';
 import { readLegacyDockerPolicyProposal, parseBoxedConfigurationJson } from './docker-employee-policy-import.js';
 import {
   registerDockerEmployeeContinuationRoutes,
@@ -113,6 +115,7 @@ interface Attached {
   leftovers: DockerLeftoverCleanup;
   recoveryHelper?: DockerWorkerReattachHelper;
   absent: DockerAbsentReprovision;
+  firstLaptop: DockerFirstLaptop;
   command: PackagedDockerEngineCommand;
 }
 function config(): {
@@ -320,7 +323,11 @@ export class DockerEmployeeRuntime {
   laptopOperationInFlight(employeeId: string): boolean {
     const a = this.#attached;
     return (
-      !!a && (a.service.flightActive(employeeId) || a.limits.flightActive(employeeId) || a.absent.flightActive(employeeId))
+      !!a &&
+      (a.service.flightActive(employeeId) ||
+        a.limits.flightActive(employeeId) ||
+        a.absent.flightActive(employeeId) ||
+        a.firstLaptop.flightActive(employeeId))
     );
   }
   /** The laptop operations of this employee that are in flight, as a restart of the office weighs them. */
@@ -506,7 +513,7 @@ export class DockerEmployeeRuntime {
       },
       (failure) => console.error('[docker-employee-continuation] recovery held', JSON.stringify(failure)),
       // Bound to the rebuild service made below; asked only once both exist.
-      (employeeId) => absent.flightActive(employeeId)
+      (employeeId) => absent.flightActive(employeeId) || firstLaptop.flightActive(employeeId)
     );
     const pool = new DockerPoolReconciliation(company,store,resources,()=>{
       if (!this.current()) throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_RUNTIME_CHANGED');
@@ -545,7 +552,8 @@ export class DockerEmployeeRuntime {
     const limits: DockerLaptopLimitUpkeep = new DockerLaptopLimitUpkeep({
       store,
       engine,
-      busy: (employeeId): boolean => service.flightActive(employeeId) || absent.flightActive(employeeId),
+      busy: (employeeId): boolean =>
+        service.flightActive(employeeId) || absent.flightActive(employeeId) || firstLaptop.flightActive(employeeId),
       // Bound later, by the server's composition. Until then the office cannot say, and a plan move's record is
       // left alone.
       openMoves: async (employeeId, owner) => {
@@ -605,13 +613,49 @@ export class DockerEmployeeRuntime {
         clear: (proof) => ctx.store.commitDockerAbsentReprovision(proof),
       },
       () => this.#absentPlanMoves,
-      (employeeId) => service.flightActive(employeeId) || limits.flightActive(employeeId),
+      (employeeId) =>
+        service.flightActive(employeeId) || limits.flightActive(employeeId) || firstLaptop.flightActive(employeeId),
       () => {
         if (!this.current()) throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_RUNTIME_CHANGED');
       },
       Date.now,
       () => this.#seatAccounts()
     );
+    // The first laptop of a newly hired employee: the source a rebuild would make, from the hire's request instead
+    // of a laptop record. The continuation then sets it up like every other laptop (docker-first-laptop.ts).
+    const firstLaptop: DockerFirstLaptop = new DockerFirstLaptop({
+      company,
+      command,
+      configuration: {
+        deployment: configuration.deployment,
+        boxId,
+        apiUrl: configuration.apiUrl,
+        workerImageId: configuration.workerImageId,
+        sourceImageIds: configuration.sourceImageIds,
+      },
+      sessions: {
+        saved: (id) => ctx.store.getSession(id) ?? undefined,
+        live: (id) => {
+          const session = ctx.sessions.get(id);
+          return session
+            ? { inert: session.pid === null && session.runningTaskCount === 0 && !session.paneLifecycleInFlight }
+            : undefined;
+        },
+        overrides: async (id) => {
+          const saved = ctx.store.getSession(id);
+          return saved
+            ? clampEnvOverridesForOwner(saved.owner, (saved as { __envOverrides?: Record<string, string> }).__envOverrides)
+            : undefined;
+        },
+      },
+      journal: new DockerFirstLaptopJournal(join(dirname(company.store.file), 'docker-first-laptop.jsonl'), boxId),
+      busy: (employeeId) =>
+        service.flightActive(employeeId) || absent.flightActive(employeeId) || limits.flightActive(employeeId),
+      runtimeCurrent: () => {
+        if (!this.current()) throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_RUNTIME_CHANGED');
+      },
+      seatAccounts: () => this.#seatAccounts(),
+    });
     // The owner's cleanup of superseded helpers and laptop images. It reads the same records and
     // removes only through the same Engine port as every laptop workflow above.
     const leftovers = new DockerLeftoverCleanup(
@@ -632,7 +676,10 @@ export class DockerEmployeeRuntime {
       {
         records: () => company.store.view(),
         inFlight: (employeeId) =>
-          service.flightActive(employeeId) || absent.flightActive(employeeId) || limits.flightActive(employeeId),
+          service.flightActive(employeeId) ||
+          absent.flightActive(employeeId) ||
+          limits.flightActive(employeeId) ||
+          firstLaptop.flightActive(employeeId),
         planMoves: () => this.#absentPlanMoves,
         runtimeCurrent: () => {
           if (!this.current() || company.store.publicationUnconfirmed)
@@ -656,6 +703,7 @@ export class DockerEmployeeRuntime {
       leftovers,
       recoveryHelper,
       absent,
+      firstLaptop,
       command,
     };
   }
@@ -714,6 +762,13 @@ export class DockerEmployeeRuntime {
         a.store.record(employeeId)?.destination?.containerId === containerId
     );
   }
+  /** Server composition only: the hire's request for the first laptop of the employee it is making, keyed by the
+   * session it made. Written before the employee is published; see docker-first-laptop-journal.ts. */
+  async requestFirstLaptop(sessionId: string, owner: string | undefined): Promise<void> {
+    const a = this.#attached;
+    if (!a || !this.current()) throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_RUNTIME_CHANGED');
+    await a.firstLaptop.request(sessionId, owner);
+  }
   /** Server composition only: the office supervisor's laptop reads and steps. Each one is a call to the same
    * service the owner's route for that step calls, under the authority `DockerSupervisorLaptops` documents. */
   supervisorLaptops(
@@ -743,6 +798,7 @@ export class DockerEmployeeRuntime {
       pool: a.pool,
       limits: a.limits,
       absent: a.absent,
+      firstLaptop: a.firstLaptop,
       storage: {
         stopped: (row, current, layout) => a.engine.stoppedStorage(row, a.recoveryHelper, current, layout),
         capability: () => a.recoveryHelper?.capability() ?? 'none',
