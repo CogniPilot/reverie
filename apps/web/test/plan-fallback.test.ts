@@ -612,3 +612,20 @@ describe('plan fallback: the owner’s read', () => {
     }
   });
 });
+
+describe('the money facts other readers ask for', () => {
+  it('names a plan the list does not hold as unreadable, and keeps what other readers saw on screens', async () => {
+    const w = world([employee('ada', 'max')], [reading('max')]);
+    const fallback = new PlanFallback(ports(w));
+    expect(await fallback.moneyFacts('max')).toEqual({ readable: true, payPerUse: false });
+    expect(await fallback.moneyFacts('unknown')).toEqual({ readable: false, payPerUse: false });
+    fallback.noteMoneyScreen('max', 'limit');
+    fallback.noteMoneyScreen('max', 'extra-usage');
+    expect(await fallback.moneyFacts('max')).toEqual({
+      readable: true,
+      payPerUse: false,
+      extraUsageAt: w.now,
+      limitAt: w.now,
+    });
+  });
+});

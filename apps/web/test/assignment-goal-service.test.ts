@@ -66,7 +66,7 @@ class FakeSession implements GoalSession {
 
 function harness(
   options: {
-    settings?: { assignmentGoals?: boolean; rulesReminder?: boolean };
+    settings?: { assignmentGoals?: boolean; rulesReminder?: boolean; assignmentGoalsOnExtraUsage?: boolean };
     rooms?: ChatRoom[];
     // More employees beside Ada, each with a session of their own and one open item.
     team?: readonly string[];
@@ -104,7 +104,7 @@ function harness(
     takesGoal: (mode) => mode === 'claude',
     takesTypedLine: () => true,
     glyph: () => '❯',
-    billing: () => ({ subscription: true, payPerUse: false, extraUsageAt: undefined }),
+    billing: () => ({ subscription: true, payPerUse: false, extraUsageAt: undefined, readable: true }),
     audit: (entry) => {
       audits.push(entry);
     },
@@ -439,30 +439,91 @@ describe('goals and money', () => {
       'cannot tell',
     ],
     ['whose screen shows extra usage now', { subscription: true, payPerUse: false }, EXTRA, 'shows extra (paid) usage'],
+    [
+      'whose plan the office cannot read',
+      { subscription: true, payPerUse: false, readable: false },
+      NO_GOAL,
+      'cannot read how its plan bills',
+    ],
+    [
+      'whose plan reached a usage limit an hour ago',
+      { subscription: true, payPerUse: false, limitAt: NOW },
+      NO_GOAL,
+      'usage limit in the last five hours',
+    ],
   ] as const) {
-    it(`sets and replaces no goal for an employee ${name}`, async () => {
-      let facts: GoalBilling = { subscription: true, payPerUse: false, extraUsageAt: undefined };
+    it(`sets and replaces no goal for an employee ${name}, and clears its own goal that shows`, async () => {
+      let facts: GoalBilling = { subscription: true, payPerUse: false, extraUsageAt: undefined, readable: true };
       const h = harness({ deps: { billing: () => facts } });
       await h.service.tick();
       expect(h.session.writes).toHaveLength(1);
-      facts = { extraUsageAt: undefined, ...billing };
+      facts = { extraUsageAt: undefined, readable: true, ...billing };
       h.advance(GOAL_MIN_INTERVAL_MS);
+      // Its own goal on screen: cleared at once, never replaced. A screen without the indicator shows no goal of it.
       h.session.screen = screen === NO_GOAL ? withGoal('5m') : screen;
       h.issues.push(issue('i-2'));
       await h.service.tick();
-      expect(h.session.writes).toHaveLength(1);
+      expect(typed(h.session).slice(1)).toEqual(screen === NO_GOAL ? ['/goal clear\r'] : []);
       h.session.screen = screen;
       await h.service.tick();
-      expect(h.session.writes).toHaveLength(1);
+      await h.service.tick();
+      expect(h.session.writes).toHaveLength(screen === NO_GOAL ? 2 : 1);
       expect(h.service.status('ada').waiting).toContain(why);
     });
   }
 
+  it('clears its own goal once a working screen shows extra usage, and sets it again only when the facts clear', async () => {
+    let facts: GoalBilling = { subscription: true, payPerUse: false, extraUsageAt: undefined, readable: true };
+    const noted: string[] = [];
+    const h = harness({
+      deps: {
+        billing: () => facts,
+        noteMoney: (_employee, seen) => {
+          noted.push(seen);
+          facts = { ...facts, extraUsageAt: NOW };
+        },
+      },
+    });
+    await h.service.tick();
+    // Mid-turn, in the loop: the plan's limit was reached and the account went on into paid usage.
+    h.session.isWorking = true;
+    h.session.screen = frame(['● Working.', '  Now using extra usage', ' '.repeat(99) + '◎ /goal active (2m)']);
+    await h.service.tick();
+    expect(noted).toEqual(['extra-usage']);
+    expect(h.session.writes).toHaveLength(1);
+    // At the next idle moment the loop is ended.
+    h.session.isWorking = false;
+    h.session.screen = withGoal('3m');
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1, '/goal clear\r']);
+    expect(h.audits.at(-1)).toMatchObject({
+      action: 'assignment_goal_cleared',
+      detail: { why: expect.stringContaining('extra') },
+    });
+    h.advance(GOAL_MIN_INTERVAL_MS);
+    h.session.screen = NO_GOAL;
+    await h.service.tick();
+    expect(h.session.writes).toHaveLength(2);
+    // A week on, with nothing more seen, it is set again.
+    h.advance(7 * 24 * HOUR);
+    await h.service.tick();
+    expect(typed(h.session)[2]).toBe(GOAL_1);
+  });
+
+  it('runs goals on extra usage only when the owner said so', async () => {
+    const h = harness({
+      settings: { assignmentGoalsOnExtraUsage: true },
+      deps: { billing: () => ({ subscription: true, payPerUse: false, extraUsageAt: NOW, readable: true }) },
+    });
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1]);
+  });
+
   it('still clears its own goal when nothing is open, which starts no turn', async () => {
-    let facts: GoalBilling = { subscription: true, payPerUse: false, extraUsageAt: undefined };
+    let facts: GoalBilling = { subscription: true, payPerUse: false, extraUsageAt: undefined, readable: true };
     const h = harness({ deps: { billing: () => facts } });
     await h.service.tick();
-    facts = { subscription: false, payPerUse: false, extraUsageAt: undefined };
+    facts = { subscription: false, payPerUse: false, extraUsageAt: undefined, readable: true };
     h.issues[0] = { ...h.issues[0], status: 'done' };
     await h.service.tick();
     expect(typed(h.session)).toEqual([GOAL_1, '/goal clear\r']);
@@ -470,7 +531,9 @@ describe('goals and money', () => {
 
   it('sets a goal again once extra usage is a week old', async () => {
     const h = harness({
-      deps: { billing: () => ({ subscription: true, payPerUse: false, extraUsageAt: NOW - 7 * 24 * HOUR }) },
+      deps: {
+        billing: () => ({ subscription: true, payPerUse: false, extraUsageAt: NOW - 7 * 24 * HOUR, readable: true }),
+      },
     });
     await h.service.tick();
     expect(h.session.writes).toHaveLength(1);

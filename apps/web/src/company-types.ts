@@ -392,6 +392,11 @@ export const CompanySettingsSchema = z.object({
    */
   assignmentGoals: z.boolean().optional(),
   /**
+   * Assignment goals may run on extra (paid) usage. Absent means no: a goal is never set where extra usage was seen
+   * or a usage limit shows, and the office's own goal is cleared there (assignment-goal-policy.ts).
+   */
+  assignmentGoalsOnExtraUsage: z.boolean().optional(),
+  /**
    * After an employee's agent starts from a new or shortened context (a fresh conversation, a compaction, `/clear`),
    * the office tells it once, at its next idle moment, to reread the `rules` room (assignment-goal-service.ts).
    * Absent means on.

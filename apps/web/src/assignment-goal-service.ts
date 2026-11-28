@@ -38,6 +38,7 @@ import { guardedCallback } from './utils/guarded-callback.js';
 import {
   assignmentGoalText,
   goalBillingRefusal,
+  goalMoneyScreen,
   openAssignments,
   planAssignmentGoal,
   readGoalIndicator,
@@ -48,6 +49,7 @@ import {
   type ContextResetCause,
   type GoalIndicator,
   type GoalBilling,
+  type GoalPlan,
   type ShownGoal,
 } from './assignment-goal-policy.js';
 import type { AssignmentGoalStore } from './assignment-goal-store.js';
@@ -103,15 +105,22 @@ export interface AssignmentGoalDeps {
   /** The Board's issues, as committed; undefined while the Board file cannot be read, which says nothing of them. */
   issues(): readonly Issue[] | undefined;
   rooms(): readonly ChatRoom[];
-  settings(owner: string | undefined): Pick<CompanySettings, 'assignmentGoals' | 'rulesReminder'>;
+  settings(
+    owner: string | undefined
+  ): Pick<CompanySettings, 'assignmentGoals' | 'rulesReminder' | 'assignmentGoalsOnExtraUsage'>;
   /** Does this CLI have a goal loop the office can set (registry `capabilities.nativeGoal`)? */
   takesGoal(mode: string): boolean;
   /** May the office type a line into this CLI's pane (it has a composer, and does not read chat by polling)? */
   takesTypedLine(mode: string): boolean;
   /** The CLI's composer glyph (`capabilities.workDetect.promptGlyph`). */
   glyph(mode: string): string;
-  /** What this employee's turns cost (goalBillingRefusal): no goal is set or replaced where they could cost money. */
-  billing(employee: ModelEmployee): GoalBilling;
+  /**
+   * What this employee's turns cost (goalBillingRefusal): no goal is set, replaced or kept where they could cost
+   * money. May read the plan list.
+   */
+  billing(employee: ModelEmployee): GoalBilling | Promise<GoalBilling>;
+  /** Record in the plan's money facts that a screen of this employee showed extra (paid) usage or a usage limit. */
+  noteMoney?(employee: ModelEmployee, seen: 'extra-usage' | 'limit'): void;
   /**
    * Why the office is still restoring this session after it started, or undefined when it is not: its terminal is still
    * being attached, or chat delivery has not put back what it owed from before the restart.
@@ -268,7 +277,7 @@ export class AssignmentGoalService {
       const settings = this.deps.settings(employee.owner);
       if (await this.remindRules(employee, session, settings.rulesReminder !== false)) return;
       if (settings.assignmentGoals !== false && this.deps.takesGoal(session.mode))
-        await this.applyGoal(employee, session, waitMs);
+        await this.applyGoal(employee, session, waitMs, settings.assignmentGoalsOnExtraUsage === true);
     } finally {
       this.busy.delete(employee.id);
     }
@@ -326,7 +335,12 @@ export class AssignmentGoalService {
 
   // ─── Assignment goal ─────────────────────────────────────────────────────────
 
-  private async applyGoal(employee: ModelEmployee, session: GoalSession, waitMs: number): Promise<void> {
+  private async applyGoal(
+    employee: ModelEmployee,
+    session: GoalSession,
+    waitMs: number,
+    onExtraUsage: boolean
+  ): Promise<void> {
     if (session.pid === null) return;
     // A Board that cannot be read is no change: an empty list would clear every goal, and set them all again on load.
     const issues = this.deps.issues();
@@ -337,6 +351,7 @@ export class AssignmentGoalService {
     const screen = await session.readScreenAsync();
     const indicator = readGoalIndicator(screen);
     if (!indicator) return;
+    this.noteMoney(employee, session, screen);
     const seenSetAt = this.noteSetAt(employee, indicator);
     const record = this.deps.store.get(employee.id);
     const desired = assignmentGoalText(openAssignments(issues, employee.id));
@@ -356,6 +371,47 @@ export class AssignmentGoalService {
     }
     if ((plan.kind === 'none' || plan.kind === 'leave') && plan.record && record)
       await this.mark(employee, plan.record);
+    // The office's own goal on screen where its turns could now cost money: it is cleared, and set again only once
+    // the money facts allow it.
+    if (ownGoalShown(plan, indicator, record)) {
+      const refused = await this.moneyRefusal(employee, session, screen, onExtraUsage);
+      if (refused) return this.clearGoal(employee, session, record!, waitMs, refused);
+    }
+    return this.follow(employee, session, plan, record, screen, waitMs, onExtraUsage);
+  }
+
+  /** Why no goal may run for this employee now, from what its turns cost (`goalBillingRefusal`). */
+  private async moneyRefusal(
+    employee: ModelEmployee,
+    session: GoalSession,
+    screen: string | null,
+    onExtraUsage: boolean
+  ): Promise<string | undefined> {
+    const billing = await this.deps.billing(employee);
+    return goalBillingRefusal(billing, screen, this.deps.glyph(session.mode), this.now(), onExtraUsage);
+  }
+
+  /** Tell the plan's money facts what this screen showed of money, working or not. */
+  private noteMoney(employee: ModelEmployee, session: GoalSession, screen: string | null): void {
+    const seen = goalMoneyScreen(screen, this.deps.glyph(session.mode), this.now());
+    if (!seen) return;
+    try {
+      this.deps.noteMoney?.(employee, seen);
+    } catch (error) {
+      this.log(`${employee.name}: ${message(error)}`);
+    }
+  }
+
+  /** The step the plan names, at an idle moment. */
+  private async follow(
+    employee: ModelEmployee,
+    session: GoalSession,
+    plan: GoalPlan,
+    record: AssignmentGoalRecord | undefined,
+    screen: string | null,
+    waitMs: number,
+    onExtraUsage: boolean
+  ): Promise<void> {
     switch (plan.kind) {
       case 'none':
       case 'leave':
@@ -364,12 +420,7 @@ export class AssignmentGoalService {
       case 'clear':
         return this.clearGoal(employee, session, record!, waitMs);
       case 'set': {
-        const refused = goalBillingRefusal(
-          this.deps.billing(employee),
-          screen,
-          this.deps.glyph(session.mode),
-          this.now()
-        );
+        const refused = await this.moneyRefusal(employee, session, screen, onExtraUsage);
         if (refused) {
           this.waits.set(employee.id, `no goal is set while ${refused}`);
           return;
@@ -527,7 +578,8 @@ export class AssignmentGoalService {
     employee: ModelEmployee,
     session: GoalSession,
     record: AssignmentGoalRecord,
-    waitMs: number
+    waitMs: number,
+    why = 'no open assignments'
   ): Promise<void> {
     const command = '/goal clear';
     if (!this.mayType(employee, command, false) || (await this.type(employee, session, command)) !== 'typed') return;
@@ -539,8 +591,8 @@ export class AssignmentGoalService {
     if (!shown) return this.unconfirmed(employee, command);
     await this.deps.store.set(employee.id, { ...record, state: 'cleared', at: this.now() });
     this.attempts.delete(employee.id);
-    this.log(`${employee.name}: goal cleared, no open assignments: ${record.text}`);
-    this.audit(employee, 'assignment_goal_cleared', { text: record.text, items: record.items });
+    this.log(`${employee.name}: goal cleared, ${why}: ${record.text}`);
+    this.audit(employee, 'assignment_goal_cleared', { text: record.text, items: record.items, why });
   }
 
   /**
@@ -629,6 +681,12 @@ export class AssignmentGoalService {
     this.attempts.set(employee.id, attempt);
     this.log(`${employee.name}: ${command.slice(0, 60)} did not show on screen (try ${attempt.tries})`);
   }
+}
+
+/** The office's own goal is the one on screen: it is current, or about to be replaced by the office. */
+function ownGoalShown(plan: GoalPlan, indicator: GoalIndicator, record: AssignmentGoalRecord | undefined): boolean {
+  if (indicator.state !== 'set' || !record || (record.state !== 'typed' && record.state !== 'set')) return false;
+  return plan.kind === 'none' || (plan.kind === 'set' && plan.replaces);
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error));

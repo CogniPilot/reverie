@@ -331,27 +331,52 @@ export interface GoalBilling {
   readonly payPerUse: boolean;
   /** When a screen on the plan last showed extra (paid) usage; null when the office cannot know (no plan fallback). */
   readonly extraUsageAt: number | undefined | null;
+  /** The office's plan list names the plan, so what it says of its billing can be read. False fails the check. */
+  readonly readable: boolean;
+  /** When a screen on the plan last showed a usage limit, which on a plan with extra usage on leads into paid turns. */
+  readonly limitAt?: number;
+}
+
+/** A usage limit seen on a plan holds goals off for the length of its shortest window. */
+export const GOAL_LIMIT_HOLD_MS = 5 * 60 * 60_000;
+
+/** What a screen says of money for the goal loop: extra (paid) usage, a usage limit, or nothing. */
+export function goalMoneyScreen(
+  screen: string | null,
+  glyph: string,
+  now: number
+): 'extra-usage' | 'limit' | undefined {
+  const reading = readPlanScreen(screen, now, glyph);
+  if (reading?.kind === 'limit') return 'limit';
+  return reading?.extraUsage ? 'extra-usage' : undefined;
 }
 
 /**
  * Why no goal may be set or replaced for this employee now, or undefined when one may. A goal starts a loop of turns
  * that nothing but its condition ends, so it is set only where those turns cannot cost money: a subscription plan, not
  * billed per use, on which no extra usage was seen within the plan fallback's own week, and whose screen shows neither
- * a usage limit nor extra usage now. What the office cannot know counts as a refusal.
+ * a usage limit nor extra usage now, nor showed a limit within GOAL_LIMIT_HOLD_MS. What the office cannot know counts
+ * as a refusal. `onExtraUsage` (company setting `assignmentGoalsOnExtraUsage`): the owner lets goals run on extra
+ * usage, and only the rules that do not concern it are kept.
  */
 export function goalBillingRefusal(
   billing: GoalBilling,
   screen: string | null,
   glyph: string,
-  now: number
+  now: number,
+  onExtraUsage = false
 ): string | undefined {
   if (!billing.subscription) return 'it runs on an API key or an endpoint of its own, which bills per use';
+  if (!billing.readable) return 'the office cannot read how its plan bills';
   if (billing.payPerUse) return 'its plan bills per use';
+  if (onExtraUsage) return undefined;
   if (billing.extraUsageAt === null) return 'the office cannot tell whether extra (paid) usage was seen on its plan';
   if (billing.extraUsageAt !== undefined && now - billing.extraUsageAt < PLAN_FALLBACK_POLICY.extraUsageMs)
     return 'extra (paid) usage was seen on its plan this week';
-  const reading = readPlanScreen(screen, now, glyph);
-  if (reading?.kind === 'limit') return 'its plan is at a usage limit';
-  if (reading?.extraUsage) return 'its screen shows extra (paid) usage';
+  if (billing.limitAt !== undefined && now - billing.limitAt < GOAL_LIMIT_HOLD_MS)
+    return 'its plan reached a usage limit in the last five hours';
+  const seen = goalMoneyScreen(screen, glyph, now);
+  if (seen === 'limit') return 'its plan is at a usage limit';
+  if (seen === 'extra-usage') return 'its screen shows extra (paid) usage';
   return undefined;
 }

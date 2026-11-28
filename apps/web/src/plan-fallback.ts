@@ -161,6 +161,17 @@ export interface PlanFallbackReport {
 }
 
 /** One plan for the owner's read and for an appointed caller choosing a target. */
+/** What the office knows of what one plan's turns cost (`PlanFallback.moneyFacts`). DATA only. */
+export interface PlanMoneyFacts {
+  /** The office's plan list names the plan, so what it says of its billing can be read. */
+  readonly readable: boolean;
+  readonly payPerUse: boolean;
+  /** When a screen on it last showed extra (paid) usage. */
+  readonly extraUsageAt?: number;
+  /** When a screen on it last showed a usage limit. */
+  readonly limitAt?: number;
+}
+
 export interface PlanFallbackPlanView extends FallbackPlan {
   /** Why the fixed rule would not move an employee there, or absent when it would. */
   readonly notTarget?: string;
@@ -177,6 +188,8 @@ export class PlanFallback {
   readonly #stale = new Map<string, string>();
   readonly #signedOutSince = new Map<string, number>();
   readonly #background = new Map<string, number>();
+  /** When a screen on each plan last showed a usage limit, as another reader reported it (`noteMoneyScreen`). */
+  readonly #limitSeen = new Map<string, number>();
   readonly #retryAt = new Map<string, number>();
   readonly #reports = new Map<string, PlanFallbackReport>();
   #open = new Map<string, PlanMoveRecord>();
@@ -219,11 +232,29 @@ export class PlanFallback {
    * What the plan fallback knows of the money one plan costs: whether its last plan list said it bills per use, and
    * when a screen on it last showed extra (paid) usage. DATA only, never a reading of its own.
    */
-  moneyFacts(accountId: string): { readonly payPerUse: boolean; readonly extraUsageAt?: number } {
-    // Every plan the office lists is a subscription login (fallbackPlanReading); one that is not listed is no other.
-    const payPerUse = this.#plansRead?.rows.find((row) => row.id === accountId)?.payPerUse === true;
+  async moneyFacts(accountId: string): Promise<PlanMoneyFacts> {
+    // The plan list read within the last two minutes, or a new read. A plan the office does not list, or a list it
+    // cannot read, is one whose billing it cannot tell: `readable` false, and the caller refuses.
+    const rows = await this.#plans(this.ports.employees(), false).catch(() => undefined);
+    const row = rows?.find((plan) => plan.id === accountId);
     const extraUsageAt = this.#state.extraUsage[accountId];
-    return { payPerUse, ...(extraUsageAt === undefined ? {} : { extraUsageAt }) };
+    const limitAt = this.#limitSeen.get(accountId);
+    return {
+      readable: row !== undefined,
+      payPerUse: row?.payPerUse === true,
+      ...(extraUsageAt === undefined ? {} : { extraUsageAt }),
+      ...(limitAt === undefined ? {} : { limitAt }),
+    };
+  }
+
+  /**
+   * Another reader of an agent's screen (the goal service, which reads working panes too) saw extra (paid) usage or a
+   * usage limit on this plan. Extra usage is kept like the fallback's own sighting; a limit is kept in memory.
+   */
+  noteMoneyScreen(accountId: string, seen: 'extra-usage' | 'limit'): void {
+    const now = this.ports.now();
+    if (seen === 'extra-usage') this.#extraUsage(accountId, now);
+    else this.#limitSeen.set(accountId, now);
   }
 
   /** The move requested here that has not closed yet. DATA only. */

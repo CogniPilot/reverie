@@ -1876,13 +1876,21 @@ Every 20 seconds the office compares that line with what it set before:
   the turn to the next employee in the same look.
 - Never where the loop could cost money. No goal is set or replaced for an
   employee on an API key or an endpoint of its own (no subscription plan, or a
-  custom model), on a plan the plan fallback's list says bills per use, on a
-  plan on which the plan fallback saw extra (paid) usage within its week, or
-  whose screen shows a usage limit or extra usage at the moment. Without the
+  custom model), on a plan the office's plan list does not name (its billing
+  cannot be read), on a plan the list says bills per use, on a plan on which
+  extra (paid) usage was seen within the plan fallback's week, on a plan that
+  showed a usage limit within the last five hours, or whose screen shows a
+  usage limit or extra usage at the moment. Every screen the goal service
+  reads, mid-turn ones included, goes into those facts: a goal loop is almost
+  never idle, so the plan fallback's own idle looks would miss it. Without the
   plan fallback (an office without the laptop runtime) the office cannot know
-  about extra usage and sets no goal. The employee's `assignmentGoal.waiting`
-  says which of these holds. `/goal clear` of the office's own goal is still
-  typed: it starts no turn.
+  about extra usage and sets no goal. When one of these holds while the
+  office's own goal is on screen, the office types `/goal clear` at the next
+  idle moment (audited with the reason), and sets the goal again only once the
+  facts allow it. The employee's `assignmentGoal.waiting` says which rule
+  holds. Goals run on extra usage only if the owner says so:
+  `PUT /api/company/settings` with `{"assignmentGoalsOnExtraUsage": true}`
+  (absent means no); the API key, unreadable-plan and per-use rules stay.
 - Its own goal showing and nothing open any more: it types `/goal clear`.
   A Board whose file cannot be read (held, see held stores) is no change, not
   an empty Board: every goal stays as it is until the Board loads again.

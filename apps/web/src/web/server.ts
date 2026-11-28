@@ -2259,15 +2259,23 @@ export class WebServer extends EventEmitter {
             ? 'chat delivery has put back what it owed from before the restart'
             : undefined,
       // The plan fallback's money facts: a goal loop is started only where its turns cannot cost money.
-      billing: (employee) => {
+      billing: async (employee) => {
         const recipe = this.companyService.registeredEmployees().find((e) => e.id === employee.id)?.runtimeRecipe;
         const profile = recipe?.subscriptionProfile;
-        const money = profile ? this.planFallback?.moneyFacts(profile.id) : undefined;
+        const money = profile ? await this.planFallback?.moneyFacts(profile.id) : undefined;
         return {
           subscription: !!profile && !recipe?.customModel,
+          readable: money?.readable === true,
           payPerUse: money?.payPerUse === true,
           extraUsageAt: money ? money.extraUsageAt : null,
+          ...(money?.limitAt === undefined ? {} : { limitAt: money.limitAt }),
         };
+      },
+      // What the goal service reads of a screen, mid-turn too, goes into the same money facts.
+      noteMoney: (employee, seen) => {
+        const profile = this.companyService.registeredEmployees().find((e) => e.id === employee.id)?.runtimeRecipe
+          ?.subscriptionProfile;
+        if (profile) this.planFallback?.noteMoneyScreen(profile.id, seen);
       },
       audit: (entry) => this.chatroomService.auditEntry({ ...entry }),
     });
