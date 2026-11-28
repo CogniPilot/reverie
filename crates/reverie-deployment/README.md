@@ -331,8 +331,9 @@ restored operation) accepts both:
   Engine request still authenticates its peer as root, the new socket grants
   exactly what the saved one did. A container started after the restart is
   given the new socket, and that is what is compared inside it. Every other
-  bind keeps its exact device, inode, owner and mode; the size and times of a
-  bound file, which the office changes as it writes it, are not compared.
+  bind keeps its exact device, inode, owner and mode; the size, times and link
+  count of a bound file, which the office changes as it writes it, are not
+  compared, neither against the preview nor while the return holds its pins.
 - The recreated bridge is accepted when it is the Engine's default bridge
   (`com.docker.network.bridge.default_bridge`) and every setting other than
   its ID and creation time is unchanged. This is the same tolerance a claim

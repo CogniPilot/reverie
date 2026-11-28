@@ -34,7 +34,7 @@ impl DeploymentService {
     /// Fresh bind pins of the original office, with an Engine socket created
     /// again accepted in place of the saved one.
     pub(super) fn recovery_pins(&self, operation: &Operation) -> Result<crate::pins::Pins> {
-        let pins = crate::pins::Pins::capture(&operation.plan.source)?;
+        let pins = crate::pins::Pins::capture_for_return(&operation.plan.source)?;
         match pins.matches_reanchored(&operation.plan.bind_identities) {
             Ok(_) => Ok(pins),
             Err(error) => DeploymentError::finalized(Err(error), pins.close()),

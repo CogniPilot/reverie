@@ -44,7 +44,7 @@ fn fixed_root_socket_is_pinned_without_connecting_and_proc_root_join_is_exact() 
             let ordinary =
                 super::super::Anchor::capture(Path::new("/run/ordinary"), "/ordinary", true)
                     .unwrap();
-            ordinary.verify().unwrap();
+            ordinary.verify(false).unwrap();
             ordinary.close().unwrap();
             held.inside(Path::new("/proc/self/root/run/reverie-engine/docker.sock"))
                 .unwrap();
@@ -182,6 +182,35 @@ fn a_socket_created_again_is_reanchored_only_with_the_same_grant() {
             let fresh = super::super::Pins::capture(&source).unwrap();
             assert!(fresh.matches_reanchored(&identities).is_err());
             fresh.close().unwrap();
+        },
+    );
+}
+#[test]
+fn a_file_written_during_a_return_keeps_its_pin_but_not_during_an_update() {
+    namespace(
+        "a_file_written_during_a_return_keeps_its_pin_but_not_during_an_update",
+        || {
+            fs::create_dir("/run/bound").unwrap();
+            fs::write("/run/bound/file", "before").unwrap();
+            let source = serde_json::json!({"Mounts":[
+                {"Type":"bind","Source":"/run/bound/file","Destination":"/file","RW":true}
+            ]});
+            let update = super::super::Pins::capture(&source).unwrap();
+            let back = super::super::Pins::capture_for_return(&source).unwrap();
+            // The running office writes the bound file in place.
+            fs::write("/run/bound/file", "written while the pins are held").unwrap();
+            assert!(update.verify().is_err());
+            back.verify().unwrap();
+            update.close().unwrap();
+            // Another file under the same name, or another mode, is another grant.
+            fs::set_permissions("/run/bound/file", fs::Permissions::from_mode(0o600)).unwrap();
+            assert!(back.verify().is_err());
+            back.close().unwrap();
+            let back = super::super::Pins::capture_for_return(&source).unwrap();
+            fs::remove_file("/run/bound/file").unwrap();
+            fs::write("/run/bound/file", "replaced").unwrap();
+            assert!(back.verify().is_err());
+            back.close().unwrap();
         },
     );
 }

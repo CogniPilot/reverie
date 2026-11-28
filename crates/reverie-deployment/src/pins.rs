@@ -23,11 +23,14 @@ impl Anchor {
             |_| DeploymentError::new("DEPLOYMENT_BIND_PIN_REFUSED"),
         )?))
     }
-    fn verify(&self) -> Result<()> {
+    fn verify(&self, returning: bool) -> Result<()> {
         match self {
-            Self::Ordinary(value) => value
-                .verify()
-                .map_err(|_| DeploymentError::new("DEPLOYMENT_BIND_CHANGED")),
+            Self::Ordinary(value) => if returning {
+                value.verify_grant()
+            } else {
+                value.verify()
+            }
+            .map_err(|_| DeploymentError::new("DEPLOYMENT_BIND_CHANGED")),
             Self::Engine(value) => value.verify(),
         }
     }
@@ -119,11 +122,22 @@ impl Identity {
 }
 pub(super) struct Pins {
     entries: Vec<(Anchor, Identity, String)>,
+    /// Pins of a return to the original office: a bound file the running office
+    /// writes keeps its pin while its size and times change (`Identity::same_file`).
+    returning: bool,
 }
 impl Pins {
     pub(super) fn capture(source: &Value) -> Result<Self> {
+        Self::capture_as(source, false)
+    }
+    /// Pins for a return to the original office; see `returning`.
+    pub(super) fn capture_for_return(source: &Value) -> Result<Self> {
+        Self::capture_as(source, true)
+    }
+    fn capture_as(source: &Value, returning: bool) -> Result<Self> {
         let mut owner = Self {
             entries: Vec::new(),
+            returning,
         };
         let result = owner.initialize(source);
         match result {
@@ -203,9 +217,10 @@ impl Pins {
     }
     pub(super) fn verify(&self) -> Result<()> {
         for (held, expected, _) in &self.entries {
-            held.verify()?;
+            held.verify(self.returning)?;
+            let actual = held.identity(expected.path.clone())?;
             require(
-                &held.identity(expected.path.clone())? == expected,
+                actual == *expected || (self.returning && actual.same_file(expected)),
                 "DEPLOYMENT_BIND_CHANGED",
             )?;
         }
