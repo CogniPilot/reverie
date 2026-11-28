@@ -177,3 +177,20 @@ describe('a pane right after an Enter', () => {
     expect(await h.session.writeViaMux('/model opus\r', { requireIdle: true, requireEmptyComposer: true })).toBe(true);
   });
 });
+
+describe('the moment after an Enter, when the wall clock steps', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('is measured on the monotonic clock: a clock set back does not hold every write for as long', async () => {
+    vi.useFakeTimers();
+    const h = await harness('claude', CLAUDE_EMPTY);
+    expect(await h.session.writeViaMux('wake\r', { requireIdle: true, requireEmptyComposer: true })).toBe(true);
+    await vi.advanceTimersByTimeAsync(6_000);
+    // The wall clock is set back an hour (an NTP step): the Enter was not "an hour in the future".
+    vi.setSystemTime(Date.now() - 60 * 60_000);
+    expect(h.session.composerProvablyIdle()).toBe(true);
+    expect(await h.session.writeViaMux('/model opus\r', { requireIdle: true, requireEmptyComposer: true })).toBe(true);
+  });
+});

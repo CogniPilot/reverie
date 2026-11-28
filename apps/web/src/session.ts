@@ -6648,6 +6648,8 @@ export class Session extends EventEmitter {
   // survives /clear, /resume, /new and /fork typed inside the TUI itself,
   // none of which announce themselves on the PTY's stdout.
   private _lastSubmitAt = 0;
+  /** The same Enter on the monotonic clock, for the moment after it (`_submitSettling`); a wall-clock step moves it not. */
+  private _lastSubmitMono = Number.NEGATIVE_INFINITY;
 
   /** Wall-clock ms of this pane's last Enter; 0 if it has never submitted. */
   get lastSubmitAt(): number {
@@ -6664,6 +6666,7 @@ export class Session extends EventEmitter {
     const submitted = options.fromUser && this._acceptsPrompts ? this._submittedPromptTracker.feed(data) : [];
     if (data.includes('\r') || data.includes('\n')) {
       this._lastSubmitAt = Date.now();
+      this._lastSubmitMono = performance.now();
     }
     return submitted;
   }
@@ -6693,6 +6696,7 @@ export class Session extends EventEmitter {
    */
   markPromptSubmitted(): void {
     this._lastSubmitAt = Date.now();
+    this._lastSubmitMono = performance.now();
   }
 
   /**
@@ -6885,7 +6889,7 @@ export class Session extends EventEmitter {
    * starts may not show yet, so the pane is not idle for another write though it looks it.
    */
   private _submitSettling(): boolean {
-    return !!this._submitVerifier?.armed || Date.now() - this._lastSubmitAt < SUBMIT_SETTLE_MS;
+    return !!this._submitVerifier?.armed || performance.now() - this._lastSubmitMono < SUBMIT_SETTLE_MS;
   }
 
   /** Idle and showing an empty composer on a harness whose composer glyph is verified; held input reads as not idle. */
