@@ -23,6 +23,7 @@ fn install(listener: std::net::TcpListener) -> State {
         accepting: true,
         tls: None,
         epoch: 0,
+        resume: None,
     });
     state
 }
@@ -84,6 +85,7 @@ fn generation_loss_releases_owned_listener_even_when_a_new_endpoint_reuses_its_p
             accepting: true,
             tls: None,
             epoch: 1,
+            resume: None,
         });
         let (_signals, rx) = watch::channel(None);
         let (loss, lost) = watch::channel(false);

@@ -190,6 +190,7 @@ fn pending_handshake_counts_toward_cap_and_unbind_joins_and_releases_both_pools(
             accepting: true,
             tls: Some(files().load().await.unwrap()),
             epoch: 1,
+            resume: None,
         });
         state.tls_scratch = crate::tls::scratch::SharedScratch::reserve(&state.incoming);
         let (events, _receiver) = mpsc::channel(8);
@@ -373,6 +374,7 @@ fn completed_handshake_from_old_listener_epoch_cannot_open_after_rebind() {
             accepting: true,
             tls: Some(files().load().await.unwrap()),
             epoch: 1,
+            resume: None,
         });
         state.epoch = 1;
         state.tls_scratch = crate::tls::scratch::SharedScratch::reserve(&state.incoming);
