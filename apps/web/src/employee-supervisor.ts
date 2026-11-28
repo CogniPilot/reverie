@@ -76,6 +76,12 @@ import {
   SUPERVISOR_POLICY,
 } from './employee-supervisor-policy.js';
 import { OVERDUE_OPERATION_MS } from './office-self-restart.js';
+import {
+  clientRefreshWait,
+  WORKER_CLIENT_REFRESH,
+  WORKER_CLIENT_REFRESH_PROOFS,
+  WORKER_CLIENT_REFRESH_SENTENCE,
+} from './worker-client-refresh.js';
 
 /** The identity of one employee as the company records it right now. */
 export interface SupervisedEmployee {
@@ -229,6 +235,11 @@ export interface EmployeeSupervisorPorts {
   readProvider(employee: SupervisedEmployee, guard: SupervisorGuard): Promise<SupervisorProviderPresence>;
   /** Read inside the employee's running laptop. See `SupervisorOtherWork`. Absent where the office cannot. */
   readOtherWork?(employee: SupervisedEmployee, guard: SupervisorGuard): Promise<SupervisorOtherWork>;
+  /**
+   * The employee's laptop runs a reverie client that cannot follow the office's own, from before laptops followed
+   * it (worker-client-refresh.ts). From memory, no Engine call. Absent where the office cannot tell.
+   */
+  clientBehind?(employee: SupervisedEmployee): boolean;
   /**
    * Put the approved limits of this employee's finished, running laptop back in place, wherever the employee is.
    * `done` with `unchanged`, `restored` or `not-running`; undefined when the employee has no finished laptop.
@@ -560,6 +571,8 @@ export class EmployeeSupervisor {
   readonly #operating = new Set<string>();
   /** Rebuilds an escalation agent asked for, taken at the start of the next pass (`requestRebuild`). In memory. */
   readonly #rebuildRequests = new Map<string, (result: SupervisorActionResult) => void>();
+  /** When each employee's laptop was last looked at for a rebuild for its client (`#refreshClient`). */
+  readonly #clientLooks = new Map<string, number>();
   /** Employees the office process before this one left parked on a start-up screen, until their terminal took it. */
   readonly #parkedAtStart: Set<string>;
   /** When the office next looks for the networks of abandoned hires, and the look that is running. In memory. */
@@ -685,8 +698,16 @@ export class EmployeeSupervisor {
     return used;
   }
 
-  /** Why a requested rebuild of this employee cannot run now, or undefined when it may. */
-  #requestedRebuildRefusal(employee: SupervisedEmployee | undefined, now: number): SupervisorActionResult | undefined {
+  /**
+   * Why a requested rebuild of this employee cannot run now, or undefined when it may. `upkeep`: the rebuild of a
+   * laptop whose client cannot follow the office (`#refreshClient`), which is for a healthy employee only; its
+   * fresh read says so (`clientRefreshWait`).
+   */
+  #requestedRebuildRefusal(
+    employee: SupervisedEmployee | undefined,
+    now: number,
+    upkeep = false
+  ): SupervisorActionResult | undefined {
     if (!employee) return { outcome: 'refused', detail: 'the employee is not on the books' };
     if (!this.ports.actions['rebuild-laptop'])
       return { outcome: 'refused', detail: 'this office cannot rebuild a laptop' };
@@ -697,7 +718,7 @@ export class EmployeeSupervisor {
       return { outcome: 'busy', detail: 'the office has not looked at this binding of the employee yet' };
     const history = this.#histories.get(employee.id) ?? EMPTY_SUPERVISOR_HISTORY;
     // A laptop is rebuilt for a problem; an employee who is healthy again has none for it to settle.
-    if (report.condition === 'healthy' || history.healthySince !== undefined)
+    if (!upkeep && (report.condition === 'healthy' || history.healthySince !== undefined))
       return { outcome: 'refused', detail: 'the employee is healthy again; nothing was rebuilt' };
     const day = 24 * 60 * 60_000;
     if (history.rebuilds.filter((at) => now - at < day).length >= this.policy.rebuildsPerDay)
@@ -718,7 +739,10 @@ export class EmployeeSupervisor {
    * of the employee's runs beside the agent, as the ladder reads them immediately before its own rebuild. Work left
    * running that was not seen before starts its grace now. Undefined when the rebuild may run.
    */
-  async #requestedRebuildWait(employee: SupervisedEmployee): Promise<SupervisorActionResult | undefined> {
+  async #requestedRebuildWait(
+    employee: SupervisedEmployee,
+    wait: typeof requestedRebuildWait = requestedRebuildWait
+  ): Promise<SupervisorActionResult | undefined> {
     const now = this.ports.now();
     const glance = this.ports.glance(employee);
     const move = await this.ports.openMove(employee);
@@ -740,21 +764,28 @@ export class EmployeeSupervisor {
       history = { ...history, backgroundSince: now };
       this.#remember(employee.id, history);
     }
-    const wait = requestedRebuildWait(observed, history, now, this.policy);
-    return wait === undefined ? undefined : { outcome: 'busy', detail: wait };
+    const reason = wait(observed, history, now, this.policy);
+    return reason === undefined ? undefined : { outcome: 'busy', detail: reason };
   }
 
-  /** The requested rebuild, after `#requestedRebuildRefusal` and `#requestedRebuildWait` found nothing against it. */
-  async #requestedRebuild(employee: SupervisedEmployee): Promise<SupervisorActionResult> {
+  /**
+   * The requested rebuild, after `#requestedRebuildRefusal` and `#requestedRebuildWait` found nothing against it.
+   * `proofs` and `sentence`: what the step proves and is recorded with, when it is not the requested one.
+   */
+  async #requestedRebuild(
+    employee: SupervisedEmployee,
+    proofs: readonly SupervisorPrecondition[] = ['agent-between-turns'],
+    sentence?: string
+  ): Promise<SupervisorActionResult> {
     const now = this.ports.now();
     const report = this.#reports.get(employee.id)!;
     const history = this.#histories.get(employee.id) ?? EMPTY_SUPERVISOR_HISTORY;
     const assessment: SupervisorAssessment = {
       condition: report.condition,
-      sentence: report.sentence,
+      sentence: sentence ?? report.sentence,
       ...(report.code ? { code: report.code } : {}),
       fingerprint: history.fingerprint,
-      next: { action: 'rebuild-laptop', preconditions: ['agent-between-turns'] },
+      next: { action: 'rebuild-laptop', preconditions: [...proofs] },
     };
     // Counted as the ladder counts its own rebuild of a laptop an agent may run in, and saved before the effect.
     const issued = issueSupervisorAttempt(history, 'rebuild-laptop', now);
@@ -766,6 +797,52 @@ export class EmployeeSupervisor {
     if (!ended || ended.at !== now || ended.action !== 'rebuild-laptop' || ended.outcome === 'issued')
       return { outcome: 'busy', detail: "the rebuild is still running; its outcome shows in the employee's report" };
     return { outcome: ended.outcome, ...(ended.detail ? { detail: ended.detail } : {}) };
+  }
+
+  /**
+   * The laptop of a healthy employee whose reverie client cannot follow the office's own is rebuilt onto the office's
+   * laptop image, between the agent's turns (worker-client-refresh.ts): one employee looked at in a pass, each at
+   * most every ten minutes, with a seat left over by the repairs. It is the requested rebuild's own step under every
+   * bound it keeps (the owner's switch for repairs, the daily limit per laptop, one rebuild an hour across the office
+   * of a laptop an agent runs in, the step's own last look at the pane), and it waits, without a grace that ends
+   * them, while the laptop runs anything besides the agent. That the client still cannot follow is read again
+   * immediately before the step and once more by the step itself (`client-behind`).
+   */
+  async #refreshClient(order: readonly SupervisedEmployee[]): Promise<void> {
+    const behind = this.ports.clientBehind?.bind(this.ports);
+    if (!behind) return;
+    const now = this.ports.now();
+    const looked = (id: string) => this.#clientLooks.get(id) ?? Number.NEGATIVE_INFINITY;
+    const employee = order.find(
+      (row) => now - looked(row.id) >= WORKER_CLIENT_REFRESH.lookEveryMs && behind(row) && !this.#closed
+    );
+    if (!employee) return;
+    this.#clientLooks.set(employee.id, now);
+    const flags = this.ports.flags(employee.owner);
+    if (!flags.enabled || !flags.autoRepair) return;
+    // No history is kept of an employee who has had no problem since the supervisor started.
+    const remembered = this.#histories.get(employee.id);
+    const healthySince = remembered ? remembered.healthySince : this.#startedAt;
+    const wait =
+      this.#requestedRebuildRefusal(employee, now, true) ??
+      (await this.#requestedRebuildWait(employee, (seen, history, at, policy) =>
+        clientRefreshWait(seen, history, at, policy, healthySince)
+      ).catch((error: unknown) => ({
+        outcome: 'busy' as const,
+        detail: describe(error),
+      })));
+    if (wait) {
+      this.ports.log(
+        `[supervisor] ${employee.name} (${employee.id}): rebuild for the laptop's client waits: ${wait.detail}`
+      );
+      return;
+    }
+    if (this.#closed || !behind(employee)) return;
+    await this.#requestedRebuild(
+      employee,
+      WORKER_CLIENT_REFRESH_PROOFS,
+      WORKER_CLIENT_REFRESH_SENTENCE.replace('{name}', employee.name)
+    );
   }
 
   /** One pass over every employee. A pass that is still running is joined, never doubled. Never rejects. */
@@ -804,6 +881,7 @@ export class EmployeeSupervisor {
         this.#limits.delete(id);
       }
     for (const id of [...this.#homeRecords.keys()]) if (!known.has(id)) this.#homeRecords.delete(id);
+    for (const id of [...this.#clientLooks.keys()]) if (!known.has(id)) this.#clientLooks.delete(id);
     // Whoever was acted on longest ago goes first, so one noisy employee cannot take every seat. Among employees
     // who are level, as all are after a host restart, the order the office gives them is kept: that is its
     // start-up order (employee-startup-order.ts). The seats of a pass space them out.
@@ -826,6 +904,7 @@ export class EmployeeSupervisor {
         this.ports.log(`[supervisor] ${employee.name} (${employee.id}): could not be checked: ${describe(error)}`);
       }
     }
+    if (!this.#closed && seats > 0) await this.#refreshClient(order);
     if (!this.#closed) await this.#keepLimits(employees);
     if (!this.#closed) await this.#keepHomeRecords(employees);
     if (!this.#closed) this.#releaseAbandonedHires();

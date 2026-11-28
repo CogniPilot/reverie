@@ -207,6 +207,11 @@ export interface DockerSupervisorLaptopDeps {
    * employee who has none on record. Undefined, or a rejection, when the container cannot be read.
    */
   inspectLaptop?(containerId: string): Promise<OwnLaptop | undefined>;
+  /**
+   * A laptop client with this manifest digest runs the office's own client whenever the two differ
+   * (worker-client-followers.ts). Absent where the office cannot tell, and then no laptop is taken to lag behind.
+   */
+  clientFollows?(manifestDigest: string): boolean;
   now?(): number;
   /** The laptop runtime's configuration and key are still the ones the office started with. */
   current(): boolean;
@@ -430,6 +435,17 @@ export class DockerSupervisorLaptops {
     allowed: (owner: string | undefined) => boolean
   ): Promise<readonly { readonly employeeId: string; readonly owner?: string }[]> {
     return this.deps.firstLaptop?.releaseAbandoned?.(allowed) ?? Promise.resolve([]);
+  }
+
+  /**
+   * The employee's finished laptop runs a reverie client that cannot follow the office's own: one from before
+   * laptops followed the office (worker-client-follow.ts). Only a rebuild onto the office's laptop image gives it
+   * one that does. From the laptop record in memory; no Engine call.
+   */
+  clientBehind(employeeId: string): boolean {
+    const row = this.#row(employeeId);
+    if (!row || row.phase !== 'ready' || !this.deps.clientFollows) return false;
+    return !this.deps.clientFollows(row.workerImage.clientManifestDigest);
   }
 
   flightActive(employeeId: string): boolean {
@@ -1152,6 +1168,9 @@ export class DockerSupervisorLaptops {
       // The hold that the rebuild was chosen for is read once more. A laptop that has finished meanwhile is kept.
       if (proved.includes('laptop-held') && (await this.read(employee, guard))?.state === 'ready')
         return { outcome: 'refused', detail: 'the laptop is no longer held' };
+      // A laptop is rebuilt for its client only while that client still cannot follow the office's.
+      if (proved.includes('client-behind') && !this.clientBehind(employee.id))
+        return { outcome: 'refused', detail: "the laptop's reverie client follows the office's now" };
       // A laptop is given the GPU back only while it still lacks it.
       if (proved.includes('gpu-returned') && !(await this.read(employee, guard))?.gpu?.withheld)
         return { outcome: 'refused', detail: 'the laptop no longer lacks the GPU' };

@@ -79,6 +79,7 @@ import { DockerFirstLaptopJournal } from './docker-first-laptop-journal.js';
 import { readLegacyDockerPolicyProposal, parseBoxedConfigurationJson } from './docker-employee-policy-import.js';
 import { describeUnknownKey, parseKeepingUnknownKeys } from './unknown-keys.js';
 import { OfficeWorkerClient, registerWorkerClientRoutes } from './worker-client-office.js';
+import { WorkerClientFollowers } from './worker-client-followers.js';
 import {
   registerDockerEmployeeContinuationRoutes,
   type DockerContinuationRouteAuthentication,
@@ -315,6 +316,9 @@ export class DockerEmployeeRuntime {
   /** Timer firings to skip after a pass that changed nothing. */
   #quietSkips = 0;
   #viewerRetries = new WeakMap<DockerExistingViewRestoration, { delay: number; due: number }>();
+  readonly #directory: string;
+  /** The laptop clients that follow the office's own (worker-client-followers.ts), read once. */
+  #followers?: WorkerClientFollowers;
   /** The office's own worker client, which the laptops' `reverie` follows (worker-client-office.ts). */
   #workerClient?: OfficeWorkerClient;
 
@@ -340,6 +344,7 @@ export class DockerEmployeeRuntime {
   ) {
     if (origin !== runtimeOrigin) throw Error('Original boxed runtime configuration required');
     this.#key = new DockerRuntimeKey(directory);
+    this.#directory = directory;
     this.authentication = new DockerWorkerIdentityAuthentication(this.#key.instanceId, this.#key.key, {
       keyCurrent: () => this.current(),
       binding: (id) => this.#binding(id),
@@ -351,6 +356,18 @@ export class DockerEmployeeRuntime {
   /** The digest of the client capsule the office's own image carries and its new laptops are built with. */
   clientManifestDigest(): string {
     return this.selected.value.clientManifestDigest;
+  }
+  /**
+   * A laptop client with this manifest digest follows the office's own (worker-client-followers.ts). Read, and the
+   * office's own client added, at the first ask: the client this office carries follows it from now on.
+   */
+  #clientFollows(digest: string): boolean {
+    this.#followers ??= WorkerClientFollowers.open(
+      join(this.#directory, 'worker-client-followers.json'),
+      this.clientManifestDigest(),
+      (line) => console.log(line)
+    );
+    return this.#followers.follows(digest);
   }
   /** The office's own worker client, while this runtime is current. */
   #officeClient(): OfficeWorkerClient | undefined {
@@ -856,6 +873,7 @@ export class DockerEmployeeRuntime {
     return new DockerSupervisorLaptops({
       ...office,
       log: (line) => console.log(line),
+      clientFollows: (digest) => this.#clientFollows(digest),
       inspectLaptop: async (containerId) =>
         ownLaptop((JSON.parse(await a.command.run(['container', 'inspect', containerId])) as unknown[])[0]),
       company: a.company,
