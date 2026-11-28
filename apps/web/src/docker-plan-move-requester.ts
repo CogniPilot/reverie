@@ -267,7 +267,11 @@ function captureRequester(
         !(
           delegate.permissions.managePlans ||
           (self && delegate.permissions.moveOwnPlan) ||
-          (target.purpose === 'original' && delegate.permissions.recoverEmployees)
+          (target.purpose === 'original' && delegate.permissions.recoverEmployees) ||
+          // An open supervisor escalation of this one employee, to the plan its agent recorded as its choice.
+          (!self &&
+            target.purpose === 'choice' &&
+            company.escalationPlanMove?.(delegate.sessionId, employee.id, target.choice?.toAccount) === true)
         )
       )
         return refuse();

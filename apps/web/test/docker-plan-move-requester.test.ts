@@ -883,3 +883,55 @@ describe('genuine requester grant for one Docker plan journal', () => {
     ).rejects.toThrow();
   });
 });
+
+describe('a plan move asked by the agent of an office supervisor escalation', () => {
+  it('admits a colleague without a plan permission only to the plan its escalation recorded, and only while it stands', async () => {
+    const f = await fixture(),
+      fixerId = '90000000-0000-4000-8000-00000000000e',
+      fixerSid = 'a0000000-0000-4000-8000-00000000000e';
+    await f.store.update((company) =>
+      company.employees.push(
+        EmployeeSchema.parse({
+          id: fixerId,
+          name: 'Fixer',
+          icon: 'X',
+          position: 'Engineer',
+          expertise: ['testing'],
+          createdAt: 1,
+          sessionId: fixerSid,
+          sessionGeneration: 1,
+          onVacation: false,
+          desiredRunning: true,
+          dockerBinding: { ...f.state.seed.source.binding, sessionId: fixerSid, containerId: 'e'.repeat(64) },
+        })
+      )
+    );
+    const token = f.authentication.issue(f.selected(fixerId)!, () => true);
+    const headers = { [DOCKER_WORKER_IDENTITY_HEADER]: token, 'x-reverie-parent-session': fixerSid };
+    const asked: Array<[string, string, string | undefined]> = [];
+    let grant: string | undefined;
+    vi.spyOn(f.company, 'escalationPlanMove').mockImplementation((sessionId, employeeId, toAccount) => {
+      asked.push([sessionId, employeeId, toAccount]);
+      return grant !== undefined && toAccount === grant;
+    });
+    expect(await f.capture(headers)).toBe(403);
+    grant = 'some-other-plan';
+    expect(await f.capture(headers)).toBe(403);
+    grant = f.record.toAccount;
+    expect(await f.capture(headers)).toBe(200);
+    expect(asked.at(-1)).toEqual([fixerSid, f.record.employeeId, f.record.toAccount]);
+    f.current();
+    // The grant ends with the escalation: the captured requester refuses its next check.
+    grant = undefined;
+    expect(() => f.current()).toThrow();
+    // It never stands in for the employee's own move or for the original of a held move.
+    grant = f.record.toAccount;
+    f.setTarget({
+      employeeId: f.record.employeeId,
+      sessionId: f.record.oldSession,
+      purpose: 'original',
+      choice: { moveId: f.record.id, toAccount: f.record.toAccount, forceBusy: false },
+    });
+    expect(await f.capture(headers)).toBe(403);
+  });
+});
