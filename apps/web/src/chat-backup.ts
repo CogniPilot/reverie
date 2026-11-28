@@ -11,10 +11,14 @@
  * after a failed run, the newest checked backup is never removed, and nothing is removed while another
  * copy may still be being written (a `.partial` file younger than an hour). Of the copies that failed
  * their check (`.failed`) only the newest is kept.
+ *
+ * Retention removes only copies made since it was first seen (`chat-backup-retention.json` beside the backup folder,
+ * written once), so the copies that existed before it are kept until the owner applies it to them as well (company setting
+ * `chatBackupPruneOlder`). A record that cannot be read removes nothing.
  */
 
 import fs from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { backupChatDb } from './chat-db.js';
 
 const DAY_MS = 86_400_000;
@@ -23,6 +27,16 @@ const FAILED = /^chat-\d{8}T\d{6}Z\.db\.failed$/;
 const PARTIAL = /^chat-\d{8}T\d{6}Z\.db\.partial$/;
 /** A `.partial` file younger than this may still be written by another process; nothing is removed beside it. */
 const PARTIAL_IN_USE_MS = 3_600_000;
+/** When retention was first seen, beside the backup folder: copies made before it are the owner's to have removed. */
+const SINCE_FILE = 'chat-backup-retention.json';
+
+/** The time in a backup's or a failed copy's name. */
+function stampedAt(name: string): number | undefined {
+  const m = /^chat-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z\.db/.exec(name);
+  if (!m) return undefined;
+  const [y, mo, d, h, mi, s] = m.slice(1).map(Number);
+  return Date.UTC(y, mo - 1, d, h, mi, s);
+}
 
 /** How many backups retention keeps: the newest of each of the last `daily` days and `weekly` weeks that have one. */
 export interface ChatBackupRetention {
@@ -63,6 +77,8 @@ export interface ChatBackupDeps {
   dir: string;
   /** Defaults to `CHAT_BACKUP_RETENTION`. */
   retention?: ChatBackupRetention;
+  /** The owner applies retention to the copies made before it was first seen as well. Absent means no. */
+  pruneOlder?: () => boolean;
   now?: () => number;
   timeZone?: () => string | undefined;
   /** Post the nightly result; `failed` marks an alert. */
@@ -147,6 +163,8 @@ export class ChatBackupScheduler {
 
   /** Start: one catch-up run if the newest backup is over a day old, then 03:30 each night. */
   start(): void {
+    // Retention's first-seen time, taken before any copy of this run: everything already there is kept.
+    if (fs.existsSync(dirname(this.deps.dir))) this.retentionSince();
     const newest = this.list().at(-1);
     if (!newest || this.now() - newest.at > DAY_MS) void this.run();
     this.schedule();
@@ -232,8 +250,15 @@ export class ChatBackupScheduler {
       if (writing) return 0;
       const backups = this.list();
       if (backups.at(-1)?.name !== newest) return 0;
+      const since = this.retentionSince();
+      if (since === undefined) return 0;
+      const older = this.deps.pruneOlder?.() === true;
+      const ours = (name: string) => older || (stampedAt(name) ?? 0) >= since;
       const failed = names.filter((n) => FAILED.test(n)).sort();
-      const doomed = [...retiredBackups(backups, this.deps.retention ?? CHAT_BACKUP_RETENTION), ...failed.slice(0, -1)];
+      const doomed = [
+        ...retiredBackups(backups, this.deps.retention ?? CHAT_BACKUP_RETENTION),
+        ...failed.slice(0, -1),
+      ].filter(ours);
       let removed = 0;
       for (const name of doomed) {
         try {
@@ -247,6 +272,34 @@ export class ChatBackupScheduler {
     } catch (err) {
       console.error('[chat-backup] retention skipped:', err);
       return 0;
+    }
+  }
+
+  /**
+   * When retention was first seen: read from the backup folder, or recorded there now when it is not there yet.
+   * Undefined, and nothing removed, when the record cannot be read or written.
+   */
+  private retentionSince(): number | undefined {
+    const file = join(dirname(this.deps.dir), SINCE_FILE);
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const since = (parsed as { since?: unknown } | null)?.since;
+      if (typeof since === 'number' && Number.isSafeInteger(since) && since >= 0) return since;
+      console.error(`[chat-backup] ${SINCE_FILE} holds no time; retention removes nothing`);
+      return undefined;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+        console.error(`[chat-backup] ${SINCE_FILE} could not be read; retention removes nothing:`, err);
+        return undefined;
+      }
+    }
+    const since = this.now();
+    try {
+      fs.writeFileSync(file, JSON.stringify({ version: 1, since }) + '\n', { flag: 'wx', mode: 0o600 });
+      return since;
+    } catch (err) {
+      console.error(`[chat-backup] ${SINCE_FILE} could not be written; retention removes nothing:`, err);
+      return undefined;
     }
   }
 

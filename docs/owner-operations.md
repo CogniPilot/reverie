@@ -2145,6 +2145,15 @@ be being written (a `.partial` file younger than an hour). Of the copies that
 failed their check (`.failed`) only the newest is kept. The nightly post in
 #reverie says how many were removed.
 
+Retention applies only to the copies made since the office first ran it: that
+time is recorded once, at the first start with retention, in
+`chat-backup-retention.json` beside `chat-backups/` (mode 0600), and every
+copy older than it, failed ones included, is kept. Nothing that existed before
+is removed without the owner's decision. To apply the same rule to those older
+copies too, set `PUT /api/company/settings` with
+`{"chatBackupPruneOlder": true}`; the next nightly backup then prunes them. A
+record that cannot be read removes nothing and is logged.
+
 ## Employee disk budget
 
 Every employee has a fixed disk budget of 20 GiB for their case folder, the

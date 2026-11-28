@@ -1787,10 +1787,12 @@ export class WebServer extends EventEmitter {
       void sendChatPush(this.pushStore, room, message, isMultiUserMode()).catch(() => undefined);
     });
     // Nightly chat.db backup at 03:30 company time (one catch-up at start when the newest is over a day
-    // old); every copy is kept. The result goes to #reverie; a failure is delivered to its members.
+    // old), with retention of the copies made since it was first seen. The result goes to #reverie; a failure is
+    // delivered to its members.
     this.chatBackup = new ChatBackupScheduler({
       database: dataPath('chat.db'),
       dir: dataPath('chat-backups'),
+      pruneOlder: () => this.companyService?.settings(undefined).chatBackupPruneOlder === true,
       timeZone: () => this.companyService?.settings(undefined).timeZone,
       notify: (text, failed) => {
         if (failed)

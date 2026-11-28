@@ -250,10 +250,48 @@ describe('chat backup retention', () => {
     expect(s.list()).toHaveLength(9);
     // An hour later it is left over, not being written: retention goes on.
     clock = NOW + 13 * DAY + 2 * 3_600_000;
-    for (const old of ['20261001T000000Z', '20261002T000000Z']) writeFileSync(join(backups, `chat-${old}.db.failed`), '');
+    for (const old of ['20261025T000000Z', '20261026T000000Z']) writeFileSync(join(backups, `chat-${old}.db.failed`), '');
     await s.run();
     expect(s.list()).toHaveLength(8);
     expect(existsSync(partial)).toBe(true);
-    expect(readdirSync(backups).filter((n) => n.endsWith('.failed'))).toEqual(['chat-20261002T000000Z.db.failed']);
+    expect(readdirSync(backups).filter((n) => n.endsWith('.failed'))).toEqual(['chat-20261026T000000Z.db.failed']);
+  });
+
+  it('removes nothing that existed before it was first seen, until the owner applies it to those too', async () => {
+    await seed(1);
+    // 48 copies from before retention, every half hour, and an old failed one.
+    mkdirSync(backups, { recursive: true, mode: 0o700 });
+    const before = Array.from({ length: 48 }, (_, i) => named(NOW - DAY - i * 1_800_000));
+    for (const name of before) writeFileSync(join(backups, name), '');
+    writeFileSync(join(backups, 'chat-20261001T000000Z.db.failed'), '');
+    writeFileSync(join(backups, 'chat-20261002T000000Z.db.failed'), '');
+    let older = false;
+    const s = new ChatBackupScheduler({
+      database: dbFile,
+      dir: backups,
+      now: () => clock,
+      timeZone: () => ZONE,
+      notify: (text, failed) => posts.push({ text, failed }),
+      pruneOlder: () => older,
+    });
+    for (let day = 0; day < 3; day++) {
+      clock = NOW + day * DAY;
+      await s.run();
+    }
+    // Every copy from before is still there; the first-seen time is on disk.
+    expect(s.list().map((b) => b.name)).toEqual([...before].reverse().concat([0, 1, 2].map((d) => named(NOW + d * DAY))));
+    expect(existsSync(join(backups, 'chat-20261001T000000Z.db.failed'))).toBe(true);
+    expect(statSync(join(dir, 'chat-backup-retention.json')).mode & 0o777).toBe(0o600);
+    // A new scheduler (an office restart) keeps the time first seen.
+    const again = scheduler();
+    clock = NOW + 3 * DAY;
+    await again.run();
+    expect(again.list()).toHaveLength(52);
+    // The owner's setting applies the same rule to the older copies.
+    older = true;
+    clock = NOW + 4 * DAY;
+    await s.run();
+    expect(s.list().length).toBeLessThan(10);
+    expect(existsSync(join(backups, 'chat-20261001T000000Z.db.failed'))).toBe(false);
   });
 });

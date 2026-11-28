@@ -397,6 +397,11 @@ export const CompanySettingsSchema = z.object({
    * Absent means on.
    */
   rulesReminder: z.boolean().optional(),
+  /**
+   * Nightly chat backup retention removes only copies made since it was first seen; true applies it to the copies
+   * made before as well (chat-backup.ts). Absent means no: nothing that existed before is removed.
+   */
+  chatBackupPruneOlder: z.boolean().optional(),
 });
 /** The fallback model when the company has not chosen one (`modelLimitFallback` absent). */
 export const DEFAULT_MODEL_LIMIT_FALLBACK = 'claude-opus-5-5';
