@@ -74,6 +74,7 @@ import { DockerEmployeeSessionProvider } from './docker-employee-session-provide
 import { DockerFirstLaptop } from './docker-first-laptop.js';
 import { DockerFirstLaptopJournal } from './docker-first-laptop-journal.js';
 import { readLegacyDockerPolicyProposal, parseBoxedConfigurationJson } from './docker-employee-policy-import.js';
+import { describeUnknownKey, parseKeepingUnknownKeys } from './unknown-keys.js';
 import {
   registerDockerEmployeeContinuationRoutes,
   type DockerContinuationRouteAuthentication,
@@ -98,6 +99,18 @@ export const DockerRuntimeConfiguration = z
     workerGpu: DockerWorkerGpu.optional(),
   })
   .strict();
+/**
+ * The image's runtime configuration. A key this build does not know (one a newer image builder added) is logged and
+ * left out instead of stopping the office: the configuration is the image's own and is never written here.
+ */
+export function parseRuntimeConfiguration(text: string): z.infer<typeof DockerRuntimeConfiguration> {
+  const { value, unknown } = parseKeepingUnknownKeys(DockerRuntimeConfiguration, parseBoxedConfigurationJson(text));
+  if (unknown.length > 0)
+    console.warn(
+      `[docker] the boxed runtime configuration has settings this version does not know (${unknown.map(describeUnknownKey).join(', ')}); they are ignored`
+    );
+  return value;
+}
 type Context = SessionPort & ConfigPort & Pick<InfraPort, 'mux'>;
 interface Attached {
   company: CompanyService;
@@ -144,7 +157,7 @@ function config(): {
       throw Error('Boxed runtime configuration custody refused');
     const bytes = fs.readFileSync(fd),
       text = bytes.toString('utf8'),
-      value = DockerRuntimeConfiguration.parse(parseBoxedConfigurationJson(text));
+      value = parseRuntimeConfiguration(text);
     const selectedApiUrl = process.env.REVERIE_API_URL;
     const apiUrl = z
       .string()
