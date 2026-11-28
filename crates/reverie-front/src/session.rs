@@ -29,6 +29,9 @@ use tokio::{
     time::Instant,
 };
 
+/// How long a listener waits after a failed accept before it accepts again.
+const ACCEPT_PAUSE: Duration = Duration::from_millis(200);
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SessionEnd {
     ChannelClosed,
@@ -56,6 +59,8 @@ struct Bound {
     accepting: bool,
     tls: Option<std::sync::Arc<rustls::ServerConfig>>,
     epoch: u64,
+    /// After a failed accept, when this listener accepts again.
+    resume: Option<Instant>,
 }
 struct ChannelWrite {
     id: u64,
@@ -263,6 +268,7 @@ impl State {
                     accepting: false,
                     tls,
                     epoch: self.epoch,
+                    resume: None,
                 });
                 self.outbox
                     .control(0, Body::Bound { listener, port })
@@ -293,6 +299,36 @@ impl State {
         }
         self.tls_scratch.is_some()
     }
+    /// One accept has finished. A failed accept (out of descriptors or memory, a network error)
+    /// belongs to that one connection attempt, never to the generation: it is logged and the
+    /// listener accepts again after [`ACCEPT_PAUSE`], so a persistent error cannot spin.
+    async fn accept_finished(
+        &mut self,
+        listener: Listener,
+        socket: io::Result<TcpStream>,
+        events: &mpsc::Sender<NetworkEvent>,
+    ) -> io::Result<()> {
+        let resume = match &socket {
+            Ok(_) => None,
+            Err(error) => {
+                let _ = reverie_diagnostics::stderr(
+                    format!(
+                        "reverie-front: could not accept a connection ({error}); accepting again in {} ms\n",
+                        ACCEPT_PAUSE.as_millis()
+                    )
+                    .as_bytes(),
+                );
+                Some(Instant::now() + ACCEPT_PAUSE)
+            }
+        };
+        if let Some(bound) = self.listeners[index(listener)].as_mut() {
+            bound.resume = resume;
+        }
+        match socket {
+            Ok(socket) => self.accepted(listener, socket, events).await,
+            Err(_) => Ok(()),
+        }
+    }
     async fn accepted(
         &mut self,
         listener: Listener,
@@ -305,8 +341,17 @@ impl State {
             let _ = reverie_diagnostics::stderr(b"reverie-front: connection limit reached\n");
             return Ok(());
         }
-        let peer = socket.peer_addr()?;
-        let local = socket.local_addr()?;
+        // A client that has already gone has no addresses; only that connection is lost.
+        let (peer, local) = match (socket.peer_addr(), socket.local_addr()) {
+            (Ok(peer), Ok(local)) => (peer, local),
+            (Err(error), _) | (_, Err(error)) => {
+                let _ = reverie_diagnostics::stderr(
+                    format!("reverie-front: dropped a connection that closed at once ({error})\n")
+                        .as_bytes(),
+                );
+                return Ok(());
+            }
+        };
         let bound = self.listeners[index(listener)]
             .as_ref()
             .expect("accepted bound listener");
@@ -337,24 +382,29 @@ impl State {
         encrypted: bool,
         events: &mpsc::Sender<NetworkEvent>,
     ) -> io::Result<()> {
+        let open = Body::ConnOpen {
+            listener,
+            peer: SocketFacts {
+                address: peer.ip(),
+                port: peer.port(),
+            },
+            local: SocketFacts {
+                address: local.ip(),
+                port: local.port(),
+            },
+            encrypted,
+        };
+        // A full control queue refuses this one connection before it takes an id, so the
+        // ids TS sees stay consecutive and the generation keeps running.
+        if !self.outbox.control_fits(&open) {
+            drop(socket);
+            let _ = reverie_diagnostics::stderr(
+                b"reverie-front: control queue full; refused one connection\n",
+            );
+            return Ok(());
+        }
         let id = self.table.open_next().map_err(|e| fault(e.code()))?;
-        self.outbox
-            .control(
-                id,
-                Body::ConnOpen {
-                    listener,
-                    peer: SocketFacts {
-                        address: peer.ip(),
-                        port: peer.port(),
-                    },
-                    local: SocketFacts {
-                        address: local.ip(),
-                        port: local.port(),
-                    },
-                    encrypted,
-                },
-            )
-            .map_err(io::Error::other)?;
+        self.outbox.control(id, open).map_err(io::Error::other)?;
         self.clients
             .insert(id, Client::start(id, socket, events.clone()));
         self.queue_grant(id);
@@ -648,7 +698,12 @@ fn errno(error: &io::Error) -> &'static str {
 }
 async fn accept(bound: &Option<Bound>) -> io::Result<TcpStream> {
     match bound.as_ref().filter(|bound| bound.accepting) {
-        Some(bound) => bound.socket.accept().await.map(|(socket, _)| socket),
+        Some(bound) => {
+            if let Some(at) = bound.resume {
+                tokio::time::sleep_until(at).await;
+            }
+            bound.socket.accept().await.map(|(socket, _)| socket)
+        }
         None => pending().await,
     }
 }
@@ -810,7 +865,9 @@ async fn handle_event(
             let finished = output.ok_or_else(|| fault("channel writer stopped"))?;
             state.channel_finished(finished)?;
         }
-        Event::Accepted(listener, socket) => state.accepted(listener, socket?, events).await?,
+        Event::Accepted(listener, socket) => {
+            state.accept_finished(listener, socket, events).await?;
+        }
         Event::Handshake(Some(accepted)) => {
             if state.listeners[index(accepted.listener)]
                 .as_ref()

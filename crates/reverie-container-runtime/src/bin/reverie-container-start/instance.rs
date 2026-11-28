@@ -1,4 +1,4 @@
-use super::setting;
+use super::{backup, setting};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use nix::fcntl::{Flock, FlockArg};
@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::SystemTime;
 
 pub(super) struct Instance {
@@ -17,6 +17,8 @@ pub(super) struct Instance {
     console: PathBuf,
     username: OsString,
     password: OsString,
+    /// Why the records could not be backed up before this version first started.
+    backup_failure: Option<String>,
 }
 
 impl Instance {
@@ -27,7 +29,7 @@ impl Instance {
         let directory = File::open(&data)?;
         let _lock = Flock::lock(directory, FlockArg::LockExclusive)
             .map_err(|(_, error)| io::Error::from(error))?;
-        let console = PathBuf::from(setting("REVERIE_DATA_DIR", data.join("console")));
+        let console = console_directory(&data);
         for path in [
             data.join("console"),
             data.join("backups"),
@@ -39,25 +41,20 @@ impl Instance {
         ] {
             fs::create_dir_all(path)?;
         }
-        prepare_version(&data)?;
+        let backup_failure = prepare_version(&data, &console);
         let mut password = setting("REVERIE_PASSWORD", "");
         if password.is_empty() {
             password = credential(&data.join("owner-password"))?;
         }
         let username = setting("REVERIE_USERNAME", "owner");
-        atomic_write(&console.join(".env"), |file| {
-            file.write_all(b"REVERIE_USERNAME=")?;
-            file.write_all(username.as_bytes())?;
-            file.write_all(b"\nREVERIE_PASSWORD=")?;
-            file.write_all(password.as_bytes())?;
-            file.write_all(b"\n")
-        })?;
+        write_dotenv(&console.join(".env"), &username, &password)?;
         // The backend owns the account and its policy marker.
         Ok(Self {
             data,
             console,
             username,
             password,
+            backup_failure,
         })
     }
 
@@ -81,7 +78,15 @@ impl Instance {
                 setting("CODEX_HOME", self.data.join("accounts/codex")),
             )
             .env("PATH", path);
+        if let Some(failure) = &self.backup_failure {
+            command.env("REVERIE_VERSION_BACKUP_FAILED", failure);
+        }
     }
+}
+
+/// The console data directory of the instance at `data`.
+pub(super) fn console_directory(data: &Path) -> PathBuf {
+    PathBuf::from(setting("REVERIE_DATA_DIR", data.join("console")))
 }
 
 fn read_value(path: &Path) -> io::Result<Vec<u8>> {
@@ -126,24 +131,62 @@ fn random_token<const N: usize>() -> io::Result<String> {
     Ok(URL_SAFE_NO_PAD.encode(random))
 }
 
-fn prepare_version(data: &Path) -> io::Result<()> {
+/// Backs up the office's records when the image version changed since the last start. Nothing
+/// here can stop the office from starting: a failure is logged, and returned so the office can
+/// show it. The new version is recorded either way, so the backup is attempted once per change.
+fn prepare_version(data: &Path, console: &Path) -> Option<String> {
     let marker = data.join(".image-version");
     let version = setting("REVERIE_VERSION", "dev");
-    let previous = read_value(&marker)?;
-    if !previous.is_empty() && previous != version.as_bytes() {
-        backup(data, &previous)?;
+    let previous = match read_value(&marker) {
+        Ok(previous) => previous,
+        Err(error) => {
+            let failure = format!("the last version could not be read: {error}");
+            eprintln!("reverie-start: no records backup: {failure}");
+            return Some(failure);
+        }
+    };
+    if previous == version.as_bytes() {
+        return None;
     }
-    if previous != version.as_bytes() {
-        atomic_write(&marker, |file| {
-            file.write_all(version.as_bytes())?;
-            file.write_all(b"\n")
-        })?;
+    let failure = (!previous.is_empty())
+        .then(|| back_up(data, console, &previous, &version).err())
+        .flatten();
+    let recorded = atomic_write(&marker, |file| {
+        file.write_all(version.as_bytes())?;
+        file.write_all(b"\n")
+    });
+    if let Err(error) = recorded {
+        eprintln!(
+            "reverie-start: the new version could not be recorded ({error}); the next start backs up again"
+        );
     }
-    Ok(())
+    failure
 }
 
-fn backup(data: &Path, previous: &[u8]) -> io::Result<()> {
-    let label: String = String::from_utf8_lossy(previous)
+fn back_up(data: &Path, console: &Path, previous: &[u8], version: &OsStr) -> Result<(), String> {
+    let label = label(previous);
+    let time = DateTime::<Utc>::from(SystemTime::now()).format("%Y%m%dT%H%M%S%.6fZ");
+    match backup::records(console, &data.join("backups"), &label, &time.to_string()) {
+        Ok(destination) => {
+            eprintln!(
+                "reverie-start: the office records of {label} were backed up to {}",
+                destination.display()
+            );
+            Ok(())
+        }
+        Err(error) => {
+            let failure = format!(
+                "the office records of {label} could not be backed up before {} first started: {error}",
+                version.to_string_lossy()
+            );
+            eprintln!("reverie-start: {failure}; the office starts anyway");
+            Err(failure)
+        }
+    }
+}
+
+fn label(previous: &[u8]) -> String {
+    String::from_utf8_lossy(previous)
         .chars()
         .map(|ch| {
             if ch.is_ascii_alphanumeric() || "._-".contains(ch) {
@@ -152,31 +195,26 @@ fn backup(data: &Path, previous: &[u8]) -> io::Result<()> {
                 '_'
             }
         })
-        .collect();
-    let timestamp = DateTime::<Utc>::from(SystemTime::now()).format("%Y%m%dT%H%M%SZ");
-    let destination = data
-        .join("backups")
-        .join(format!("console-{label}-{timestamp}.tar"));
-    atomic_write(&destination, |file| {
-        let status = Command::new("tar")
-            .arg("-C")
-            .arg(data)
-            .args(["-cf", "-", "console"])
-            .stdout(Stdio::from(file.try_clone()?))
-            .status()?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err(io::Error::other(format!(
-                "console backup failed ({status})"
-            )))
-        }
-    })?;
-    eprintln!(
-        "reverie-start: previous console state backed up to {}",
-        destination.display()
-    );
-    Ok(())
+        .collect()
+}
+
+/// Writes the console's `.env` unless it already holds exactly these values, so a full disk
+/// does not stop a start that has nothing new to write.
+fn write_dotenv(path: &Path, username: &OsStr, password: &OsStr) -> io::Result<()> {
+    let content = [
+        &b"REVERIE_USERNAME="[..],
+        username.as_bytes(),
+        b"\nREVERIE_PASSWORD=",
+        password.as_bytes(),
+        b"\n",
+    ]
+    .concat();
+    if fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_file())
+        && fs::read(path).is_ok_and(|existing| existing == content)
+    {
+        return Ok(());
+    }
+    atomic_write(path, |file| file.write_all(&content))
 }
 
 fn atomic_write(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {

@@ -1857,6 +1857,54 @@ left most often. A page in a reconnect loop shows there as many reconnects
 and abandoned requests. The counts are held in memory and start empty after
 an office restart.
 
+## Office start-up, updates and voice
+
+None of these needs the owner. Each is logged, and each state is shown.
+
+**A new version's first start.** When the image version changes, the start
+copies the office's own records into
+`backups/records-<time>-<previous version>/` under the instance folder before
+the new version runs: every console file except the bulk folders `accounts`
+(provider sign-ins and sessions), `chat-backups`, `chat-archive`, `*-deleted`
+and `*-before-*`. Each SQLite database, `chat.db` among them, is copied through
+SQLite's own backup, so rows still in its write-ahead log are included. Free
+space is checked first (the copy, a sixteenth more and 64 MiB); older record
+backups are removed to make room if needed. The newest three are kept, so the
+two updates before the current one can each be stepped back. Earlier
+whole-console archives in that folder are never touched. A backup that cannot
+be made never stops the office: the start logs why, the office starts, logs it
+again and shows it as `versionBackup` in `GET /api/status`. The office has no
+mode that leaves its stores unmigrated, so it says so instead of not starting.
+
+**Keys a newer version wrote.** If `company.json` holds keys this version does
+not know (for example a permission added later), the office starts without
+them, logs their names once, and every save puts them back where they were.
+Only a change that would remove the record holding such a key (an employee
+row, say) is refused, with a sentence naming the keys; other saves continue.
+Unknown settings in the image's runtime configuration are logged and ignored.
+
+**An update the new image cannot start on.** Before an update stops the
+office, the deployment runs the new image's own data check
+(`reverie-start --check-data`, which runs `reverie check-data`) in a throwaway
+container: the data mounted read-only, no network, a read-only root and no
+capabilities. If the new version cannot read `company.json` or its runtime
+configuration, the update is refused with `DEPLOYMENT_DATA_CHECK_REFUSED` and
+the file and reason, and the office keeps running. See the deployment
+[README](../crates/reverie-deployment/README.md#checks-before-the-stop).
+
+**Connections.** A connection the office's front cannot accept (out of file
+descriptors, say) is logged and the front accepts again after 200 ms; a client
+that left at once, or a connection that finds the control queue full, is
+dropped alone. The website no longer ends when its control queue to the front
+is full: a new receive grant waits until the queue drains, and queued frames
+for connections that already closed are dropped.
+
+**Voice.** Kokoro, and the local speech service when voice is enabled, are
+started again whenever they end, after 5 seconds, doubling up to 5 minutes, and
+from 5 seconds again once one has run for 10 minutes. `GET /api/voice/status`
+returns each one's state in `parts` and, in its message, which one is not
+running, why and when it is tried again.
+
 ## The office model server, loaded on demand
 
 The GPU office image keeps its local model server (llama.cpp) loaded only while

@@ -20,6 +20,7 @@ impl DeploymentService {
         )?;
         pins.running_mounts(source)?;
         self.verify_effect_pins(operation, pins)?;
+        self.check_candidate_data(operation)?;
         let backup = if skip_backup {
             require(
                 !operation.exists("retained-copy-attempt"),
