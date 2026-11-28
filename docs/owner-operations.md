@@ -1828,7 +1828,12 @@ a title cut to 80 characters, with line breaks, double quotes and anything that
 looks like a secret taken out. It is one line of at most 600 characters, worded
 as the condition Claude's loop checks: each item finished and moved to done with
 `reverie board issue move <id> done`. Items that do not fit are counted ("and 3
-more") with `reverie board show --mine` to list them.
+more") with `reverie board show --mine` to list them. Claude's loop starts
+another turn after each turn until its condition is met, and nothing else ends
+it, so the line always closes with a second way to meet it: "Or else you are
+blocked, or an item needs the owner, and you said so in the office room
+(reverie agent chat say --room reverie)." An agent that cannot go on stops and
+says why instead of turning in the loop.
 
 Every 20 seconds the office compares that line with what it set before:
 

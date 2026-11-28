@@ -11,7 +11,9 @@
  *
  * Claude Code's goal loop (code.claude.com/docs/en/goal): `/goal <condition>` sets a goal and starts a turn at once;
  * typed while a goal is set, it replaces that goal. `/goal clear` removes it (`Goal cleared: …` or `No goal set`).
- * The loop ends by itself when its condition is met or cannot be met, and `/clear` also removes it.
+ * The loop ends by itself when its condition is met or cannot be met, and `/clear` also removes it. Nothing else ends it,
+ * so every goal the office sets also counts as met once the agent is blocked, or an item needs the owner, and it said so
+ * in the office room (GOAL_STOP_CLAUSE).
  *
  * Tests: `test/assignment-goal-policy.test.ts`.
  *
@@ -30,6 +32,12 @@ export const GOAL_TITLE_MAX = 80;
 export const GOAL_LIST_COMMAND = 'reverie board show --mine';
 /** How an agent closes an item: the goal's condition names it, so the loop knows what "met" is. */
 export const GOAL_CLOSE_COMMAND = 'reverie board issue move <id> done';
+/**
+ * The goal's other way to be met, so the loop it starts can end without every item finished: the agent is blocked, or an
+ * item needs the owner, and it said so in the office room (the owner's room named `reverie`). Always the end of the line.
+ */
+export const GOAL_STOP_CLAUSE =
+  ' Or else you are blocked, or an item needs the owner, and you said so in the office room (reverie agent chat say --room reverie).';
 /** The rules room, found by name, never by id. */
 export const RULES_ROOM_NAME = 'rules';
 /** The agents' own command to read a room; more than this many messages needs `--limit`. */
@@ -70,7 +78,7 @@ export interface AssignmentGoal {
 
 /**
  * The goal for an employee's open items, or null when there are none. Items are added in order while the line stays
- * within GOAL_TEXT_MAX; the rest are counted, with the command that lists them.
+ * within GOAL_TEXT_MAX; the rest are counted, with the command that lists them. GOAL_STOP_CLAUSE always ends it.
  */
 export function assignmentGoalText(open: readonly Issue[]): AssignmentGoal | null {
   if (open.length === 0) return null;
@@ -81,13 +89,15 @@ export function assignmentGoalText(open: readonly Issue[]): AssignmentGoal | nul
     const more = rest > 0 ? `; and ${rest} more (${GOAL_LIST_COMMAND})` : '';
     return `${head} ${items.map(goalItem).join('; ')}${more}.`;
   };
+  const budget = GOAL_TEXT_MAX - GOAL_STOP_CLAUSE.length;
   for (const issue of open) {
-    if (named.length > 0 && line(named.length + 1, [...named, issue]).length > GOAL_TEXT_MAX) break;
+    if (named.length > 0 && line(named.length + 1, [...named, issue]).length > budget) break;
     named.push(issue);
   }
   let text = line(named.length, named);
   // One item whose title alone is too long still fits: the line is cut, never dropped.
-  if (text.length > GOAL_TEXT_MAX) text = text.slice(0, GOAL_TEXT_MAX - 1) + '…';
+  if (text.length > budget) text = text.slice(0, budget - 1) + '…';
+  text += GOAL_STOP_CLAUSE;
   return { text, items: named.map((issue) => issue.id), total: open.length };
 }
 

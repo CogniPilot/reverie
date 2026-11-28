@@ -13,6 +13,7 @@ import {
   type GoalSession,
 } from '../src/assignment-goal-service.js';
 import { AssignmentGoalStore } from '../src/assignment-goal-store.js';
+import { GOAL_STOP_CLAUSE } from '../src/assignment-goal-policy.js';
 import type { Issue } from '../src/board-types.js';
 import type { ChatRoom } from '../src/chatroom-store.js';
 import type { ModelEmployee } from '../src/employee-model-service.js';
@@ -95,7 +96,9 @@ function harness(
 const typed = (session: FakeSession) => session.writes.map((write) => write.data);
 const GOAL_1 =
   '/goal Each of your open Reverie Board assignments is finished and moved to done (reverie board issue move <id> done): ' +
-  'i-1 "Task i-1" (doing).\r';
+  'i-1 "Task i-1" (doing).' +
+  GOAL_STOP_CLAUSE +
+  '\r';
 
 describe('setting the goal of an employee with open assignments', () => {
   it('types /goal into an idle empty composer through the gated write, records it and audits it', async () => {

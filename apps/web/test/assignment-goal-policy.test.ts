@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  GOAL_STOP_CLAUSE,
   GOAL_TEXT_MAX,
   assignmentGoalText,
   openAssignments,
@@ -39,7 +40,8 @@ describe('the goal line', () => {
     expect(goal.items).toEqual(['i-doing', 'i-due', 'i-old', 'i-new']);
     expect(goal.text).toBe(
       'Each of your open Reverie Board assignments is finished and moved to done (reverie board issue move <id> done): ' +
-        'i-doing "Task i-doing" (doing); i-due "Task i-due"; i-old "Task i-old"; i-new "Task i-new".'
+        'i-doing "Task i-doing" (doing); i-due "Task i-due"; i-old "Task i-old"; i-new "Task i-new".' +
+        GOAL_STOP_CLAUSE
     );
   });
 
@@ -57,7 +59,18 @@ describe('the goal line', () => {
     expect(goal.text).not.toContain('"the"');
     expect(goal.total).toBe(30);
     expect(goal.items.length).toBeLessThan(30);
-    expect(goal.text).toMatch(new RegExp(`; and ${30 - goal.items.length} more \\(reverie board show --mine\\)\\.$`));
+    expect(goal.text.endsWith(GOAL_STOP_CLAUSE)).toBe(true);
+    expect(goal.text.slice(0, -GOAL_STOP_CLAUSE.length)).toMatch(
+      new RegExp(`; and ${30 - goal.items.length} more \\(reverie board show --mine\\)\\.$`)
+    );
+  });
+
+  it('always ends with the way to stop when blocked, even when one title alone is too long', () => {
+    const goal = assignmentGoalText([issue('i-long', { title: 'y '.repeat(400) })])!;
+    expect(goal.text.length).toBeLessThanOrEqual(GOAL_TEXT_MAX);
+    expect(goal.text.endsWith(GOAL_STOP_CLAUSE)).toBe(true);
+    expect(GOAL_STOP_CLAUSE).toContain('blocked');
+    expect(GOAL_STOP_CLAUSE).toContain('needs the owner');
   });
 
   it('is nothing when nothing is open', () => {
