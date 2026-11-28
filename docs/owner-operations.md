@@ -1608,9 +1608,9 @@ the agent parked on its sign-in screen; work left running in the background
 is given thirty minutes; a pane the office cannot read is waited for. The
 turn is read again immediately before the move is asked for. The move is a
 forced move because the agent of an unusable plan cannot approve its own
-switch; the office composes its handoff. At most one automatic move per
-employee per hour; a request the move service refused is asked again after ten
-minutes.
+switch; the office composes its handoff. At most one move per employee per
+hour, whoever asked for it (the plan fallback itself or an escalation
+agent); a request the move service refused is asked again after ten minutes.
 
 **Back to their own plan.** The office records the employee's own plan before
 it asks for the first move (`plan-fallback.json`, kept across restarts with

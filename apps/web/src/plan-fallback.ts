@@ -250,8 +250,8 @@ export class PlanFallback {
   /**
    * Request one plan move, applying every check this office makes before the move service's own: the employee is
    * registered once, in the office, in a laptop, not between bindings, with no move open and no other step of theirs
-   * running, and between turns (`fallbackTurnGate`, read again just before the move starts); no other move requested
-   * here is in flight; the target is signed in, has room and is never billed per use (`targetRefusal`); `away` only
+   * running, no move requested here of this employee within `employeeSpacingMs`, and between turns
+   * (`fallbackTurnGate`, read again just before the move starts); no other move requested here is in flight; the target is signed in, has room and is never billed per use (`targetRefusal`); `away` only
    * off a plan that cannot be used, `back` only to the employee's own plan. The move is then `PlanMoves.begin` with
    * the actor's executor, as the owner's forced move: the agent of a plan that cannot be used cannot approve its own
    * switch, so the move does not ask it to. Rejects with a `PlanMoveError` and changes nothing when a check fails.
@@ -304,6 +304,12 @@ export class PlanFallback {
       refuse('That is not the plan the office moved the employee off');
     const busy = this.ports.busy(employee);
     if (busy) refuse(`Another step for the employee is running: ${busy}`);
+    // Every move requested here counts, whoever asked for it and of whatever kind.
+    const last = this.#state.lastMoveAt[employee.id];
+    if (last !== undefined && now - last < this.policy.employeeSpacingMs)
+      refuse(
+        `The office moves one employee at most once an hour; the next move may be asked for at ${iso(last + this.policy.employeeSpacingMs)}`
+      );
     const gate = this.#gate(employee, now);
     if (!gate.ok) refuse(`Not between turns: ${gate.waitingFor}`);
   }
@@ -895,6 +901,8 @@ function raise(
   const strikes = mark?.clearedAt !== undefined && now - mark.clearedAt < STRIKE_WINDOW_MS ? mark.strikes + 1 : 0;
   return { kind: found.kind, reason: found.reason, since: now, lastAt: now, strikes };
 }
+
+const iso = (at: number) => new Date(at).toISOString();
 
 /** The type of a failure and its message when it is the move service's own sentence. Never a path. */
 function describe(error: unknown): string {

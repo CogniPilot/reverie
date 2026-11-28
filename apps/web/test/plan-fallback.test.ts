@@ -449,6 +449,31 @@ describe('plan fallback: requestPlanMove for an appointed caller', () => {
   });
 });
 
+describe('plan fallback: one move per employee an hour, whoever asks', () => {
+  it('refuses an appointed caller’s second move of the same employee within the hour', async () => {
+    const w = world([employee('ada', 'max-a'), employee('cy', 'max-a')], [reading('max-a'), reading('max-b')]);
+    const fallback = new PlanFallback(ports(w));
+    const actor = ports(w).supervisor;
+    await fallback.requestPlanMove({ employeeId: 'ada', toAccount: 'max-b', reason: 'a better plan' }, actor);
+    finish(w);
+    await look(w, fallback, 10);
+    expect(fallback.inFlight()).toBeUndefined();
+    await expect(
+      fallback.requestPlanMove({ employeeId: 'ada', toAccount: 'max-a', reason: 'back again' }, actor)
+    ).rejects.toThrow(/at most once an hour/);
+    // Another employee is not held by it.
+    await fallback.requestPlanMove({ employeeId: 'cy', toAccount: 'max-b', reason: 'a better plan' }, actor);
+    finish(w);
+    await look(w, fallback, 51);
+    await fallback.requestPlanMove({ employeeId: 'ada', toAccount: 'max-a', reason: 'back again' }, actor);
+    expect(w.begun.map((row) => [row.input.employeeId, row.input.toAccount])).toEqual([
+      ['ada', 'max-b'],
+      ['cy', 'max-b'],
+      ['ada', 'max-a'],
+    ]);
+  });
+});
+
 describe('plan fallback: what it keeps and reads', () => {
   it('keeps its state in a private file, and reads a broken one as nothing remembered', async () => {
     const { mkdtemp, rm, writeFile, stat } = await import('node:fs/promises');
