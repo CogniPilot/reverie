@@ -6,7 +6,7 @@
 //! office sends `start`, `stop` and `status` over a control socket in the private runtime
 //! directory. `stop` is refused while any request is open at the front. A server that exits on
 //! its own is restarted with backoff while anyone still wants it, and never ends the container.
-mod backoff;
+pub(crate) mod backoff;
 mod control;
 mod front;
 mod supervisor;

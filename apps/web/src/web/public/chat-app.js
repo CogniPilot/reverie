@@ -1518,7 +1518,8 @@ function caDiskBytes(value) {
 /**
  * The numbers for the CPU / memory / GPU / disk readout from GET /api/system/stats and GET /api/system/gpu: a list of
  * { key, label, value (a percentage), title, level } where level is ok, warn (>= 70) or high (>= 90). The GPU is
- * left out when the host publishes no fresh reading.
+ * left out when the office runs no GPU telemetry. When it does and has no fresh reading, the GPU is shown with the
+ * text `off`, level `off` and the reason the server gives in its title.
  */
 /** GPU readings kept for the history graph: one per 5 s poll, an hour at most. */
 const CA_GPU_HISTORY_MAX = 720;
@@ -1607,6 +1608,10 @@ function caStatsView(stats) {
     const vram =
       Number(s.gpu.memoryTotalMb) > 0 ? `, memory ${gb(s.gpu.memoryUsedMb)} of ${gb(s.gpu.memoryTotalMb)}` : '';
     out.push({ key: 'gpu', label: 'GPU', value: gpu, title: `GPU ${gpu}%${vram}`, level: level(gpu) });
+  } else if (s.gpu && s.gpu.available !== true && typeof s.gpu.reason === 'string' && s.gpu.reason.trim()) {
+    // The office runs GPU telemetry and has no reading: the GPU is shown as unavailable, with why.
+    const reason = s.gpu.reason.trim().slice(0, 300);
+    out.push({ key: 'gpu', label: 'GPU', value: 0, text: 'off', title: `GPU unavailable: ${reason}`, level: 'off' });
   }
   const filesystems =
     s.disks?.available === true && Array.isArray(s.disks.filesystems)
@@ -2050,7 +2055,7 @@ class ReverieChatApp {
         bar.style.setProperty('--v', `${item.value}%`);
         chip.append(
           this.el('span', 'ca-stat-label', item.label),
-          this.el('span', 'ca-stat-value', `${item.value}%`),
+          this.el('span', 'ca-stat-value', item.text ?? `${item.value}%`),
           bar
         );
         box.append(chip);

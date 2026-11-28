@@ -1,4 +1,5 @@
 use crate::config::Result;
+use crate::parts::{Outcome, Reporter, stopping};
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use reverie_core::private_access::{ENABLED, HOSTNAME, WEB_PORT};
@@ -12,17 +13,11 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::process::{Child, Command};
-use tokio::sync::oneshot;
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
 use tokio::time::{sleep, timeout};
 
 const BINARIES: &str = "/usr/local/libexec/reverie-tailscale";
 const OWNER_REPLY_LIMIT: u64 = 8 * 1024;
-
-pub(crate) struct Access {
-    shutdown: oneshot::Sender<()>,
-    task: JoinHandle<()>,
-}
 
 struct Settings {
     data: PathBuf,
@@ -70,25 +65,29 @@ impl Settings {
     }
 }
 
-pub(crate) fn start(directory: &Path) -> Option<Access> {
-    if std::env::var(ENABLED.key).as_deref() != Ok("1") {
-        return None;
-    }
-    let (shutdown, stopping) = oneshot::channel();
-    let directory = directory.to_path_buf();
-    let task = tokio::spawn(async move {
-        if let Err(error) = run(&directory, stopping).await {
-            eprintln!("[Tailscale] Private access failed: {error}");
-        }
-    });
-    Some(Access { shutdown, task })
+/// Private access is switched on for this container.
+pub(crate) fn enabled() -> bool {
+    std::env::var(ENABLED.key).as_deref() == Ok("1")
 }
 
-pub(crate) async fn stop(access: Option<Access>) {
-    if let Some(access) = access {
-        let _ = access.shutdown.send(());
-        let _ = access.task.await;
+/// One attempt of private access, as a supervised part. Any end that is not the container's stop
+/// is a failure: `tailscale serve` runs for as long as it serves.
+pub(crate) async fn attempt(
+    directory: PathBuf,
+    reporter: Reporter,
+    stop: watch::Receiver<bool>,
+) -> Outcome {
+    let result = run(&directory, &reporter, stop.clone()).await;
+    if *stop.borrow() {
+        return Outcome::Stopped;
     }
+    Outcome::Failed(match result {
+        Ok(()) => "ended".into(),
+        Err(error) => {
+            eprintln!("[Tailscale] Private access failed: {error}");
+            error.to_string()
+        }
+    })
 }
 
 fn owner_is_ready(reply: &[u8]) -> bool {
@@ -214,11 +213,11 @@ async fn wait_for_owner(port: u16) {
     }
 }
 
-async fn run(directory: &Path, mut stopping: oneshot::Receiver<()>) -> Result<()> {
+async fn run(directory: &Path, reporter: &Reporter, mut stop: watch::Receiver<bool>) -> Result<()> {
     let settings = Settings::from_env()?;
     tokio::select! {
         () = wait_for_owner(settings.port) => {}
-        _ = &mut stopping => return Ok(()),
+        () = stopping(&mut stop) => return Ok(()),
     }
     let state = settings.state(directory)?;
     let socket = directory.join("tailscaled.sock");
@@ -232,11 +231,12 @@ async fn run(directory: &Path, mut stopping: oneshot::Receiver<()>) -> Result<()
         .stdout(Stdio::null())
         .kill_on_drop(true)
         .spawn()?;
+    reporter.running();
     let executable = Path::new(BINARIES).join("tailscale");
     let result = tokio::select! {
         result = serve(&executable, &socket, &settings) => result,
         result = daemon.wait() => Err(format!("tailscaled exited with {}", result?).into()),
-        _ = stopping => Ok(()),
+        () = stopping(&mut stop) => Ok(()),
     };
     stop_daemon(&mut daemon).await;
     result

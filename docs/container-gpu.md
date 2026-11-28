@@ -72,11 +72,31 @@ connection waits, after 5 seconds, doubling up to 5 minutes; a server that has
 answered for 10 minutes, or one the office stopped, starts again from 5 seconds.
 Its exit never ends the container. `REVERIE_LOCAL_MODEL_SOCKET` can retain an
 existing shared model socket location for isolated employee containers during
-migration. A failed relay, telemetry, or website process settles its siblings
-and exits; Docker applies the declared restart policy. An explicit Docker stop
-remains stopped. Telemetry reads
-the passed GPU directly and is consumed from a private container runtime file.
-It needs neither `/host-published` nor a host publisher.
+migration.
+
+Only the website's exit ends the container, with the website's own exit status,
+and Docker then applies the declared restart policy. An explicit Docker stop
+remains stopped. The model server, the loopback model relay, GPU telemetry and
+private access (Tailscale) are optional parts: none of them can end the
+container or the website. A part that exits, cannot be started, or (for GPU
+telemetry) writes nothing for 90 seconds is started again after 5 seconds,
+doubling up to 5 minutes, and from 5 seconds again once it has run for 10
+minutes. It is tried again for as long as the container runs. A GPU that fails,
+is removed or loses its driver therefore makes the local model and the GPU
+readout unavailable and nothing else. `REVERIE_GPU_TELEMETRY_STALE_SECONDS`
+changes the 90 seconds.
+
+The runtime publishes the state of every optional part in a private file,
+passed to the website as `REVERIE_RUNTIME_STATUS_FILE`: for each of `relay`,
+`telemetry` and `tailscale` its `state` (`starting`, `running` with `since`,
+`failing` with `reason`, `failures`, `since` and `nextTryAt`, or `stopped`).
+Telemetry reads the passed GPU directly and is consumed from a private container
+runtime file. On every pass, every 15 seconds, it writes either the readings or,
+with no GPU listed, `unavailable`: why there is none (`nvidia-smi` missing,
+failing, hanging or answering something that is not a reading). It needs
+neither `/host-published` nor a host publisher. `GET /api/system/gpu` answers
+`available: false` with that `reason`, or the telemetry part's own failure,
+and the status bar shows the GPU as unavailable with it.
 
 ## Existing offices and updates
 

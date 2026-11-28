@@ -15,18 +15,23 @@ pub(super) struct Gpu {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct Snapshot {
+struct Snapshot<'a> {
     updated_at: u128,
     gpus: Vec<Gpu>,
+    /// Why there is no reading. The website shows it instead of the readings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unavailable: Option<&'a str>,
 }
 
-pub(super) fn encode(gpus: Vec<Gpu>) -> io::Result<Vec<u8>> {
+/// A reading, or with no GPUs the reason there is none.
+pub(super) fn encode(gpus: Vec<Gpu>, unavailable: Option<&str>) -> io::Result<Vec<u8>> {
     let snapshot = Snapshot {
         updated_at: SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_millis(),
         gpus,
+        unavailable,
     };
     let mut bytes = serde_json::to_vec(&snapshot)?;
     bytes.push(b'\n');

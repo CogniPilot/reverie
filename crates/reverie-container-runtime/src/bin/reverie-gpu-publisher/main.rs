@@ -37,17 +37,20 @@ struct Args {
     output: PathBuf,
 }
 
+/// Writes a reading, or why there is none, on every pass: the container runtime takes a file that
+/// is not refreshed for a hang of this publisher.
 async fn publish(destination: &Destination) -> io::Result<()> {
     let reading = match find_provider() {
-        Some(provider) => query(&provider)
-            .await
-            .and_then(|data| reading::parse(&data)),
-        None => None,
+        Some(provider) => query(&provider).await.and_then(|data| {
+            reading::parse(&data)
+                .ok_or_else(|| "nvidia-smi answered something that is not a GPU reading".into())
+        }),
+        None => Err("nvidia-smi is not available in this container".into()),
     };
-    match reading {
-        Some(gpus) => destination.write(&reading::encode(gpus)?),
-        None => destination.clear(),
-    }
+    destination.write(&match reading {
+        Ok(gpus) => reading::encode(gpus, None)?,
+        Err(reason) => reading::encode(Vec::new(), Some(&reason))?,
+    })
 }
 
 async fn run(destination: &Destination) -> io::Result<()> {
@@ -96,7 +99,8 @@ fn find_provider() -> Option<PathBuf> {
         .and_then(|path| std::path::absolute(path).ok())
 }
 
-async fn query(program: &Path) -> Option<Vec<u8>> {
+/// The driver's answer, or why there is none.
+async fn query(program: &Path) -> Result<Vec<u8>, String> {
     let mut command = Command::new(program);
     command
         .args(QUERY)
@@ -105,10 +109,15 @@ async fn query(program: &Path) -> Option<Vec<u8>> {
         .stderr(Stdio::null())
         .env("LC_ALL", "C")
         .kill_on_drop(true);
-    let mut child = command.spawn().ok()?;
-    let mut stdout = child.stdout.take()?.take(MAX_READING + 1);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("nvidia-smi could not be started: {error}"))?;
+    let Some(stdout) = child.stdout.take() else {
+        return Err("nvidia-smi gave no output".into());
+    };
+    let mut stdout = stdout.take(MAX_READING + 1);
     let mut bytes = Vec::new();
-    if let Ok(Ok(status)) = time::timeout(QUERY_TIMEOUT, async {
+    let reason = match time::timeout(QUERY_TIMEOUT, async {
         stdout.read_to_end(&mut bytes).await?;
         if bytes.len() as u64 > MAX_READING {
             return Err(io::ErrorKind::InvalidData.into());
@@ -116,14 +125,22 @@ async fn query(program: &Path) -> Option<Vec<u8>> {
         child.wait().await
     })
     .await
-        && status.success()
     {
-        return Some(bytes);
-    }
+        Ok(Ok(status)) if status.success() => return Ok(bytes),
+        Ok(Ok(status)) => format!("nvidia-smi failed ({status})"),
+        Ok(Err(error)) if error.kind() == io::ErrorKind::InvalidData => {
+            format!("nvidia-smi answered more than {MAX_READING} bytes")
+        }
+        Ok(Err(error)) => format!("nvidia-smi could not be read: {error}"),
+        Err(_) => format!(
+            "nvidia-smi did not answer within {}s",
+            QUERY_TIMEOUT.as_secs()
+        ),
+    };
     drop(stdout);
     let _ = child.start_kill();
     let _ = time::timeout(Duration::from_secs(1), child.wait()).await;
-    None
+    Err(reason)
 }
 
 #[tokio::main(flavor = "current_thread")]

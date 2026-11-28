@@ -72,21 +72,6 @@ impl Destination {
         temporary.owned = false;
         directory.sync_all()
     }
-
-    pub(super) fn clear(&self) -> io::Result<()> {
-        match self.directory(false) {
-            Ok(directory) => match unlinkat(
-                &directory,
-                self.leaf.as_os_str(),
-                UnlinkatFlags::NoRemoveDir,
-            ) {
-                Ok(()) | Err(Errno::ENOENT) => Ok(()),
-                Err(error) => Err(error.into()),
-            },
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
-    }
 }
 
 fn child_directory(parent: &File, part: &OsStr, create: bool) -> io::Result<File> {

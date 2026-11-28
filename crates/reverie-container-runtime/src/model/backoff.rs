@@ -2,31 +2,31 @@
 use std::time::Duration;
 
 /// The wait after the first failure. Each further failure doubles it.
-pub(super) const FIRST: Duration = Duration::from_secs(5);
+pub(crate) const FIRST: Duration = Duration::from_secs(5);
 /// The longest wait between two starts.
-pub(super) const LONGEST: Duration = Duration::from_secs(5 * 60);
+pub(crate) const LONGEST: Duration = Duration::from_secs(5 * 60);
 /// A server that has answered for this long has recovered: the next failure waits [`FIRST`] again.
-pub(super) const STABLE: Duration = Duration::from_secs(10 * 60);
+pub(crate) const STABLE: Duration = Duration::from_secs(10 * 60);
 
 #[derive(Default)]
-pub(super) struct Backoff {
+pub(crate) struct Backoff {
     failures: u32,
 }
 
 impl Backoff {
     /// The wait before the next start, counting one more failure.
-    pub(super) fn next(&mut self) -> Duration {
+    pub(crate) fn next(&mut self) -> Duration {
         let factor = 1_u32.checked_shl(self.failures).unwrap_or(u32::MAX);
         self.failures = self.failures.saturating_add(1);
         FIRST.saturating_mul(factor).min(LONGEST)
     }
 
-    pub(super) fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.failures = 0;
     }
 
     /// Failures since the server last recovered or was stopped on request.
-    pub(super) fn failures(&self) -> u32 {
+    pub(crate) fn failures(&self) -> u32 {
         self.failures
     }
 }
