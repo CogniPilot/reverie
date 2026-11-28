@@ -1271,6 +1271,28 @@ further such wake in a row. The room shows the seat waiting with the reason
 `provider_error`. A turn started any other way, such as a `/model`, a
 `/compact` or the owner's own input, ends the series at once.
 
+## A browser in a reconnect loop
+
+A page retries its event stream with a jittered backoff (about 200 ms, then
+doubling up to 30 s, each wait drawn between half and all of its nominal
+value) and starts the backoff over only after a stream has stayed open for
+30 s. A reconnect reads the page's state at most four requests at a time and
+aborts the reads of an older reconnect. A failed live-subscription update
+replaces the stream on the same backoff. The terminal socket backs off the
+same way, and a socket the server refused (close code 4003) is not retried.
+While the conversation view is shown, the terminal's socket and output stream
+are let go and come back when the terminal is shown. The room list and the
+approvals keep their last good data on a failed read, say since when and why,
+offer Retry, and are read again when the stream is back.
+
+`GET /api/system/stats` carries `clientChurn` for the verified owner only
+(read-only): over the last ten minutes, each page's stream opens and
+reconnects by its stream id and peer address, and each peer's requests whose
+connection closed before the answer was written, with the route patterns
+left most often. A page in a reconnect loop shows there as many reconnects
+and abandoned requests. The counts are held in memory and start empty after
+an office restart.
+
 ## Employee disk budget
 
 Every employee has a fixed disk budget of 20 GiB for their case folder, the
