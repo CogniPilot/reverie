@@ -20,8 +20,8 @@ mod test_namespace;
 pub use adoption::{ClaimAdoptionPreview, DeploymentPreviewMode};
 pub use live_accounts::{LiveAccountDispositionPreview, LiveAccountWriterPreview};
 pub use model::{
-    DeploymentPreview, DeploymentProfile, DeploymentStatus, ReadinessFailure,
-    StoppedBackupEstimate, StoppedBackupPreview,
+    DeploymentPreview, DeploymentProfile, DeploymentStatus, ModelContainerPreview,
+    ReadinessFailure, StoppedBackupEstimate, StoppedBackupPreview,
 };
 pub use rollout::{
     InitialWebsiteRolloutClosed, InitialWebsiteRolloutError, InitialWebsiteRolloutFailure,

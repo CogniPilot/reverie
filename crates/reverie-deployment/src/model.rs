@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 mod image_profile;
+pub(crate) mod model_container;
 mod profile;
+pub use model_container::ModelContainerPreview;
 pub use profile::DeploymentProfile;
 #[cfg(test)]
 mod tests;
@@ -28,6 +30,10 @@ pub struct DeploymentPreview {
     pub preserved_networks: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_accounts: Option<crate::live_accounts::LiveAccountDispositionPreview>,
+    /// The model container that holds the office's GPU, where it has one. Absent for an
+    /// office that requests its GPU itself or has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_container: Option<ModelContainerPreview>,
     /// What a verified update copies while the office is stopped. Absent
     /// for a plan that copies while the office runs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -276,6 +282,9 @@ pub(super) fn create_body_selection(
         }
     }
     merged.insert("REVERIE_NATIVE_FRONT".into(), "1".into());
+    if let Some(device) = model_container::office_gpu(source)? {
+        merged.insert(model_container::GPU_ENV.into(), device);
+    }
     let refreshed = previous
         .iter()
         .filter(|(key, value)| next.get(*key) != Some(value))

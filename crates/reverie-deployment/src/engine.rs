@@ -225,6 +225,35 @@ impl Engine {
         )?;
         Ok((!value.is_null()).then_some(value))
     }
+    /// The container the Engine names exactly so, or `None` after its authenticated 404. A
+    /// container whose name differs (the Engine also resolves ID prefixes) is refused.
+    pub(super) fn named_or_absent(&self, name: &str) -> Result<Option<Value>> {
+        require(
+            !name.is_empty()
+                && name.len() <= 128
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                && name.as_bytes()[0].is_ascii_alphanumeric(),
+            "DEPLOYMENT_CONTAINER_NAME_INVALID",
+        )?;
+        let value = self.request_with_policy(
+            "GET",
+            &format!("/containers/{name}/json"),
+            None,
+            Duration::from_secs(75),
+            0,
+            ReplyPolicy::ContainerOrAbsent,
+        )?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        require(
+            value["Name"] == format!("/{name}"),
+            "DEPLOYMENT_ENGINE_METADATA_INVALID",
+        )?;
+        Ok(Some(value))
+    }
     /// Only an authenticated complete HTTP404 from this exact immutable CID.
     /// No error text, empty inventory or transport failure implies absence.
     pub(super) fn require_absent_container(&self, id: &str) -> Result<()> {
