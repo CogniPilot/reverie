@@ -249,9 +249,10 @@ impl Supervisor {
         let _ = request.reply.send(self.status(accepted));
     }
 
-    /// A `stop` while a request is open is refused: the office asks again later.
+    /// A `stop` while a request is open is refused: the office asks again later. A running server
+    /// is closed to new connections before the requests are counted (`Shared::close`).
     async fn stop_requested(&mut self) -> bool {
-        if self.shared.open() > 0 {
+        if self.shared.open() > 0 || (self.child.is_some() && !self.shared.close(self.phase())) {
             return false;
         }
         self.office_wants = false;
