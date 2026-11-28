@@ -2043,6 +2043,11 @@ export class WebServer extends EventEmitter {
       company: owner => this.companyService.view(owner),
       journal: openJournal,
       visibleMessage: (sessionId, roomId, messageId) => this.chatroomService.agentVisibleMessage(sessionId, roomId, messageId),
+      // A CLI without office hooks reads its memory brief at each session start: the only sign of its new context.
+      sessionStarted: (sessionId) => {
+        const session = this.sessions.get(sessionId);
+        if (session && getCli(session.mode)?.capabilities.hooks !== 'always') session.noteContextReset('session-start');
+      },
     });
     registerMemoryScopeRoutes(this.app, ctx, {
       agentSession: currentAgentSession,

@@ -24,6 +24,11 @@ export interface EmployeeJournalRouteDeps {
   journal: () => EmployeeJournalStore;
   /** The exact message as this live member session can read it now; throws when it cannot. */
   visibleMessage: (sessionId: string, roomId: string, messageId: string) => ChatMessage;
+  /**
+   * The employee's session read its memory brief, which its harness does at every session start (the SessionStart
+   * hook). For a CLI without office hooks this is the only sign the office gets of a new context. Must not throw.
+   */
+  sessionStarted?: (sessionId: string) => void;
 }
 
 const SOURCE_TEXT_BYTES = 4096;
@@ -150,6 +155,7 @@ export function registerEmployeeJournalRoutes(
       parse(z.object({}).strict(), request.query);
       const self = current(request);
       const brief = deps.journal().brief(self.owner, self.employee.id);
+      deps.sessionStarted?.(self.sessionId);
       return {
         success: true,
         data: {
