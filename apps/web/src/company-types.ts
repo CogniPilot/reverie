@@ -363,6 +363,22 @@ export const CompanySettingsSchema = z.object({
    * supervisorAutoRepair. Absent means on.
    */
   supervisorPlanFallback: z.boolean().optional(),
+  /**
+   * The owner's standing grant for an employee whose plan reached its usage limit (five-hour or weekly) with the
+   * reset more than half an hour away: the office supervisor moves them, between turns and through the same plan move,
+   * to a plan that has room, is signed in and is never billed per use, and back to their own plan once it has room
+   * again (plan-fallback.ts). It never answers the limit menu, never chooses usage credits and never signs a plan in.
+   * Also needs supervisorPlanFallback, supervisorEnabled and supervisorAutoRepair. Absent means on.
+   */
+  supervisorPlanLimitMove: z.boolean().optional(),
+  /**
+   * The owner's standing grant ahead of a limit: when a plan's usage, at its current rate, reaches 100 % more than half
+   * an hour before its reset, the office supervisor moves just enough of its employees, one at a time and between
+   * turns, to plans of the same provider that keep room with them (the conversation continues), and back once their
+   * own plan has room for them again. A plan someone else chose for an employee within a week is left alone. Also
+   * needs supervisorPlanFallback, supervisorEnabled and supervisorAutoRepair. Absent means on.
+   */
+  supervisorPlanRebalance: z.boolean().optional(),
   crashWakeEmployeeId: z.string().min(1).optional(),
   timeZone: z
     .string()

@@ -268,3 +268,49 @@ describe('what the owner and the employee are told', () => {
     for (const text of [same, other, back]) expect(text).not.toMatch(/[\r\n]/);
   });
 });
+
+describe('chooseFallbackTarget: a plan with no usage reading is the last resort', () => {
+  const choose = (plans: FallbackPlan[], lastResort: boolean, failed?: Map<string, number>) =>
+    chooseFallbackTarget({
+      currentAccountId: 'own',
+      currentProvider: 'anthropic',
+      plans,
+      failed,
+      now: NOW,
+      lastResort,
+    });
+
+  it('takes an unread plan only for an employee who cannot work where they are, and only when none with a reading qualifies', () => {
+    const unread = plan('unread', { fiveHour: null, weekly: null });
+    expect(choose([plan('own'), unread], false).target).toBeUndefined();
+    const choice = choose([plan('own'), unread, plan('full', { weekly: 95 })], true);
+    expect(choice).toMatchObject({ target: { id: 'unread' }, tier: 'same-provider', lastResort: true });
+    // The reasons stay those of the strict rule, so the owner reads why the unread plan was a last resort.
+    expect(choice.passed.map((row) => row.id)).toEqual(['unread', 'full']);
+  });
+
+  it('prefers any plan with a reading, of another provider too, over an unread one', () => {
+    const choice = choose(
+      [plan('unread', { fiveHour: null, weekly: null }), plan('codex', { provider: 'openai', occupants: 3 })],
+      true
+    );
+    expect(choice.target?.id).toBe('codex');
+    expect(choice.lastResort).toBeUndefined();
+  });
+
+  it('keeps every other rule for an unread plan: signed in, never billed per use, no extra usage, no recent failure', () => {
+    const unread = { fiveHour: null, weekly: null };
+    expect(
+      choose(
+        [
+          plan('out', { ...unread, signedIn: false }),
+          plan('metered', { ...unread, payPerUse: true }),
+          plan('extra', { ...unread, extraUsageAt: NOW - MIN }),
+          plan('failed', unread),
+        ],
+        true,
+        new Map([['failed', NOW - MIN]])
+      ).target
+    ).toBeUndefined();
+  });
+});

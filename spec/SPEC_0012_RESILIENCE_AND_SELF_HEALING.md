@@ -74,6 +74,21 @@ container that holds the GPU so that the office starts without it:
 [the model container](../docs/container-gpu.md#the-model-container). Operating
 detail: [owner operations](../docs/owner-operations.md).
 
+A plan at its usage limit and a plan on course to it: the office reads a
+five-hour window a fresh reading does not name as empty and takes a plan with
+no reading as the last resort (`apps/web/test/plan-fallback-policy.test.ts`,
+`apps/web/test/plan-fallback.test.ts`); it moves everyone off a plan at its
+limit with the reset more than half an hour away, between turns and without
+answering the limit menu, tells the office room and the coordinating agents
+once, escalates an employee it cannot move and tells the owner only when no
+plan can take them (`apps/web/test/plan-limit-policy.test.ts`,
+`apps/web/test/plan-fallback.test.ts`); and it projects each plan's windows to
+their resets and spreads just enough employees, in advance, to plans of the
+same provider that keep room with them (`apps/web/test/plan-forecast.test.ts`,
+`apps/web/test/plan-fallback.test.ts`). Detail:
+[an employee whose plan reached its usage limit](../docs/owner-operations.md#an-employee-whose-plan-reached-its-usage-limit)
+and [ahead of a plan's limit](../docs/owner-operations.md#ahead-of-a-plans-limit).
+
 A GPU that cannot be attached no longer keeps the office from starting once its
 next update has moved the GPU to the model container, and a local model that
 cannot be set up no longer ends the office container. Gaps remain where an

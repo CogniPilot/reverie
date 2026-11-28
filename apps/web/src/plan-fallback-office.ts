@@ -11,7 +11,7 @@ import type { CompanySettings } from './company-types.js';
 import { getCli } from './config/cli-registry/registry.js';
 import { readParkedScreen, readTerminalTurn, type SupervisedScreenTerminal } from './employee-supervisor-policy.js';
 import type { PlanAccount, PlanRow } from './plan-accounts.js';
-import type { FallbackEmployee, FallbackPlanReading, PlanFallbackPorts } from './plan-fallback.js';
+import type { FallbackEmployee, FallbackPlanReading, PlanFallbackPorts, PlanMoveGrant } from './plan-fallback.js';
 import type { PlanFallbackState } from './plan-fallback-store.js';
 import type { PlanMoveExecutor, PlanMoves } from './plan-move.js';
 import { planMoveHarness } from './plan-move-launch.js';
@@ -45,6 +45,10 @@ export interface OfficePlanFallbackDeps {
   supervisorExecutor(owner: string | undefined, current: () => boolean): PlanMoveExecutor;
   busy(employeeId: string): string | undefined;
   post(owner: string | undefined, text: string): void;
+  /** The same line delivered to the agents who coordinate the owner's rooms. */
+  tellCoordinators?(owner: string | undefined, text: string): void;
+  /** The session coordinates one of its owner's open rooms. */
+  coordinates?(sessionId: string): boolean;
   audit: PlanFallbackPorts['audit'];
   load(): PlanFallbackState;
   save(state: PlanFallbackState): Promise<void>;
@@ -63,17 +67,48 @@ export function planFallbackGranted(
   );
 }
 
-/** Usage numbers count only from a reading that is not stale: a saved sample says nothing of the room left now. */
+/**
+ * The owner's standing grant for one kind of the office's own moves: `unusable`, the plan fallback above; `limit`,
+ * that and `supervisorPlanLimitMove`; `rebalance`, that and `supervisorPlanRebalance`. All are on when absent.
+ */
+export function planMoveGranted(
+  settings: Pick<
+    CompanySettings,
+    | 'supervisorEnabled'
+    | 'supervisorAutoRepair'
+    | 'supervisorPlanFallback'
+    | 'supervisorPlanLimitMove'
+    | 'supervisorPlanRebalance'
+  >,
+  grant: PlanMoveGrant = 'unusable'
+): boolean {
+  if (!planFallbackGranted(settings)) return false;
+  if (grant === 'limit') return settings.supervisorPlanLimitMove !== false;
+  if (grant === 'rebalance') return settings.supervisorPlanRebalance !== false;
+  return true;
+}
+
+/**
+ * Usage numbers count only from a reading that is not stale: a saved sample says nothing of the room left now. A
+ * fresh reading that gives the week but no five-hour window has no five-hour window open, and nothing is used in a
+ * window that is not open: Claude's usage read names the five-hour window only once a request has opened one (it has
+ * no reset time before that), and Codex's names only the windows a plan has. Such a plan has the whole five-hour
+ * window as room, not an unknown one.
+ */
 export function fallbackPlanReading(row: PlanRow): FallbackPlanReading {
   const fresh = row.usageSource === 'provider' || (row.usageSource === 'statusline' && !row.usageStale);
+  const weekly = fresh ? row.pace.weekly : null;
   return {
     id: row.id,
     label: row.label,
     provider: row.provider,
     signedIn: row.signedIn,
     signedOut: row.authState === 'signed-out',
-    fiveHour: fresh ? row.pace.fiveHour : null,
-    weekly: fresh ? row.pace.weekly : null,
+    fiveHour: fresh ? (row.pace.fiveHour ?? (weekly === null ? null : 0)) : null,
+    weekly,
+    fiveHourResetAt: fresh ? (row.pace.fiveHourReset ?? null) : null,
+    weeklyResetAt: fresh ? row.pace.weekReset : null,
+    weeklyPerHour: fresh ? weeklyRate(row.pace) : null,
     // Every plan the office lists is a subscription login (subscription-profiles.ts); an API key or a local model
     // is never a plan. The target rule refuses one billed per use all the same.
     payPerUse: false,
@@ -81,9 +116,21 @@ export function fallbackPlanReading(row: PlanRow): FallbackPlanReading {
   };
 }
 
+/**
+ * The weekly points per hour the Plans page projects with: its recent burn rate, else the average since the week
+ * began (`planPace`), which it gives only as the projection, so the rate is read back from it. Null without either.
+ */
+function weeklyRate(pace: PlanRow['pace']): number | null {
+  if (pace.burnPerHour !== null) return pace.burnPerHour;
+  if (pace.burnBasis !== 'average' || pace.projected === null || pace.weekly === null || !pace.hoursToReset)
+    return null;
+  return Math.max(0, (pace.projected - pace.weekly) / pace.hoursToReset);
+}
+
 export function officePlanFallbackPorts(deps: OfficePlanFallbackDeps): PlanFallbackPorts {
   const now = deps.now ?? Date.now;
-  const granted = (owner: string | undefined) => planFallbackGranted(deps.company.view(owner).settings);
+  const granted = (owner: string | undefined, grant?: PlanMoveGrant) =>
+    planMoveGranted(deps.company.view(owner).settings, grant);
   const fresh = (accountId: string) => {
     const report = deps.signIn?.report(accountId);
     return report && now() - report.checkedAt < SIGN_IN_FRESH_MS ? report : undefined;
@@ -101,6 +148,7 @@ export function officePlanFallbackPorts(deps: OfficePlanFallbackDeps): PlanFallb
         bindingMigration: !!employee.bindingMigration,
         docker: !!employee.dockerBinding,
         ...(profile ? { plan: { id: profile.id, label: profile.label, provider: profile.provider } } : {}),
+        ...(deps.coordinates?.(employee.sessionId) ? { coordinator: true } : {}),
       };
     });
   return {
@@ -134,9 +182,10 @@ export function officePlanFallbackPorts(deps: OfficePlanFallbackDeps): PlanFallb
     busy: (employee) => deps.busy(employee.id),
     supervisor: {
       name: 'office supervisor',
-      executor: (owner) => deps.supervisorExecutor(owner, () => deps.ready() && granted(owner)),
+      executor: (owner, grant) => deps.supervisorExecutor(owner, () => deps.ready() && granted(owner, grant)),
     },
     post: deps.post,
+    ...(deps.tellCoordinators ? { tellCoordinators: deps.tellCoordinators } : {}),
     audit: deps.audit,
     log: deps.log ?? ((line) => console.log(line)),
     load: deps.load,

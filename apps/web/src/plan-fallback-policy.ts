@@ -17,8 +17,8 @@
  *   copy of the sign-in is not this: the sign-in reconciler replaces it, and with no working copy left anywhere the
  *   plan is `signed-out`.
  *
- * A usage limit is never "unusable": it resets by itself, auto-resume and the per-model fallback handle it, and a
- * screen that shows one is read as `limit` whatever else it shows.
+ * A usage limit is never "unusable": it resets by itself, and a screen that shows one is read as `limit` whatever
+ * else it shows. A per-model limit is the model fallback's; a plan at its account-wide limit is plan-limit-policy.ts's.
  *
  * The target of a move is chosen by one fixed rule (`chooseFallbackTarget`), and every move goes through
  * `PlanMoveRequests.requestPlanMove`, which checks it again.
@@ -193,6 +193,11 @@ export interface FallbackPlan {
   /** Percent used of the five-hour and weekly windows, from a reading that is not stale; null when none says. */
   readonly fiveHour: number | null;
   readonly weekly: number | null;
+  /** When each window resets (epoch ms), from the same reading; null or absent when it does not say. */
+  readonly fiveHourResetAt?: number | null;
+  readonly weeklyResetAt?: number | null;
+  /** Weekly points used per hour lately (the Plans page's burn rate, `planPace`); null or absent without one. */
+  readonly weeklyPerHour?: number | null;
   /** Billed per use rather than a subscription. No plan the office lists is, today; the rule refuses one anyway. */
   readonly payPerUse: boolean;
   /** When a screen on this plan last showed extra (paid) usage. */
@@ -211,22 +216,40 @@ export interface FallbackTargetInput {
   readonly failed?: ReadonlyMap<string, number>;
   readonly now: number;
   readonly policy?: PlanFallbackPolicy;
+  /**
+   * The employee cannot work where they are (their plan cannot be used, or it reached its limit): when no plan with
+   * a usage reading qualifies, a plan the office has no recent reading of is chosen as the last resort.
+   */
+  readonly lastResort?: boolean;
+  /** A further reason of the caller's to pass a plan over (it is at its limit by a screen, say), or undefined. */
+  readonly refuse?: (plan: FallbackPlan) => string | undefined;
 }
 
 export interface FallbackTargetChoice {
   readonly target?: FallbackPlan;
   /** `same-provider`: the conversation continues. `other-provider`: a new conversation with the handoff. */
   readonly tier?: 'same-provider' | 'other-provider';
+  /** The target is a plan the office has no recent usage reading of, chosen because no plan with one qualifies. */
+  readonly lastResort?: true;
   /** Why every other plan was not chosen, in words for the owner. */
   readonly passed: readonly { readonly id: string; readonly label: string; readonly why: string }[];
 }
+
+/** The words of a plan passed over because a move of this employee there failed within `failedTargetMs`. */
+export const MOVE_FAILED_RECENTLY = 'a move there failed recently';
+
+/** The words of a plan passed over only because the office has no recent usage reading of it. */
+export const NO_USAGE_READING =
+  'the office has no recent usage reading of it, so it is chosen only when no plan with one qualifies';
 
 /** Why one plan cannot be a target, or undefined when it can. */
 export function targetRefusal(
   plan: FallbackPlan,
   failedAt: number | undefined,
   now: number,
-  policy: PlanFallbackPolicy = PLAN_FALLBACK_POLICY
+  policy: PlanFallbackPolicy = PLAN_FALLBACK_POLICY,
+  /** A plan with no usage reading may be chosen (`FallbackTargetInput.lastResort`); every other rule holds. */
+  unread: 'refuse' | 'allow' = 'refuse'
 ): string | undefined {
   if (plan.payPerUse) return 'it is billed per use';
   if (!plan.harness) return 'the office cannot start an agent on it';
@@ -234,10 +257,11 @@ export function targetRefusal(
   if (!plan.signedIn) return 'it is not signed in';
   if (plan.extraUsageAt !== undefined && now - plan.extraUsageAt < policy.extraUsageMs)
     return 'extra (paid) usage was seen on it';
-  if (plan.fiveHour === null || plan.weekly === null) return 'the office has no recent usage reading of it';
-  if (plan.fiveHour >= policy.roomFiveHour || plan.weekly >= policy.roomWeekly)
+  if (plan.fiveHour === null || plan.weekly === null) {
+    if (unread === 'refuse') return NO_USAGE_READING;
+  } else if (plan.fiveHour >= policy.roomFiveHour || plan.weekly >= policy.roomWeekly)
     return `it is near its limit (five-hour ${Math.round(plan.fiveHour)} %, week ${Math.round(plan.weekly)} %)`;
-  if (failedAt !== undefined && now - failedAt < policy.failedTargetMs) return 'a move there failed recently';
+  if (failedAt !== undefined && now - failedAt < policy.failedTargetMs) return MOVE_FAILED_RECENTLY;
   return undefined;
 }
 
@@ -252,14 +276,23 @@ function spread(a: FallbackPlan, b: FallbackPlan): number {
 /**
  * The fixed rule: a plan of the same provider first, then any other provider the office can start an agent on;
  * signed in, with room, never billed per use or seen spending extra usage; among those, the one with the fewest
- * employees. No target when none qualifies.
+ * employees. With `lastResort`, when none qualifies, the same rule once more admitting a plan the office has no
+ * recent usage reading of. No target when none qualifies.
  */
 export function chooseFallbackTarget(input: FallbackTargetInput): FallbackTargetChoice {
+  const strict = pickTarget(input, 'refuse');
+  if (strict.target || !input.lastResort) return strict;
+  const loose = pickTarget(input, 'allow');
+  return loose.target ? { ...loose, lastResort: true, passed: strict.passed } : strict;
+}
+
+function pickTarget(input: FallbackTargetInput, unread: 'refuse' | 'allow'): FallbackTargetChoice {
   const passed: { id: string; label: string; why: string }[] = [];
   const open: FallbackPlan[] = [];
   for (const plan of input.plans) {
     if (plan.id === input.currentAccountId) continue;
-    const why = targetRefusal(plan, input.failed?.get(plan.id), input.now, input.policy);
+    const why =
+      targetRefusal(plan, input.failed?.get(plan.id), input.now, input.policy, unread) ?? input.refuse?.(plan);
     if (why) passed.push({ id: plan.id, label: plan.label, why });
     else open.push(plan);
   }
@@ -373,6 +406,20 @@ export function describeWaiting(label: string, unusable: PlanUnusable, choice: F
   );
 }
 
+function unusableHandoffHead(input: { fromLabel: string; toLabel: string; back: boolean; reason: string }): string {
+  return input.back
+    ? `The plan ${quoted(input.fromLabel)} you were moved to while your own plan could not be used is no longer needed: ` +
+        `the office moved you back to your own plan ${quoted(input.toLabel)}.`
+    : `The office moved you from the plan ${quoted(input.fromLabel)} to ${quoted(input.toLabel)} because ` +
+        `${quoted(input.fromLabel)} could not be used (${input.reason}).`;
+}
+
+function limitHandoffHead(input: { fromLabel: string; toLabel: string; back: boolean; reason: string }): string {
+  return input.back
+    ? `Your own plan ${quoted(input.toLabel)} has room again: the office moved you back to it from ${quoted(input.fromLabel)}.`
+    : `The office moved you from the plan ${quoted(input.fromLabel)} to ${quoted(input.toLabel)}: ${input.reason}.`;
+}
+
 /** The handoff typed into the new session. One line of plain text. */
 export function fallbackHandoff(input: {
   readonly fromLabel: string;
@@ -380,12 +427,10 @@ export function fallbackHandoff(input: {
   readonly back: boolean;
   readonly otherProvider: boolean;
   readonly reason: string;
+  /** Why the move away was made: the plan could not be used (the default), or it was at or on course to its limit. */
+  readonly cause?: 'unusable' | 'limit';
 }): string {
-  const head = input.back
-    ? `The plan ${quoted(input.fromLabel)} you were moved to while your own plan could not be used is no longer needed: ` +
-      `the office moved you back to your own plan ${quoted(input.toLabel)}.`
-    : `The office moved you from the plan ${quoted(input.fromLabel)} to ${quoted(input.toLabel)} because ` +
-      `${quoted(input.fromLabel)} could not be used (${input.reason}).`;
+  const head = input.cause === 'limit' ? limitHandoffHead(input) : unusableHandoffHead(input);
   const tail = input.otherProvider
     ? ' This is a new conversation on another provider: nothing of your previous conversation is here. Your home ' +
       'directory and files are unchanged. Read your own notes and memory, look at the office room and your assigned ' +

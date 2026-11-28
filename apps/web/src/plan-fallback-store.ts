@@ -24,6 +24,13 @@ const Placement = z
     movedTo: id,
     movedToLabel: label,
     movedAt: time,
+    /**
+     * Why they were moved: their own plan could not be used (absent, as in records before this field), it was at its
+     * limit, or it was on course to run out before its reset (`rebalance`).
+     */
+    cause: z.enum(['limit', 'rebalance']).optional(),
+    /** For a move ahead of a limit: the plan they were moved off, whose rate still counts them for a while. */
+    movedFrom: id.optional(),
   })
   .strict();
 
@@ -32,8 +39,11 @@ const InFlight = z
     moveId: id,
     employeeId: id,
     owner: z.string().max(200).optional(),
-    /** `away`: off a plan that cannot be used. `back`: to the employee's own plan. `choice`: an appointed caller's. */
-    kind: z.enum(['away', 'back', 'choice']),
+    /**
+     * `away`: off a plan that cannot be used. `limit`: off a plan at its usage limit. `rebalance`: off a plan on
+     * course to run out before its reset. `back`: to the employee's own plan. `choice`: an appointed caller's.
+     */
+    kind: z.enum(['away', 'limit', 'rebalance', 'back', 'choice']),
     /** Who asked, for the audit and the office room: `office supervisor`, or the appointed caller's name. */
     actor: z.string().min(1).max(100),
     fromAccount: id,
@@ -72,6 +82,8 @@ const File = z
     lastMoveAt: z.record(id, time),
     notices: z.record(id, Notice),
     extraUsage: z.record(id, time),
+    /** The moves requested here, by id, with when (eight days): any other move of an employee was someone's choice. */
+    ownMoves: z.record(z.string().min(1).max(100), time).optional(),
   })
   .strict();
 

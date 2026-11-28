@@ -3011,6 +3011,21 @@ export class WebServer extends EventEmitter {
             if (room && !room.archivedAt)
               this.chatroomService.post(room.id, { kind: 'system', name: 'Plans' }, text, 'all', { deliver: false });
           },
+          // Each agent that coordinates one of the owner's open rooms, once, in the first such room, between turns.
+          tellCoordinators: (owner, text) => {
+            const told = new Set<string>();
+            for (const room of this.chatroomService.rooms())
+              if (room.owner === owner && !room.archivedAt)
+                for (const member of room.members)
+                  if (member.role === 'coordinator' && !told.has(member.sessionId)) {
+                    told.add(member.sessionId);
+                    this.chatroomService.noticeMember(room.id, member.sessionId, text);
+                  }
+          },
+          coordinates: (sessionId) =>
+            this.chatroomService
+              .rooms()
+              .some((room) => !room.archivedAt && room.members.some((m) => m.sessionId === sessionId && m.role === 'coordinator')),
           audit: (entry) => void appendAdminAudit(entry),
           load: () => planFallbackStore.load(),
           save: (state) => planFallbackStore.save(state),
