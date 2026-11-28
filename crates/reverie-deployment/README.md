@@ -273,8 +273,9 @@ of the following twice, before and after it journals its one attempt:
 - the original container, under its own name, has the planned ID, image,
   configuration and mounts, is running, answers its readiness check and shows
   the planned process tree;
-- every bind has the identity saved at preview (the Engine socket may have
-  been created again, see below);
+- every bind is the file or directory saved at preview, with the same device,
+  inode, owner and mode (a bound file the office writes may have another size
+  and times; the Engine socket may have been created again, see below);
 - every user-defined network of the preview is unchanged (the default bridge
   may have been recreated, see below); a worker bridge that the running office
   has joined since, as it does when an employee enters, is accepted only when
@@ -327,7 +328,8 @@ restored operation) accepts both:
   Engine request still authenticates its peer as root, the new socket grants
   exactly what the saved one did. A container started after the restart is
   given the new socket, and that is what is compared inside it. Every other
-  bind keeps its exact device and inode.
+  bind keeps its exact device, inode, owner and mode; the size and times of a
+  bound file, which the office changes as it writes it, are not compared.
 - The recreated bridge is accepted when it is the Engine's default bridge
   (`com.docker.network.bridge.default_bridge`) and every setting other than
   its ID and creation time is unchanged. This is the same tolerance a claim

@@ -170,7 +170,13 @@ fn a_socket_created_again_is_reanchored_only_with_the_same_grant() {
             assert!(fresh.matches_reanchored(&identities).is_err());
             fresh.close().unwrap();
             fs::set_permissions(CANONICAL, fs::Permissions::from_mode(0o660)).unwrap();
-            // An ordinary bind is never re-anchored.
+            // An ordinary file written in place is still the bound file
+            // (the canonical socket stays re-anchored); one created again is not.
+            fs::write("/run/ordinary", "rewritten in place, longer than before").unwrap();
+            let fresh = super::super::Pins::capture(&source).unwrap();
+            assert!(fresh.matches(&identities).is_err());
+            assert!(fresh.matches_reanchored(&identities).unwrap());
+            fresh.close().unwrap();
             fs::remove_file("/run/ordinary").unwrap();
             fs::write("/run/ordinary", "replaced regular bind").unwrap();
             let fresh = super::super::Pins::capture(&source).unwrap();

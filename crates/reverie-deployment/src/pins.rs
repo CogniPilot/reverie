@@ -99,6 +99,14 @@ impl Identity {
             )),
         })
     }
+    /// The same file or directory, owner and mode: what a bind grants. A bound
+    /// file's size and times are not part of the grant.
+    fn same_file(&self, saved: &Self) -> bool {
+        Self {
+            file_generation: saved.file_generation,
+            ..self.clone()
+        } == *saved
+    }
     /// The same Engine socket grant on a socket file created again: only the
     /// inode differs (see `socket` for why that is no change of grant).
     fn reanchored(&self, saved: &Self) -> bool {
@@ -160,7 +168,9 @@ impl Pins {
     }
     /// Like `matches`, except that the Engine socket may have been created
     /// again at its fixed path, as an Engine restart does; the anchor then
-    /// holds the new socket. Every ordinary bind keeps its exact identity.
+    /// holds the new socket. Every ordinary bind is the same file or directory
+    /// (device and inode) with the same owner and mode; only a bound file's
+    /// size and times may differ, as the running office writes it.
     /// Returns whether the socket was re-anchored. Used only to return to the
     /// original office; the update itself keeps the exact `matches`.
     pub(super) fn matches_reanchored(&self, expected: &[Identity]) -> Result<bool> {
@@ -173,11 +183,12 @@ impl Pins {
             if actual == saved {
                 continue;
             }
-            require(
-                matches!(held, Anchor::Engine(_)) && actual.reanchored(saved),
-                "DEPLOYMENT_BIND_CHANGED",
-            )?;
-            reanchored = true;
+            if let Anchor::Engine(_) = held {
+                require(actual.reanchored(saved), "DEPLOYMENT_BIND_CHANGED")?;
+                reanchored = true;
+            } else {
+                require(actual.same_file(saved), "DEPLOYMENT_BIND_CHANGED")?;
+            }
         }
         self.verify()?;
         Ok(reanchored)
