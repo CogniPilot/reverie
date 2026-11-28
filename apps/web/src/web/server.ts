@@ -2234,7 +2234,7 @@ export class WebServer extends EventEmitter {
       store: new AssignmentGoalStore(dataPath('assignment-goals.json')),
       employees: () => this.companyService.registeredEmployees().map(modelEmployee),
       session: (id) => this.sessions.get(id),
-      issues: () => boardStore.committed().issues,
+      issues: () => (boardStore.held ? undefined : boardStore.committed().issues),
       rooms: () => this.chatroomService.rooms(),
       settings: (owner) => this.companyService.settings(owner),
       takesGoal: (mode) => getCli(mode)?.capabilities.nativeGoal === 'claude-slash-goal',

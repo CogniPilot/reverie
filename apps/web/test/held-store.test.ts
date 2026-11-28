@@ -59,11 +59,13 @@ describe('stores that cannot be read', () => {
     const hold = new StoreHold('board.json', 'the Board', () => board.init(), { firstRetryMs: 1_000 });
     expect(await hold.attempt()).toBe(false);
     await expect(board.update({}, () => undefined)).rejects.toMatchObject({ status: 503 });
+    expect(board.held).toBe(true);
     expect(readFileSync(file, 'utf8')).toBe('{not json');
     rmSync(file);
     await vi.advanceTimersByTimeAsync(1_000);
     // The retry reads the file with real I/O.
     await vi.waitFor(() => expect(hold.status).toBeUndefined());
+    expect(board.held).toBe(false);
     await expect(board.update({}, () => 'ok')).resolves.toMatchObject({ rev: 1, result: 'ok' });
     hold.stop();
   });

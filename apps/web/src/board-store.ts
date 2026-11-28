@@ -23,6 +23,11 @@ export class BoardStore {
   private unreadable = false;
   constructor(readonly file: string) {}
 
+  /** The board file could not be read: what `committed()` holds says nothing about what the file holds. */
+  get held(): boolean {
+    return this.unreadable;
+  }
+
   /** The revision of the committed board: it moves on every saved write. */
   get rev(): number {
     return this.state.rev;

@@ -485,3 +485,24 @@ describe('after an office start', () => {
     expect(typed(h.session)).toEqual([expect.stringContaining('Reread the rules channel'), GOAL_1]);
   });
 });
+
+describe('a Board that cannot be read', () => {
+  it('is no change: the goal is neither cleared nor set again while it is held, nor when it loads', async () => {
+    let held = false;
+    const h = harness({ deps: { issues: () => (held ? undefined : h.issues) } });
+    const service = h.service;
+    await service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1]);
+    held = true;
+    h.advance(GOAL_MIN_INTERVAL_MS);
+    await service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1]);
+    expect(service.status('ada')).toMatchObject({
+      state: 'set',
+      waiting: expect.stringContaining('Board cannot be read'),
+    });
+    held = false;
+    await service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1]);
+  });
+});

@@ -94,8 +94,8 @@ export interface AssignmentGoalDeps {
   store: Pick<AssignmentGoalStore, 'get' | 'set' | 'delete'>;
   employees(): readonly ModelEmployee[];
   session(sessionId: string): GoalSession | undefined;
-  /** The Board's issues, as committed. */
-  issues(): readonly Issue[];
+  /** The Board's issues, as committed; undefined while the Board file cannot be read, which says nothing of them. */
+  issues(): readonly Issue[] | undefined;
   rooms(): readonly ChatRoom[];
   settings(owner: string | undefined): Pick<CompanySettings, 'assignmentGoals' | 'rulesReminder'>;
   /** Does this CLI have a goal loop the office can set (registry `capabilities.nativeGoal`)? */
@@ -296,11 +296,17 @@ export class AssignmentGoalService {
 
   private async applyGoal(employee: ModelEmployee, session: GoalSession, waitMs: number): Promise<void> {
     if (session.pid === null || session.isWorking) return;
+    // A Board that cannot be read is no change: an empty list would clear every goal, and set them all again on load.
+    const issues = this.deps.issues();
+    if (!issues) {
+      this.waits.set(employee.id, 'the goal stays as it is while the Board cannot be read');
+      return;
+    }
     const screen = await session.readScreenAsync();
     const indicator = readGoalIndicator(screen);
     if (!indicator) return;
     const record = this.deps.store.get(employee.id);
-    const desired = assignmentGoalText(openAssignments(this.deps.issues(), employee.id));
+    const desired = assignmentGoalText(openAssignments(issues, employee.id));
     const plan = planAssignmentGoal({
       desired,
       record,

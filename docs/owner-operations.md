@@ -1862,6 +1862,8 @@ Every 20 seconds the office compares that line with what it set before:
   says which of these holds. `/goal clear` of the office's own goal is still
   typed: it starts no turn.
 - Its own goal showing and nothing open any more: it types `/goal clear`.
+  A Board whose file cannot be read (held, see held stores) is no change, not
+  an empty Board: every goal stays as it is until the Board loads again.
 - A goal it did not set: it leaves it alone while it stands, whoever set it and
   whatever its item. When that goal is gone (met, or cleared), the office's goal
   takes over. A goal counts as the office's only when the office recorded typing
