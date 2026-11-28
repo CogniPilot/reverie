@@ -80,6 +80,11 @@ export class EmployeeAlertModes {
   private leases: Record<string, StoredLease> = Object.create(null);
   private preferences: Record<string, Preference> = Object.create(null);
   /**
+   * Set while either file could not be read. Chat starts all the same: every employee has the default mode, nothing
+   * is written over the files, and `reload` (called again on a timer) reads them.
+   */
+  private unreadable = false;
+  /**
    * `file` holds the timed leases, as before. The owner's lasting preferences live beside it in
    * `preferencesFile`, so an older console reading `file` still finds only leases.
    *
@@ -92,8 +97,32 @@ export class EmployeeAlertModes {
     private now: () => number = Date.now,
     private preferencesFile?: string
   ) {
-    const leases = file ? readRecord(file) : undefined;
-    for (const [id, value] of Object.entries(leases ?? {})) {
+    try {
+      this.reload();
+    } catch (error) {
+      console.error('[chatroom] phone modes could not be read; every employee has the default mode until they load:', error);
+    }
+  }
+
+  /** Whether the files could not be read at the last try. */
+  get held(): boolean {
+    return this.unreadable;
+  }
+
+  /** Read both files again. Throws, changing nothing in memory, while either cannot be read. */
+  reload(): void {
+    this.unreadable = true;
+    const leases = this.readLeases();
+    const preferences = this.readPreferences();
+    this.leases = leases;
+    this.preferences = preferences;
+    this.unreadable = false;
+  }
+
+  private readLeases(): Record<string, StoredLease> {
+    const leases: Record<string, StoredLease> = Object.create(null);
+    const stored = this.file ? readRecord(this.file) : undefined;
+    for (const [id, value] of Object.entries(stored ?? {})) {
       const lease = value as StoredLease;
       if (
         !lease ||
@@ -102,25 +131,31 @@ export class EmployeeAlertModes {
         (lease.since !== undefined && !Number.isFinite(lease.since))
       )
         throw new Error('Invalid alert lease');
-      if (lease.until > this.now() + MAX_ALERT_LEASE_MS) throw new Error('Alert lease exceeds eight hours');
-      this.leases[id] = lease;
+      // Only a clock set back since the lease was written puts its end more than eight hours ahead. It ends at most
+      // eight hours from now instead; the start-up does not stop for it.
+      const latest = this.now() + MAX_ALERT_LEASE_MS;
+      leases[id] = lease.until > latest ? { ...lease, until: latest } : lease;
     }
-    const stored = preferencesFile ? readRecord(preferencesFile) : undefined;
-    if (stored) {
-      const employees = stored.employees as Record<string, Preference> | undefined;
-      if (
-        stored.schema !== PREFERENCES_SCHEMA ||
-        !employees ||
-        typeof employees !== 'object' ||
-        Array.isArray(employees)
-      )
+    return leases;
+  }
+
+  private readPreferences(): Record<string, Preference> {
+    const preferences: Record<string, Preference> = Object.create(null);
+    const stored = this.preferencesFile ? readRecord(this.preferencesFile) : undefined;
+    if (!stored) return preferences;
+    const employees = stored.employees as Record<string, Preference> | undefined;
+    if (stored.schema !== PREFERENCES_SCHEMA || !employees || typeof employees !== 'object' || Array.isArray(employees))
+      throw new Error('Invalid alert preference');
+    for (const [id, preference] of Object.entries(employees)) {
+      if (!preference || !MODES.includes(preference.mode) || !Number.isFinite(preference.at))
         throw new Error('Invalid alert preference');
-      for (const [id, preference] of Object.entries(employees)) {
-        if (!preference || !MODES.includes(preference.mode) || !Number.isFinite(preference.at))
-          throw new Error('Invalid alert preference');
-        this.preferences[id] = { mode: preference.mode, at: preference.at };
-      }
+      preferences[id] = { mode: preference.mode, at: preference.at };
     }
+    return preferences;
+  }
+
+  private assertReadable(): void {
+    if (this.unreadable) throw new Error('Phone modes could not be read; nothing is written over them until they load');
   }
   /** The lease in effect for `id`: live, and not ended by a later owner preference. */
   private live(id: string): StoredLease | undefined {
@@ -150,6 +185,7 @@ export class EmployeeAlertModes {
    * now. If the preferences file cannot be written, nothing changes and this throws.
    */
   prefer(id: string, mode: AlertMode): void {
+    this.assertReadable();
     if (!MODES.includes(mode)) throw new Error('Unknown phone mode');
     const lease = Object.hasOwn(this.leases, id) ? this.leases[id] : undefined;
     const previous = Object.hasOwn(this.preferences, id) ? this.preferences[id] : undefined;
@@ -178,6 +214,7 @@ export class EmployeeAlertModes {
    * longer what applies without one.
    */
   set(id: string, mode: AlertMode, durationMs: number): AlertLease | undefined {
+    this.assertReadable();
     if (
       !['ring', 'vibrate', 'silent'].includes(mode) ||
       !Number.isFinite(durationMs) ||

@@ -51,6 +51,12 @@ export class OfficeAuthService extends OwnerAuthService {
   private logins = 0;
   private readonly peopleFile: string;
   private readonly clock: () => number;
+  /**
+   * Set while office-people.json could not be read. The office still starts: nobody but the owner can sign in,
+   * sign-in stays enforced, and nothing is written over the file until `reloadPeople` reads it.
+   */
+  private peopleUnreadable = false;
+  private readonly peopleDeps: OwnerAuthDeps;
 
   constructor(
     deps: OwnerAuthDeps,
@@ -59,29 +65,50 @@ export class OfficeAuthService extends OwnerAuthService {
     super(deps);
     this.clock = deps.now ?? Date.now;
     this.peopleFile = join(dirname(deps.store.file), 'office-people.json');
+    this.peopleDeps = deps;
+    this.people = [];
     try {
-      this.people = PeopleSchema.parse(JSON.parse(readFileSync(this.peopleFile, 'utf8'))).people;
+      this.reloadPeople();
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      this.people = [];
+      console.error('[owner-auth] office-people.json could not be read; only the owner can sign in until it loads:', error);
     }
-    for (const p of this.people)
-      this.children.set(
-        p.id,
-        new OwnerAuthService({
-          store: new OwnerAuthStore(join(dirname(deps.store.file), 'people', p.id, 'owner-auth.json')),
-          auditFile: join(dirname(deps.store.file), 'people', p.id, 'owner-auth-audit.jsonl'),
-          now: deps.now,
-        })
-      );
+  }
+
+  /** Read office-people.json again. Throws, changing nothing, while it cannot be read. */
+  reloadPeople(): void {
+    let people: OfficePerson[];
+    try {
+      people = PeopleSchema.parse(JSON.parse(readFileSync(this.peopleFile, 'utf8'))).people;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.peopleUnreadable = true;
+        throw error;
+      }
+      people = [];
+    }
+    const deps = this.peopleDeps;
+    for (const p of people)
+      if (!this.children.has(p.id))
+        this.children.set(
+          p.id,
+          new OwnerAuthService({
+            store: new OwnerAuthStore(join(dirname(deps.store.file), 'people', p.id, 'owner-auth.json')),
+            auditFile: join(dirname(deps.store.file), 'people', p.id, 'owner-auth-audit.jsonl'),
+            now: deps.now,
+          })
+        );
+    this.people = people;
+    this.peopleUnreadable = false;
   }
 
   override policy() {
-    return this.people?.length ? ('enforce' as const) : super.policy();
+    return this.peopleUnreadable || this.people?.length ? ('enforce' as const) : super.policy();
   }
 
   private async write(change: (people: OfficePerson[]) => void): Promise<void> {
     const work = this.writes.then(async () => {
+      if (this.peopleUnreadable)
+        throw new OwnerAuthError('office-people.json could not be read; nothing is written over it until it loads', 503);
       const next = structuredClone(this.people);
       change(next);
       const state = PeopleSchema.parse({ version: 1, people: next });

@@ -43,6 +43,7 @@ function service(): ChatroomService {
     alert: (text) => {
       alerts.push(text);
     },
+    reopenFirstMs: 50,
   });
 }
 
@@ -192,26 +193,44 @@ describe('chat database', () => {
     expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`rollback copy: ${frozen}`));
   });
 
-  it('refuses to start on a database that fails its integrity check', async () => {
+  it('holds chat on a database that fails its integrity check, writes nothing, and opens it once it is replaced', async () => {
     const s = service();
     await s.init();
     const room = s.createRoom('r', undefined);
     for (let i = 0; i < 300; i++) s.post(room.id, { kind: 'user', name: 'Owner' }, `filler ${i} ${'x'.repeat(200)}`, 'all', { deliver: false });
     await s.stop();
+    const good = join(dir, 'good.db');
+    await backupChatDb(dbFile, good);
     // An index that no longer matches its table: the file opens and reads, only the check sees it.
     open(dbFile, (db) =>
       db.db.exec(`PRAGMA writable_schema = ON;
         UPDATE sqlite_schema SET sql = 'CREATE INDEX messages_room_at ON messages(room_id, id, at)' WHERE name = 'messages_room_at';
         PRAGMA writable_schema = OFF;`)
     );
-    await expect(service().init()).rejects.toThrow(/failed its integrity check/);
+    const corrupt = readFileSync(dbFile);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const held = service();
+    await held.init();
+    expect(held.chatHold.status).toMatchObject({ store: 'chat.db', feature: 'chat', reason: expect.stringMatching(/failed its integrity check/) });
+    expect(held.rooms()).toEqual([]);
+    expect(() => held.createRoom('new', undefined)).toThrow(/Chat is held/);
+    expect(existsSync(file)).toBe(false);
     // Where it shows: one clear log line naming the file and the way back.
-    expect(errors).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`^\\[chatroom\\] REFUSING TO START: chat database ${dbFile} failed its integrity check.*chat-db-cli.js rebuild`)));
-    // And a push to the owner's devices, sent before the console exits.
-    expect(alerts).toEqual(['Chat did not start: its database failed a check. Nothing was changed. The console log has the recovery steps.']);
+    expect(errors).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`^\\[chatroom\\] CHAT HELD: chat database ${dbFile} failed its integrity check.*chat-db-cli.js rebuild`)));
+    // And a push to the owner's devices.
+    expect(alerts).toEqual(['Chat is held: its database failed a check. Nothing was changed and the rest of the office runs. The console log has the recovery steps.']);
+    // Tried again only once the file changes: an unchanged file is not checked again.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(alerts).toHaveLength(1);
+    expect(readFileSync(dbFile)).toEqual(corrupt);
+    writeFileSync(dbFile, readFileSync(good));
+    await vi.waitFor(() => expect(held.chatHold.status).toBeUndefined(), { timeout: 5_000 });
+    expect(held.rooms()[0].messages).toHaveLength(300);
+    held.post(room.id, { kind: 'user', name: 'Owner' }, 'after the repair', 'all', { deliver: false });
+    await held.stop();
   });
 
-  it('a start refused on the chat database ends the console with exit status 1', async () => {
+  it('a chat database that fails its check does not end the console', async () => {
     const s = service();
     await s.init();
     const room = s.createRoom('r', undefined);
@@ -228,12 +247,11 @@ describe('chat database', () => {
       throw new Error('exited');
     }) as (code: number) => never;
     // The same wrapper `reverie web` starts the server with.
-    await expect(startWebOrExit(() => service().init(), exit)).rejects.toThrow('exited');
-    expect(exits).toEqual([1]);
-    expect(errors).toHaveBeenCalledWith(expect.stringContaining('Failed to start web server: chat database'));
-    // A start that works does not exit.
-    await expect(startWebOrExit(async () => 'up', exit)).resolves.toBe('up');
-    expect(exits).toEqual([1]);
+    const held = service();
+    await expect(startWebOrExit(() => held.init(), exit)).resolves.toBeUndefined();
+    expect(exits).toEqual([]);
+    expect(held.chatHold.status?.reason).toMatch(/failed its integrity check/);
+    await held.stop();
   });
 
   it('rebuilds from the archive files to exactly the database: edits (twice), reactions, polls, deletes, room deletes', async () => {
@@ -314,7 +332,7 @@ describe('chat database', () => {
     expect(open(dbFile, (live) => open(join(dir, 'rebuilt.db'), (rebuilt) => compareDbs(live, rebuilt)))).toEqual({ rooms: [], messages: [] });
   });
 
-  it('if the void line cannot be written either, writes stop (fail closed) and reads go on', async () => {
+  it('if the void line cannot be written either, writes stop (fail closed), reads go on, and writes reopen by themselves', async () => {
     const s = service();
     await s.init();
     const room = s.createRoom('r', undefined);
@@ -334,25 +352,26 @@ describe('chat database', () => {
     expect(() => s.post(room.id, { kind: 'user', name: 'Owner' }, 'lost', 'all', { deliver: false })).toThrow(expect.objectContaining({ code: 'UNAVAILABLE' }));
     expect(errors).toHaveBeenCalledWith(expect.stringContaining('WRITES CLOSED'), expect.anything());
     await vi.waitFor(() => expect(alerts).toEqual([expect.stringMatching(/^Chat is read-only/)]));
-    // The disk is fine again, but the archive still holds an unvoided txn: no more writes until a restart.
-    db.db.exec = exec;
-    archive.appendSync = append;
-    expect(() => s.post(room.id, { kind: 'user', name: 'Owner' }, 'later', 'all', { deliver: false })).toThrow(/read-only until the console restarts/);
-    expect(s.rooms()[0].messages.map((m) => m.text)).toEqual(['kept']);
-    expect(s.view(s.rooms()[0]).messages.map((m) => m.text)).toEqual(['kept']);
-    await s.stop();
-    expect(open(dbFile, (d) => d.counts().messages)).toBe(1);
-    // Before the restart, a rebuild would bring back the lost post.
+    // Until a retry has voided it, the archive holds a txn the database never committed: a rebuild would bring back
+    // the lost post, so no write is taken.
     const lost = readArchive(archiveDir).lines.find((l) => l.kind === undefined && l.message.text === 'lost')!;
     expect(standingLines(readArchive(archiveDir).lines)).toContainEqual(lost);
-
-    // The restart voids that txn (the database never committed it), logs it, and writes open again.
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(() => s.post(room.id, { kind: 'user', name: 'Owner' }, 'later', 'all', { deliver: false })).toThrow(/read-only for now/);
+    expect(alerts).toHaveLength(1);
+    // The disk is fine again: the next retry voids that txn (the database never committed it), logs it, and writes open
+    // again without a restart.
     errors.mockClear();
-    const restarted = service();
-    await restarted.init();
+    db.db.exec = exec;
+    archive.appendSync = append;
+    await vi.waitFor(() => expect(alerts.at(-1)).toMatch(/^Chat works again/), { timeout: 5_000 });
+    expect(alerts.join('\n')).not.toMatch(/restart/i);
     expect(errors).toHaveBeenCalledWith(expect.stringContaining(`voided 1 archive txn(s) the database never committed (writes closed or a crash mid-commit): ${lost.txn}`));
-    restarted.post(room.id, { kind: 'user', name: 'Owner' }, 'after restart', 'all', { deliver: false });
-    await restarted.stop();
+    expect(s.view(s.rooms()[0]).messages.map((m) => m.text)).toEqual(['kept']);
+    s.post(room.id, { kind: 'user', name: 'Owner' }, 'after restart', 'all', { deliver: false });
+    await s.stop();
     const lines = readArchive(archiveDir).lines;
     expect(lines.filter((l) => l.kind === 'void').map((l) => l.txn)).toEqual([lost.txn]);
     expect(standingLines(lines)).not.toContainEqual(lost);
@@ -369,7 +388,7 @@ describe('chat database', () => {
     expect(readArchive(archiveDir).lines.filter((l) => l.kind === 'void')).toHaveLength(1);
   });
 
-  it('a void that still cannot be written at start keeps writes closed', async () => {
+  it('a void that still cannot be written at start keeps writes closed until a retry can write it', async () => {
     const s = service();
     await s.init();
     const room = s.createRoom('r', undefined);
@@ -397,8 +416,12 @@ describe('chat database', () => {
     await restarted.init();
     expect(errors).toHaveBeenCalledWith(expect.stringContaining('WRITES CLOSED: the archive has txn(s)'), expect.anything());
     await vi.waitFor(() => expect(alerts.at(-1)).toMatch(/^Chat is read-only/));
-    expect(() => restarted.post(room.id, { kind: 'user', name: 'Owner' }, 'x', 'all', { deliver: false })).toThrow(/read-only until the console restarts/);
+    expect(() => restarted.post(room.id, { kind: 'user', name: 'Owner' }, 'x', 'all', { deliver: false })).toThrow(/read-only for now/);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
     spy.mockRestore();
+    await vi.waitFor(() => expect(alerts.at(-1)).toMatch(/^Chat works again/), { timeout: 5_000 });
+    restarted.post(room.id, { kind: 'user', name: 'Owner' }, 'x', 'all', { deliver: false });
     await restarted.stop();
   });
 

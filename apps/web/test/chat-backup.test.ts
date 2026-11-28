@@ -1,15 +1,15 @@
 /**
  * The nightly chat backup: 03:30 in the company zone (DST included), one catch-up at start when the
- * newest backup is over a day old, private files that are checked before they count, every copy kept,
+ * newest backup is over a day old, private files that are checked before they count, retention of 7 daily and 4 weekly copies,
  * and a posted result or alert each run.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChatroomService } from '../src/chatroom-service.js';
 import { ChatDb } from '../src/chat-db.js';
-import { ChatBackupScheduler, nextRunAt } from '../src/chat-backup.js';
+import { ChatBackupScheduler, nextRunAt, retiredBackups } from '../src/chat-backup.js';
 
 const ZONE = 'America/New_York';
 // Saturday 2026-10-17 14:00 EDT.
@@ -103,7 +103,7 @@ describe('chat backup', () => {
     expect(posts[0].text).toMatch(/^Nightly chat backup: chat-20261017T180000Z\.db \(1 rooms, 5 messages, [\d.]+ MB\), checked\. 1 backup\(s\) kept, [\d.]+ MB in all\.$/);
   });
 
-  it('keeps every copy', async () => {
+  it('keeps every copy of the last 7 days', async () => {
     await seed(2);
     const s = scheduler();
     for (let day = 0; day < 3; day++) {
@@ -192,5 +192,68 @@ describe('chat backup', () => {
     });
     await expect(s.run()).resolves.toBeUndefined();
     expect(console.error).toHaveBeenCalledWith(expect.stringContaining('[chat-backup] could not post: Nightly chat backup'), expect.anything());
+  });
+});
+
+describe('chat backup retention', () => {
+  const DAY = 86_400_000;
+  const named = (at: number) => `chat-${new Date(at).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}.db`;
+
+  it('keeps the newest backup of each of the last 7 days and of each of the last 4 weeks', () => {
+    // Every night for 40 nights, the newest on Saturday 2026-10-17, plus a second copy that newest day.
+    const backups = Array.from({ length: 40 }, (_, i) => NOW - i * DAY).map((at) => ({ name: named(at), at }));
+    backups.push({ name: named(NOW - 3_600_000), at: NOW - 3_600_000 });
+    const removed = new Set(retiredBackups(backups));
+    const kept = backups.filter((b) => !removed.has(b.name)).map((b) => b.name).sort();
+    expect(kept).toEqual([
+      // The Sundays that close the three weeks before this one (weeks start on Monday).
+      'chat-20260927T180000Z.db',
+      'chat-20261004T180000Z.db',
+      // The last 7 days, the newest copy of each.
+      'chat-20261011T180000Z.db',
+      'chat-20261012T180000Z.db',
+      'chat-20261013T180000Z.db',
+      'chat-20261014T180000Z.db',
+      'chat-20261015T180000Z.db',
+      'chat-20261016T180000Z.db',
+      'chat-20261017T180000Z.db',
+    ]);
+    expect(removed.has(named(NOW - 3_600_000))).toBe(true);
+    expect(retiredBackups([{ name: 'only', at: 1 }], { daily: 0, weekly: 0 })).toEqual([]);
+  });
+
+  it('prunes after a checked backup only, never beside a copy being written, and keeps the newest failed copy', async () => {
+    await seed(1);
+    const s = scheduler();
+    for (let day = 0; day < 12; day++) {
+      clock = NOW + day * DAY;
+      await s.run();
+    }
+    const after12 = s.list().map((b) => b.name);
+    // The last 7 days and the Sunday 2026-10-18 that closes the week before them.
+    expect(after12).toHaveLength(8);
+    expect(after12[0]).toBe(named(NOW + DAY));
+    expect(after12.at(-1)).toBe(named(NOW + 11 * DAY));
+    expect(posts.at(-1)!.text).toContain('1 older backup(s) removed by retention.');
+
+    // A failed run removes nothing.
+    clock = NOW + 12 * DAY;
+    await scheduler(join(dir, 'missing.db')).run();
+    expect(s.list().map((b) => b.name)).toEqual(after12);
+
+    // A copy that another process may still be writing holds retention back.
+    const partial = join(backups, `${named(NOW + 12 * DAY)}.partial`);
+    writeFileSync(partial, '');
+    utimesSync(partial, (NOW + 13 * DAY) / 1000, (NOW + 13 * DAY) / 1000);
+    clock = NOW + 13 * DAY + 60_000;
+    await s.run();
+    expect(s.list()).toHaveLength(9);
+    // An hour later it is left over, not being written: retention goes on.
+    clock = NOW + 13 * DAY + 2 * 3_600_000;
+    for (const old of ['20261001T000000Z', '20261002T000000Z']) writeFileSync(join(backups, `chat-${old}.db.failed`), '');
+    await s.run();
+    expect(s.list()).toHaveLength(8);
+    expect(existsSync(partial)).toBe(true);
+    expect(readdirSync(backups).filter((n) => n.endsWith('.failed'))).toEqual(['chat-20261002T000000Z.db.failed']);
   });
 });

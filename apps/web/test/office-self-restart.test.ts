@@ -11,6 +11,7 @@ import {
   ownCdiDevices,
   ownContainerId,
   ownRestartPolicy,
+  planMoveHoldsRestart,
   type OfficeSelfRestartDeps,
 } from '../src/office-self-restart.js';
 
@@ -478,5 +479,30 @@ describe('the office restarting itself while the container engine refuses the GP
     expect(await ownCdiDevices(answering('office-host|null\n'), 'office-host', mounts)).toEqual([]);
     expect(await ownCdiDevices(answering('office-host|{"x":1}\n'), 'office-host', mounts)).toBeNull();
     expect(await ownCdiDevices(answering('another-host|null\n'), 'office-host', mounts)).toBeNull();
+  });
+});
+
+describe('planMoveHoldsRestart', () => {
+  const failing = (running: boolean) => ({
+    list: async () => {
+      throw new Error('Orphan recovery acknowledgement');
+    },
+    stepsRunning: () => running,
+  });
+  it('answers while the plan move journal cannot be read, from the steps this process runs', async () => {
+    expect(await planMoveHoldsRestart(failing(false))).toBeUndefined();
+    expect(await planMoveHoldsRestart(failing(true))).toBe('a plan move that is open');
+  });
+  it('holds for a working move or a held laptop move, not for a held move of the retired runtime', async () => {
+    const listing = (rows: Array<{ phase: string; backend?: string }>) => ({
+      list: async () => rows,
+      stepsRunning: () => false,
+    });
+    expect(await planMoveHoldsRestart(listing([{ phase: 'completed', backend: 'docker' }]))).toBeUndefined();
+    expect(await planMoveHoldsRestart(listing([{ phase: 'recovery-required' }]))).toBeUndefined();
+    expect(await planMoveHoldsRestart(listing([{ phase: 'recovery-required', backend: 'docker' }]))).toBe(
+      'a plan move that is open'
+    );
+    expect(await planMoveHoldsRestart(listing([{ phase: 'starting' }]))).toBe('a plan move that is open');
   });
 });

@@ -1957,6 +1957,81 @@ directory the office shares with it; no laptop mounts either. The details are
 in [the office model, loaded only while someone needs it](../apps/web/docs/custom-model-endpoints.md#the-office-model-loaded-only-while-someone-needs-it)
 and [the container GPU runtime](container-gpu.md).
 
+## Files that cannot be written or read
+
+A full disk, a damaged file or an input/output error holds only the part of
+the office that needs that file. The office starts, keeps every file it could
+not read exactly as it is, says what is held and why, and tries again by
+itself. Nothing here waits for a restart.
+
+When a file cannot be written (the root disk keeps a 5% reserve, so "99%" is
+already full for the office):
+
+- **Saved state (`state.json`).** After three failed saves the office stops
+  writing for 2 seconds, then tries once; each failed try doubles the wait, up
+  to one minute. Its own timer makes the try even when nothing else asks for a
+  save, so the unsaved state reaches disk once there is space. A launch,
+  relaunch, rebuild or settings change is never refused because of the earlier
+  failures: it reports its own outcome, and the first one that is saved ends
+  the wait.
+- **Terminal session records (`mux-sessions.json`).** A write that failed
+  before its temporary file replaced the saved one is tried again after
+  1 second, doubling up to one minute, with the newest record; the status says
+  `retrying` meanwhile (`GET /api/mux/metadata/status`). A write that failed at
+  or after the replacement still waits for reconciliation, as before.
+- **Chat delivery (`chat-pending-delivery.db`).** A failed write pauses
+  delivery and chat writes (a post answers 503). Nothing is typed into a pane
+  meanwhile, and the delivery of a message that was posted is kept in memory,
+  not lost. The office tries again after 5 seconds, doubling up to 5 minutes:
+  a test write (or opening the file again), then the kept deliveries are saved
+  and every queue is rebuilt by the same recovery the office runs at start, so
+  a line that may already have been typed is held for inspection and never
+  typed twice. The owner is told once when delivery pauses and once when it
+  works again; neither message asks for a restart.
+- **The chat archive.** A change the archive recorded but the chat database did
+  not commit, and whose cancellation could not be written either, closes chat
+  writes. The office writes the cancellation on the same timer and opens chat
+  again; this is the step a start would take.
+
+When a file cannot be read (bad JSON, empty, an unknown version, a folder in
+its place, an input/output error):
+
+| File | What is held | What the rest does meanwhile |
+| --- | --- | --- |
+| `board.json` | The Board: its routes answer 503 | Room views show no cards |
+| `roles.json` | Role changes are refused | No employee holds a role; the owner keeps every permission. Access is never widened |
+| `routines-grants.json` | Its route answers 503 | Only the owner may author routines |
+| `company-research.json` | Company research | Its schedule logs that it waits |
+| `embassy-guest.json`, a record under `embassy-pairings/` | Rooms joined as a guest and pairing as a guest: their routes answer 503, nothing polls | Hosting goes on. The files are never reset |
+| `office-people.json` | Other people's sign-in | Only the owner can sign in, and sign-in stays enforced |
+| `employee-alert-modes.json`, `employee-alert-preferences.json` | Phone mode changes answer 503 | Every employee has the default mode. A lease that ends more than eight hours ahead (the clock was set back) ends at most eight hours from now; it no longer stops the start |
+| `chat.db` that fails its integrity check or has a newer schema | Chat: `/api/chatrooms` answers 503, nothing is written and nothing delivered | The rest of the office runs. The database is opened again whenever the file changes, checked every minute at first and at least every 10 minutes |
+| `chat-pending-delivery.db` | Chat delivery, as for a failed write above | Chat itself runs |
+| `session-lifecycle.jsonl` | Nothing: a read or write error is logged | The log is trimmed into a new file that is renamed over it, so a full disk never truncates it |
+
+Each held file is listed under `heldStores` in `GET /api/status` with its
+reason, since when, how many tries failed and when the next one is. A file is
+read again 30 seconds after it failed, doubling up to 10 minutes, and its
+feature works again on the first read that succeeds. A file that is held is
+never written: a write to it is refused instead.
+
+A plan move journal (`plan-moves.json`) that cannot be read holds only the
+move steps. The supervisor checks and repairs every employee as one without a
+move, logs the reason once and reads the journal again on its next pass. The
+office self-restart check answers from the move steps that run in this
+process, which it knows from memory.
+
+### Chat backup retention
+
+After each nightly chat backup has been written and checked, the office keeps
+the newest backup of each of the last 7 days and of each of the last 4 weeks
+(Monday to Sunday, UTC) that have one, and removes the older copies in
+`chat-backups/`. Nothing is removed after a failed run, the newest checked
+backup is never removed, and nothing is removed while another copy may still
+be being written (a `.partial` file younger than an hour). Of the copies that
+failed their check (`.failed`) only the newest is kept. The nightly post in
+#reverie says how many were removed.
+
 ## Employee disk budget
 
 Every employee has a fixed disk budget of 20 GiB for their case folder, the

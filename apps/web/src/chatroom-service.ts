@@ -26,7 +26,8 @@ const MENTION_SCAN_PER_ROOM = 2000;
 import { ChatroomNoticeState, noticeDigest, type NoticeAttention, type NoticeRecipient, type NoticeSource } from './chatroom-notice-state.js';
 import { DEFAULT_EMPLOYEE_ALERT_MODE, EmployeeAlertModes, type AlertMode, type AlertState } from './employee-alert-mode.js';
 import { isOwnerMark } from './owner-auth/marks.js';
-import { chmodSync, constants as fsConstants, copyFileSync, existsSync, promises as fs, renameSync } from 'node:fs';
+import { chmodSync, constants as fsConstants, copyFileSync, existsSync, promises as fs, renameSync, statSync } from 'node:fs';
+import { StoreHold } from './held-store.js';
 import { dirname, join } from 'node:path';
 import {
   ChatroomError,
@@ -84,7 +85,16 @@ export interface ChatSessionLike extends DeliverySession {
   readonly owner?: string;
 }
 
-const CLOSED_ALERT = 'Chat is read-only: a change could not be saved or undone on disk. Fix the disk, then restart the console.';
+const CLOSED_ALERT =
+  'Chat is read-only for now: a change could not be saved or undone on disk. The office tries again by itself and reopens chat once the disk can be written.';
+const DELIVERY_HELD_ALERT =
+  'Chat delivery paused: pending deliveries could not be saved. The office tries again by itself and resumes delivery once storage works.';
+const RECOVERY_HELD_ALERT =
+  'Chat is read-only for now: delivery recovery failed during start-up. The office tries again by itself and reopens chat once storage works.';
+const PHONE_MODES_HELD = 'Phone modes could not be read; nothing is written over them, and they are read again by themselves';
+/** First wait before closed chat writes are tried again; doubles on every failed try up to the maximum. */
+const REOPEN_FIRST_MS = 5_000;
+const REOPEN_MAX_MS = 5 * 60_000;
 
 /** Canonical phone policy for an already selected message and recipient name. */
 /**
@@ -161,6 +171,8 @@ export interface ChatroomServiceDeps {
   database?: string;
   /** The server calls startDelivery after it has finished restoring all session records. */
   deferDeliveryRecovery?: boolean;
+  /** First wait before closed chat writes are tried again (default 5 s, doubling up to 5 minutes). */
+  reopenFirstMs?: number;
   /**
    * The owner's Board cards, read only for an agent's own digest (its cards and the cards they name) and for the
    * 'doing' cards each employee member shows in room views.
@@ -346,8 +358,32 @@ export class ChatroomService {
 
   /** The chat database, when `deps.database` is set and it opened (or was imported) cleanly. */
   private db: ChatDb | undefined;
-  /** Set when a failed commit could not be voided in the archive: writes refused until a restart. */
+  /**
+   * Set while chat writes are refused: pending deliveries could not be saved, or a failed commit could not be voided
+   * in the archive. Never final: `tryReopen` tries again on a timer and opens writes once storage works.
+   */
   private writesClosed: string | undefined;
+  /** What holds chat writes closed, and the timer that tries again. */
+  private reopen: { delivery: boolean; archive: boolean; delayMs: number; timer?: ReturnType<typeof setTimeout> } = {
+    delivery: false,
+    archive: false,
+    delayMs: 0,
+  };
+  /**
+   * Set while the chat database (or, before it exists, chatrooms.json) could not be opened: chat itself is held and
+   * the rest of the office runs. Nothing is written, no delivery runs and the pending deliveries are not touched;
+   * the open is tried again whenever the files change (`chatHold`).
+   */
+  private chatHeld: string | undefined;
+  /** Retries opening chat while it is held; the server lists it in the owner's status. */
+  readonly chatHold: StoreHold;
+  /** Retries reading the phone mode files while they cannot be read. */
+  private alertModesHold: StoreHold | undefined;
+  /** The chat files as they were at the last open that failed: only a change is worth another integrity check. */
+  private heldFiles: string | undefined;
+  /** The server has asked for delivery (`startDelivery`); only then may a reopen rebuild the queues. */
+  private deliveryRequested = false;
+  private stopping = false;
 
   constructor(private readonly deps: ChatroomServiceDeps) {
     this.alertModes = new EmployeeAlertModes(
@@ -356,6 +392,9 @@ export class ChatroomService {
       deps.file ? join(dirname(deps.file), 'employee-alert-preferences.json') : undefined
     );
     this.notices = new ChatroomNoticeState(deps.file ? join(dirname(deps.file), 'chat-notice-state.json') : undefined);
+    this.chatHold = new StoreHold(deps.database ? 'chat.db' : 'chatrooms.json', 'chat', () => this.openChat(), {
+      firstRetryMs: deps.reopenFirstMs ?? 60_000,
+    });
     this.deliveryReady = !deps.deferDeliveryRecovery;
     this.archive = new ChatArchive(deps.archiveDir ?? join(dirname(deps.file), 'chat-archive'));
     this.seen = new LastSeenStore(deps.file ? join(dirname(deps.file), 'chat-last-seen.json') : undefined);
@@ -371,10 +410,9 @@ export class ChatroomService {
       now: deps.now,
       isReady: () => this.deliveryReady,
       pendingStore: () => this.pendingStore,
-      onPersistenceError: () => {
-        this.writesClosed = 'Pending delivery persistence failed; restart after repairing storage';
-        console.error('[chatroom] pending delivery persistence failed; delivery stopped');
-        void Promise.resolve(this.deps.alert?.('Chat delivery stopped: pending deliveries could not be saved.')).catch(() => undefined);
+      onPersistenceError: (error) => {
+        console.error('[chatroom] pending delivery persistence failed; delivery paused until storage works', error);
+        this.holdWrites('pending deliveries could not be saved; tried again automatically', 'delivery', DELIVERY_HELD_ALERT);
       },
       // A turn is starting for this member in this room: the page shows "is thinking" there until it ends.
       onWoken: (sessionId, roomId, at) => {
@@ -1044,34 +1082,180 @@ export class ChatroomService {
     return true;
   }
 
+  /**
+   * Never throws for a file that cannot be read: a chat database that fails its check (or one of a newer schema)
+   * holds chat, an unreadable pending delivery store holds delivery, unreadable phone modes hold phone modes; each
+   * is tried again by itself and the rest of the office starts.
+   */
   async init(): Promise<void> {
     await this.loadRetired();
-    const rooms = this.deps.database ? await this.openDatabase(this.deps.database) : await loadChatrooms(this.deps.file);
-    this.store = new ChatroomStore(rooms, (roomId, messageId) => this.historicalMessage(roomId, messageId));
+    this.store = new ChatroomStore([], (roomId, messageId) => this.historicalMessage(roomId, messageId));
     await this.seen.load();
     await this.digestCursors.load();
+    if (this.alertModes.held) {
+      this.alertModesHold = new StoreHold('employee-alert-modes.json', 'phone modes', () => this.alertModes.reload());
+      void this.alertModesHold.attempt();
+    }
+    if (!(await this.chatHold.attempt())) return;
+    if (!this.deps.deferDeliveryRecovery) await this.startDelivery();
+  }
+
+  /** The chat files' identities: a held chat is opened again only once one of them changed. */
+  private chatFiles(): string {
+    return [this.deps.database, this.deps.file]
+      .map((file) => {
+        if (!file) return '-';
+        try {
+          const st = statSync(file);
+          return `${st.dev}:${st.ino}:${st.size}:${st.mtimeMs}`;
+        } catch (error) {
+          return (error as NodeJS.ErrnoException).code ?? 'unreadable';
+        }
+      })
+      .join('|');
+  }
+
+  /** Open the rooms, then the pending deliveries. Throws, holding chat and writing nothing, when the rooms cannot be opened. */
+  private async openChat(): Promise<void> {
+    const files = this.chatFiles();
+    if (this.chatHeld && files === this.heldFiles) throw new Error(this.chatHeld);
+    let rooms: ChatRoom[];
+    try {
+      rooms = this.deps.database ? await this.openDatabase(this.deps.database) : await loadChatrooms(this.deps.file);
+    } catch (error) {
+      this.chatHeld = `chat could not be opened: ${error instanceof Error ? error.message : String(error)}`;
+      this.heldFiles = files;
+      this.writesClosed = this.chatHeld;
+      throw error;
+    }
+    const wasHeld = this.chatHeld !== undefined;
+    if (wasHeld && this.writesClosed === this.chatHeld) this.writesClosed = undefined;
+    this.chatHeld = undefined;
+    this.heldFiles = undefined;
+    this.store = new ChatroomStore(rooms, (roomId, messageId) => this.historicalMessage(roomId, messageId));
     this.learnNames(rooms);
     if (this.deps.file) {
       try {
-        const opened = PendingDeliveryStore.openRecoverable(join(dirname(this.deps.file), 'chat-pending-delivery.db'));
-        this.pendingStore = opened.store;
-        if (opened.quarantined) {
-          console.warn('[chatroom] invalid pending delivery database preserved; starting empty', opened.quarantined);
-          await this.audit({ action: 'delivery-journal-quarantined', path: opened.quarantined }).catch(() => undefined);
-          await Promise.resolve().then(() => this.deps.alert?.('Chat started with an empty delivery queue after preserving an invalid delivery database. Use chat read for messages that may need catching up.'))
-            .catch(() => undefined);
-        }
+        this.pendingStore = await this.openPendingStore();
       } catch (error) {
-        this.pendingStore?.close();
-        this.db?.close();
-        throw error;
+        // The pending store holds only delivery: chat starts, delivery waits, and the store is opened again on a timer.
+        this.pendingStore = undefined;
+        this.delivery.holdPersistence(error);
       }
     }
-    if (!this.deps.deferDeliveryRecovery) await this.startDelivery();
+    if (wasHeld && this.deliveryRequested) {
+      this.deliveryStart = undefined;
+      await this.startDelivery().catch(() => undefined); // A failed recovery holds writes and tries again by itself.
+    }
+  }
+
+  private pendingFile(): string {
+    return join(dirname(this.deps.file), 'chat-pending-delivery.db');
+  }
+
+  /** Open the pending delivery store; an invalid one is preserved aside and the store starts empty. */
+  private async openPendingStore(): Promise<PendingDeliveryStore> {
+    const opened = PendingDeliveryStore.openRecoverable(this.pendingFile());
+    if (opened.quarantined) {
+      console.warn('[chatroom] invalid pending delivery database preserved; starting empty', opened.quarantined);
+      await this.audit({ action: 'delivery-journal-quarantined', path: opened.quarantined }).catch(() => undefined);
+      await Promise.resolve().then(() => this.deps.alert?.('Chat started with an empty delivery queue after preserving an invalid delivery database. Use chat read for messages that may need catching up.'))
+        .catch(() => undefined);
+    }
+    return opened.store;
+  }
+
+  /** Refuse chat writes for `reason` until `tryReopen` finds storage working again. The owner is told once. */
+  private holdWrites(reason: string, kind: 'delivery' | 'archive', alert: string): void {
+    const first = !this.reopen.delivery && !this.reopen.archive;
+    this.writesClosed = reason;
+    this.reopen[kind] = true;
+    if (first) void this.raiseAlert(alert);
+    this.scheduleReopen();
+  }
+
+  private scheduleReopen(): void {
+    if (this.stopping || this.reopen.timer) return;
+    const first = this.deps.reopenFirstMs ?? REOPEN_FIRST_MS;
+    this.reopen.delayMs = Math.min(REOPEN_MAX_MS, this.reopen.delayMs ? this.reopen.delayMs * 2 : first);
+    const timer = setTimeout(() => {
+      this.reopen.timer = undefined;
+      void this.tryReopen();
+    }, this.reopen.delayMs);
+    timer.unref?.();
+    this.reopen.timer = timer;
+  }
+
+  /**
+   * Try again what closed chat writes. Pending deliveries: a test write (or opening the store again), the owed
+   * identities written, and every queue rebuilt by the start-up recovery, which holds half-written entries for
+   * inspection instead of typing them twice. The archive: the start-up voiding of txns the database never
+   * committed. On success writes open; otherwise the next try waits longer.
+   */
+  private async tryReopen(): Promise<void> {
+    if (this.stopping) return;
+    try {
+      if (this.reopen.delivery) await this.reopenDelivery();
+      if (this.reopen.archive) {
+        this.voidOrphanTxns();
+        this.reopen.archive = false;
+      }
+    } catch (error) {
+      console.warn('[chatroom] chat writes stay closed; trying again later:', error);
+      this.scheduleReopen();
+      return;
+    }
+    // A new failure while this try ran holds writes again; its own timer is set.
+    if (this.reopen.delivery || this.reopen.archive) return;
+    this.writesClosed = undefined;
+    this.reopen.delayMs = 0;
+    console.log('[chatroom] chat writes and delivery reopened by themselves');
+    void this.audit({ action: 'chat-writes-reopened' }).catch(() => undefined);
+    await this.raiseAlert('Chat works again: storage can be written, and delivery resumed by itself.');
+  }
+
+  private async reopenDelivery(): Promise<void> {
+    const store = await this.usablePendingStore();
+    this.delivery.resumePersistence(store);
+    if (this.deliveryRequested) {
+      this.deliveryStart = undefined;
+      await this.startDelivery();
+    }
+    this.reopen.delivery = false;
+  }
+
+  /** The pending store if a test write succeeds, else the store opened again from its file. Throws while neither works. */
+  private async usablePendingStore(): Promise<PendingDeliveryStore> {
+    const current = this.pendingStore;
+    if (current) {
+      try {
+        current.probe();
+        return current;
+      } catch {
+        /* Opened again below. */
+      }
+    }
+    const fresh = await this.openPendingStore();
+    try {
+      fresh.probe();
+    } catch (error) {
+      fresh.close();
+      throw error;
+    }
+    try {
+      current?.close();
+    } catch {
+      /* The fresh connection replaces it either way. */
+    }
+    this.pendingStore = fresh;
+    return fresh;
   }
 
   /** Called once the registry is complete: only then is a missing session actually gone. */
   startDelivery(): Promise<void> {
+    this.deliveryRequested = true;
+    // Held chat delivers nothing and leaves the pending deliveries untouched; its reopen starts delivery.
+    if (this.chatHeld) return Promise.resolve();
     return this.deliveryStart ??= (async () => {
       this.delivery.stop(); // Bootstrap messages are rebuilt once from their durable identities.
       this.deliveryReady = true;
@@ -1081,15 +1265,19 @@ export class ChatroomService {
       } catch (error) {
         this.deliveryReady = false;
         this.delivery.stop();
-        this.writesClosed = 'Delivery recovery failed; inspect storage and restart';
-        console.error('[chatroom] delivery recovery failed; chat writes are closed', error);
-        await this.raiseAlert('Chat is read-only: delivery recovery failed during startup. Inspect storage and restart after repair.');
+        console.error('[chatroom] delivery recovery failed; chat writes are closed until it succeeds', error);
+        this.holdWrites('delivery recovery failed; tried again automatically', 'delivery', RECOVERY_HELD_ALERT);
         throw error;
       }
     })();
   }
 
   async stop(): Promise<void> {
+    this.stopping = true;
+    this.chatHold.stop();
+    this.alertModesHold?.stop();
+    if (this.reopen.timer) clearTimeout(this.reopen.timer);
+    this.reopen.timer = undefined;
     this.deliveryReady = false;
     for (const pending of this.voteNotices.values()) clearTimeout(pending.timer);
     this.voteNotices.clear();
@@ -1188,11 +1376,11 @@ export class ChatroomService {
       // Chat itself is what failed, so this cannot be posted to a room: the log line, the nonzero exit
       // (cli.ts) and the supervisor's exit record and ALERT file are where it shows.
       console.error(
-        `[chatroom] REFUSING TO START: ${(err as Error).message}. Nothing was changed. Recover from the newest nightly backup ` +
+        `[chatroom] CHAT HELD: ${(err as Error).message}. Nothing was changed; the rest of the office runs, and the database is opened again once it changes. Recover from the newest nightly backup ` +
           `(node dist/chat-db-cli.js check --db BACKUP, then put it in place of ${file}) or rebuild from the archive ` +
           `(node dist/chat-db-cli.js rebuild --archive ${this.archive.dir} --out NEW.db --compare BACKUP).`
       );
-      await this.raiseAlert('Chat did not start: its database failed a check. Nothing was changed. The console log has the recovery steps.');
+      await this.raiseAlert('Chat is held: its database failed a check. Nothing was changed and the rest of the office runs. The console log has the recovery steps.');
       throw err;
     }
     this.voidOrphans();
@@ -1216,6 +1404,17 @@ export class ChatroomService {
   }
 
   private voidOrphans(): void {
+    try {
+      this.voidOrphanTxns();
+    } catch (err) {
+      const reason = 'the archive has txn(s) the database did not commit, and they could not be voided';
+      console.error(`[chatroom] WRITES CLOSED: ${reason}. Chat stays readable; the office tries again by itself.`, err);
+      this.holdWrites(reason, 'archive', CLOSED_ALERT);
+    }
+  }
+
+  /** Void every archive txn the database never committed. Throws, nothing voided, when the void line cannot be written. */
+  private voidOrphanTxns(): void {
     const lines = readArchive(this.archive.dir, { plainOnly: true }).lines;
     const voided = new Set<string>();
     const txns = new Set<string>();
@@ -1229,14 +1428,8 @@ export class ChatroomService {
     const orphans = open.filter((t) => !committed.has(t));
     if (!orphans.length) return;
     const now = this.now();
-    try {
-      this.appendJournal(orphans.map((txn) => ({ kind: 'void', txn, archivedAt: now })), now);
-      console.error(`[chatroom] voided ${orphans.length} archive txn(s) the database never committed (writes closed or a crash mid-commit): ${orphans.join(', ')}`);
-    } catch (err) {
-      this.writesClosed = `the archive has txn(s) ${orphans.join(', ')}, which the database did not commit, and they could not be voided at start`;
-      console.error(`[chatroom] WRITES CLOSED: ${this.writesClosed}. Chat stays readable; restart the console after fixing the disk.`, err);
-      void this.raiseAlert(CLOSED_ALERT);
-    }
+    this.appendJournal(orphans.map((txn) => ({ kind: 'void', txn, archivedAt: now })), now);
+    console.error(`[chatroom] voided ${orphans.length} archive txn(s) the database never committed (writes closed or a crash mid-commit): ${orphans.join(', ')}`);
   }
 
   private importDatabase(file: string): boolean {
@@ -1292,7 +1485,7 @@ export class ChatroomService {
     const db = this.db!;
     if (this.writesClosed) {
       this.store.reset(db.committed());
-      throw new ChatroomError(`Chat is read-only until the console restarts: ${this.writesClosed}`, 'UNAVAILABLE');
+      throw new ChatroomError(`Chat is read-only for now: ${this.writesClosed}`, 'UNAVAILABLE');
     }
     const txn = randomUUID();
     try {
@@ -1303,9 +1496,9 @@ export class ChatroomService {
         try {
           this.appendJournal([{ kind: 'void', txn, archivedAt: now }], now);
         } catch (voidErr) {
-          this.writesClosed = `the archive has txn ${txn}, which the database did not commit, and it could not be voided`;
-          console.error(`[chatroom] WRITES CLOSED: ${this.writesClosed}. Chat stays readable; restart the console after fixing the disk.`, voidErr);
-          void this.raiseAlert(CLOSED_ALERT);
+          const reason = `the archive has txn ${txn}, which the database did not commit, and it could not be voided`;
+          console.error(`[chatroom] WRITES CLOSED: ${reason}. Chat stays readable; the office tries again by itself.`, voidErr);
+          this.holdWrites(reason, 'archive', CLOSED_ALERT);
         }
       }
       console.error('[chatroom] chat database commit failed; the change was undone in memory:', err);
@@ -1422,6 +1615,7 @@ export class ChatroomService {
   async setAlertMode(sessionId: string, mode: AlertMode, durationMs: number): Promise<AlertState> {
     const employeeId = this.deps.employeeOf?.(sessionId);
     if (!employeeId) throw new ChatroomError('No employee binding for this session', 'CONFLICT');
+    if (this.alertModes.held) throw new ChatroomError(PHONE_MODES_HELD, 'UNAVAILABLE');
     if (!['ring', 'vibrate', 'silent'].includes(mode) || !Number.isFinite(durationMs) || durationMs <= 0 || durationMs > 28800000) throw new ChatroomError('Duration must be greater than zero and at most eight hours', 'INVALID_INPUT');
     await this.audit({ action: 'alert-mode-request', sessionId, employeeId, mode, durationMs });
     if (this.deps.employeeOf?.(sessionId) !== employeeId) throw new ChatroomError('Employee binding changed', 'CONFLICT');
@@ -1453,6 +1647,7 @@ export class ChatroomService {
   ): Promise<AlertState> {
     const run = async () => {
       authorize();
+      if (this.alertModes.held) throw new ChatroomError(PHONE_MODES_HELD, 'UNAVAILABLE');
       const employee = target ? this.deps.employeeOf?.(target) : undefined;
       if (target && !employee) throw new ChatroomError('No employee binding', 'CONFLICT');
       const key = employee ?? `@owner:${owner ?? '@single'}`;
@@ -2734,6 +2929,11 @@ export class ChatroomService {
 
   /** `roomId`: the only room that changed (with the database, only it is compared); without it, all are. */
   private schedulePersist(roomId?: string): void {
+    if (this.chatHeld) {
+      // Nothing is written while chat is held: not the database, and never chatrooms.json in its place.
+      this.store.reset([]);
+      throw new ChatroomError(`Chat is held: ${this.chatHeld}`, 'UNAVAILABLE');
+    }
     if (this.db) return this.syncDatabase(roomId);
     if (this.persistTimer) return;
     this.persistTimer = setTimeout(() => {
@@ -2749,6 +2949,7 @@ export class ChatroomService {
 
   /** Archive what the rooms hold past the cap, drop it, then write the rooms file. */
   private async save(): Promise<void> {
+    if (this.chatHeld) return;
     if (this.db) return this.syncDatabase();
     await this.archiveOverflow();
     await saveChatrooms(this.deps.file, this.store.toJSON());

@@ -153,6 +153,7 @@ describe("an owner's phone choice commits in one write", () => {
   });
 
   it('refuses a preferences file of another version or shape', () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
     const p = prepared();
     for (const stored of [
       { 'employee-a': 'silent' },
@@ -161,7 +162,24 @@ describe("an owner's phone choice commits in one write", () => {
       { schema: 1, employees: [] },
     ]) {
       writeFileSync(p.preferences, JSON.stringify(stored));
-      expect(() => p.reopen()).toThrow('Invalid alert preference');
+      expect(() => p.reopen().reload()).toThrow('Invalid alert preference');
     }
+  });
+});
+
+describe('phone modes after the clock was set back', () => {
+  it('starts with a lease that ends more than eight hours ahead, ending it at most eight hours from now', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'alert-clock-'));
+    const leases = join(dir, 'employee-alert-modes.json');
+    const now = 1_000_000_000;
+    writeFileSync(
+      leases,
+      JSON.stringify({
+        'employee-a': { mode: 'silent', until: now + 3 * MAX_ALERT_LEASE_MS, since: now + 2 * MAX_ALERT_LEASE_MS },
+      })
+    );
+    const modes = new EmployeeAlertModes(leases, () => now);
+    expect(modes.held).toBe(false);
+    expect(modes.get('employee-a')).toEqual({ mode: 'silent', until: now + MAX_ALERT_LEASE_MS });
   });
 });
