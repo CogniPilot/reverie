@@ -1039,6 +1039,9 @@ export class ChatroomDelivery {
       return;
     }
     let queue = this.queues.get(sessionId) ?? [];
+    // A recovered identity that is queued already (posted while its terminal was being restored) is queued once.
+    const queued = (p: Pending) => p.deliveryId === options.deliveryId;
+    if (options.deliveryId && (queue.some(queued) || this.preparing.get(sessionId)?.some(queued))) return;
     if (options.brief) queue = queue.filter((p) => !(p.brief && p.roomId === room.id));
     const at = options.at ?? (this.deps.now ?? Date.now)();
     const deliveryId = options.deliveryId ?? (options.durable && options.messageId ? randomUUID() : undefined);
@@ -1047,7 +1050,9 @@ export class ChatroomDelivery {
       id: deliveryId, sessionId, roomId: room.id, messageId: options.messageId,
       passive: !!options.passive, at, state: 'queued',
     })) return;
-    queue.push({ deliveryId, roomId: room.id, roomName: deliveryRoomName(room), text, localImages: options.localImages, brief: options.brief, notice: options.notice, noticeId: options.notice ? randomUUID() : undefined, messageId: options.messageId, passive: options.passive, noReply: options.noReply, at });
+    // In the order the messages were posted: one recovered from before a restart goes ahead of those posted since.
+    const before = queue.findIndex((p) => p.at !== undefined && p.at > at);
+    queue.splice(before < 0 ? queue.length : before, 0, { deliveryId, roomId: room.id, roomName: deliveryRoomName(room), text, localImages: options.localImages, brief: options.brief, notice: options.notice, noticeId: options.notice ? randomUUID() : undefined, messageId: options.messageId, passive: options.passive, noReply: options.noReply, at });
     const candidates = queue.slice();
     if (options.passive) {
       // Older read-later fragments go first, so a quiet member never loses a wake-up message to a pile of them.

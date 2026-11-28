@@ -1158,3 +1158,34 @@ describe('a terminal restore that passed its deadline', () => {
     expect(f.writes.alice[0]).toContain('task while the terminal is missing');
   });
 });
+
+describe('a message posted while a terminal is restored', () => {
+  it('is queued once, after what was owed from before the restart', async () => {
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task from before the restart', ['alice']);
+    await f.stop(a);
+    f.ready();
+    const alice = f.sessions.get('alice')!;
+    f.sessions.delete('alice');
+    const restoring = new Set(['alice']);
+    const b = await f.create(true, (id) => restoring.has(id));
+    await b.startDelivery();
+    b.post(room.id, { kind: 'user', name: 'Owner' }, 'task during the restore', ['alice']);
+    f.sessions.set('alice', alice);
+    restoring.delete('alice');
+    alice.isWorking = true; // mid-turn: the queue stays as it is for a look
+    await b.resumeDelivery('alice');
+    const text = (id: string) => room.messages.concat(b.room(room.id)!.messages).find((m) => m.id === id)?.text;
+    expect(b.delivery.queuedMessagesFor('alice').map((m) => text(m.messageId))).toEqual([
+      'task from before the restart',
+      'task during the restore',
+    ]);
+    alice.isWorking = false;
+    f.tick();
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+  });
+});
