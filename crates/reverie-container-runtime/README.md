@@ -22,6 +22,11 @@ abandoned-socket recovery. It does not implement model computation.
 `config.rs` validates model settings. `main.rs` owns process and signal lifetimes
 and the private disposable telemetry directory. A helper failure or website exit
 settles siblings before exit; Docker applies its declared restart policy.
+`model/` loads the llama.cpp server on demand: it owns the configured model
+socket, holds a request there while the server loads, serves the website's
+`start`, `stop` and `status` control socket in the private runtime directory,
+and restarts a server that exited with backoff. The model server is not such a
+helper: its exit never ends the container.
 
 `reverie-gpu-publisher` queries the local NVIDIA driver with a deadline and a
 bounded response. It publishes the console's `updatedAt` and `gpus` JSON
@@ -34,7 +39,9 @@ default package. The startup test uses a PATH with no interpreter to check
 credential retention, simultaneous first starts, backup retry, provider ordering
 and speech startup. The GPU supervisor tests use an empty PATH and check
 configuration refusal, optional inference, credential retention, helper failure
-and reaping.
+and reaping, and with a native llama-server stand-in the lazy start, a request
+held while the model loads, a stop refused while a request is open, and a crash
+restarted after its backoff.
 The same feature tests the publisher with a native driver fixture, including
 invalid and oversized output, timeouts, private directory and link handling.
 Real GPU/image acceptance is separate; see `docs/container-gpu.md`.

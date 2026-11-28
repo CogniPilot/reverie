@@ -418,6 +418,56 @@ same de-dupe `Set` clears a session's flag once its own model is loaded and
 ready again, so a later, genuinely new displacement notifies again rather
 than the session staying silently un-notified forever after the first one.
 
+## The office model, loaded only while someone needs it
+
+The GPU office image runs its own llama.cpp server (see
+[the container GPU runtime](../../../docs/container-gpu.md)). An endpoint whose
+address is `http://127.0.0.1:8092` (or `localhost`) is that server, in the
+office and in every laptop alike. The server is loaded only while someone
+needs it, so its GPU memory (about 17 GB for a 27B model) comes back when
+nobody does.
+
+Who needs it is defined once, in `src/local-model-demand.ts`:
+
+- every employee in the office (not out of the office, not stopped) whose
+  recipe selects such an endpoint, or whose saved session does when the
+  recipe names no model;
+- every running session that belongs to no employee and runs on such an
+  endpoint;
+- memory search, when the office's `REVERIE_EMBED_URL` is that endpoint;
+- every request open at the model socket, whoever sent it.
+
+The office computes this every 10 seconds and at once when the owner changes
+someone's attendance (`src/local-model-on-demand.ts`). The rules:
+
+- **Load.** As soon as anyone needs the server, the office sends `start`. A
+  request that reaches the model socket while the server is stopped or
+  loading waits there until the server answers its health check, for at most
+  3 minutes, and the runtime loads the server for it without waiting for the
+  office. A request that waited longer has its connection closed; the
+  relay answers 503 and the agent retries.
+- **Unload.** Once nobody has needed the server for 5 minutes, the office
+  sends `stop`. A server that became ready after the last need ended (loaded
+  for one request) stays 5 minutes from when it became ready. Five minutes
+  covers putting someone out of the office and back, a laptop rebuild and the
+  pauses between an agent's requests, so a quick toggle does not reload the
+  model; the memory comes back soon after the last user leaves.
+- **Never mid-request.** The runtime refuses `stop` while any request is open
+  at the model socket. The office counts open requests as demand, so the
+  grace period starts again after the last one.
+- **Periodic reads.** The model re-discovery sweep and the swap check skip
+  this endpoint while the server is not ready, and keep its saved models, so
+  they never load it. A discovery the owner starts by hand does load it.
+
+`GET /api/model-endpoints` adds a `server` object to such an endpoint:
+`state` (`stopped`, `loading`, `ready`, `stopping`, `restarting`, or `unknown`
+when the office cannot read the runtime), `users` (who it is loaded for, in
+words), `unloadAt` (when it unloads if nobody needs it before then),
+`waiting`, `restarts`, `nextStartAt` and `lastExit`. The Plans page shows it
+as one line on the local model card. Each `start` and `stop` the office sends
+is written to the admin audit log as `local_model_load` or
+`local_model_unload`.
+
 ## Context-window floor warning
 
 Claude Code's own fixed per-turn overhead (system prompt + tool schemas,

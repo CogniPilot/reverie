@@ -366,3 +366,20 @@ describe('refreshAllCustomModelHosts: model-size enrichment (parsed from /v1/mod
     expect(updated.modelSizesGB).toEqual({ a: 8 }); // 'a' kept from before, 'b' dropped (gone from the list)
   });
 });
+
+describe('refreshAllCustomModelHosts and the office model loaded on demand', () => {
+  it('leaves an endpoint that is asleep alone and keeps its saved models', async () => {
+    const dir = getDataDir();
+    await writeCustomModelHosts(dir, [
+      host({ id: 'office', baseUrl: 'http://127.0.0.1:8092', models: ['qwen'] }),
+      host({ id: 'other', baseUrl: 'http://localhost:8080' }),
+    ]);
+    fetchMock.mockResolvedValue(new Response(JSON.stringify({ data: [{ id: 'llama3' }] }), { status: 200 }));
+
+    await refreshAllCustomModelHosts((endpoint) => endpoint.baseUrl.includes(':8092'));
+
+    expect(fetchMock.mock.calls.map(([url]) => (url as URL).port)).toEqual(['8080']);
+    const hosts = await readCustomModelHosts(dir);
+    expect(hosts.find((h) => h.id === 'office')?.models).toEqual(['qwen']);
+  });
+});

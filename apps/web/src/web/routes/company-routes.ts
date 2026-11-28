@@ -92,6 +92,8 @@ export function registerCompanyRoutes(
     employeeEscalation?: (employeeId: string) => EscalationView | undefined;
     /** The plan fallback's latest reading of each employee of one owner it is concerned with. DATA only. */
     planFallback?: (owner: string | undefined) => readonly PlanFallbackReport[];
+    /** Something the office model's demand is made of changed (local-model-demand.ts). */
+    demandChanged?: () => void;
     refreshHealth?: () => Promise<void>;
     startEmployee?: (id: string, req: FastifyRequest, reply: import('fastify').FastifyReply, current: () => boolean) => Promise<unknown>;
   } = {}
@@ -426,6 +428,7 @@ export function registerCompanyRoutes(
       try {
         employee = await service.setVacation(id, owner, enabled, action.require);
       } catch (error) {
+        authority.demandChanged?.();
         if (error instanceof CompanyError || !enabled) throw error;
         // The out-of-office intent is saved before the stop on purpose, so that nothing wakes a laptop whose stop
         // is unknown. A stop that then fails must say that the setting was kept, and what to do about the laptop.
@@ -438,6 +441,7 @@ export function registerCompanyRoutes(
           409
         );
       }
+      authority.demandChanged?.();
       const current=()=>action.current() && service.view(owner).employees.some(e=>e.id===id &&
         e.onVacation===enabled && e.desiredRunning===!enabled);
       if (!current()) throw new CompanyError('Employee office intent changed',409);

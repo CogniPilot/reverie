@@ -53,6 +53,10 @@ import { registerEmployeeDiskBudgetRoutes } from './routes/employee-disk-budget-
 import { EmployeeModelService } from '../employee-model-service.js';
 import { EmployeeModelStore } from '../employee-model-store.js';
 import { modelEmployee, registerEmployeeModelRoutes } from './routes/employee-model-routes.js';
+import { type SleepingEndpoint } from './routes/custom-model-routes.js';
+import { servedByOfficeModel } from '../docker-employee-local-model.js';
+import { LOCAL_MODEL_TICK_MS, type LocalModelOnDemand } from '../local-model-on-demand.js';
+import { officeLocalModel } from '../local-model-office.js';
 import { getCasesDir } from '../config/cases-dir.js';
 import { EmbassyGuestClient } from '../embassy-guest-client.js';
 import { registerEmbassyGuestRoutes } from './routes/embassy-guest-routes.js';
@@ -554,6 +558,11 @@ export class WebServer extends EventEmitter {
   private employeeSupervisor?: EmployeeSupervisor;
   /** The supervisor's last rung: another agent asked to fix what its fixed rules did not. */
   private supervisorEscalations?: SupervisorEscalations;
+  /** The office model server loaded on demand (local-model-on-demand.ts), when this office manages one. */
+  private localModel?: LocalModelOnDemand;
+  /** The office model is unloaded: the periodic endpoint sweeps must not load it for nothing. */
+  private readonly modelAsleep: SleepingEndpoint = (host) =>
+    this.localModel?.quiet() === true && servedByOfficeModel(host);
   private officeSelfRestart?: OfficeSelfRestart;
   private planSignIn?: PlanSignInReconciler;
   /** Present only under the boxed laptop runtime. */
@@ -1651,7 +1660,12 @@ export class WebServer extends EventEmitter {
     registerTabLayoutRoutes(this.app, ctx);
     registerMcpSyncRoutes(this.app);
     registerDoctorRoutes(this.app);
-    registerCustomModelRoutes(this.app);
+    this.localModel = officeLocalModel({
+      employees: () => this.companyService?.registeredEmployees() ?? [],
+      sessions: () => this.sessions.values(),
+      saved: (id) => this.store.getSession(id),
+    });
+    registerCustomModelRoutes(this.app, { localModel: () => this.localModel });
     registerCliRegistryRoutes(this.app, verifiedOwner);
 
     // Cron: build the service from the same context, recompute
@@ -2079,6 +2093,7 @@ export class WebServer extends EventEmitter {
         employeeSupervisor: (owner) => this.employeeSupervisor?.reports(owner) ?? [],
         employeeEscalation: (id) => this.supervisorEscalations?.forEmployee(id),
         planFallback: (owner) => this.planFallback?.reports(owner) ?? [],
+        demandChanged: () => this.localModel?.nudge(),
         serviceRebind: (req) => !isMultiUserMode() && serviceVerifier({ service: ownerAuth, ctx }, 'watcher')(req),
         boardCoordinator: (sessionId) => isBoardCoordinator(this.chatroomService.rooms(), sessionId),
         publicationTokens: publicationVault,
@@ -5159,6 +5174,11 @@ export class WebServer extends EventEmitter {
           .then(() => this.supervisorEscalations?.tick());
       tickRecovery();
       this.cleanup.setInterval(tickRecovery, 30_000, { description: 'Company crash recovery' });
+      // Loads the office model server for whoever needs it and unloads it once nobody has for five minutes.
+      if (this.localModel) {
+        this.localModel.nudge();
+        this.cleanup.setInterval(() => this.localModel?.nudge(), LOCAL_MODEL_TICK_MS, { description: 'Local model demand' });
+      }
       // Asked often, reads once a minute; every few seconds only around the renewal of a shared sign-in.
       this.cleanup.setInterval(() => void this.planSignIn?.tick(), 5_000, { description: 'Plan sign-in copies' });
       // Asked often, looks once a minute (plan-fallback.ts).
@@ -5192,7 +5212,7 @@ export class WebServer extends EventEmitter {
           void readCustomModelEndpointsEnabled()
             .then((enabled) => {
               if (!enabled) return;
-              return refreshAllCustomModelHosts();
+              return refreshAllCustomModelHosts(this.modelAsleep);
             })
             .catch((err) => {
               console.error('[custom-model] periodic re-discovery failed:', getErrorMessage(err));
@@ -5214,7 +5234,7 @@ export class WebServer extends EventEmitter {
     if (!this.testMode) {
       this.cleanup.setInterval(
         () => {
-          detectCustomModelSwapDisplacements(this.sessions.values(), this._customModelDisplacedNotified)
+          detectCustomModelSwapDisplacements(this.sessions.values(), this._customModelDisplacedNotified, this.modelAsleep)
             .then((displacements) => {
               for (const displacement of displacements) {
                 this.broadcast(SseEvent.CustomModelSwappedOut, displacement);
