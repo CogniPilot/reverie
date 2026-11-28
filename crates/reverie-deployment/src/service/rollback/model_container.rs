@@ -13,11 +13,17 @@ use super::*;
 impl DeploymentService {
     pub(super) fn stop_model_container(&self, operation: &Operation) {
         let plan = &operation.plan;
-        // Without the plan's answer the office cannot tell whether a model container is its own to stop.
-        if !model::model_container::moved(&plan.source, &plan.body).unwrap_or(false) {
-            return;
+        // A plan that cannot say whether the GPU moved: the container under the model container's name that carries
+        // this office's labels is stopped all the same, so the original office never starts beside it.
+        let unreadable = match model::model_container::moved(&plan.source, &plan.body) {
+            Ok(false) => return,
+            Ok(true) => false,
+            Err(_) => true,
+        };
+        let mut outcome = self.model_container_stopped(&plan.container);
+        if unreadable {
+            outcome["planUnreadable"] = json!(true);
         }
-        let outcome = self.model_container_stopped(&plan.container);
         let _ = operation.record("model-container-stop", &outcome);
     }
 
@@ -41,5 +47,53 @@ impl DeploymentService {
             Ok(()) => json!({"name":name,"id":id,"outcome":"STOPPED"}),
             Err(error) => json!({"name":name,"id":id,"outcome":"STOP_FAILED","code":error.code()}),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::service::rollback::network_tests::fixture::Fixture;
+
+    #[test]
+    fn a_plan_that_cannot_say_whether_the_gpu_moved_still_stops_the_office_model_container() {
+        crate::test_namespace::run(
+            "service::rollback::model_container::tests::a_plan_that_cannot_say_whether_the_gpu_moved_still_stops_the_office_model_container",
+            || {
+                let mut f = Fixture::gpu_office();
+                // The recorded request names the GPU and still asks for a device itself: what it means cannot be read.
+                f.operation.plan.body["HostConfig"]["DeviceRequests"] = json!([{"Driver":"cdi","Count":0,
+                    "DeviceIDs":["nvidia.com/gpu=GPU-35850527-2c54-02a5-1563-59b3042f27b0"]}]);
+                assert!(
+                    model::model_container::moved(&f.operation.plan.source, &f.operation.plan.body)
+                        .is_err()
+                );
+                let model = "9".repeat(64);
+                let container = |running: bool| {
+                    json!({"Id":model,"Name":"/fixture-model","Config":{"Labels":{
+                        "org.reverie.purpose":"office-model-v1","reverie.office.model.office":"fixture"}},
+                        "State":{"Running":running,"Pid":if running { 7 } else { 0 }}})
+                };
+                f.port
+                    .set("/containers/fixture-model/json".into(), container(true));
+                f.port.effect(
+                    format!("POST /containers/{model}/stop?t=30"),
+                    vec![(model.as_str(), container(false))],
+                );
+                f.service.stop_model_container(&f.operation);
+                assert_eq!(
+                    f.port.posts(),
+                    vec![format!("POST /containers/{model}/stop?t=30")]
+                );
+                let record: Value = serde_json::from_slice(
+                    &std::fs::read(f.operation.directory.join("model-container-stop.json"))
+                        .unwrap(),
+                )
+                .unwrap();
+                assert_eq!(record["data"]["outcome"], "STOPPED");
+                assert_eq!(record["data"]["planUnreadable"], true);
+                f.close();
+            },
+        );
     }
 }
