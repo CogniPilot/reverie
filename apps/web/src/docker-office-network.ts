@@ -214,3 +214,71 @@ async function requireOfficeAlias(
   if (!endpoint || endpoint.NetworkID !== id || JSON.stringify(endpoint.Aliases ?? []) !== JSON.stringify([deployment]))
     refuse('DOCKER_FIRST_LAPTOP_NETWORK_ALIAS_CHANGED');
 }
+
+/** Every container the Engine has attached to the bridge, stopped ones included: `network inspect` lists only running
+ * members, and a stopped laptop keeps its endpoint configuration. Positive inventory only. */
+async function attached(command: Pick<DockerEngineCommand, 'run'>, id: string): Promise<string[]> {
+  let text: string;
+  try {
+    text = await command.run([
+      'container',
+      'ls',
+      '--all',
+      '--no-trunc',
+      '--filter',
+      'network=' + id,
+      '--format',
+      '{{.ID}}',
+    ]);
+  } catch (cause) {
+    return refuse('DOCKER_FIRST_LAPTOP_NETWORK_UNCONFIRMED', cause);
+  }
+  const ids = text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line !== '');
+  if (ids.some((value) => !cid.test(value))) refuse('DOCKER_FIRST_LAPTOP_NETWORK_UNCONFIRMED');
+  return ids;
+}
+
+/**
+ * The office network of a hire the office abandoned, taken down again: the office leaves it, then it is removed.
+ * Only exactly the bridge `prepareOfficeNetwork` makes for this employee (its name, its one label, a plain local
+ * bridge), and only while no container but the office is attached to it in any state; anything else is refused and
+ * nothing is changed. Never by force. The caller proves that the hire was abandoned and that the employee never had a
+ * laptop. Each step is settled by reading the Engine again. `absent` when there was no such bridge.
+ */
+export async function releaseOfficeNetwork(
+  command: Pick<DockerEngineCommand, 'run'>,
+  input: { readonly employeeId: string; readonly office: string },
+  requireCurrent: () => void
+): Promise<'removed' | 'absent'> {
+  const name = officeNetworkName(input.employeeId);
+  if (!cid.test(input.office)) throw Error('Fixed office network input required');
+  requireCurrent();
+  const id = (await listed(command, name))[0];
+  if (!id) return 'absent';
+  const alone = async () => {
+    const members = await inspected(command, id, name, input.employeeId),
+      all = await attached(command, id);
+    if ([...members, ...all].some((member) => member !== input.office)) refuse('DOCKER_FIRST_LAPTOP_NETWORK_OCCUPIED');
+    return members.length > 0 || all.length > 0;
+  };
+  if (await alone()) {
+    requireCurrent();
+    try {
+      await command.run(['network', 'disconnect', id, input.office]);
+    } catch {
+      // Settled by the read below.
+    }
+    if (await alone()) refuse('DOCKER_FIRST_LAPTOP_NETWORK_UNCONFIRMED');
+  }
+  requireCurrent();
+  try {
+    await command.run(['network', 'rm', id]);
+  } catch {
+    // Settled by the listing below.
+  }
+  if ((await listed(command, name)).length) refuse('DOCKER_FIRST_LAPTOP_NETWORK_UNCONFIRMED');
+  return 'removed';
+}

@@ -1899,3 +1899,23 @@ describe('EmployeeSupervisor: limits that a laptop holds too much memory for', (
     expect(w.report('a').sentence).not.toContain('The approved limits');
   });
 });
+
+describe('EmployeeSupervisor: the office networks of hires it abandoned', () => {
+  it('takes them down once every half hour under the switch for repairs, and records each in the audit trail', async () => {
+    const w = world([person('a')]);
+    const asked: boolean[] = [];
+    w.ports.releaseAbandonedHires = async (allowed) => {
+      asked.push(allowed(undefined));
+      return allowed(undefined) ? [{ employeeId: 'hire-1' }] : [];
+    };
+    await w.run(29.5);
+    expect(asked).toEqual([true]);
+    expect(w.state.audits.filter((row) => row.action === 'supervisor_release_hire_network')).toEqual([
+      { admin: 'office supervisor', action: 'supervisor_release_hire_network', target: 'hire-1', detail: { id: 'hire-1' } },
+    ]);
+    w.state.flags = { enabled: true, autoRepair: false };
+    await w.run(1);
+    expect(asked).toEqual([true, false]);
+    expect(w.state.audits.filter((row) => row.action === 'supervisor_release_hire_network')).toHaveLength(1);
+  });
+});

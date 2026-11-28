@@ -24,6 +24,7 @@ import {
   hireSid,
   office,
   otherId,
+  otherSid,
   stateRoot,
   workerImage,
 } from './helpers/docker-first-laptop-fixture.js';
@@ -261,6 +262,77 @@ describe('a newly hired employee is given a first laptop by the office', () => {
     await g.make().ensure(hireId, g.authority);
     expect(engine.commands.filter((args) => args[0] === 'network' && args[1] === 'create')).toEqual([]);
     expect(engine.networks.get('c'.repeat(64))!.Containers).toEqual({ [office]: { Name: deployment } });
+  });
+
+  it('takes down the office network of a hire it abandoned, and only that', async () => {
+    const f = await fixture();
+    await f.laptop.request(hireSid, undefined);
+    // The source is never made: the bridge was made and joined first.
+    f.engine.createOutcome = 'not-sent';
+    await f.laptop.ensure(hireId, f.authority).catch(() => undefined);
+    const name = officeNetworkName(hireId);
+    const bridge = () => [...f.engine.networks.values()].find((row) => row.Name === name);
+    expect(bridge()?.Containers).toEqual({ [office]: { Name: deployment } });
+    // A hire that is only stuck is not abandoned: its bridge stays for the next attempt.
+    expect(await f.laptop.releaseAbandoned(() => true)).toEqual([]);
+    expect(bridge()).toBeDefined();
+    // Sent out of the office before any laptop was made: abandoned, but not while repairs are switched off.
+    await f.companyStore.update((state) => {
+      state.employees.find((row) => row.id === hireId)!.desiredRunning = false;
+    });
+    expect(await f.laptop.releaseAbandoned(() => false)).toEqual([]);
+    expect(bridge()).toBeDefined();
+    expect(await f.laptop.releaseAbandoned(() => true)).toEqual([{ employeeId: hireId }]);
+    expect(bridge()).toBeUndefined();
+    expect(f.engine.officeNetworks[name]).toBeUndefined();
+    expect(
+      f.engine.commands.filter((args) => args[0] === 'network' && ['disconnect', 'rm'].includes(args[1]!))
+    ).toEqual([
+      ['network', 'disconnect', expect.any(String), office],
+      ['network', 'rm', expect.any(String)],
+    ]);
+    // Asked again, there is nothing left to do.
+    expect(await f.laptop.releaseAbandoned(() => true)).toEqual([]);
+  });
+
+  it('never takes down a bridge with anything else attached, or of an employee who has a laptop', async () => {
+    const f = await fixture();
+    await f.laptop.request(hireSid, undefined);
+    // The source was made: it is attached to the bridge although it never ran.
+    await f.laptop.ensure(hireId, f.authority);
+    await f.companyStore.update((state) => {
+      state.employees = state.employees.filter((row) => row.id !== hireId);
+    });
+    const name = officeNetworkName(hireId);
+    expect(await f.laptop.releaseAbandoned(() => true)).toEqual([]);
+    expect([...f.engine.networks.values()].map((row) => row.Name)).toEqual([name]);
+    // Without the source, but with another member: refused.
+    for (const id of [...f.engine.containers.keys()]) f.engine.containers.delete(id);
+    const network = [...f.engine.networks.values()][0]!;
+    network.Containers = { ...(network.Containers as Json), ['d'.repeat(64)]: { Name: 'someone-else' } };
+    expect(await f.laptop.releaseAbandoned(() => true)).toEqual([]);
+    expect(f.engine.networks.size).toBe(1);
+    // An employee who has a laptop record, sent out of the office, with a bridge of the same form: never.
+    const entry = f.journal.entry(hireSid)!;
+    fs.appendFileSync(
+      join(f.directory, 'docker-first-laptop.jsonl'),
+      JSON.stringify({
+        ...entry,
+        operationId: '99999999-9999-4999-8999-999999999999',
+        sessionId: otherSid,
+        plan: { ...entry.plan!, employeeId: otherId },
+        source: { phase: 'pending' },
+      }) + '\n'
+    );
+    await f.engine.prepareOfficeNetwork(otherId, deployment, () => {});
+    await f.companyStore.update((state) => {
+      state.employees.find((row) => row.id === otherId)!.desiredRunning = false;
+    });
+    expect(await f.laptop.releaseAbandoned(() => true)).toEqual([]);
+    expect(f.engine.networks.size).toBe(2);
+    expect(
+      f.engine.commands.filter((args) => args[0] === 'network' && ['disconnect', 'rm'].includes(args[1]!))
+    ).toEqual([]);
   });
 
   it('reads the storage root only where every other laptop agrees on it', () => {

@@ -231,6 +231,14 @@ export interface EmployeeSupervisorPorts {
     guard: SupervisorPoolGuard,
     step?: SupervisorPoolStep
   ): Promise<SupervisorPoolResult>;
+  /**
+   * Take down the office network of every hire the office abandoned before any laptop of the employee was made
+   * (`DockerFirstLaptop.releaseAbandoned`), where `allowed` holds for the hire's owner. Returns those taken down.
+   * Absent where the office makes no first laptops.
+   */
+  releaseAbandonedHires?(
+    allowed: (owner: string | undefined) => boolean
+  ): Promise<readonly { readonly employeeId: string; readonly owner?: string }[]>;
   /** A fresh read of the stored home of this employee's stopped laptop. Absent where the office cannot read one. */
   readStoredHome?(employee: SupervisedEmployee, guard: SupervisorGuard): Promise<SupervisorStoredHomeReading>;
   /**
@@ -320,6 +328,8 @@ export interface EmployeeSupervisorLimits {
   readonly stepDeadlineMs?: number;
   /** After this long without reading any laptop, the office asks for its own restart. */
   readonly officeBlindRestartMs?: number;
+  /** How often the office looks for the office networks of hires it abandoned (`releaseAbandonedHires`). */
+  readonly abandonedHireSweepMs?: number;
   /** A restart of the office no longer ago than this counts as tried for the fault that stands now. */
   readonly officeRestartTriedMs?: number;
 }
@@ -344,6 +354,7 @@ export const SUPERVISOR_LIMITS: Required<EmployeeSupervisorLimits> = {
   occupiedRebuildSpacingMs: 60 * 60_000,
   sharedCauseProbeMs: 30 * 60_000,
   officeBlindRestartMs: 30 * 60_000,
+  abandonedHireSweepMs: 30 * 60_000,
   officeRestartTriedMs: 6 * 60 * 60_000,
   stepDeadlineMs: OVERDUE_OPERATION_MS,
 };
@@ -535,6 +546,9 @@ export class EmployeeSupervisor {
   readonly #operating = new Set<string>();
   /** Rebuilds an escalation agent asked for, taken at the start of the next pass (`requestRebuild`). In memory. */
   readonly #rebuildRequests = new Map<string, (result: SupervisorActionResult) => void>();
+  /** When the office next looks for the networks of abandoned hires, and the look that is running. In memory. */
+  #hireSweepDue = 0;
+  #hireSweep?: Promise<void>;
   readonly #startedAt: number;
   #flight?: Promise<void>;
   #closed = false;
@@ -795,7 +809,40 @@ export class EmployeeSupervisor {
     }
     if (!this.#closed) await this.#keepLimits(employees);
     if (!this.#closed) await this.#keepHomeRecords(employees);
+    if (!this.#closed) this.#releaseAbandonedHires();
     await this.#persist();
+  }
+
+  /**
+   * At most once per `abandonedHireSweepMs`, and never beside a look that is still running: the office network of a
+   * hire the office abandoned is taken down, under the owner's switch for repairs. The pass does not wait for it.
+   * Each bridge taken down is recorded in the audit trail.
+   */
+  #releaseAbandonedHires(): void {
+    const release = this.ports.releaseAbandonedHires?.bind(this.ports);
+    const now = this.ports.now();
+    if (!release || this.#hireSweep || now < this.#hireSweepDue) return;
+    this.#hireSweepDue = now + this.#resolved.abandonedHireSweepMs;
+    const allowed = (owner: string | undefined) => {
+      const flags = this.ports.flags(owner);
+      return !this.#closed && this.ports.ready() && flags.enabled && flags.autoRepair;
+    };
+    this.#hireSweep = release(allowed)
+      .then((removed) => {
+        for (const row of removed) {
+          this.ports.log(`[supervisor] took down the office network of an abandoned hire (${row.employeeId})`);
+          this.ports.audit({
+            admin: 'office supervisor',
+            action: 'supervisor_release_hire_network',
+            target: row.employeeId,
+            detail: { id: row.employeeId, ...(row.owner === undefined ? {} : { owner: row.owner }) },
+          });
+        }
+      })
+      .catch((error: unknown) => this.ports.log(`[supervisor] abandoned hires: ${describe(error)}`))
+      .finally(() => {
+        this.#hireSweep = undefined;
+      });
   }
 
   /**

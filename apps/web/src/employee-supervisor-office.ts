@@ -392,6 +392,8 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
           readStoredHome: (employee: SupervisedEmployee, guard: SupervisorGuard) => laptops.storedHome(employee, guard),
           storedHomeCheck: () => laptops.storedHomeCheck(),
           rememberHome: (employee: SupervisedEmployee, guard: SupervisorGuard) => laptops.rememberHome(employee, guard),
+          releaseAbandonedHires: (allowed: (owner: string | undefined) => boolean) =>
+            laptops.releaseAbandonedHires(allowed),
         }
       : {}),
     actions: {

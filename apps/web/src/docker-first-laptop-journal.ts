@@ -130,6 +130,14 @@ export class DockerFirstLaptopJournal {
       .at(-1);
   }
 
+  /** The newest state of every session's newest operation that has a plan: every hire the office has begun to make
+   * a laptop for, and so may have made an office network for. */
+  planned(): DockerFirstLaptopEntry[] {
+    const newest = new Map<string, DockerFirstLaptopEntry>();
+    for (const entry of this.#entries()) newest.set(entry.sessionId, entry);
+    return [...newest.values()].filter((entry) => entry.plan !== undefined);
+  }
+
   #append(next: DockerFirstLaptopEntry): DockerFirstLaptopEntry {
     const parsed = DockerFirstLaptopEntry.parse(next);
     appendDockerPrivateJournal(this.path, JSON.stringify(parsed) + '\n', refusals);

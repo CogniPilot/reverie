@@ -442,7 +442,11 @@ Then, each step idempotent and settled by reading the Engine again:
    deployment name) attached as its only member and only alias
    (`docker-office-network.ts`). This is the exact form the deployment tooling
    accepts for a bridge the office gained while it ran; it makes none itself.
-   A bridge of that name with any other member or label is refused.
+   A bridge of that name with any other member or label is refused. Until the
+   laptop is running, the office is the bridge's only member; an office update
+   made in that window carries the bridge as it is
+   (`crates/reverie-deployment`, `networks/worker.rs`: the console as the only
+   member, the exact name above and the employee label as its only label).
 3. The intent to create the source, written first; the worker image's store
    preparation and the seat folder; the creation under a name derived from the
    operation. A lost reply or an office restart finds the same container by its
@@ -457,6 +461,22 @@ It never acts for an employee who has, or has had, a laptop record, a published
 laptop or a container labelled as theirs (those are rebuilt), never for a
 session the hire did not record, and never changes the employee record
 (SPEC_0007). It respects `supervisorStandingDefaults`.
+
+A hire the office abandoned leaves its office network behind. Every half
+hour the supervisor looks for one (`DockerFirstLaptop.releaseAbandoned`), under
+`supervisorEnabled` and `supervisorAutoRepair` of the hire's owner. A hire is
+abandoned when its first-laptop record has a plan and the employee was removed
+or sent out of the office, and the employee never had a laptop record, a
+binding or a container labelled as theirs (a positive listing, any state).
+Then the office leaves the bridge (`network disconnect`) and removes it
+(`network rm`), never by force, and only while it is exactly the bridge step 2
+makes and nothing but the office is attached to it in any state
+(`docker-office-network.ts` `releaseOfficeNetwork`). Anything else is left as
+it is. A hire that is only stuck (an image that is not there yet, a store
+preparation that failed) is not abandoned: its bridge stays for the next
+attempt. Each bridge taken down is in the audit trail as
+`supervisor_release_hire_network`. An employee sent out and back in later is
+given the bridge again by step 2.
 
 What still needs a person: an office in which no other employee has a laptop
 record and an approved layout and limits. There is no approved home root, user,

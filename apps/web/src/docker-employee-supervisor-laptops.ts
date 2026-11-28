@@ -175,7 +175,8 @@ export interface DockerSupervisorLaptopDeps {
   readonly limits?: Pick<DockerLaptopLimitUpkeep, 'finished' | 'restore' | 'flightActive'>;
   readonly absent: Pick<DockerAbsentReprovision, 'previewRebuild' | 'rebuild' | 'flightActive'>;
   /** The first laptop of a newly hired employee (docker-first-laptop.ts). Absent where the office makes none. */
-  readonly firstLaptop?: Pick<DockerFirstLaptop, 'pending' | 'ensure' | 'flightActive'>;
+  readonly firstLaptop?: Pick<DockerFirstLaptop, 'pending' | 'ensure' | 'flightActive'> &
+    Partial<Pick<DockerFirstLaptop, 'releaseAbandoned'>>;
   /** The plan moves' journal, for the candidate laptops that abandoned moves of an employee left behind. */
   readonly moves?: () => Pick<DockerAbsentReprovisionPlanMoves, 'abandonedCandidateRecords'> | undefined;
   /** The office's own terminal object for a session, when it has one. */
@@ -419,6 +420,13 @@ export class DockerSupervisorLaptops {
       ...(pending ? { rebuildPending: true } : {}),
       ...(first ? { firstLaptop: true } : {}),
     };
+  }
+
+  /** The office networks of hires the office abandoned, taken down (`DockerFirstLaptop.releaseAbandoned`). */
+  releaseAbandonedHires(
+    allowed: (owner: string | undefined) => boolean
+  ): Promise<readonly { readonly employeeId: string; readonly owner?: string }[]> {
+    return this.deps.firstLaptop?.releaseAbandoned?.(allowed) ?? Promise.resolve([]);
   }
 
   flightActive(employeeId: string): boolean {
