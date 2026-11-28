@@ -1982,6 +1982,12 @@ not know (for example a permission added later), the office starts without
 them, logs their names once, and every save puts them back where they were.
 Only a change that would remove the record holding such a key (an employee
 row, say) is refused, with a sentence naming the keys; other saves continue.
+A record found by its `id` keeps its keys wherever it moves. A record without
+an `id` (a company's settings, for one) is known by what it held: its keys go
+back to the one record that still holds exactly that, or, when it was edited,
+to its place while no other record of its list moved or changed. A save that
+would leave the office unable to tell which record is the one (it was removed,
+or others moved around it) is refused, never written into another record.
 Unknown settings in the image's runtime configuration are logged and ignored.
 
 **An update the new image cannot start on.** Before an update stops the

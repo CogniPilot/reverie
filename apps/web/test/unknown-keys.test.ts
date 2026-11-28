@@ -71,11 +71,44 @@ describe('parsing with keys this version does not know', () => {
       plain: [{ n: 1, extra: 2 }],
     });
     const removed = { ...value, rows: [], plain: [...value.plain, { n: 2 }] };
-    expect(withUnknownKeys(removed, unknown).dropped.sort()).toEqual(['plain[0].extra', 'rows[id=r1].flags.b']);
+    // The element without an id is still there, unchanged, with another one added: its key goes back to it.
+    expect(withUnknownKeys(removed, unknown)).toMatchObject({
+      dropped: ['rows[id=r1].flags.b'],
+      value: { plain: [{ n: 1, extra: 2 }, { n: 2 }] },
+    });
     expect(() => parseKeepingUnknownKeys(Schema, { version: 2, rows: [], plain: [] })).toThrow();
     expect(() =>
       parseKeepingUnknownKeys(Schema, { version: 1, rows: [{ id: 3, flags: { a: true }, z: 1 }], plain: [] })
     ).toThrow();
+  });
+});
+
+describe('an unknown key inside an array whose elements have no id', () => {
+  const read = () =>
+    parseKeepingUnknownKeys(Schema, {
+      version: 1,
+      rows: [],
+      plain: [{ n: 1, extra: 'of one' }, { n: 2 }, { n: 3 }],
+    });
+
+  it('follows its element when the array is reordered, and stays with it through an edit in place', () => {
+    const { value, unknown } = read();
+    const moved = { ...value, plain: [{ n: 3 }, { n: 1 }, { n: 2 }] };
+    expect(withUnknownKeys(moved, unknown)).toEqual({
+      value: { ...moved, plain: [{ n: 3 }, { n: 1, extra: 'of one' }, { n: 2 }] },
+      dropped: [],
+    });
+    // Its own element edited, nothing else moved: the same element.
+    const edited = { ...value, plain: [{ n: 10 }, { n: 2 }, { n: 3 }] };
+    expect(withUnknownKeys(edited, unknown).value.plain[0]).toEqual({ n: 10, extra: 'of one' });
+  });
+
+  it('is never put into a different element: such a write is refused', () => {
+    const { value, unknown } = read();
+    // The element that held it was removed and another added: same length, every place now another element.
+    const replaced = { ...value, plain: [{ n: 2 }, { n: 3 }, { n: 4 }] };
+    expect(withUnknownKeys(replaced, unknown)).toMatchObject({ dropped: ['plain[0].extra'] });
+    expect(withUnknownKeys(replaced, unknown).value.plain).toEqual([{ n: 2 }, { n: 3 }, { n: 4 }]);
   });
 });
 

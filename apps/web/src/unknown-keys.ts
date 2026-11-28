@@ -5,12 +5,25 @@
  * writes back, that refusal turned one key from a newer version (an employee permission, a runtime setting) into an
  * office that could not start. Here the keys the schema reports as unrecognized are taken out and remembered, and
  * the rest is parsed as before: every other problem still fails the read. A writer puts the remembered keys back
- * where they were (`withUnknownKeys`) and refuses only a write that would lose one.
+ * where they were (`withUnknownKeys`) and refuses only a write that would lose one, or that would put one into another
+ * object than the one it came from.
  */
 import type { z } from 'zod';
 
-/** One step to the object that held an unknown key: a property name, or an array element by its `id` or place. */
-export type UnknownKeyStep = string | { readonly index: number; readonly length: number; readonly id?: string };
+/**
+ * One step to the object that held an unknown key: a property name, or an array element by its `id`. An element
+ * without an `id` is known by what it held as read (`element`, and `siblings` for each element of its array), so a
+ * key is put back only into that same element.
+ */
+export type UnknownKeyStep =
+  | string
+  | {
+      readonly index: number;
+      readonly length: number;
+      readonly id?: string;
+      readonly element?: string;
+      readonly siblings?: readonly string[];
+    };
 
 /** A key this build's schema does not know: where it was, its name and its value, kept as read. */
 export interface UnknownKey {
@@ -60,7 +73,11 @@ export function parseKeepingUnknownKeys<S extends z.ZodType>(
   const unknown: UnknownKey[] = [];
   for (let round = 0; round < MAX_ROUNDS; round++) {
     const result = schema.safeParse(pruned);
-    if (result.success) return { value: result.data, unknown: [...unknown, ...strippedAtTop(pruned, result.data)] };
+    if (result.success)
+      return {
+        value: result.data,
+        unknown: [...identified(unknown, result.data), ...strippedAtTop(pruned, result.data)],
+      };
     const issues = result.error.issues;
     if (issues.some((issue) => issue.code !== 'unrecognized_keys')) throw result.error;
     for (const issue of issues) {
@@ -73,7 +90,50 @@ export function parseKeepingUnknownKeys<S extends z.ZodType>(
     }
   }
   const value: z.infer<S> = schema.parse(pruned);
-  return { value, unknown: [...unknown, ...strippedAtTop(pruned, value)] };
+  return { value, unknown: [...identified(unknown, value), ...strippedAtTop(pruned, value)] };
+}
+
+/** A fixed text of a value: the same for the same content whatever the order of its keys. */
+function print(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(print).join(',')}]`;
+  if (!isHolder(value)) return JSON.stringify(value) ?? 'undefined';
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${print(value[key])}`).join(',')}}`;
+}
+
+/** Each step into an element without an `id` learns what that element and its array held, as parsed. */
+function identified(unknown: readonly UnknownKey[], parsed: unknown): UnknownKey[] {
+  return unknown.map((entry) => {
+    let current: unknown = parsed;
+    const at = entry.at.map((step) => {
+      if (typeof step === 'string') {
+        current = isHolder(current) ? current[step] : undefined;
+        return step;
+      }
+      const array = Array.isArray(current) ? (current as unknown[]) : undefined;
+      current = array?.[step.index];
+      if (step.id !== undefined || !array || array.length !== step.length) return step;
+      return { ...step, element: print(current), siblings: array.map(print) };
+    });
+    return { ...entry, at };
+  });
+}
+
+/**
+ * The element of `array` that a step without an `id` names: the one element that holds what it held as read, or,
+ * when it was edited, the element at its place while every other element is as read. Undefined otherwise: a write
+ * that removed it, or moved others around it, cannot say which element it is.
+ */
+function sameElement(array: readonly unknown[], step: Exclude<UnknownKeyStep, string>): unknown {
+  const prints = array.map(print);
+  const same = prints.flatMap((value, index) => (value === step.element ? [index] : []));
+  if (same.length === 1) return array[same[0]!];
+  const siblings = step.siblings;
+  const inPlace =
+    !!siblings &&
+    prints.length === siblings.length &&
+    prints.every((value, index) => index === step.index || value === siblings[index]);
+  return inPlace ? array[step.index] : undefined;
 }
 
 /**
@@ -97,6 +157,8 @@ function find(root: unknown, at: readonly UnknownKeyStep[]): Holder | undefined 
     } else if (step.id !== undefined) {
       const matches = current.filter((element) => isHolder(element) && element.id === step.id);
       current = matches.length === 1 ? matches[0] : undefined;
+    } else if (step.element !== undefined) {
+      current = sameElement(current, step);
     } else {
       // Without an id, a place in the array means the same element only while the array keeps its length.
       current = current.length === step.length ? current[step.index] : undefined;
