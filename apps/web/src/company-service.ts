@@ -206,6 +206,11 @@ export interface CompanyServiceDeps {
    * office attendance.
    */
   escalationGrant?(actor: EscalationActorBinding, targetEmployeeId: string, permission: EscalationGrantable): boolean;
+  /**
+   * An agent acted on another employee through its own owner-granted permission. An open escalation that asked
+   * this agent about that employee records it (supervisor-escalation.ts `noteAction`). Grants nothing.
+   */
+  escalationActed?(actor: EscalationActorBinding, targetEmployeeId: string, permission: EscalationGrantable): void;
   /** The employee whose escalation this agent was granted for, where it holds one: named in a refusal. */
   escalationScope?(actor: EscalationActorBinding): string | undefined;
   /** An open escalation lets this agent binding move this one employee to this plan (its recorded choice). */
@@ -558,6 +563,12 @@ export class CompanyService {
       throw new CompanyError(
         ACTION_REFUSALS[permission].required + this.escalationScopeNote(actor),
         403
+      );
+    if (actor && permission !== 'manageOffice' && actor.permissions[permission] === true)
+      this.deps.escalationActed?.(
+        { employeeId: actor.id, sessionId: actor.sessionId, sessionGeneration: actor.sessionGeneration },
+        target.id,
+        permission
       );
     const recipe = JSON.stringify(target.runtimeRecipe);
     const current = (state = this.store.snapshot()) =>

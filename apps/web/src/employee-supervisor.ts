@@ -53,6 +53,7 @@ import {
   moveOwnsLaptop,
   newSupervisorRound,
   officeReading,
+  parkedScreenProblem,
   requestedRebuildWait,
   resumeSupervisorHistory,
   sightEmployee,
@@ -191,6 +192,13 @@ export interface EmployeeSupervisorPorts {
    * a step reads the pane itself.
    */
   prepareGlance?(employee: SupervisedEmployee): Promise<void>;
+  /**
+   * The office process before this one left this employee parked on a start-up screen it had proved, and this process
+   * only attached to the pane after it started. Hand the terminal that launch evidence (`Session.carryParkedLaunch`),
+   * so a screen no row of the table names is still found after the restart. Undefined while the terminal is not
+   * attached yet, and it is asked again at the next look; true or false once it was answered.
+   */
+  carryParkedLaunch?(employee: SupervisedEmployee): boolean | undefined;
   openMove(employee: SupervisedEmployee): Promise<SupervisorMove | undefined>;
   planSignedIn?(accountId: string): Promise<boolean | undefined>;
   /**
@@ -552,6 +560,8 @@ export class EmployeeSupervisor {
   readonly #operating = new Set<string>();
   /** Rebuilds an escalation agent asked for, taken at the start of the next pass (`requestRebuild`). In memory. */
   readonly #rebuildRequests = new Map<string, (result: SupervisorActionResult) => void>();
+  /** Employees the office process before this one left parked on a start-up screen, until their terminal took it. */
+  readonly #parkedAtStart: Set<string>;
   /** When the office next looks for the networks of abandoned hires, and the look that is running. In memory. */
   #hireSweepDue = 0;
   #hireSweep?: Promise<void>;
@@ -567,6 +577,9 @@ export class EmployeeSupervisor {
   ) {
     // The pacing is kept across an office start; the clocks that count what this process has watched are not.
     this.#histories = new Map([...ports.load()].map(([id, history]) => [id, resumeSupervisorHistory(history, policy)]));
+    this.#parkedAtStart = new Set(
+      [...this.#histories].filter(([, history]) => parkedScreenProblem(history.fingerprint)).map(([id]) => id)
+    );
     this.#startedAt = ports.now();
     this.#resolved = { ...SUPERVISOR_LIMITS, ...limits };
   }
@@ -1379,8 +1392,22 @@ export class EmployeeSupervisor {
     };
   }
 
+  /**
+   * An office restart keeps every laptop running, and the new process only attaches to their panes, so its terminal
+   * has no launch of its own to prove that a pane never reached its composer. Without the proof of the process
+   * before it, an agent parked on a screen no row of the table names would read as running for good. That proof is
+   * the history it left: the problem was a parked screen, which is never recorded on the screen's words alone.
+   * Handed over once per employee and process, before the first look that reads the pane.
+   */
+  #carryParked(employee: SupervisedEmployee): void {
+    if (!this.#parkedAtStart.has(employee.id)) return;
+    if (this.ports.carryParkedLaunch && this.ports.carryParkedLaunch(employee) === undefined) return;
+    this.#parkedAtStart.delete(employee.id);
+  }
+
   async #observe(employee: SupervisedEmployee, enabled: boolean, fresh = false): Promise<SupervisorObservation> {
     this.#reused = false;
+    this.#carryParked(employee);
     await this.ports.prepareGlance?.(employee).catch(() => undefined);
     const glance = this.ports.glance(employee);
     if (!enabled) return glance;

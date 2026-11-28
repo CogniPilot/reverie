@@ -72,6 +72,8 @@
  * {@link FirstRunScan} is the time and attempt bookkeeping around the matcher.
  */
 
+import { limitPromptSurface } from './employee-model-policy.js';
+import { detectUsageLimitPause } from './usage-limit-patterns.js';
 import { stripAnsi } from './utils/index.js';
 
 /** Ink's selection marker. The only marked row while a menu is up. */
@@ -431,6 +433,8 @@ export interface StartupScreenStatus {
   /** True while the office is still working through it; false once it has given up or never would. */
   readonly answering: boolean;
   readonly shown: StartupScreenProof;
+  /** The provider's usage-limit menu only: when the limit it states resets, epoch ms, where that parses. */
+  readonly resetAt?: number;
 }
 
 export function startupScreenStatus(
@@ -482,6 +486,28 @@ export const UNKNOWN_STARTUP_SCREEN: StartupScreenStatus = Object.freeze({
   shown: 'launch',
 });
 
+/**
+ * The status of a pane that is short of its composer on the provider's usage-limit menu ("What do you want to do?
+ * … Stop and wait for limit to reset"). It takes the place of the composer, so a launch that resumes a conversation
+ * on a plan at its limit stops there. No row of the table answers it: one of its options buys usage credits. It is
+ * named so that the supervisor and the agents it asks know what holds the employee: a fresh laptop shows the same
+ * menu until the limit resets, and a plan with room is what helps.
+ */
+export const USAGE_LIMIT_MENU_SCREEN: StartupScreenStatus = Object.freeze({
+  id: 'usage-limit-menu',
+  label: "the provider's usage-limit menu",
+  kind: 'first-run',
+  answering: false,
+  shown: 'launch',
+});
+
+/** A screen no row names, read as the usage-limit menu where it is that menu, with the reset it states. */
+function unnamedStartupScreen(text: string, now: number): StartupScreenStatus {
+  if (limitPromptSurface(text) !== 'menu') return UNKNOWN_STARTUP_SCREEN;
+  const resetAt = detectUsageLimitPause(stripAnsi(text), now)?.resetAt;
+  return resetAt !== undefined && resetAt > now ? { ...USAGE_LIMIT_MENU_SCREEN, resetAt } : USAGE_LIMIT_MENU_SCREEN;
+}
+
 /** What a session's own scan says about its launch, for {@link readStartupScreen}. */
 export interface StartupScanView {
   readonly active: boolean;
@@ -516,7 +542,7 @@ export function readStartupScreen(
   // Without a usable mark the scan could never have seen a composer, so its silence about one says nothing. And a
   // CLI that does not say where its composer is cannot be shown to be without one.
   if (mark.length < 3 || !options.composerGlyph || compact === '' || compact.includes(mark)) return null;
-  return UNKNOWN_STARTUP_SCREEN;
+  return unnamedStartupScreen(text, now);
 }
 
 const SHAPE_ROWS = 16;
@@ -669,6 +695,8 @@ export class FirstRunScan {
   private attempts = new Map<string, number>();
   private extended = new Set<string>();
   private launched = false;
+  /** The pane of the last arm was only attached to (`attached`). */
+  private attachedOnly = false;
   private shaped = new Set<string>();
 
   constructor(private readonly limits: FirstRunScanLimits = FIRST_RUN_LIMITS) {}
@@ -683,6 +711,7 @@ export class FirstRunScan {
     this.attempts = new Map();
     this.extended = new Set();
     this.launched = true;
+    this.attachedOnly = false;
     this.shaped = new Set();
   }
 
@@ -692,6 +721,20 @@ export class FirstRunScan {
    */
   attached(): void {
     this.launched = false;
+    this.attachedOnly = true;
+  }
+
+  /**
+   * The office process before this one proved the pane it launched parked short of its composer, and this process
+   * only attached to that pane (an office restart keeps every laptop running). Its launch evidence is carried over:
+   * the pane is taken as launched by this office, exactly as if this process had launched it. Refused (false) for a
+   * pane this process launched itself, which has evidence of its own, and for one whose composer this process has
+   * seen since it attached: that launch reached its composer, for good. Never opens the scan or permits a key.
+   */
+  carried(): boolean {
+    if (!this.attachedOnly || this.ended === 'composer') return false;
+    this.launched = true;
+    return true;
   }
 
   /**

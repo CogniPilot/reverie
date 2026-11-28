@@ -75,7 +75,9 @@ const File = z
     version: z.literal(1),
     purpose: z.literal('supervisor-escalations-v1'),
     escalations: z.array(Escalation).max(ESCALATION_POLICY.maxClosed + ESCALATION_POLICY.maxOpen),
-    cooldowns: z.array(z.object({ employeeId: id, fingerprint: phrase(200), until: time }).strict()).max(512),
+    cooldowns: z
+      .array(z.object({ employeeId: id, fingerprint: phrase(200), until: time, fixerId: id.optional() }).strict())
+      .max(512),
     streaks: z.record(
       id,
       z

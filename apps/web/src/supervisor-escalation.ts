@@ -23,6 +23,8 @@ import type { SupervisorActionResult, SupervisorAuditEntry, SupervisorReport } f
 import type { PlanMoveActor } from './plan-fallback.js';
 import { limitPromptSurface, paneRefusesCommand } from './employee-model-policy.js';
 import {
+  agentDid,
+  barredFixers,
   betterPlanNotice,
   checkPlanChoice,
   chooseFixer,
@@ -37,6 +39,7 @@ import {
   escalationTrigger,
   needsOwnerNotice,
   nextStreak,
+  noEffectNotice,
   redact,
   trackHealthy,
   ESCALATION_GRANT,
@@ -296,7 +299,7 @@ export class SupervisorEscalations {
     // A move the agent started is not cut off by the clock or by a healthy reading: it ends first.
     if (closing && this.#moving(followed) && (closing.outcome === 'recovered' || closing.outcome === 'timed-out'))
       return;
-    if (closing) this.#close(followed, closing.outcome, closing.reason, 'office');
+    if (closing) this.#close(followed, closing.outcome, closing.reason, 'office', report);
   }
 
   #candidates(employees: readonly EscalationEmployee[], reports: Map<string, SupervisorReport>): FixerCandidate[] {
@@ -331,7 +334,9 @@ export class SupervisorEscalations {
       const fingerprint = escalationFingerprint(report);
       if (escalationRefusal(this.#state, employee.employeeId, fingerprint, now, this.policy)) continue;
       const settings = this.ports.settings(employee.owner);
-      const fixer = chooseFixer(this.#candidates(employees, reports), employee, settings);
+      const barred = barredFixers(this.#state, employee.employeeId, fingerprint, now);
+      const candidates = this.#candidates(employees, reports).filter((row) => !barred.has(row.employeeId));
+      const fixer = chooseFixer(candidates, employee, settings);
       if (!fixer) {
         this.#unstaffedNote(employee, now);
         continue;
@@ -434,8 +439,17 @@ export class SupervisorEscalations {
     return this.#plans.map((plan) => ({ ...plan, current: plan.id === employee?.planAccountId }));
   }
 
-  #close(escalation: SupervisorEscalation, outcome: EscalationOutcome, reason: string, by: string): void {
-    const now = this.ports.now();
+  #close(
+    escalation: SupervisorEscalation,
+    outcome: EscalationOutcome,
+    reason: string,
+    by: string,
+    /** The employee's report at the close, where one was read for their binding. */
+    report?: SupervisorReport
+  ): void {
+    const now = this.ports.now(),
+      did = agentDid(escalation),
+      noEffect = this.#noEffect(escalation, outcome, report);
     const closed = this.#step(
       {
         ...escalation,
@@ -444,12 +458,15 @@ export class SupervisorEscalations {
         reason: redact(reason, 400),
         grant: { ...escalation.grant, revokedAt: now },
       },
-      { kind: 'closed', outcome, detail: `${by}: ${redact(reason, 300)}` }
+      { kind: 'closed', outcome, detail: `${by}: ${redact(reason, 200)}; ${escalation.fixer.name} did: ${did}` }
     );
     this.#replace(closed);
-    this.#coolDown(escalation.employeeId, escalation.fingerprint, now + cooldownAfter(outcome, this.policy));
-    this.#coolDown(escalation.employeeId, EMPLOYEE_FLOOR, now + employeeFloorAfter(outcome, this.policy));
-    this.#record(closed, 'supervisor_escalation_close', { outcome, reason: closed.reason, by });
+    if (noEffect) this.#askAnother(closed, did, now);
+    else {
+      this.#coolDown(escalation.employeeId, escalation.fingerprint, now + cooldownAfter(outcome, this.policy));
+      this.#coolDown(escalation.employeeId, EMPLOYEE_FLOOR, now + employeeFloorAfter(outcome, this.policy));
+    }
+    this.#record(closed, 'supervisor_escalation_close', { outcome, reason: closed.reason, by, did, noEffect });
     this.#record(closed, 'supervisor_escalation_grant_revoked', { grantId: closed.grant.id });
     if (outcome === 'needs-owner')
       this.#tellOwner(closed, needsOwnerNotice(closed, reason), by === closed.fixer.name ? closed.fixer : undefined);
@@ -467,13 +484,69 @@ export class SupervisorEscalations {
     }
   }
 
-  /** One cooldown of one employee, replacing an earlier one of the same fingerprint. One that has ended adds none. */
-  #coolDown(employeeId: string, fingerprint: string, until: number): void {
+  /**
+   * The escalation ran to its deadline and the employee still shows the same problem: what the agent did changed
+   * nothing. Such an escalation is not closed and forgotten for hours.
+   */
+  #noEffect(
+    escalation: SupervisorEscalation,
+    outcome: EscalationOutcome,
+    report: SupervisorReport | undefined
+  ): boolean {
+    return (
+      outcome === 'timed-out' &&
+      !!report &&
+      report.condition !== 'healthy' &&
+      escalationFingerprint(report) === escalation.fingerprint
+    );
+  }
+
+  /**
+   * After an escalation that changed nothing: another agent may be asked about the same problem after
+   * `noEffectRetryMs`, the same agent about this employee only after `cooldownMs`. The owner's office room is told
+   * once, with what the agent did, and the next agent's brief lists this escalation among the steps already taken.
+   */
+  #askAnother(closed: SupervisorEscalation, did: string, now: number): void {
+    const otherAt = now + this.policy.noEffectRetryMs,
+      sameAt = now + this.policy.cooldownMs;
+    this.#coolDown(closed.employeeId, closed.fingerprint, otherAt);
+    this.#coolDown(closed.employeeId, EMPLOYEE_FLOOR, otherAt);
+    // The code of a problem drifts, so the agent is not asked again about this employee at all meanwhile.
+    this.#coolDown(closed.employeeId, EMPLOYEE_FLOOR, sameAt, closed.fixer.employeeId);
+    const streak = this.#state.streaks[closed.employeeId];
+    const step: EscalationStep = {
+      at: now,
+      kind: 'escalation',
+      outcome: 'no change',
+      detail: redact(`${closed.fixer.name} was asked; did: ${did}`, 200),
+    };
+    const steps = [...(streak?.fingerprint === closed.fingerprint ? streak.steps : []), step].slice(-8);
+    this.#set({
+      streaks: {
+        ...this.#state.streaks,
+        [closed.employeeId]: {
+          fingerprint: closed.fingerprint,
+          count: streak?.count ?? 0,
+          lastAt: streak?.lastAt ?? now,
+          steps,
+        },
+      },
+    });
+    this.#tellOwner(closed, noEffectNotice(closed, did, otherAt, sameAt));
+  }
+
+  /**
+   * One cooldown of one employee, replacing an earlier one of the same fingerprint and agent. One that has ended adds
+   * none. With `fixerId` it bars only that agent.
+   */
+  #coolDown(employeeId: string, fingerprint: string, until: number, fixerId?: string): void {
     if (until <= this.ports.now()) return;
+    const same = (row: EscalationState['cooldowns'][number]) =>
+      row.employeeId === employeeId && row.fingerprint === fingerprint && row.fixerId === fixerId;
     this.#set({
       cooldowns: [
-        ...this.#state.cooldowns.filter((row) => !(row.employeeId === employeeId && row.fingerprint === fingerprint)),
-        { employeeId, fingerprint, until },
+        ...this.#state.cooldowns.filter((row) => !same(row)),
+        { employeeId, fingerprint, until, ...(fixerId === undefined ? {} : { fixerId }) },
       ],
     });
   }
@@ -557,14 +630,26 @@ export class SupervisorEscalations {
     return row ? row.employeeName : undefined;
   }
 
-  #grantUsed(escalation: SupervisorEscalation, permission: EscalationPermission): void {
-    const key = `${escalation.id}:${permission}`,
+  /**
+   * The agent of an open escalation acted on its employee through an owner route that its own owner-granted
+   * permission admitted, so the escalation's grant was not asked (`permits`). It is recorded on the escalation all
+   * the same, so that what the agent did is known when the escalation closes. Grants nothing.
+   */
+  noteAction(caller: EscalationBinding, targetEmployeeId: string, permission: EscalationPermission): void {
+    const escalation = this.#open().find(
+      (row) => row.employeeId === targetEmployeeId && sameBinding(row.fixer, caller)
+    );
+    if (escalation) this.#grantUsed(escalation, permission, 'acted');
+  }
+
+  #grantUsed(escalation: SupervisorEscalation, permission: EscalationPermission, kind = 'grant-used'): void {
+    const key = `${escalation.id}:${kind}:${permission}`,
       now = this.ports.now(),
       last = this.#grantUses.get(key);
     if (last !== undefined && now - last < GRANT_USE_MS) return;
     this.#grantUses.set(key, now);
-    this.#replace(this.#step(escalation, { kind: 'grant-used', detail: permission }));
-    this.#record(escalation, 'supervisor_escalation_grant_used', { permission });
+    this.#replace(this.#step(escalation, { kind, detail: permission }));
+    this.#record(escalation, `supervisor_escalation_${kind.replaceAll('-', '_')}`, { permission });
     void this.#persist();
   }
 

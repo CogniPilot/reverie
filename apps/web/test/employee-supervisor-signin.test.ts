@@ -231,10 +231,11 @@ describe('the sign-in is in place and the agent still shows the sign-in screen',
   it('keeps the limits every rebuild keeps', () => {
     const noLayout = atSignIn({ laptop: { ...atSignIn().laptop, templateOnRecord: false } });
     expect(assessEmployee(noLayout, placed(), REPAIR, 10 * MINUTE).next.action).toBeNull();
-    // The limit per day is a pause that says when it lifts, as for every rebuild.
+    // The limit per day is a pause that says when it lifts. A parked agent loses nothing to a rebuild, so once the
+    // day's rebuilds are spent the next one waits three hours after the last, not a day after the first.
     const today = { ...placed(), rebuilds: [MINUTE, 2 * MINUTE] };
     const paused = assessEmployee(atSignIn(), today, REPAIR, 10 * MINUTE);
-    expect(paused.next).toMatchObject({ action: null, at: MINUTE + 24 * 60 * MINUTE });
+    expect(paused.next).toMatchObject({ action: null, at: 2 * MINUTE + SUPERVISOR_POLICY.parkedRebuildAfterMs });
     expect(paused.next.waitingFor).toMatch(/the daily limit on rebuilds of one laptop/);
     expect(paused.needsHuman).toBeUndefined();
     // An employee with no layout of their own is rebuilt with the owner's standing default layout.

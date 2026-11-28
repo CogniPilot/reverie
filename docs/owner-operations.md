@@ -113,7 +113,7 @@ repair steps, which starts at …” and nobody is asked for anything.
 | Wake (attach a provider that already runs) | the terminal is not connected, or the session is not in a laptop | 6; once when the terminal's input is also held for good and the wake was refused |
 | Put the plan's sign-in back into the laptop | the agent shows the provider's sign-in screen | 3, spaced 1 to 5 min; once when the laptop then holds a usable sign-in, or has no sign-in folder of the plan |
 | Abandon a held plan move, or close one from before the laptop runtime | continuing did not help or is not offered, and the same error lasted 15 min (30 min when the cause lies outside the move); never a move whose new laptop is up with the employee bound to it | 2 |
-| Rebuild the laptop, then start it | the operation cannot advance, the engine refused the laptop its GPU or a laptop made without the GPU may have it back ([below](#a-gpu-that-cannot-be-attached)), an unused laptop was made for an earlier laptop image, a code the office does not recognize has stood for 30 minutes, the laptop has been starting for 15 minutes, the agent stays parked on a provider start-up screen ([below](#provider-start-up-screens)), or the laptop is gone while an earlier laptop operation is on record. At once when nothing runs in the laptop; otherwise between the agent's turns | 2, and 2 per day across rounds |
+| Rebuild the laptop, then start it | the operation cannot advance, the engine refused the laptop its GPU or a laptop made without the GPU may have it back ([below](#a-gpu-that-cannot-be-attached)), an unused laptop was made for an earlier laptop image, a code the office does not recognize has stood for 30 minutes, the laptop has been starting for 15 minutes, the agent stays parked on a provider start-up screen ([below](#provider-start-up-screens)), or the laptop is gone while an earlier laptop operation is on record. At once when nothing runs in the laptop; otherwise between the agent's turns | 2, and 2 per day across rounds; a parked agent again 3 hours after its last rebuild |
 
 One step belongs to no employee: the pool that all laptops share. The
 supervisor recovers it by itself after a host restart, before it rebuilds
@@ -316,8 +316,12 @@ hung, and the chat is not held for ever.
 
 The limit of two rebuilds per laptop per day is a pause. `waitingFor` reads “the
 daily limit on rebuilds of one laptop (2) … the next one may run at …”, and the
-next day the ladder goes on by itself. The rebuild of a laptop that was stopped
-from outside together with its storage holder, as after a host restart, is
+next day the ladder goes on by itself. A laptop whose agent is parked on a
+provider start-up screen is the exception: once its two rebuilds of the day are
+spent, it may be rebuilt again three hours after its last rebuild
+(`parkedRebuildAfterMs`), so such an employee is never left a whole day without
+a step ([below](#provider-start-up-screens)). The rebuild of a laptop that was
+stopped from outside together with its storage holder, as after a host restart, is
 neither held back by this limit nor counted against it
 ([after a host restart](#after-a-host-restart)).
 
@@ -534,6 +538,15 @@ after one closed with `needs-owner` (`employeeFloorMs`,
 `needsOwnerEmployeeFloorMs`). An escalation whose agent went away, that the
 owner withdrew or that was switched off sets no floor.
 
+An escalation that ran to its deadline while the employee still shows the same
+problem did nothing, and is not left at that. Another colleague may be asked
+about it fifteen minutes after it closed (`noEffectRetryMs`), and the same
+agent is asked about that employee again only after six hours, so when nobody
+else can be asked, the same agent is asked again then. One line in the owner's
+office room says what the agent did, that it changed nothing, and who is asked
+next and when. The next agent's brief lists the earlier escalation among the
+steps already taken (`escalation -> no change: … was asked; did: …`).
+
 Who. A colleague of the employee, never the employee itself: the employee named
 in the company setting `supervisorEscalationEmployeeId` when that one is
 healthy and idle, otherwise the employee with the best model among those who
@@ -671,7 +684,10 @@ them out of the office (`withdrawn`), or when the setting is switched off. The
 grant is revoked at that moment: an action captured before refuses its next
 check. The room is archived and stays as a record. For `needs-owner` the office
 posts one message in the owner's office room with the agent's reason, shown as
-the agent's message. The
+the agent's message. The close records what the agent did on the escalation (its
+keys, rebuild, plan choice and move, and every use of a permission for that
+employee, whether the escalation's grant admitted it or a permission the owner
+gave the agent itself), in its last step and its audit entry. The
 owner, signed in, may read an escalation and close it too.
 
 An open escalation and its grant survive an office restart
@@ -681,7 +697,7 @@ brief that an office restart interrupted is sent once after it.
 
 Every escalation, grant, use of the grant (at most once a minute per
 permission), action, choice and outcome is in the admin audit log as `office
-supervisor` (`supervisor_escalation_open`, `…_grant`, `…_grant_used`,
+supervisor` (`supervisor_escalation_open`, `…_grant`, `…_grant_used`, `…_acted`,
 `…_input_compact`, `…_rebuild`, `…_plan_choice`, `…_plan_move`, `…_close`,
 `…_grant_revoked`), with a console line `[escalation] …`, and
 `GET /api/company` shows it on the employee as `supervisor.escalation`: its
@@ -1655,6 +1671,17 @@ every pass while it shows a start-up screen. Three conditions cover them:
 - `stuck-first-run-screen`: a first-run screen the office terminal could not
   answer (its six keys were spent, the layout is one it cannot read), or a
   start-up screen it does not know at all. The agent is started again.
+  One screen that no row of the table answers is named all the same: Claude's
+  usage-limit menu ("What do you want to do? … Stop and wait for limit to
+  reset"), which takes the place of the composer when a launch resumes a
+  conversation on a plan at its limit. The office never answers it, because
+  one of its options buys usage credits. The employee's report says so, with
+  the reset the menu states (code `usage-limit-screen`), and the agent is not
+  started again before that reset: a fresh laptop would show the same menu.
+  The plan fallback reads the same limit off that screen and moves the
+  employee to a plan with room meanwhile
+  ([an employee whose plan reached its usage limit](#an-employee-whose-plan-reached-its-usage-limit)).
+  After the reset the agent is started again as for any parked screen.
 
 Starting the agent again is a relaunch inside the laptop where an office has
 that step, and otherwise a rebuild of the laptop, which keeps the home
@@ -1688,7 +1715,16 @@ in (above), with one more demand of its own, the first of these:
 
 When every step has been tried and the screen is still there, the office does
 not stop: like every path, its round starts again six hours after its last
-attempt, and `waitingFor` says when (the limit of two rebuilds per day stays).
+attempt, and `waitingFor` says when. The limit of two rebuilds per day only
+spaces the rebuilds of a parked agent out: once it is spent, the next rebuild
+may run three hours after the last one (`parkedRebuildAfterMs`), or when the
+day's limit lifts if that is sooner. That is at most about five rebuilds a day,
+each under every proof above and the office-wide limit of one rebuild an hour
+of a laptop an agent may run in. After two hours on the same screen the office
+also asks another agent to look into it
+([below](#when-the-fixed-rules-are-not-enough-another-agent-is-asked)); that
+agent is told that a screen a fresh laptop shows again is tied to the plan's
+account, and that a move to another plan with room is what helps.
 A screen the office is still answering itself is never treated as a laptop that
 has been starting for too long: the answering ends within five minutes, and the
 screen is then gone or the agent is started again.
@@ -1733,9 +1769,13 @@ renewal is done by a provider client (a laptop's agent at its next request),
 not by the office. The per-model
 limit fallback (`modelLimitFallback`) changes the model within the same plan
 and does not help a plan that is signed out. After an office restart the
-office has no record that it launched a pane, so a screen it can only know by
-its words is recognised again at that laptop's next launch; a sign-in screen
-is recognised at once, by its widget. The reconciler leaves the laptop of an
+office has no launch of its own for the panes it attaches to. A pane that the
+process before it had proved parked on a start-up screen keeps that proof: the
+supervisor's saved history names the screen, and the new process hands it to
+the terminal once it is attached (`Session.carryParkedLaunch`), unless it sees
+the composer there first. A pane it has no such record of, with a screen it
+can only know by its words, is recognised again at that laptop's next launch;
+a sign-in screen is recognised at once, by its widget. The reconciler leaves the laptop of an
 employee with an open plan move alone: the move installed the account material
 it reserved in a folder of its own and verifies exactly that material, so a
 sign-in is not placed for a move that waits at a sign-in screen. A start-up screen that no table row

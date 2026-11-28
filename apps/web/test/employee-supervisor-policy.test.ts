@@ -3641,3 +3641,102 @@ describe('employee supervisor: a plan move whose new laptop is up is finished be
     }
   });
 });
+
+describe('employee supervisor: an agent parked on a start-up screen after the day of rebuilds is spent', () => {
+  // Ada on 2026-11-28: rebuilt at 13:52 (a stopped container) and at 14:07 (the screen), and parked on the same
+  // screen again after both. The limit of two rebuilds a day then held her until 13:52 the next day.
+  const HOUR = 60 * MINUTE;
+  const first = 13 * HOUR + 52 * MINUTE,
+    second = 14 * HOUR + 7 * MINUTE;
+  const parked = observed({
+    name: 'Ada',
+    session: {
+      startupScreen: { label: 'a start-up screen the office does not know', kind: 'first-run', answering: false, proof: 'launch' },
+      turn: 'idle',
+      idleSince: second + 5 * MINUTE,
+    },
+  });
+  const fingerprint = classifyEmployee(parked).fingerprint;
+  const afterBoth = (attempts: SupervisorHistory['attempts']) =>
+    since(second + 3 * MINUTE, fingerprint, { rebuilds: [first, second], attempts });
+
+  it('is rebuilt again at the next round instead of a day after the first rebuild', () => {
+    const round = ladderRestartAt({ attempts: tried('rebuild-laptop', 2, second) })!;
+    expect(round).toBe(second + 6 * HOUR);
+    // Within the round both rebuilds are used, and the wait names the next round.
+    const within = assessEmployee(parked, afterBoth(tried('rebuild-laptop', 2, second)), ON, second + HOUR);
+    expect(within.next).toMatchObject({ action: null, at: round });
+    expect(within.needsHuman).toBeUndefined();
+    // The next round starts with its attempts given back, and the rebuild is no longer held until tomorrow.
+    const next = assessEmployee(parked, afterBoth({}), ON, round);
+    expect(next.next).toMatchObject({ action: 'rebuild-laptop', preconditions: ['agent-parked-at-screen'] });
+    expect(next.next.at).toBeLessThanOrEqual(round);
+  });
+
+  it('waits three hours after its last rebuild when a round begins sooner, and says when', () => {
+    const early = assessEmployee(parked, afterBoth({}), ON, second + HOUR);
+    expect(early.next).toMatchObject({ action: null, at: second + SUPERVISOR_POLICY.parkedRebuildAfterMs });
+    expect(early.next.waitingFor).toMatch(/^the next rebuild of this laptop at .*the daily limit on rebuilds of one laptop \(2\) is spent/);
+    expect(early.needsHuman).toBeUndefined();
+    expect(SUPERVISOR_POLICY.parkedRebuildAfterMs).toBe(3 * HOUR);
+  });
+
+  it('keeps the limit per day for a laptop that is not parked on a screen', () => {
+    const stopped = observed({
+      session: { available: false, viewerHealth: 'disconnected', providerHealth: 'unknown' },
+      laptop: {
+        provider: 'running',
+        continuation: { state: 'held', phase: 'ready', code: 'DOCKER_CONTINUATION_CONTAINER_STOPPED', allowedActions: [] },
+      },
+    });
+    const history = since(second, classifyEmployee(stopped).fingerprint, { rebuilds: [first, second] });
+    const result = assessEmployee(stopped, history, ON, second + 7 * HOUR);
+    expect(result.next.action).toBeNull();
+    expect(result.next.at).toBe(first + 24 * HOUR);
+  });
+});
+
+describe('employee supervisor: an agent stopped at the usage-limit menu before it reached its composer', () => {
+  const evening = Date.UTC(2026, 10, 28, 19, 7),
+    reset = Date.UTC(2026, 11, 1, 9, 0);
+  const atMenu = observed({
+    name: 'Ada',
+    session: {
+      startupScreen: { label: "the provider's usage-limit menu", kind: 'first-run', answering: false, proof: 'launch', resetAt: reset },
+      turn: 'idle',
+      idleSince: evening - 10 * MINUTE,
+    },
+  });
+  const seen = since(evening - 30 * MINUTE, classifyEmployee(atMenu).fingerprint);
+
+  it('says what holds the employee and when it lifts, and asks nobody', () => {
+    expect(classifyEmployee(atMenu)).toMatchObject({
+      condition: 'stuck-first-run-screen',
+      code: 'usage-limit-screen',
+      sentence:
+        "Ada is stopped at the provider's usage-limit menu: their plan reached a usage limit, which resets at " +
+        '2026-12-01 09:00 UTC. The office never answers that menu, because one of its options buys usage credits.',
+    });
+  });
+
+  it('is not rebuilt before the reset, because a fresh laptop shows the same menu, and is started again after it', () => {
+    for (const flags of [ON, { ...ON, relaunchAvailable: true }]) {
+      const before = assessEmployee(atMenu, seen, flags, evening);
+      expect(before.next).toMatchObject({ action: null, at: reset });
+      expect(before.next.waitingFor).toMatch(/^the plan's usage limit to reset at 2026-12-01 09:00 UTC/);
+      expect(before.needsHuman).toBeUndefined();
+    }
+    const quiet = { ...atMenu, session: { ...atMenu.session, idleSince: reset - 10 * MINUTE } };
+    expect(assessEmployee(quiet, seen, ON, reset).next).toMatchObject({
+      action: 'rebuild-laptop',
+      preconditions: ['agent-parked-at-screen'],
+    });
+  });
+
+  it('is rebuilt as any parked agent is when the menu states no reset that parses', () => {
+    const plain = observed({
+      session: { startupScreen: { label: "the provider's usage-limit menu", kind: 'first-run', answering: false, proof: 'launch' }, turn: 'idle', idleSince: 0 },
+    });
+    expect(assessEmployee(plain, since(MINUTE, classifyEmployee(plain).fingerprint), ON, 10 * MINUTE).next.action).toBe('rebuild-laptop');
+  });
+});

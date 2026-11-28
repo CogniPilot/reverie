@@ -509,10 +509,11 @@ describe('an escalation, start to finish', () => {
   it('does not escalate the same employee again soon after a timeout, though the problem’s code drifted', async () => {
     const f = office();
     await f.tick(30);
+    // The same employee, still not healthy, under another code: a new problem by its fingerprint. The escalation
+    // changed something, so it is not one that did nothing (see `an escalation that changed nothing`).
+    f.w.reports.set(STUCK, report(STUCK, { code: 'DOCKER_CONTINUATION_OTHER', since: f.w.now }));
     await f.tick(120);
     expect(f.w.stored.escalations[0]).toMatchObject({ outcome: 'timed-out' });
-    // The same employee, still not healthy, under another code: a new problem by its fingerprint.
-    f.w.reports.set(STUCK, report(STUCK, { code: 'DOCKER_CONTINUATION_OTHER', since: f.w.now }));
     await f.tick(31);
     expect(f.open()).toBeUndefined();
     await f.tick(88);
@@ -1001,5 +1002,152 @@ describe('a laptop that runs without the GPU and waits to be given it back', () 
     // A laptop the engine refused the GPU is a fault like any other.
     const refused = report(STUCK, { condition: 'held-needs-rebuild', code: 'DOCKER_CONTINUATION_GPU_UNAVAILABLE' });
     expect(escalationTrigger(refused, undefined, T0 + 10 * HOUR)).toBe('stood');
+  });
+});
+
+describe('an escalation that changed nothing', () => {
+  // Ada on 2026-11-28: Stan was asked at 14:43, woke her once, and the escalation ran out at 16:43 with Ada on the
+  // same screen. Nobody else was asked, and nothing was said.
+  it('asks another colleague soon, the same one only hours later, and says so once in the office room', async () => {
+    const f = office();
+    await f.tick(30);
+    const first = f.open()!;
+    expect(first.fixer.name).toBe('Ada');
+    // The agent acts through a permission of its own: the escalation records it all the same.
+    f.escalations.noteAction(f.fixer, STUCK, 'recoverEmployees');
+    await f.tick(120);
+    const closed = f.w.stored.escalations[0]!;
+    expect(closed).toMatchObject({ outcome: 'timed-out' });
+    expect(closed.steps.at(-1)?.detail).toMatch(/Ada did: used recoverEmployees$/);
+    expect(f.w.owner).toEqual([
+      expect.stringMatching(
+        /^Burt is still not working: \S+ is stuck\. Ada was asked to look into it at 2026-11-27 08:30 UTC and did: used recoverEmployees\. That did not change it\. The office asks another colleague from 2026-11-27 10:45 UTC, or Ada again from 2026-11-27 16:30 UTC/
+      ),
+    ]);
+    expect(f.w.audits.find((row) => row.action === 'supervisor_escalation_close')?.detail).toMatchObject({
+      did: 'used recoverEmployees',
+      noEffect: true,
+    });
+    // Within the short wait nobody is asked; then another colleague is, with the first one's work in the brief.
+    await f.tick(14);
+    expect(f.open()).toBeUndefined();
+    await f.tick(1);
+    const second = f.open()!;
+    expect(second.fixer.name).toBe('Cy');
+    expect(second.before.at(-1)).toMatchObject({ kind: 'escalation', outcome: 'no change' });
+    expect(f.w.notices.at(-1)?.text).toContain('escalation -> no change: Ada was asked; did: used recoverEmployees');
+    expect(f.w.owner).toHaveLength(1);
+  });
+
+  it('asks the same colleague again after the long wait when nobody else can be asked', async () => {
+    const f = office();
+    f.w.employees = f.w.employees.filter((row) => row.employeeId !== OTHER);
+    await f.tick(30);
+    await f.tick(120);
+    expect(f.w.stored.escalations[0]).toMatchObject({ outcome: 'timed-out' });
+    await f.tick(60);
+    expect(f.open()).toBeUndefined();
+    await f.tick(5 * 60);
+    expect(f.open()?.fixer.name).toBe('Ada');
+    expect(f.w.stored.escalations).toHaveLength(2);
+  });
+
+  it('keeps the usual waits when the problem changed or the employee recovered', async () => {
+    const f = office();
+    await f.tick(30);
+    f.w.reports.set(STUCK, healthy(STUCK, f.w.now));
+    await f.tick();
+    await f.tick(10);
+    expect(f.w.stored.escalations[0]).toMatchObject({ outcome: 'recovered' });
+    expect(f.w.owner).toEqual([]);
+    // A record that only bars one agent never bars the problem itself.
+    const barred = {
+      ...EMPTY_ESCALATION_STATE,
+      cooldowns: [{ employeeId: STUCK, fingerprint: '*', until: T0 + HOUR, fixerId: FIXER }],
+    };
+    expect(escalationRefusal(barred, STUCK, 'f', T0)).toBeUndefined();
+  });
+
+  it('tells an agent asked about a parked start-up screen that a plan move is what helps', () => {
+    const brief = escalationBrief({
+      escalation: {
+        ...({} as SupervisorEscalation),
+        id: 'e1',
+        employeeId: STUCK,
+        employeeName: 'Ada',
+        fixer: { employeeId: FIXER, sessionId: 's', sessionGeneration: 1, name: 'Stan' },
+        condition: 'stuck-first-run-screen',
+        code: 'first-run-screen',
+        sentence: 'Ada is stuck at a start-up screen the office does not know, which the office could not answer.',
+        trigger: 'stood',
+        openedAt: T0,
+        deadlineAt: T0 + 2 * HOUR,
+        before: [],
+        steps: [],
+      },
+      plans: [],
+    });
+    expect(brief).toContain('a move to another signed-in plan with room starts the agent afresh there');
+  });
+
+  it('keeps an agent-scoped wait across an office restart', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'reverie-escalation-barred-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const store = new SupervisorEscalationStore(join(dir, 'supervisor-escalations.json'));
+    const state = {
+      ...EMPTY_ESCALATION_STATE,
+      cooldowns: [{ employeeId: STUCK, fingerprint: '*', until: T0 + HOUR, fixerId: FIXER }],
+    };
+    await store.save(state);
+    expect(store.load().cooldowns).toEqual(state.cooldowns);
+  });
+});
+
+describe('what an asked agent did through permissions of its own', () => {
+  it('is recorded on the escalation by the company service, and grants nothing', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'escalation-acted-'));
+    cleanups.push(() => rm(directory, { recursive: true, force: true }));
+    const store = new CompanyStore(join(directory, 'company.json'));
+    await store.init();
+    const f = office();
+    const sessions = new Map(
+      [STUCK, FIXER, OTHER].map((id) => [`session-${id}`, { id: `session-${id}`, name: id, owner: undefined }])
+    );
+    const company = new CompanyService(store, {
+      getSession: (id: string) => sessions.get(id),
+      chatrooms: { rooms: () => [] },
+      research: {},
+      escalationGrant: (actor, target, permission) => f.escalations.permits(actor, target, permission),
+      escalationActed: (actor, target, permission) => f.escalations.noteAction(actor, target, permission),
+    } as unknown as CompanyServiceDeps);
+    await store.update((state) => {
+      for (const [id, name, own] of [
+        [STUCK, 'Burt', false],
+        [FIXER, 'Ada', true],
+        [OTHER, 'Cy', true],
+      ] as const)
+        state.employees.push(
+          EmployeeSchema.parse({
+            id,
+            name,
+            icon: 'X',
+            position: 'Engineer',
+            expertise: ['systems'],
+            sessionId: 'session-' + id,
+            createdAt: 1,
+            desiredRunning: true,
+            ...(own ? { permissions: { recoverEmployees: true } } : {}),
+          })
+        );
+    });
+    await f.tick(31);
+    expect(f.open()?.fixer.employeeId).toBe(FIXER);
+    company.recoveryAction(STUCK, undefined, 'session-' + FIXER).require();
+    // Another agent's action on the same employee is not the asked agent's.
+    company.recoveryAction(STUCK, undefined, 'session-' + OTHER).require();
+    expect(f.open()!.steps.filter((step) => step.kind === 'acted')).toEqual([
+      { at: f.w.now, kind: 'acted', detail: 'recoverEmployees' },
+    ]);
+    expect(f.w.audits.map((row) => row.action)).toContain('supervisor_escalation_acted');
   });
 });

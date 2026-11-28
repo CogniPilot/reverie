@@ -38,6 +38,11 @@ export const ESCALATION_POLICY = {
   maxOpen: 2,
   /** After an escalation closed, the same problem of the same employee is not escalated again for this long. */
   cooldownMs: 6 * HOUR,
+  /**
+   * An escalation that timed out with its problem unchanged did nothing: another agent is asked this soon after it
+   * closed, and the same agent again only after `cooldownMs`. The office's own repair steps go on meanwhile.
+   */
+  noEffectRetryMs: 15 * MINUTE,
   /** After the agent said that only the owner can settle it. */
   needsOwnerCooldownMs: 24 * HOUR,
   /** After the agent that was asked went away (its binding changed, it left the office). */
@@ -178,6 +183,8 @@ export interface EscalationCooldown {
   /** The problem, or `EMPLOYEE_FLOOR` for every problem of the employee. */
   readonly fingerprint: string;
   readonly until: number;
+  /** Only this agent is not asked about the problem until then; another may be. */
+  readonly fixerId?: string;
 }
 
 /** The fingerprint of a cooldown that holds for every problem of one employee. No problem has it. */
@@ -270,6 +277,7 @@ export function escalationRefusal(
   if (
     state.cooldowns.some(
       (row) =>
+        row.fixerId === undefined &&
         row.employeeId === employeeId &&
         (row.fingerprint === fingerprint || row.fingerprint === EMPLOYEE_FLOOR) &&
         row.until > now
@@ -540,6 +548,52 @@ export function needsOwnerNotice(escalation: SupervisorEscalation, reason: strin
   );
 }
 
+// ─── An escalation that changed nothing ───────────────────────────────────────
+
+/** The agents not to ask about this employee now, about this problem or any: each was asked, and nothing changed. */
+export function barredFixers(
+  state: Pick<EscalationState, 'cooldowns'>,
+  employeeId: string,
+  fingerprint: string,
+  now: number
+): ReadonlySet<string> {
+  const barred = state.cooldowns.filter(
+    (row) =>
+      row.fixerId !== undefined &&
+      row.employeeId === employeeId &&
+      (row.fingerprint === fingerprint || row.fingerprint === EMPLOYEE_FLOOR) &&
+      row.until > now
+  );
+  return new Set(barred.map((row) => row.fixerId!));
+}
+
+/** Steps on an escalation that are the office's own record keeping, not something the agent did. */
+const BOOKKEEPING: ReadonlySet<string> = new Set(['opened', 'briefed', 'closed', 'owner-told']);
+
+/** What the agent of an escalation did, in words, from its steps: each kind once, with its last outcome. */
+export function agentDid(escalation: Pick<SupervisorEscalation, 'steps'>): string {
+  const done = new Map<string, string>();
+  for (const step of escalation.steps) {
+    if (BOOKKEEPING.has(step.kind)) continue;
+    const what = step.kind === 'grant-used' || step.kind === 'acted' ? `used ${step.detail ?? 'its grant'}` : step.kind;
+    done.set(what, step.outcome ? `${what} (${step.outcome})` : what);
+  }
+  return done.size ? [...done.values()].join(', ') : 'nothing the office could see';
+}
+
+/**
+ * The one line in the office room when an escalation ran to its deadline and its problem still stands: what the
+ * agent did, that it changed nothing, and who is asked next and when.
+ */
+export function noEffectNotice(escalation: SupervisorEscalation, did: string, otherAt: number, sameAt: number): string {
+  return (
+    `${escalation.employeeName} is still not working: ${clean(escalation.sentence, 300)} ${escalation.fixer.name} was ` +
+    `asked to look into it at ${when(escalation.openedAt)} and did: ${did}. That did not change it. The office asks ` +
+    `another colleague from ${when(otherAt)}, or ${escalation.fixer.name} again from ${when(sameAt)}, and keeps up ` +
+    'its own repair steps meanwhile.'
+  );
+}
+
 // ─── The brief ────────────────────────────────────────────────────────────────
 
 /** Remove what could be a secret, then clip. Codes, sentences and short phrases pass unchanged. */
@@ -582,9 +636,16 @@ function briefSituation(input: EscalationBriefInput): string[] {
   if (report?.waitingFor) lines.push(`The office is waiting for: ${redact(report.waitingFor)}`);
   if (report?.needsHuman) lines.push(`The office says a person is needed for: ${redact(report.needsHuman, 600)}`);
   if (report?.next) lines.push(`Its next step: ${report.next.action}, no earlier than ${when(report.next.at)}.`);
+  if (e.condition === 'stuck-first-run-screen' || e.condition === 'needs-sign-in') lines.push(PARKED_HINT);
   if (input.harness) lines.push(`${e.employeeName}'s harness: ${input.harness}.`);
   return lines;
 }
+
+/** What an agent asked about an employee parked short of their composer is told about such a screen. */
+const PARKED_HINT =
+  "The employee's agent never reached its composer. A start-up screen that a fresh laptop shows again is tied to " +
+  "the plan's account rather than to the laptop (its usage limit, a notice of the account, a sign-in): a move to " +
+  'another signed-in plan with room starts the agent afresh there, where a rebuild keeps the same plan.';
 
 const TRIGGER_TEXT: Readonly<Record<EscalationTrigger, string>> = {
   'needs-human': 'the office reported that a person or a granted agent is needed',

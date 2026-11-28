@@ -5194,6 +5194,17 @@ export class Session extends EventEmitter {
     return this._startupScreenOf(await this.readScreenAsync());
   }
 
+  /**
+   * The office process before this one proved this pane parked on a start-up screen, short of its composer, and this
+   * process only attached to it after the office restarted. Carry that launch evidence over (`FirstRunScan.carried`),
+   * so that a screen no row of the table names is not lost to the restart. True when it was carried, false when there
+   * is nothing to carry, undefined while the pane is not attached yet. Never types anything.
+   */
+  carryParkedLaunch(): boolean | undefined {
+    if (this.paneLifecycleInFlight || !this._mux || !this._muxSession) return undefined;
+    return this._firstRunScan.carried();
+  }
+
   private _startupScreenOf(text: string | null | undefined): StartupScreenStatus | null {
     if (typeof text !== 'string') return null;
     const scan = this._firstRunScan;
