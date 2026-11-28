@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import {
   EMPTY_SUPERVISOR_HISTORY,
   SUPERVISOR_HELD_INPUT_PATH,
+  GIVEN_UP_ATTACH_MS,
   SUPERVISOR_LIMITS_PATH,
   SUPERVISOR_OCCUPIED_PROOFS,
   SUPERVISOR_PATHS,
@@ -3495,5 +3496,36 @@ describe('what the office says of a home that only the storage grant had accepte
     expect(said('absent-no-record-no-grant')).toMatch(
       /the home and the Nix directory real directories on one ext4 filesystem, and the home owned by the laptop's user and group/
     );
+  });
+});
+
+describe('employee supervisor: an attach that was given up and never returned', () => {
+  const VIEW = 'DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED';
+  const FINGERPRINT = 'code:' + VIEW;
+  const T0 = 100 * MINUTE;
+  /** The restore gave the attach up at its deadline; no terminal exists, and nothing can be read of the pane. */
+  const hung = () =>
+    observed({
+      session: { available: false, viewerHealth: 'disconnected', providerHealth: 'unknown', turn: 'unknown' },
+      laptop: { restoration: { state: 'held', code: VIEW }, provider: 'unknown' },
+    });
+  const refused = (history: SupervisorHistory) =>
+    recordSupervisorAttempt(history, 'reconnect-viewer', T0 + 45_000, 'refused', 'Original provider attempt is retained');
+
+  it('is only nudged for its first half hour, as a lost terminal is', () => {
+    const early = assessEmployee(hung(), refused(since(T0, FINGERPRINT)), ON, T0 + 10 * MINUTE);
+    expect(early.condition).toBe('viewer-lost');
+    expect(early.next.action === 'rebuild-laptop').toBe(false);
+  });
+
+  it('then takes the rebuild path under its rules: never while a turn may run, and after the blind wait without a pane', () => {
+    const history = refused(since(T0, FINGERPRINT));
+    const later = assessEmployee(hung(), history, ON, T0 + GIVEN_UP_ATTACH_MS + MINUTE);
+    expect(later.condition).toBe('viewer-lost');
+    // Nothing can be read of the pane: the rebuild waits the blind wait from when the office first watched it.
+    expect(later.next.action).toBeNull();
+    expect(later.next.waitingFor).toMatch(/rebuilt at/);
+    const blind = assessEmployee(hung(), history, ON, T0 + 2 * 60 * MINUTE + MINUTE);
+    expect(blind.next).toMatchObject({ action: 'rebuild-laptop', preconditions: ['agent-unreadable'] });
   });
 });

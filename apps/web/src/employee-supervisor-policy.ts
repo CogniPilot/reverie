@@ -1790,6 +1790,31 @@ function terminalHeldForGood(observed: SupervisorObservation, condition: Supervi
   return condition === 'viewer-lost' && observed.boxed && observed.session.inputHeld === true;
 }
 
+/** How long an attach the office gave up at its deadline, with no terminal at all, is only nudged. */
+export const GIVEN_UP_ATTACH_MS = 30 * MINUTE;
+
+/**
+ * The office's attach of this laptop's terminal was given up at its deadline, no terminal exists, and this office has
+ * watched that for GIVEN_UP_ATTACH_MS. An attach that hangs (inside a provider set-up, say) refuses every nudge,
+ * and chat and every other service wait for that terminal, so it takes the path of a terminal whose input is held:
+ * the nudge, then a rebuild under that path's rules (between turns, or once the pane has been unreadable for the
+ * blind wait). A lost terminal that exists keeps the plain path.
+ */
+function attachGivenUp(
+  observed: SupervisorObservation,
+  base: SupervisorClassification,
+  history: SupervisorHistory,
+  now: number
+): boolean {
+  return (
+    base.condition === 'viewer-lost' &&
+    observed.boxed &&
+    !observed.session.available &&
+    base.code === 'DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED' &&
+    now - watchedSince(history) >= GIVEN_UP_ATTACH_MS
+  );
+}
+
 // ─── Ladder ───────────────────────────────────────────────────────────────────
 
 /**
@@ -2082,7 +2107,9 @@ function heldInputRebuildGate(
     return rebuildGate(observed, history, now, policy);
   const limit = rebuildLimit(observed, history, now, policy, REBUILD_RUNNING_BY_HAND);
   if (limit) return limit;
-  return betweenTurnsGate(observed, history, now, policy, ['terminal-input-held']);
+  // A terminal whose input is held proves that hold again; an attach given up, with no terminal, proves the turn.
+  const proof: SupervisorPrecondition = observed.session.inputHeld === true ? 'terminal-input-held' : 'agent-between-turns';
+  return betweenTurnsGate(observed, history, now, policy, [proof]);
 }
 
 /**
@@ -2751,7 +2778,7 @@ export function assessEmployee(
   policy: SupervisorPolicy = SUPERVISOR_POLICY
 ): SupervisorAssessment {
   const base = classifyEmployee(observed),
-    heldInput = terminalHeldForGood(observed, base.condition);
+    heldInput = terminalHeldForGood(observed, base.condition) || attachGivenUp(observed, base, history, now);
   // A laptop that has been starting or between states for too long. Its ladder counts from that moment.
   const stalledFrom =
       (base.condition === 'starting' || base.condition === 'waiting-first-run-screen') &&
