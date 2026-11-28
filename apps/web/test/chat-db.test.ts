@@ -193,26 +193,44 @@ describe('chat database', () => {
     expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`rollback copy: ${frozen}`));
   });
 
-  it('refuses to start on a database that fails its integrity check', async () => {
+  it('holds chat on a database that fails its integrity check, writes nothing, and opens it once it is replaced', async () => {
     const s = service();
     await s.init();
     const room = s.createRoom('r', undefined);
     for (let i = 0; i < 300; i++) s.post(room.id, { kind: 'user', name: 'Owner' }, `filler ${i} ${'x'.repeat(200)}`, 'all', { deliver: false });
     await s.stop();
+    const good = join(dir, 'good.db');
+    await backupChatDb(dbFile, good);
     // An index that no longer matches its table: the file opens and reads, only the check sees it.
     open(dbFile, (db) =>
       db.db.exec(`PRAGMA writable_schema = ON;
         UPDATE sqlite_schema SET sql = 'CREATE INDEX messages_room_at ON messages(room_id, id, at)' WHERE name = 'messages_room_at';
         PRAGMA writable_schema = OFF;`)
     );
-    await expect(service().init()).rejects.toThrow(/failed its integrity check/);
+    const corrupt = readFileSync(dbFile);
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const held = service();
+    await held.init();
+    expect(held.chatHold.status).toMatchObject({ store: 'chat.db', feature: 'chat', reason: expect.stringMatching(/failed its integrity check/) });
+    expect(held.rooms()).toEqual([]);
+    expect(() => held.createRoom('new', undefined)).toThrow(/Chat is held/);
+    expect(existsSync(file)).toBe(false);
     // Where it shows: one clear log line naming the file and the way back.
-    expect(errors).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`^\\[chatroom\\] REFUSING TO START: chat database ${dbFile} failed its integrity check.*chat-db-cli.js rebuild`)));
-    // And a push to the owner's devices, sent before the console exits.
-    expect(alerts).toEqual(['Chat did not start: its database failed a check. Nothing was changed. The console log has the recovery steps.']);
+    expect(errors).toHaveBeenCalledWith(expect.stringMatching(new RegExp(`^\\[chatroom\\] CHAT HELD: chat database ${dbFile} failed its integrity check.*chat-db-cli.js rebuild`)));
+    // And a push to the owner's devices.
+    expect(alerts).toEqual(['Chat is held: its database failed a check. Nothing was changed and the rest of the office runs. The console log has the recovery steps.']);
+    // Tried again only once the file changes: an unchanged file is not checked again.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(alerts).toHaveLength(1);
+    expect(readFileSync(dbFile)).toEqual(corrupt);
+    writeFileSync(dbFile, readFileSync(good));
+    await vi.waitFor(() => expect(held.chatHold.status).toBeUndefined(), { timeout: 5_000 });
+    expect(held.rooms()[0].messages).toHaveLength(300);
+    held.post(room.id, { kind: 'user', name: 'Owner' }, 'after the repair', 'all', { deliver: false });
+    await held.stop();
   });
 
-  it('a start refused on the chat database ends the console with exit status 1', async () => {
+  it('a chat database that fails its check does not end the console', async () => {
     const s = service();
     await s.init();
     const room = s.createRoom('r', undefined);
@@ -229,12 +247,11 @@ describe('chat database', () => {
       throw new Error('exited');
     }) as (code: number) => never;
     // The same wrapper `reverie web` starts the server with.
-    await expect(startWebOrExit(() => service().init(), exit)).rejects.toThrow('exited');
-    expect(exits).toEqual([1]);
-    expect(errors).toHaveBeenCalledWith(expect.stringContaining('Failed to start web server: chat database'));
-    // A start that works does not exit.
-    await expect(startWebOrExit(async () => 'up', exit)).resolves.toBe('up');
-    expect(exits).toEqual([1]);
+    const held = service();
+    await expect(startWebOrExit(() => held.init(), exit)).resolves.toBeUndefined();
+    expect(exits).toEqual([]);
+    expect(held.chatHold.status?.reason).toMatch(/failed its integrity check/);
+    await held.stop();
   });
 
   it('rebuilds from the archive files to exactly the database: edits (twice), reactions, polls, deletes, room deletes', async () => {

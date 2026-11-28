@@ -160,6 +160,11 @@ function parseState(raw: unknown): RolesState {
 export class RolesStore {
   private state: RolesState = { version: 1, roles: seedRoles(), assignments: [] };
   private chain: Promise<unknown> = Promise.resolve();
+  /**
+   * Set while roles.json could not be read. Nothing is written over it, and no employee holds a role: only the
+   * owner has the permissions a role grants, so a file that cannot be read never widens access.
+   */
+  private unreadable = false;
 
   /** `seedAssignments` is applied once, when the file does not exist yet (the initial holders, from config). */
   constructor(
@@ -172,8 +177,14 @@ export class RolesStore {
   async init(): Promise<void> {
     try {
       this.state = parseState(JSON.parse(await fs.readFile(this.file, 'utf8')));
+      this.unreadable = false;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.unreadable = true;
+        this.state = { version: 1, roles: seedRoles(), assignments: [] };
+        throw error;
+      }
+      this.unreadable = false;
       this.state = {
         version: 1,
         roles: seedRoles(),
@@ -217,6 +228,7 @@ export class RolesStore {
   }
 
   private save(next: RolesState): Promise<void> {
+    if (this.unreadable) return Promise.reject(new Error('roles.json could not be read; nothing is written over it until it loads'));
     return writeCompanyStateFile(this.file, JSON.stringify(next, null, 2) + '\n');
   }
 

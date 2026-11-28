@@ -19,6 +19,8 @@ export class BoardStore {
   private state: BoardState = emptyBoard();
   private chain: Promise<unknown> = Promise.resolve();
   private listeners: Array<(rev: number) => void> = [];
+  /** Set while the board file could not be read: nothing is written over it (held-store.ts loads it again). */
+  private unreadable = false;
   constructor(readonly file: string) {}
 
   /** The revision of the committed board: it moves on every saved write. */
@@ -35,8 +37,12 @@ export class BoardStore {
     try {
       this.state = BoardStateSchema.parse(JSON.parse(await fs.readFile(this.file, 'utf8')));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.unreadable = true;
+        throw error;
+      }
     }
+    this.unreadable = false;
   }
 
   snapshot(): BoardState {
@@ -63,6 +69,7 @@ export class BoardStore {
     mutate: (state: BoardState) => T
   ): Promise<{ rev: number; result: T }> {
     const run = this.chain.then(async () => {
+      if (this.unreadable) throw new BoardError('The board file could not be read; nothing is written over it until it loads', 503);
       if (options.ifRev !== undefined && options.ifRev !== this.state.rev) {
         throw new BoardError(`The board changed (rev ${this.state.rev}, you sent ${options.ifRev}); reload and try again`, 409);
       }

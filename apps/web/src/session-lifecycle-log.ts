@@ -8,7 +8,8 @@
  * @module session-lifecycle-log
  */
 
-import { appendFile, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, open, readFile, rename, unlink } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { LifecycleEventType, LifecycleEntry } from './types.js';
@@ -83,9 +84,20 @@ export class SessionLifecycleLog {
   }
 
   /**
-   * Trim the log file if it exceeds MAX_LINES. Called on server start.
+   * Trim the log file if it exceeds MAX_LINES. Called on server start. Never throws: the log is optional, so a read
+   * or write error leaves the file as it was and start-up goes on. The trimmed copy is written to a new file and
+   * renamed over the log, so a full disk during the trim can never truncate it. Runs in the append queue, so no
+   * entry appended meanwhile is lost.
    */
-  async trimIfNeeded(): Promise<void> {
+  trimIfNeeded(): Promise<void> {
+    const trim = this.writeQueue.then(() => this.trimNow());
+    this.writeQueue = trim.catch((err) => {
+      console.error('[LifecycleLog] Trim skipped; the log is kept as it is:', err);
+    });
+    return this.writeQueue;
+  }
+
+  private async trimNow(): Promise<void> {
     let raw: string;
     try {
       raw = await readFile(this.filePath, 'utf-8');
@@ -98,7 +110,20 @@ export class SessionLifecycleLog {
     if (lines.length <= MAX_LINES) return;
 
     const trimmed = lines.slice(-TRIM_TO);
-    await writeFile(this.filePath, trimmed.join('\n') + '\n', 'utf-8');
+    const temporary = `${this.filePath}.${randomUUID()}.tmp`;
+    try {
+      const file = await open(temporary, 'wx', 0o600);
+      try {
+        await file.writeFile(trimmed.join('\n') + '\n', 'utf-8');
+        await file.sync();
+      } finally {
+        await file.close();
+      }
+      await rename(temporary, this.filePath);
+    } catch (err) {
+      await unlink(temporary).catch(() => undefined);
+      throw err;
+    }
     console.log(`[LifecycleLog] Trimmed from ${lines.length} to ${trimmed.length} entries`);
   }
 }

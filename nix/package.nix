@@ -569,7 +569,7 @@ let
         test/sse-heartbeat.test.ts test/sse-policy-revocation.test.ts test/sse-registry-parity.test.ts test/sse-routing-remote.test.ts test/sse-staleness.test.ts test/sse-reconnect-backoff.test.ts \
         test/sse-subscription-filter.test.ts test/sse-subscription-ownership.test.ts test/sse-tile-grid-filter.test.ts test/stale-expiration-map.test.ts \
         test/stalled-seat-alert.test.ts test/stalled-seat-notice-resolution.test.ts test/stalled-seat-notice-routing.test.ts \
-        test/state-publication-status.test.ts test/state-store-publication.test.ts test/state-store-tab-layout.test.ts test/state-store.test.ts test/static-cache-headers.test.ts \
+        test/state-publication-status.test.ts test/state-store-publication.test.ts test/state-store-tab-layout.test.ts test/state-store.test.ts test/held-store.test.ts test/startup-optional-stores.test.ts test/static-cache-headers.test.ts \
         test/status-telemetry-attribution.test.ts
       npm test -- test/string-utilities.test.ts test/strip-ink-redraw-bloat.test.ts test/subagent-watcher.test.ts \
         test/subscription-ui.test.ts test/sw-fetch-skip.test.ts test/sw-precache-manifest.test.ts test/tab-cli-logos-setting.test.ts \

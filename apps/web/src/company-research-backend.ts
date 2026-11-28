@@ -78,17 +78,20 @@ export class DurableCompanyResearchBackend implements CompanyResearchBackend {
   private initialized = false;
   constructor(private readonly deps: DurableCompanyResearchDeps) {}
 
+  /** Throws, still uninitialized and with nothing taken into memory, when the file cannot be read. */
   async init(): Promise<void> {
+    const bindings = new Map<string, CompanyResearchBinding>();
     try {
       const records = z.array(BindingSchema).parse(JSON.parse(await fs.readFile(this.deps.file, 'utf8')));
       for (const binding of records) {
         this.checkPath(binding);
-        if (this.bindings.has(binding.cycleId)) throw new Error('Duplicate research binding');
-        this.bindings.set(binding.cycleId, binding);
+        if (bindings.has(binding.cycleId)) throw new Error('Duplicate research binding');
+        bindings.set(binding.cycleId, binding);
       }
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
+    this.bindings = bindings;
     this.initialized = true;
   }
 

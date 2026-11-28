@@ -363,6 +363,8 @@ interface PollTicket {
 export class EmbassyGuestClient {
   private state: State = { version: 1, connections: [] };
   private histories = new Map<string, History>();
+  /** Until every file has been read: nothing is saved and nothing polls, so no unread file is written over. */
+  private unreadable = true;
   private chain: Promise<unknown> = Promise.resolve();
   private timer?: ReturnType<typeof setInterval>;
   /** Bumped on disable, enable, leave and stop. A response is committed only under the epoch it was requested in,
@@ -393,35 +395,46 @@ export class EmbassyGuestClient {
     return join(this.dir, `${id}.json`);
   }
   private save(): Promise<void> {
+    if (this.unreadable) return Promise.reject(new Error('Embassy guest state is not loaded; refusing to write over it'));
     return writePrivate(this.deps.file, this.state);
   }
 
+  /**
+   * Throws when the state or a history cannot be read: the files are never reset. Nothing is taken into memory and
+   * nothing is saved until a later call reads every file (held-store.ts calls it again on a timer).
+   */
   async init(): Promise<void> {
+    this.unreadable = true;
+    let state = this.state;
     try {
-      const state = JSON.parse(await fs.readFile(this.deps.file, 'utf8')) as State;
-      if (state.version !== 1 || !Array.isArray(state.connections)) throw new Error('version');
-      this.state = state;
+      const read = JSON.parse(await fs.readFile(this.deps.file, 'utf8')) as State;
+      if (read.version !== 1 || !Array.isArray(read.connections)) throw new Error('version');
+      state = read;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
         throw new Error('Cannot load embassy guest state; refusing to reset it');
     }
-    for (const c of this.state.connections) {
+    const histories = new Map<string, History>();
+    for (const c of state.connections) {
       try {
         const history = JSON.parse(await fs.readFile(this.historyFile(c.id), 'utf8')) as History;
         if (history.version !== 1 || !Array.isArray(history.posts) || !Number.isSafeInteger(history.cursor))
           throw new Error('version');
-        this.histories.set(c.id, history);
+        histories.set(c.id, history);
       } catch (err) {
         if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
           throw new Error('Cannot load embassy guest history; refusing to reset it');
-        this.histories.set(c.id, { version: 1, cursor: 0, posts: [] });
+        histories.set(c.id, { version: 1, cursor: 0, posts: [] });
       }
-      // After a restart nothing is live until the embassy answers again.
-      if (c.status === 'live' || c.status === 'unreachable') c.status = 'connecting';
     }
+    // After a restart nothing is live until the embassy answers again.
+    for (const c of state.connections) if (c.status === 'live' || c.status === 'unreachable') c.status = 'connecting';
+    this.state = state;
+    for (const [id, history] of histories) this.histories.set(id, history);
+    this.unreadable = false;
   }
   start(): void {
-    if (this.timer) return;
+    if (this.timer || this.unreadable) return;
     this.timer = setInterval(() => void this.tick(), this.deps.pollMs ?? EMBASSY_GUEST_POLL_MS);
     this.timer.unref?.();
   }
