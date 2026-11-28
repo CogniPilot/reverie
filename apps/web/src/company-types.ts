@@ -345,6 +345,14 @@ export const CompanySettingsSchema = z.object({
    * other employee does not already have, and no number is made up. Absent means on.
    */
   supervisorStandingDefaults: z.boolean().optional(),
+  /**
+   * The owner's standing grant for an employee whose own plan cannot be used (signed in nowhere, or refused by its
+   * provider; a usage limit is not that). The office supervisor may then move them, through the ordinary plan move,
+   * to another plan that is signed in, has room and is never billed per use, and back to their own plan once it can
+   * be used again (plan-fallback.ts). It never signs a plan in. Also needs supervisorEnabled and
+   * supervisorAutoRepair. Absent means on.
+   */
+  supervisorPlanFallback: z.boolean().optional(),
   crashWakeEmployeeId: z.string().min(1).optional(),
   timeZone: z
     .string()
