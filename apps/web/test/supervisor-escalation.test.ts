@@ -502,6 +502,34 @@ describe('an escalation, start to finish', () => {
     expect(f.w.owner).toHaveLength(1);
   });
 
+  it('does not escalate the same employee again soon after a timeout, though the problem’s code drifted', async () => {
+    const f = office();
+    await f.tick(30);
+    await f.tick(120);
+    expect(f.w.stored.escalations[0]).toMatchObject({ outcome: 'timed-out' });
+    // The same employee, still not healthy, under another code: a new problem by its fingerprint.
+    f.w.reports.set(STUCK, report(STUCK, { code: 'DOCKER_CONTINUATION_OTHER', since: f.w.now }));
+    await f.tick(31);
+    expect(f.open()).toBeUndefined();
+    await f.tick(88);
+    expect(f.open()).toBeUndefined();
+    // Two hours after it closed, the floor is over.
+    await f.tick(2);
+    expect(f.open()).toBeDefined();
+    expect(f.w.stored.escalations).toHaveLength(2);
+  });
+
+  it('keeps a day’s floor for the employee after the agent said only the owner can settle it', async () => {
+    const f = office();
+    await f.tick(30);
+    await f.escalations.close(f.open()!.id, f.agent, 'needs-owner', 'only the owner can renew the plan');
+    f.w.reports.set(STUCK, report(STUCK, { code: 'DOCKER_CONTINUATION_OTHER', since: f.w.now }));
+    await f.tick(23 * 60);
+    expect(f.open()).toBeUndefined();
+    await f.tick(61);
+    expect(f.open()).toBeDefined();
+  });
+
   it('closes after two hours, when the agent goes away, and when the owner stops the employee', async () => {
     const timed = office();
     await timed.tick(30);
@@ -947,6 +975,8 @@ it('keeps its bounds in one place', () => {
     maxOpen: 2,
     cooldownMs: 6 * HOUR,
     needsOwnerCooldownMs: 24 * HOUR,
+    employeeFloorMs: 2 * HOUR,
+    needsOwnerEmployeeFloorMs: 24 * HOUR,
     healthyCloseMs: 10 * MINUTE,
     deadlineMs: 2 * HOUR,
   });

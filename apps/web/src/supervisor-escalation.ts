@@ -27,6 +27,8 @@ import {
   checkPlanChoice,
   chooseFixer,
   cooldownAfter,
+  EMPLOYEE_FLOOR,
+  employeeFloorAfter,
   escalationBrief,
   escalationClosing,
   escalationFingerprint,
@@ -443,16 +445,8 @@ export class SupervisorEscalations {
       { kind: 'closed', outcome, detail: `${by}: ${redact(reason, 300)}` }
     );
     this.#replace(closed);
-    const wait = cooldownAfter(outcome, this.policy);
-    if (wait > 0)
-      this.#set({
-        cooldowns: [
-          ...this.#state.cooldowns.filter(
-            (row) => !(row.employeeId === escalation.employeeId && row.fingerprint === escalation.fingerprint)
-          ),
-          { employeeId: escalation.employeeId, fingerprint: escalation.fingerprint, until: now + wait },
-        ],
-      });
+    this.#coolDown(escalation.employeeId, escalation.fingerprint, now + cooldownAfter(outcome, this.policy));
+    this.#coolDown(escalation.employeeId, EMPLOYEE_FLOOR, now + employeeFloorAfter(outcome, this.policy));
     this.#record(closed, 'supervisor_escalation_close', { outcome, reason: closed.reason, by });
     this.#record(closed, 'supervisor_escalation_grant_revoked', { grantId: closed.grant.id });
     if (outcome === 'needs-owner')
@@ -469,6 +463,17 @@ export class SupervisorEscalations {
     } catch (error) {
       this.ports.log(`[escalation] ${closed.employeeName}: the room could not be closed: ${describe(error)}`);
     }
+  }
+
+  /** One cooldown of one employee, replacing an earlier one of the same fingerprint. One that has ended adds none. */
+  #coolDown(employeeId: string, fingerprint: string, until: number): void {
+    if (until <= this.ports.now()) return;
+    this.#set({
+      cooldowns: [
+        ...this.#state.cooldowns.filter((row) => !(row.employeeId === employeeId && row.fingerprint === fingerprint)),
+        { employeeId, fingerprint, until },
+      ],
+    });
   }
 
   #tellOwner(escalation: SupervisorEscalation, text: string, from?: SupervisorEscalation['fixer']): void {

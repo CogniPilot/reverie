@@ -511,7 +511,12 @@ laptop is starting, one whose plan move is in progress and one with a step of
 the supervisor running never escalate. One escalation is open per employee and
 at most two across the office. The same problem of the same employee is not
 escalated again for six hours after an escalation of it closed, and for a day
-after the agent said that only the owner can settle it.
+after the agent said that only the owner can settle it. The code of a problem
+drifts, so the employee also has a floor of their own: no problem of theirs is
+escalated for two hours after any escalation of theirs closed, and for a day
+after one closed with `needs-owner` (`employeeFloorMs`,
+`needsOwnerEmployeeFloorMs`). An escalation whose agent went away, that the
+owner withdrew or that was switched off sets no floor.
 
 Who. A colleague of the employee, never the employee itself: the employee named
 in the company setting `supervisorEscalationEmployeeId` when that one is

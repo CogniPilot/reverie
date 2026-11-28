@@ -42,6 +42,13 @@ export const ESCALATION_POLICY = {
   needsOwnerCooldownMs: 24 * HOUR,
   /** After the agent that was asked went away (its binding changed, it left the office). */
   fixerLostCooldownMs: 30 * MINUTE,
+  /**
+   * After any escalation of an employee closed, no problem of theirs is escalated for this long: the code of a
+   * problem drifts, so a cooldown kept per problem alone lets the same employee be escalated again soon.
+   */
+  employeeFloorMs: 2 * HOUR,
+  /** The same floor after the agent said that only the owner can settle it. */
+  needsOwnerEmployeeFloorMs: 24 * HOUR,
   /** Healthy this long without a break closes the escalation as recovered. */
   healthyCloseMs: 10 * MINUTE,
   /** An escalation that is still open this long after it opened closes as timed out. */
@@ -166,9 +173,13 @@ export interface EscalationStreak {
 }
 export interface EscalationCooldown {
   readonly employeeId: string;
+  /** The problem, or `EMPLOYEE_FLOOR` for every problem of the employee. */
   readonly fingerprint: string;
   readonly until: number;
 }
+
+/** The fingerprint of a cooldown that holds for every problem of one employee. No problem has it. */
+export const EMPLOYEE_FLOOR = '*';
 export interface EscalationState {
   readonly escalations: readonly SupervisorEscalation[];
   readonly cooldowns: readonly EscalationCooldown[];
@@ -253,10 +264,22 @@ export function escalationRefusal(
   if (open.some((row) => row.employeeId === employeeId)) return 'open';
   if (open.length >= policy.maxOpen) return 'office-limit';
   if (
-    state.cooldowns.some((row) => row.employeeId === employeeId && row.fingerprint === fingerprint && row.until > now)
+    state.cooldowns.some(
+      (row) =>
+        row.employeeId === employeeId &&
+        (row.fingerprint === fingerprint || row.fingerprint === EMPLOYEE_FLOOR) &&
+        row.until > now
+    )
   )
     return 'cooldown';
   return undefined;
+}
+
+/** How long no problem of the employee is escalated after an escalation of theirs ended this way. */
+export function employeeFloorAfter(outcome: EscalationOutcome, policy: EscalationPolicy = ESCALATION_POLICY): number {
+  if (outcome === 'needs-owner') return policy.needsOwnerEmployeeFloorMs;
+  if (outcome === 'fixer-lost' || outcome === 'withdrawn' || outcome === 'switched-off') return 0;
+  return policy.employeeFloorMs;
 }
 
 /** How long the same problem is not escalated again after an escalation ended this way. */
