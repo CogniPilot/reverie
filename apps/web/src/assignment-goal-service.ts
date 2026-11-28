@@ -55,6 +55,7 @@ import type { ChatRoom } from './chatroom-store.js';
 import type { CompanySettings } from './company-types.js';
 import { typeIntoIdlePane, type ModelEmployee, type TypingSession } from './employee-model-service.js';
 import type { SessionContextReset } from './session.js';
+import { promptStillInComposer } from './session-submit-verifier.js';
 
 /** How often every employee is looked at. */
 export const GOAL_TICK_MS = 20_000;
@@ -81,6 +82,8 @@ export interface GoalSession extends TypingSession {
   readonly mode: string;
   readonly contextReset: SessionContextReset;
   readScreenAsync(): Promise<string | null>;
+  /** Press Enter for the office's own line left unsent, only while the whole composer is that line and idle. */
+  resubmitStranded?(text: string): boolean;
 }
 
 export interface AssignmentGoalAuditEntry {
@@ -147,6 +150,8 @@ export class AssignmentGoalService {
   private readonly attempts = new Map<string, Attempt>();
   private readonly waits = new Map<string, string>();
   private readonly busy = new Set<string>();
+  /** Per employee: a line the office typed whose Enter was withheld, which may sit in the composer. */
+  private readonly stranded = new Map<string, string>();
   /** When the office last typed a goal for anyone (GOAL_OFFICE_SPACING_MS). */
   private officeGoalAt: number | undefined;
   private ticking = false;
@@ -251,6 +256,7 @@ export class AssignmentGoalService {
         this.waits.set(employee.id, `waits until ${restoring}`);
         return;
       }
+      if (await this.takeUpStranded(employee, session)) return;
       const settings = this.deps.settings(employee.owner);
       if (await this.remindRules(employee, session, settings.rulesReminder !== false)) return;
       if (settings.assignmentGoals !== false && this.deps.takesGoal(session.mode))
@@ -295,6 +301,7 @@ export class AssignmentGoalService {
       return true;
     }
     this.waits.delete(employee.id);
+    if (unconfirmed) this.strand(employee, line);
     this.pendingReminder.delete(employee.id);
     this.lastReminderAt.set(employee.id, this.now());
     this.log(
@@ -421,7 +428,13 @@ export class AssignmentGoalService {
       ...(shown ? { previous: shown } : {}),
     };
     await this.deps.store.set(employee.id, record);
-    if (!(await this.type(employee, session, command))) {
+    const typed = await this.type(employee, session, command);
+    if (typed === 'unconfirmed') {
+      // It may sit in the composer, or have been sent: the record and the turn stay the office's.
+      this.lastGoalAt.set(employee.id, this.now());
+      return;
+    }
+    if (!typed) {
       // Nothing was typed: what the office owned before stands, and a goal typed by hand now is never taken for its own.
       release();
       await (previous ? this.deps.store.set(employee.id, previous) : this.deps.store.delete(employee.id));
@@ -465,7 +478,7 @@ export class AssignmentGoalService {
     waitMs: number
   ): Promise<void> {
     const command = '/goal clear';
-    if (!this.mayType(employee, command, false) || !(await this.type(employee, session, command))) return;
+    if (!this.mayType(employee, command, false) || (await this.type(employee, session, command)) !== 'typed') return;
     const shown = await this.watch(
       session,
       waitMs,
@@ -478,13 +491,59 @@ export class AssignmentGoalService {
     this.audit(employee, 'assignment_goal_cleared', { text: record.text, items: record.items });
   }
 
-  private async type(employee: ModelEmployee, session: GoalSession, command: string): Promise<boolean> {
-    const refused = await typeIntoIdlePane(session, this.deps.glyph(session.mode), command);
+  /**
+   * Type one command. `unconfirmed`: it may have reached the pane without being sent (its Enter was withheld, or the
+   * write failed after it began); it is never typed again, and the line left in the composer is taken up later
+   * (`takeUpStranded`). Undefined: nothing was typed.
+   */
+  private async type(
+    employee: ModelEmployee,
+    session: GoalSession,
+    command: string
+  ): Promise<'typed' | 'unconfirmed' | undefined> {
+    let unconfirmed = false;
+    const refused = await typeIntoIdlePane(session, this.deps.glyph(session.mode), command, () => (unconfirmed = true));
     if (refused) {
       this.waits.set(employee.id, `the goal waits: ${refused}`);
-      return false;
+      return undefined;
     }
     this.waits.delete(employee.id);
+    if (!unconfirmed) return 'typed';
+    this.strand(employee, command);
+    return 'unconfirmed';
+  }
+
+  /** A line of the office's that may sit unsent in the composer: it is taken up at the next idle moment. */
+  private strand(employee: ModelEmployee, line: string): void {
+    this.stranded.set(employee.id, line);
+    this.waits.set(
+      employee.id,
+      `${line.slice(0, 40)}… may sit unsent in the composer; Enter is pressed once the pane is idle`
+    );
+    this.log(`${employee.name}: ${line.slice(0, 60)} was not confirmed sent`);
+  }
+
+  /**
+   * A line the office typed whose Enter was withheld. Enter is pressed for it only when the whole composer is exactly
+   * that line and the pane is idle (`Session.resubmitStranded`, as for the office's own chat wake line). A composer
+   * that no longer holds it (someone sent or cleared it) ends the wait. True when this look was spent on it.
+   */
+  private async takeUpStranded(employee: ModelEmployee, session: GoalSession): Promise<boolean> {
+    const line = this.stranded.get(employee.id);
+    if (line === undefined) return false;
+    if (session.resubmitStranded?.(line)) {
+      this.stranded.delete(employee.id);
+      this.waits.delete(employee.id);
+      this.log(`${employee.name}: pressed Enter for ${line.slice(0, 60)}, left unsent in the composer`);
+      this.audit(employee, 'assignment_goal_line_resubmitted', { line });
+      return true;
+    }
+    const screen = await session.readScreenAsync();
+    if (screen !== null && promptStillInComposer(screen, line, this.deps.glyph(session.mode)) === false) {
+      this.stranded.delete(employee.id);
+      this.waits.delete(employee.id);
+      return false;
+    }
     return true;
   }
 

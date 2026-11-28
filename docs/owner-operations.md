@@ -1901,7 +1901,12 @@ Everything is typed the way `/model` is: only into a running agent that takes
 input, never mid-turn, with no dialog, menu or start-up screen showing and an
 empty composer; otherwise at the next idle moment. A typed goal is watched for
 20 seconds; a goal that never shows on screen is typed at most three times, then
-again after six hours.
+again after six hours. A goal, `/goal clear` or rules reminder that was typed
+but whose Enter was withheld is never typed again: the goal stays recorded as
+the office's and keeps its turn, and at the next idle moment the office presses
+Enter for that line, only while the whole composer is exactly that line (the
+rule of its own chat wake line, `assignment_goal_line_resubmitted` in the
+audit trail). A composer that no longer holds it ends the wait.
 
 When an employee's agent starts from a new or shortened context, the office
 types one line at its next idle moment, before any goal: "Reverie: your context

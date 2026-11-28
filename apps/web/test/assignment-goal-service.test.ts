@@ -122,7 +122,9 @@ describe('setting the goal of an employee with open assignments', () => {
   it('types /goal into an idle empty composer through the gated write, records it and audits it', async () => {
     const h = harness();
     await h.service.tick();
-    expect(h.session.writes).toEqual([{ data: GOAL_1, options: { requireIdle: true, requireEmptyComposer: true } }]);
+    expect(h.session.writes).toEqual([
+      { data: GOAL_1, options: expect.objectContaining({ requireIdle: true, requireEmptyComposer: true }) },
+    ]);
     expect(h.service.status('ada')).toMatchObject({ state: 'set', items: ['i-1'], text: GOAL_1.slice(6, -1) });
     expect(h.audits).toEqual([
       expect.objectContaining({ admin: 'office assignment goals', action: 'assignment_goal_set', target: 'ada' }),
@@ -575,5 +577,61 @@ describe('what an office restart waits for', () => {
     await h.service.tick();
     expect(seen).toEqual(['a rules reminder or an assignment goal that is being typed']);
     expect(h.service.typing()).toBeUndefined();
+  });
+});
+
+describe('a /goal whose Enter was withheld', () => {
+  it('keeps the record and the turn, and presses Enter for its own line once the whole composer is that line', async () => {
+    const h = harness({ team: ['burt'] });
+    const line = GOAL_1.slice(0, -1);
+    const resubmitted: string[] = [];
+    let composerHolds = true;
+    h.session.writeViaMux = async (data, options) => {
+      h.session.writes.push({ data });
+      h.session.screen = frame(['● Done.'], { composer: data.replace(/\r$/, '') });
+      (options as { onTypedUnsent?: () => void } | undefined)?.onTypedUnsent?.();
+      return false;
+    };
+    h.session.resubmitStranded = (text) => {
+      if (!composerHolds) return false;
+      resubmitted.push(text);
+      h.session.screen = withGoal('0s');
+      return true;
+    };
+    await h.service.tick();
+    // The office's record stays; the turn is not given back, so Burt's goal waits its two minutes.
+    expect(h.store.get('ada')).toMatchObject({ state: 'typed', text: line.slice(6) });
+    expect(h.sessions.get('session-burt')!.writes).toEqual([]);
+    expect(h.service.status('ada').waiting).toContain('unsent in the composer');
+    // At the next look Enter is pressed for it, once, through the guarded path.
+    await h.service.tick();
+    expect(resubmitted).toEqual([line]);
+    await h.service.tick();
+    expect(resubmitted).toEqual([line]);
+    expect(h.session.writes).toHaveLength(1);
+    // The goal is the office's: once its item is done, the office clears it.
+    h.issues[0] = { ...h.issues[0], status: 'done' };
+    h.session.writeViaMux = async (data) => {
+      h.session.writes.push({ data });
+      if (data === '/goal clear\r') h.session.screen = goalCleared('Each');
+      return true;
+    };
+    composerHolds = false;
+    await h.service.tick();
+    expect(typed(h.session).at(-1)).toBe('/goal clear\r');
+  });
+
+  it('stops waiting for a line that someone sent or cleared from the composer', async () => {
+    const h = harness();
+    h.session.writeViaMux = async (data, options) => {
+      h.session.writes.push({ data });
+      (options as { onTypedUnsent?: () => void } | undefined)?.onTypedUnsent?.();
+      return false;
+    };
+    h.session.resubmitStranded = () => false;
+    await h.service.tick();
+    h.session.screen = NO_GOAL; // the composer is empty again
+    await h.service.tick();
+    expect(h.service.status('ada').waiting ?? '').not.toContain('unsent in the composer');
   });
 });
