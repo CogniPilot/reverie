@@ -80,6 +80,8 @@ export interface DockerContainerObservation extends DockerSourceObservation {
   /** Whether the laptop was created with the shared local model socket
    * directory. Absent when the reader did not look. */
   readonly modelSocketMounted?: boolean;
+  /** The laptop was made without the deployment's GPU, because the engine refused it. Absent otherwise. */
+  readonly gpuWithheld?: boolean;
 }
 /** Why a launch would fail, found before the one launch attempt is spent. */
 export interface DockerProviderPreflightRefusal {
@@ -122,6 +124,9 @@ export interface DockerContinuationEngine {
     actual: DockerEmployeeResourcePolicy | null
   ): boolean;
   start(row: DockerEmployeeContinuationRecord, requireCurrent: () => void): Promise<void>;
+  /** The engine refused this set-up's laptop for the deployment's GPU (docker-worker-gpu-availability.ts). A
+   * rebuild makes the laptop without it. */
+  gpuRefused?(row: DockerEmployeeContinuationRecord): boolean;
   configureResources(row: DockerEmployeeContinuationRecord, requireCurrent: () => void): Promise<void>;
   /** Records a started resource writer that is proved terminal and failed. One
    * journal publication and reads; never a CREATE, START or kernel write. */
@@ -186,6 +191,8 @@ export interface DockerContinuationResult {
   /** How a provider that exited right after its launch ended, with its last
    * terminal lines. Bounded, redacted diagnostic DATA. */
   providerExit?: DockerProviderExit;
+  /** A ready laptop that was made without the deployment's GPU, because the engine refused it. DATA only. */
+  gpuWithheld?: boolean;
 }
 function refuse(code: string): never {
   throw new DockerEmployeeContinuationError(code);
@@ -946,7 +953,11 @@ export class DockerEmployeeContinuation {
           row = this.#refresh(row, current);
           destination = await this.#destination(row, current);
         }
-        if (!destination) return this.#result(row, 'DOCKER_CONTINUATION_DESTINATION_UNCONFIRMED');
+        if (!destination)
+          return this.#result(
+            row,
+            this.engine.gpuRefused?.(row) ? 'DOCKER_CONTINUATION_GPU_UNAVAILABLE' : 'DOCKER_CONTINUATION_DESTINATION_UNCONFIRMED'
+          );
         if (row.phase === 'destination-issued') {
           if (destination.state !== 'stopped' || destination.provider.kind !== 'absent')
             return this.#result(row, 'DOCKER_CONTINUATION_DESTINATION_NOT_STOPPED');
@@ -963,7 +974,11 @@ export class DockerEmployeeContinuation {
           continue;
         }
         if (row.phase === 'start-issued') {
-          if (destination.state !== 'running') return this.#result(row, 'DOCKER_CONTINUATION_START_UNCONFIRMED');
+          if (destination.state !== 'running')
+            return this.#result(
+              row,
+              this.engine.gpuRefused?.(row) ? 'DOCKER_CONTINUATION_GPU_UNAVAILABLE' : 'DOCKER_CONTINUATION_START_UNCONFIRMED'
+            );
           row = await this.#phase(row, 'container-running', current);
           continue;
         }
@@ -1038,7 +1053,8 @@ export class DockerEmployeeContinuation {
           )
             return this.#result(row, 'DOCKER_CONTINUATION_PROVIDER_UNCONFIRMED');
           if (row.phase !== 'ready') row = await this.#phase(row, 'ready', current);
-          return this.#result(row);
+          // A laptop made without the deployment's GPU is ready; the supervisor gives it the GPU back later.
+          return destination.gpuWithheld ? { ...this.#result(row), gpuWithheld: true } : this.#result(row);
         }
       }
       return this.#result(row);

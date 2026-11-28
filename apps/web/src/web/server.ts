@@ -123,7 +123,7 @@ import { deliverRecoveryPrompt } from '../company-recovery-prompt.js';
 import { CompanyWake } from '../company-wake.js';
 import { EmployeeSupervisor } from '../employee-supervisor.js';
 import { officeSupervisorPorts } from '../employee-supervisor-office.js';
-import { OfficeSelfRestart, OfficeSelfRestartRecord, operationHoldsRestart, ownRestartPolicy } from '../office-self-restart.js';
+import { OfficeSelfRestart, OfficeSelfRestartRecord, operationHoldsRestart, ownCdiDevices, ownRestartPolicy } from '../office-self-restart.js';
 import { EmployeeSupervisorStore } from '../employee-supervisor-store.js';
 import { SupervisorEscalations } from '../supervisor-escalation.js';
 import { officeEscalationPorts } from '../supervisor-escalation-office.js';
@@ -2755,6 +2755,14 @@ export class WebServer extends EventEmitter {
       // A laptop runtime that is no longer the one the office started with is settled by a new office process and
       // by nothing else. office-self-restart.ts says when the office may end itself for it, and how often.
       const restartRecord = new OfficeSelfRestartRecord(dataPath('office-self-restart.json'));
+      // The mount table names the office's own container; without it the host name alone is tried.
+      const ownMounts = () => {
+        try {
+          return readFileSync('/proc/self/mountinfo', 'utf8');
+        } catch {
+          return '';
+        }
+      };
       const officeSelfRestart = new OfficeSelfRestart({
         now: Date.now,
         started: () => this.companyWakeReady,
@@ -2784,14 +2792,14 @@ export class WebServer extends EventEmitter {
           // above sees them. A handoff cut off while it is typed can never be typed again.
           return this.employeeSupervisor?.stepInFlight();
         },
-        restartPolicy: () => {
-          let mounts = '';
-          try {
-            mounts = readFileSync('/proc/self/mountinfo', 'utf8');
-          } catch {
-            /* the host name alone is tried */
-          }
-          return ownRestartPolicy((args) => dockerRuntime.engineRead(args), getHostname(), mounts);
+        restartPolicy: () => ownRestartPolicy((args) => dockerRuntime.engineRead(args), getHostname(), ownMounts()),
+        // The engine refused a laptop the GPU a moment ago. Docker would refuse the office container the same way
+        // when it requests a CDI device too, or when the office cannot tell whether it does.
+        gpuRefusal: async () => {
+          const refused = dockerRuntime.gpuRefusal();
+          if (!refused) return undefined;
+          const own = await ownCdiDevices((args) => dockerRuntime.engineRead(args), getHostname(), ownMounts());
+          return own === null || own.length ? refused : undefined;
         },
         load: () => restartRecord.load(),
         save: (times) => restartRecord.save(times),

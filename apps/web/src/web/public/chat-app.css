@@ -3199,6 +3199,9 @@ button.ca-org-node:focus-visible {
 .ca-stat.is-high .ca-stat-bar::after {
   background: var(--red, #e5484d);
 }
+.ca-stat.is-off .ca-stat-value {
+  color: var(--text-dim);
+}
 button.ca-stat {
   border: 0;
   font: inherit;

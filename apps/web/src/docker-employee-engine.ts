@@ -52,7 +52,14 @@ import {
 } from './docker-employee-engine-data.js';
 import type { DockerEngineCommand } from './docker-engine-command.js';
 import { parseDockerProviderExit, type DockerProviderExit } from './docker-provider-exit.js';
-import { gpuHostConfig, gpuWorkerEnvironment, workerGpuLabel, type DockerWorkerGpu } from './docker-worker-gpu.js';
+import {
+  gpuHostConfig,
+  gpuWorkerEnvironment,
+  workerGpuLabel,
+  workerGpuWithheldLabel,
+  type DockerWorkerGpu,
+} from './docker-worker-gpu.js';
+import { DockerWorkerGpuAvailability, dockerGpuRefusal } from './docker-worker-gpu-availability.js';
 import type { SessionDocker } from './types.js';
 import { DOCKER_PROVIDER_VIEW_ENV, DOCKER_PROVIDER_VIEW_PROGRAM, dockerProviderRuntimeArguments, dockerPlanProviderSelection } from './docker-employee-provider-view-native.js';
 export { PackagedDockerEngineCommand, type DockerEngineCommand } from './docker-engine-command.js';
@@ -394,7 +401,9 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     /** Existing original credential verification only; never used by installation or launch. */
     private readonly verifyExistingCredential?: (row: DockerEmployeeContinuationRecord, digest: string) => boolean,
     /** Denial-only canonical READY currency, composed only by the main runtime. */
-    private readonly requirePublishedV3Read?: (row: DockerEmployeeContinuationRecord) => void
+    private readonly requirePublishedV3Read?: (row: DockerEmployeeContinuationRecord) => void,
+    /** Whether the deployment's laptop GPU can be attached now (docker-worker-gpu-availability.ts). */
+    readonly gpu: DockerWorkerGpuAvailability = new DockerWorkerGpuAvailability()
   ) {
     this.#storage = new DockerEmployeeStorage(
       command,
@@ -1181,6 +1190,12 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       'no-new-privileges',
     ];
     const gpu = withGpuProfile ? this.workerImage.workerGpu : undefined;
+    // A laptop made without the deployment's GPU requests no CDI device of it at all, whatever its source did.
+    const withheld = withGpuProfile ? undefined : this.workerImage.workerGpu;
+    if (withheld && Array.isArray(host.DeviceRequests))
+      host.DeviceRequests = (host.DeviceRequests as Array<{ DeviceIDs?: unknown } | null>).filter(
+        (request) => !(Array.isArray(request?.DeviceIDs) && request.DeviceIDs.includes(withheld.device))
+      );
     const mounts = boxedMountConfiguration(source);
     if (gpu) {
       const projection = gpuHostConfig(gpu);
@@ -1252,6 +1267,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
         'reverie.boxed.source': row.original.containerId,
         'org.reverie.worker-client.manifest': row.workerImage.clientManifestDigest,
         ...(gpu ? { [workerGpuLabel]: dockerContinuationDigest(gpu) } : {}),
+        ...(withheld ? { [workerGpuWithheldLabel]: dockerContinuationDigest(withheld) } : {}),
       },
       ...(networks ? { NetworkingConfig: { EndpointsConfig: networks } } : {}),
       HostConfig: host,
@@ -1357,7 +1373,9 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       if (!isDeepStrictEqual(actualSource.State, after.State) || !isDeepStrictEqual(sourceNetworks, afterNetworks))
         refuse('DOCKER_PLAN_NETWORK_SOURCE_CHANGED');
     }
-    const config = this.#configuration(row, actualSource, false, sourceNetworks);
+    // The deployment's GPU, unless the engine refused it a moment ago (docker-worker-gpu-availability.ts).
+    const withGpu = !!this.workerImage.workerGpu && this.gpu.forNewLaptop();
+    const config = this.#configuration(row, actualSource, false, sourceNetworks, withGpu);
     await this.#ephemeral?.require(row);
     current();
     if (row.version === 3) {
@@ -1367,11 +1385,40 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       current();
       if (!isDeepStrictEqual(ids, row.planReplacement.source.networkIds)) refuse('DOCKER_PLAN_NETWORK_SOURCE_CHANGED');
     }
-    await this.command.create(
-      'reverie-boxed-' + dockerContinuationDigest([this.boxId, 'destination', row.request.operationId]),
-      config,
-      current
-    );
+    try {
+      await this.command.create(
+        'reverie-boxed-' + dockerContinuationDigest([this.boxId, 'destination', row.request.operationId]),
+        config,
+        current
+      );
+    } catch (error) {
+      if (withGpu) this.#gpuRefusal(row, error, this.#missingDriverFiles(error));
+      throw error;
+    }
+  }
+  /** A refusal to create a laptop because a GPU driver folder it would bind is gone from the host. */
+  #missingDriverFiles(error: unknown): string | undefined {
+    const target = (error as { cause?: { missingMountTarget?: unknown } } | null)?.cause?.missingMountTarget;
+    return error instanceof DockerEmployeeContinuationError &&
+      error.code === 'DOCKER_CONTINUATION_CREATE_BIND_SOURCE_MISSING' &&
+      typeof target === 'string' &&
+      this.workerImage.workerGpu?.driverStorePaths.includes(target)
+      ? 'a GPU driver folder is gone from the host'
+      : undefined;
+  }
+  /** A refusal of the laptop's GPU is recorded and thrown as such. Any other error is left to the caller. */
+  #gpuRefusal(
+    row: DockerEmployeeContinuationRecord,
+    error: unknown,
+    reason = dockerGpuRefusal(error instanceof Error ? error.message : '')
+  ): void {
+    if (!reason) return;
+    this.gpu.refused(row.request.operationId, reason);
+    throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_GPU_UNAVAILABLE');
+  }
+  /** The engine refused this set-up's laptop for its GPU, in this office process. */
+  gpuRefused(row: DockerEmployeeContinuationRecord): boolean {
+    return this.gpu.refusedOperation(row.request.operationId);
   }
   async #destination(
     row: DockerEmployeeContinuationRecord,
@@ -1557,6 +1604,10 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       // Engine inspect DATA for the launch preflight: whether this laptop was
       // created with the shared model socket directory at all.
       modelSocketMounted: raw.Mounts.some((mount) => mount.Destination === BOXED_MODEL_SOCKET_DIRECTORY),
+      // Made without the deployment's GPU, after the engine refused it (docker-worker-gpu-availability.ts).
+      ...(this.workerImage.workerGpu && raw.Config.Labels?.[workerGpuWithheldLabel] !== undefined
+        ? { gpuWithheld: true }
+        : {}),
     };
   }
   async start(row: DockerEmployeeContinuationRecord, current: () => void): Promise<void> {
@@ -1566,7 +1617,14 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     await this.#ephemeral?.require(row);
     current();
     this.assertPreparationCurrent(row);
-    await this.command.run(['container', 'start', raw.Id]);
+    const withGpu = raw.Config.Labels?.[workerGpuLabel] !== undefined;
+    try {
+      await this.command.run(['container', 'start', raw.Id]);
+    } catch (error) {
+      if (withGpu) this.#gpuRefusal(row, error);
+      throw error;
+    }
+    if (withGpu) this.gpu.attached();
   }
   async observeCodexWorkspace(
     row: DockerEmployeeContinuationRecord,

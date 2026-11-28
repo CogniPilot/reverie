@@ -1,3 +1,4 @@
+import type { DockerWorkerGpuAvailability } from './docker-worker-gpu-availability.js';
 import { dockerPlanWorkerContainerIds } from './docker-plan-worker-inventory.js';
 /** One original target's existing Engine/helper tasks in the SAME PlanMoves
  * journal. No independent task writer or replacement effect retry exists. */
@@ -62,6 +63,8 @@ export interface DockerPlanWorkComposition {
   readonly revisions: DockerResourceRevisionStore;
   readonly repairs?: DockerResourceRepairJournal;
   readonly providerMode: string;
+  /** The office-wide record of whether the laptop GPU can be attached (docker-worker-gpu-availability.ts). */
+  readonly gpu?: DockerWorkerGpuAvailability;
 }
 export class DockerPlanMoveWork {
   readonly engine: DockerEmployeeEngine;
@@ -135,7 +138,10 @@ export class DockerPlanMoveWork {
       port,
       d.helperImageId,
       d.boxId,
-      () => d.providerMode
+      () => d.providerMode,
+      undefined,
+      undefined,
+      d.gpu
     );
   }
   row() {

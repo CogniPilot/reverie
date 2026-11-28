@@ -20,7 +20,7 @@
  */
 import { STOCK_CLIS } from './config/cli-registry/stock.js';
 import type { SupervisorReport } from './employee-supervisor.js';
-import type { SupervisorCondition } from './employee-supervisor-policy.js';
+import { SUPERVISOR_GPU_RETURNED, type SupervisorCondition } from './employee-supervisor-policy.js';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -204,6 +204,8 @@ const QUIET: ReadonlySet<SupervisorCondition> = new Set<SupervisorCondition>([
   'move-in-progress',
   'waiting-first-run-screen',
 ]);
+/** Codes of conditions that are no fault: a laptop that runs without the GPU and waits to be given it back. */
+const QUIET_CODES: ReadonlySet<string> = new Set([SUPERVISOR_GPU_RETURNED]);
 
 /** What one problem of one employee is, for cooldowns and streaks. */
 export function escalationFingerprint(report: Pick<SupervisorReport, 'condition' | 'code'>): string {
@@ -222,7 +224,7 @@ export function escalationTrigger(
   now: number,
   policy: EscalationPolicy = ESCALATION_POLICY
 ): EscalationTrigger | undefined {
-  if (QUIET.has(report.condition) || stepRunning(report)) return undefined;
+  if (QUIET.has(report.condition) || QUIET_CODES.has(report.code ?? '') || stepRunning(report)) return undefined;
   const since = report.since ?? report.checkedAt;
   if (report.needsHuman && now - since >= policy.needsHumanDwellMs) return 'needs-human';
   if (streak && streak.fingerprint === escalationFingerprint(report) && streak.count >= policy.failedSteps)

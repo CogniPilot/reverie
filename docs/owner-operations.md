@@ -104,7 +104,7 @@ repair steps, which starts at …” and nobody is asked for anything.
 | Wake (attach a provider that already runs) | the terminal is not connected, or the session is not in a laptop | 6; once when the terminal's input is also held for good and the wake was refused |
 | Put the plan's sign-in back into the laptop | the agent shows the provider's sign-in screen | 3, spaced 1 to 5 min; once when the laptop then holds a usable sign-in, or has no sign-in folder of the plan |
 | Abandon a held plan move, or close one from before the laptop runtime | continuing did not help or is not offered, and the same error lasted 15 min (30 min when the cause lies outside the move) | 2 |
-| Rebuild the laptop, then start it | the operation cannot advance, an unused laptop was made for an earlier laptop image, a code the office does not recognize has stood for 30 minutes, the laptop has been starting for 15 minutes, the agent stays parked on a provider start-up screen ([below](#provider-start-up-screens)), or the laptop is gone while an earlier laptop operation is on record. At once when nothing runs in the laptop; otherwise between the agent's turns | 2, and 2 per day across rounds |
+| Rebuild the laptop, then start it | the operation cannot advance, the engine refused the laptop its GPU or a laptop made without the GPU may have it back ([below](#a-gpu-that-cannot-be-attached)), an unused laptop was made for an earlier laptop image, a code the office does not recognize has stood for 30 minutes, the laptop has been starting for 15 minutes, the agent stays parked on a provider start-up screen ([below](#provider-start-up-screens)), or the laptop is gone while an earlier laptop operation is on record. At once when nothing runs in the laptop; otherwise between the agent's turns | 2, and 2 per day across rounds |
 
 One step belongs to no employee: the pool that all laptops share. The
 supervisor recovers it by itself after a host restart, before it rebuilds
@@ -794,6 +794,64 @@ owner's standing answer to a storage device change and is described
 restarts the waits. The waits of the pool step are kept in memory, so an office
 restart starts them over, like the clocks above; every recovery it issues is in
 the pool's own journal.
+
+### A GPU that cannot be attached
+
+Every laptop of a deployment with a `workerGpu` profile is given that GPU by a
+CDI device request, and so is the office container. The container engine
+refuses to start a container whose CDI device it cannot resolve (the driver
+failed or was updated, the card is gone, the CDI specification is missing) and
+refuses to create one whose GPU driver folders are gone. No laptop states that
+it needs the GPU (see [employee GPU access](employee-gpu-access.md)), so a GPU
+fault never keeps a laptop down:
+
+- **A refused laptop is made again without the GPU.** The set-up, start,
+  continue and rebuild steps report such a refusal as
+  `DOCKER_CONTINUATION_GPU_UNAVAILABLE` (“The container engine could not give
+  … the GPU, so it did not start. The office makes it again without the
+  GPU.”). Nothing ran in that laptop, so the supervisor rebuilds it at once,
+  outside the limit of two rebuilds per day and without counting against it,
+  as for a laptop stopped from outside. Every laptop made in the next 15 minutes
+  (doubling after each further refusal, up to 4 hours) is made without the GPU
+  straight away: no CDI device, no driver folders, no GPU environment, and the
+  label `reverie.boxed.gpu-withheld`.
+- **Such a laptop counts as running.** Its employee's `sentence` reads “… is
+  running, without the GPU: (reason). The office tries the GPU again at …”;
+  there is no `needsHuman` and no repair step. Inside the laptop there is no
+  `nvidia-smi` and no GPU device, which is how an agent with GPU work finds out.
+- **The GPU is given back between turns.** Once a laptop with the GPU has
+  started again, or, with no such evidence, once the wait above has passed, a
+  laptop made without the GPU is rebuilt with it (`code: gpu-returned`): only
+  when the office terminal shows the agent idle and silent for two minutes,
+  never while the office cannot read the pane, never beside work the agent left
+  running, and proved again by the rebuild itself immediately before the stop.
+  Without the evidence, one laptop at a time across the office tries the GPU,
+  and the others wait up to 30 minutes for its outcome; a refused try starts
+  the doubled wait. These rebuilds count against the limit of two per day and
+  against the office-wide limit of one rebuild an hour of a laptop an agent
+  runs in, so a GPU that keeps failing cannot loop.
+- **The office does not restart itself into a refused GPU.** While the last
+  attempt to attach the GPU to a laptop was refused and no laptop with it has
+  started since, and the office's own container requests a CDI device (or the
+  office cannot read whether it does), the office does not end itself
+  ([above](#the-office-restarting-itself)): Docker would refuse to start it
+  again. `waitingFor` reads “the office to restart itself once the container
+  engine attaches the GPU again (it was refused: …)”.
+
+Inside the office container the model server, the model relay, GPU telemetry
+and Tailscale are started again with backoff and never end the office
+([container GPU runtime](container-gpu.md)). The status bar shows the GPU as
+`off` with the reason, and the Plans page shows the local model as restarting
+with its last exit. Every rebuild is in the audit log as `supervisor_rebuild_laptop`
+like any other. All waits are counted from what this office process has seen;
+an office restart starts them again, and treats the GPU as possibly back 15
+minutes after it started.
+
+What still needs the host: an office container that Docker has already been
+asked to start again (a host restart, a Docker restart, or the office's own
+exit for another reason) while its GPU cannot be attached does not start at
+all, because it requests the GPU itself. See
+[the office container without its GPU](container-gpu.md#the-office-container-without-its-gpu).
 
 ### After a host restart
 

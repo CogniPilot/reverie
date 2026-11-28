@@ -114,6 +114,12 @@ export interface OfficeSelfRestartDeps {
   /** The restart policy of the office's own container as the Engine reports it; null when it cannot be read. */
   restartPolicy(): Promise<string | null>;
   /**
+   * Why the container engine would not start the office container again: it refused, a moment ago, the GPU that
+   * the office requests as well (docker-worker-gpu-availability.ts). Undefined while nothing says so. Absent where
+   * the office runs no laptops with a GPU.
+   */
+  gpuRefusal?(): Promise<string | undefined>;
+  /**
    * What the office itself is in the middle of for any employee (an open plan move, a laptop set-up, rebuild or
    * repair), in a few words, or undefined when nothing is. A rejection counts as something. Absent where the
    * office runs no such operations.
@@ -280,6 +286,13 @@ export class OfficeSelfRestart {
           `(restart policy ${policy ? `“${policy.slice(0, 40)}”` : 'unreadable'}), so the office does not end itself`
       );
     }
+    // A restart into a GPU the engine refuses would not come back at all: the office stays up and waits for it.
+    const gpu = await this.deps.gpuRefusal?.();
+    if (gpu)
+      return this.#say(
+        `the office to restart itself once the container engine attaches the GPU again (it was refused: ${gpu}); ` +
+          'a restart now would not come back'
+      );
     this.#never = false;
     // Asked last, so that as little as possible can start between the answer and the exit. A restart would cut an
     // operation off in the middle, and for a plan move it would also reset what the move's own clocks have watched.
@@ -338,20 +351,67 @@ export async function ownRestartPolicy(
   hostname: string,
   mountinfo: string
 ): Promise<string | null> {
+  const policy = await ownContainerRead(
+    run,
+    hostname,
+    mountinfo,
+    '{{.HostConfig.RestartPolicy.Name}}',
+    /^[a-z-]{0,32}$/
+  );
+  return policy === null ? null : policy || 'no';
+}
+
+/**
+ * The CDI devices that the office's own container requests, read through the Engine as `ownRestartPolicy` reads
+ * its restart policy; null when they cannot be told.
+ */
+export async function ownCdiDevices(
+  run: (args: readonly string[]) => Promise<string>,
+  hostname: string,
+  mountinfo: string
+): Promise<readonly string[] | null> {
+  const answer = await ownContainerRead(
+    run,
+    hostname,
+    mountinfo,
+    '{{json .HostConfig.DeviceRequests}}',
+    /^[^\n]{1,8192}$/
+  );
+  if (answer === null) return null;
+  try {
+    const requests = JSON.parse(answer) as unknown;
+    if (requests === null) return [];
+    if (!Array.isArray(requests)) return null;
+    return requests.flatMap((request: { Driver?: unknown; DeviceIDs?: unknown } | null) =>
+      request?.Driver === 'cdi' && Array.isArray(request.DeviceIDs)
+        ? request.DeviceIDs.filter((id): id is string => typeof id === 'string')
+        : []
+    );
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * One field of the office's own container, as `template` formats it and `shape` accepts it. The container is found
+ * by its id from the mount table, or by its host name where the two are still the same, and it is taken for the
+ * office's own only when the Engine reports that same host name for it. Null when no name gives such an answer.
+ */
+async function ownContainerRead(
+  run: (args: readonly string[]) => Promise<string>,
+  hostname: string,
+  mountinfo: string,
+  template: string,
+  shape: RegExp
+): Promise<string | null> {
   const names = [ownContainerId(mountinfo), hostname].filter(
     (name): name is string => !!name && /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/.test(name)
   );
   for (const name of names) {
     try {
-      const answer = await run([
-        'container',
-        'inspect',
-        '--format',
-        '{{.Config.Hostname}}|{{.HostConfig.RestartPolicy.Name}}',
-        name,
-      ]);
-      const match = /^([^|\n]{1,253})\|([a-z-]{0,32})\n?$/.exec(answer);
-      if (match && match[1] === hostname) return match[2] || 'no';
+      const answer = await run(['container', 'inspect', '--format', '{{.Config.Hostname}}|' + template, name]);
+      const match = /^([^|\n]{1,253})\|([^\n]*)\n?$/.exec(answer);
+      if (match && match[1] === hostname && shape.test(match[2]!)) return match[2]!;
     } catch {
       /* the next name */
     }

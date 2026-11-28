@@ -752,6 +752,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
           revisions: this.#d.revisions,
           repairs: this.#d.repairs,
           providerMode: state.seed.target.provider === 'anthropic' ? 'claude' : 'codex',
+          gpu: this.#d.engine.gpu,
         },
         journal
       );

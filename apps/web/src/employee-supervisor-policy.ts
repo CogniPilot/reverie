@@ -310,6 +310,9 @@ export type SupervisorTurn = 'working' | 'idle' | 'unknown';
  * - `stored-home`: nothing runs in the laptop, and a read of its stored HOME and Nix directories
  *   (`laptop.storedHome`) found nothing against them. A new laptop is bound to the same paths, so the step is not
  *   taken while they no longer hold the recorded directories. It allows no discard of anything that runs.
+ * - `gpu-returned`: the laptop was made without the deployment's GPU, and the office's one try of the GPU at a
+ *   time is taken for this rebuild now (`DockerWorkerGpuAvailability.claimReturn`). It allows no discard of
+ *   anything that runs; beside it, `agent-between-turns` does.
  *
  * `terminal-input-held`, `agent-between-turns`, `agent-unreadable` and `agent-parked-at-screen` are the only
  * reasons for which a rebuild may discard a laptop its agent runs in.
@@ -321,7 +324,8 @@ export type SupervisorPrecondition =
   | 'agent-unreadable'
   | 'laptop-held'
   | 'agent-parked-at-screen'
-  | 'stored-home';
+  | 'stored-home'
+  | 'gpu-returned';
 
 /** The proofs that allow a rebuild to discard the one recorded laptop while an agent may run in it. */
 export const SUPERVISOR_OCCUPIED_PROOFS: readonly SupervisorPrecondition[] = [
@@ -435,6 +439,17 @@ export interface SupervisorObservation {
       /** One sentence about how the agent ended, when the laptop kept that evidence. */
       readonly providerExit?: string;
       readonly message?: string;
+      /**
+       * A ready laptop that was made without the deployment's GPU, because the container engine refused it
+       * (docker-worker-gpu-availability.ts). `returnDue`: the GPU may be tried again now, by a rebuild between the
+       * agent's turns. `reason`: why it was refused. `retryAt`: when it is tried again, while it is not due.
+       */
+      readonly gpu?: {
+        readonly withheld: true;
+        readonly returnDue: boolean;
+        readonly reason?: string;
+        readonly retryAt?: number;
+      };
     };
     /** Fresh positive read of what runs in the laptop. Only made before a rebuild is decided. */
     readonly provider?: SupervisorProviderPresence;
@@ -856,6 +871,11 @@ const CODES: Readonly<Record<string, readonly [SupervisorCodeKind, string]>> = {
     "Nothing on record confirms the approved resource limits of {name}'s laptop any more.",
   ],
   DOCKER_CONTINUATION_START_UNCONFIRMED: ['rebuild', "{name}'s laptop was asked to start and is not running."],
+  // Nothing runs in such a laptop; the new one is made without the GPU (see `gpuRefusedLaptop`).
+  DOCKER_CONTINUATION_GPU_UNAVAILABLE: [
+    'rebuild',
+    "The container engine could not give {name}'s laptop the GPU, so it did not start. The office makes it again without the GPU.",
+  ],
   DOCKER_CONTINUATION_DESTINATION_UNCONFIRMED: ['rebuild', "{name}'s laptop container cannot be found."],
   DOCKER_CONTINUATION_DESTINATION_NOT_STOPPED: [
     'rebuild',
@@ -1425,7 +1445,7 @@ function classifyLaptop(observed: SupervisorObservation): SupervisorClassificati
     });
   const attached = laptop.restoration?.state === 'attached';
   if (session.available && session.viewerHealth !== 'disconnected' && (attached || !laptop.restoration))
-    return classified('healthy', `${name} is running.`);
+    return withoutGpu(observed) ?? classified('healthy', `${name} is running.`);
   if (laptop.restoration?.state === 'held') {
     const code = laptop.restoration.code;
     // With no read of the laptop made now, the office's last attempt to attach its terminal is all there is.
@@ -1442,6 +1462,58 @@ function classifyLaptop(observed: SupervisorObservation): SupervisorClassificati
     code: 'viewer-disconnected',
     fingerprint: 'viewer-disconnected',
   });
+}
+
+/** The code of a laptop made without the deployment's GPU that may be given it back now. No fault: nothing escalates for it. */
+export const SUPERVISOR_GPU_RETURNED = 'gpu-returned';
+
+/**
+ * A running laptop that was made without the deployment's GPU (`continuation.gpu`). No laptop states that it needs
+ * the GPU, so this is no fault: the employee is running, and the sentence says without what and until when. Once
+ * the GPU may be tried again (`returnDue`), the laptop is rebuilt with it between its agent's turns
+ * (`gpuReturnGate`). Undefined for every other laptop.
+ */
+function withoutGpu(observed: SupervisorObservation): SupervisorClassification | undefined {
+  const gpu = observed.laptop.continuation?.gpu;
+  if (!gpu?.withheld) return undefined;
+  const why = gpu.reason ?? 'the container engine could not attach it';
+  if (gpu.returnDue)
+    return classified(
+      'held-needs-rebuild',
+      `${observed.name}'s laptop runs without the GPU (${why}). The GPU may be attached again, so the laptop is ` +
+        "rebuilt with it once the agent's current turn has ended.",
+      { code: SUPERVISOR_GPU_RETURNED, fingerprint: SUPERVISOR_GPU_RETURNED }
+    );
+  const again = gpu.retryAt ? ` at ${when(gpu.retryAt)}` : ' later';
+  return classified(
+    'healthy',
+    `${observed.name} is running, without the GPU: ${why}. The office tries the GPU again${again}.`
+  );
+}
+
+/**
+ * The rebuild that gives a laptop the GPU back. It is the rule of every laptop an agent may run in, by the same
+ * reading of the pane (`paneQuiet`, proved again by the step as `agent-between-turns`), with two differences,
+ * because nothing is wrong with such a laptop: it is never rebuilt while the office cannot read the pane, and work
+ * the agent left running is waited for however long it runs. The step also takes the office's one try of the GPU
+ * at a time (`gpu-returned`), and the rebuild counts against the limit per day.
+ */
+function gpuReturnGate(
+  observed: SupervisorObservation,
+  history: SupervisorHistory,
+  now: number,
+  policy: SupervisorPolicy
+): Gate {
+  const limit = rebuildLimit(observed, history, now, policy, REBUILD_RUNNING_BY_HAND);
+  if (limit) return limit;
+  const provider = observed.laptop.provider;
+  if (provider === undefined) return { kind: 'ok', preconditions: ['no-agent-running'] };
+  if (provider !== 'running' && provider !== 'unknown') return { kind: 'ok', preconditions: ['gpu-returned'] };
+  if (!paneQuiet(observed.session, now, policy))
+    return { kind: 'wait', waitingFor: HELD_INPUT_WAIT[observed.session.turn ?? 'unknown'] };
+  if (observed.session.background === true || mayHoldOtherWork(observed))
+    return { kind: 'wait', waitingFor: HELD_INPUT_BACKGROUND_WAIT };
+  return { kind: 'ok', preconditions: ['agent-between-turns', 'gpu-returned'] };
 }
 
 /**
@@ -2146,7 +2218,9 @@ function rebuildGate(
 ): Gate {
   // The limit per day is not asked of a laptop that may have been stopped from outside until the read that says
   // whether anything of this employee runs has been made: with a laptop running, it holds as for any other.
-  const outside = holderStopped(observed) && (observed.laptop.provider ?? 'no-laptop') === 'no-laptop';
+  const outside =
+    (holderStopped(observed) || gpuRefusedLaptop(observed)) &&
+    (observed.laptop.provider ?? 'no-laptop') === 'no-laptop';
   const limit = rebuildLimit(observed, history, now, policy, REBUILD_BY_HAND, !outside);
   if (limit) return limit;
   const watched = watchedSince(history),
@@ -2252,7 +2326,20 @@ function holderStopped(observed: SupervisorObservation): boolean {
  * holds: the layout, the pool, the stored home, the attempts of a round and the switch for repairs.
  */
 function stoppedFromOutside(observed: SupervisorObservation): boolean {
-  return observed.laptop.provider === 'no-laptop' && holderStopped(observed);
+  return observed.laptop.provider === 'no-laptop' && (holderStopped(observed) || gpuRefusedLaptop(observed));
+}
+
+const GPU_UNAVAILABLE = 'DOCKER_CONTINUATION_GPU_UNAVAILABLE';
+
+/**
+ * The laptop's own read says the container engine refused it the deployment's GPU, so it never started. Like a
+ * laptop stopped from outside, nothing ran in it and its rebuild says nothing about whether an earlier one held:
+ * the rebuild makes it without the GPU, so it is neither held back by the limit per day nor counted against it.
+ * A rebuild that gives the GPU back is counted (`gpuReturnGate`), so a GPU that is refused again cannot loop.
+ */
+function gpuRefusedLaptop(observed: SupervisorObservation): boolean {
+  const seen = observed.laptop.continuation;
+  return seen?.state === 'held' && seen.code === GPU_UNAVAILABLE;
 }
 
 const STORED_HOME_REREAD =
@@ -2562,6 +2649,7 @@ function gate(
       // A new laptop would join the same pool and be held by the same thing. The office goes on putting the
       // pool's limits back in place (see `EmployeeSupervisor`); the sentence is shown while it does.
       if (seen?.code && SHARED_POOL_CODES.has(seen.code)) return { kind: 'human', needsHuman: REPAIR_POOL_BY_HAND };
+      if (base?.code === SUPERVISOR_GPU_RETURNED) return gpuReturnGate(observed, history, now, policy);
       if (observed.session.startupScreen) return parkedScreenGate(action, observed, history, flags, now, policy);
       return heldInput
         ? heldInputRebuildGate(observed, history, flags, now, policy)

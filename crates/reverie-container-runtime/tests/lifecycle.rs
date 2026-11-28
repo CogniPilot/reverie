@@ -83,6 +83,20 @@ impl Fixture {
         self.0.join("runtime/model/default.sock")
     }
 
+    /// What the runtime publishes of one optional part.
+    fn part(&self, role: &str) -> serde_json::Value {
+        let path = self.0.join("runtime-path");
+        until(Duration::from_secs(5), || path.exists());
+        let published: serde_json::Value =
+            serde_json::from_slice(&fs::read(fs::read_to_string(path).unwrap()).unwrap()).unwrap();
+        published["parts"][role].clone()
+    }
+
+    fn starts(&self, role: &str) -> usize {
+        fs::read_to_string(self.0.join(format!("{role}.starts")))
+            .map_or(0, |starts| starts.lines().count())
+    }
+
     fn model_starts(&self) -> usize {
         fs::read_to_string(self.0.join("model.starts")).map_or(0, |starts| starts.lines().count())
     }
@@ -175,8 +189,24 @@ fn runs_without_a_host_profile_or_host_control_programs_and_reaps_children() {
 }
 
 #[test]
-fn a_helper_failure_exits_for_docker_to_restart_the_whole_container() {
-    // The model server is not such a helper: its exit is restarted in place (see model_on_demand.rs).
+fn only_the_website_exit_ends_the_container_and_with_its_own_status() {
+    let fixture = Fixture::new();
+    let mut child = fixture
+        .command(true)
+        .env("REVERIE_FIXTURE_FAIL", "website")
+        .spawn()
+        .unwrap();
+    assert_eq!(wait(&mut child).code(), Some(42));
+    for role in ["relay", "telemetry", "website"] {
+        let path = fixture.0.join(format!("{role}.pid"));
+        if let Ok(pid) = fs::read_to_string(path) {
+            assert!(kill(Pid::from_raw(pid.parse().unwrap()), None).is_err());
+        }
+    }
+}
+
+#[test]
+fn a_part_that_exits_at_once_is_started_again_and_the_website_keeps_running() {
     for role in ["relay", "telemetry"] {
         let fixture = Fixture::new();
         let mut child = fixture
@@ -184,14 +214,97 @@ fn a_helper_failure_exits_for_docker_to_restart_the_whole_container() {
             .env("REVERIE_FIXTURE_FAIL", role)
             .spawn()
             .unwrap();
-        assert_eq!(wait(&mut child).code(), Some(1));
-        for role in ["model", "relay", "telemetry", "website"] {
-            let path = fixture.0.join(format!("{role}.pid"));
-            if let Ok(pid) = fs::read_to_string(path) {
-                assert!(kill(Pid::from_raw(pid.parse().unwrap()), None).is_err());
-            }
-        }
+        let website = fixture.ready("website");
+        until(Duration::from_secs(5), || {
+            fixture.part(role)["state"] == "failing"
+        });
+        let failing = fixture.part(role);
+        assert!(
+            failing["reason"].as_str().unwrap().contains("42"),
+            "{failing}"
+        );
+        assert_eq!(failing["failures"], 1);
+        assert!(failing["nextTryAt"].as_u64().unwrap() > failing["since"].as_u64().unwrap());
+        // The first wait is five seconds; the part is started again, and fails again.
+        until(Duration::from_secs(9), || fixture.starts(role) == 2);
+        until(Duration::from_secs(5), || {
+            fixture.part(role)["failures"] == 2
+        });
+        assert!(child.try_wait().unwrap().is_none());
+        assert_eq!(fixture.ready("website"), website);
+        terminate(&mut child);
     }
+}
+
+#[test]
+fn a_part_that_crashes_later_comes_back_and_shows_running() {
+    let fixture = Fixture::new();
+    let mut child = fixture
+        .command(true)
+        .env("REVERIE_FIXTURE_CRASH", "relay")
+        .spawn()
+        .unwrap();
+    let website = fixture.ready("website");
+    until(Duration::from_secs(5), || {
+        fixture.part("relay")["state"] == "running"
+    });
+    until(Duration::from_secs(5), || {
+        fixture.part("relay")["state"] == "failing"
+    });
+    assert!(
+        fixture.part("relay")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("43")
+    );
+    until(Duration::from_secs(9), || {
+        fixture.starts("relay") == 2 && fixture.part("relay")["state"] == "running"
+    });
+    assert_eq!(fixture.ready("website"), website);
+    terminate(&mut child);
+}
+
+#[test]
+fn telemetry_that_hangs_is_ended_and_started_again() {
+    let fixture = Fixture::new();
+    let mut child = fixture
+        .command(false)
+        .env("REVERIE_FIXTURE_HANG", "telemetry")
+        .env("REVERIE_GPU_TELEMETRY_STALE_SECONDS", "1")
+        .spawn()
+        .unwrap();
+    fixture.ready("website");
+    let hung = fixture.ready("telemetry");
+    until(Duration::from_secs(5), || {
+        fixture.part("telemetry")["state"] == "failing"
+    });
+    let failing = fixture.part("telemetry");
+    assert!(
+        failing["reason"]
+            .as_str()
+            .unwrap()
+            .contains("wrote nothing"),
+        "{failing}"
+    );
+    assert!(kill(Pid::from_raw(hung), None).is_err());
+    until(Duration::from_secs(9), || fixture.starts("telemetry") == 2);
+    assert!(child.try_wait().unwrap().is_none());
+    terminate(&mut child);
+}
+
+#[test]
+fn telemetry_that_refreshes_its_file_is_left_running() {
+    let fixture = Fixture::new();
+    let mut child = fixture
+        .command(false)
+        .env("REVERIE_GPU_TELEMETRY_STALE_SECONDS", "1")
+        .spawn()
+        .unwrap();
+    fixture.ready("website");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert_eq!(fixture.part("telemetry")["state"], "running");
+    assert_eq!(fixture.starts("telemetry"), 1);
+    terminate(&mut child);
 }
 
 #[test]

@@ -8,7 +8,7 @@
 //! connections before it counts them, so a request that arrives while the server stops waits for
 //! the next start instead of being cut. A server that exits on its own is restarted with backoff
 //! while anyone still wants it, and never ends the container.
-mod backoff;
+pub(crate) mod backoff;
 mod control;
 mod front;
 mod supervisor;
