@@ -19,7 +19,7 @@ import { isChatRaster } from './chat-image-paths.js';
 
 import { sharedAttachmentPath } from './shared-attachments.js';
 import { randomUUID } from 'node:crypto';
-import type { PendingDeliveryStore } from './chatroom-pending-delivery.js';
+import type { PendingDelivery, PendingDeliveryStore } from './chatroom-pending-delivery.js';
 import { chatReadCommand, cutQuoted, quoteChatBody, quoteForPane, QUOTE_REOPEN } from './pane-quote.js';
 import type { ChatMember, ChatMessage, ChatRoom } from './chatroom-store.js';
 import { USER_RECIPIENT, isDm, textMentions } from './chatroom-store.js';
@@ -171,6 +171,8 @@ export const MAX_DELIVERY_CHARS = 3000;
 export const MAX_PENDING_PER_SESSION = 100;
 /** How many passive (read-later) fragments a session keeps; the oldest drop first. They stay in the room history. */
 export const MAX_PASSIVE_PER_SESSION = 40;
+/** Owed durable identities kept in memory while the pending store fails (the store holds at most 50 000). */
+const MAX_OWED_DELIVERIES = 50_000;
 /**
  * At most this many Reverie notices wait per session for its hook; the oldest go first, and the next notice block says how many
  * were dropped (a notice has no copy in the room history to fall back on).
@@ -771,6 +773,12 @@ export class ChatroomDelivery {
   private omitted = new Map<string, number>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private persistenceFailed = false;
+  /**
+   * Durable identities of committed messages that could not be saved while persistence failed. Nothing was typed for
+   * them; they are written first when persistence comes back (`resumePersistence`), so the start-up recovery delivers
+   * them like any other queued identity. Bounded like the store itself.
+   */
+  private owed: PendingDelivery[] = [];
   private inspectionHolds = new Map<string, Map<string, DeliveredMessage>>();
   /** Transcript turns that already confirmed a delivery, per session: one turn never confirms two. */
   private confirmedTurns = new Map<string, Set<number>>();
@@ -841,6 +849,47 @@ export class ChatroomDelivery {
       this.deps.onPersistenceError?.(error);
       throw error;
     }
+  }
+
+  /** Save one new durable identity, or keep it owed while persistence fails. True when it was saved. */
+  private saveOrOwe(entry: PendingDelivery): boolean {
+    if (!this.persistenceFailed) {
+      try {
+        this.durable((store) => store.add(entry));
+        return true;
+      } catch {
+        /* durable() has stopped delivery and reported the failure. */
+      }
+    }
+    if (this.owed.length < MAX_OWED_DELIVERIES) this.owed.push(entry);
+    else console.error(`[chatroom] delivery to ${entry.sessionId.slice(0, 8)} not recorded: too many owed deliveries`);
+    return false;
+  }
+
+  /** The pending store cannot be used (it did not open): delivery waits, as after a failed write. */
+  holdPersistence(error: unknown): void {
+    if (this.persistenceFailed) return;
+    this.persistenceFailed = true;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+    this.deps.onPersistenceError?.(error);
+  }
+
+  /** Whether delivery waits for its pending store to work again. */
+  get persistenceHeld(): boolean {
+    return this.persistenceFailed;
+  }
+
+  /**
+   * Storage works again: write the owed identities, then accept durable writes again. The caller then rebuilds every
+   * queue from the store with the start-up recovery. Throws, still held, when an owed identity cannot be written.
+   */
+  resumePersistence(store: PendingDeliveryStore): void {
+    while (this.owed.length) {
+      store.add(this.owed[0]);
+      this.owed.shift();
+    }
+    this.persistenceFailed = false;
   }
 
   private discard(pending: Pending[]): void {
@@ -948,10 +997,11 @@ export class ChatroomDelivery {
     if (options.brief) queue = queue.filter((p) => !(p.brief && p.roomId === room.id));
     const at = options.at ?? (this.deps.now ?? Date.now)();
     const deliveryId = options.deliveryId ?? (options.durable && options.messageId ? randomUUID() : undefined);
-    if (deliveryId && options.messageId && !options.deliveryId) this.durable((store) => store.add({
-      id: deliveryId, sessionId, roomId: room.id, messageId: options.messageId!,
+    // The message is committed: an identity that cannot be saved now is owed, never lost, and nothing is typed for it.
+    if (deliveryId && options.messageId && !options.deliveryId && !this.saveOrOwe({
+      id: deliveryId, sessionId, roomId: room.id, messageId: options.messageId,
       passive: !!options.passive, at, state: 'queued',
-    }));
+    })) return;
     queue.push({ deliveryId, roomId: room.id, roomName: deliveryRoomName(room), text, localImages: options.localImages, brief: options.brief, notice: options.notice, noticeId: options.notice ? randomUUID() : undefined, messageId: options.messageId, passive: options.passive, noReply: options.noReply, at });
     const candidates = queue.slice();
     if (options.passive) {
