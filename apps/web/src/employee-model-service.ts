@@ -106,7 +106,10 @@ export interface ModelSession {
   readScreenAsync(): Promise<string | null>;
   startupScreen(): unknown;
   refreshPaneDialog?(): void;
-  writeViaMux(data: string, options?: { requireIdle?: boolean; requireEmptyComposer?: boolean }): Promise<boolean>;
+  writeViaMux(
+    data: string,
+    options?: { requireIdle?: boolean; requireEmptyComposer?: boolean; onTypedUnsent?: () => void }
+  ): Promise<boolean>;
 }
 
 export interface EmployeeModelDeps {
@@ -192,16 +195,36 @@ function typingRefusal(session: TypingSession, glyph: string): keyof typeof REFU
  * mid-turn, shows no start-up screen, dialog or menu, and its composer reads empty; and the write itself is idle and
  * empty-composer gated, so a person's draft is never typed over. Returns undefined when the line was typed, otherwise
  * why it was not, in plain words. The model service and the assignment goal service both type through it.
+ *
+ * `onUnconfirmed`: for a line that must never be typed twice. Called, instead of a refusal being returned or an error
+ * thrown, when the line may have reached the pane without being sent or seen: it was typed but its Enter was withheld,
+ * or the write failed after it began. The caller then treats the line as typed.
  */
 export async function typeIntoIdlePane(
   session: TypingSession,
   glyph: string,
-  line: string
+  line: string,
+  onUnconfirmed?: () => void
 ): Promise<string | undefined> {
   const refused = typingRefusal(session, glyph);
   if (refused) return REFUSAL_TEXT[refused];
-  const sent = await session.writeViaMux(`${line}\r`, { requireIdle: true, requireEmptyComposer: true });
-  return sent ? undefined : REFUSAL_TEXT['write-refused'];
+  if (!onUnconfirmed) {
+    const sent = await session.writeViaMux(`${line}\r`, { requireIdle: true, requireEmptyComposer: true });
+    return sent ? undefined : REFUSAL_TEXT['write-refused'];
+  }
+  let unsent = false;
+  try {
+    const sent = await session.writeViaMux(`${line}\r`, {
+      requireIdle: true,
+      requireEmptyComposer: true,
+      onTypedUnsent: () => (unsent = true),
+    });
+    if (sent || !unsent) return sent ? undefined : REFUSAL_TEXT['write-refused'];
+  } catch {
+    // Whether any of it reached the pane is unknown.
+  }
+  onUnconfirmed();
+  return undefined;
 }
 
 export class EmployeeModelService {

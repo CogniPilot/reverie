@@ -1900,7 +1900,10 @@ than the 30 messages the command reads by default. What counts as a new context:
 
 Several new contexts before the line is typed get one line, and at most one
 line per employee is sent per 30 minutes, so a compaction loop cannot flood the
-agent. The count is kept in memory: an office restart reminds nobody.
+agent. A line whose write was not confirmed (typed but its Enter withheld, or
+a write that failed after it began) counts as sent and is never typed again;
+the audit trail records it as `rules_reminder_unconfirmed`. Only a write
+refused before anything was typed is tried again at the next idle moment. The count is kept in memory: an office restart reminds nobody.
 
 Both are standing settings, on unless switched off:
 `PUT /api/company/settings` with `{"assignmentGoals": false}` or

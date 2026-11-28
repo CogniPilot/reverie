@@ -315,7 +315,9 @@ describe('the rules reminder after a new context', () => {
     expect(h.session.writes).toEqual([]);
     h.session.isWorking = false;
     await h.service.tick();
-    expect(h.session.writes).toEqual([{ data: REMINDER, options: { requireIdle: true, requireEmptyComposer: true } }]);
+    expect(h.session.writes).toEqual([
+      { data: REMINDER, options: expect.objectContaining({ requireIdle: true, requireEmptyComposer: true }) },
+    ]);
     expect(h.audits[0]).toMatchObject({
       action: 'rules_reminder_sent',
       detail: { cause: 'compaction', roomId: 'room-rules' },
@@ -504,5 +506,58 @@ describe('a Board that cannot be read', () => {
     held = false;
     await service.tick();
     expect(typed(h.session)).toEqual([GOAL_1]);
+  });
+});
+
+describe('a rules reminder whose write was not confirmed', () => {
+  for (const [name, write] of [
+    [
+      'typed but its Enter withheld',
+      async (_data: string, options?: { onTypedUnsent?: () => void }) => {
+        options?.onTypedUnsent?.();
+        return false;
+      },
+    ],
+    [
+      'failed after the write began',
+      async () => {
+        throw new Error('Terminal input outcome is unconfirmed');
+      },
+    ],
+  ] as const) {
+    it(`is never typed a second time when it was ${name}`, async () => {
+      const h = harness();
+      h.issues.length = 0;
+      let writes = 0;
+      h.session.writeViaMux = async (data, options) => {
+        writes++;
+        return write(data, options as { onTypedUnsent?: () => void });
+      };
+      h.session.reset('compaction', NOW);
+      await h.service.tick();
+      expect(writes).toBe(1);
+      h.advance(RULES_REMINDER_MIN_INTERVAL_MS);
+      await h.service.tick();
+      await h.service.tick();
+      expect(writes).toBe(1);
+      expect(h.audits.map((a) => a.action)).toEqual(['rules_reminder_unconfirmed']);
+    });
+  }
+
+  it('is typed at the next idle moment when the write was refused before anything was typed', async () => {
+    const h = harness();
+    h.issues.length = 0;
+    let refuse = true;
+    let writes = 0;
+    h.session.writeViaMux = async () => {
+      writes++;
+      return !refuse;
+    };
+    h.session.reset('compaction', NOW);
+    await h.service.tick();
+    refuse = false;
+    await h.service.tick();
+    expect(writes).toBe(2);
+    expect(h.audits.map((a) => a.action)).toEqual(['rules_reminder_sent']);
   });
 });

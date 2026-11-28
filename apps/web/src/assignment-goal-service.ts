@@ -279,7 +279,9 @@ export class AssignmentGoalService {
     const last = this.lastReminderAt.get(employee.id);
     if (last !== undefined && this.now() - last < RULES_REMINDER_MIN_INTERVAL_MS) return false;
     const line = rulesReminderLine(pending.cause, room);
-    const refused = await typeIntoIdlePane(session, this.deps.glyph(session.mode), line);
+    // A line whose write may have reached the pane counts as typed: it is never typed a second time.
+    let unconfirmed = false;
+    const refused = await typeIntoIdlePane(session, this.deps.glyph(session.mode), line, () => (unconfirmed = true));
     if (refused) {
       this.waits.set(employee.id, `the rules reminder waits: ${refused}`);
       return true;
@@ -287,8 +289,15 @@ export class AssignmentGoalService {
     this.waits.delete(employee.id);
     this.pendingReminder.delete(employee.id);
     this.lastReminderAt.set(employee.id, this.now());
-    this.log(`${employee.name}: told to reread the rules room after ${pending.cause}`);
-    this.audit(employee, 'rules_reminder_sent', { cause: pending.cause, contextAt: pending.at, roomId: room.id, line });
+    this.log(
+      `${employee.name}: ${unconfirmed ? 'unconfirmed: ' : ''}told to reread the rules room after ${pending.cause}`
+    );
+    this.audit(employee, unconfirmed ? 'rules_reminder_unconfirmed' : 'rules_reminder_sent', {
+      cause: pending.cause,
+      contextAt: pending.at,
+      roomId: room.id,
+      line,
+    });
     return true;
   }
 
