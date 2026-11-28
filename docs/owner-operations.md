@@ -2088,6 +2088,7 @@ its place, an input/output error):
 | `office-people.json` | Other people's sign-in | Only the owner can sign in, and sign-in stays enforced |
 | `employee-alert-modes.json`, `employee-alert-preferences.json` | Phone mode changes answer 503 | Every employee has the default mode. A lease that ends more than eight hours ahead (the clock was set back) ends at most eight hours from now; it no longer stops the start |
 | `chat.db` that fails its integrity check or has a newer schema | Chat: `/api/chatrooms` answers 503, nothing is written and nothing delivered | The rest of the office runs. The database is opened again whenever the file changes, checked every minute at first and at least every 10 minutes |
+| `chat.db` (or `chatrooms.json`) that could not be opened for any other reason, such as a lock or an input/output error | As above | The rest of the office runs. Opening it is tried again every minute at first, doubling up to every 10 minutes, whether or not the file changed; the owner is told once |
 | `chat-pending-delivery.db` | Chat delivery, as for a failed write above | Chat itself runs |
 | `session-lifecycle.jsonl` | Nothing: a read or write error is logged | The log is trimmed into a new file that is renamed over it, so a full disk never truncates it |
 

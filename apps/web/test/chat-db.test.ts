@@ -523,3 +523,27 @@ for (let i = 0; ; i++) {
     expect(readdirSync(archiveDir)).toEqual(['2026-W40.jsonl']);
   });
 });
+
+describe('a chat database that could not be opened once', () => {
+  it('is opened again on the normal backoff, without waiting for the chat files to change', async () => {
+    const s = service();
+    await s.init();
+    const room = s.createRoom('r', undefined);
+    s.post(room.id, { kind: 'user', name: 'Owner' }, 'before', 'all', { deliver: false });
+    await s.stop();
+    const real = ChatDb.open.bind(ChatDb);
+    let failures = 1;
+    vi.spyOn(ChatDb, 'open').mockImplementation((path: string) => {
+      if (failures-- > 0) throw new Error(`chat database ${path} could not be opened: database is locked`);
+      return real(path);
+    });
+    const held = service();
+    await held.init();
+    expect(held.chatHold.status?.reason).toMatch(/database is locked/);
+    await vi.waitFor(() => expect(held.chatHold.status).toBeUndefined(), { timeout: 5_000 });
+    expect(held.rooms()[0].messages.map((m) => m.text)).toEqual(['before']);
+    // The owner is not told that the database failed a check: it did not.
+    expect(alerts.join('\n')).not.toMatch(/failed a check/);
+    await held.stop();
+  });
+});

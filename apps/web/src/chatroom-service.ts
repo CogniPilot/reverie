@@ -58,7 +58,7 @@ import {
 import { LastSeenStore, type SeenMark } from './chatroom-last-seen.js';
 import { PendingDeliveryStore } from './chatroom-pending-delivery.js';
 import { ChatArchive, zoneWeek } from './chat-archive.js';
-import { ChatDb, ChatDbSyncError, importLegacy, readArchive, standingLines, type JournalLine, type SyncChanges } from './chat-db.js';
+import { ChatDb, ChatDbRefusal, ChatDbSyncError, importLegacy, readArchive, standingLines, type JournalLine, type SyncChanges } from './chat-db.js';
 import { sharedAttachmentPath } from './shared-attachments.js';
 import { ChatroomDelivery, buildBriefing, paneAcceptsChat, modePollsChat, roomLabel, senderLabel, wakeRecipients, isAddressedVoiceTurn, renderForRecipient, DELIVERY_WAIT_TEXT, replyHintFor, pollSummary, attachmentLabels, type DeliverySession, type DeliveryWaitReason } from './chatroom-delivery.js';
 import { quoteForPane, quotedCutPoint, QUOTE_CLOSE } from './pane-quote.js';
@@ -1112,7 +1112,7 @@ export class ChatroomService {
     if (!this.deps.deferDeliveryRecovery) await this.startDelivery();
   }
 
-  /** The chat files' identities: a held chat is opened again only once one of them changed. */
+  /** The chat files' identities: a chat held on a refused database is opened again only once one of them changed. */
   private chatFiles(): string {
     return [this.deps.database, this.deps.file]
       .map((file) => {
@@ -1136,7 +1136,8 @@ export class ChatroomService {
       rooms = this.deps.database ? await this.openDatabase(this.deps.database) : await loadChatrooms(this.deps.file);
     } catch (error) {
       this.chatHeld = `chat could not be opened: ${error instanceof Error ? error.message : String(error)}`;
-      this.heldFiles = files;
+      // A refused database answers the same until its file changes; any other failure is tried again on the hold's backoff.
+      this.heldFiles = error instanceof ChatDbRefusal ? files : undefined;
       this.writesClosed = this.chatHeld;
       throw error;
     }
@@ -1436,6 +1437,13 @@ export class ChatroomService {
     try {
       this.db = ChatDb.open(file);
     } catch (err) {
+      if (!(err instanceof ChatDbRefusal)) {
+        // Said once per hold: a failure tried again on the backoff does not repeat it.
+        if (this.chatHeld !== undefined) throw err;
+        console.error(`[chatroom] CHAT HELD: ${(err as Error).message}. Nothing was changed; the rest of the office runs, and the database is opened again by itself.`);
+        await this.raiseAlert('Chat is held: its database could not be opened. Nothing was changed and the rest of the office runs; it is opened again by itself.');
+        throw err;
+      }
       // Chat itself is what failed, so this cannot be posted to a room: the log line, the nonzero exit
       // (cli.ts) and the supervisor's exit record and ALERT file are where it shows.
       console.error(

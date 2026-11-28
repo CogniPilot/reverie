@@ -51,12 +51,18 @@ export function sqlite(): SqliteModule {
 
 export class ChatDbError extends Error {}
 
+/**
+ * The database itself was refused: it failed its integrity check, or it is of a newer schema than this build knows.
+ * Opening the same file again gives the same answer, so a held chat tries again only once the file changed.
+ */
+export class ChatDbRefusal extends ChatDbError {}
+
 type IntegrityRows = Array<Record<string, unknown>>;
 
 /** Refuse `file` unless SQLite's integrity check of it answered exactly `ok`. */
 function requireIntegrity(file: string, check: IntegrityRows): void {
   if (check.length !== 1 || check[0].integrity_check !== 'ok')
-    throw new ChatDbError(`chat database ${file} failed its integrity check: ${JSON.stringify(check.slice(0, 5))}`);
+    throw new ChatDbRefusal(`chat database ${file} failed its integrity check: ${JSON.stringify(check.slice(0, 5))}`);
 }
 
 /**
@@ -221,14 +227,14 @@ export class ChatDb {
       if (db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get()) {
         const existingVersion = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value;
         if (existingVersion !== undefined && Number(existingVersion) > CHAT_DB_SCHEMA_VERSION)
-          throw new ChatDbError(`chat database ${file} has schema ${existingVersion}; this build knows ${CHAT_DB_SCHEMA_VERSION}`);
+          throw new ChatDbRefusal(`chat database ${file} has schema ${existingVersion}; this build knows ${CHAT_DB_SCHEMA_VERSION}`);
       }
       db.exec(SCHEMA);
       const version = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value;
       if (version === undefined) {
         db.prepare("INSERT INTO meta(key, value) VALUES ('schema_version', ?)").run(String(CHAT_DB_SCHEMA_VERSION));
       } else if (Number(version) > CHAT_DB_SCHEMA_VERSION) {
-        throw new ChatDbError(`chat database ${file} has schema ${version}; this build knows ${CHAT_DB_SCHEMA_VERSION}`);
+        throw new ChatDbRefusal(`chat database ${file} has schema ${version}; this build knows ${CHAT_DB_SCHEMA_VERSION}`);
       }
     } catch (err) {
       db.close();
