@@ -238,6 +238,72 @@ records `restored`; otherwise it refuses with
 `DEPLOYMENT_ROLLBACK_ALREADY_ATTEMPTED`. The registered active-operation fence
 and private receipts stay available for review.
 
+### An original office that is already running again
+
+An update can stop the office and get no further, for example when the Docker
+Engine restarts under it. If the original office is then started again by
+someone else (`docker start`, say), `rollback OPERATION` closes the operation
+without sending Docker any request that changes a container. It records
+`restored` with `"observedExternalStart": true`, the office's new process
+(`observedPid`) and its start time (`observedStartedAt`), after observing all
+of the following twice, before and after it journals its one attempt:
+
+- the journal shows the stop and nothing after it: no rename, start, `started`,
+  `ready`, rollback or handover record;
+- the candidate is still `created` under its temporary name, has never run and
+  matches the plan;
+- the original container, under its own name, has the planned ID, image,
+  configuration and mounts, is running, answers its readiness check and shows
+  the planned process tree;
+- every bind has the identity saved at preview (the Engine socket may have
+  been created again, see below);
+- every user-defined network is unchanged (the default bridge may have been
+  recreated, see below);
+- for an office that requests its GPU itself, the newer office's model
+  container is absent or stopped.
+
+Anything else refuses before a record is written, with the code of the
+failed check, for example `DEPLOYMENT_CANDIDATE_ALREADY_STARTED`,
+`DEPLOYMENT_BIND_CHANGED`, `DEPLOYMENT_NETWORK_CHANGED`,
+`DEPLOYMENT_SOURCE_CHANGED`, `DEPLOYMENT_READINESS_UNCONFIRMED`,
+`DEPLOYMENT_MODEL_CONTAINER_RUNNING` or
+`DEPLOYMENT_EXTERNAL_START_LIFECYCLE_UNCONFIRMED`. Its output is the ordinary
+status: `stage: "RESTORED"` and `external_start` with the observed process and
+start time. `automatic_restore.outcome` stays `NOT_ATTEMPTED`, because the
+apply did not bring the office back. This is part of `rollback` rather than a
+command of its own: it is the command `status` and a failed apply already name
+for this stage, and it decides from what it observes, as it does after its own
+attempt.
+
+### After a Docker Engine restart
+
+Restarting the Engine (a host upgrade restarting `docker.service`, for one)
+stops every container and changes two facts frozen at preview, neither of them
+a grant. It binds `/run/docker.sock` again, so the socket has a new inode, and
+it recreates the built-in `bridge` network under a new ID. A container created
+or stopped before the restart still names the old bridge; one started after it
+names the new one. A return to the original office (`rollback`, the automatic
+restore after a failed apply, and the readiness observation in `status` of a
+restored operation) accepts both:
+
+- The Engine socket is captured again with every existing check: the same
+  source path and read-only destination, the canonical `/run/docker.sock`
+  reached through root-owned directories that no group or other user can
+  write, a socket owned by root with the saved device, group and mode. Only
+  its inode may differ. Since only root can replace a file there, and every
+  Engine request still authenticates its peer as root, the new socket grants
+  exactly what the saved one did. A container started after the restart is
+  given the new socket, and that is what is compared inside it. Every other
+  bind keeps its exact device and inode.
+- The recreated bridge is accepted when it is the Engine's default bridge
+  (`com.docker.network.bridge.default_bridge`) and every setting other than
+  its ID and creation time is unchanged. This is the same tolerance a claim
+  handover already applies. User-defined networks keep their exact IDs and
+  configuration.
+
+Nothing is rewritten: the plan keeps its frozen values. Preview, prepare and
+apply keep the exact checks, so an update never continues across a restart.
+
 `status` adds `recovery` and `rollbackCommand` when an operation is left at
 `STOP_UNCONFIRMED`, `SNAPSHOT_VERIFIED`, `SWAP_UNCONFIRMED`,
 `START_UNCONFIRMED` or `ROLLBACK_UNCONFIRMED`, for example after the updater

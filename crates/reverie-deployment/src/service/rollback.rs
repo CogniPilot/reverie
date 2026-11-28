@@ -1,4 +1,5 @@
 use super::*;
+mod external_start;
 mod missing_candidate;
 mod model_container;
 #[cfg(test)]
@@ -6,11 +7,13 @@ pub(super) mod network_tests;
 impl DeploymentService {
     /// Restore only the exact retained old container. This never restores data,
     /// reconfigures the broker, deletes a container or invents a release receipt.
+    /// An Engine restart since preview is accepted as `recovery` describes.
+    /// An original office already running again under its own name, started
+    /// by someone else while the update was stuck at its stop, is recorded as
+    /// restored without any Docker effect (`external_start`).
     pub fn rollback(&self, id: &str) -> Result<DeploymentStatus> {
         let operation = self.effect_operation(id)?;
-        let pins = self.pins(&operation)?;
-        let result = self.rollback_pinned(&operation, &pins);
-        DeploymentError::finalized(result, pins.close())
+        self.recovery_rollback(&operation)
     }
     /// After the one rollback attempt, no effect is ever repeated. A later
     /// call only observes: when the original console is running under its
@@ -71,6 +74,9 @@ impl DeploymentService {
             current["Name"] == original_name || current["Name"] == candidate_name,
             "DEPLOYMENT_CANDIDATE_NAME_CHANGED",
         )?;
+        if external_start::observed(operation, &source) {
+            return self.record_external_start(operation, pins, &candidate);
+        }
         // A refusal that is already visible must not use up the one attempt.
         self.verify_effect_pins(operation, pins)?;
         operation.attempt("rollback-attempt")?;

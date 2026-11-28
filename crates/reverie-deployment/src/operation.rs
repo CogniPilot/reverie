@@ -316,6 +316,7 @@ impl Operation {
             },
             diagnostic: self.snapshot_diagnostic()?,
             automatic_restore: self.automatic_restore()?,
+            external_start: self.external_start()?,
             readiness_failure: None,
         })
     }

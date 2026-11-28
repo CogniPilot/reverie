@@ -27,6 +27,24 @@ impl DeploymentService {
         let _ = operation.record("model-container-stop", &outcome);
     }
 
+    /// Before an original office that requests the GPU itself is recorded as
+    /// restored without any effect, no model container under its name may run:
+    /// it would hold a second copy of the model in GPU memory. Nothing is stopped.
+    pub(super) fn require_model_container_idle(&self, operation: &Operation) -> Result<()> {
+        let plan = &operation.plan;
+        if let Ok(false) = model::model_container::moved(&plan.source, &plan.body) {
+            return Ok(());
+        }
+        let name = model::model_container::name(&plan.container);
+        match self.engine.named_or_absent(&name)? {
+            None => Ok(()),
+            Some(container) => require(
+                container["State"]["Running"] == false,
+                "DEPLOYMENT_MODEL_CONTAINER_RUNNING",
+            ),
+        }
+    }
+
     fn model_container_stopped(&self, office: &str) -> Value {
         let name = model::model_container::name(office);
         let container = match self.engine.named_or_absent(&name) {

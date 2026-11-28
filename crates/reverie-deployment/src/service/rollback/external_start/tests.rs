@@ -1,0 +1,241 @@
+//! An update stuck at its stop across an Engine restart, over controlled
+//! Engine observations; no real Docker. The original office was then started
+//! again by someone else, as the owner did with `docker start`.
+use super::*;
+use crate::service::rollback::network_tests::fixture::Fixture;
+use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+
+fn namespace(test: &str, scenario: fn()) {
+    crate::test_namespace::run(
+        &format!("service::rollback::external_start::tests::{test}"),
+        scenario,
+    );
+}
+fn source_id() -> String {
+    "a".repeat(64)
+}
+fn candidate_id() -> String {
+    "b".repeat(64)
+}
+/// The ID of the default bridge Docker created again when it restarted.
+fn bridge() -> String {
+    "3".repeat(64)
+}
+/// The original office as it runs after a start by hand: another process,
+/// on the recreated default bridge.
+fn started_by_hand(f: &Fixture) -> Value {
+    let mut source = f.source.clone();
+    source["State"]["Running"] = json!(true);
+    source["State"]["Status"] = json!("running");
+    source["State"]["Pid"] = json!(std::process::id());
+    source["State"]["StartedAt"] = json!("started by hand");
+    source["NetworkSettings"]["Networks"]["bridge"]["NetworkID"] = json!(bridge());
+    source
+}
+fn observe(f: &Fixture, id: &str, value: Value) {
+    f.port.set(format!("/containers/{id}/json"), value);
+}
+/// The apply stopped the office, the Engine restarted, the automatic restore
+/// was admitted and could not run, and the office was started by hand.
+fn stuck(f: &Fixture) {
+    f.operation.attempt("stop-attempt").unwrap();
+    f.operation
+        .record(
+            "automatic-restore",
+            &json!({"decision":"ADMITTED","cause":{"error":{"code":"DEPLOYMENT_ENGINE_REFUSED"}},"refusal":null}),
+        )
+        .unwrap();
+    f.port.restart_engine(&bridge());
+    observe(f, &source_id(), started_by_hand(f));
+    f.ready_source();
+    f.port.clear();
+}
+fn rollback(f: &Fixture) -> Result<DeploymentStatus> {
+    f.service.rollback(&f.operation.plan.operation)
+}
+fn record(f: &Fixture, name: &str) -> Value {
+    let raw = fs::read(f.operation.directory.join(format!("{name}.json"))).unwrap();
+    serde_json::from_slice::<Value>(&raw).unwrap()["data"].clone()
+}
+/// Nothing was recorded and nothing but reads reached the Engine.
+fn refused_without_effect(f: &Fixture, expected: &str, case: &str) {
+    assert_eq!(rollback(f).err().unwrap().code(), expected, "{case}");
+    assert!(!f.operation.exists("rollback-attempt"), "{case}");
+    assert!(!f.operation.exists("restored"), "{case}");
+    assert!(f.port.posts().is_empty(), "{case}");
+}
+
+#[test]
+fn an_office_started_again_after_an_engine_restart_is_recorded_without_any_effect() {
+    namespace(
+        "an_office_started_again_after_an_engine_restart_is_recorded_without_any_effect",
+        || {
+            let f = Fixture::engine_bind();
+            stuck(&f);
+            let status = rollback(&f).unwrap();
+            assert_eq!(status.stage, "RESTORED");
+            assert!(f.port.posts().is_empty());
+            let restored = record(&f, "restored");
+            assert_eq!(restored["observedExternalStart"], true);
+            assert_eq!(restored["observedPid"], std::process::id());
+            assert_eq!(restored["observedStartedAt"], "started by hand");
+            assert_eq!(restored["retainedCandidate"], candidate_id());
+            assert_eq!(restored["dataRestored"], false);
+            let latch = record(&f, "rollback-attempt");
+            assert_eq!(latch["state"], "OBSERVATION_ONLY_NO_NATIVE_EFFECTS");
+            // Status observes the restored office across the restart as well.
+            let status = f.service.status(&f.operation.plan.operation).unwrap();
+            assert_eq!(status.stage, "RESTORED");
+            assert_eq!(
+                status.external_start.unwrap()["observedStartedAt"],
+                "started by hand"
+            );
+            // The automatic restore did not bring the office back.
+            assert_eq!(
+                status.automatic_restore.unwrap()["outcome"],
+                "NOT_ATTEMPTED"
+            );
+            // The latch holds: a later rollback issues nothing.
+            assert_eq!(
+                rollback(&f).err().unwrap().code(),
+                "DEPLOYMENT_ROLLBACK_ALREADY_ATTEMPTED"
+            );
+            assert!(f.port.posts().is_empty());
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn an_office_back_without_an_engine_restart_is_recorded_the_same_way() {
+    namespace(
+        "an_office_back_without_an_engine_restart_is_recorded_the_same_way",
+        || {
+            let f = Fixture::new();
+            f.operation.attempt("stop-attempt").unwrap();
+            let mut source = started_by_hand(&f);
+            source["NetworkSettings"]["Networks"]["bridge"]["NetworkID"] = json!("1".repeat(64));
+            observe(&f, &source_id(), source);
+            f.ready_source();
+            f.port.clear();
+            assert_eq!(rollback(&f).unwrap().stage, "RESTORED");
+            assert!(f.port.posts().is_empty());
+            assert_eq!(record(&f, "restored")["observedExternalStart"], true);
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn a_candidate_that_ran_or_runs_is_never_recorded_as_restored() {
+    namespace(
+        "a_candidate_that_ran_or_runs_is_never_recorded_as_restored",
+        || {
+            let f = Fixture::engine_bind();
+            stuck(&f);
+            let created = f.service.engine.container(&candidate_id()).unwrap();
+            for (status, running) in [("exited", false), ("running", true)] {
+                let mut changed = created.clone();
+                changed["State"]["Status"] = json!(status);
+                changed["State"]["Running"] = json!(running);
+                observe(&f, &candidate_id(), changed);
+                f.port.clear();
+                refused_without_effect(&f, "DEPLOYMENT_CANDIDATE_ALREADY_STARTED", status);
+            }
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn a_changed_source_bind_or_user_network_refuses_before_any_record() {
+    namespace(
+        "a_changed_source_bind_or_user_network_refuses_before_any_record",
+        || {
+            let f = Fixture::engine_bind();
+            stuck(&f);
+            let original = started_by_hand(&f);
+            for (case, change) in [
+                ("image", json!(format!("sha256:{}", "9".repeat(64)))),
+                ("mounts", json!([])),
+                ("config", json!({"Env":["FOREIGN=1"]})),
+            ] {
+                let mut source = original.clone();
+                let key = match case {
+                    "image" => "Image",
+                    "mounts" => "Mounts",
+                    _ => "Config",
+                };
+                source[key] = change;
+                observe(&f, &source_id(), source);
+                refused_without_effect(&f, "DEPLOYMENT_SOURCE_CHANGED", case);
+            }
+            observe(&f, &source_id(), original);
+            let path = Path::new("/tmp/deployment/data");
+            let mode = fs::metadata(path).unwrap().permissions();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode.mode() ^ 0o010)).unwrap();
+            refused_without_effect(&f, "DEPLOYMENT_BIND_CHANGED", "bind");
+            fs::set_permissions(path, mode).unwrap();
+            let mut api =
+                crate::service::rollback::network_tests::fixture::network("api", &"2".repeat(64));
+            api["Internal"] = json!(true);
+            f.port.set(format!("/networks/{}", "2".repeat(64)), api);
+            refused_without_effect(&f, "DEPLOYMENT_NETWORK_CHANGED", "user network");
+            f.close();
+        },
+    );
+}
+
+#[test]
+fn an_office_not_ready_or_an_update_past_its_stop_is_not_recorded() {
+    namespace(
+        "an_office_not_ready_or_an_update_past_its_stop_is_not_recorded",
+        || {
+            let f = Fixture::engine_bind();
+            stuck(&f);
+            f.refuse_health();
+            refused_without_effect(&f, "DEPLOYMENT_READINESS_UNCONFIRMED", "health");
+            f.ready_source();
+            for marker in ["old-rename-attempt", "start-attempt", "started", "ready"] {
+                f.operation.attempt(marker).unwrap();
+                f.port.clear();
+                refused_without_effect(
+                    &f,
+                    "DEPLOYMENT_EXTERNAL_START_LIFECYCLE_UNCONFIRMED",
+                    marker,
+                );
+                fs::remove_file(f.operation.directory.join(format!("{marker}.json"))).unwrap();
+            }
+            f.close_adoption();
+        },
+    );
+}
+
+fn model_container(running: bool) -> Value {
+    json!({"Id":"9".repeat(64),"Name":"/fixture-model","Config":{"Labels":{
+        "org.reverie.purpose":"office-model-v1","reverie.office.model.office":"fixture"}},
+        "State":{"Running":running,"Pid":if running { 7 } else { 0 }}})
+}
+
+#[test]
+fn a_running_model_container_of_the_newer_office_refuses_and_a_stopped_one_does_not() {
+    namespace(
+        "a_running_model_container_of_the_newer_office_refuses_and_a_stopped_one_does_not",
+        || {
+            let f = Fixture::gpu_office();
+            stuck(&f);
+            f.port.set(
+                "/containers/fixture-model/json".into(),
+                model_container(true),
+            );
+            refused_without_effect(&f, "DEPLOYMENT_MODEL_CONTAINER_RUNNING", "running");
+            f.port.set(
+                "/containers/fixture-model/json".into(),
+                model_container(false),
+            );
+            assert_eq!(rollback(&f).unwrap().stage, "RESTORED");
+            assert!(f.port.posts().is_empty());
+            f.close_adoption();
+        },
+    );
+}

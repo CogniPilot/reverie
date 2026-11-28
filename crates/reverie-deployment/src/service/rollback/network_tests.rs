@@ -412,9 +412,13 @@ fn restored_status_is_unconfirmed_at_endpoint_drift_before_health_reads() {
                 failure.diagnostic["error"]["code"],
                 "DEPLOYMENT_NETWORK_CHANGED"
             );
+            // The default bridge is read first: the Engine may have recreated it.
             assert_eq!(
                 fixture.port.calls(),
-                vec![format!("GET /containers/{}/json", "a".repeat(64))]
+                vec![
+                    "GET /networks/bridge".to_owned(),
+                    format!("GET /containers/{}/json", "a".repeat(64))
+                ]
             );
             fixture.close();
         },

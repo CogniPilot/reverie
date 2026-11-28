@@ -526,6 +526,7 @@ mod tests {
             backup_verified: None,
             diagnostic: None,
             automatic_restore: None,
+            external_start: None,
             readiness_failure: None,
         };
         let root = std::path::Path::new("/office root");

@@ -73,6 +73,10 @@ pub struct DeploymentStatus {
     /// Whether a failed apply brought the original console back, and why.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub automatic_restore: Option<Value>,
+    /// The original office that `rollback` found already running again, started
+    /// by someone else, and recorded as restored without any Docker effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_start: Option<Value>,
     /// Last terminal receipt and current observation error, when live readiness is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness_failure: Option<ReadinessFailure>,

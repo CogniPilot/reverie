@@ -99,6 +99,15 @@ impl Identity {
             )),
         })
     }
+    /// The same Engine socket grant on a socket file created again: only the
+    /// inode differs (see `socket` for why that is no change of grant).
+    fn reanchored(&self, saved: &Self) -> bool {
+        self.inode != saved.inode
+            && Self {
+                inode: saved.inode,
+                ..self.clone()
+            } == *saved
+    }
 }
 pub(super) struct Pins {
     entries: Vec<(Anchor, Identity, String)>,
@@ -148,6 +157,30 @@ impl Pins {
     pub(super) fn matches(&self, expected: &[Identity]) -> Result<()> {
         require(self.identities() == expected, "DEPLOYMENT_BIND_CHANGED")?;
         self.verify()
+    }
+    /// Like `matches`, except that the Engine socket may have been created
+    /// again at its fixed path, as an Engine restart does; the anchor then
+    /// holds the new socket. Every ordinary bind keeps its exact identity.
+    /// Returns whether the socket was re-anchored. Used only to return to the
+    /// original office; the update itself keeps the exact `matches`.
+    pub(super) fn matches_reanchored(&self, expected: &[Identity]) -> Result<bool> {
+        require(
+            self.entries.len() == expected.len(),
+            "DEPLOYMENT_BIND_CHANGED",
+        )?;
+        let mut reanchored = false;
+        for ((held, actual, _), saved) in self.entries.iter().zip(expected) {
+            if actual == saved {
+                continue;
+            }
+            require(
+                matches!(held, Anchor::Engine(_)) && actual.reanchored(saved),
+                "DEPLOYMENT_BIND_CHANGED",
+            )?;
+            reanchored = true;
+        }
+        self.verify()?;
+        Ok(reanchored)
     }
     pub(super) fn verify(&self) -> Result<()> {
         for (held, expected, _) in &self.entries {

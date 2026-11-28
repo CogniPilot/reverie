@@ -1,5 +1,37 @@
 //! Read-only custody of the one existing Engine bind. This pins filesystem
 //! identity only; Engine::exchange independently authenticates its root peer.
+//!
+//! # A socket created again by an Engine restart
+//!
+//! Restarting Docker (`docker.socket` with it) unlinks `/run/docker.sock` and
+//! binds a new socket at the same path, so the inode saved at preview no
+//! longer exists. A return to the original office (`rollback` and the
+//! automatic restore after a failed apply, never the update itself) accepts
+//! the new socket in place of the saved one when, and only when, a fresh
+//! capture passes every check below; `Pins::matches_reanchored` then allows
+//! the inode, and nothing else, to differ from the saved identity:
+//!
+//! - The grant is unchanged: the same source path (`/run/docker.sock` or its
+//!   `/var/run` alias), the same fixed destination, read-only.
+//! - The path still resolves to `/run/docker.sock` through `/`, `/run` (and,
+//!   for the alias, `/var` and the `/var/run` symbolic link), each owned by
+//!   root and writable by no group or other user. Only root can therefore
+//!   have unlinked the saved socket and bound the new one.
+//! - The new file is a socket owned by root, with the saved device, group
+//!   and mode (0600 or 0660), so access to it is granted to exactly whom the
+//!   saved one granted it.
+//! - Holding the inode was never the authority for talking to the Engine:
+//!   every request authenticates the peer behind the socket as root with
+//!   `SO_PEERCRED` (`Engine::exchange`), before and after the restart.
+//! - Docker binds the source path when it starts the container, so a
+//!   container started after the restart holds the new socket; that is
+//!   compared inside the running container against the new anchor
+//!   (`running_mounts`), as the saved one was.
+//!
+//! What the re-anchor gives up is only the proof that the very socket file
+//! of the preview is still the one served; a root-created socket at the same
+//! root-only path with the same access is not a different grant. Every
+//! ordinary bind keeps its exact device and inode.
 use super::{DeploymentError, Identity, Result, require};
 use nix::fcntl::{OFlag, open};
 use nix::sys::stat::Mode;

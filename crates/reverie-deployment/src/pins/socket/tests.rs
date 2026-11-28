@@ -138,3 +138,41 @@ fn regular_files_symlinked_leaf_and_writable_ancestors_are_refused() {
         },
     );
 }
+#[test]
+fn a_socket_created_again_is_reanchored_only_with_the_same_grant() {
+    namespace(
+        "a_socket_created_again_is_reanchored_only_with_the_same_grant",
+        || {
+            let _old = listener();
+            fs::write("/run/ordinary", "retained regular bind").unwrap();
+            let source = serde_json::json!({"Mounts":[
+                {"Type":"bind","Source":ALIAS,"Destination":DESTINATION,"RW":false},
+                {"Type":"bind","Source":"/run/ordinary","Destination":"/ordinary","RW":false}
+            ]});
+            let saved = super::super::Pins::capture(&source).unwrap();
+            let identities = saved.identities();
+            assert!(!saved.matches_reanchored(&identities).unwrap());
+            // The Engine restarts: the same path is bound again as a new socket.
+            fs::remove_file(CANONICAL).unwrap();
+            let _new = UnixListener::bind(CANONICAL).unwrap();
+            fs::set_permissions(CANONICAL, fs::Permissions::from_mode(0o660)).unwrap();
+            saved.close().unwrap();
+            let fresh = super::super::Pins::capture(&source).unwrap();
+            assert!(fresh.matches(&identities).is_err());
+            assert!(fresh.matches_reanchored(&identities).unwrap());
+            fresh.close().unwrap();
+            // Another access mode is another grant.
+            fs::set_permissions(CANONICAL, fs::Permissions::from_mode(0o600)).unwrap();
+            let fresh = super::super::Pins::capture(&source).unwrap();
+            assert!(fresh.matches_reanchored(&identities).is_err());
+            fresh.close().unwrap();
+            fs::set_permissions(CANONICAL, fs::Permissions::from_mode(0o660)).unwrap();
+            // An ordinary bind is never re-anchored.
+            fs::remove_file("/run/ordinary").unwrap();
+            fs::write("/run/ordinary", "replaced regular bind").unwrap();
+            let fresh = super::super::Pins::capture(&source).unwrap();
+            assert!(fresh.matches_reanchored(&identities).is_err());
+            fresh.close().unwrap();
+        },
+    );
+}

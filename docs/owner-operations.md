@@ -34,6 +34,12 @@ behaviour in full; in outline:
   console has run; the output then names the one `rollback` command.
 - `rollback` never repeats an effect. After its one attempt it only records
   the restore once the original console is observed running and ready.
+- An update that stopped the office and got no further is closed by the same
+  `rollback` once the original office is running again because someone else
+  started it: it changes no container and records the restore with the
+  office's new process. A return to the original office accepts the socket
+  and default bridge that Docker creates again when it restarts; nothing else
+  is relaxed.
 - `prune-deployments` reports, and with `--apply` removes, the backups and
   rehearsal copies of closed, superseded operations. It keeps the active
   operation and the most recent two that hold storage.

@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const INVALID: &str = "DEPLOYMENT_NETWORK_UNSUPPORTED";
+mod restart;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -24,6 +25,10 @@ pub(super) struct Topology {
     version: u32,
     endpoints: Vec<Endpoint>,
     configurations: BTreeMap<String, Value>,
+    /// Only in memory, never in a plan: the frozen ID of a default bridge that
+    /// a restarted Engine recreated (see `restart`).
+    #[serde(skip)]
+    replaced_bridge: Option<String>,
 }
 
 fn name(value: &str) -> bool {
@@ -212,6 +217,7 @@ impl Topology {
             version: 1,
             endpoints,
             configurations,
+            replaced_bridge: None,
         })
     }
 
@@ -303,7 +309,8 @@ impl Topology {
             require(
                 actual.name == expected.name
                     && actual.aliases == expected.aliases
-                    && actual.network_id == expected.network_id,
+                    && (actual.network_id == expected.network_id
+                        || self.replaced(expected, actual)),
                 "DEPLOYMENT_NETWORK_CHANGED",
             )?;
         }
