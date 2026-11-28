@@ -67,11 +67,7 @@ impl Fixture {
     fn control(&self, order: &str) -> serde_json::Value {
         let path = self.0.join("control-path");
         until(Duration::from_secs(5), || path.exists());
-        let mut stream = UnixStream::connect(fs::read_to_string(path).unwrap()).unwrap();
-        stream.write_all(format!("{order}\n").as_bytes()).unwrap();
-        let mut answer = String::new();
-        stream.read_to_string(&mut answer).unwrap();
-        serde_json::from_str(&answer).unwrap()
+        command(Path::new(&fs::read_to_string(path).unwrap()), order)
     }
 
     fn state(&self) -> String {
@@ -100,6 +96,93 @@ impl Fixture {
     fn model_starts(&self) -> usize {
         fs::read_to_string(self.0.join("model.starts")).map_or(0, |starts| starts.lines().count())
     }
+
+    /// The office container of the second form: it requests no GPU, and its model server runs in
+    /// the model container.
+    fn office_without_gpu(&self) -> Command {
+        let mut command = self.command(true);
+        command
+            .env("REVERIE_MODEL_CONTAINER_GPU", GPU)
+            // The office never checks the model's own settings in this form.
+            .env("REVERIE_LOCAL_MODEL", self.0.join("absent.gguf"));
+        command
+    }
+
+    /// The directory the office shares with its model container, by default.
+    fn shared(&self) -> PathBuf {
+        self.0.join("runtime/model-container")
+    }
+
+    /// The office's key, which the model container is given read-only.
+    fn key(&self) -> PathBuf {
+        self.0.join("runtime/model/api-key")
+    }
+
+    /// A model container, as the office starts it, with its own private temporary directory.
+    fn model_container(&self) -> Command {
+        let fixture = env!("CARGO_BIN_EXE_reverie-container-fixture");
+        let temporary = self.0.join("m");
+        let _ = fs::DirBuilder::new().mode(0o700).create(&temporary);
+        let mut command = Command::new(env!("CARGO_BIN_EXE_reverie-container-runtime"));
+        command
+            .env_clear()
+            .env("PATH", "")
+            .env("TMPDIR", temporary)
+            .env("REVERIE_FIXTURE_STATE", &self.0)
+            .env("REVERIE_GPU_PUBLISHER", fixture)
+            .env("REVERIE_LLAMA_SERVER", fixture)
+            .env("REVERIE_LOCAL_MODEL", self.0.join("model.gguf"))
+            .env("REVERIE_LOCAL_MODEL_ALIAS", "selected-model")
+            .env("REVERIE_LOCAL_MODEL_KEY_FILE", self.key())
+            .env("REVERIE_MODEL_SHARED_DIR", self.shared())
+            .arg("--model-only")
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        command
+    }
+
+    /// What the model container publishes of one of its parts.
+    fn model_part(&self, role: &str) -> serde_json::Value {
+        let path = self.shared().join("runtime.json");
+        until(Duration::from_secs(5), || path.exists());
+        let published: serde_json::Value =
+            serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        published["parts"][role].clone()
+    }
+
+    /// The key and shared directory an office of the second form makes before its model
+    /// container is first started.
+    fn prepare_shared(&self) {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(self.shared())
+            .unwrap();
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(self.key().parent().unwrap())
+            .unwrap();
+        fs::write(self.key(), "synthetic key\n").unwrap();
+        fs::set_permissions(self.key(), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+const GPU: &str = "nvidia.com/gpu=GPU-00000000-0000-0000-0000-000000000000";
+
+/// A runtime that is killed with its children if a test ends before it terminated it.
+struct Running(Child);
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if self.0.try_wait().ok().flatten().is_none() {
+            let _ = kill(
+                Pid::from_raw(i32::try_from(self.0.id()).unwrap()),
+                Signal::SIGTERM,
+            );
+            let _ = self.0.wait();
+        }
+    }
 }
 
 fn until(limit: Duration, mut done: impl FnMut() -> bool) {
@@ -111,6 +194,15 @@ fn until(limit: Duration, mut done: impl FnMut() -> bool) {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// One command on a model control socket, and its JSON answer.
+fn command(socket: &Path, order: &str) -> serde_json::Value {
+    let mut stream = UnixStream::connect(socket).unwrap();
+    stream.write_all(format!("{order}\n").as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    serde_json::from_str(&answer).unwrap()
 }
 
 /// A request through the configured model socket, as a laptop's relay sends it.
@@ -431,4 +523,153 @@ fn an_unknown_control_command_changes_nothing() {
     assert_eq!(fixture.state(), "stopped");
     assert_eq!(fixture.model_starts(), 0);
     terminate(&mut child);
+}
+
+#[test]
+fn a_model_container_serves_its_model_and_gpu_telemetry_through_the_shared_directory() {
+    let fixture = Fixture::new();
+    fixture.prepare_shared();
+    let mut container = Running(fixture.model_container().spawn().unwrap());
+    let control = fixture.shared().join("model-control.sock");
+    until(Duration::from_secs(5), || control.exists());
+    assert_eq!(command(&control, "status")["state"], "stopped");
+    // A request at the shared front loads the server, as one at the office's model socket does.
+    let answer = request(&fixture.shared().join("model.sock"));
+    assert!(answer.ends_with("synthetic model reply"), "{answer}");
+    assert_eq!(fixture.model_starts(), 1);
+    let model_args = fs::read_to_string(fixture.0.join("model.args")).unwrap();
+    assert!(model_args.contains(&format!("--api-key-file\n{}", fixture.key().display())));
+    // The server's own socket is in the container's private directory, never the shared one.
+    assert!(!model_args.contains(&fixture.shared().display().to_string()));
+    until(Duration::from_secs(5), || {
+        fixture.model_part("telemetry")["state"] == "running"
+    });
+    until(Duration::from_secs(5), || {
+        fixture.shared().join("gpu.json").exists()
+    });
+    // No website runs in a model container, and the key is the office's, untouched.
+    assert!(!fixture.0.join("website.pid").exists());
+    assert_eq!(fs::read(fixture.key()).unwrap(), b"synthetic key\n");
+    let model = fixture.ready("model");
+    terminate(&mut container.0);
+    assert!(kill(Pid::from_raw(model), None).is_err());
+}
+
+#[test]
+fn a_model_container_never_makes_a_key_of_its_own() {
+    let fixture = Fixture::new();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .recursive(true)
+        .create(fixture.shared())
+        .unwrap();
+    let result = fixture.model_container().output().unwrap();
+    assert!(!result.status.success());
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("reverie-container-runtime: "),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!fixture.key().exists());
+    assert!(!fixture.0.join("model.pid").exists());
+}
+
+#[test]
+fn an_office_without_its_gpu_relays_the_model_socket_to_its_model_container() {
+    let fixture = Fixture::new();
+    let mut office = Running(fixture.office_without_gpu().spawn().unwrap());
+    fixture.ready("website");
+    fixture.ready("relay");
+    // The office tells the website where the model container's control and telemetry are, and
+    // runs no telemetry and no model server of its own.
+    let shared = fixture.shared();
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("control-path")).unwrap(),
+        shared.join("model-control.sock").display().to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("telemetry-path")).unwrap(),
+        shared.join("gpu.json").display().to_string()
+    );
+    assert_eq!(
+        fs::read_to_string(fixture.0.join("shared-path")).unwrap(),
+        shared.display().to_string()
+    );
+    assert_eq!(
+        fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(fixture.part("telemetry").is_null());
+    assert!(!fixture.0.join("telemetry.pid").exists());
+    let key = fs::read(fixture.key()).unwrap();
+    // A request that arrives before the model container runs waits for it at the model socket.
+    let front = fixture.front();
+    let waiting = std::thread::spawn(move || request(&front));
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(!waiting.is_finished());
+    let mut container = Running(fixture.model_container().spawn().unwrap());
+    let answer = waiting.join().unwrap();
+    assert!(answer.ends_with("synthetic model reply"), "{answer}");
+    assert_eq!(fixture.model_starts(), 1);
+    // The office restarts; the model container and its loaded server go on, and the new office
+    // relays to them again with the same key.
+    terminate(&mut office.0);
+    assert_eq!(fixture.control("status")["state"], "ready");
+    let mut again = Running(fixture.office_without_gpu().spawn().unwrap());
+    // The old office's socket file is left behind; the new office binds it again.
+    until(Duration::from_secs(5), || {
+        UnixStream::connect(fixture.front()).is_ok()
+    });
+    assert!(request(&fixture.front()).ends_with("synthetic model reply"));
+    assert_eq!(fixture.model_starts(), 1);
+    assert_eq!(fs::read(fixture.key()).unwrap(), key);
+    terminate(&mut again.0);
+    terminate(&mut container.0);
+}
+
+#[test]
+fn the_shared_directory_is_never_the_one_the_laptops_mount() {
+    let fixture = Fixture::new();
+    let socket = fixture.0.join("runtime/model/default.sock");
+    for shared in [
+        fixture.0.join("runtime/model"),
+        fixture.0.join("runtime/model/inner"),
+    ] {
+        let result = fixture
+            .office_without_gpu()
+            .env("REVERIE_LOCAL_MODEL_SOCKET", &socket)
+            .env("REVERIE_MODEL_SHARED_DIR", shared)
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        assert!(!fixture.0.join("website.pid").exists());
+    }
+}
+
+#[test]
+fn a_model_container_unloads_when_its_office_stops_asking() {
+    let fixture = Fixture::new();
+    fixture.prepare_shared();
+    let mut container = Running(
+        fixture
+            .model_container()
+            .env("REVERIE_MODEL_OFFICE_LAPSE_SECONDS", "1")
+            .spawn()
+            .unwrap(),
+    );
+    let control = fixture.shared().join("model-control.sock");
+    until(Duration::from_secs(5), || control.exists());
+    assert_eq!(command(&control, "start")["wanted"], true);
+    let model = fixture.ready("model");
+    // The office sends nothing more, as while it is stopped for an update: its start lapses.
+    until(Duration::from_secs(5), || {
+        kill(Pid::from_raw(model), None).is_err()
+    });
+    let status = command(&control, "status");
+    assert_eq!(status["state"], "stopped");
+    assert_eq!(status["wanted"], false);
+    // The container itself runs on and loads the server again for the next request.
+    assert!(container.0.try_wait().unwrap().is_none());
+    assert!(request(&fixture.shared().join("model.sock")).ends_with("synthetic model reply"));
+    terminate(&mut container.0);
 }

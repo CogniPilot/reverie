@@ -1,6 +1,6 @@
 //! Operator-selected container model settings. No host discovery, builds or downloads.
 use reverie_local_model::SamplingProfile;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub(crate) type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
@@ -67,23 +67,25 @@ fn regular_path(value: &str) -> Result<()> {
     Ok(())
 }
 
-impl Model {
-    pub(crate) fn from_env() -> Result<Option<Self>> {
-        let Some(model) = selected("REVERIE_LOCAL_MODEL") else {
-            return Ok(None);
-        };
+/// The CDI device of the model container, set only when the local model server runs in a container
+/// of its own that the office starts (docs/container-gpu.md). The office container then requests
+/// no GPU.
+pub(crate) const MODEL_CONTAINER_GPU: &str = "REVERIE_MODEL_CONTAINER_GPU";
+/// The private directory that the office and its model container share, and no laptop mounts.
+pub(crate) const SHARED_DIRECTORY: &str = "REVERIE_MODEL_SHARED_DIR";
+
+/// The key, the model socket the laptops use and the loopback relay port, which stay in the office
+/// wherever the server runs.
+struct Endpoint {
+    key: PathBuf,
+    socket: PathBuf,
+    port: u16,
+}
+
+impl Endpoint {
+    fn from_env() -> Result<Self> {
         let data = selected("REVERIE_DATA").unwrap_or_else(|| "/instances/default".into());
-        let model = Self {
-            weights: model,
-            alias: selected("REVERIE_LOCAL_MODEL_ALIAS").unwrap_or_else(|| "local-model".into()),
-            context: model_integer("REVERIE_LOCAL_MODEL_CONTEXT", 32768)?,
-            projector: selected("REVERIE_LOCAL_MODEL_MMPROJ"),
-            image_max_tokens: model_integer("REVERIE_LOCAL_MODEL_IMAGE_MAX_TOKENS", 2048)?,
-            sampling_profile: selected("REVERIE_LOCAL_MODEL_SAMPLING_PROFILE")
-                .as_deref()
-                .unwrap_or("server-default")
-                .parse()
-                .map_err(|error: reverie_local_model::Error| error.to_string())?,
+        Ok(Self {
             key: selected("REVERIE_LOCAL_MODEL_KEY_FILE").map_or_else(
                 || PathBuf::from(&data).join("runtime/model/api-key"),
                 PathBuf::from,
@@ -95,6 +97,92 @@ impl Model {
             port: selected("REVERIE_LOCAL_MODEL_PORT")
                 .unwrap_or_else(|| "8092".into())
                 .parse()?,
+        })
+    }
+}
+
+/// A Unix socket path the kernel accepts, with room to spare.
+fn socket_path(path: &Path) -> bool {
+    path.is_absolute() && path.as_os_str().len() <= 100
+}
+
+/// The office's end of a local model whose server runs in the model container: the key it keeps,
+/// the model socket it serves to the laptops and the relay, and the directory it shares with the
+/// model container. The model's own settings are the model container's to check.
+pub(crate) struct Front {
+    pub(crate) key: PathBuf,
+    pub(crate) socket: PathBuf,
+    pub(crate) port: u16,
+    pub(crate) shared: PathBuf,
+}
+
+impl Front {
+    /// Some when this office has a local model and its server runs in the model container.
+    pub(crate) fn from_env() -> Result<Option<Self>> {
+        if selected(MODEL_CONTAINER_GPU).is_none() || selected("REVERIE_LOCAL_MODEL").is_none() {
+            return Ok(None);
+        }
+        let Endpoint { key, socket, port } = Endpoint::from_env()?;
+        // Beside the directory the laptops mount, never inside it.
+        let shared = match selected(SHARED_DIRECTORY) {
+            Some(path) => PathBuf::from(path),
+            None => socket
+                .parent()
+                .and_then(Path::parent)
+                .ok_or("model socket needs a parent directory")?
+                .join("model-container"),
+        };
+        if port == 0
+            || !key.is_absolute()
+            || !socket_path(&socket)
+            || !socket_path(&shared.join("model-control.sock"))
+            || socket.starts_with(&shared)
+            || socket
+                .parent()
+                .is_some_and(|laptops| shared.starts_with(laptops))
+        {
+            return Err("invalid model key, socket, port or shared directory".into());
+        }
+        Ok(Some(Self {
+            key,
+            socket,
+            port,
+            shared,
+        }))
+    }
+}
+
+/// The directory a model container shares with its office.
+pub(crate) fn shared_directory() -> Result<PathBuf> {
+    let shared = PathBuf::from(
+        selected(SHARED_DIRECTORY).ok_or("a model container needs its shared directory")?,
+    );
+    if !socket_path(&shared.join("model-control.sock")) {
+        return Err("the shared model directory must be a short absolute path".into());
+    }
+    Ok(shared)
+}
+
+impl Model {
+    pub(crate) fn from_env() -> Result<Option<Self>> {
+        let Some(model) = selected("REVERIE_LOCAL_MODEL") else {
+            return Ok(None);
+        };
+        let Endpoint { key, socket, port } = Endpoint::from_env()?;
+        let model = Self {
+            weights: model,
+            alias: selected("REVERIE_LOCAL_MODEL_ALIAS").unwrap_or_else(|| "local-model".into()),
+            context: model_integer("REVERIE_LOCAL_MODEL_CONTEXT", 32768)?,
+            projector: selected("REVERIE_LOCAL_MODEL_MMPROJ"),
+            image_max_tokens: model_integer("REVERIE_LOCAL_MODEL_IMAGE_MAX_TOKENS", 2048)?,
+            sampling_profile: selected("REVERIE_LOCAL_MODEL_SAMPLING_PROFILE")
+                .as_deref()
+                .unwrap_or("server-default")
+                .parse()
+                .map_err(|error: reverie_local_model::Error| error.to_string())?,
+            key,
+            socket,
+            port,
             layers: selected("REVERIE_LOCAL_MODEL_GPU_LAYERS").unwrap_or_else(|| "all".into()),
             cache: CacheType::from_env()?,
         };
@@ -121,8 +209,7 @@ impl Model {
             || !(128..=8192).contains(&self.image_max_tokens)
             || self.port == 0
             || !self.key.is_absolute()
-            || !self.socket.is_absolute()
-            || self.socket.as_os_str().len() > 100
+            || !socket_path(&self.socket)
             || (self.layers != "all"
                 && (self.layers.is_empty()
                     || !self.layers.bytes().all(|byte| byte.is_ascii_digit())))
