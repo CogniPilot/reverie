@@ -881,3 +881,13 @@ it('keeps its bounds in one place', () => {
     deadlineMs: 2 * HOUR,
   });
 });
+
+describe('a laptop that runs without the GPU and waits to be given it back', () => {
+  it('is no fault, so no agent is asked however long it waits', () => {
+    const waiting = report(STUCK, { condition: 'held-needs-rebuild', code: 'gpu-returned' });
+    expect(escalationTrigger(waiting, undefined, T0 + 10 * HOUR)).toBeUndefined();
+    // A laptop the engine refused the GPU is a fault like any other.
+    const refused = report(STUCK, { condition: 'held-needs-rebuild', code: 'DOCKER_CONTINUATION_GPU_UNAVAILABLE' });
+    expect(escalationTrigger(refused, undefined, T0 + 10 * HOUR)).toBe('stood');
+  });
+});

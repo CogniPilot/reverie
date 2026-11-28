@@ -1464,8 +1464,8 @@ function classifyLaptop(observed: SupervisorObservation): SupervisorClassificati
   });
 }
 
-/** The code of a laptop made without the deployment's GPU that may be given it back now. */
-const GPU_RETURNED = 'gpu-returned';
+/** The code of a laptop made without the deployment's GPU that may be given it back now. No fault: nothing escalates for it. */
+export const SUPERVISOR_GPU_RETURNED = 'gpu-returned';
 
 /**
  * A running laptop that was made without the deployment's GPU (`continuation.gpu`). No laptop states that it needs
@@ -1482,7 +1482,7 @@ function withoutGpu(observed: SupervisorObservation): SupervisorClassification |
       'held-needs-rebuild',
       `${observed.name}'s laptop runs without the GPU (${why}). The GPU may be attached again, so the laptop is ` +
         "rebuilt with it once the agent's current turn has ended.",
-      { code: GPU_RETURNED, fingerprint: GPU_RETURNED }
+      { code: SUPERVISOR_GPU_RETURNED, fingerprint: SUPERVISOR_GPU_RETURNED }
     );
   const again = gpu.retryAt ? ` at ${when(gpu.retryAt)}` : ' later';
   return classified(
@@ -2613,7 +2613,7 @@ function gate(
       // A new laptop would join the same pool and be held by the same thing. The office goes on putting the
       // pool's limits back in place (see `EmployeeSupervisor`); the sentence is shown while it does.
       if (seen?.code && SHARED_POOL_CODES.has(seen.code)) return { kind: 'human', needsHuman: REPAIR_POOL_BY_HAND };
-      if (base?.code === GPU_RETURNED) return gpuReturnGate(observed, history, now, policy);
+      if (base?.code === SUPERVISOR_GPU_RETURNED) return gpuReturnGate(observed, history, now, policy);
       if (observed.session.startupScreen) return parkedScreenGate(action, observed, history, flags, now, policy);
       return heldInput
         ? heldInputRebuildGate(observed, history, flags, now, policy)
