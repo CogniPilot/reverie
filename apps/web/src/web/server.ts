@@ -45,7 +45,7 @@ import { createServiceAuthorization } from '../service-authorization.js';
 import { MemoryScopePublisher } from '../memory-scope-publisher.js';
 import { registerMemoryScopeRoutes } from './routes/memory-scope-routes.js';
 import { DurableCompanyResearchBackend } from '../company-research-backend.js';
-import { StoreHold, guardHeldRoutes, heldStores } from '../held-store.js';
+import { StoreHold, guardHeldRoutes, heldFeatures, heldStores, type HeldStoreStatus } from '../held-store.js';
 import { companySessionRuntime } from '../company-session-runtime.js';
 import { registerCompanyRoutes } from './routes/company-routes.js';
 import {EmployeeGpuClient, registerEmployeeGpuRoutes} from '../employee-gpu-access.js';
@@ -4553,6 +4553,8 @@ export class WebServer extends EventEmitter {
         : arr;
     const filtered: Record<string, unknown> = {
       ...base,
+      // Which features are held, never why: the reasons name files and carry error text.
+      heldStores: heldFeatures((base.heldStores as HeldStoreStatus[] | undefined) ?? []),
       sessions,
       sessionOrder: Array.isArray(base.sessionOrder)
         ? (base.sessionOrder as string[]).filter((id) => ownedIds.has(id))

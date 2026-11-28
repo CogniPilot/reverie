@@ -57,6 +57,14 @@ export function heldStores(): HeldStoreStatus[] {
   return [...live].flatMap((hold) => (hold.status ? [hold.status] : []));
 }
 
+/**
+ * What a user who is not an admin is shown of the held stores: only which features are held. The file, the reason
+ * (error text and paths) and the retry times are the owner's.
+ */
+export function heldFeatures(stores: readonly HeldStoreStatus[]): Array<{ readonly feature: string }> {
+  return [...new Set(stores.map((status) => status.feature))].map((feature) => ({ feature }));
+}
+
 function reasonOf(error: unknown): string {
   const text = error instanceof Error ? error.message : String(error);
   // eslint-disable-next-line no-control-regex

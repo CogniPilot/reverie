@@ -2118,7 +2118,9 @@ its place, an input/output error):
 | `session-lifecycle.jsonl` | Nothing: a read or write error is logged | The log is trimmed into a new file that is renamed over it, so a full disk never truncates it |
 
 Each held file is listed under `heldStores` in `GET /api/status` with its
-reason, since when, how many tries failed and when the next one is. A file is
+reason, since when, how many tries failed and when the next one is. In
+multi-user mode a user who is not an admin is shown only which features are
+held (`{"feature": "the Board"}`), never the file or the reason. A file is
 read again 30 seconds after it failed, doubling up to 10 minutes, and its
 feature works again on the first read that succeeds. A file that is held is
 never written: a write to it is refused instead.
