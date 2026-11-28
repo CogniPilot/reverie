@@ -88,6 +88,12 @@ export interface SupervisorPolicy {
   readonly backgroundGraceMs: number;
   /** A ladder whose rungs are all used starts again this long after its last attempt. */
   readonly ladderRestartMs: number;
+  /**
+   * A laptop whose agent is parked on a provider start-up screen may be rebuilt again this long after its last
+   * rebuild, once the limit of rebuilds per day is spent. Such an agent never reached its composer, so the rebuild
+   * discards no conversation and no turn.
+   */
+  readonly parkedRebuildAfterMs: number;
   /** A laptop code the office does not recognize is treated as a hold once it has stood this long. */
   readonly unrecognizedAfterMs: number;
   /**
@@ -167,6 +173,11 @@ const MINUTE = 60 * SECOND;
  *   the step writes a record and stops nothing.
  * - A ladder that has used every rung starts again six hours after its last attempt. That is four rounds a day of
  *   steps that are cheap or guarded; the rebuild keeps its own limit of two per day across rounds.
+ * - One exception to that limit: an agent parked on a start-up screen loses nothing to a rebuild, and a day without
+ *   any step would leave the employee out of the office for that day. Once the two rebuilds of the day are spent,
+ *   such a laptop may be rebuilt again three hours after its last rebuild (`parkedRebuildAfterMs`). With the round
+ *   of six hours that is at most about five rebuilds a day, every one of them still under every proof of a parked
+ *   agent and the office-wide spacing of rebuilds of a laptop an agent may run in.
  */
 export const SUPERVISOR_POLICY: SupervisorPolicy = {
   ladder: {
@@ -240,6 +251,7 @@ export const SUPERVISOR_POLICY: SupervisorPolicy = {
   heldInputIdleMs: 2 * MINUTE,
   heldInputTurnMs: 30 * MINUTE,
   ladderRestartMs: 6 * 60 * MINUTE,
+  parkedRebuildAfterMs: 3 * 60 * MINUTE,
   unrecognizedAfterMs: 30 * MINUTE,
   blindRebuildMs: 2 * 60 * MINUTE,
   storedHomeUnreadMs: 30 * MINUTE,
@@ -2241,8 +2253,9 @@ function signedInNowhere(observed: SupervisorObservation, history: SupervisorHis
  *   its own that has not shown a composer since. A conversation that quotes a screen shows the same words, and
  *   nothing is restarted for words. The step proves the screen again itself (`agent-parked-at-screen`).
  *
- * A rebuild keeps the limits every rebuild keeps, and a laptop that a read shows to be empty is left to the rules
- * of an empty laptop, as for a held terminal input. An employee a plan move owns is left to the move.
+ * A rebuild keeps the limits every rebuild keeps, except that the limit per day only spaces it out
+ * (`parkedRebuildLimit`), and a laptop that a read shows to be empty is left to the rules of an empty laptop, as for a
+ * held terminal input. An employee a plan move owns is left to the move.
  *
  * A sign-in screen of a plan that is signed in nowhere is not restarted: the new agent would stop at the same
  * screen. That is the one thing said to a person here, and the office goes on reading.
@@ -2267,7 +2280,7 @@ function parkedScreenGate(
     const unread = turn === 'unknown' || (turn === 'idle' && idleSince === undefined);
     if (unread && provider !== undefined && provider !== 'running' && provider !== 'unknown')
       return rebuildGate(observed, history, now, policy);
-    const limit = rebuildLimit(observed, history, now, policy, REBUILD_RUNNING_BY_HAND);
+    const limit = parkedRebuildLimit(observed, history, now, policy);
     if (limit) return limit;
   }
   const between = betweenTurnsGate(observed, history, now, policy, ['agent-parked-at-screen']);
@@ -2276,6 +2289,34 @@ function parkedScreenGate(
   return relaunch && between.kind === 'ok' && !between.preconditions?.includes('agent-parked-at-screen')
     ? { kind: 'wait', waitingFor: HELD_INPUT_WAIT.unknown }
     : between;
+}
+
+/**
+ * The limits of a rebuild of a laptop whose agent is parked on a start-up screen. The layout is kept as for every
+ * rebuild. The limit per day is not an end here: once it is spent, the next rebuild may run `parkedRebuildAfterMs`
+ * after the last one, or when the day's limit lifts, whichever comes first. A start-up screen that a fresh laptop
+ * showed again may be gone at the next one (the provider's notice ended, the client was updated, the plan's window
+ * reset), and the parked agent loses nothing to the try.
+ */
+function parkedRebuildLimit(
+  observed: SupervisorObservation,
+  history: SupervisorHistory,
+  now: number,
+  policy: SupervisorPolicy
+): Gate | undefined {
+  const limit = rebuildLimit(observed, history, now, policy, REBUILD_RUNNING_BY_HAND);
+  if (limit?.kind !== 'wait' || limit.at === undefined) return limit;
+  const last = Math.max(...history.rebuilds.filter((at) => now - at < DAY)),
+    at = Math.min(limit.at, last + policy.parkedRebuildAfterMs);
+  if (now >= at) return undefined;
+  return {
+    kind: 'wait',
+    waitingFor:
+      `the next rebuild of this laptop at ${when(at)}: the daily limit on rebuilds of one laptop ` +
+      `(${policy.rebuildsPerDay}) is spent, and a laptop whose agent is parked on a start-up screen is rebuilt ` +
+      `again ${Math.round(policy.parkedRebuildAfterMs / (60 * MINUTE))} hours after the last one`,
+    at,
+  };
 }
 
 /**
