@@ -231,53 +231,163 @@ fn refuses_linked_bootstrap_credential_without_changing_its_target() {
     assert!(!data.join("console/.env").exists());
 }
 
+fn start_version(root: &Root, version: &str) -> Value {
+    let output = succeeded(
+        root.command()
+            .env("REVERIE_VERSION", version)
+            .output()
+            .unwrap(),
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
+fn record_backups(data: &Path) -> Vec<PathBuf> {
+    let mut found: Vec<PathBuf> = fs::read_dir(data.join("backups"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("records-")
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+/// The console as the office leaves it: its records, a chat database whose newest rows are still
+/// only in the write-ahead log, and the bulk folders.
+fn office_console(console: &Path) -> rusqlite::Connection {
+    fs::write(console.join("state.json"), "{\"kept\":true}").unwrap();
+    fs::write(console.join("company.json"), "{\"employees\":[]}").unwrap();
+    fs::create_dir_all(console.join("people")).unwrap();
+    fs::write(console.join("people/owner.json"), "{}").unwrap();
+    symlink("state.json", console.join("state-link")).unwrap();
+    for bulk in [
+        "accounts/codex/sessions",
+        "chat-backups",
+        "chat-archive",
+        "chatroom-files-deleted",
+        "chatroom-files-before-shared-1",
+    ] {
+        fs::create_dir_all(console.join(bulk)).unwrap();
+        fs::write(console.join(bulk).join("bulk"), "bulk").unwrap();
+    }
+    let chat = rusqlite::Connection::open(console.join("chat.db")).unwrap();
+    chat.execute_batch(
+        "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;
+         CREATE TABLE messages(text TEXT); INSERT INTO messages VALUES ('kept');",
+    )
+    .unwrap();
+    assert!(console.join("chat.db-wal").metadata().unwrap().len() > 0);
+    chat
+}
+
 #[test]
-fn upgrade_failure_retries_before_advancing_the_version_or_replacing_state() {
+fn a_version_change_backs_up_only_the_office_records_and_keeps_the_newest_three() {
     let root = Root::new();
     let data = root.data();
-    let old = "v0.1.0";
-    let new = "v0.1.1";
-    succeeded(root.command().env("REVERIE_VERSION", old).output().unwrap());
-    fs::write(data.join("console/state.json"), "{\"kept\":true}").unwrap();
-    let alias = root.0.join("bin/tar");
-    symlink(FIXTURE, &alias).unwrap();
-    let refused = root.command().env("REVERIE_VERSION", new).output().unwrap();
-    assert_eq!(refused.status.code(), Some(1));
-    assert!(refused.stdout.is_empty());
-    assert_eq!(
-        fs::read_to_string(data.join(".image-version"))
-            .unwrap()
-            .trim(),
-        old
-    );
-    let backups = data.join("backups");
-    assert_eq!(fs::read_dir(&backups).unwrap().count(), 0);
-    fs::remove_file(&alias).unwrap();
-    let tar = real_tool("tar");
-    symlink(&tar, alias).unwrap();
-    for _ in 0..2 {
-        succeeded(root.command().env("REVERIE_VERSION", new).output().unwrap());
-    }
-    assert_eq!(
-        fs::read_to_string(data.join(".image-version"))
-            .unwrap()
-            .trim(),
-        new
-    );
-    let mut entries = fs::read_dir(backups).unwrap();
-    let archive = entries.next().unwrap().unwrap().path();
-    assert!(entries.next().is_none());
+    let console = data.join("console");
+    start_version(&root, "v0");
+    let _open = office_console(&console);
+    fs::write(data.join("backups/console-v-old.tar"), "an earlier archive").unwrap();
+    let started = start_version(&root, "v1");
+    assert_eq!(started["backupFailed"], Value::Null);
+    let backups = record_backups(&data);
+    assert_eq!(backups.len(), 1);
+    let backup = &backups[0];
     assert!(
-        archive
+        backup
             .file_name()
             .unwrap()
             .to_string_lossy()
-            .starts_with("console-v0.1.0-")
+            .ends_with("-v0")
     );
-    let listing = succeeded(Command::new(tar).arg("-tf").arg(archive).output().unwrap());
-    let names = String::from_utf8(listing.stdout).unwrap();
-    assert!(names.contains("console/state.json"));
-    assert!(!names.contains("owner-auth.policy"));
+    assert_eq!(
+        fs::read_to_string(backup.join("state.json")).unwrap(),
+        "{\"kept\":true}"
+    );
+    assert!(backup.join("company.json").is_file());
+    assert!(backup.join("people/owner.json").is_file());
+    assert_eq!(
+        fs::read_link(backup.join("state-link")).unwrap(),
+        Path::new("state.json")
+    );
+    for left_out in [
+        "accounts",
+        "chat-backups",
+        "chat-archive",
+        "chatroom-files-deleted",
+        "chatroom-files-before-shared-1",
+        "chat.db-wal",
+        "chat.db-shm",
+    ] {
+        assert!(!backup.join(left_out).exists(), "{left_out}");
+    }
+    // SQLite's backup took in the rows that were only in the log.
+    let copy = rusqlite::Connection::open(backup.join("chat.db")).unwrap();
+    let text: String = copy
+        .query_row("SELECT text FROM messages", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(text, "kept");
+    // The same version starting again makes no backup; each change makes one, and three are kept.
+    start_version(&root, "v1");
+    assert_eq!(record_backups(&data).len(), 1);
+    for version in ["v2", "v3", "v4"] {
+        start_version(&root, version);
+    }
+    let labels: Vec<String> = record_backups(&data)
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .map(|name| name.rsplit('-').next().unwrap().to_owned())
+        .collect();
+    assert_eq!(labels, ["v1", "v2", "v3"]);
+    assert_eq!(
+        fs::read_to_string(data.join("backups/console-v-old.tar")).unwrap(),
+        "an earlier archive"
+    );
+}
+
+#[test]
+fn a_failed_backup_is_logged_and_the_office_starts_anyway_and_is_told_why() {
+    let root = Root::new();
+    let data = root.data();
+    let console = data.join("console");
+    start_version(&root, "v0");
+    fs::write(console.join("state.json"), "{\"kept\":true}").unwrap();
+    let mut damaged = b"SQLite format 3\0".to_vec();
+    damaged.extend_from_slice(&[0xff; 4096]);
+    fs::write(console.join("chat.db"), damaged).unwrap();
+    let output = succeeded(
+        root.command()
+            .env("REVERIE_VERSION", "v1")
+            .output()
+            .unwrap(),
+    );
+    let started: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let reason = started["backupFailed"].as_str().unwrap();
+    assert!(
+        reason.contains("could not be backed up before v1 first started"),
+        "{reason}"
+    );
+    assert!(reason.contains("chat.db"), "{reason}");
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(log.contains("the office starts anyway"), "{log}");
+    assert_eq!(
+        fs::read_to_string(data.join(".image-version"))
+            .unwrap()
+            .trim(),
+        "v1"
+    );
+    // Nothing half-written is left, and the records themselves are unchanged.
+    assert_eq!(fs::read_dir(data.join("backups")).unwrap().count(), 0);
+    assert_eq!(
+        fs::read_to_string(console.join("state.json")).unwrap(),
+        "{\"kept\":true}"
+    );
+    // The failure belongs to that one change: the next start of the same version is quiet.
+    assert_eq!(start_version(&root, "v1")["backupFailed"], Value::Null);
 }
 
 #[test]

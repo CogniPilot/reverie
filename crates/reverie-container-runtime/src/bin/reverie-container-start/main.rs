@@ -1,4 +1,5 @@
 //! Initialize the mounted office data before replacing this process with the console.
+mod backup;
 mod instance;
 
 use nix::sys::stat::{Mode, umask};

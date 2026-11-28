@@ -3,8 +3,14 @@
 Linux startup and supervision for the office images. The normal and GPU images
 use the same `reverie-container-start` executable to prepare the mounted instance
 directory and exec the console. It creates the private runtime credential only
-when needed, backs up console state before advancing the image version, and leaves
-owner account and policy files to the backend. It uses the Linux system random
+when needed and leaves owner account and policy files to the backend. When the
+image version changes it backs up the office's own records (`backup.rs`): every
+console file except the bulk folders `accounts`, `chat-backups`, `chat-archive`,
+`*-deleted` and `*-before-*`, with SQLite databases copied through SQLite's own
+backup, into `backups/records-<time>-<previous version>/`, after checking free
+space. The newest three are kept; older whole-console archives are left alone. A
+backup that cannot be made is logged and passed to the office as
+`REVERIE_VERSION_BACKUP_FAILED`; it never stops the start. It uses the Linux system random
 source for first-start credentials.
 
 The optional GPU supervisor manages the website, selected llama.cpp server,
@@ -36,7 +42,8 @@ unavailable.
 
 The `test-fixtures` feature enables native Rust child fixtures, excluded from the
 default package. The startup test uses a PATH with no interpreter to check
-credential retention, simultaneous first starts, backup retry, provider ordering
+credential retention, simultaneous first starts, the records backup and its
+failure, provider ordering
 and speech startup. The GPU supervisor tests use an empty PATH and check
 configuration refusal, optional inference, credential retention, helper failure
 and reaping, and with a native llama-server stand-in the lazy start, a request

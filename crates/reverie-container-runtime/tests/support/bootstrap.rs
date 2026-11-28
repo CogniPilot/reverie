@@ -20,10 +20,6 @@ pub(super) fn run() -> ExitCode {
             println!("managed-provider-guard");
             ExitCode::SUCCESS
         }
-        "tar" => {
-            println!("incomplete archive");
-            ExitCode::FAILURE
-        }
         "reverie" => {
             let value = |key| env::var(key).unwrap();
             println!(
@@ -36,6 +32,7 @@ pub(super) fn run() -> ExitCode {
                     "credentialLength": value("REVERIE_PASSWORD").len(),
                     "claude": value("CLAUDE_CONFIG_DIR"),
                     "codex": value("CODEX_HOME"),
+                    "backupFailed": env::var("REVERIE_VERSION_BACKUP_FAILED").ok(),
                 })
             );
             ExitCode::SUCCESS

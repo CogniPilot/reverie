@@ -199,6 +199,7 @@ import { RunSummaryTracker } from '../run-summary.js';
 import { PlanOrchestrator } from '../plan-orchestrator.js';
 import { OrchestratorLoop } from '../orchestrator-loop.js';
 import { getLifecycleLog } from '../session-lifecycle-log.js';
+import { versionBackupFailure, versionBackupWarning } from '../version-backup.js';
 import { applyWorkspaceHooks, pruneAgentSessionPreambles, removeAgentSessionPreamble } from '../hooks-config.js';
 import { PushSubscriptionStore } from '../push-store.js';
 import webpush from 'web-push';
@@ -4430,7 +4431,8 @@ export class WebServer extends EventEmitter {
   private getLightState(identity?: import('../types/user.js').AuthUser) {
     const base = { ...this.computeLightState(), statePublication: this.store.getStatePublicationStatus(),
       muxMetadataPublication: this.mux instanceof TmuxManager ? this.mux.getMuxMetadataPublicationStatus()
-        : { version: 1, kind: 'unsupported' } };
+        : { version: 1, kind: 'unsupported' },
+      versionBackup: versionBackupFailure() ?? null };
     // Multi-user: filter the shared cached blob per connection identity (the plan's
     // "filter AFTER the cache" approach). No-op for admins / single-user.
     if (isMultiUserMode() && identity && identity.role !== 'admin') {
@@ -4478,6 +4480,7 @@ export class WebServer extends EventEmitter {
     // count) with no per-user attribution — never expose it to a non-admin. The
     // header falls back to per-active-session totals when it is absent.
     delete filtered.globalStats;
+    delete filtered.versionBackup;
     return filtered;
   }
 
@@ -4967,6 +4970,9 @@ export class WebServer extends EventEmitter {
     }
 
     await this.setupRoutes();
+
+    const backupWarning = versionBackupWarning(versionBackupFailure());
+    if (backupWarning) console.warn(backupWarning);
 
     const lifecycleLog = getLifecycleLog();
     lifecycleLog.log({ event: 'server_started', sessionId: '*' });
