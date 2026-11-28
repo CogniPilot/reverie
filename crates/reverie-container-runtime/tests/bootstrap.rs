@@ -441,3 +441,34 @@ fn the_data_check_hands_the_paths_to_the_office_and_writes_nothing() {
             .contains("synthetic")
     );
 }
+
+#[test]
+fn a_voice_service_that_ends_is_started_again_and_its_state_is_published() {
+    let root = Root::new();
+    let starts = root.0.join("voice-starts");
+    let runtime = root.0.join("runtime");
+    fs::DirBuilder::new().mode(0o700).create(&runtime).unwrap();
+    let output = succeeded(
+        root.command()
+            .env("REVERIE_RUNTIME_STATUS_FILE", runtime.join("runtime.json"))
+            .env("REVERIE_BOOT_FIXTURE_STARTS", &starts)
+            .env("REVERIE_BOOT_FIXTURE_VOICE_FAILS", "1")
+            .env("REVERIE_BOOT_FIXTURE_HOLD_MS", "7000")
+            .output()
+            .unwrap(),
+    );
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let status = runtime.join("voice.json");
+    assert_eq!(value["voiceStatus"], json!(status));
+    let log = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        log.contains("kokoro exited: exit status: 1; started again in 5s"),
+        "{log}"
+    );
+    let started = fs::read_to_string(&starts).unwrap().lines().count();
+    assert!(started >= 2, "Kokoro was started {started} times\n{log}");
+    // The office has ended: so has the supervisor, which says so last.
+    let published: Value = serde_json::from_slice(&fs::read(&status).unwrap()).unwrap();
+    assert_eq!(published["parts"]["kokoro"]["state"], "stopped");
+    assert!(published["updatedAt"].as_u64().unwrap() > 0);
+}

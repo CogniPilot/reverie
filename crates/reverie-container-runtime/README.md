@@ -13,6 +13,16 @@ backup that cannot be made is logged and passed to the office as
 `REVERIE_VERSION_BACKUP_FAILED`; it never stops the start. It uses the Linux system random
 source for first-start credentials.
 
+For the website it also keeps the local voice services running (`voice.rs`):
+Kokoro, and the speech service when voice is enabled, each unless an external
+URL is set. A supervisor, the same executable in `--supervise-voice` mode,
+starts each again with the runtime's backoff (5 seconds, doubling up to 5
+minutes, from 5 seconds again after 10 minutes of running) and publishes their
+state in the runtime board's form as `REVERIE_VOICE_STATUS_FILE`, beside the
+runtime's board when there is one. It ends with the office. `--check-data` runs
+the office's read-only data check with the paths a start would use and writes
+nothing; a deployment runs it before it stops the office.
+
 The optional GPU supervisor manages the website, selected llama.cpp server,
 private model relay and display-only GPU publisher. The crate runs inside the
 container without invoking Nix, Docker, systemd or a host command. Docker owns
