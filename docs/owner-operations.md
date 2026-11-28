@@ -442,7 +442,7 @@ closes. Titles, room seats and owner-set lists play no part. It covers:
 | The employee's model | `PUT /api/company/employees/:id/model` (the model service types `/model` only at an idle, empty composer) |
 | `/compact`, or Escape on a menu or limit prompt | `POST /api/company/escalations/:id/input` with `key` `compact` or `escape` |
 | Rebuild the laptop | `POST /api/company/escalations/:id/rebuild`: the supervisor's own rebuild step, at its next pass |
-| Move the employee to another plan | `POST /api/company/escalations/:id/plan-choice`, then `POST /api/plans/moves/force` to that plan only |
+| Move the employee to another plan | `POST /api/company/escalations/:id/plan-choice`, then `POST /api/company/escalations/:id/plan-move` to that plan only |
 | Report back | `POST /api/company/escalations/:id/close` with `fixed` or `needs-owner` and a one-line reason |
 
 Nothing else is granted: no other employee, no credentials, no settings, no
@@ -469,20 +469,42 @@ a pane that cannot be read. The route answers within a minute with the
 outcome, or says that the rebuild is still asked for.
 
 The plan. The agent may choose the plan it judges best for the owner. It reads
-the plans the office has (signed in or not, status and usage, provider) and the
-employee's harness. When it does not know which plan is best, or what a plan
-costs or offers today, it looks the latest plans up on the providers' own
-pricing pages with its own web tools; the office makes no web request of its
-own for this. It chooses among plans the office already has signed in:
-`plan-choice` refuses any other with `ESCALATION_PLAN_NOT_SIGNED_IN`. When the
+the plans the office has as the plan fallback reads them (provider, signed in
+or not, both usage windows, how many employees are on each, whether it is
+billed per use or showed extra usage, and why the fallback's fixed rule would
+not move anyone there) and the employee's harness, in its brief and from
+`GET /api/company/escalations/:id`. The owner's `GET /api/plans/fallback` is not
+widened for this: it also lists every other employee, and the escalation read
+gives the agent the same plan data for its one employee. When it does not know
+which plan is best, or what a plan costs or offers today, it looks the latest
+plans up on the providers' own pricing pages with its own web tools; the office
+makes no web request of its own for this. It chooses among plans the office
+already has signed in, under the same money rules as the plan fallback:
+`plan-choice` refuses a plan that is not signed in
+(`ESCALATION_PLAN_NOT_SIGNED_IN`) and one billed per use or with extra (paid)
+usage seen in the last seven days (`ESCALATION_PLAN_SPENDS_MONEY`). When the
 best plan is one the office does not have, the agent names it as `better`
 with its label, the provider's `https` link and the reason. The owner is told
 once, in the office room, with that reason and the link (once per escalation,
 and once a day for the same plan), and the agent meanwhile moves the employee
-to the best signed-in plan. The forced move is admitted only to the plan
-recorded as the choice, through the plan-move service; every fence of the
-move, the paid-dispatch fences among them, is unchanged. The choice and its
-reasons are kept on the escalation.
+to the best signed-in plan.
+
+The move itself is `POST /api/company/escalations/:id/plan-move`, to the plan
+recorded as the choice only. It goes through the plan fallback's one entry for
+a plan move ([below](#an-employee-whose-own-plan-cannot-be-used)), with an executor built
+from the agent's own request, so it meets every check that entry makes: the
+employee in the office and between turns, no other move of theirs open, one
+move the office requested in flight across the office, and a target that is
+signed in, has room (below 80 % of its five-hour window and 90 % of its week)
+and is never billed per use. The agent may choose a different plan than the
+fixed rule would; it may not choose one those rules refuse. Every fence of the
+move service, the paid-dispatch fences among them, is unchanged. The grant
+admits the move only while the escalation's own request is being made and
+while that move is the plan fallback's move in flight, so a move forced by
+hand past the plan fallback is refused. While the move runs the escalation does
+not close as recovered or timed out, and the agent cannot report back; once
+the move has ended it closes as usual. The choice, its reasons and the move are
+kept on the escalation.
 
 Closing. An escalation closes when the employee has been healthy for ten
 minutes without a break (`recovered`), when the agent reports (`fixed` or
@@ -503,7 +525,7 @@ brief that an office restart interrupted is sent once after it.
 Every escalation, grant, use of the grant (at most once a minute per
 permission), action, choice and outcome is in the admin audit log as `office
 supervisor` (`supervisor_escalation_open`, `…_grant`, `…_grant_used`,
-`…_input_compact`, `…_rebuild`, `…_plan_choice`, `…_close`,
+`…_input_compact`, `…_rebuild`, `…_plan_choice`, `…_plan_move`, `…_close`,
 `…_grant_revoked`), with a console line `[escalation] …`, and
 `GET /api/company` shows it on the employee as `supervisor.escalation`: its
 state, trigger, agent, grant, plan choice, last steps and outcome. A closed one
