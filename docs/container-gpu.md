@@ -45,12 +45,36 @@ data volume. `REVERIE_LOCAL_MODEL_KEY_FILE` may select an existing private key
 when migrating an already configured local plan. Preserve that key and the
 existing model alias rather than changing employee or plan identities.
 
-The model loads at container startup. A private Unix socket and a supervised
-loopback HTTP relay retain the existing model transport without a host inference
-process. `REVERIE_LOCAL_MODEL_SOCKET` can retain an existing shared model socket
-location for isolated employee containers during migration. A failed inference,
-relay, telemetry, or website process settles its siblings and exits; Docker applies the declared
-restart policy. An explicit Docker stop remains stopped. Telemetry reads
+The model is not loaded at container startup. The runtime creates the API key
+and binds the configured model socket (`REVERIE_LOCAL_MODEL_SOCKET`, by default
+`runtime/model/default.sock` in the instance) itself, and starts llama.cpp only
+when it is needed. llama.cpp listens on a socket in the container's private
+runtime directory; the runtime relays each connection on the model socket to
+it. A connection that arrives while the server is stopped or loading waits
+until the server answers `GET /health`, for at most 3 minutes, and the runtime
+starts the server for it. The supervised loopback HTTP relay on port 8092 and
+the laptops' own relays use the model socket unchanged, so no laptop or helper
+image changes.
+
+The website receives `REVERIE_MODEL_CONTROL_SOCKET`, a socket in the same
+private directory (mode 0700, never mounted into a laptop; peers of another
+user are refused). It accepts one line, `start`, `stop` or `status`, and answers
+with one JSON line: `state` (`stopped`, `loading`, `ready`, `stopping`,
+`restarting`), `wanted`, `connections`, `waiting`, `restarts`, `nextStartAt`,
+`lastExit`, `since` and `accepted`. `stop` is refused (`accepted: false`) while
+any connection is open on the model socket; otherwise it stops the server with
+SIGTERM and, after 25 seconds, SIGKILL. The office decides when to send them;
+see [owner operations](owner-operations.md#the-office-model-server-loaded-on-demand).
+
+A server that exits on its own, fails to start, or does not answer its health
+check within 15 minutes is started again while the office wants it or a
+connection waits, after 5 seconds, doubling up to 5 minutes; a server that has
+answered for 10 minutes, or one the office stopped, starts again from 5 seconds.
+Its exit never ends the container. `REVERIE_LOCAL_MODEL_SOCKET` can retain an
+existing shared model socket location for isolated employee containers during
+migration. A failed relay, telemetry, or website process settles its siblings
+and exits; Docker applies the declared restart policy. An explicit Docker stop
+remains stopped. Telemetry reads
 the passed GPU directly and is consumed from a private container runtime file.
 It needs neither `/host-published` nor a host publisher.
 

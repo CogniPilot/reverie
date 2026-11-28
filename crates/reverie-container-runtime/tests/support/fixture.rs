@@ -5,6 +5,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 mod bootstrap;
+mod model;
 
 fn main() -> ExitCode {
     if std::env::var_os("REVERIE_BOOT_FIXTURE").is_some() {
@@ -36,12 +37,18 @@ fn main() -> ExitCode {
             std::env::var("REVERIE_GPU_STATUS_FILE").unwrap(),
         )
         .unwrap();
+        if let Some(control) = std::env::var_os("REVERIE_MODEL_CONTROL_SOCKET") {
+            fs::write(state.join("control-path"), control.into_encoded_bytes()).unwrap();
+        }
     }
     // A sibling may fail and trigger shutdown at any instruction. Publish the
     // complete observation only after its companion records are ready.
     let temporary = state.join(format!("{role}.pid.tmp"));
     fs::write(&temporary, std::process::id().to_string()).unwrap();
     fs::rename(temporary, state.join(format!("{role}.pid"))).unwrap();
+    if role == "model" {
+        return model::run(&args, &state);
+    }
     if std::env::var("REVERIE_FIXTURE_FAIL").is_ok_and(|fail| fail == role) {
         return ExitCode::from(42);
     }

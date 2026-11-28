@@ -1,6 +1,8 @@
 //! Docker-owned supervision for the website, local inference and GPU telemetry.
-//! The container never invokes Nix, Docker, systemctl or a host executable.
+//! The container never invokes Nix, Docker, systemctl or a host executable. The local model
+//! server is started on demand and its exit never ends the container (see `model`).
 mod config;
+mod model;
 mod tailscale;
 mod worker_gpu;
 
@@ -39,52 +41,11 @@ fn program(variable: &str) -> Result<OsString> {
     std::env::var_os(variable).ok_or_else(|| format!("{variable} is missing from the image").into())
 }
 
-fn inference(model: &Model) -> Result<Child> {
-    reverie_local_model::private_key(&model.key).map_err(|error| error.to_string())?;
-    DirBuilder::new().recursive(true).mode(0o700).create(
-        model
-            .socket
-            .parent()
-            .ok_or("model socket needs a parent directory")?,
-    )?;
-    reverie_local_model::prepare_socket(&model.socket).map_err(|error| error.to_string())?;
-    let mut server = Command::new(program("REVERIE_LLAMA_SERVER")?);
-    server
-        .arg("--model")
-        .arg(&model.weights)
-        .arg("--alias")
-        .arg(&model.alias)
-        .arg("--host")
-        .arg(&model.socket)
-        .arg("--port")
-        .arg(model.port.to_string())
-        .arg("--ctx-size")
-        .arg(model.context.to_string())
-        .args(["--parallel", "1", "--threads", "8", "--gpu-layers"])
-        .arg(&model.layers)
-        .args(["--flash-attn", "auto", "--cache-type-k"])
-        .arg(model.cache_type())
-        .arg("--cache-type-v")
-        .arg(model.cache_type())
-        .arg("--api-key-file")
-        .arg(&model.key)
-        .args(reverie_local_model::sampling_args(model.sampling_profile))
-        .kill_on_drop(true);
-    if let Some(projector) = &model.projector {
-        server
-            .arg("--mmproj")
-            .arg(projector)
-            .arg("--image-max-tokens")
-            .arg(model.image_max_tokens.to_string());
+async fn optional_exit(child: &mut Option<Child>) -> std::io::Result<ExitStatus> {
+    match child {
+        Some(child) => child.wait().await,
+        None => std::future::pending().await,
     }
-    if let Some(driver) = std::env::var_os("NVIDIA_CTK_LIBCUDA_DIR") {
-        let mut paths = vec![PathBuf::from(driver)];
-        if let Some(previous) = std::env::var_os("LD_LIBRARY_PATH") {
-            paths.extend(std::env::split_paths(&previous));
-        }
-        server.env("LD_LIBRARY_PATH", std::env::join_paths(paths)?);
-    }
-    Ok(server.spawn()?)
 }
 
 fn model_relay(model: &Model) -> Result<Child> {
@@ -94,13 +55,6 @@ fn model_relay(model: &Model) -> Result<Child> {
         .env("REVERIE_MODEL_PORT", model.port.to_string())
         .kill_on_drop(true)
         .spawn()?)
-}
-
-async fn optional_exit(child: &mut Option<Child>) -> std::io::Result<ExitStatus> {
-    match child {
-        Some(child) => child.wait().await,
-        None => std::future::pending().await,
-    }
 }
 
 async fn stop(child: &mut Child) {
@@ -132,32 +86,37 @@ async fn run() -> Result<i32> {
     let directory = RuntimeDirectory::new()?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    let mut server = model.as_ref().map(inference).transpose()?;
     let mut relay = model.as_ref().map(model_relay).transpose()?;
+    let server = model
+        .map(|model| model::start(model, &directory.0))
+        .transpose()?;
     let telemetry_file = directory.0.join("gpu.json");
     let mut telemetry = Command::new(program("REVERIE_GPU_PUBLISHER")?)
         .arg("--output")
         .arg(&telemetry_file)
         .kill_on_drop(true)
         .spawn()?;
-    let mut website = Command::new(web_program)
+    let mut website = Command::new(web_program);
+    website
         .args(arguments)
         .env("REVERIE_GPU_STATUS_FILE", &telemetry_file)
         .env("REVERIE_MODEL_RELAY_MANAGED", "1")
-        .kill_on_drop(true)
-        .spawn()?;
+        .kill_on_drop(true);
+    if let Some(server) = &server {
+        website.env("REVERIE_MODEL_CONTROL_SOCKET", server.control());
+    }
+    let mut website = website.spawn()?;
     let private_access = tailscale::start(&directory.0);
     let result = tokio::select! {
         result = website.wait() => result?.code().unwrap_or(1),
-        result = optional_exit(&mut server) => { eprintln!("local inference exited: {}", result?); 1 },
         result = optional_exit(&mut relay) => { eprintln!("local model relay exited: {}", result?); 1 },
         result = telemetry.wait() => { eprintln!("GPU telemetry exited: {}", result?); 1 },
         _ = terminate.recv() => 0,
         _ = interrupt.recv() => 0,
     };
     let stop_server = async {
-        if let Some(server) = &mut server {
-            stop(server).await;
+        if let Some(server) = server {
+            server.stop().await;
         }
     };
     let stop_relay = async {
