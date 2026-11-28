@@ -89,6 +89,23 @@ same provider that keep room with them (`apps/web/test/plan-forecast.test.ts`,
 [an employee whose plan reached its usage limit](../docs/owner-operations.md#an-employee-whose-plan-reached-its-usage-limit)
 and [ahead of a plan's limit](../docs/owner-operations.md#ahead-of-a-plans-limit).
 
+An agent parked on a provider start-up screen: once the day's two rebuilds are
+spent, the office rebuilds a parked laptop again three hours after its last
+rebuild instead of a day later (`apps/web/test/employee-supervisor-policy.test.ts`,
+`apps/web/test/employee-supervisor-signin.test.ts`); the proof that a pane is
+parked survives an office restart, which only attaches to running panes
+(`apps/web/test/session-first-run-screens.test.ts`,
+`apps/web/test/employee-supervisor.test.ts`); Claude's usage-limit menu is
+named with the reset it states, and the agent is not restarted before that
+reset while the plan fallback moves the employee to a plan with room
+(`apps/web/test/employee-supervisor-policy.test.ts`,
+`apps/web/test/session-first-run-screens.test.ts`); and an escalation that ran
+to its deadline with nothing changed is followed by another agent fifteen
+minutes later (the same agent after six hours), with one line in the office
+room and what the agent did on record (`apps/web/test/supervisor-escalation.test.ts`).
+Detail: [provider start-up screens](../docs/owner-operations.md#provider-start-up-screens)
+and [another agent is asked](../docs/owner-operations.md#when-the-fixed-rules-are-not-enough-another-agent-is-asked).
+
 A GPU that cannot be attached no longer keeps the office from starting once its
 next update has moved the GPU to the model container, and a local model that
 cannot be set up no longer ends the office container. Gaps remain where an
