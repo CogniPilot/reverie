@@ -15,6 +15,8 @@
  *    `/goal <line>` when no goal is set, replaces its own goal when the line changed, and types `/goal clear` when
  *    nothing is open any more. A goal the office did not set is left alone while it stands (assignment-goal-policy.ts).
  *    When both are due, the rules line goes first; the goal waits for the next idle moment, since each starts a turn.
+ *    Each goal set or replaced starts a loop of turns, so across the whole office at most one is typed per
+ *    GOAL_OFFICE_SPACING_MS: employees are looked at one after the other and their loops start one at a time.
  *
  * Everything is typed through the model service's one safe path (`typeIntoIdlePane`): only while the agent runs and
  * takes input, is not mid-turn, shows no start-up screen, dialog or menu, and its composer reads empty. Otherwise the
@@ -60,6 +62,11 @@ export const GOAL_MAX_TRIES = 3;
 export const GOAL_RETRY_BACKOFF_MS = 6 * 60 * 60_000;
 /** The least time between two goals the office sets for one employee: each starts a turn. */
 export const GOAL_MIN_INTERVAL_MS = 5 * 60_000;
+/**
+ * The least time between two goals the office sets or replaces across the whole office. Each starts a loop of turns, so
+ * agents start one at a time, never all at once after a start or a Board change.
+ */
+export const GOAL_OFFICE_SPACING_MS = 2 * 60_000;
 /** The least time between two rules reminders to one employee. */
 export const RULES_REMINDER_MIN_INTERVAL_MS = 30 * 60_000;
 
@@ -128,6 +135,8 @@ export class AssignmentGoalService {
   private readonly attempts = new Map<string, Attempt>();
   private readonly waits = new Map<string, string>();
   private readonly busy = new Set<string>();
+  /** When the office last typed a goal for anyone (GOAL_OFFICE_SPACING_MS). */
+  private officeGoalAt: number | undefined;
   private ticking = false;
   private firstTick: ReturnType<typeof setTimeout> | undefined;
   private interval: ReturnType<typeof setInterval> | undefined;
@@ -192,17 +201,17 @@ export class AssignmentGoalService {
     };
   }
 
-  /** One look at every employee; overlapping ticks are skipped. */
+  /**
+   * One look at every employee, one after the other, so a goal whose typing was refused gives its turn to the next
+   * employee in the same look (GOAL_OFFICE_SPACING_MS). Overlapping ticks are skipped.
+   */
   async tick(): Promise<void> {
     if (this.ticking) return;
     this.ticking = true;
     try {
       const employees = this.deps.employees().filter((e) => !e.onVacation && e.desiredRunning !== false);
-      await Promise.all(
-        employees.map((employee) =>
-          this.reconcile(employee).catch((error) => this.log(`${employee.name}: ${message(error)}`))
-        )
-      );
+      for (const employee of employees)
+        await this.reconcile(employee).catch((error) => this.log(`${employee.name}: ${message(error)}`));
     } finally {
       this.ticking = false;
     }
@@ -317,6 +326,23 @@ export class AssignmentGoalService {
     return true;
   }
 
+  /**
+   * Take the office's one goal turn: none while another employee's goal was typed less than GOAL_OFFICE_SPACING_MS ago.
+   * Returns how to give it back when nothing was typed after all, or undefined when it is taken.
+   */
+  private claimOfficeTurn(employee: ModelEmployee): (() => void) | undefined {
+    const last = this.officeGoalAt;
+    const now = this.now();
+    if (last !== undefined && now - last < GOAL_OFFICE_SPACING_MS) {
+      this.waits.set(employee.id, 'goals start one at a time: another goal was set less than two minutes ago');
+      return undefined;
+    }
+    this.officeGoalAt = now;
+    return () => {
+      if (this.officeGoalAt === now) this.officeGoalAt = last;
+    };
+  }
+
   private async setGoal(
     employee: ModelEmployee,
     session: GoalSession,
@@ -328,6 +354,9 @@ export class AssignmentGoalService {
     const command = `/goal ${goal.text}`;
     const replaces = shown !== undefined;
     if (!this.mayType(employee, command, true)) return;
+    // Claimed before the first await, so two employees looked at in the same tick cannot both take the turn.
+    const release = this.claimOfficeTurn(employee);
+    if (!release) return;
     // Recorded before anything is typed, so an office restart in between still knows the goal is the office's.
     // A replacement keeps the goal it replaces, which stays the one on screen until the new one shows there.
     const record: AssignmentGoalRecord = {
@@ -340,6 +369,7 @@ export class AssignmentGoalService {
     await this.deps.store.set(employee.id, record);
     if (!(await this.type(employee, session, command))) {
       // Nothing was typed: what the office owned before stands, and a goal typed by hand now is never taken for its own.
+      release();
       await (previous ? this.deps.store.set(employee.id, previous) : this.deps.store.delete(employee.id));
       return;
     }

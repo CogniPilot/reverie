@@ -1842,6 +1842,12 @@ Every 20 seconds the office compares that line with what it set before:
 - Its own goal showing and the line changed (an item was assigned, reassigned,
   closed or changed status): it types `/goal <new line>`, which replaces it. Not
   sooner than five minutes after the last goal it set for that employee.
+- Goals start one at a time across the whole office: the office looks at
+  employees one after the other and sets or replaces at most one goal every
+  2 minutes, so a start or a Board change never sets every agent's loop
+  turning at once. An employee whose turn has not come shows "goals start one
+  at a time" as what its goal waits for. A goal whose typing was refused gives
+  the turn to the next employee in the same look.
 - Its own goal showing and nothing open any more: it types `/goal clear`.
 - A goal it did not set: it leaves it alone while it stands, whoever set it and
   whatever its item. When that goal is gone (met, or cleared), the office's goal

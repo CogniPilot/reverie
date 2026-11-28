@@ -7,9 +7,11 @@ import { describe, expect, it } from 'vitest';
 import {
   AssignmentGoalService,
   GOAL_MIN_INTERVAL_MS,
+  GOAL_OFFICE_SPACING_MS,
   GOAL_RETRY_BACKOFF_MS,
   RULES_REMINDER_MIN_INTERVAL_MS,
   type AssignmentGoalAuditEntry,
+  type AssignmentGoalDeps,
   type GoalSession,
 } from '../src/assignment-goal-service.js';
 import { AssignmentGoalStore } from '../src/assignment-goal-store.js';
@@ -22,7 +24,7 @@ import { HOUR, NO_GOAL, goalCleared, issue, room, withGoal } from './fixtures/as
 import { DRAFT, IDLE, MENU, NOW, WORKING } from './fixtures/claude-model-frames.js';
 
 class FakeSession implements GoalSession {
-  readonly id = 'session-1';
+  constructor(readonly id = 'session-1') {}
   mode = 'claude';
   pid: number | null = 42;
   isWorking = false;
@@ -56,7 +58,13 @@ class FakeSession implements GoalSession {
 }
 
 function harness(
-  options: { settings?: { assignmentGoals?: boolean; rulesReminder?: boolean }; rooms?: ChatRoom[] } = {}
+  options: {
+    settings?: { assignmentGoals?: boolean; rulesReminder?: boolean };
+    rooms?: ChatRoom[];
+    // More employees beside Ada, each with a session of their own and one open item.
+    team?: readonly string[];
+    deps?: Partial<AssignmentGoalDeps>;
+  } = {}
 ) {
   let now = NOW;
   const session = new FakeSession();
@@ -71,10 +79,18 @@ function harness(
     desiredRunning: true,
   };
   const rooms = options.rooms ?? [room()];
+  const sessions = new Map([[session.id, session]]);
+  const team: ModelEmployee[] = [employee];
+  for (const id of options.team ?? []) {
+    const own = new FakeSession(`session-${id}`);
+    sessions.set(own.id, own);
+    team.push({ id, name: id, sessionId: own.id, onVacation: false, desiredRunning: true });
+    issues.push(issue(`i-${id}`, { owner: id }));
+  }
   const service = new AssignmentGoalService({
     store,
-    employees: () => [employee],
-    session: (id) => (id === session.id ? session : undefined),
+    employees: () => team,
+    session: (id) => sessions.get(id),
     issues: () => issues,
     rooms: () => rooms,
     settings: () => options.settings ?? {},
@@ -89,8 +105,9 @@ function harness(
       now += ms;
     },
     log: () => undefined,
+    ...options.deps,
   });
-  return { service, session, store, audits, issues, employee, advance: (ms: number) => (now += ms) };
+  return { service, session, sessions, store, audits, issues, employee, advance: (ms: number) => (now += ms) };
 }
 
 const typed = (session: FakeSession) => session.writes.map((write) => write.data);
@@ -359,5 +376,35 @@ describe('the rules reminder after a new context', () => {
     h.session.contextReset = { count: 1, at: NOW + 1, cause: 'new-conversation', conversationAt: NOW + 1 }; // a relaunched session object
     await h.service.tick();
     expect(h.session.writes).toHaveLength(2);
+  });
+});
+
+describe('goals across the office', () => {
+  it('starts one goal loop at a time, at least two minutes apart, never all at once', async () => {
+    const h = harness({ team: ['burt', 'cleo', 'dana'] });
+    const goalsTyped = () =>
+      [...h.sessions.values()].filter((session) => session.writes.some((write) => write.data.startsWith('/goal ')));
+    await h.service.tick();
+    expect(goalsTyped()).toHaveLength(1);
+    h.advance(20_000);
+    await h.service.tick();
+    expect(goalsTyped()).toHaveLength(1);
+    const waiting = ['ada', 'burt', 'cleo', 'dana'].map((id) => h.service.status(id).waiting ?? '');
+    expect(waiting.filter((why) => why.includes('one at a time'))).toHaveLength(3);
+    for (let n = 2; n <= 4; n++) {
+      h.advance(GOAL_OFFICE_SPACING_MS);
+      await h.service.tick();
+      expect(goalsTyped()).toHaveLength(n);
+    }
+  });
+
+  it('gives the turn back when the typing was refused, so the next employee need not wait', async () => {
+    const h = harness({ team: ['burt'] });
+    h.session.screen = DRAFT; // Ada's owner is typing: her goal waits
+    h.session.readScreen = () => NO_GOAL; // the read before the write saw an empty composer
+    h.session.writeViaMux = async () => false;
+    await h.service.tick();
+    await h.service.tick();
+    expect(h.sessions.get('session-burt')!.writes).toHaveLength(1);
   });
 });
