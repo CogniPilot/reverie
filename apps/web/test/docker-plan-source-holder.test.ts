@@ -14,7 +14,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) fs.rmSync(root, { recursive: true, force: true });
 });
 const sha = (s: string) => createHash('sha256').update(s).digest('hex');
-import { DockerPlanSourceHolder } from '../src/docker-plan-source-holder.js';
+import { DockerPlanSourceHolder, dockerPlanSourceReadRefusal } from '../src/docker-plan-source-holder.js';
 import { dockerPlanSourceFixture } from './helpers/docker-plan-source-fixture.js';
 import { dockerPlanJournalFixture } from './helpers/docker-plan-move-fixture.js';
 import { DockerPlanSourceReader, DOCKER_PLAN_INIT_PROGRAM } from '../src/docker-plan-source.js';
@@ -61,6 +61,7 @@ function fixture(imageEnvironment?: readonly string[]) {
   };
   const home = { source: src.row.destination!.home.source, user: '1000:100', dev: '11', ino: '12' };
   let privateReply: undefined | string;
+  let readFailure: undefined | string;
   let active = true,
     ticks = '5000',
     helper: Record<string, unknown> | undefined,
@@ -186,6 +187,7 @@ function fixture(imageEnvironment?: readonly string[]) {
         const values = args.slice(args.lastIndexOf('--') + 1),
           mode = values[0]!;
         reads.push(mode);
+        if (readFailure !== undefined) throw Error(readFailure);
         if (privateReply !== undefined) return privateReply;
         if (mode === 'home')
           return JSON.stringify({
@@ -385,6 +387,9 @@ function fixture(imageEnvironment?: readonly string[]) {
     privateReply: (text: string) => {
       privateReply = text;
     },
+    readFailure: (text: string) => {
+      readFailure = text;
+    },
     state: () => structuredClone(state),
     helper: () => helper!,
     config: () => config!,
@@ -513,7 +518,7 @@ describe('same-journal readonly source holder', () => {
     [''],
   ])('refuses malformed or duplicate selected image Env before any helper effect: %j', async (...entries) => {
     const f = fixture(entries);
-    await expect(f.holder.open(f.record, f.journal)).rejects.toThrow('HOLDER_UNCONFIRMED');
+    await expect(f.holder.open(f.record, f.journal)).rejects.toThrow('DOCKER_PLAN_SOURCE_HOLDER_IMAGE_CHANGED');
     expect(f.effects).toEqual([]);
     expect(f.state().sourceReader).toBeUndefined();
   });
@@ -595,7 +600,7 @@ describe('same-journal readonly source holder', () => {
       f.revoke();
     });
     await expect(f.holder.open(f.record, f.journal)).rejects.toMatchObject({
-      code: 'DOCKER_PLAN_SOURCE_HOLDER_UNCONFIRMED',
+      code: 'DOCKER_PLAN_SOURCE_HOLDER_UNEXPECTED',
     });
     expect(f.effects).toEqual([]);
   });
@@ -704,7 +709,7 @@ describe('same-journal readonly source holder', () => {
     } catch (value) {
       error = value;
     }
-    expect(error).toMatchObject({ code: 'DOCKER_PLAN_SOURCE_HOLDER_UNCONFIRMED' });
+    expect(error).toMatchObject({ code: 'DOCKER_PLAN_SOURCE_READ_MALFORMED' });
     expect(String(error)).not.toContain('PRIVATE_SDK_SECRET');
   });
 });
@@ -806,5 +811,44 @@ describe('readonly original source-holder inspection', () => {
     const effects = [...f.effects];
     await expect(f.freshHolder().inspect(f.record, f.journal)).rejects.toThrow('CURSOR_CHANGED');
     expect(f.effects).toEqual(effects);
+  });
+});
+
+describe('named source holder refusals', () => {
+  it('names the reason the read program printed for its own refusal', async () => {
+    const f = fixture();
+    await f.holder.open(f.record, f.journal);
+    // The Engine's message echoes the whole command, program text included, before the program's own stderr.
+    f.readFailure(
+      'Command failed: /bin/docker exec ' +
+        DOCKER_PLAN_SOURCE_READ_PROGRAM +
+        '\nSource metadata refused: root-identity\n'
+    );
+    await expect(f.holder.context(f.record, f.journal, selected)).rejects.toMatchObject({
+      code: 'DOCKER_PLAN_SOURCE_READ_ROOT_IDENTITY',
+    });
+  });
+  it('keeps an Engine failure without the program reason apart from a program refusal', async () => {
+    const f = fixture();
+    await f.holder.open(f.record, f.journal);
+    f.readFailure('Error response from daemon: container is not running\nSource metadata refused: NOT A REASON');
+    await expect(f.holder.context(f.record, f.journal, selected)).rejects.toMatchObject({
+      code: 'DOCKER_PLAN_SOURCE_HOLDER_ENGINE_FAILED',
+    });
+  });
+  it('takes only a fixed reason word and only from the last program line', () => {
+    expect(dockerPlanSourceReadRefusal(Error('Source metadata refused: custody'))).toBe(
+      'DOCKER_PLAN_SOURCE_READ_CUSTODY'
+    );
+    expect(
+      dockerPlanSourceReadRefusal(Error('Source metadata refused: fs-enoent\nSource metadata refused: changed'))
+    ).toBe('DOCKER_PLAN_SOURCE_READ_CHANGED');
+    expect(dockerPlanSourceReadRefusal(Error('Source metadata refused: {"secret":1}'))).toBeUndefined();
+    expect(dockerPlanSourceReadRefusal('Source metadata refused: custody')).toBeUndefined();
+  });
+  it('gives every refusal in the holder a code of its own', () => {
+    const text = fs.readFileSync(new URL('../src/docker-plan-source-holder.ts', import.meta.url), 'utf8');
+    expect(text).not.toMatch(/refuse\(\)/);
+    expect(text).not.toContain('DOCKER_PLAN_SOURCE_HOLDER_UNCONFIRMED');
   });
 });

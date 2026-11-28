@@ -35,8 +35,16 @@ type Scope = {
   externalSource?: string;
   candidate?: DockerPlanSourceCandidate;
 };
-function refuse(code = 'DOCKER_PLAN_SOURCE_HOLDER_UNCONFIRMED'): never {
+/** Every refusal names the check that failed, so a held move says what holds it. */
+function refuse(code: `DOCKER_PLAN_SOURCE_${string}`): never {
   throw new DockerEmployeeContinuationError(code);
+}
+/** The reason the fixed read program printed for its own refusal (`DOCKER_PLAN_SOURCE_READ_PROGRAM`), as a code.
+ * Only the fixed word on the program's own line is taken; nothing else of the Engine's reply is kept. */
+export function dockerPlanSourceReadRefusal(error: unknown): `DOCKER_PLAN_SOURCE_${string}` | undefined {
+  const text = error instanceof Error ? error.message : '',
+    reason = [...text.matchAll(/^Source metadata refused: ([a-z][a-z0-9-]{0,63})$/gm)].at(-1)?.[1];
+  return reason ? `DOCKER_PLAN_SOURCE_READ_${reason.toUpperCase().replaceAll('-', '_')}` : undefined;
 }
 function path(value: unknown): string {
   const p = z.string().min(1).max(4096).parse(value);
@@ -45,7 +53,7 @@ function path(value: unknown): string {
     posix.normalize(p) !== p ||
     [...p].some((c) => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127)
   )
-    refuse();
+    refuse('DOCKER_PLAN_SOURCE_HOLDER_PATH_INVALID');
   return p;
 }
 function terminal(raw: Record<string, unknown>): Record<string, unknown> {
@@ -58,7 +66,7 @@ function terminal(raw: Record<string, unknown>): Record<string, unknown> {
     state.Restarting !== false ||
     state.Dead !== false
   )
-    refuse();
+    refuse('DOCKER_PLAN_SOURCE_HOLDER_NOT_EXITED');
   return state;
 }
 export class DockerPlanSourceHolder {
@@ -96,7 +104,7 @@ export class DockerPlanSourceHolder {
       record.owner !== state.seed.source.record.owner ||
       state.sourceStop?.phase !== 'closed'
     )
-      refuse();
+      refuse('DOCKER_PLAN_SOURCE_HOLDER_JOURNAL_MISMATCH');
     return state;
   }
   async #native(args: readonly string[], current: () => void): Promise<string> {
@@ -105,16 +113,16 @@ export class DockerPlanSourceHolder {
       const text = await this.#run(args);
       current();
       return text;
-    } catch {
+    } catch (error) {
       current();
-      refuse();
+      refuse(dockerPlanSourceReadRefusal(error) ?? 'DOCKER_PLAN_SOURCE_HOLDER_ENGINE_FAILED');
     }
   }
   async #capture(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal): Promise<DockerCredentialHome> {
     const state = this.#state(record, journal),
       current = () => journal.current(),
       seed = state.seed;
-    if (state.sourceStop?.phase !== 'closed') refuse();
+    if (state.sourceStop?.phase !== 'closed') refuse('DOCKER_PLAN_SOURCE_HOLDER_SOURCE_NOT_CLOSED');
     const proof = await DockerPlanSourceReader.prototype.capture.call(
       this.#source,
       seed.source.record,
@@ -154,7 +162,8 @@ export class DockerPlanSourceHolder {
       )
       .length(1)
       .parse(JSON.parse(await this.#native(['image', 'inspect', state.seed.target.workerImage.imageId], current)))[0]!;
-    if (image.Config.Volumes && Object.keys(image.Config.Volumes).length) refuse();
+    if (image.Config.Volumes && Object.keys(image.Config.Volumes).length)
+      refuse('DOCKER_PLAN_SOURCE_HOLDER_IMAGE_VOLUMES');
     const env = image.Config.Env ?? [],
       keys = env.map((v) => (v.includes('=') ? v.slice(0, v.indexOf('=')) : v));
     if (
@@ -162,7 +171,7 @@ export class DockerPlanSourceHolder {
       new Set(keys).size !== keys.length ||
       image.Config.Labels?.['org.reverie.worker-client.manifest'] !== state.seed.target.workerImage.clientManifestDigest
     )
-      refuse();
+      refuse('DOCKER_PLAN_SOURCE_HOLDER_IMAGE_CHANGED');
     // Docker's bare-key encoding unsets EVERY inherited key. KEY= is not an
     // unset: glibc enables diagnostics such as LD_TRACE_LOADED_OBJECTS even
     // with an empty value, so Node may never execute the fixed holder program.
@@ -194,7 +203,8 @@ export class DockerPlanSourceHolder {
   ): Promise<string> {
     DockerPlanAccountSnapshot.prototype.selected.call(candidate.snapshot, candidate.account);
     const root = DockerPlanAccountSnapshot.prototype.rootIdentity.call(candidate.snapshot);
-    if (root.uid !== Number((await this.#home(state.seed.source.record, current)).user.split(':')[0])) refuse();
+    if (root.uid !== Number((await this.#home(state.seed.source.record, current)).user.split(':')[0]))
+      refuse('DOCKER_PLAN_SOURCE_ACCOUNT_OWNER_CHANGED');
     const raw = z
       .array(
         z.object({
@@ -218,7 +228,8 @@ export class DockerPlanSourceHolder {
         (target === m.Destination || target.startsWith(m.Destination + '/'))
     ).sort((a, b) => b.Destination.length - a.Destination.length);
     const mount = mounts[0];
-    if (!mount || (mounts[1] && mounts[1].Destination === mount.Destination)) refuse();
+    if (!mount || (mounts[1] && mounts[1].Destination === mount.Destination))
+      refuse('DOCKER_PLAN_SOURCE_ACCOUNT_MOUNT_UNCONFIRMED');
     const source = path(path(mount.Source) + target.slice(mount.Destination.length));
     DockerPlanAccountSnapshot.prototype.require.call(candidate.snapshot);
     current();
@@ -296,12 +307,12 @@ export class DockerPlanSourceHolder {
       host = z.record(z.string(), z.unknown()).parse(raw.HostConfig),
       expected = scope.config.HostConfig as Record<string, unknown>;
     for (const key of ['WorkingDir', 'Healthcheck', 'Labels', 'AttachStdin', 'AttachStdout', 'AttachStderr'])
-      if (!isDeepStrictEqual(config[key], scope.config[key])) refuse();
+      if (!isDeepStrictEqual(config[key], scope.config[key])) refuse('DOCKER_PLAN_SOURCE_HOLDER_CONFIGURATION_CHANGED');
     for (const key of ['PidMode', 'IpcMode', 'UTSMode', 'UsernsMode', 'AutoRemove', 'LogConfig'])
-      if (!isDeepStrictEqual(host[key], expected[key])) refuse();
+      if (!isDeepStrictEqual(host[key], expected[key])) refuse('DOCKER_PLAN_SOURCE_HOLDER_CONFIGURATION_CHANGED');
     const mounts = z.array(z.record(z.string(), z.unknown())).parse(host.Mounts);
     if (!isDeepStrictEqual(mounts, expected.Mounts) || (config.Volumes && Object.keys(config.Volumes as object).length))
-      refuse();
+      refuse('DOCKER_PLAN_SOURCE_HOLDER_CONFIGURATION_CHANGED');
     return raw;
   }
   async #init(id: string, current: () => void): Promise<string> {
@@ -318,7 +329,7 @@ export class DockerPlanSourceHolder {
       ],
       current
     );
-    if (Buffer.byteLength(result) > 4096) refuse();
+    if (Buffer.byteLength(result) > 4096) refuse('DOCKER_PLAN_SOURCE_HOLDER_INIT_UNCONFIRMED');
     return initSchema.parse(JSON.parse(result)).startTicks;
   }
   async #running(id: string, scope: Scope, current: () => void): Promise<{ pid: number; startTicks: string }> {
@@ -333,11 +344,12 @@ export class DockerPlanSourceHolder {
       a.Restarting !== false ||
       a.Dead !== false
     )
-      refuse();
+      refuse('DOCKER_PLAN_SOURCE_HOLDER_NOT_RUNNING');
     const ticks = await this.#init(id, current),
       last = await this.#fixed(id, scope, current),
       b = last.State;
-    if (!isDeepStrictEqual(a, b) || ticks !== (await this.#init(id, current))) refuse();
+    if (!isDeepStrictEqual(a, b) || ticks !== (await this.#init(id, current)))
+      refuse('DOCKER_PLAN_SOURCE_HOLDER_RESTARTED');
     return { pid: Number(a.Pid), startTicks: ticks };
   }
   async #publish(journal: PlanMoveDockerJournal, reader: unknown, previous: unknown): Promise<void> {
@@ -354,7 +366,7 @@ export class DockerPlanSourceHolder {
     return work()
       .catch((error) => {
         if (error instanceof DockerEmployeeContinuationError) throw error;
-        return refuse();
+        return refuse('DOCKER_PLAN_SOURCE_HOLDER_UNEXPECTED');
       })
       .finally(() => {
         this.#flights.delete(record.id);
@@ -427,7 +439,7 @@ export class DockerPlanSourceHolder {
       cursor.imageId !== state.seed.target.workerImage.imageId ||
       cursor.configurationDigest !== digest(scope.config)
     )
-      refuse();
+      refuse('DOCKER_PLAN_SOURCE_HOLDER_CURSOR_MISMATCH');
     let id: string;
     if ('containerId' in cursor) id = hash.parse(cursor.containerId);
     else {
@@ -450,9 +462,10 @@ export class DockerPlanSourceHolder {
     const first = await this.#fixed(id, scope, current);
     const observed = z.record(z.string(), z.unknown()).parse(first.State);
     if (observed.Running === true) {
-      if (cursor.phase === 'closed' || cursor.phase === 'close-issued') refuse();
+      if (cursor.phase === 'closed' || cursor.phase === 'close-issued')
+        refuse('DOCKER_PLAN_SOURCE_HOLDER_CURSOR_MISMATCH');
       const init = await this.#running(id, scope, current);
-      if ('init' in cursor && !isDeepStrictEqual(init, cursor.init)) refuse();
+      if ('init' in cursor && !isDeepStrictEqual(init, cursor.init)) refuse('DOCKER_PLAN_SOURCE_HOLDER_RESTARTED');
     } else if (observed.Status === 'created') {
       if (
         !['create-issued', 'created'].includes(cursor.phase) ||
@@ -462,21 +475,22 @@ export class DockerPlanSourceHolder {
         observed.Restarting !== false ||
         observed.Dead !== false
       )
-        refuse();
+        refuse('DOCKER_PLAN_SOURCE_HOLDER_CURSOR_MISMATCH');
       const last = await this.#fixed(id, scope, current);
-      if (!isDeepStrictEqual(observed, last.State)) refuse();
+      if (!isDeepStrictEqual(observed, last.State)) refuse('DOCKER_PLAN_SOURCE_HOLDER_STATE_CHANGED');
     } else {
-      if (cursor.phase !== 'closed' && cursor.phase !== 'close-issued') refuse();
+      if (cursor.phase !== 'closed' && cursor.phase !== 'close-issued')
+        refuse('DOCKER_PLAN_SOURCE_HOLDER_CURSOR_MISMATCH');
       const before = terminal(first),
         after = terminal(await this.#fixed(id, scope, current));
       if (
         !isDeepStrictEqual(before, after) ||
         (cursor.phase === 'closed' && digest(after) !== cursor.terminalStateDigest)
       )
-        refuse();
+        refuse('DOCKER_PLAN_SOURCE_HOLDER_STATE_CHANGED');
     }
     const home = await this.#capture(record, journal);
-    if (!isDeepStrictEqual(home, scope.home)) refuse();
+    if (!isDeepStrictEqual(home, scope.home)) refuse('DOCKER_PLAN_SOURCE_HOME_CHANGED');
     if (candidate) DockerPlanAccountSnapshot.prototype.require.call(candidate.snapshot);
     current();
   }
@@ -509,8 +523,8 @@ export class DockerPlanSourceHolder {
       cursor.imageId !== seed.target.workerImage.imageId ||
       cursor.configurationDigest !== digest(scope.config)
     )
-      refuse();
-    if (!cursor) refuse();
+      refuse('DOCKER_PLAN_SOURCE_HOLDER_CURSOR_MISMATCH');
+    if (!cursor) refuse('DOCKER_PLAN_SOURCE_HOLDER_CURSOR_MISSING');
     if (cursor.phase === 'create-issued') {
       // Unknown CREATE is observed by the original exact name, never sent again.
       const ids = z
@@ -527,7 +541,7 @@ export class DockerPlanSourceHolder {
             .split(/\s+/)
             .filter(Boolean)
         );
-      if (ids.length !== 1) refuse();
+      if (ids.length !== 1) refuse('DOCKER_PLAN_SOURCE_HOLDER_CREATE_UNCONFIRMED');
       await this.#fixed(ids[0]!, scope, current);
       await this.#publish(journal, { ...cursor, phase: 'created', containerId: ids[0] }, cursor);
       cursor = journal.read().sourceReader!;
@@ -548,15 +562,16 @@ export class DockerPlanSourceHolder {
           state.Restarting !== false ||
           state.Dead !== false
         )
-          refuse();
+          refuse('DOCKER_PLAN_SOURCE_HOLDER_STATE_CHANGED');
         await this.#publish(journal, { ...cursor, phase: 'start-issued' }, cursor);
         cursor = journal.read().sourceReader!;
         await this.#native(['container', 'start', cursor.containerId!], current);
       }
     }
-    if (!('containerId' in cursor) || !cursor.containerId) refuse();
+    if (!('containerId' in cursor) || !cursor.containerId) refuse('DOCKER_PLAN_SOURCE_HOLDER_CURSOR_MISSING');
     const init = await this.#running(cursor.containerId, scope, current);
-    if (cursor.phase === 'running' && !isDeepStrictEqual(init, cursor.init)) refuse();
+    if (cursor.phase === 'running' && !isDeepStrictEqual(init, cursor.init))
+      refuse('DOCKER_PLAN_SOURCE_HOLDER_RESTARTED');
     if (cursor.phase !== 'running') await this.#publish(journal, { ...cursor, phase: 'running', init }, cursor);
     this.#scopes.set(record.id, scope);
     const value = await this.#read(record, journal, 'home', seed.target.provider, 'legacy', '', '', '', '', '', '', '');
@@ -580,11 +595,12 @@ export class DockerPlanSourceHolder {
     const state = this.#state(record, journal),
       cursor = state.sourceReader,
       scope = this.#scopes.get(record.id);
-    if (!scope || cursor?.phase !== 'running' || digest(scope.config) !== cursor.configurationDigest) refuse();
+    if (!scope || cursor?.phase !== 'running' || digest(scope.config) !== cursor.configurationDigest)
+      refuse('DOCKER_PLAN_SOURCE_HOLDER_NOT_OPEN');
     const home = await this.#capture(record, journal);
-    if (!isDeepStrictEqual(home, scope.home)) refuse();
+    if (!isDeepStrictEqual(home, scope.home)) refuse('DOCKER_PLAN_SOURCE_HOME_CHANGED');
     const init = await this.#running(cursor.containerId, scope, () => journal.current());
-    if (!isDeepStrictEqual(init, cursor.init)) refuse();
+    if (!isDeepStrictEqual(init, cursor.init)) refuse('DOCKER_PLAN_SOURCE_HOLDER_RESTARTED');
     if (scope.candidate) DockerPlanAccountSnapshot.prototype.require.call(scope.candidate.snapshot);
     return { scope, id: cursor.containerId };
   }
@@ -632,12 +648,12 @@ export class DockerPlanSourceHolder {
       ],
       () => journal.current()
     );
-    if (Buffer.byteLength(text) > 512 * 1024) refuse();
+    if (Buffer.byteLength(text) > 512 * 1024) refuse('DOCKER_PLAN_SOURCE_READ_TOO_LARGE');
     await this.#active(record, journal);
     try {
       return JSON.parse(text);
     } catch {
-      return refuse();
+      return refuse('DOCKER_PLAN_SOURCE_READ_MALFORMED');
     }
   }
   #generation(row: V3, initial: DockerPlanInitialReceipt): void {
@@ -649,7 +665,7 @@ export class DockerPlanSourceHolder {
       task.imageId !== row.workerImage.imageId ||
       task.resultDigest !== digest(receipt)
     )
-      refuse();
+      refuse('DOCKER_PLAN_SOURCE_GENERATION_MISMATCH');
     if (
       !row.destination ||
       receipt.operationId !== row.request.operationId ||
@@ -660,7 +676,7 @@ export class DockerPlanSourceHolder {
       receipt.provider !== row.planReplacement.account.provider ||
       receipt.contextInputDigest !== row.planReplacement.account.contextDigest
     )
-      refuse();
+      refuse('DOCKER_PLAN_SOURCE_GENERATION_MISMATCH');
   }
   async #context(
     record: Readonly<PlanMoveRecord>,
@@ -668,7 +684,7 @@ export class DockerPlanSourceHolder {
     selector: DockerPlanSourceContextSelection
   ): Promise<Readonly<{ context: DockerPlanSourceContext; contextSource?: string }>> {
     const scope = this.#scopes.get(record.id);
-    if (!scope) refuse();
+    if (!scope) refuse('DOCKER_PLAN_SOURCE_HOLDER_NOT_OPEN');
     let provider: 'anthropic' | 'openai',
       operation = '',
       projection = '',
@@ -677,7 +693,8 @@ export class DockerPlanSourceHolder {
       configDev = '',
       configIno = '';
     if (selector.kind === 'generation') {
-      if (digest(selector.row) !== digest(journal.read().seed.source.record)) refuse();
+      if (digest(selector.row) !== digest(journal.read().seed.source.record))
+        refuse('DOCKER_PLAN_SOURCE_GENERATION_MISMATCH');
       this.#generation(selector.row, selector.initial);
       provider = selector.row.planReplacement.account.provider;
       operation = selector.row.request.operationId;
@@ -687,7 +704,8 @@ export class DockerPlanSourceHolder {
       configDev = selector.initial.configDev;
       configIno = selector.initial.configIno;
     } else provider = selector.provider;
-    if (selector.kind === 'account' && (!scope.candidate || scope.candidate.account.provider !== provider)) refuse();
+    if (selector.kind === 'account' && (!scope.candidate || scope.candidate.account.provider !== provider))
+      refuse('DOCKER_PLAN_SOURCE_ACCOUNT_UNCONFIRMED');
     const root =
       selector.kind === 'account'
         ? DockerPlanAccountSnapshot.prototype.rootIdentity.call(scope.candidate!.snapshot)
@@ -717,12 +735,12 @@ export class DockerPlanSourceHolder {
         )
       );
     const context = dockerPlanContextForProvider(result.context, provider);
-    if (context.conversation?.nativeId !== selector.nativeId) refuse();
+    if (context.conversation?.nativeId !== selector.nativeId) refuse('DOCKER_PLAN_SOURCE_CONVERSATION_CHANGED');
     if (
       selector.kind === 'account' &&
       (context.source.kind !== 'intake' || context.source.dev !== root!.dev || context.source.ino !== root!.ino)
     )
-      refuse();
+      refuse('DOCKER_PLAN_SOURCE_ACCOUNT_CHANGED');
     return Object.freeze({ context, ...(selector.kind === 'account' ? { contextSource: scope.externalSource! } : {}) });
   }
   async #auth(
@@ -740,7 +758,7 @@ export class DockerPlanSourceHolder {
       row.owner !== record.owner ||
       row.destination?.home.source !== scope.home.source
     )
-      refuse();
+      refuse('DOCKER_PLAN_SOURCE_AUTH_LINEAGE_MISMATCH');
     if (
       source.kind !== 'retained-generation' ||
       row.planReplacement.moveId !== source.moveId ||
@@ -750,9 +768,10 @@ export class DockerPlanSourceHolder {
       row.planReplacement.account.id !== seed.target.accountId ||
       row.planReplacement.account.provider !== seed.target.provider
     )
-      refuse();
+      refuse('DOCKER_PLAN_SOURCE_AUTH_LINEAGE_MISMATCH');
     this.#generation(row, selection.initial);
-    if (selection.initial.homeDev !== scope.home.dev || selection.initial.homeIno !== scope.home.ino) refuse();
+    if (selection.initial.homeDev !== scope.home.dev || selection.initial.homeIno !== scope.home.ino)
+      refuse('DOCKER_PLAN_SOURCE_HOME_CHANGED');
     const result = z
       .object({
         version: z.literal(1),
@@ -789,7 +808,7 @@ export class DockerPlanSourceHolder {
       result.installedAuthDigest !== selection.initial.installedAuthDigest ||
       digestText(result.auth) !== result.observedAuthDigest
     )
-      refuse();
+      refuse('DOCKER_PLAN_SOURCE_AUTH_CHANGED');
     return Object.freeze({
       auth: result.auth,
       installedAuthDigest: result.installedAuthDigest,
@@ -807,15 +826,17 @@ export class DockerPlanSourceHolder {
       !('containerId' in cursor) ||
       !cursor.containerId
     )
-      refuse();
+      refuse('DOCKER_PLAN_SOURCE_HOLDER_NOT_OPEN');
     const current = () => journal.current();
     if (cursor.phase === 'closed') {
       const a = terminal(await this.#fixed(cursor.containerId, scope, current)),
         b = terminal(await this.#fixed(cursor.containerId, scope, current));
-      if (!isDeepStrictEqual(a, b) || digest(b) !== cursor.terminalStateDigest) refuse();
+      if (!isDeepStrictEqual(a, b) || digest(b) !== cursor.terminalStateDigest)
+        refuse('DOCKER_PLAN_SOURCE_HOLDER_STATE_CHANGED');
       return;
     }
-    if (cursor.phase !== 'running' && cursor.phase !== 'close-issued') refuse();
+    if (cursor.phase !== 'running' && cursor.phase !== 'close-issued')
+      refuse('DOCKER_PLAN_SOURCE_HOLDER_CURSOR_MISMATCH');
     if (cursor.phase === 'running') {
       await this.#active(record, journal);
       await this.#publish(journal, { ...cursor, phase: 'close-issued' }, cursor);
@@ -823,7 +844,7 @@ export class DockerPlanSourceHolder {
     }
     const a = terminal(await this.#fixed(cursor.containerId, scope, current)),
       b = terminal(await this.#fixed(cursor.containerId, scope, current));
-    if (!isDeepStrictEqual(a, b)) refuse();
+    if (!isDeepStrictEqual(a, b)) refuse('DOCKER_PLAN_SOURCE_HOLDER_STATE_CHANGED');
     await this.#publish(
       journal,
       { ...journal.read().sourceReader, phase: 'closed', terminalStateDigest: digest(b) },
