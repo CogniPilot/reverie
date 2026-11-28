@@ -522,3 +522,98 @@ fn added_worker_bridge(console_id: &str) -> (Value, Value) {
         "NetworkSettings":{"Networks":{name:{"NetworkID":id}}}});
     (network, worker)
 }
+
+#[test]
+fn ready_claim_carries_the_bridge_of_a_hire_in_progress_whose_only_member_is_the_console() {
+    namespace(
+        "ready_claim_carries_the_bridge_of_a_hire_in_progress_whose_only_member_is_the_console",
+        || {
+            let fixture = Fixture::new();
+            let console_id = "b".repeat(64);
+            fixture.operation.record(
+                "ready",
+                &json!({"mode":"hybrid-rust-front","brokerChanged":false,"containerId":console_id}),
+            ).unwrap();
+            let mut website = fixture.service.engine.container(&console_id).unwrap();
+            website["Name"] = json!("/fixture");
+            let network = hire_bridge(
+                &console_id,
+                "reverie-boxed-api-12345678111141118111111111111111",
+            );
+            let network_name = network["Name"].as_str().unwrap().to_owned();
+            let network_id = network["Id"].as_str().unwrap().to_owned();
+            let network_path = format!("/networks/{network_id}");
+            website["NetworkSettings"]["Networks"][&network_name] =
+                json!({"NetworkID":network_id,"Aliases":["fixture"]});
+            fixture.port.set(network_path.clone(), network.clone());
+            let engine = &fixture.service.engine;
+            let current = crate::networks::Topology::capture(&website, engine).unwrap();
+            let claim = || {
+                fixture
+                    .operation
+                    .claim_terminal(&website, Some(&current), engine)
+            };
+            assert_eq!(claim().unwrap(), "HYBRID_READY");
+            assert_eq!(
+                current.request().unwrap()["EndpointsConfig"][&network_name]["NetworkID"],
+                network_id
+            );
+            // Only the bridge and the console are read: there is no laptop yet.
+            assert!(
+                fixture
+                    .port
+                    .calls()
+                    .iter()
+                    .all(|call| call.starts_with("GET ") && !call.contains(&"d".repeat(64)))
+            );
+
+            let mut labelled = network.clone();
+            labelled["Labels"]["other"] = json!("x");
+            fixture.port.set(network_path.clone(), labelled);
+            assert_eq!(claim().unwrap_err().code(), "DEPLOYMENT_NETWORK_CHANGED");
+
+            let mut foreign = network.clone();
+            foreign["Containers"] = json!({"e".repeat(64):{"Name":"fixture"}});
+            fixture.port.set(network_path, foreign);
+            assert_eq!(claim().unwrap_err().code(), "DEPLOYMENT_NETWORK_CHANGED");
+            fixture.close();
+        },
+    );
+}
+
+#[test]
+fn ready_claim_refuses_a_console_only_bridge_that_is_not_the_first_laptop_form() {
+    namespace(
+        "ready_claim_refuses_a_console_only_bridge_that_is_not_the_first_laptop_form",
+        || {
+            let fixture = Fixture::new();
+            let console_id = "b".repeat(64);
+            fixture.operation.record(
+                "ready",
+                &json!({"mode":"hybrid-rust-front","brokerChanged":false,"containerId":console_id}),
+            ).unwrap();
+            let mut website = fixture.service.engine.container(&console_id).unwrap();
+            website["Name"] = json!("/fixture");
+            // A bootstrap or move bridge always has its laptop: alone, it is not a hire in progress.
+            let network = hire_bridge(&console_id, "reverie-boxed-api-12345678-bootstrap");
+            let network_id = network["Id"].as_str().unwrap().to_owned();
+            website["NetworkSettings"]["Networks"]["reverie-boxed-api-12345678-bootstrap"] =
+                json!({"NetworkID":network_id,"Aliases":["fixture"]});
+            fixture.port.set(format!("/networks/{network_id}"), network);
+            let engine = &fixture.service.engine;
+            let current = crate::networks::Topology::capture(&website, engine).unwrap();
+            let result = fixture
+                .operation
+                .claim_terminal(&website, Some(&current), engine);
+            assert_eq!(result.unwrap_err().code(), "DEPLOYMENT_NETWORK_CHANGED");
+            fixture.close();
+        },
+    );
+}
+
+fn hire_bridge(console_id: &str, name: &str) -> Value {
+    json!({"Id":"3".repeat(64),"Name":name,"Driver":"bridge","Scope":"local",
+        "Ingress":false,"ConfigOnly":false,
+        "Labels":{"reverie.boxed.employee":"12345678-1111-4111-8111-111111111111"},
+        "Containers":{console_id:{"Name":"fixture"}}})
+}
