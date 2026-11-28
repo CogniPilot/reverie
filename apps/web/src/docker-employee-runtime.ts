@@ -78,6 +78,7 @@ import { DockerFirstLaptop } from './docker-first-laptop.js';
 import { DockerFirstLaptopJournal } from './docker-first-laptop-journal.js';
 import { readLegacyDockerPolicyProposal, parseBoxedConfigurationJson } from './docker-employee-policy-import.js';
 import { describeUnknownKey, parseKeepingUnknownKeys } from './unknown-keys.js';
+import { OfficeWorkerClient, registerWorkerClientRoutes } from './worker-client-office.js';
 import {
   registerDockerEmployeeContinuationRoutes,
   type DockerContinuationRouteAuthentication,
@@ -314,6 +315,8 @@ export class DockerEmployeeRuntime {
   /** Timer firings to skip after a pass that changed nothing. */
   #quietSkips = 0;
   #viewerRetries = new WeakMap<DockerExistingViewRestoration, { delay: number; due: number }>();
+  /** The office's own worker client, which the laptops' `reverie` follows (worker-client-office.ts). */
+  #workerClient?: OfficeWorkerClient;
 
   get restorationReports(): readonly DockerExistingViewRestoration[] {
     const attached = this.#attached;
@@ -344,6 +347,17 @@ export class DockerEmployeeRuntime {
   }
   current(): boolean {
     return this.selected.current() && this.#key.current();
+  }
+  /** The digest of the client capsule the office's own image carries and its new laptops are built with. */
+  clientManifestDigest(): string {
+    return this.selected.value.clientManifestDigest;
+  }
+  /** The office's own worker client, while this runtime is current. */
+  #officeClient(): OfficeWorkerClient | undefined {
+    if (!this.current()) return undefined;
+    const digest = this.clientManifestDigest();
+    if (this.#workerClient?.manifestDigest !== digest) this.#workerClient = new OfficeWorkerClient(digest);
+    return this.#workerClient;
   }
   /**
    * For the office's own restart (office-self-restart.ts), which is what settles a runtime that is no longer
@@ -878,6 +892,7 @@ export class DockerEmployeeRuntime {
     const requireCurrent = () => {
       if (!this.current()) throw new DockerOwnerStopDiagnosticError('DOCKER_OWNER_STOP_RUNTIME_CHANGED');
     };
+    registerWorkerClientRoutes(app, () => this.#officeClient(), dockerWorkerIdentityOf);
     registerDockerResourceRevisionRoutes(app, a.resourceRevisions,
       guardDockerRuntimeOrigin({ ...auth, worker: dockerWorkerIdentityOf }, requireCurrent));
     registerDockerPoolCpuCeilingRoutes(

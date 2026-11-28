@@ -181,6 +181,9 @@ const AGENT_ROUTES = new Set([
   'POST /api/company/escalations/:id/plan-choice',
   'POST /api/company/escalations/:id/plan-move',
   'POST /api/company/escalations/:id/close',
+  // The office's own reverie client, which a laptop's client follows; the handlers answer a laptop's agent only.
+  'GET /api/worker-client',
+  'GET /api/worker-client/bundle',
   'GET /api/agent/memory-brief', // the calling agent's own session-start brief; the handler resolves the exact session
   'POST /api/agent/memory-scope', // fixed configured IDs; actual current employee and owner grant checked by handler
   ...BOARD_WRITE_ROUTES,
