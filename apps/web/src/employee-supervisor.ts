@@ -532,6 +532,8 @@ export class EmployeeSupervisor {
   readonly #runningSeen = new Map<string, number>();
   /** Employees a plan move or another operation of the office's own holds, at their last look. In memory. */
   readonly #operating = new Set<string>();
+  /** Rebuilds an escalation agent asked for, taken at the start of the next pass (`requestRebuild`). In memory. */
+  readonly #rebuildRequests = new Map<string, (result: SupervisorActionResult) => void>();
   readonly #startedAt: number;
   #flight?: Promise<void>;
   #closed = false;
@@ -567,6 +569,9 @@ export class EmployeeSupervisor {
   /** Stop deciding. Actions already running finish under their own guards, which now refuse. */
   close(): void {
     this.#closed = true;
+    for (const resolve of this.#rebuildRequests.values())
+      resolve({ outcome: 'busy', detail: 'the office supervisor has stopped' });
+    this.#rebuildRequests.clear();
   }
 
   /**
@@ -594,6 +599,98 @@ export class EmployeeSupervisor {
     if (!id || !step) return undefined;
     const name = this.ports.employees().find((row) => row.id === id)?.name ?? id;
     return `a step of the office supervisor for ${name} that is running (${step.action})`;
+  }
+
+  /**
+   * A rebuild of one employee's laptop that an escalation agent asked for (supervisor-escalation.ts). It is the
+   * ladder's own step, taken at the start of the next pass instead of when the ladder would take it, and under every
+   * bound the ladder keeps: one step per employee at a time, the attempt saved before its effect, the daily limit
+   * per laptop, the office-wide limit of one rebuild an hour of a laptop an agent may run in, the owner's switch
+   * for repairs, and the step's own proofs. It is asked to prove only `agent-between-turns`: the laptop is rebuilt
+   * when nothing runs in it, or when the office terminal shows its agent idle and silent for two minutes, read
+   * again by the step itself immediately before the stop. A turn in progress, or a pane the office does not read,
+   * refuses. Resolves with how the step ended, or `busy` when it did not run.
+   */
+  requestRebuild(employeeId: string): Promise<SupervisorActionResult> {
+    if (this.#closed) return Promise.resolve({ outcome: 'busy', detail: 'the office supervisor has stopped' });
+    this.#rebuildRequests.get(employeeId)?.({
+      outcome: 'busy',
+      detail: 'a later request for this rebuild replaced it',
+    });
+    return new Promise((resolve) => this.#rebuildRequests.set(employeeId, resolve));
+  }
+
+  /** Take the rebuilds escalation agents asked for since the last pass, one seat each. Returns the seats used. */
+  async #takeRequestedRebuilds(seats: number): Promise<number> {
+    let used = 0;
+    for (const [id, resolve] of [...this.#rebuildRequests]) {
+      this.#rebuildRequests.delete(id);
+      const employee = this.ports.employees().find((row) => row.id === id);
+      const refused =
+        used >= seats
+          ? { outcome: 'busy' as const, detail: 'the office took as many steps as it takes in one pass; ask again' }
+          : this.#requestedRebuildRefusal(employee, this.ports.now());
+      if (refused || !employee) {
+        resolve(refused ?? { outcome: 'refused', detail: 'the employee is not on the books' });
+        continue;
+      }
+      used++;
+      resolve(
+        await this.#requestedRebuild(employee).catch((error: unknown) => ({
+          outcome: 'failed' as const,
+          detail: describe(error),
+        }))
+      );
+    }
+    return used;
+  }
+
+  /** Why a requested rebuild of this employee cannot run now, or undefined when it may. */
+  #requestedRebuildRefusal(employee: SupervisedEmployee | undefined, now: number): SupervisorActionResult | undefined {
+    if (!employee) return { outcome: 'refused', detail: 'the employee is not on the books' };
+    if (!this.ports.actions['rebuild-laptop'])
+      return { outcome: 'refused', detail: 'this office cannot rebuild a laptop' };
+    if (this.#acting.has(employee.id))
+      return { outcome: 'busy', detail: 'a step of the office supervisor for this employee is running' };
+    const report = this.#reports.get(employee.id);
+    if (!report || report.sessionId !== employee.sessionId || report.sessionGeneration !== employee.sessionGeneration)
+      return { outcome: 'busy', detail: 'the office has not looked at this binding of the employee yet' };
+    const history = this.#histories.get(employee.id) ?? EMPTY_SUPERVISOR_HISTORY;
+    const day = 24 * 60 * 60_000;
+    if (history.rebuilds.filter((at) => now - at < day).length >= this.policy.rebuildsPerDay)
+      return { outcome: 'busy', detail: `the daily limit on rebuilds of one laptop (${this.policy.rebuildsPerDay})` };
+    const last = this.#lastWorkingAgentRebuild(),
+      spacing = this.#resolved.occupiedRebuildSpacingMs;
+    if (last && now - last.at < spacing)
+      return {
+        outcome: 'busy',
+        detail: `the limit of one rebuild an hour, across the office; the next may run at ${when(last.at + spacing)}`,
+      };
+    return undefined;
+  }
+
+  /** The requested rebuild, after `#requestedRebuildRefusal` found nothing against it. */
+  async #requestedRebuild(employee: SupervisedEmployee): Promise<SupervisorActionResult> {
+    const now = this.ports.now();
+    const report = this.#reports.get(employee.id)!;
+    const history = this.#histories.get(employee.id) ?? EMPTY_SUPERVISOR_HISTORY;
+    const assessment: SupervisorAssessment = {
+      condition: report.condition,
+      sentence: report.sentence,
+      ...(report.code ? { code: report.code } : {}),
+      fingerprint: history.fingerprint,
+      next: { action: 'rebuild-laptop', preconditions: ['agent-between-turns'] },
+    };
+    // Counted as the ladder counts its own rebuild of a laptop an agent may run in, and saved before the effect.
+    const issued = issueSupervisorAttempt(history, 'rebuild-laptop', now);
+    const marked = { before: issued.occupiedRebuildAt };
+    this.#remember(employee.id, { ...issued, occupiedRebuildAt: now });
+    await this.#persist();
+    await this.#act(employee, 'rebuild-laptop', assessment, undefined, marked);
+    const ended = this.#histories.get(employee.id)?.lastAction;
+    if (!ended || ended.at !== now || ended.action !== 'rebuild-laptop' || ended.outcome === 'issued')
+      return { outcome: 'busy', detail: "the rebuild is still running; its outcome shows in the employee's report" };
+    return { outcome: ended.outcome, ...(ended.detail ? { detail: ended.detail } : {}) };
   }
 
   /** One pass over every employee. A pass that is still running is joined, never doubled. Never rejects. */
@@ -645,6 +742,7 @@ export class EmployeeSupervisor {
     this.#lookAtOffice(employees);
     this.#lookAtHungSteps();
     let seats = this.limits.actionsPerTick;
+    if (!this.#closed && this.#rebuildRequests.size) seats -= await this.#takeRequestedRebuilds(seats);
     for (const employee of order) {
       if (this.#closed) break;
       try {
