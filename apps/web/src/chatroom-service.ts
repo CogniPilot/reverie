@@ -1282,13 +1282,21 @@ export class ChatroomService {
 
   /**
    * The office has finished restoring this session's terminal: recover its deliveries from before the restart,
-   * which startDelivery left waiting for it. Nothing for a session that had none waiting.
+   * which startDelivery left waiting for it. Nothing for a session that had none waiting. While delivery waits for
+   * its pending store, the session stays waiting: the reopen rebuilds every queue, this one included.
    */
   async resumeDelivery(sessionId: string): Promise<void> {
-    if (!this.recoveryWaits.has(sessionId) || !this.deliveryReady || !this.pendingStore) return;
+    const ready = () => this.deliveryReady && !!this.pendingStore && !this.delivery.persistenceHeld;
+    if (!this.recoveryWaits.has(sessionId) || !ready()) return;
     await this.deliveryStart?.catch(() => undefined);
-    if (!this.recoveryWaits.delete(sessionId) || !this.deliveryReady) return;
-    await this.recoverPendingDeliveries(sessionId);
+    if (!ready() || !this.recoveryWaits.delete(sessionId)) return;
+    try {
+      await this.recoverPendingDeliveries(sessionId);
+    } catch (error) {
+      // Its entries are still in the store; the reopen that the failure starts rebuilds them.
+      this.recoveryWaits.add(sessionId);
+      throw error;
+    }
     void this.delivery.flush(sessionId).catch(() => undefined);
   }
 
@@ -1336,6 +1344,8 @@ export class ChatroomService {
     const pending = this.pendingStore!;
     const uncertain = new Map<string, number>();
     const gone = new Set<string>();
+    // A full recovery (at start, or a reopen once storage works) rebuilds every queue: what waits is found again.
+    if (only === undefined) this.recoveryWaits.clear();
     for (const entry of pending.list()) {
       if (gone.has(entry.sessionId) || (only !== undefined && entry.sessionId !== only)) continue;
       if (only === undefined && this.deps.restoring?.(entry.sessionId)) {

@@ -1049,3 +1049,57 @@ describe('chat delivery reopens by itself when storage works again', () => {
     expect(statSync(pending).isFile()).toBe(true);
   });
 });
+
+describe('restart delivery while a terminal is restored and storage is down', () => {
+  it('leaves a restored member to the reopen while delivery waits for storage, and delivers to it once', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    a.addMember(room.id, 'bob', {});
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task from before the restart', ['alice']);
+    await f.stop(a);
+    f.ready();
+    const alice = f.sessions.get('alice')!;
+    f.sessions.delete('alice');
+    const restoring = new Set(['alice']);
+    const b = await f.create(true, (id) => restoring.has(id));
+    await b.startDelivery();
+    // The disk fills: delivery waits for its pending store.
+    let full = true;
+    const add = PendingDeliveryStore.prototype.add;
+    const probe = PendingDeliveryStore.prototype.probe;
+    vi.spyOn(PendingDeliveryStore.prototype, 'add').mockImplementation(function (this: PendingDeliveryStore, entry) {
+      if (full) throw new Error('database or disk is full');
+      return add.call(this, entry);
+    });
+    vi.spyOn(PendingDeliveryStore.prototype, 'probe').mockImplementation(function (this: PendingDeliveryStore) {
+      if (full) throw new Error('database or disk is full');
+      return probe.call(this);
+    });
+    b.post(room.id, { kind: 'user', name: 'Owner' }, 'task for bob', ['bob']);
+    expect(b.delivery.persistenceHeld).toBe(true);
+    // Alice's terminal is back while storage is still down: nothing is recovered or typed for her yet.
+    f.sessions.set('alice', alice);
+    restoring.delete('alice');
+    await b.resumeDelivery('alice');
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toEqual([]);
+    // Storage works again: the reopen rebuilds every queue, hers included, and each line goes in once.
+    full = false;
+    await vi.waitFor(() => expect(f.alerts.at(-1)).toMatch(/^Chat works again/), { timeout: 5_000 });
+    f.tick();
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+    expect(f.writes.alice[0]).toContain('task from before the restart');
+    expect(f.writes.bob).toHaveLength(1);
+    expect(f.writes.bob[0]).toContain('task for bob');
+    await b.resumeDelivery('alice');
+    f.tick();
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+  });
+});
