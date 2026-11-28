@@ -231,3 +231,16 @@ describe('a requested rebuild keeps every rule of the ladder’s own rebuild', (
     expect(w.state.acts).toEqual([]);
   });
 });
+
+describe('a requested rebuild of an employee who is healthy again', () => {
+  it('is refused, and nothing is rebuilt', async () => {
+    const w = world();
+    await w.tick();
+    w.session({ viewerHealth: 'connected' });
+    await w.tick();
+    const asked = w.supervisor.requestRebuild('a');
+    await w.tick();
+    expect(await asked).toEqual({ outcome: 'refused', detail: 'the employee is healthy again; nothing was rebuilt' });
+    expect(w.state.acts).toEqual([]);
+  });
+});

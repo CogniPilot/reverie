@@ -581,6 +581,21 @@ export class SupervisorEscalations {
     return escalation;
   }
 
+  /**
+   * The employee is healthy again: their report says so now, or the escalation's healthy clock runs. The escalation
+   * stays open for a while to see that it holds, and nothing that acts on the employee (a key typed, a rebuild, a
+   * plan move) is taken meanwhile; the agent may still read and report back.
+   */
+  #refuseWhileHealthy(escalation: SupervisorEscalation): void {
+    const report = this.ports.reports(escalation.owner).find((row) => row.employeeId === escalation.employeeId);
+    if (report?.condition !== 'healthy' && escalation.healthySince === undefined) return;
+    throw new EscalationError(
+      'ESCALATION_EMPLOYEE_HEALTHY',
+      409,
+      `${escalation.employeeName} is healthy again; nothing was done. Report back with close if the problem is fixed`
+    );
+  }
+
   /** What the agent (or the owner) reads: the escalation, the brief and the plans. */
   read(id: string, caller: EscalationCaller): { escalation: EscalationView; brief: string; plans: EscalationPlan[] } {
     const escalation = this.#authorize(id, caller);
@@ -592,6 +607,7 @@ export class SupervisorEscalations {
   /** Type `compact` or `escape` into the employee's terminal, as the office types its own commands. */
   async input(id: string, caller: EscalationCaller, key: EscalationKey): Promise<EscalationInputResult> {
     const escalation = this.#authorize(id, caller, 'input');
+    this.#refuseWhileHealthy(escalation);
     const employee = this.ports.employees().find((row) => row.employeeId === escalation.employeeId)!;
     const result = await this.ports.input(employee.sessionId, key);
     this.#acted(escalation.id, `input-${key}`, result);
@@ -601,6 +617,7 @@ export class SupervisorEscalations {
   /** The supervisor's own rebuild step, asked for now. Resolves with how it ended, or `busy`. */
   async rebuild(id: string, caller: EscalationCaller): Promise<SupervisorActionResult> {
     const escalation = this.#authorize(id, caller, 'rebuild');
+    this.#refuseWhileHealthy(escalation);
     const result = await this.ports.rebuild(escalation.employeeId);
     this.#acted(escalation.id, 'rebuild', result);
     return result;
@@ -708,6 +725,7 @@ export class SupervisorEscalations {
   ): Promise<{ readonly moveId: string; readonly phase: string }> {
     if (caller.kind !== 'agent') throw new EscalationError('ESCALATION_AGENT_ONLY', 403, 'Only the agent asked moves');
     const escalation = this.#authorize(id, caller);
+    this.#refuseWhileHealthy(escalation);
     if (escalation.planChoice?.accountId !== input.accountId)
       throw new EscalationError(
         'ESCALATION_PLAN_NOT_CHOSEN',

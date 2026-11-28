@@ -596,6 +596,34 @@ describe('what the agent may do', () => {
     expect(f.escalations.read(id, { kind: 'owner' }).brief).toContain('Burt');
   });
 
+  it('acts on nobody who is healthy again: no key, no rebuild and no plan move while the escalation waits', async () => {
+    const f = office();
+    await f.tick(30);
+    const id = f.open()!.id;
+    await f.escalations.choosePlan(id, f.agent, { accountId: 'plan-pro', reason: 'Pro has room' });
+    const actor = (name: string) => ({ name, executor: () => ({}) as never });
+    const refusedAll = async () => {
+      await expect(f.escalations.input(id, f.agent, 'compact')).rejects.toMatchObject({
+        code: 'ESCALATION_EMPLOYEE_HEALTHY',
+      });
+      await expect(f.escalations.rebuild(id, f.agent)).rejects.toMatchObject({ code: 'ESCALATION_EMPLOYEE_HEALTHY' });
+      await expect(
+        f.escalations.movePlan(id, f.agent, { accountId: 'plan-pro', reason: 'room' }, actor)
+      ).rejects.toMatchObject({ code: 'ESCALATION_EMPLOYEE_HEALTHY' });
+    };
+    // The report says healthy now, before the escalation's own pass has seen it.
+    f.w.reports.set(STUCK, healthy(STUCK, f.w.now));
+    await refusedAll();
+    // The escalation's healthy clock runs: it stays open to see that it holds, and still nothing is done.
+    await f.tick(1);
+    expect(f.open()?.healthySince).toBeDefined();
+    await refusedAll();
+    expect([f.w.inputs, f.w.rebuilds, f.w.moves]).toEqual([[], [], []]);
+    // The agent may still read and report back.
+    expect(f.escalations.read(id, f.agent).brief).toContain('Burt');
+    await f.escalations.close(id, f.agent, 'fixed', 'healthy again');
+  });
+
   it('chooses among the plans the office has: never one that is not signed in, and tells the owner once of a better one', async () => {
     expect(
       checkPlanChoice(

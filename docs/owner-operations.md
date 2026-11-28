@@ -605,6 +605,12 @@ not close as recovered or timed out, and the agent cannot report back; once
 the move has ended it closes as usual. The choice, its reasons and the move are
 kept on the escalation.
 
+Once the employee is healthy again (their report says so, or the escalation's
+healthy clock runs), the agent can no longer act on them: a key, a rebuild and
+a plan move are refused with `ESCALATION_EMPLOYEE_HEALTHY`, and the
+supervisor refuses a rebuild of a healthy employee too. The agent may still
+read the escalation and report back.
+
 Closing. An escalation closes when the employee has been healthy for ten
 minutes without a break (`recovered`), when the agent reports (`fixed` or
 `needs-owner`), two hours after it opened (`timed-out`), when the agent's

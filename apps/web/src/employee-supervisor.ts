@@ -663,6 +663,9 @@ export class EmployeeSupervisor {
     if (!report || report.sessionId !== employee.sessionId || report.sessionGeneration !== employee.sessionGeneration)
       return { outcome: 'busy', detail: 'the office has not looked at this binding of the employee yet' };
     const history = this.#histories.get(employee.id) ?? EMPTY_SUPERVISOR_HISTORY;
+    // A laptop is rebuilt for a problem; an employee who is healthy again has none for it to settle.
+    if (report.condition === 'healthy' || history.healthySince !== undefined)
+      return { outcome: 'refused', detail: 'the employee is healthy again; nothing was rebuilt' };
     const day = 24 * 60 * 60_000;
     if (history.rebuilds.filter((at) => now - at < day).length >= this.policy.rebuildsPerDay)
       return { outcome: 'busy', detail: `the daily limit on rebuilds of one laptop (${this.policy.rebuildsPerDay})` };
