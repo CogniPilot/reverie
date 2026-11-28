@@ -472,6 +472,14 @@ export class CompanyService {
   recoveryAction(employeeId: string, owner: string | undefined, callerSessionId?: string) {
     return this.employeeAction(employeeId, owner, callerSessionId, 'recoverEmployees');
   }
+  /**
+   * Recovery of the pool every laptop shares, reached through one employee. The owner-granted recovery permission
+   * only: a supervisor escalation's grant covers one employee, never what every laptop shares, and the supervisor
+   * repairs the pool by itself.
+   */
+  sharedPoolRecoveryAction(employeeId: string, owner: string | undefined, callerSessionId?: string) {
+    return this.employeeAction(employeeId, owner, callerSessionId, 'recoverEmployees', false);
+  }
   /** Choosing another employee's model (or one's own) shares the same exact revocable actor and target binding. */
   modelAction(employeeId: string, owner: string | undefined, callerSessionId?: string) {
     return this.employeeAction(employeeId, owner, callerSessionId, 'manageModels');
@@ -517,7 +525,9 @@ export class CompanyService {
     employeeId: string,
     owner: string | undefined,
     callerSessionId: string | undefined,
-    permission: 'manageOffice' | 'recoverEmployees' | 'manageModels'
+    permission: 'manageOffice' | 'recoverEmployees' | 'manageModels',
+    /** Whether an open supervisor escalation may stand in for the permission (`escalationGrants`). */
+    escalation = true
   ) {
     const initial = this.store.snapshot();
     const target = initial.employees.find((e) => e.id === employeeId && sameOwner(e.owner, owner));
@@ -542,7 +552,7 @@ export class CompanyService {
             !e.bindingMigration &&
             !e.onVacation &&
             e.desiredRunning !== false &&
-            (e.permissions[permission] === true || this.escalationGrants(e, target.id, permission))
+            (e.permissions[permission] === true || (escalation && this.escalationGrants(e, target.id, permission)))
         ));
     if (!actorMatches(initial))
       throw new CompanyError(

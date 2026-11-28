@@ -552,7 +552,7 @@ closes. Titles, room seats and owner-set lists play no part. It covers:
 | What | How |
 | --- | --- |
 | Read the employee's status, laptop and supervisor report | `GET /api/company`, `GET …/docker-policy`, `POST …/docker-continuation/observe` |
-| The retries the office makes | `POST …/wake`, `POST …/reconnect`, `POST …/docker-continuation` and `…/repair` (the recovery grant's routes, for this employee only) |
+| The retries the office makes | `POST …/wake`, `POST …/reconnect`, `POST …/docker-continuation` and `…/docker-continuation/repair` (the recovery grant's routes, for this employee only; the repair puts this one laptop's already approved limits back in place and changes none) |
 | The employee's model | `PUT /api/company/employees/:id/model` (the model service types `/model` only at an idle, empty composer) |
 | `/compact`, or Escape on a menu or limit prompt | `POST /api/company/escalations/:id/input` with `key` `compact` or `escape` |
 | Rebuild the laptop | `POST /api/company/escalations/:id/rebuild`: the supervisor's own rebuild step, at its next pass |
@@ -560,8 +560,11 @@ closes. Titles, room seats and owner-set lists play no part. It covers:
 | Report back | `POST /api/company/escalations/:id/close` with `fixed` or `needs-owner` and a one-line reason |
 
 Nothing else is granted: no other employee, no credentials, no settings, no
-resource limits, no attendance, no deletes of homes, plans or history, no
-sign-in, no subscription, no usage credits. A route the grant does not cover
+change to any resource limit, nothing on the pool every laptop shares (the
+`…/docker-pool/…` routes, status, repair and reconcile included, take only
+the owner-granted permission: `CompanyService.sharedPoolRecoveryAction`; the
+supervisor repairs the pool by itself), no attendance, no deletes of homes,
+plans or history, no sign-in, no subscription, no usage credits. A route the grant does not cover
 refuses as it refuses any agent without the permission; a refusal for another
 employee says `SUPERVISOR_ESCALATION_SCOPE` and names the employee the grant
 covers. The input route takes only the two keys, so `/clear` cannot be sent.

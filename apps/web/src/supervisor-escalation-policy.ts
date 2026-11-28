@@ -78,7 +78,9 @@ export type EscalationOutcome =
  * What the grant of an escalation covers, for its one employee:
  * - `recoverEmployees`: the reads and retries of the recovery grant (`CompanyService.recoveryAction`): the laptop
  *   read (`docker-policy`, `docker-continuation/observe`), a wake, a terminal reconnect, continuing or repairing the
- *   recorded laptop operation. Never attendance, never resource limits, never another employee;
+ *   recorded laptop operation. Never attendance, never a change to resource limits, never the pool every laptop
+ *   shares (`CompanyService.sharedPoolRecoveryAction` takes the owner-granted permission only), never another
+ *   employee;
  * - `manageModels`: the employee's model through the model service (it types `/model` only at an idle, empty
  *   composer);
  * - `movePlan`: a forced plan move through the plan-move service, only to the plan recorded as the escalation's

@@ -398,6 +398,10 @@ describe('the grant', () => {
     expect(f.open()?.fixer.employeeId).toBe(FIXER);
     expect(refuse(() => company.recoveryAction(STUCK, undefined, 'session-' + FIXER).require())).toBe('allowed');
     expect(refuse(() => company.modelAction(STUCK, undefined, 'session-' + FIXER).require())).toBe('allowed');
+    // The pool every laptop shares is never reached through it: the supervisor repairs that by itself.
+    expect(refuse(() => company.sharedPoolRecoveryAction(STUCK, undefined, 'session-' + FIXER))).toBe(
+      'Employee recovery permission is required (SUPERVISOR_ESCALATION_SCOPE: your escalation grant covers only Burt)'
+    );
     // Attendance is never granted, and nobody else is reachable through it.
     expect(refuse(() => company.officeAction(STUCK, undefined, 'session-' + FIXER))).toBe(
       'Office management permission is required (SUPERVISOR_ESCALATION_SCOPE: your escalation grant covers only Burt)'
