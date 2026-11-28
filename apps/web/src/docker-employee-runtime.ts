@@ -252,6 +252,19 @@ export type DockerExistingViewRestoration = {
     }
 );
 const runtimeOrigin = Symbol('actual boxed runtime configuration');
+/**
+ * How long the office waits for the terminal of one laptop to be attached again before it reports that laptop as
+ * held and goes on with the next. Each Engine call is bounded to thirty seconds and an attach makes a few; a laptop
+ * past this is not coming back in this pass. The attach that was given up is told to stop at its next check and,
+ * until it returns, no second attach of that laptop is started.
+ */
+export const VIEW_RESTORE_DEADLINE_MS = 3 * 60_000;
+/** Whether the office keeps a terminal attached to this employee's laptop. */
+function wantsView(
+  employee: CompanyEmployee
+): employee is CompanyEmployee & { dockerBinding: NonNullable<CompanyEmployee['dockerBinding']> } {
+  return !!employee.dockerBinding && !employee.onVacation && employee.desiredRunning === true;
+}
 export class DockerEmployeeRuntime {
   readonly authentication: DockerWorkerIdentityAuthentication;
   readonly #key: DockerRuntimeKey;
@@ -263,6 +276,11 @@ export class DockerEmployeeRuntime {
   #restorationReports: readonly DockerExistingViewRestoration[] = [];
   readonly #restorationFailures = new Map<string, unknown>();
   #restoring?: Promise<readonly DockerExistingViewRestoration[]>;
+  /** Employees whose terminal the first restore after start has not reached yet. */
+  readonly #viewPending = new Set<string>();
+  /** Attaches of a restore that are still running, given up at their deadline or not, by employee. */
+  readonly #attaching = new Map<string, Promise<DockerExistingViewRestoration>>();
+  #viewSettled?: (sessionId: string) => void;
   #resourceConvergence?: ReturnType<DockerResourceRevisionService['convergeAll']>;
   #resourceTimer?: ReturnType<typeof setInterval>;
   #resourceTick?: Promise<void>;
@@ -1224,17 +1242,58 @@ export class DockerEmployeeRuntime {
     this.#quietSkips = converged && changed.size === 0 && results.every(result => result.status === 'fulfilled') &&
       after.every(report => report.state === 'attached') ? 2 : 0;
   }
-  restoreExistingViews(): Promise<readonly DockerExistingViewRestoration[]> {
-    return this.#restore();
+  /**
+   * Attach the office's terminals to the laptops that run, one laptop after the other, each bounded by
+   * `deadlineMs`. The office starts it in the background: until an employee's turn has come and gone,
+   * `viewRestoring` says so, and chat delivery, the supervisor, the plan fallback and the crash wake leave that
+   * employee alone (and only that employee). `settled` is told each session whose turn is over.
+   */
+  restoreExistingViews(
+    options: { readonly settled?: (sessionId: string) => void; readonly deadlineMs?: number } = {}
+  ): Promise<readonly DockerExistingViewRestoration[]> {
+    const a = this.#attached;
+    if (a && !this.#restoring)
+      for (const employee of a.company.store.view().employees) if (wantsView(employee)) this.#viewPending.add(employee.id);
+    if (options.settled) this.#viewSettled = options.settled;
+    return this.#restore(undefined, options.deadlineMs);
   }
-  #restore(keep?: ReadonlyMap<string, DockerExistingViewRestoration>): Promise<readonly DockerExistingViewRestoration[]> {
+  /** The office's terminal of this employee's laptop is still being attached after the office started. */
+  viewRestoring(employeeId: string): boolean {
+    return this.#viewPending.has(employeeId) || this.#attaching.has(employeeId);
+  }
+  /** `viewRestoring` for the employee of this session. */
+  viewRestoringSession(sessionId: string): boolean {
+    if (!this.#viewPending.size && !this.#attaching.size) return false;
+    const employee = this.#attached?.company.store.view().employees.find((value) => value.sessionId === sessionId);
+    return !!employee && this.viewRestoring(employee.id);
+  }
+  /** This employee's turn in the first restore is over; `settled` hears of it once no attach of it runs either. */
+  #viewDone(employee: Pick<CompanyEmployee, 'id' | 'sessionId'>): void {
+    if (!this.#viewPending.delete(employee.id)) return;
+    this.#viewIdle(employee);
+  }
+  #viewIdle(employee: Pick<CompanyEmployee, 'id' | 'sessionId'>): void {
+    if (this.viewRestoring(employee.id)) return;
+    try {
+      this.#viewSettled?.(employee.sessionId);
+    } catch {
+      /* A listener's failure changes no restore. */
+    }
+  }
+  #restore(
+    keep?: ReadonlyMap<string, DockerExistingViewRestoration>,
+    deadlineMs = VIEW_RESTORE_DEADLINE_MS
+  ): Promise<readonly DockerExistingViewRestoration[]> {
     if (this.#restoring) return this.#restoring;
-    const work = this.#restoreExistingViews(keep).then((reports) => {
+    const work = this.#restoreExistingViews(keep, deadlineMs).then((reports) => {
       this.#restoring = undefined; this.#startResourceConvergence(); return reports;
     }, (cause: unknown) => { this.#restoring = undefined; throw cause; });
     this.#restoring = work; return work;
   }
-  async #restoreExistingViews(keep?: ReadonlyMap<string, DockerExistingViewRestoration>): Promise<readonly DockerExistingViewRestoration[]> {
+  async #restoreExistingViews(
+    keep: ReadonlyMap<string, DockerExistingViewRestoration> | undefined,
+    deadlineMs: number
+  ): Promise<readonly DockerExistingViewRestoration[]> {
     const a = this.#attached;
     if (!a) throw Error('Boxed runtime is not attached');
     try { if (!keep) await this.#convergeResources(); }
@@ -1243,7 +1302,10 @@ export class DockerEmployeeRuntime {
     const previous = new Map(this.restorationReports.map(report => [report.employeeId, report]));
     // Order only (employee-startup-order.ts): each employee below is still attached or held on its own.
     for (const employee of employeeStartupOrder(a.company.store.view().employees)) {
-      if (!employee.dockerBinding || employee.onVacation || employee.desiredRunning !== true) continue;
+      if (!wantsView(employee)) {
+        this.#viewDone(employee);
+        continue;
+      }
       const retained = keep?.get(employee.id);
       if (retained && retained === previous.get(employee.id)) {
         reports.push(retained);
@@ -1269,23 +1331,22 @@ export class DockerEmployeeRuntime {
           dockerContinuationDigest(live.dockerBinding) === dockerContinuationDigest(employee.dockerBinding)
         );
       };
+      // An attach given up at its deadline that has not returned: no second one is started beside it.
+      const unreturned = this.#attaching.has(employee.id);
+      let expired = false;
       try {
-        await a.store.migrateProviderSource(employee.id, () => {
-          if (!allowed()) throw Error('Boxed format migration custody changed');
-        });
-        const row = a.store.record(employee.id);
-        if (!row || !['ready', 'provider-issued'].includes(row.phase)) {
-          reports.push(Object.freeze({ ...base, state: 'held', code: 'DOCKER_CONTINUATION_ORIGINAL_ATTEMPT_PENDING' }));
-          continue;
-        }
-        const attached = await this.attachExistingEmployee(employee, allowed);
         reports.push(
-          Object.freeze(
-            attached === 'attached'
-              ? { ...base, state: 'attached' }
-              : { ...base, state: 'held', code: attached === 'stopped'
-                ? 'DOCKER_CONTINUATION_DESTINATION_STOPPED' : 'DOCKER_CONTINUATION_EXISTING_PROVIDER_UNCONFIRMED' }
-          )
+          unreturned
+            ? Object.freeze({ ...base, state: 'held', code: 'DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED' })
+            : await this.#boundedView(
+                employee,
+                () => this.#restoreView(a, employee, base, () => !expired && allowed()),
+                deadlineMs,
+                () => {
+                  expired = true;
+                  return Object.freeze({ ...base, state: 'held', code: 'DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED' });
+                }
+              )
         );
       } catch (cause) {
         if (!this.#restorationFailures.has(employee.id) && this.#restorationFailures.size < 64) {
@@ -1303,7 +1364,13 @@ export class DockerEmployeeRuntime {
       } finally {
         const notice = heldFirstNotice(employee, reports.at(-1), previous.get(employee.id));
         if (notice) console.warn('[docker-employee-continuation] ' + notice);
+        this.#viewDone(employee);
       }
+    }
+    for (const id of [...this.#viewPending]) {
+      const left = a.company.store.view().employees.find((value) => value.id === id);
+      if (left) this.#viewDone(left);
+      else this.#viewPending.delete(id);
     }
     for (const report of reports) {
       if (report.state !== 'held' || report.code === 'DOCKER_CONTINUATION_ORIGINAL_ATTEMPT_PENDING' ||
@@ -1315,6 +1382,64 @@ export class DockerEmployeeRuntime {
     }
     this.#restorationReports = Object.freeze(reports);
     return this.#restorationReports;
+  }
+  /** One laptop's terminal, attached again from its laptop record. */
+  async #restoreView(
+    a: Attached,
+    employee: CompanyEmployee,
+    base: Omit<DockerExistingViewRestoration, 'state' | 'code'>,
+    allowed: () => boolean
+  ): Promise<DockerExistingViewRestoration> {
+    await a.store.migrateProviderSource(employee.id, () => {
+      if (!allowed()) throw Error('Boxed format migration custody changed');
+    });
+    const row = a.store.record(employee.id);
+    if (!row || !['ready', 'provider-issued'].includes(row.phase))
+      return Object.freeze({ ...base, state: 'held', code: 'DOCKER_CONTINUATION_ORIGINAL_ATTEMPT_PENDING' });
+    const attached = await this.attachExistingEmployee(employee, allowed);
+    return Object.freeze(
+      attached === 'attached'
+        ? { ...base, state: 'attached' }
+        : { ...base, state: 'held', code: attached === 'stopped'
+          ? 'DOCKER_CONTINUATION_DESTINATION_STOPPED' : 'DOCKER_CONTINUATION_EXISTING_PROVIDER_UNCONFIRMED' }
+    );
+  }
+  /**
+   * `attempt`, waited for at most `deadlineMs`; past it, `expire`'s held report. The attempt stays recorded as
+   * running for this employee until it returns, whenever that is.
+   */
+  async #boundedView(
+    employee: Pick<CompanyEmployee, 'id' | 'sessionId'>,
+    attempt: () => Promise<DockerExistingViewRestoration>,
+    deadlineMs: number,
+    expire: () => DockerExistingViewRestoration
+  ): Promise<DockerExistingViewRestoration> {
+    const employeeId = employee.id;
+    const running = attempt();
+    this.#attaching.set(employeeId, running);
+    void running
+      .finally(() => {
+        if (this.#attaching.get(employeeId) !== running) return;
+        this.#attaching.delete(employeeId);
+        this.#viewIdle(employee);
+      })
+      .catch(() => {});
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<DockerExistingViewRestoration>((resolve) => {
+      timer = setTimeout(() => {
+        console.warn(
+          `[docker-employee-continuation] the terminal of employee ${employeeId} was not attached within ` +
+            `${Math.round(deadlineMs / 1000)} s; it is held and tried again later`
+        );
+        resolve(expire());
+      }, deadlineMs);
+      timer.unref?.();
+    });
+    try {
+      return await Promise.race([running, deadline]);
+    } finally {
+      clearTimeout(timer);
+    }
   }
   close(): void {
     if (this.#resourceTimer) clearInterval(this.#resourceTimer);

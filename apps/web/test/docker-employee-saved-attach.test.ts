@@ -1722,6 +1722,31 @@ describe('in-place Docker existing-view renewal', () => {
       vi.useRealTimers();
     }
   });
+  it('gives up a laptop attach that hangs at its deadline and says whose terminal is still being restored', async () => {
+    const f = await runtimeFixture();
+    const capture = f.captured.getMockImplementation()!;
+    let release!: () => void;
+    f.captured.mockImplementationOnce(async (...args) => {
+      await new Promise<void>((resolve) => { release = resolve; });
+      return capture(...args);
+    });
+    const settled: string[] = [];
+    const restore = f.runtime.restoreExistingViews({ settled: (id) => settled.push(id), deadlineMs: 50 });
+    // From the call on, until its turn is over, this employee (and nobody else) is being restored.
+    expect(f.runtime.viewRestoring(eid)).toBe(true);
+    expect(f.runtime.viewRestoringSession(sid)).toBe(true);
+    expect(f.runtime.viewRestoring('another-employee')).toBe(false);
+    expect(await restore).toMatchObject([{ state: 'held', code: 'DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED' }]);
+    // The attach given up has not returned: still being restored, and nothing has been said to be settled.
+    expect(f.runtime.viewRestoring(eid)).toBe(true);
+    expect(settled).toEqual([]);
+    release();
+    await vi.waitFor(() => expect(f.runtime.viewRestoring(eid)).toBe(false));
+    expect(settled).toEqual([sid]);
+    // It was told to stop at its next check: the late attach published no view.
+    expect(f.session.dockerContinuationViewCurrent).toBe(false);
+    expect(f.attach).not.toHaveBeenCalled();
+  });
   it('honors a vacation requested between a failed viewer observation and its retry', async () => {
     const f = await runtimeFixture();
     f.captured.mockRejectedValueOnce(Error('Engine temporarily unavailable'));

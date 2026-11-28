@@ -290,7 +290,8 @@ export type SupervisorBusy =
   | 'owner-stop-pending'
   | 'recovery-pending'
   | 'lifecycle-in-progress'
-  | 'publication-unconfirmed';
+  | 'publication-unconfirmed'
+  | 'view-restoring';
 
 export type SupervisorTurn = 'working' | 'idle' | 'unknown';
 
@@ -2719,6 +2720,7 @@ const BUSY: Readonly<Record<SupervisorBusy, string>> = {
   'recovery-pending': 'an owner recovery operation that is open',
   'lifecycle-in-progress': 'a start or stop of the session that is running',
   'publication-unconfirmed': 'the office to confirm its last saved record',
+  'view-restoring': 'the office to attach its terminal again after the office started',
 };
 
 function backoff(rung: SupervisorRung, count: number): number {

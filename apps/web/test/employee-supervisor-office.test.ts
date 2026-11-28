@@ -50,6 +50,8 @@ function office() {
     ownerStop: false,
     recovery: true,
     flight: false,
+    /** Employees whose terminal the office is still attaching after it started. */
+    restoring: [] as string[],
     /** Sessions whose saved record says their terminal input is held, and each time that record was asked. */
     heldOnRecord: [] as string[],
     recordReads: [] as string[],
@@ -102,6 +104,7 @@ function office() {
       },
     },
     restorations: () => state.restorations,
+    viewRestoring: (id: string) => state.restoring.includes(id),
     providerHealth: () => ({ state: 'healthy' }),
     ownerStopPending: () => state.ownerStop,
     moves: {
@@ -747,5 +750,19 @@ describe('office supervisor ports: an attach report that names no code', () => {
       state: 'held',
       code: 'DOCKER_CONTINUATION_UNCONFIRMED',
     });
+  });
+});
+
+describe('office supervisor ports while terminals are restored after a start', () => {
+  it('holds only the employee whose terminal is still being attached, and judges everyone else', () => {
+    const o = office();
+    // The office has just started: a's terminal object does not exist yet and no attach report is in.
+    o.state.sessions.delete('session-a');
+    o.state.restorations = [{ employeeId: 'b', state: 'attached' }];
+    o.state.restoring = ['a'];
+    expect(o.ports.glance(o.employee('a')).busy).toBe('view-restoring');
+    expect(o.ports.glance(o.employee('b')).busy).toBeUndefined();
+    o.state.restoring = [];
+    expect(o.ports.glance(o.employee('a')).busy).toBeUndefined();
   });
 });

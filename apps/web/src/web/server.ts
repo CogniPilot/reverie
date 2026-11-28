@@ -1717,6 +1717,7 @@ export class WebServer extends EventEmitter {
       deferDeliveryRecovery: true,
       files: chatroomFiles,
       getSession: (id) => this.sessions.get(id),
+      restoring: (id) => this.dockerEmployeeRuntime?.viewRestoringSession(id) === true,
       providerHealth: (id, owner) => {
         const employee = this.companyService?.employeeForSession(id, owner);
         return employee ? this.workerProviderHealth?.read(employee, { owner }) : undefined;
@@ -1942,7 +1943,9 @@ export class WebServer extends EventEmitter {
         const session = this.sessions.get(id);
         return !!session && session.pid !== null && !session.paneExit && session.status !== 'stopped';
       },
-      closing: (id) => !this.companyWakeReady || this.cleaningUp.has(id),
+      // A terminal that the office is still attaching after its start is the restore's to attach, not a wake's.
+      closing: (id) =>
+        !this.companyWakeReady || this.cleaningUp.has(id) || this.dockerEmployeeRuntime?.viewRestoringSession(id) === true,
       noteRunning: (id) => this.companyService.recordObservedRunning(id, () => !this.cleaningUp.has(id)),
       begin: (employeeId, sessionId) => this.companyService.prepareWake(employeeId, sessionId),
       claim: (employeeId, sessionId, now, automatic, stillCurrent) =>
@@ -2844,6 +2847,7 @@ export class WebServer extends EventEmitter {
             },
           }),
           restorations: () => dockerRuntime.restorationReports,
+          viewRestoring: (id) => dockerRuntime.viewRestoring(id),
           providerHealth: (employee) => this.workerProviderHealth?.read(employee),
           ownerStopPending,
           moves: planMoves,
@@ -2916,7 +2920,9 @@ export class WebServer extends EventEmitter {
           busy: (id) =>
             operationHoldsRestart(dockerRuntime.laptopOperations(id), Date.now())
               ? 'a laptop operation'
-              : this.employeeSupervisor?.stepInFlight(),
+              : dockerRuntime.viewRestoring(id)
+                ? 'the office attaching its terminal again after a restart'
+                : this.employeeSupervisor?.stepInFlight(),
           post: (owner, text) => {
             const room = fullAccessAlertRoom(this.chatroomService.rooms(), owner);
             if (room && !room.archivedAt)
@@ -4663,6 +4669,34 @@ export class WebServer extends EventEmitter {
     this.reconcileProviderHolds();
   }
 
+  /**
+   * The first restore of the laptop terminals, started without waiting for it. Each employee whose turn is over has
+   * its held input read and its chat deliveries from before the restart recovered, as the whole office had before it
+   * started delivery. A restore that fails as a whole is tried again, after 10 s and then up to every five minutes.
+   */
+  private restoreBoxedViews(runtime: DockerEmployeeRuntime, attempt = 0): void {
+    const settled = (sessionId: string) => {
+      this.reconcileProviderHolds();
+      void this.chatroomService.resumeDelivery(sessionId).catch((error: unknown) =>
+        console.error('[chatroom] delivery recovery after a terminal restore failed:', getErrorMessage(error))
+      );
+    };
+    runtime.restoreExistingViews({ settled }).then(
+      () => this.reconcileProviderHolds(),
+      (error: unknown) => {
+        if (this.cleanup.isStopped || !runtime.current()) return;
+        const delay = Math.min(300_000, 10_000 * 2 ** attempt);
+        console.error(
+          `[docker-employee-continuation] restoring the laptop terminals failed; trying again in ${delay / 1000} s:`,
+          getErrorMessage(error)
+        );
+        this.cleanup.setTimeout(() => this.restoreBoxedViews(runtime, attempt + 1), delay, {
+          description: 'Laptop terminal restore',
+        });
+      }
+    );
+  }
+
   /** When each still-held session's terminal was last re-read. */
   private providerHoldChecks = new Map<string, number>();
 
@@ -5086,11 +5120,13 @@ export class WebServer extends EventEmitter {
       this.broadcast(SseEvent.MuxMetadataPublication, status);
     });
     // An existing boxed provider survives the control container. Restore its
-    // freshly proved viewer after HTTP/origin readiness and before chat replay.
+    // freshly proved viewer after HTTP/origin readiness, in the background: chat
+    // delivery and every loop start at once, and each waits only for the employees
+    // whose terminal is still being restored (DockerEmployeeRuntime.viewRestoring).
     // Auto-wake may be disabled: this branch cannot start a provider.
     if (this.dockerEmployeeRuntime) {
       getHookSecret();
-      await this.dockerEmployeeRuntime.restoreExistingViews();
+      this.restoreBoxedViews(this.dockerEmployeeRuntime);
     }
     // A restored session whose saved launch intent holds its input is read once now, before chat replay.
     this.reconcileProviderHolds();

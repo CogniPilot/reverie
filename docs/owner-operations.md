@@ -820,6 +820,20 @@ comes back late, and the next pass and any owner start no longer wait for it.
 The employee whose step still hangs keeps that step's hold, so no second start
 of the same employee begins until it returns.
 
+At start the office attaches its terminals to the running laptops in the
+background, one laptop after the other, and starts chat delivery and every
+loop at once. An attach that has not finished after three minutes is given
+up for that pass: the laptop reads
+`DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED` and is tried again by the
+ten-second reconciliation, and no second attach of it starts while the first
+has not returned. Until an employee's terminal is attached, or its attach has
+returned, that employee alone waits: chat delivery keeps the employee's
+messages, including those queued before the restart, and shows `waitingFor:
+the office is still attaching its terminal after a restart`; the supervisor
+reports it as busy and takes no step; the plan fallback and the crash wake
+leave it alone. A restore that fails as a whole is tried again after ten
+seconds, then at doubling intervals up to every five minutes.
+
 ### A GPU that cannot be attached
 
 Every laptop of a deployment with a `workerGpu` profile is given that GPU by a

@@ -130,6 +130,11 @@ export interface ChatroomServiceDeps {
   /** A bot's current record, by its stable id: its posts show its current picture, not the one they were posted with. */
   botOf?: (botId: string) => { icon?: string } | undefined;
   getSession(id: string): ChatSessionLike | undefined;
+  /**
+   * The office is still attaching this session's terminal after it started. Its deliveries wait, and those from
+   * before the restart are recovered once `resumeDelivery` is called for it; everyone else is delivered to meanwhile.
+   */
+  restoring?(id: string): boolean;
   providerHealth?(id: string, owner?: string): ProviderHealth | undefined;
   /** Fixed server worker transport configuration, never caller authority. */
   workerViewers?: boolean;
@@ -330,6 +335,8 @@ export class ChatroomService {
   private pendingStore: PendingDeliveryStore | undefined;
   private deliveryReady: boolean;
   private deliveryStart: Promise<void> | undefined;
+  /** Sessions whose deliveries from before the restart wait for their terminal to be restored. */
+  private readonly recoveryWaits = new Set<string>();
   private uncertainNotices = new Map<string, { at: number; count: number }>();
   /**
    * Owed replies, one per request: the owner @mentioned or addressed an agent (or @everyone). Settled only by that agent's post
@@ -362,6 +369,7 @@ export class ChatroomService {
     this.digestCursors = new LastSeenStore(deps.file ? join(dirname(deps.file), 'chat-digest-cursor.json') : undefined);
     this.delivery = new ChatroomDelivery({
       getSession: deps.getSession,
+      restoring: (sessionId) => this.deps.restoring?.(sessionId) === true,
       messageVisible: (sessionId, roomId, messageId) => {
         try { this.exactVisibleMessage(sessionId, roomId, messageId); return true; }
         catch { return false; }
@@ -1089,6 +1097,18 @@ export class ChatroomService {
     })();
   }
 
+  /**
+   * The office has finished restoring this session's terminal: recover its deliveries from before the restart,
+   * which startDelivery left waiting for it. Nothing for a session that had none waiting.
+   */
+  async resumeDelivery(sessionId: string): Promise<void> {
+    if (!this.recoveryWaits.has(sessionId) || !this.deliveryReady || !this.pendingStore) return;
+    await this.deliveryStart?.catch(() => undefined);
+    if (!this.recoveryWaits.delete(sessionId) || !this.deliveryReady) return;
+    await this.recoverPendingDeliveries(sessionId);
+    void this.delivery.flush(sessionId).catch(() => undefined);
+  }
+
   async stop(): Promise<void> {
     this.deliveryReady = false;
     for (const pending of this.voteNotices.values()) clearTimeout(pending.timer);
@@ -1120,13 +1140,20 @@ export class ChatroomService {
     this.pendingStore?.close();
   }
 
-  /** Restore only the exact queued identities: a newer seen mark cannot cover an older hole. */
-  private async recoverPendingDeliveries(): Promise<void> {
+  /**
+   * Restore only the exact queued identities: a newer seen mark cannot cover an older hole. `only`: of that one
+   * session. A session whose terminal is still being restored keeps its entries until `resumeDelivery`.
+   */
+  private async recoverPendingDeliveries(only?: string): Promise<void> {
     const pending = this.pendingStore!;
     const uncertain = new Map<string, number>();
     const gone = new Set<string>();
     for (const entry of pending.list()) {
-      if (gone.has(entry.sessionId)) continue;
+      if (gone.has(entry.sessionId) || (only !== undefined && entry.sessionId !== only)) continue;
+      if (only === undefined && this.deps.restoring?.(entry.sessionId)) {
+        this.recoveryWaits.add(entry.sessionId);
+        continue;
+      }
       const room = this.store.get(entry.roomId);
       const member = room?.members.find((m) => m.sessionId === entry.sessionId);
       const session = this.deps.getSession(entry.sessionId);

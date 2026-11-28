@@ -47,10 +47,11 @@ function fixture(database = false) {
       },
     });
   const alerts: string[] = [];
-  const create = async (deferDeliveryRecovery = false) => {
+  const create = async (deferDeliveryRecovery = false, restoring?: (id: string) => boolean) => {
     const s = new ChatroomService({
       file: join(dir, 'chatrooms.json'),
       deferDeliveryRecovery,
+      restoring,
       database: database ? join(dir, 'chat.db') : undefined,
       getSession: (id) => sessions.get(id),
       broadcast: () => {},
@@ -939,5 +940,40 @@ describe('pending delivery durability', () => {
     db.exec('PRAGMA user_version = 2');
     db.close();
     expect(() => PendingDeliveryStore.open(future)).toThrow('Unsupported pending delivery schema');
+  });
+});
+
+describe('restart delivery while one terminal is still being restored', () => {
+  it('delivers to everyone else at once and to that member once its terminal is back, losing nothing', async () => {
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    a.addMember(room.id, 'bob', {});
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task from before the restart', ['alice', 'bob']);
+    await f.stop(a);
+    f.ready();
+    // The office restarted: bob's terminal is back, alice's laptop runs but her terminal is not attached yet.
+    const alice = f.sessions.get('alice')!;
+    f.sessions.delete('alice');
+    const restoring = new Set(['alice']);
+    const b = await f.create(true, (id) => restoring.has(id));
+    await b.startDelivery();
+    b.post(room.id, { kind: 'user', name: 'Owner' }, 'task during the restore', ['alice']);
+    await b.delivery.flushAll();
+    expect(f.writes.bob).toHaveLength(1);
+    expect(f.writes.bob[0]).toContain('task from before the restart');
+    expect(f.writes.alice).toEqual([]);
+    expect(b.delivery.waitingFor('alice')?.reason).toBe('restoring');
+    // Her terminal is attached again: what waited for her is delivered once.
+    f.sessions.set('alice', alice);
+    restoring.delete('alice');
+    await b.resumeDelivery('alice');
+    f.tick();
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+    expect(f.writes.alice[0]).toContain('task from before the restart');
+    expect(f.writes.alice[0]).toContain('task during the restore');
+    expect(f.writes.bob).toHaveLength(1);
   });
 });

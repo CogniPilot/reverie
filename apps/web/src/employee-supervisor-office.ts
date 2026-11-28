@@ -91,6 +91,8 @@ export interface OfficeSupervisorDeps {
   readonly laptops?: DockerSupervisorLaptops;
   /** The laptop runtime's own last attempt to attach each office terminal. */
   restorations(): readonly { employeeId: string; state: 'attached' | 'held'; code?: string }[];
+  /** The office is still attaching this employee's terminal after it started; no step is taken for it until then. */
+  viewRestoring?(employeeId: string): boolean;
   providerHealth?(employee: CompanyEmployee): { state: 'healthy' | 'dead' | 'unknown' } | undefined;
   ownerStopPending(sessionId: string): boolean;
   readonly moves: Pick<
@@ -211,9 +213,11 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
           ? 'recovery-pending'
           : deps.laptops?.flightActive(employee.id)
             ? 'continuation-flight'
-            : session?.paneLifecycleInFlight
-              ? 'lifecycle-in-progress'
-              : undefined;
+            : deps.viewRestoring?.(employee.id)
+              ? 'view-restoring'
+              : session?.paneLifecycleInFlight
+                ? 'lifecycle-in-progress'
+                : undefined;
   const glance: EmployeeSupervisorPorts['glance'] = (employee) => {
     const session = deps.session(employee.sessionId);
     const rows = deps.company.registeredEmployees();

@@ -99,6 +99,13 @@ export interface DeliveryDeps {
   transcriptCheckDelaysMs?: readonly number[];
   /** False while the server is restoring its session registry; missing entries are not gone yet. */
   isReady?: () => boolean;
+  /**
+   * True while the office is still attaching this one session's terminal after it started (its laptop runs; the
+   * office has not reached it, or the attach has not finished). Its missing entry is not gone yet and nothing is
+   * typed into it: its queue waits for it, as the whole registry did before delivery started. Every other session
+   * is delivered to meanwhile.
+   */
+  restoring?: (sessionId: string) => boolean;
   /** Opened before delivery starts; only message identities are persisted. */
   pendingStore?: () => PendingDeliveryStore | undefined;
   onPersistenceError?: (error: unknown) => void;
@@ -573,7 +580,7 @@ function wakeByRoom(
  */
 export type DeliveryWaitReason =
   | 'paused' | 'delivery_unavailable' | 'not_running' | 'dialog_open' | 'working' | 'input_closed' | 'unconfirmed_unread' | 'not_idle'
-  | 'provider_error';
+  | 'provider_error' | 'restoring';
 
 /** Plain words for each reason, as the member list and `agent chat who` show them. */
 export const DELIVERY_WAIT_TEXT: Readonly<Record<DeliveryWaitReason, string>> = {
@@ -584,6 +591,7 @@ export const DELIVERY_WAIT_TEXT: Readonly<Record<DeliveryWaitReason, string>> = 
   working: 'busy with a turn',
   input_closed: 'its terminal is not taking chat input',
   unconfirmed_unread: 'earlier lines are unconfirmed and its composer is not provably empty',
+  restoring: 'the office is still attaching its terminal after a restart',
   not_idle: 'its terminal was not idle when the line was about to be typed',
   provider_error: 'its last wake ended at once on a provider error, such as a usage limit or a prompt that is too long, so the next one waits a while',
 };
@@ -940,7 +948,7 @@ export class ChatroomDelivery {
       if (options.deliveryId) this.durable((store) => store.remove([options.deliveryId!]));
       return;
     }
-    if (this.deps.isReady?.() !== false && !this.deps.getSession(sessionId)) {
+    if (this.deps.isReady?.() !== false && !this.deps.getSession(sessionId) && !this.deps.restoring?.(sessionId)) {
       this.forget(sessionId);
       return;
     }
@@ -1150,6 +1158,12 @@ export class ChatroomDelivery {
     }
     if (this.persistenceFailed || this.deps.isReady?.() === false) {
       this.noteWait(sessionId, 'delivery_unavailable');
+      return false;
+    }
+    // Also while its terminal object exists but the attach that made it has not finished: what was unconfirmed
+    // before the restart is held for inspection only once it has.
+    if (this.deps.restoring?.(sessionId)) {
+      this.noteWait(sessionId, 'restoring');
       return false;
     }
     const session = this.deps.getSession(sessionId);
