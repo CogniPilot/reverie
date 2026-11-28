@@ -15,6 +15,12 @@ import {
 const NOW = Date.UTC(2026, 10, 27, 12, 0, 0);
 const MIN = 60_000;
 const screen = (...rows: string[]) => ['some earlier output', ...rows, '❯ ', '  ? for shortcuts'].join('\n');
+const GLYPH = '❯';
+const WAKE = '❯ Reverie: new chat messages are waiting. Read them with reverie agent chat read.';
+/** Turns that each failed at once on the provider's error row `text`, as Claude Code draws them. */
+const failedTurns = (text: string, times = 1) =>
+  screen(...Array.from({ length: times }, () => [WAKE, `  ⎿  ${text}`]).flat());
+const read = (text: string | null) => readPlanScreen(text, NOW, GLYPH);
 
 const plan = (id: string, over: Partial<FallbackPlan> = {}): FallbackPlan => ({
   id,
@@ -38,7 +44,7 @@ describe('readPlanScreen: a plan that refuses use, a limit, or nothing', () => {
     ['API Error: 403 {"type":"error","error":{"type":"permission_error"}}', /403/],
     ['Credit balance is too low', /never buys/],
   ])('reads %s as a refusal', (text, reason) => {
-    const reading = readPlanScreen(screen(text), NOW);
+    const reading = read(failedTurns(text));
     expect(reading?.kind).toBe('refused');
     expect(reading && reading.kind === 'refused' && reading.reason).toMatch(reason);
   });
@@ -48,7 +54,7 @@ describe('readPlanScreen: a plan that refuses use, a limit, or nothing', () => {
     'Your access token could not be refreshed because your refresh token was already used.',
     'Invalid API key · Please run /login',
   ])('leaves %s to the sign-in repair: it is one copy of the sign-in, not the account', (text) => {
-    expect(readPlanScreen(screen(text), NOW)).toEqual({ kind: 'clear', extraUsage: false });
+    expect(read(failedTurns(text))).toEqual({ kind: 'clear', extraUsage: false });
   });
 
   it.each([
@@ -59,45 +65,84 @@ describe('readPlanScreen: a plan that refuses use, a limit, or nothing', () => {
     'API Error: 429 {"type":"error","error":{"type":"rate_limit_error"}}',
     "You're out of extra usage · resets 1pm (America/Los_Angeles)",
   ])('reads %s as a limit that resets by itself, never a refusal', (text) => {
-    expect(readPlanScreen(screen(text), NOW)).toEqual({ kind: 'limit' });
+    expect(read(failedTurns(text))).toEqual({ kind: 'limit' });
   });
 
   it('reads a limit when a refusal shows beside it: the plan works and resets by itself', () => {
-    expect(readPlanScreen(screen('API Error: 403 permission_error', '5-hour limit reached ∙ resets 8pm'), NOW)).toEqual(
-      {
-        kind: 'limit',
-      }
-    );
+    expect(read(screen(WAKE, '  ⎿  API Error: 403 permission_error', '5-hour limit reached ∙ resets 8pm'))).toEqual({
+      kind: 'limit',
+    });
   });
 
   it('reads only the bottom of the screen, and nothing from a screen it cannot read', () => {
-    const old = ['Your organization has been disabled.', ...Array.from({ length: 30 }, (_, i) => `line ${i}`)].join(
-      '\n'
-    );
-    expect(readPlanScreen(old, NOW)).toEqual({ kind: 'clear', extraUsage: false });
-    expect(readPlanScreen(null, NOW)).toBeNull();
+    const old = [
+      WAKE,
+      '  ⎿  Your organization has been disabled.',
+      ...Array.from({ length: 30 }, (_, i) => `line ${i}`),
+    ].join('\n');
+    expect(read(old)).toEqual({ kind: 'clear', extraUsage: false });
+    expect(read(null)).toBeNull();
   });
 
   it('notes extra usage on a screen that is not at a limit', () => {
-    expect(readPlanScreen(screen('Now using extra usage'), NOW)).toEqual({ kind: 'clear', extraUsage: true });
+    expect(read(screen('Now using extra usage'))).toEqual({ kind: 'clear', extraUsage: true });
   });
 });
 
-describe('a refusal must last before the plan is unusable', () => {
-  const refused = readPlanScreen(screen('Your organization has been disabled.'), NOW);
-  it('holds only after ten minutes of refusals on every look', () => {
-    let run = nextRefusalRun(undefined, refused, 'a', NOW);
-    run = nextRefusalRun(run, refused, 'a', NOW + 9 * MIN);
+describe('readPlanScreen: an agent’s own words are never a refusal', () => {
+  it.each([
+    'The endpoint answers 403 Forbidden when the token lacks the scope, so I added the scope.',
+    'Done: the subscription is now cancelled in the billing test fixture.',
+    'The account is disabled after five failed logins; the test covers that.',
+    'plan mode ended',
+  ])('reads the answer %s as clear', (text) => {
+    expect(read(screen(WAKE, `● ${text}`))).toEqual({ kind: 'clear', extraUsage: false });
+    expect(read(screen(WAKE, '● Bash(npm test)', `  ⎿  ${text}`, '● All tests pass.'))).toEqual({
+      kind: 'clear',
+      extraUsage: false,
+    });
+  });
+
+  it('reads a refusal only on the newest turn: an older failed turn the agent worked past is clear', () => {
+    const past = screen(WAKE, '  ⎿  API Error: 403 permission_error', WAKE, '● Read the messages and answered.');
+    expect(read(past)).toEqual({ kind: 'clear', extraUsage: false });
+  });
+
+  it('counts the newest turns in a row that failed on a refusal, and reads nothing for a CLI it cannot read', () => {
+    const two = failedTurns('Credit balance is too low', 2);
+    expect(read(two)).toMatchObject({ kind: 'refused', turns: 2 });
+    expect(readPlanScreen(two, NOW, '›')).toEqual({ kind: 'clear', extraUsage: false });
+  });
+});
+
+describe('a refusal must last, over separate turns, before the plan is unusable', () => {
+  const one = read(failedTurns('Your organization has been disabled.'));
+  const next = read(failedTurns('Your organization has been disabled.', 2));
+  it('holds only after ten minutes of refusals on every look and on two separate turns', () => {
+    let run = nextRefusalRun(undefined, one, 'a', NOW);
+    run = nextRefusalRun(run, one, 'a', NOW + 9 * MIN);
     expect(refusalHolds(run)).toBe(false);
-    run = nextRefusalRun(run, refused, 'a', NOW + 10 * MIN);
+    // The same one turn for as long as it lasts is one agent's one turn: it never marks the plan.
+    for (let minute = 10; minute <= 60; minute += 10) run = nextRefusalRun(run, one, 'a', NOW + minute * MIN);
+    expect(run?.turns).toBe(1);
+    expect(refusalHolds(run)).toBe(false);
+    run = nextRefusalRun(run, next, 'a', NOW + 61 * MIN);
+    expect(run?.turns).toBe(2);
+    expect(refusalHolds(run)).toBe(true);
+  });
+  it('counts a turn that replaced the last one on screen as a separate turn', () => {
+    const other = read(screen(WAKE, '● Answered.', WAKE, '  ⎿  Your organization has been disabled.'));
+    let run = nextRefusalRun(undefined, one, 'a', NOW);
+    run = nextRefusalRun(run, other, 'a', NOW + 10 * MIN);
+    expect(run?.turns).toBe(2);
     expect(refusalHolds(run)).toBe(true);
   });
   it('ends at a look that shows the plan working or at a limit, and starts over on another plan', () => {
-    const run = nextRefusalRun(undefined, refused, 'a', NOW);
+    const run = nextRefusalRun(undefined, one, 'a', NOW);
     expect(nextRefusalRun(run, { kind: 'clear', extraUsage: false }, 'a', NOW + MIN)).toBeUndefined();
     expect(nextRefusalRun(run, { kind: 'limit' }, 'a', NOW + MIN)).toBeUndefined();
     expect(nextRefusalRun(run, null, 'a', NOW + MIN)).toBe(run);
-    expect(nextRefusalRun(run, refused, 'b', NOW + MIN)?.since).toBe(NOW + MIN);
+    expect(nextRefusalRun(run, one, 'b', NOW + MIN)?.since).toBe(NOW + MIN);
   });
 });
 

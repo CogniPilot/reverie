@@ -94,6 +94,7 @@ function ports(w: World): PlanFallbackPorts {
     granted: () => w.granted,
     employees: () => w.employees,
     screen: async (e) => w.screens.get(e.id) ?? '❯ ',
+    glyph: () => '❯',
     turn: (e) => w.turns.get(e.id) ?? { turn: 'idle', idleSince: w.now - 5 * MIN },
     signedInNowhere: (id) => w.nowhere.has(id),
     signedInSomewhere: (id) => w.somewhere.has(id),
@@ -272,7 +273,11 @@ describe('plan fallback: a plan signed in nowhere', () => {
 });
 
 describe('plan fallback: a plan that refuses use, and a limit', () => {
-  const disabled = 'API Error: 403 {"type":"error","error":{"type":"permission_error"}}\n❯ ';
+  const wake = '❯ Reverie: new chat messages are waiting. Read them with reverie agent chat read.';
+  const error403 = '  ⎿  API Error: 403 {"type":"error","error":{"type":"permission_error"}}';
+  /** Two wakes that each failed at once on the provider's 403, then the composer. */
+  const disabled = [wake, error403, wake, error403, '❯ '].join('\n');
+  const quoted403 = [wake, '● The endpoint answers 403 Forbidden without the scope; I added it.', '❯ '].join('\n');
 
   it('moves only after the refusal was on every look for ten minutes', async () => {
     const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
@@ -283,6 +288,43 @@ describe('plan fallback: a plan that refuses use, and a limit', () => {
     await look(w, fallback, 2);
     expect(w.begun).toHaveLength(1);
     expect(w.begun[0]!.input.handoff).toMatch(/403/);
+  });
+
+  it('never takes an agent’s own words for a refusal, and never moves a colleague for them', async () => {
+    const w = world([employee('ada', 'max-a'), employee('bob', 'max-a')], [reading('max-a'), reading('max-b')]);
+    w.screens.set('bob', quoted403);
+    const fallback = new PlanFallback(ports(w));
+    for (let i = 0; i < 30; i++) await look(w, fallback);
+    expect(w.begun).toHaveLength(0);
+    expect(w.posts).toHaveLength(0);
+    expect(w.saved.marks).toEqual({});
+  });
+
+  it('never marks a plan for one failed turn, however long it stays on screen', async () => {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
+    w.screens.set('ada', [wake, error403, '❯ '].join('\n'));
+    const fallback = new PlanFallback(ports(w));
+    for (let i = 0; i < 60; i++) await look(w, fallback);
+    expect(w.begun).toHaveLength(0);
+    w.screens.set('ada', disabled);
+    await look(w, fallback);
+    expect(w.begun.map((row) => row.input.employeeId)).toEqual(['ada']);
+  });
+
+  it('moves only the employee whose own screen shows the refusal, never a colleague on the same plan', async () => {
+    const w = world([employee('ada', 'max-a'), employee('bob', 'max-a')], [reading('max-a'), reading('max-b')]);
+    w.screens.set('bob', disabled);
+    const fallback = new PlanFallback(ports(w));
+    for (let i = 0; i < 12; i++) await look(w, fallback);
+    expect(w.begun.map((row) => row.input.employeeId)).toEqual(['bob']);
+    finish(w);
+    w.screens.set('bob', '❯ ');
+    for (let i = 0; i < 180; i++) await look(w, fallback);
+    expect(w.begun.map((row) => row.input.employeeId)).toEqual(['bob']);
+    expect(fallback.reports(undefined).map((row) => row.employeeId)).toEqual(['bob']);
+    await expect(
+      fallback.requestPlanMove({ employeeId: 'ada', toAccount: 'max-b', reason: 'test', kind: 'away' })
+    ).rejects.toThrow(/own screen does not show/);
   });
 
   it('never moves for a usage limit, which resets by itself', async () => {

@@ -119,6 +119,8 @@ export interface PlanFallbackPorts {
   employees(): readonly FallbackEmployee[];
   /** The agent's screen, or null when it cannot be read. */
   screen(employee: FallbackEmployee): Promise<string | null>;
+  /** The composer glyph of the agent's CLI, by which its turns are told apart on the screen. */
+  glyph(employee: FallbackEmployee): string;
   /** What the office's terminal shows of the agent's turn. From memory. */
   turn(employee: FallbackEmployee): FallbackTurnReading;
   /** The sign-in reconciler's fresh verdict that this Claude plan is signed in nowhere. */
@@ -294,7 +296,10 @@ export class PlanFallback {
     if (!employee.docker || employee.bindingMigration || !employee.plan)
       refuse('The employee does not work on a plan in a laptop of their own right now');
     if (employee.plan!.id === input.toAccount) refuse('The employee is already on that plan');
-    if (kind === 'away' && !this.#active(employee.plan!.id)) refuse('The employee’s plan can be used');
+    const mark = this.#active(employee.plan!.id);
+    if (kind === 'away' && !mark) refuse('The employee’s plan can be used');
+    if (kind === 'away' && mark!.kind === 'refused' && !this.#showsRefusal(employee, mark!))
+      refuse('The employee’s own screen does not show the provider’s refusal');
     if (kind === 'back' && this.#state.placements[employee.id]?.originalAccountId !== input.toAccount)
       refuse('That is not the plan the office moved the employee off');
     const busy = this.ports.busy(employee);
@@ -406,6 +411,16 @@ export class PlanFallback {
     if (!reading.background) this.#background.delete(employee.id);
     else if (!this.#background.has(employee.id)) this.#background.set(employee.id, now);
     return fallbackTurnGate(reading, this.#background.get(employee.id), now, this.policy);
+  }
+
+  /**
+   * The employee's own screen shows the provider's refusal of their plan now: the newest turn on it failed at once on
+   * a refusal row at the last look. A plan another employee's screen marked refused moves only such an employee.
+   */
+  #showsRefusal(employee: FallbackEmployee, mark: PlanFallbackMark): boolean {
+    if (mark.kind !== 'refused') return true;
+    const run = this.#runs.get(employee.id);
+    return !!run && run.accountId === employee.plan?.id;
   }
 
   #active(accountId: string): PlanFallbackMark | undefined {
@@ -555,7 +570,7 @@ export class PlanFallback {
       const screen = await this.ports.screen(employee).catch(() => null);
       const stale = screen !== null && this.#stale.get(employee.id) === digest(bottomRows(screen));
       if (!stale) this.#stale.delete(employee.id);
-      const reading = stale ? null : readPlanScreen(screen, now);
+      const reading = stale ? null : readPlanScreen(screen, now, this.ports.glyph(employee));
       const run = nextRefusalRun(this.#runs.get(employee.id), reading, employee.plan!.id, now);
       if (run) this.#runs.set(employee.id, run);
       else this.#runs.delete(employee.id);
@@ -725,7 +740,7 @@ export class PlanFallback {
       const mark = this.#active(plan.id),
         placement = this.#state.placements[employee.id];
       if (this.#state.inFlight?.employeeId === employee.id) this.#reportMoving(employee, this.#state.inFlight);
-      else if (mark) await this.#away(employee, mark, await read(), now);
+      else if (mark && this.#showsRefusal(employee, mark)) await this.#away(employee, mark, await read(), now);
       else if (placement && placement.movedTo === plan.id) await this.#back(employee, placement, await read(), now);
     }
   }
@@ -829,7 +844,9 @@ export class PlanFallback {
       const notice = this.#state.notices[id];
       if (notice && notice.since === mark.since && now - notice.at < this.policy.noticeRepeatMs) continue;
       const affected = employees.filter(
-        (row) => row.plan?.id === id || this.#state.placements[row.id]?.originalAccountId === id
+        (row) =>
+          (row.plan?.id === id && this.#showsRefusal(row, mark)) ||
+          this.#state.placements[row.id]?.originalAccountId === id
       );
       if (!affected.length) continue;
       const label = affected.find((row) => row.plan?.id === id)?.plan?.label ?? this.#labelOf(id, affected);

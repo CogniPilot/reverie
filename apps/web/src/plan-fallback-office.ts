@@ -10,6 +10,7 @@ import fs from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CompanyService } from './company-service.js';
 import type { CompanySettings } from './company-types.js';
+import { getCli } from './config/cli-registry/registry.js';
 import { readParkedScreen, readTerminalTurn, type SupervisedScreenTerminal } from './employee-supervisor-policy.js';
 import type { PlanAccount, PlanRow } from './plan-accounts.js';
 import type { FallbackEmployee, FallbackPlanReading, PlanFallbackPorts } from './plan-fallback.js';
@@ -23,6 +24,7 @@ import { accountReplacementForProvider } from './utils/account-replacement-profi
 const SIGN_IN_FRESH_MS = 3 * 60_000;
 
 interface FallbackSession extends SupervisedScreenTerminal {
+  readonly mode?: string;
   readScreenAsync(): Promise<string | null>;
 }
 
@@ -107,6 +109,10 @@ export function officePlanFallbackPorts(deps: OfficePlanFallbackDeps): PlanFallb
     granted,
     employees,
     screen: async (employee) => (await deps.session(employee.sessionId)?.readScreenAsync()) ?? null,
+    glyph: (employee) => {
+      const mode = deps.session(employee.sessionId)?.mode;
+      return (mode && getCli(mode)?.capabilities.workDetect?.promptGlyph) || '';
+    },
     turn: (employee) => {
       const session = deps.session(employee.sessionId);
       const parked = readParkedScreen(session).startupScreen;

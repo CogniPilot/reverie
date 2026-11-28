@@ -1502,14 +1502,23 @@ office who works in a laptop on a plan:
   verdict above (two reads in a row of every holder, none usable), and only
   from a read less than three minutes old. For a Codex plan, the Plans page's
   provider read says signed out on reads five minutes apart.
-- *Refused by the provider* although signed in: the bottom fifteen rows of the
-  employee's own screen show an account disabled or suspended, a subscription
-  that is not active, a demand for credit, or a 403 refusal of the account, on
-  every look for ten minutes while the agent is not in a turn. A refused or
-  revoked copy of a sign-in (401, "Please run /login", a refresh token already
-  used) is not this: the reconciler replaces that copy, and with no working
-  copy anywhere the plan is signed in nowhere. A refusal on one screen does
-  not count while another agent on the same plan is in a turn.
+- *Refused by the provider* although signed in: the newest turn on the
+  employee's own screen failed at once (no tool call, no answer), and the
+  provider's own error row of that turn (the `⎿` row) reports an account
+  disabled or suspended, a subscription that is not active, a demand for
+  credit, or a 403 refusal of the account. This must hold on every look for
+  ten minutes while the agent is not in a turn, and on at least two separate
+  turns, before the plan is marked refused. What an agent writes in an answer
+  or a tool's output is never read for this, so an agent that quotes a 403 or
+  writes "the account is disabled" marks nothing. Only a CLI whose turns the
+  office can tell apart on screen (Claude Code today) can show a refusal; any
+  other plan is unusable only when signed out. A refused or revoked copy of a
+  sign-in (401, "Please run /login", a refresh token already used) is not
+  this: the reconciler replaces that copy, and with no working copy anywhere
+  the plan is signed in nowhere. A refusal on one screen does not count while
+  another agent on the same plan is in a turn. A plan marked refused moves
+  only an employee whose own screen shows the refusal at that moment; a
+  colleague on the same plan whose screen is clear stays where they are.
 - *Never a usage limit.* A screen that shows any limit (five-hour, weekly,
   per-model, rate limited, out of extra usage, "try again in") reads as a
   limit whatever else it shows. A limit resets by itself; auto-resume and the
