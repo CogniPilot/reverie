@@ -299,6 +299,7 @@ import { registerEmployeeContextRoutes } from './routes/employee-context-routes.
 import { registerEmployeeJournalRoutes } from './routes/employee-journal-routes.js';
 import { EmployeeJournalStore } from '../employee-journal.js';
 import { registerCompanyHireRoutes } from './routes/company-hire-routes.js';
+import { DeferredLaunches } from '../deferred-launch.js';
 import { registerSessionRuntimeRoutes, resumeOwnerStops } from './routes/session-runtime-routes.js';
 import { registerProviderHoldRoutes } from './routes/provider-hold-routes.js';
 import { ServerHealthMetadataProvider } from '../session-health-provider.js';
@@ -1970,9 +1971,13 @@ export class WebServer extends EventEmitter {
         );
       },
     });
+    // The hire's one-time permissions to save a new employee's session without launching it in the office: in the
+    // laptop runtime the laptop's set-up launches the agent, in the employee's own laptop.
+    const deferredLaunches = new DeferredLaunches();
     this.remoteWake = registerSessionRoutes(this.app, ctx, {
       verifiedOwner,
       company: this.companyService,
+      deferredLaunches,
       resumeTakeover: {
         rooms: () => this.chatroomService.rooms(),
         audit: (entry) => this.chatroomService.auditEntry(entry),
@@ -2119,7 +2124,18 @@ export class WebServer extends EventEmitter {
           const value = req.headers[name];
           if (typeof value === 'string') headers[name] = value;
         }
-        const response = await this.app.inject({ method: 'POST', url: '/api/quick-start', headers, payload: body });
+        const deferral = dockerRuntime ? deferredLaunches.issue() : undefined;
+        let response: Awaited<ReturnType<typeof this.app.inject>>;
+        try {
+          response = await this.app.inject({
+            method: 'POST',
+            url: '/api/quick-start',
+            headers,
+            payload: deferral ? { ...body, launchDeferral: deferral } : body,
+          });
+        } finally {
+          if (deferral) deferredLaunches.release(deferral);
+        }
         const json = response.json() as {
           success?: boolean;
           error?: string;
@@ -2136,6 +2152,14 @@ export class WebServer extends EventEmitter {
       },
       stop: (id) => this.cleanupSession(id, true, 'hire_rollback'),
       forget: (owner, id) => this.companyService.removeTemporaryAgent(owner, id).catch(() => undefined),
+      ...(dockerRuntime
+        ? {
+            laptop: {
+              request: (sessionId: string, owner: string | undefined) => dockerRuntime.requestFirstLaptop(sessionId, owner),
+              hired: (sessionId: string) => this.discardPartiallyBuiltSession(sessionId),
+            },
+          }
+        : {}),
     });
     // The server's board (one per console): issues, milestones, wins, blockers, decisions, focus. Audited writes.
     const boardStore = new BoardStore(dataPath('board.json'));

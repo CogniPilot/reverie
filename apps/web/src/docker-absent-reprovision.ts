@@ -202,6 +202,92 @@ export function dockerReprovisionHoldDetail(
 function persisted<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
+/** The image's own PATH entry, when the Engine describes exactly that image with exactly one. */
+export async function reprovisionImagePath(
+  command: Pick<DockerEngineCommand, 'run'>,
+  imageId: string
+): Promise<string | undefined> {
+  try {
+    const rows = z
+      .array(
+        z.object({ Id: z.string(), Config: z.object({ Env: z.array(z.string().max(16384)).max(256).nullable() }) })
+      )
+      .length(1)
+      .parse(JSON.parse(await command.run(['image', 'inspect', imageId])));
+    const paths = (rows[0]!.Config.Env ?? []).filter((value) => value.startsWith('PATH='));
+    return rows[0]!.Id === imageId && paths.length === 1 ? paths[0] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+/** The image a new source is created from. The qualified worker image is itself an accepted source; prefer it. */
+export async function reprovisionImage(
+  command: Pick<DockerEngineCommand, 'run'>,
+  configuration: Pick<DockerAbsentReprovisionConfiguration, 'workerImageId' | 'sourceImageIds'>
+): Promise<{ imageId: string; path: string }> {
+  const candidates = [...new Set([configuration.workerImageId, ...configuration.sourceImageIds])];
+  for (const imageId of candidates) {
+    const path = await reprovisionImagePath(command, imageId);
+    if (path) return { imageId, path };
+  }
+  return refuse('DOCKER_REPROVISION_SOURCE_IMAGE_UNAVAILABLE');
+}
+/** What the seat preparation of a new source reads: the Engine port, the image of its helper, the office's own
+ * sign-in copies and the company, for the label of a plan that is signed out. */
+export interface ReprovisionSeatDeps {
+  readonly command: Pick<DockerEngineCommand, 'prepareSeatDirectory'>;
+  readonly workerImageId: string;
+  readonly seatAccounts: DockerAbsentReprovisionSeatAccounts | undefined;
+  readonly company: Pick<CompanyService, 'store'>;
+}
+/** See `DockerAbsentReprovision.#seat`, which this is. `home` is the host folder of the employee's private home. */
+export async function prepareReprovisionSeat(
+  deps: ReprovisionSeatDeps,
+  operationId: string,
+  account: DockerReprovisionAccount | undefined,
+  home: string,
+  template: DockerLaptopTemplate,
+  current: () => void
+): Promise<void> {
+  if (account?.kind !== 'seat-mount') return;
+  const profileId = account.path.slice(REPROVISION_ACCOUNT_ROOT.length);
+  if (account.source !== reprovisionSeatSource(home, profileId)) return;
+  if (!deps.command.prepareSeatDirectory) return refuse('DOCKER_REPROVISION_SEAT_PREPARATION_UNAVAILABLE');
+  const provider = account.key === 'CLAUDE_CONFIG_DIR' ? ('anthropic' as const) : ('openai' as const),
+    accounts = deps.seatAccounts;
+  let signIn: DockerSeatSignIn | undefined;
+  try {
+    signIn = await accounts?.capture(profileId, provider, current);
+    current();
+    const receipt = await deps.command.prepareSeatDirectory(
+      'reverie-boxed-seat-prepare-' + operationId.replaceAll('-', ''),
+      { imageId: deps.workerImageId, user: template.user, homeSource: home, profileId, provider },
+      current,
+      signIn?.authText()
+    );
+    current();
+    // Without a plan account service nothing is known about the office's
+    // sign-in, and the folder alone is all this office can provide.
+    if (accounts && receipt.credential === 'absent') {
+      const profile = deps.company.store
+        .snapshot()
+        .employees.find((value) => value.runtimeRecipe?.subscriptionProfile?.id === profileId)
+        ?.runtimeRecipe?.subscriptionProfile;
+      refuse('DOCKER_REPROVISION_SEAT_ACCOUNT_SIGNED_OUT', {
+        seatProfile: { id: profileId, ...(profile ? { label: profile.label.slice(0, 100) } : {}) },
+      });
+    }
+  } catch (cause) {
+    if (cause instanceof DockerEmployeeContinuationError) throw cause;
+    refuse('DOCKER_REPROVISION_SEAT_PREPARATION_UNCONFIRMED', cause);
+  } finally {
+    try {
+      signIn?.close();
+    } catch {
+      /* Read-only handles of the office's own account; its copy is already zeroed. */
+    }
+  }
+}
 export class DockerAbsentReprovision {
   /** The employees with a reprovision or rebuild in flight, and when each began. */
   readonly #flights = new Map<string, number>();
@@ -278,28 +364,11 @@ export class DockerAbsentReprovision {
     for (const seen of await this.#sources(employeeId)) found.add(seen);
     return [...found].sort();
   }
-  async #imagePath(imageId: string): Promise<string | undefined> {
-    try {
-      const rows = z
-        .array(
-          z.object({ Id: z.string(), Config: z.object({ Env: z.array(z.string().max(16384)).max(256).nullable() }) })
-        )
-        .length(1)
-        .parse(JSON.parse(await this.command.run(['image', 'inspect', imageId])));
-      const paths = (rows[0]!.Config.Env ?? []).filter((value) => value.startsWith('PATH='));
-      return rows[0]!.Id === imageId && paths.length === 1 ? paths[0] : undefined;
-    } catch {
-      return undefined;
-    }
+  #imagePath(imageId: string): Promise<string | undefined> {
+    return reprovisionImagePath(this.command, imageId);
   }
-  /** The qualified worker image is itself an accepted source; prefer it. */
-  async #image(): Promise<{ imageId: string; path: string }> {
-    const candidates = [...new Set([this.configuration.workerImageId, ...this.configuration.sourceImageIds])];
-    for (const imageId of candidates) {
-      const path = await this.#imagePath(imageId);
-      if (path) return { imageId, path };
-    }
-    return refuse('DOCKER_REPROVISION_SOURCE_IMAGE_UNAVAILABLE');
+  #image(): Promise<{ imageId: string; path: string }> {
+    return reprovisionImage(this.command, this.configuration);
   }
   /** The surviving per-worker office API bridge gives the laptop its only
    * network, as on an ordinary boxed destination. This workflow creates none. */
@@ -1656,44 +1725,19 @@ export class DockerAbsentReprovision {
     current: () => void
   ): Promise<void> {
     if (account?.kind !== 'seat-mount') return;
-    const home = reprovisionStorage(basis, template).home,
-      profileId = account.path.slice(REPROVISION_ACCOUNT_ROOT.length);
-    if (account.source !== reprovisionSeatSource(home, profileId)) return;
-    if (!this.command.prepareSeatDirectory) return refuse('DOCKER_REPROVISION_SEAT_PREPARATION_UNAVAILABLE');
-    const provider = account.key === 'CLAUDE_CONFIG_DIR' ? ('anthropic' as const) : ('openai' as const),
-      accounts = this.seatAccounts();
-    let signIn: DockerSeatSignIn | undefined;
-    try {
-      signIn = await accounts?.capture(profileId, provider, current);
-      current();
-      const receipt = await this.command.prepareSeatDirectory(
-        'reverie-boxed-seat-prepare-' + operationId.replaceAll('-', ''),
-        { imageId: this.configuration.workerImageId, user: template.user, homeSource: home, profileId, provider },
-        current,
-        signIn?.authText()
-      );
-      current();
-      // Without a plan account service nothing is known about the office's
-      // sign-in, and the folder alone is all this office can provide.
-      if (accounts && receipt.credential === 'absent') {
-        const profile = this.company.store
-          .snapshot()
-          .employees.find((value) => value.runtimeRecipe?.subscriptionProfile?.id === profileId)
-          ?.runtimeRecipe?.subscriptionProfile;
-        refuse('DOCKER_REPROVISION_SEAT_ACCOUNT_SIGNED_OUT', {
-          seatProfile: { id: profileId, ...(profile ? { label: profile.label.slice(0, 100) } : {}) },
-        });
-      }
-    } catch (cause) {
-      if (cause instanceof DockerEmployeeContinuationError) throw cause;
-      refuse('DOCKER_REPROVISION_SEAT_PREPARATION_UNCONFIRMED', cause);
-    } finally {
-      try {
-        signIn?.close();
-      } catch {
-        /* Read-only handles of the office's own account; its copy is already zeroed. */
-      }
-    }
+    await prepareReprovisionSeat(
+      {
+        command: this.command,
+        workerImageId: this.configuration.workerImageId,
+        seatAccounts: this.seatAccounts(),
+        company: this.company,
+      },
+      operationId,
+      account,
+      reprovisionStorage(basis, template).home,
+      template,
+      current
+    );
   }
   /**
    * An intent issued before sources carried the employee's current session: its source was labelled with the session

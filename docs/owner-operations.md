@@ -372,12 +372,101 @@ approved, there is no default: `needsHuman` says so and names the call. With
 the setting switched off, `needsHuman` names the setting. Each use is in the
 audit log (`supervisor_apply_standing_limits`, or the rebuild's own entry).
 
+A newly hired employee has neither, and is given both the same way; the next
+section says how their first laptop is made.
+
 One state is left that the office cannot leave by itself: an employee who has
-never had a laptop in this office. Every laptop operation makes a laptop from
-the record of an earlier one, which fixes where the home directory is, and the
-employee's own office network is made by the host set-up. The supervisor says
-so, goes on reading, and starts a stopped laptop of that employee as soon as
-one exists.
+never had a laptop in this office and was not hired into the laptop runtime
+(see below). Nothing on record says that a new, empty home directory is theirs,
+and the office never puts an employee who may have data elsewhere on an empty
+one. The supervisor says so, goes on reading, and starts a stopped laptop of
+that employee as soon as one exists.
+
+### A newly hired employee's first laptop
+
+`POST /api/company/hire` in the laptop runtime makes the employee's session
+the ordinary way (case folder, recipe, saved state) but does not start the
+agent inside the office: the quick start that makes it carries a one-time
+permission that only the hire's own composition in this office process can
+issue (`deferred-launch.ts`), and starts nothing. Before the employee is
+published, the hire records a first-laptop request for that session in
+`docker-first-laptop.jsonl` beside the company store; a request that cannot be
+recorded fails the hire and leaves no employee and no session behind. Once the
+employee is published, the office lets go of its own unlaunched terminal object
+(the saved session is kept), so nothing can start the agent in the office
+meanwhile. The answer carries `laptop: "requested"`.
+
+The supervisor then treats the employee like any other who has no laptop yet,
+with no owner step:
+
+1. No approved limits: the standing default limits (above), condition
+   `laptop-not-started`, code `no-policy`, step `apply-standing-limits`.
+2. Code `first-laptop` ("was hired and the office is making their first
+   laptop"), step `start-continuation` (retry tier: twenty seconds' dwell,
+   three attempts, one and five minutes apart, the ladder starting again after
+   its long backoff). The step first makes the laptop's source
+   (`DockerFirstLaptop.ensure`), then reads the policy and begins the ordinary
+   laptop set-up from that source, exactly as the owner's
+   `docker-policy`/`docker-continuation` calls do. The set-up builds the pool,
+   the destination, its limits and identity, and launches the agent in the
+   laptop. Audit: `supervisor_start_continuation`.
+3. Any set-up step that stops part-way is a laptop record like every other
+   one: the supervisor resends it, and rebuilds under the usual rules. From
+   the moment the record exists the employee is never given a first laptop
+   again.
+
+What the source is built with is derived once, at the first attempt, and kept
+in the request's record; nothing is chosen by the office:
+
+- the private home is `<stateRoot>/employees/<employeeId>/home` and the shared
+  Nix store `<stateRoot>/nix`, where every other laptop record of the company
+  has its home under that same `<stateRoot>`;
+- the layout is the standing layout: the user and scratch root every other
+  laptop has, and only the drives every one of them has, read-only;
+- the plan sign-in is routed as a rebuild routes it: a plan that launches
+  natively gets a seat folder inside the new home, into which the office places
+  its own signed-in copy of the plan. A plan the office is not signed in to
+  stays the owner's to sign in (`DOCKER_REPROVISION_SEAT_ACCOUNT_SIGNED_OUT`).
+
+Then, each step idempotent and settled by reading the Engine again:
+
+1. The home (`<stateRoot>/employees/<id>` and its `home`) and scratch
+   (`<scratchRoot>/employees/<id>` and its `tmp`) directories, mode 0700, made
+   by a fixed, networkless helper from the worker image running as the laptop
+   user (`docker-new-employee-storage.ts`). It binds only the two parents every
+   laptop already uses, neither recursively, only adds what is missing and
+   refuses a link or a directory that is not the laptop user's with mode 0700.
+2. The employee's office network `reverie-boxed-api-<employee id without
+   dashes>`, labelled `reverie.boxed.employee=<id>`, a plain local bridge, with
+   the office's own container (the one the office process runs in, under the
+   deployment name) attached as its only member and only alias
+   (`docker-office-network.ts`). This is the exact form the deployment tooling
+   accepts for a bridge the office gained while it ran; it makes none itself.
+   A bridge of that name with any other member or label is refused.
+3. The intent to create the source, written first; the worker image's store
+   preparation and the seat folder; the creation under a name derived from the
+   operation. A lost reply or an office restart finds the same container by its
+   labels and never makes a second one.
+4. The created source, read back against its configuration and the
+   continuation's own rule for a source, and recorded. A recorded source that
+   the Engine positively lists as gone, or that was made for an image the
+   office no longer accepts and never started (that one is removed first), is
+   followed by one new operation with the same plan.
+
+It never acts for an employee who has, or has had, a laptop record, a published
+laptop or a container labelled as theirs (those are rebuilt), never for a
+session the hire did not record, and never changes the employee record
+(SPEC_0007). It respects `supervisorStandingDefaults`.
+
+What still needs a person: an office in which no other employee has a laptop
+record and an approved layout and limits. There is no approved home root, user,
+scratch root, drive or limit to derive a first laptop from, and the office
+makes none up. The supervisor reports `no-policy` with "No employee of this
+office has approved resource limits" and, for the layout, "no other laptop of
+this office has one the office could build with. Create the first laptop of
+this office once with the host set-up"; the step's refusal codes are
+`DOCKER_FIRST_LAPTOP_NO_STORAGE_ROOT` and `DOCKER_FIRST_LAPTOP_NO_STANDING_LAYOUT`.
+Later hires of that office are then built from what is approved for it.
 
 ### When the fixed rules are not enough: another agent is asked
 

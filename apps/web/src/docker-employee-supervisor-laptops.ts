@@ -85,6 +85,7 @@ import { ZodError } from 'zod';
 import { CompanyError, type CompanyService } from './company-service.js';
 import type { CompanyState } from './company-types.js';
 import type { DockerAbsentReprovision, DockerAbsentReprovisionPlanMoves } from './docker-absent-reprovision.js';
+import type { DockerFirstLaptop } from './docker-first-laptop.js';
 import type { DockerLaptopLimitUpkeep } from './docker-laptop-limit-upkeep.js';
 import type { DockerPoolReconciliation } from './docker-pool-reconciliation.js';
 import { reprovisionHeads, type DockerLaptopTemplate } from './docker-absent-reprovision-data.js';
@@ -173,6 +174,8 @@ export interface DockerSupervisorLaptopDeps {
   /** The in-place repair of one finished laptop's own limits that does not ask where its employee is. */
   readonly limits?: Pick<DockerLaptopLimitUpkeep, 'finished' | 'restore' | 'flightActive'>;
   readonly absent: Pick<DockerAbsentReprovision, 'previewRebuild' | 'rebuild' | 'flightActive'>;
+  /** The first laptop of a newly hired employee (docker-first-laptop.ts). Absent where the office makes none. */
+  readonly firstLaptop?: Pick<DockerFirstLaptop, 'pending' | 'ensure' | 'flightActive'>;
   /** The plan moves' journal, for the candidate laptops that abandoned moves of an employee left behind. */
   readonly moves?: () => Pick<DockerAbsentReprovisionPlanMoves, 'abandonedCandidateRecords'> | undefined;
   /** The office's own terminal object for a session, when it has one. */
@@ -393,12 +396,13 @@ export class DockerSupervisorLaptops {
     employeeId: string
   ): Pick<
     SupervisorObservation['laptop'],
-    'record' | 'bound' | 'policyApproved' | 'templateOnRecord' | 'rebuildPending' | 'standing'
+    'record' | 'bound' | 'policyApproved' | 'templateOnRecord' | 'rebuildPending' | 'standing' | 'firstLaptop'
   > {
     const row = this.#row(employeeId);
     const state = this.deps.company.store.snapshot();
     const employee = state.employees.find((value) => value.id === employeeId);
-    const pending = !!this.#pending(employeeId);
+    const pending = !!this.#pending(employeeId),
+      first = !row && !!this.deps.firstLaptop?.pending(employeeId);
     return {
       record: row ? { phase: row.phase, version: row.version, operationId: row.request.operationId } : null,
       bound: !!employee?.dockerBinding,
@@ -413,6 +417,7 @@ export class DockerSupervisorLaptops {
           (!!this.#ownLaptopRecord(employeeId).containerId && !!this.deps.inspectLaptop),
       },
       ...(pending ? { rebuildPending: true } : {}),
+      ...(first ? { firstLaptop: true } : {}),
     };
   }
 
@@ -420,7 +425,8 @@ export class DockerSupervisorLaptops {
     return (
       this.deps.service.flightActive(employeeId) ||
       !!this.deps.limits?.flightActive(employeeId) ||
-      this.deps.absent.flightActive(employeeId)
+      this.deps.absent.flightActive(employeeId) ||
+      !!this.deps.firstLaptop?.flightActive(employeeId)
     );
   }
 
@@ -924,12 +930,17 @@ export class DockerSupervisorLaptops {
     }
   }
 
-  /** The owner's "read the policy, then continue" for a stopped source that has no set-up yet. */
+  /**
+   * The owner's "read the policy, then continue" for a stopped source that has no set-up yet. A newly hired employee
+   * who has no source yet is given one first (`DockerFirstLaptop.ensure`), under the same authority: the source a
+   * rebuild would make, from the hire's request. Asked again for a source that exists, it only reads it back.
+   */
   async start(employee: SupervisedEmployee, guard: SupervisorGuard): Promise<SupervisorActionResult> {
     if (this.#row(employee.id)) return { outcome: 'refused', detail: 'a laptop set-up already exists' };
     if (!this.glance(employee.id).policyApproved) return { outcome: 'refused', detail: 'no approved resource limits' };
     try {
       const authority = this.#authority(employee, guard);
+      if (this.deps.firstLaptop?.pending(employee.id)) await this.deps.firstLaptop.ensure(employee.id, authority);
       const selection = await this.deps.service.selection(employee.id, authority);
       if (selection.operationId !== null || selection.state !== 'stopped')
         return { outcome: 'refused', detail: 'no stopped laptop source' };

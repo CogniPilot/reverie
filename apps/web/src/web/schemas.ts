@@ -1110,6 +1110,9 @@ export const DockerQuickCreateSchema = z.object({
  */
 export const QuickStartSchema = z.object({
   pinned: z.boolean().optional(),
+  /** The office's own one-time permission to save the session without launching its agent (deferred-launch.ts).
+   *  Only the hire in the laptop runtime holds one; any other value is refused. */
+  launchDeferral: z.string().uuid().optional(),
   /** A new employee must never inherit an existing case, linked project or symlink. */
   newCaseOnly: z.boolean().optional(),
   subscriptionProfileId: z
