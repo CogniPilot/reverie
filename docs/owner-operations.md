@@ -487,12 +487,14 @@ spends no attempt of a repair step. `GET /api/company` shows the last check as
 and an audit entry `supervisor_keep_limits` are written when limits were put
 back, and once when a check starts to be refused.
 
-Four company settings switch it (`PUT /api/company/settings`, owner only):
+Five company settings switch it (`PUT /api/company/settings`, owner only):
 `supervisorEnabled` (observe, continue, wake, put a sign-in back, record the
 pool's observation), `supervisorAutoRepair` (abandon, rebuild, give standing
-limits, restart the office, recover the stopped pool) and
+limits, restart the office, recover the stopped pool),
 `supervisorStandingDefaults` (limits and layout for an employee who has none)
-are on when absent. `acceptStorageRenumbering` is off when absent: it is the
+and `supervisorPlanFallback` (move an employee whose own plan cannot be used,
+and back; [below](#an-employee-whose-own-plan-cannot-be-used)) are on when
+absent. `acceptStorageRenumbering` is off when absent: it is the
 owner's standing answer to a storage device change and is described
 [below](#the-stored-home-of-a-stopped-laptop). Its pacing state is
 `employee-supervisor.json` in the office data directory; deleting it only
@@ -1220,18 +1222,17 @@ short of that is done:
 - An office that is merely signed out itself is not that case: while the
   laptop still holds a sign-in that works, the agent is started again with it.
 
-The office does not renew a sign-in itself and does not move an employee to
-another plan by itself; see the gaps below.
+The office does not renew a sign-in itself. Under the owner's standing grant
+it moves an employee whose plan cannot be used to another plan, and back once
+their own plan can be used again; see
+[an employee whose own plan cannot be used](#an-employee-whose-own-plan-cannot-be-used).
 
 Current gaps: the reconciler carries Claude plan sign-ins only. A Codex laptop
 at its sign-in screen is repaired by the rebuild, which places the office's
 copy of `auth.json`, but its copies are not kept in step between rebuilds.
 The office holds a sign-in's refresh token inside its copy and never uses it:
 renewal is done by a provider client (a laptop's agent at its next request),
-not by the office. An employee whose plan is signed in nowhere is not moved to
-another plan automatically: a plan move launches a paid session on the
-destination plan and is admitted only for the owner's own request, and the
-supervisor can continue a held move but never choose a plan. The per-model
+not by the office. The per-model
 limit fallback (`modelLimitFallback`) changes the model within the same plan
 and does not help a plan that is signed out. After an office restart the
 office has no record that it launched a pane, so a screen it can only know by
@@ -1243,6 +1244,115 @@ sign-in is not placed for a move that waits at a sign-in screen. A start-up scre
 names is recognised only for a CLI that declares both its composer mark and its
 composer glyph (Claude Code, Codex, OpenCode), because for any other the office
 cannot show that a pane is without a composer.
+
+### An employee whose own plan cannot be used
+
+A plan can stop serving an employee in two ways that the office cannot repair
+itself. The office then moves the employee to another plan through the
+ordinary plan move, under the owner's standing grant, and back to their own
+plan once it can be used again (`plan-fallback.ts`). Signing a plan in stays
+the owner's: the office never signs in, never types at a sign-in screen and
+never automates a provider login.
+
+**What counts as unusable.** Read once a minute for every employee in the
+office who works in a laptop on a plan:
+
+- *Signed in nowhere.* For a Claude plan this is the sign-in reconciler's own
+  verdict above (two reads in a row of every holder, none usable), and only
+  from a read less than three minutes old. For a Codex plan, the Plans page's
+  provider read says signed out on reads five minutes apart.
+- *Refused by the provider* although signed in: the bottom fifteen rows of the
+  employee's own screen show an account disabled or suspended, a subscription
+  that is not active, a demand for credit, or a 403 refusal of the account, on
+  every look for ten minutes while the agent is not in a turn. A refused or
+  revoked copy of a sign-in (401, "Please run /login", a refresh token already
+  used) is not this: the reconciler replaces that copy, and with no working
+  copy anywhere the plan is signed in nowhere. A refusal on one screen does
+  not count while another agent on the same plan is in a turn.
+- *Never a usage limit.* A screen that shows any limit (five-hour, weekly,
+  per-model, rate limited, out of extra usage, "try again in") reads as a
+  limit whatever else it shows. A limit resets by itself; auto-resume and the
+  per-model fallback (`modelLimitFallback`) handle it.
+
+**The grant.** Company setting `supervisorPlanFallback` (absent means on),
+together with `supervisorEnabled` and `supervisorAutoRepair`. It is checked
+by the supervisor's plan fallback requester (`captureDockerPlanMoveFallbackRequester`
+in `docker-plan-move-requester.ts`) at capture and at every later check of the
+move, where the owner's sign-in stands for his own forced move. That requester
+admits only a forced move of the exact current employee, session, generation
+and binding, of an employee in the office, never one that brings an employee
+back into the office, and it can never settle a restored source. Everything
+else is the owner's forced move unchanged: `PlanMoves.begin`, the journal, the
+reservation, the once-only provider launch and its paid-dispatch fences. A
+move lands on a subscription the owner already pays for, with room left on it,
+so it spends no money; the rule below never picks a plan billed per use or one
+on which extra (paid) usage was seen.
+
+**The target**, by one fixed rule (`chooseFallbackTarget`):
+
+1. Another plan of the same provider; the conversation continues there.
+2. Otherwise a plan of another provider the office can start an agent on. The
+   agent starts a new, empty conversation on that provider; its home directory
+   and files are kept, and the handoff tells it so and to read its own notes,
+   the office room and its assigned work.
+
+A plan qualifies only when the Plans page reads it signed in, with a usage
+reading that is not stale showing the five-hour window under 80 % and the week
+under 90 %, not billed per use, without extra usage seen on it in the last
+seven days, not unusable itself, and not a plan a move of this employee failed
+to reach in the last six hours. Among those, the one with the fewest employees
+(counting a move on its way there), then the one with more room. When none
+qualifies, nobody is moved; the employee waits and the office keeps looking.
+
+**When a move is requested.** One at a time, office-wide, counting a move
+until the move service has closed it (a held move counts until the
+supervisor's move ladder has continued or closed it). Never for an employee
+who is out of the office, who has a plan move open, or beside a laptop
+operation or a supervisor step. Only between turns: the office terminal shows
+the pane idle and silent for two minutes (the supervisor's `paneQuiet`), or
+the agent parked on its sign-in screen; work left running in the background
+is given thirty minutes; a pane the office cannot read is waited for. The
+turn is read again immediately before the move is asked for. The move is a
+forced move because the agent of an unusable plan cannot approve its own
+switch; the office composes its handoff. At most one automatic move per
+employee per hour; a request the move service refused is asked again after ten
+minutes.
+
+**Back to their own plan.** The office records the employee's own plan before
+it asks for the first move (`plan-fallback.json`, kept across restarts with
+the move in flight). Their own plan is taken as usable again when an agent on
+it is in a turn, or the reconciler finds a usable sign-in of it (for a plan
+that was signed out), or the office's copy of its sign-in changed after it was
+last found unusable (the owner signed it in). Without any of those it is tried
+again after a day, doubled each time it turned out unusable again within a day
+of being taken as usable, up to eight days. The move back is the same request
+with the same checks, and the plan must qualify by the target rule. An
+employee the owner moved himself in between, to any plan, is left where he
+put them and the record is dropped.
+
+**What the owner is told.** One line in the office room per unusable plan:
+which plan needs his sign-in and why, who is affected, whom the office moved
+or is moving where, who waits and why. It is said again at most once a day
+while it lasts, and the record of when survives a restart. One line for each
+completed move away or back. The employee's card (`GET /api/company`, field
+`planFallback`) says `waiting`, `moving`, `moved` or `moving-back`, the
+sentence, and `needsOwner` naming the plan to sign in. `GET /api/plans/fallback`
+(the signed-in owner) lists each plan as the rule reads it: provider, signed
+in, the two windows, billed per use, employees on it and why the rule would
+not choose it.
+
+Every request, arrival, failure and forgotten record is an admin audit entry
+(`plan-fallback-move`, `plan-fallback-move-back`, `plan-fallback-moved`,
+`plan-fallback-move-failed`, `plan-fallback-forget`), and the move itself
+keeps its journal and audit as every move does.
+
+A caller that chooses a target itself, such as an appointed agent, asks
+through the same `PlanFallback.requestPlanMove(input, actor)` with its own
+actor and executor; it gets every check above, the target rule included, and
+counts toward the one move in flight.
+
+What remains the owner's: signing a plan in. If no plan qualifies, the
+employee waits until he signs one in, and the notice names it.
 
 ## Employee disk budget
 
