@@ -768,24 +768,23 @@ fn an_engine_restart_in_the_stop_window_starts_the_original_office_again() {
 }
 
 #[test]
-fn a_response_lost_to_the_restart_does_not_hold_the_restore_back() {
+fn a_stop_response_lost_to_the_restart_does_not_hold_the_restore_back() {
     namespace(
-        "a_response_lost_to_the_restart_does_not_hold_the_restore_back",
+        "a_stop_response_lost_to_the_restart_does_not_hold_the_restore_back",
         || {
             let f = Fixture::engine_bind();
             let source = source_id();
             journal(&f, &["stop-attempt"]);
+            // The stop went to the daemon that then exited; its socket file is replaced.
+            let lost = lost_stop(&f);
             f.port.effect(
                 start(&source),
                 vec![(source.as_str(), running(f.source.clone()))],
             );
             f.ready_source();
-            let error = restore_across_restart(
-                &f,
-                DeploymentError::new("DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN"),
-            );
+            let error = restore_across_restart(&f, lost);
             assert_restarted_and_restored(&f, &error, "DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN");
-            assert_eq!(f.port.posts(), vec![start(&source)]);
+            assert_eq!(f.port.posts(), vec![stop(&source), start(&source)]);
             f.close_adoption();
         },
     );
@@ -873,4 +872,76 @@ fn an_update_never_continues_across_an_engine_restart() {
         assert!(!f.operation.exists("stop-attempt"));
         f.close();
     });
+}
+
+/// The stop of the original office, sent and its response lost.
+fn lost_stop(f: &Fixture) -> DeploymentError {
+    let source = source_id();
+    f.port.lose(&stop(&source));
+    let lost = f.service.engine.stop(&source).unwrap_err();
+    assert_eq!(lost.code(), "DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN");
+    lost
+}
+fn assert_held_for_the_owner(f: &Fixture, error: &DeploymentError) {
+    assert_eq!(error.code(), "DEPLOYMENT_ENGINE_RESTARTED");
+    assert!(matches!(
+        error.source_restore(),
+        Some(SourceRestore::NotAttempted(_))
+    ));
+    assert_eq!(restore_code(error), Some(OUTCOME_UNKNOWN));
+    assert!(!f.operation.exists("rollback-attempt"));
+    assert_eq!(status(f).automatic_restore.unwrap()["decision"], "REFUSED");
+}
+
+#[test]
+fn a_candidate_start_lost_to_a_restart_is_never_followed_by_a_restore() {
+    namespace(
+        "a_candidate_start_lost_to_a_restart_is_never_followed_by_a_restore",
+        || {
+            let f = Fixture::engine_bind();
+            journal(
+                &f,
+                &[
+                    "stop-attempt",
+                    "old-rename-attempt",
+                    "old-renamed",
+                    "new-rename-attempt",
+                    "new-renamed",
+                    "start-attempt",
+                ],
+            );
+            // A restarted daemon still shows a candidate `created` whose task it
+            // killed; the candidate may have run and changed the data.
+            let error = restore_across_restart(
+                &f,
+                DeploymentError::new("DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN"),
+            );
+            assert_held_for_the_owner(&f, &error);
+            assert!(f.port.posts().is_empty());
+            f.close();
+        },
+    );
+}
+
+#[test]
+fn a_stop_queued_on_the_new_socket_holds_the_restore_back() {
+    namespace(
+        "a_stop_queued_on_the_new_socket_holds_the_restore_back",
+        || {
+            let f = Fixture::engine_bind();
+            journal(&f, &["stop-attempt"]);
+            let pins = f.service.pins(&f.operation).unwrap();
+            f.port.restart_engine(&bridge());
+            // Sent to the new socket: the new daemon may still carry it out.
+            let lost = lost_stop(&f);
+            let error = f
+                .service
+                .restoring_source(&f.operation, &pins, false, Err::<(), _>(lost))
+                .unwrap_err();
+            pins.close().unwrap();
+            assert_held_for_the_owner(&f, &error);
+            assert_eq!(f.port.posts(), vec![stop(&source_id())]);
+            f.close();
+        },
+    );
 }

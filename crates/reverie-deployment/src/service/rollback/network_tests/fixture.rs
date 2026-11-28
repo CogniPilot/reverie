@@ -88,6 +88,13 @@ impl Port {
         );
         facts.insert(request, vec![(200, Value::Null)].into());
     }
+    /// Close the connection of `request` without answering it.
+    pub(in crate::service) fn lose(&self, request: &str) {
+        self.facts
+            .lock()
+            .unwrap()
+            .insert(format!("LOSE {request}"), VecDeque::new());
+    }
     /// Answer a read with these replies in turn, the last one from then on.
     pub(in crate::service) fn statuses(&self, path: &str, values: Vec<(u16, Value)>) {
         self.facts
@@ -202,6 +209,14 @@ fn respond(mut stream: UnixStream, facts: &Facts, calls: &Mutex<Vec<String>>) {
     let method = words.next().unwrap_or("missing");
     let path = words.next().unwrap_or("missing");
     calls.lock().unwrap().push(format!("{method} {path}"));
+    if facts
+        .lock()
+        .unwrap()
+        .contains_key(&format!("LOSE {method} {path}"))
+    {
+        // The connection closes before any response: the outcome is unknown.
+        return;
+    }
     let value = response(facts, method, path);
     let (status, value) = value.unwrap_or_else(|| (500, json!({"message":"controlled refusal"})));
     let body = serde_json::to_vec(&value).unwrap();

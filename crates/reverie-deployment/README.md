@@ -225,10 +225,13 @@ seen (`engineSocketReplaced`, `defaultBridgeRecreated`, `engineAnswered`).
 The restore then returns to the original office across the restart, as
 described in "After a Docker Engine restart" below, and the output's
 `recovery` says that nothing needs fixing: begin a new preview. A response
-lost to the restart does not stop this restore, because a restarted daemon has
-no request of the old one in progress; the new console must still be provably
-unstarted. Without a sign of a restart, a lost response stops the restore as
-before. The update itself never continues after a restart.
+lost to the restart stops this restore, as any lost response does, unless
+nothing can still come of it: the stop was the last effect the update
+journaled, and the lost request went through the socket file the Engine has
+since replaced, so no daemon can still accept it (each request that changes
+something notes the socket file it connected to). Once a rename or the
+candidate start was sent, a restarted daemon can show a candidate as `created`
+although it ran and was killed, so the return stays the owner's decision. The update itself never continues after a restart.
 
 The decision is journaled as `automatic-restore` before any restore effect and
 appears in `status` as `automatic_restore`, with the cause and the outcome.

@@ -73,9 +73,8 @@ impl DeploymentService {
     /// `DEPLOYMENT_ENGINE_RESTARTED`, with its own failure kept beneath it. The
     /// restart shows as the Engine socket created again or the default bridge
     /// recreated, once the Engine answers again (waited for, within a bound).
-    /// A restarted daemon has no request of the old one in progress, so a
-    /// response lost to the restart does not hold the restore back; the
-    /// candidate must still be provably unstarted.
+    /// See `restore_admitted` for when a response lost to the restart may
+    /// still be restored after.
     fn engine_restarted(
         &self,
         operation: &Operation,
@@ -104,9 +103,30 @@ impl DeploymentService {
                 "defaultBridgeRecreated":bridge,"engineAnswered":answered}))
             .with_finalizer(failure)
     }
+    /// A response lost to an Engine restart holds the restore back unless
+    /// nothing can still come of it: the stop was the last effect this update
+    /// journaled (once a rename or the candidate start was sent, the candidate
+    /// may have run even though a restarted daemon still shows it `created`),
+    /// and every lost request went through a socket file the Engine has since
+    /// replaced (a request queued on the new socket may still be carried out).
+    fn lost_response_settled(
+        &self,
+        operation: &Operation,
+        failure: &DeploymentError,
+    ) -> Result<bool> {
+        if failure.code() != ENGINE_RESTARTED {
+            return Ok(false);
+        }
+        for later in ["old-rename-attempt", "new-rename-attempt", "start-attempt"] {
+            if operation.record_present(later)? {
+                return Ok(false);
+            }
+        }
+        Ok(operation.record_present("stop-attempt")? && self.engine.lost_only_to_replaced_socket())
+    }
     fn restore_admitted(&self, operation: &Operation, failure: &DeploymentError) -> Result<()> {
         require(
-            failure.code() == ENGINE_RESTARTED || !failure.outcome_unknown(),
+            !failure.outcome_unknown() || self.lost_response_settled(operation, failure)?,
             OUTCOME_UNKNOWN,
         )?;
         require(
