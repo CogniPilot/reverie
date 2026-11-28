@@ -73,7 +73,6 @@ impl Shared {
 
 /// The running front, control socket and supervisor.
 pub(crate) struct Service {
-    control: PathBuf,
     shutdown: oneshot::Sender<()>,
     supervisor: JoinHandle<()>,
     listeners: [JoinHandle<()>; 2],
@@ -113,10 +112,15 @@ impl Layout {
     pub(crate) fn office(model: &Model, directory: &Path) -> Self {
         Self {
             front: model.socket.clone(),
-            control: directory.join("model-control.sock"),
+            control: Self::office_control(directory),
             upstream: directory.join("model.sock"),
             lapse: None,
         }
+    }
+
+    /// The control socket of a server in the office container, known before it is set up.
+    pub(crate) fn office_control(directory: &Path) -> PathBuf {
+        directory.join("model-control.sock")
     }
 
     /// The server in a model container. The office relays the model socket to `front` and sends
@@ -163,7 +167,6 @@ pub(crate) fn start(model: Model, layout: Layout) -> Result<Service> {
         layout.lapse,
     );
     Ok(Service {
-        control: layout.control,
         shutdown,
         supervisor: tokio::spawn(supervisor.run(received, stopped)),
         listeners: [
@@ -190,11 +193,6 @@ pub(crate) fn relay_to_container(front: &Front) -> Result<JoinHandle<()>> {
 }
 
 impl Service {
-    /// The control socket the website is given.
-    pub(crate) fn control(&self) -> &Path {
-        &self.control
-    }
-
     /// Stops the server gracefully, then the front and the control socket.
     pub(crate) async fn stop(self) {
         let _ = self.shutdown.send(());

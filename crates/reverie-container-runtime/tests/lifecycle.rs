@@ -31,6 +31,7 @@ impl Fixture {
             .env_clear()
             .env("PATH", "")
             .env("TMPDIR", &self.0)
+            .env("REVERIE_RUNTIME_DIRECTORY_PARENT", &self.0)
             .env("REVERIE_DATA", &self.0)
             .env("REVERIE_FIXTURE_STATE", &self.0)
             .env("REVERIE_GPU_PUBLISHER", fixture)
@@ -127,7 +128,8 @@ impl Fixture {
         command
             .env_clear()
             .env("PATH", "")
-            .env("TMPDIR", temporary)
+            .env("TMPDIR", &temporary)
+            .env("REVERIE_RUNTIME_DIRECTORY_PARENT", temporary)
             .env("REVERIE_FIXTURE_STATE", &self.0)
             .env("REVERIE_GPU_PUBLISHER", fixture)
             .env("REVERIE_LLAMA_SERVER", fixture)
@@ -411,18 +413,57 @@ fn model_disabled_needs_no_llama_binary_or_model_credentials() {
 }
 
 #[test]
-fn invalid_model_configuration_is_refused_before_any_child_starts() {
-    for (variable, value) in [
-        ("REVERIE_LOCAL_MODEL_ALIAS", "name\n[another]"),
-        ("REVERIE_LOCAL_MODEL_CACHE_TYPE", "invalid"),
+fn an_invalid_model_setting_makes_only_the_model_unavailable_and_is_checked_again() {
+    for (variable, value, reason) in [
+        (
+            "REVERIE_LOCAL_MODEL_ALIAS",
+            "name\n[another]",
+            "simple name",
+        ),
+        ("REVERIE_LOCAL_MODEL_CACHE_TYPE", "invalid", "cache type"),
     ] {
         let fixture = Fixture::new();
-        let result = fixture.command(true).env(variable, value).output().unwrap();
-        assert!(!result.status.success());
-        assert!(!fixture.0.join("website.pid").exists());
+        let mut child = Running(fixture.command(true).env(variable, value).spawn().unwrap());
+        // The website and the other parts start; the model part says why it is not there.
+        fixture.ready("website");
+        fixture.ready("relay");
+        until(Duration::from_secs(5), || {
+            fixture.part("model")["state"] == "failing"
+        });
+        let failing = fixture.part("model");
+        assert!(
+            failing["reason"].as_str().unwrap().contains(reason),
+            "{failing}"
+        );
         assert!(!fixture.0.join("model.pid").exists());
-        assert!(!fixture.0.join("runtime").exists());
+        // It is tried again after its backoff, and fails again while the setting stays wrong.
+        until(Duration::from_secs(9), || {
+            fixture.part("model")["failures"] == 2
+        });
+        assert!(child.0.try_wait().unwrap().is_none());
+        terminate(&mut child.0);
     }
+}
+
+#[test]
+fn a_missing_model_file_is_found_once_it_is_there() {
+    let fixture = Fixture::new();
+    fs::remove_file(fixture.0.join("model.gguf")).unwrap();
+    let mut child = Running(fixture.command(true).spawn().unwrap());
+    fixture.ready("website");
+    until(Duration::from_secs(5), || {
+        fixture.part("model")["state"] == "failing"
+    });
+    // The website was told the control socket before the model could be set up.
+    let control = PathBuf::from(fs::read_to_string(fixture.0.join("control-path")).unwrap());
+    assert!(!control.exists());
+    fs::write(fixture.0.join("model.gguf"), "synthetic model fixture").unwrap();
+    until(Duration::from_secs(9), || {
+        fixture.part("model")["state"] == "running"
+    });
+    assert!(request(&fixture.front()).ends_with("synthetic model reply"));
+    assert_eq!(command(&control, "status")["state"], "ready");
+    terminate(&mut child.0);
 }
 
 #[test]
@@ -563,15 +604,29 @@ fn a_model_container_never_makes_a_key_of_its_own() {
         .recursive(true)
         .create(fixture.shared())
         .unwrap();
-    let result = fixture.model_container().output().unwrap();
-    assert!(!result.status.success());
+    let mut container = Running(fixture.model_container().spawn().unwrap());
+    // Without the office's key the model waits for it; the container and its telemetry go on.
+    until(Duration::from_secs(5), || {
+        fixture.model_part("model")["state"] == "failing"
+    });
     assert!(
-        String::from_utf8_lossy(&result.stderr).contains("reverie-container-runtime: "),
-        "{}",
-        String::from_utf8_lossy(&result.stderr)
+        fixture.model_part("model")["reason"]
+            .as_str()
+            .unwrap()
+            .contains("key")
     );
+    until(Duration::from_secs(5), || {
+        fixture.model_part("telemetry")["state"] == "running"
+    });
     assert!(!fixture.key().exists());
-    assert!(!fixture.0.join("model.pid").exists());
+    assert!(container.0.try_wait().unwrap().is_none());
+    // The office makes its key; the model container finds it at its next try.
+    fixture.prepare_shared();
+    until(Duration::from_secs(9), || {
+        fixture.model_part("model")["state"] == "running"
+    });
+    assert!(request(&fixture.shared().join("model.sock")).ends_with("synthetic model reply"));
+    terminate(&mut container.0);
 }
 
 #[test]
@@ -629,21 +684,48 @@ fn an_office_without_its_gpu_relays_the_model_socket_to_its_model_container() {
 
 #[test]
 fn the_shared_directory_is_never_the_one_the_laptops_mount() {
-    let fixture = Fixture::new();
-    let socket = fixture.0.join("runtime/model/default.sock");
-    for shared in [
-        fixture.0.join("runtime/model"),
-        fixture.0.join("runtime/model/inner"),
-    ] {
-        let result = fixture
-            .office_without_gpu()
-            .env("REVERIE_LOCAL_MODEL_SOCKET", &socket)
-            .env("REVERIE_MODEL_SHARED_DIR", shared)
-            .output()
-            .unwrap();
-        assert!(!result.status.success());
-        assert!(!fixture.0.join("website.pid").exists());
+    for inner in ["", "inner"] {
+        let fixture = Fixture::new();
+        let shared = fixture.0.join("runtime/model").join(inner);
+        let mut office = Running(
+            fixture
+                .office_without_gpu()
+                .env("REVERIE_MODEL_SHARED_DIR", &shared)
+                .spawn()
+                .unwrap(),
+        );
+        // The office starts, and its model is unavailable with the reason; nothing is shared.
+        fixture.ready("website");
+        until(Duration::from_secs(5), || {
+            fixture.part("model")["state"] == "failing"
+        });
+        assert!(
+            fixture.part("model")["reason"]
+                .as_str()
+                .unwrap()
+                .contains("shared directory")
+        );
+        assert!(!fixture.front().exists());
+        terminate(&mut office.0);
     }
+}
+
+#[test]
+fn the_runtime_keeps_its_private_directory_off_the_scratch_disk() {
+    let fixture = Fixture::new();
+    // The website's TMPDIR is on a scratch disk that is not there; the runtime does not need it.
+    let mut office = Running(
+        fixture
+            .command(true)
+            .env("TMPDIR", fixture.0.join("absent-scratch/tmp"))
+            .spawn()
+            .unwrap(),
+    );
+    fixture.ready("website");
+    let control = fs::read_to_string(fixture.0.join("control-path")).unwrap();
+    assert!(Path::new(&control).starts_with(&fixture.0));
+    assert!(!fixture.0.join("absent-scratch").exists());
+    terminate(&mut office.0);
 }
 
 #[test]

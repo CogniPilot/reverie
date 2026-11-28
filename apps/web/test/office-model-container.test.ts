@@ -15,6 +15,7 @@ import { PackagedDockerEngineCommand } from '../src/docker-engine-command.js';
 import { findContainer, officeSelf } from '../src/docker-office-model-container.js';
 import { dockerGpuRefusal } from '../src/docker-worker-gpu-availability.js';
 import { readConfiguredGpu } from '../src/host-gpu.js';
+import type { RuntimePart } from '../src/runtime-parts.js';
 import { localModelUsers, type LocalModelDemandInput } from '../src/local-model-demand.js';
 import { LocalModelOnDemand, type LocalModelAuditEntry } from '../src/local-model-on-demand.js';
 import type { LocalModelOrder, LocalModelServerStatus } from '../src/local-model-server.js';
@@ -599,5 +600,52 @@ describe('the Engine adapter', () => {
         Labels: { ...labels, 'org.reverie.purpose': 'boxed-nix-prepare-v1' },
       })
     ).toThrow(/Fixed office model/);
+  });
+});
+
+describe('a local model the runtime cannot set up', () => {
+  it('is unavailable with the runtime reason and next try, and nothing is ordered until it is set up', async () => {
+    let part: RuntimePart = {
+      state: 'failing',
+      reason: 'model inputs must be existing regular files',
+      failures: 2,
+      nextTryAt: 5000,
+      since: 0,
+    };
+    const orders: LocalModelOrder[] = [];
+    const driver = new LocalModelOnDemand({
+      order: async (order) => {
+        orders.push(order);
+        return {
+          state: 'stopped',
+          wanted: false,
+          connections: 0,
+          waiting: 0,
+          restarts: 0,
+          nextStartAt: null,
+          lastExit: null,
+          since: 0,
+          accepted: true,
+        };
+      },
+      users: async () => [{ kind: 'embeddings' }],
+      part: async () => part,
+      now: () => 0,
+      log: () => {},
+      audit: () => {},
+    });
+    await driver.tick();
+    expect(driver.view()).toEqual({
+      state: 'unavailable',
+      users: ['memory search'],
+      waiting: 0,
+      restarts: 2,
+      nextStartAt: 5000,
+      reason: 'the local model could not be set up: model inputs must be existing regular files',
+    });
+    expect(orders).toEqual([]);
+    part = { state: 'running', since: 1 };
+    await driver.tick();
+    expect(orders).toEqual(['status', 'start']);
   });
 });

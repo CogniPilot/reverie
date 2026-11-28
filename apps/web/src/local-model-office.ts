@@ -11,6 +11,7 @@ import { localModelUsers, type LocalModelDemandInput, type LocalModelSessionLike
 import { LocalModelOnDemand } from './local-model-on-demand.js';
 import { localModelControlSocket, orderLocalModel } from './local-model-server.js';
 import type { OfficeModelContainer } from './office-model-container.js';
+import { readRuntimeParts } from './runtime-parts.js';
 import type { SessionState } from './types.js';
 import { appendAdminAudit } from './web/admin-audit.js';
 
@@ -45,6 +46,15 @@ export function officeLocalModel(
       return localModelUsers(input);
     },
     ...(container ? { container: () => container.ensure() } : {}),
+    // The runtime's own word on the model: the model container's board where the server runs there.
+    part: async () =>
+      (
+        await readRuntimeParts(
+          env,
+          Date.now(),
+          env.REVERIE_MODEL_RUNTIME_STATUS_FILE?.trim() ? 'REVERIE_MODEL_RUNTIME_STATUS_FILE' : undefined
+        )
+      )?.model,
     now: () => Date.now(),
     log: (line) => console.log(line),
     audit: (entry) => void appendAdminAudit(entry),

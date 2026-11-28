@@ -10,7 +10,8 @@
  * sure that container runs. While it does not (the container engine refuses its GPU, or it exited
  * and waits for its next try) nothing is ordered and the owner sees the model as unavailable with
  * the reason. The container itself is kept running without the model loaded; only the server in
- * it is loaded and unloaded here.
+ * it is loaded and unloaded here. A model the runtime cannot set up (a missing file, a setting that
+ * is not valid) is shown the same way, with the runtime's reason and its next try.
  */
 import {
   describeLocalModelUser,
@@ -20,6 +21,7 @@ import {
 } from './local-model-demand.js';
 import type { LocalModelOrder, LocalModelServerStatus } from './local-model-server.js';
 import type { OfficeModelContainerView } from './office-model-container.js';
+import type { RuntimePart } from './runtime-parts.js';
 
 /** How often demand is computed again when nothing has asked for it sooner. */
 export const LOCAL_MODEL_TICK_MS = 10_000;
@@ -40,6 +42,11 @@ export interface LocalModelOnDemandPorts {
    * says why it does not. Absent where the server runs in the office container.
    */
   container?(): Promise<OfficeModelContainerView>;
+  /**
+   * The container runtime's own state of the local model (its `model` part, runtime-parts.ts): failing while a model
+   * setting, file, socket or the key cannot be set up, and set up again by the runtime with backoff.
+   */
+  part?(): Promise<RuntimePart | undefined>;
   now(): number;
   log(line: string): void;
   audit(entry: LocalModelAuditEntry): void;
@@ -113,6 +120,15 @@ export class LocalModelOnDemand {
       this.#unavailable(container, await this.ports.users(undefined));
       return;
     }
+    const part = await this.ports.part?.();
+    if (part?.state === 'failing') {
+      const reason = 'the local model could not be set up: ' + part.reason;
+      this.#unavailable(
+        { reason, failures: part.failures, nextTryAt: part.nextTryAt },
+        await this.ports.users(undefined)
+      );
+      return;
+    }
     const status = await this.ports.order('status');
     const users = await this.ports.users(status);
     const plan = planLocalModel(users, status, this.#idleSince, this.ports.now());
@@ -165,7 +181,7 @@ export class LocalModelOnDemand {
 
   /** The model container is not running: nobody can be served, whoever needs the server, until it runs again. */
   #unavailable(
-    container: Extract<OfficeModelContainerView, { state: 'unavailable' }>,
+    container: Pick<Extract<OfficeModelContainerView, { state: 'unavailable' }>, 'reason' | 'failures' | 'nextTryAt'>,
     users: readonly LocalModelUser[]
   ): void {
     this.#view = {

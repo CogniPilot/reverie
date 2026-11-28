@@ -19,8 +19,13 @@ a migration may retain the existing shared socket used by employee containers.
 The crate reuses `reverie-local-model` for sampling presets, key custody and safe
 abandoned-socket recovery. It does not implement model computation.
 
-`config.rs` validates model settings. `main.rs` owns process and signal lifetimes
-and the private disposable telemetry directory. A helper failure or website exit
+`config.rs` validates model settings. `local.rs` makes the local model an
+optional part: a missing model file, an invalid setting, a socket still in use
+or a key that cannot be written is published as the `model` part failing, set
+up again with backoff, and never stops the website. `main.rs` owns process and
+signal lifetimes and the private disposable runtime directory, which is always
+made in the container's own `/tmp` (not in `TMPDIR`, which may be on a scratch
+disk). A helper failure or website exit
 settles siblings before exit; Docker applies its declared restart policy.
 `model/` loads the llama.cpp server on demand: it owns the configured model
 socket, holds a request there while the server loads, serves the website's
@@ -50,7 +55,8 @@ The `test-fixtures` feature enables native Rust child fixtures, excluded from th
 default package. The startup test uses a PATH with no interpreter to check
 credential retention, simultaneous first starts, backup retry, provider ordering
 and speech startup. The GPU supervisor tests use an empty PATH and check
-configuration refusal, optional inference, credential retention, helper failure
+a model that cannot be set up reported and tried again while the website runs,
+optional inference, credential retention, helper failure
 and reaping, and with a native llama-server stand-in the lazy start, a request
 held while the model loads, a stop refused while a request is open, and a crash
 restarted after its backoff. The model-container tests run `--model-only`

@@ -8,12 +8,14 @@
 //! model container of their own, started by the office with `--model-only` (see
 //! [`model_container`]); the office then relays its model socket there.
 mod config;
+mod local;
 mod model;
 mod parts;
 mod tailscale;
 mod worker_gpu;
 
-use config::{Front, Model, Result};
+use config::Result;
+use local::Placement;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use parts::{Board, Liveness};
@@ -29,14 +31,25 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+/// The runtime's private directory: its sockets, part states and GPU readings.
 struct RuntimeDirectory(PathBuf);
+
+/// The runtime's private directory is made in the container's own `/tmp`, whatever `TMPDIR`
+/// the website is given: an office whose `TMPDIR` is on a mounted scratch disk must not depend
+/// on that disk for its sockets. `REVERIE_RUNTIME_DIRECTORY_PARENT` chooses another place, for
+/// tests.
+fn runtime_parent() -> PathBuf {
+    std::env::var_os("REVERIE_RUNTIME_DIRECTORY_PARENT")
+        .filter(|parent| !parent.is_empty())
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
+}
 
 impl RuntimeDirectory {
     fn new() -> Result<Self> {
         let mut random = [0_u8; 12];
         getrandom::getrandom(&mut random).map_err(|error| error.to_string())?;
         let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("reverie-container-{suffix}"));
+        let path = runtime_parent().join(format!("reverie-container-{suffix}"));
         DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
@@ -97,12 +110,28 @@ pub(crate) async fn stop(child: &mut Child) {
 /// Which optional parts run, and where.
 #[derive(Default)]
 struct Selection {
+    /// The local model, set up again with backoff while it cannot be.
+    model: Option<Placement>,
     /// The loopback model relay: the model socket and its port.
     relay: Option<(PathBuf, u16)>,
     /// GPU telemetry and the file it writes.
     telemetry: Option<PathBuf>,
     /// Private access, with the directory of its state.
     tailscale: Option<PathBuf>,
+}
+
+impl Selection {
+    /// The parts of the office container. GPU telemetry runs where the GPU is.
+    fn office(directory: &Path) -> Self {
+        let model = Placement::office(directory);
+        Self {
+            relay: model.as_ref().and_then(|_| config::relay_endpoint()),
+            telemetry: (!matches!(model, Some(Placement::Relay)))
+                .then(|| directory.join("gpu.json")),
+            tailscale: tailscale::enabled().then(|| directory.to_path_buf()),
+            model,
+        }
+    }
 }
 
 /// The optional parts and what stops them.
@@ -116,6 +145,14 @@ impl Parts {
     fn start(selection: Selection, board: &Arc<Board>) -> Self {
         let (stop, stopped) = watch::channel(false);
         let mut tasks = Vec::new();
+        if let Some(placement) = selection.model {
+            tasks.push(parts::supervise(
+                "model",
+                Arc::clone(board),
+                stopped.clone(),
+                move |reporter, stop| local::attempt(placement.clone(), reporter, stop),
+            ));
+        }
         if let Some((socket, port)) = selection.relay {
             tasks.push(parts::supervise(
                 "relay",
@@ -157,94 +194,34 @@ impl Parts {
     }
 }
 
-/// Where the office's local model server runs, if it has one. Both forms keep the model socket
-/// and its loopback relay port (`endpoint`) in the office.
-enum Local {
-    None,
-    /// In this container.
-    Here {
-        server: model::Service,
-        endpoint: (PathBuf, u16),
-    },
-    /// In the model container. This relays the model socket to it through the shared directory.
-    Container {
-        relay: JoinHandle<()>,
-        shared: PathBuf,
-        endpoint: (PathBuf, u16),
-    },
-}
-
-impl Local {
-    fn start(directory: &Path) -> Result<Self> {
-        if let Some(front) = Front::from_env()? {
-            return Ok(Self::Container {
-                relay: model::relay_to_container(&front)?,
-                endpoint: (front.socket, front.port),
-                shared: front.shared,
-            });
+/// What the website is told of the model server and the GPU. The paths are fixed before the
+/// model is first set up, and hold whether or not that has succeeded yet.
+fn model_environment(website: &mut Command, placement: Option<&Placement>, directory: &Path) {
+    let shared = match placement {
+        Some(Placement::Relay) => config::shared_path(),
+        _ => None,
+    };
+    let Some(shared) = shared else {
+        website.env("REVERIE_GPU_STATUS_FILE", directory.join("gpu.json"));
+        if matches!(placement, Some(Placement::Here(_))) {
+            website.env(
+                "REVERIE_MODEL_CONTROL_SOCKET",
+                model::Layout::office_control(directory),
+            );
         }
-        let Some(model) = Model::from_env()? else {
-            return Ok(Self::None);
-        };
-        model::prepare_office(&model.key, &model.socket)?;
-        let layout = model::Layout::office(&model, directory);
-        let endpoint = (model.socket.clone(), model.port);
-        Ok(Self::Here {
-            server: model::start(model, layout)?,
-            endpoint,
-        })
-    }
-
-    /// The parts of the office container. GPU telemetry runs where the GPU is.
-    fn selection(&self, directory: &Path) -> Selection {
-        let relay = match self {
-            Self::None => None,
-            Self::Here { endpoint, .. } | Self::Container { endpoint, .. } => {
-                Some(endpoint.clone())
-            }
-        };
-        Selection {
-            relay,
-            telemetry: (!matches!(self, Self::Container { .. }))
-                .then(|| directory.join("gpu.json")),
-            tailscale: tailscale::enabled().then(|| directory.to_path_buf()),
-        }
-    }
-
-    /// What the website is told of the model server and the GPU.
-    fn environment(&self, website: &mut Command, directory: &Path) {
-        match self {
-            Self::None => {
-                website.env("REVERIE_GPU_STATUS_FILE", directory.join("gpu.json"));
-            }
-            Self::Here { server, .. } => {
-                website
-                    .env("REVERIE_GPU_STATUS_FILE", directory.join("gpu.json"))
-                    .env("REVERIE_MODEL_CONTROL_SOCKET", server.control());
-            }
-            Self::Container { shared, .. } => {
-                website
-                    .env("REVERIE_GPU_STATUS_FILE", shared.join("gpu.json"))
-                    .env(
-                        "REVERIE_MODEL_RUNTIME_STATUS_FILE",
-                        shared.join("runtime.json"),
-                    )
-                    .env(
-                        "REVERIE_MODEL_CONTROL_SOCKET",
-                        shared.join("model-control.sock"),
-                    )
-                    .env(config::SHARED_DIRECTORY, shared);
-            }
-        }
-    }
-
-    async fn stop(self) {
-        match self {
-            Self::None => {}
-            Self::Here { server, .. } => server.stop().await,
-            Self::Container { relay, .. } => relay.abort(),
-        }
-    }
+        return;
+    };
+    website
+        .env("REVERIE_GPU_STATUS_FILE", shared.join("gpu.json"))
+        .env(
+            "REVERIE_MODEL_RUNTIME_STATUS_FILE",
+            shared.join("runtime.json"),
+        )
+        .env(
+            "REVERIE_MODEL_CONTROL_SOCKET",
+            shared.join("model-control.sock"),
+        )
+        .env(config::SHARED_DIRECTORY, shared);
 }
 
 fn website(
@@ -252,7 +229,6 @@ fn website(
     arguments: impl Iterator<Item = OsString>,
     directory: &Path,
     board: &Board,
-    local: &Local,
 ) -> Result<Child> {
     let mut website = Command::new(program);
     website
@@ -260,7 +236,11 @@ fn website(
         .env("REVERIE_RUNTIME_STATUS_FILE", board.path())
         .env("REVERIE_MODEL_RELAY_MANAGED", "1")
         .kill_on_drop(true);
-    local.environment(&mut website, directory);
+    model_environment(
+        &mut website,
+        Placement::office(directory).as_ref(),
+        directory,
+    );
     Ok(website.spawn()?)
 }
 
@@ -282,42 +262,39 @@ async fn office(web_program: OsString, arguments: impl Iterator<Item = OsString>
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let board = Board::new(directory.0.join("runtime.json"));
-    let local = Local::start(&directory.0)?;
-    let parts = Parts::start(local.selection(&directory.0), &board);
-    let mut website = website(web_program, arguments, &directory.0, &board, &local)?;
+    let parts = Parts::start(Selection::office(&directory.0), &board);
+    let mut website = website(web_program, arguments, &directory.0, &board)?;
     let result = tokio::select! {
         result = website.wait() => result?.code().unwrap_or(1),
         () = stopped(&mut terminate, &mut interrupt) => 0,
     };
-    tokio::join!(stop(&mut website), local.stop(), parts.stop());
+    tokio::join!(stop(&mut website), parts.stop());
     Ok(result)
 }
 
-/// A model container: the local model server behind the shared directory, and GPU telemetry.
-/// It runs until it is stopped; neither the server nor telemetry can end it. Its office starts
-/// and supervises it (docs/container-gpu.md).
+/// A model container: the local model server behind the shared directory, and GPU telemetry,
+/// with their state on a board in the shared directory. It runs until it is stopped; neither part
+/// can end it. Its office starts and supervises it (docs/container-gpu.md).
 async fn model_container() -> Result<i32> {
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
-    let model = Model::from_env()?.ok_or("a model container needs REVERIE_LOCAL_MODEL")?;
     let shared = config::shared_directory()?;
-    // The office's key, given read-only. The server reads it; this never writes one.
-    if !fs::metadata(&model.key)?.is_file() {
-        return Err("the model API key must be an existing regular file".into());
-    }
     let directory = RuntimeDirectory::new()?;
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
     let board = Board::new(shared.join("runtime.json"));
-    let server = model::start(model, model::Layout::container(&shared, &directory.0))?;
     let parts = Parts::start(
         Selection {
+            model: Some(Placement::Container {
+                shared: shared.clone(),
+                directory: directory.0.clone(),
+            }),
             telemetry: Some(shared.join("gpu.json")),
             ..Selection::default()
         },
         &board,
     );
     stopped(&mut terminate, &mut interrupt).await;
-    tokio::join!(server.stop(), parts.stop());
+    parts.stop().await;
     Ok(0)
 }
 

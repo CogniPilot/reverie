@@ -82,18 +82,26 @@ struct Endpoint {
     port: u16,
 }
 
+fn data() -> String {
+    selected("REVERIE_DATA").unwrap_or_else(|| "/instances/default".into())
+}
+
+/// The configured model socket, without checking it.
+fn configured_socket() -> PathBuf {
+    selected("REVERIE_LOCAL_MODEL_SOCKET").map_or_else(
+        || PathBuf::from(data()).join("runtime/model/default.sock"),
+        PathBuf::from,
+    )
+}
+
 impl Endpoint {
     fn from_env() -> Result<Self> {
-        let data = selected("REVERIE_DATA").unwrap_or_else(|| "/instances/default".into());
         Ok(Self {
             key: selected("REVERIE_LOCAL_MODEL_KEY_FILE").map_or_else(
-                || PathBuf::from(&data).join("runtime/model/api-key"),
+                || PathBuf::from(data()).join("runtime/model/api-key"),
                 PathBuf::from,
             ),
-            socket: selected("REVERIE_LOCAL_MODEL_SOCKET").map_or_else(
-                || PathBuf::from(data).join("runtime/model/default.sock"),
-                PathBuf::from,
-            ),
+            socket: configured_socket(),
             port: selected("REVERIE_LOCAL_MODEL_PORT")
                 .unwrap_or_else(|| "8092".into())
                 .parse()?,
@@ -107,12 +115,11 @@ fn socket_path(path: &Path) -> bool {
 }
 
 /// The office's end of a local model whose server runs in the model container: the key it keeps,
-/// the model socket it serves to the laptops and the relay, and the directory it shares with the
+/// the model socket it serves to the laptops and the loopback relay, and the directory it shares with the
 /// model container. The model's own settings are the model container's to check.
 pub(crate) struct Front {
     pub(crate) key: PathBuf,
     pub(crate) socket: PathBuf,
-    pub(crate) port: u16,
     pub(crate) shared: PathBuf,
 }
 
@@ -123,15 +130,7 @@ impl Front {
             return Ok(None);
         }
         let Endpoint { key, socket, port } = Endpoint::from_env()?;
-        // Beside the directory the laptops mount, never inside it.
-        let shared = match selected(SHARED_DIRECTORY) {
-            Some(path) => PathBuf::from(path),
-            None => socket
-                .parent()
-                .and_then(Path::parent)
-                .ok_or("model socket needs a parent directory")?
-                .join("model-container"),
-        };
+        let shared = shared_path().ok_or("model socket needs a parent directory")?;
         if port == 0
             || !key.is_absolute()
             || !socket_path(&socket)
@@ -146,9 +145,39 @@ impl Front {
         Ok(Some(Self {
             key,
             socket,
-            port,
             shared,
         }))
+    }
+}
+
+/// The office has a local model at all. Nothing of it is checked here.
+pub(crate) fn local_model() -> bool {
+    selected("REVERIE_LOCAL_MODEL").is_some()
+}
+
+/// The office's local model server runs in the model container.
+pub(crate) fn in_model_container() -> bool {
+    local_model() && selected(MODEL_CONTAINER_GPU).is_some()
+}
+
+/// The model socket and the loopback relay port, when they can be told.
+pub(crate) fn relay_endpoint() -> Option<(PathBuf, u16)> {
+    Endpoint::from_env()
+        .ok()
+        .map(|endpoint| (endpoint.socket, endpoint.port))
+}
+
+/// The directory the office shares with its model container: as configured, or beside the
+/// directory the laptops mount, never inside it. Checked by [`Front::from_env`].
+pub(crate) fn shared_path() -> Option<PathBuf> {
+    match selected(SHARED_DIRECTORY) {
+        Some(path) => Some(PathBuf::from(path)),
+        None => Some(
+            configured_socket()
+                .parent()?
+                .parent()?
+                .join("model-container"),
+        ),
     }
 }
 
