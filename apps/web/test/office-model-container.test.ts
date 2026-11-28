@@ -151,8 +151,9 @@ describe('the model container the office makes', () => {
     expect(definition(self({ image: 'sha256:' + 'd'.repeat(64) })).digest).not.toBe(definition().digest);
     const other = officeModelDefinition(
       self(),
-      settings({ ...ENV, REVERIE_MODEL_CONTAINER_GPU: 'nvidia.com/gpu=GPU-1' })
+      settings({ ...ENV, REVERIE_MODEL_CONTAINER_GPU: 'nvidia.com/gpu=GPU-00000000-0000-0000-0000-000000000001' })
     );
+    expect('digest' in other).toBe(true);
     expect('digest' in other && other.digest).not.toBe(definition().digest);
   });
 

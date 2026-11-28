@@ -29,6 +29,7 @@
  * Pure DATA and a small state machine; the Engine adapter is docker-office-model-container.ts.
  */
 import { createHash } from 'node:crypto';
+import { DockerWorkerGpu } from './docker-worker-gpu.js';
 
 /** The model container's purpose label, and the labels that tie it to its office and its definition. */
 export const OFFICE_MODEL_PURPOSE = 'office-model-v1';
@@ -47,7 +48,6 @@ export const MODEL_CONTAINER_RETRY_LONGEST_MS = 10 * 60 * SECOND;
 export const MODEL_CONTAINER_STABLE_MS = 10 * 60 * SECOND;
 
 const DEPLOYMENT = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/;
-const CDI_DEVICE = /^[a-z0-9.-]{1,63}\/[a-z0-9.-]{1,63}=[A-Za-z0-9_.:-]{1,128}$/;
 const RUNTIME =
   /^\/nix\/store\/[0-9abcdfghijklmnpqrsvwxyz]{32}-reverie-container-runtime-\d+\.\d+\.\d+\/bin\/reverie-container-runtime$/;
 /** The model's own settings, passed on as the office was given them. */
@@ -165,7 +165,8 @@ function modelMounts(settings: OfficeModelSettings, self: OfficeSelf): ReturnTyp
 export function officeModelDefinition(self: OfficeSelf, settings: OfficeModelSettings): OfficeModelDefinition {
   if (!DEPLOYMENT.test(self.name))
     return { refused: 'the office container has no name the model container can follow' };
-  if (!CDI_DEVICE.test(settings.gpu))
+  // The same one NVIDIA device form the laptops' GPU profile accepts.
+  if (!DockerWorkerGpu.shape.device.safeParse(settings.gpu).success)
     return { refused: 'the deployment names no valid GPU device for the model container' };
   const [tini, group, signals, end, runtime, start] = self.entrypoint;
   if (
