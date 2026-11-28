@@ -1,0 +1,71 @@
+# SPEC_0012: Resilience and Self-Healing
+
+## Status
+
+DRAFT
+
+## Summary
+
+Reverie recovers by itself. A fault in one part never takes down the others,
+every stuck state has an automatic way forward, and the office keeps as much
+working as it can while it repairs the rest. Giving up is never an outcome.
+The owner is asked only for what no software may do for him.
+
+## Specification
+
+### Degrade, never die
+
+| Rule | Owner/Where | Brief justification |
+| --- | --- | --- |
+| An optional part's failure never ends a part that does not need it | Every supervisor | One fault must not become an outage |
+| Only the office website's own exit may end the office container | Container runtime | The office is the recovery agent |
+| Supervise every optional part: restart with backoff, publish its state | Container runtime, office | A failed part comes back by itself |
+| Start without an unavailable resource rather than not start | Office, laptops | Partial service beats none |
+| Restore a missing resource automatically once it returns | Owning supervisor | Degraded mode is temporary |
+| Show what is degraded, why, and when it is tried again | Owner API and GUI | Degradation is visible, never silent |
+
+A GPU, a local model, a network path, a helper image or a single laptop are
+optional to the office as a whole. Losing one degrades only what depends on it.
+
+### Never give up
+
+| Rule | Owner/Where | Brief justification |
+| --- | --- | --- |
+| Every condition has an automatic next step or a timed wait | Supervisor policy | No dead ends |
+| Rate-limit retries; never end them | Supervisor ladders | Limits slow recovery, never stop it |
+| Restart an exhausted ladder after a long backoff | Supervisor history | Causes change; try again |
+| Escalate to an agent when fixed rules cannot resolve a problem in bound | Supervisor escalation | Unknown faults still get handled |
+| Treat an unknown read as unknown, then find another way to learn it | Every reader | Unknown is neither success nor failure |
+| Measure every bound from a run this process observed | Supervisor clocks | Downtime must not fake a stall |
+| Record each automatic step, its proof and outcome in the audit trail | Office audit | Self-repair stays accountable |
+
+`needsHuman` is information shown while the office keeps working on the
+problem. It is never a stop.
+
+### Repair safely
+
+| Rule | Owner/Where | Brief justification |
+| --- | --- | --- |
+| Prefer the least destructive step that works | Supervisor ladders | Keep work and context |
+| Never discard an agent in the middle of a turn | Rebuild, move, restart paths | A turn is unrecoverable work |
+| Re-prove the reason immediately before any destructive step | Driver and the step itself | Facts change while waiting |
+| Brake shared causes: one destructive repair at a time, probe first | Office-wide brake | One fault must not destroy everything |
+| Never repeat an effect whose outcome is unknown | Journals and fences | Exactly once beats fast |
+| Never spend money, widen access, or sign in on the owner's behalf | Every automatic step | Those are the owner's decisions |
+| Never delete an employee's home, history, plans or identity | Every repair | Data outlives any fault ([SPEC_0007](SPEC_0007_DATA_COMPATIBILITY.md)) |
+| Take standing decisions from owner settings with safe defaults | Company settings | Decide once, recover forever |
+
+### What remains the owner's
+
+Signing a plan in, buying or subscribing, and changes to the host itself. For
+each, the office detects the need early, keeps everything else working, says
+once what is needed and why, and resumes by itself when it is done.
+
+### Evidence
+
+Supervisor rules: `apps/web/test/employee-supervisor*.test.ts`,
+`docker-employee-supervisor-laptops.test.ts`, `employee-supervisor-pool.test.ts`.
+Runtime supervision: `crates/reverie-container-runtime/tests/`. Operating
+detail: [owner operations](../docs/owner-operations.md). Gaps remain where an
+optional part still ends its container or a fault still needs host hands; this
+spec stays DRAFT until those are closed and tested.
