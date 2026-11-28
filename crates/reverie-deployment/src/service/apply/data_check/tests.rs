@@ -190,3 +190,22 @@ fn apply_runs_the_check_of_an_image_that_offers_it_before_any_stop() {
         },
     );
 }
+
+#[test]
+fn a_check_that_could_not_run_to_its_end_says_so_and_names_no_data_problem() {
+    for (exit, cause) in [
+        (137, "the check was killed"),
+        (127, "the new image cannot run its check"),
+        (1, "the check ended without its report"),
+    ] {
+        let error = decide(exit, "Error: something\n").err().unwrap();
+        assert_eq!(error.code(), FAILED);
+        let detail = error.detail().unwrap();
+        assert_eq!(detail["exitCode"], exit);
+        assert!(
+            detail["cause"].as_str().unwrap().starts_with(cause),
+            "{detail}"
+        );
+        assert!(detail.get("problems").is_none());
+    }
+}

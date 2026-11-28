@@ -1996,8 +1996,11 @@ office, the deployment runs the new image's own data check
 container: the data mounted read-only, no network, a read-only root and no
 capabilities. If the new version cannot read `company.json` or its runtime
 configuration, the update is refused with `DEPLOYMENT_DATA_CHECK_REFUSED` and
-the file and reason, and the office keeps running. See the deployment
-[README](../crates/reverie-deployment/README.md#checks-before-the-stop).
+the file and reason, and the office keeps running. A check that could not run
+to its end (killed, or an image that cannot run it) is refused as
+`DEPLOYMENT_DATA_CHECK_FAILED` instead, with `detail.cause`: that says nothing
+about the data, and the update can be tried again once the cause is gone. See
+the deployment [README](../crates/reverie-deployment/README.md#checks-before-the-stop).
 
 **Connections.** A connection the office's front cannot accept (out of file
 descriptors, say) is logged and the front accepts again after 200 ms; a client

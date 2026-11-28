@@ -267,10 +267,10 @@ fn recovery_message(code: &str) -> &'static str {
             "Nothing was stopped. detail.filesystems lists the bytes each filesystem needs for the archive and the restore rehearsal against the bytes free. Free space, for example with prune-deployments, or pass --rehearsal-root on another disk."
         }
         "DEPLOYMENT_DATA_CHECK_REFUSED" => {
-            "Nothing was stopped. The new image could not start on the current data: detail.problems names each file and the reason the new version gave. Deploy an image that reads this data."
+            "Nothing was stopped. The check ran and the new image could not read the current data: detail.problems names each file and the reason the new version gave. Deploy an image that reads this data."
         }
         "DEPLOYMENT_DATA_CHECK_FAILED" => {
-            "Nothing was stopped. The new image's data check ended without its report (detail.exitCode), so the image may not start at all. Deploy a working image."
+            "Nothing was stopped. The data check itself could not run to its end, so it found nothing wrong with the data: detail.cause says why (a check that was killed, or an image that cannot run its check) and detail.exitCode gives its exit code. Try the update again once that cause is gone; if the image cannot run its check, build it again."
         }
         "DEPLOYMENT_BACKUP_ESTIMATE_REFUSED" | "DEPLOYMENT_SNAPSHOT_OCCUPIED" => {
             "Nothing was stopped. The backup could not be planned; diagnostic.error names the check that refused."

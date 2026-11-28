@@ -138,6 +138,19 @@ fn problems(report: &Value) -> Value {
     )
 }
 
+/// Why a check ended without its report, in plain words: it says nothing about the data either way.
+fn unreported(code: i64) -> &'static str {
+    match code {
+        137 => {
+            "the check was killed, for example by its 1 GiB memory bound; it says nothing about the data"
+        }
+        125..=127 => {
+            "the new image cannot run its check (its entrypoint is missing or cannot be executed)"
+        }
+        _ => "the check ended without its report; it says nothing about the data",
+    }
+}
+
 pub(super) fn decide(code: i64, output: &str) -> Result<Value> {
     match report(output) {
         Some(report) if code == 0 && report["ok"] == true => Ok(
@@ -145,6 +158,7 @@ pub(super) fn decide(code: i64, output: &str) -> Result<Value> {
         ),
         Some(report) => Err(DeploymentError::new(REFUSED)
             .with_detail(json!({"exitCode": code, "problems": problems(&report)}))),
-        None => Err(DeploymentError::new(FAILED).with_detail(json!({"exitCode": code}))),
+        None => Err(DeploymentError::new(FAILED)
+            .with_detail(json!({"exitCode": code, "cause": unreported(code)}))),
     }
 }

@@ -129,8 +129,12 @@ anything:
   filesystem. The size of a compressed archive is not known in advance and is
   not part of the requirement.
 
-- data the new image cannot start on (`DEPLOYMENT_DATA_CHECK_REFUSED`, or
-  `DEPLOYMENT_DATA_CHECK_FAILED` when the check ended without its report).
+- data the new image cannot start on (`DEPLOYMENT_DATA_CHECK_REFUSED`: the
+  check ran and the new version could not read the data), or a check that
+  could not run to its end (`DEPLOYMENT_DATA_CHECK_FAILED`: it ended without
+  its report, which says nothing about the data; `detail.cause` says why, for
+  example a check that was killed, exit code 137, or an image that cannot run
+  its check, exit codes 125 to 127).
   Every apply, with or without a backup, first runs the candidate image's
   `reverie-start --check-data` in a throwaway container: the console data
   mounted read-only, no network, a read-only root, no capabilities and none of
