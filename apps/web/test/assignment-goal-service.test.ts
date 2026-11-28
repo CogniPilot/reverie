@@ -15,13 +15,13 @@ import {
   type GoalSession,
 } from '../src/assignment-goal-service.js';
 import { AssignmentGoalStore } from '../src/assignment-goal-store.js';
-import { GOAL_STOP_CLAUSE } from '../src/assignment-goal-policy.js';
+import { GOAL_STOP_CLAUSE, type GoalBilling } from '../src/assignment-goal-policy.js';
 import type { Issue } from '../src/board-types.js';
 import type { ChatRoom } from '../src/chatroom-store.js';
 import type { ModelEmployee } from '../src/employee-model-service.js';
 import type { SessionContextReset } from '../src/session.js';
 import { HOUR, NO_GOAL, goalCleared, issue, room, withGoal } from './fixtures/assignment-goal-fixtures.js';
-import { DRAFT, IDLE, MENU, NOW, WORKING } from './fixtures/claude-model-frames.js';
+import { DRAFT, IDLE, MENU, NOW, WORKING, frame } from './fixtures/claude-model-frames.js';
 
 class FakeSession implements GoalSession {
   constructor(readonly id = 'session-1') {}
@@ -97,6 +97,7 @@ function harness(
     takesGoal: (mode) => mode === 'claude',
     takesTypedLine: () => true,
     glyph: () => '❯',
+    billing: () => ({ subscription: true, payPerUse: false, extraUsageAt: undefined }),
     audit: (entry) => {
       audits.push(entry);
     },
@@ -133,7 +134,7 @@ describe('setting the goal of an employee with open assignments', () => {
   for (const [name, setup, reason] of [
     ['mid-turn', (s: FakeSession) => ((s.isWorking = true), (s.screen = WORKING)), 'the goal waits'],
     ['with a draft in the composer', (s: FakeSession) => (s.screen = DRAFT), 'something is typed in its composer'],
-    ['with a menu open', (s: FakeSession) => (s.screen = MENU), 'a usage-limit menu is showing'],
+    ['with a menu open', (s: FakeSession) => (s.screen = MENU), 'its plan is at a usage limit'],
     ['while its input is held', (s: FakeSession) => (s.providerInputHeld = true), 'its terminal input is held'],
   ] as const) {
     it(`waits, without typing, while the pane is ${name}, and types at the next idle moment`, async () => {
@@ -406,5 +407,61 @@ describe('goals across the office', () => {
     await h.service.tick();
     await h.service.tick();
     expect(h.sessions.get('session-burt')!.writes).toHaveLength(1);
+  });
+});
+
+describe('goals and money', () => {
+  const EXTRA = frame(['● Done.', '  Now using extra usage']);
+  for (const [name, billing, screen, why] of [
+    ['on an API key or an endpoint of its own', { subscription: false, payPerUse: false }, NO_GOAL, 'API key'],
+    ['on a plan billed per use', { subscription: true, payPerUse: true }, NO_GOAL, 'bills per use'],
+    [
+      'on a plan that showed extra usage this week',
+      { subscription: true, payPerUse: false, extraUsageAt: NOW - 6 * 24 * HOUR },
+      NO_GOAL,
+      'extra (paid) usage was seen',
+    ],
+    [
+      'when the office cannot know about extra usage',
+      { subscription: true, payPerUse: false, extraUsageAt: null },
+      NO_GOAL,
+      'cannot tell',
+    ],
+    ['whose screen shows extra usage now', { subscription: true, payPerUse: false }, EXTRA, 'shows extra (paid) usage'],
+  ] as const) {
+    it(`sets and replaces no goal for an employee ${name}`, async () => {
+      let facts: GoalBilling = { subscription: true, payPerUse: false, extraUsageAt: undefined };
+      const h = harness({ deps: { billing: () => facts } });
+      await h.service.tick();
+      expect(h.session.writes).toHaveLength(1);
+      facts = { extraUsageAt: undefined, ...billing };
+      h.advance(GOAL_MIN_INTERVAL_MS);
+      h.session.screen = screen === NO_GOAL ? withGoal('5m') : screen;
+      h.issues.push(issue('i-2'));
+      await h.service.tick();
+      expect(h.session.writes).toHaveLength(1);
+      h.session.screen = screen;
+      await h.service.tick();
+      expect(h.session.writes).toHaveLength(1);
+      expect(h.service.status('ada').waiting).toContain(why);
+    });
+  }
+
+  it('still clears its own goal when nothing is open, which starts no turn', async () => {
+    let facts: GoalBilling = { subscription: true, payPerUse: false, extraUsageAt: undefined };
+    const h = harness({ deps: { billing: () => facts } });
+    await h.service.tick();
+    facts = { subscription: false, payPerUse: false, extraUsageAt: undefined };
+    h.issues[0] = { ...h.issues[0], status: 'done' };
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1, '/goal clear\r']);
+  });
+
+  it('sets a goal again once extra usage is a week old', async () => {
+    const h = harness({
+      deps: { billing: () => ({ subscription: true, payPerUse: false, extraUsageAt: NOW - 7 * 24 * HOUR }) },
+    });
+    await h.service.tick();
+    expect(h.session.writes).toHaveLength(1);
   });
 });

@@ -215,6 +215,17 @@ export class PlanFallback {
     return value ? { ...value } : undefined;
   }
 
+  /**
+   * What the plan fallback knows of the money one plan costs: whether its last plan list said it bills per use, and
+   * when a screen on it last showed extra (paid) usage. DATA only, never a reading of its own.
+   */
+  moneyFacts(accountId: string): { readonly payPerUse: boolean; readonly extraUsageAt?: number } {
+    // Every plan the office lists is a subscription login (fallbackPlanReading); one that is not listed is no other.
+    const payPerUse = this.#plansRead?.rows.find((row) => row.id === accountId)?.payPerUse === true;
+    const extraUsageAt = this.#state.extraUsage[accountId];
+    return { payPerUse, ...(extraUsageAt === undefined ? {} : { extraUsageAt }) };
+  }
+
   /** The move requested here that has not closed yet. DATA only. */
   inFlight(): PlanFallbackInFlight | undefined {
     return this.#state.inFlight ? { ...this.#state.inFlight } : undefined;

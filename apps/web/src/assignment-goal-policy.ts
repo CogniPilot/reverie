@@ -21,6 +21,7 @@
  */
 import type { Issue } from './board-types.js';
 import type { ChatRoom } from './chatroom-store.js';
+import { PLAN_FALLBACK_POLICY, readPlanScreen } from './plan-fallback-policy.js';
 import { redact } from './supervisor-escalation-policy.js';
 import { stripAnsi } from './utils/index.js';
 
@@ -275,4 +276,37 @@ export function rulesReminderLine(cause: ContextResetCause, room: ChatRoom): str
   const limit = count > CHAT_READ_DEFAULT_LIMIT ? ` --limit ${Math.min(count, CHAT_READ_MAX_LIMIT)}` : '';
   const what = cause === 'compaction' ? 'your context was compacted' : 'you are starting from a new context';
   return `Reverie: ${what}. Reread the rules channel first with reverie agent chat read --room ${RULES_ROOM_NAME}${limit}, then carry on.`;
+}
+
+/** What the office knows of what an employee's turns cost, for the goal loop. */
+export interface GoalBilling {
+  /** On a subscription plan, with no API key or endpoint of its own that is billed by the token. */
+  readonly subscription: boolean;
+  /** The plan fallback's plan list says the plan bills per use. */
+  readonly payPerUse: boolean;
+  /** When a screen on the plan last showed extra (paid) usage; null when the office cannot know (no plan fallback). */
+  readonly extraUsageAt: number | undefined | null;
+}
+
+/**
+ * Why no goal may be set or replaced for this employee now, or undefined when one may. A goal starts a loop of turns
+ * that nothing but its condition ends, so it is set only where those turns cannot cost money: a subscription plan, not
+ * billed per use, on which no extra usage was seen within the plan fallback's own week, and whose screen shows neither
+ * a usage limit nor extra usage now. What the office cannot know counts as a refusal.
+ */
+export function goalBillingRefusal(
+  billing: GoalBilling,
+  screen: string | null,
+  glyph: string,
+  now: number
+): string | undefined {
+  if (!billing.subscription) return 'it runs on an API key or an endpoint of its own, which bills per use';
+  if (billing.payPerUse) return 'its plan bills per use';
+  if (billing.extraUsageAt === null) return 'the office cannot tell whether extra (paid) usage was seen on its plan';
+  if (billing.extraUsageAt !== undefined && now - billing.extraUsageAt < PLAN_FALLBACK_POLICY.extraUsageMs)
+    return 'extra (paid) usage was seen on its plan this week';
+  const reading = readPlanScreen(screen, now, glyph);
+  if (reading?.kind === 'limit') return 'its plan is at a usage limit';
+  if (reading?.extraUsage) return 'its screen shows extra (paid) usage';
+  return undefined;
 }

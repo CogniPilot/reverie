@@ -17,6 +17,9 @@
  *    When both are due, the rules line goes first; the goal waits for the next idle moment, since each starts a turn.
  *    Each goal set or replaced starts a loop of turns, so across the whole office at most one is typed per
  *    GOAL_OFFICE_SPACING_MS: employees are looked at one after the other and their loops start one at a time.
+ *    No goal is set or replaced where its turns could cost money (`goalBillingRefusal`): an API key or an endpoint of
+ *    its own, a plan billed per use, extra usage seen on the plan within the plan fallback's week, or a usage limit or
+ *    extra usage on screen now. Clearing the office's own goal is still allowed: it starts no turn.
  *
  * Everything is typed through the model service's one safe path (`typeIntoIdlePane`): only while the agent runs and
  * takes input, is not mid-turn, shows no start-up screen, dialog or menu, and its composer reads empty. Otherwise the
@@ -34,6 +37,7 @@
 import { guardedCallback } from './utils/guarded-callback.js';
 import {
   assignmentGoalText,
+  goalBillingRefusal,
   openAssignments,
   planAssignmentGoal,
   readGoalIndicator,
@@ -42,6 +46,7 @@ import {
   type AssignmentGoal,
   type AssignmentGoalRecord,
   type ContextResetCause,
+  type GoalBilling,
   type ShownGoal,
 } from './assignment-goal-policy.js';
 import type { AssignmentGoalStore } from './assignment-goal-store.js';
@@ -99,6 +104,8 @@ export interface AssignmentGoalDeps {
   takesTypedLine(mode: string): boolean;
   /** The CLI's composer glyph (`capabilities.workDetect.promptGlyph`). */
   glyph(mode: string): string;
+  /** What this employee's turns cost (goalBillingRefusal): no goal is set or replaced where they could cost money. */
+  billing(employee: ModelEmployee): GoalBilling;
   /** Append to the office audit trail; may reject, never throws synchronously. */
   audit(entry: AssignmentGoalAuditEntry): Promise<void> | void;
   now?(): number;
@@ -278,7 +285,8 @@ export class AssignmentGoalService {
 
   private async applyGoal(employee: ModelEmployee, session: GoalSession, waitMs: number): Promise<void> {
     if (session.pid === null || session.isWorking) return;
-    const indicator = readGoalIndicator(await session.readScreenAsync());
+    const screen = await session.readScreenAsync();
+    const indicator = readGoalIndicator(screen);
     if (!indicator) return;
     const record = this.deps.store.get(employee.id);
     const desired = assignmentGoalText(openAssignments(this.deps.issues(), employee.id));
@@ -298,8 +306,19 @@ export class AssignmentGoalService {
         return;
       case 'clear':
         return this.clearGoal(employee, session, record!, waitMs);
-      case 'set':
+      case 'set': {
+        const refused = goalBillingRefusal(
+          this.deps.billing(employee),
+          screen,
+          this.deps.glyph(session.mode),
+          this.now()
+        );
+        if (refused) {
+          this.waits.set(employee.id, `no goal is set while ${refused}`);
+          return;
+        }
         return this.setGoal(employee, session, plan.goal, record, plan.shown, waitMs);
+      }
     }
   }
 

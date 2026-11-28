@@ -2241,6 +2241,17 @@ export class WebServer extends EventEmitter {
         return !!capabilities?.workDetect?.promptGlyph && capabilities.chatDelivery !== 'poll';
       },
       glyph: (mode) => getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '❯',
+      // The plan fallback's money facts: a goal loop is started only where its turns cannot cost money.
+      billing: (employee) => {
+        const recipe = this.companyService.registeredEmployees().find((e) => e.id === employee.id)?.runtimeRecipe;
+        const profile = recipe?.subscriptionProfile;
+        const money = profile ? this.planFallback?.moneyFacts(profile.id) : undefined;
+        return {
+          subscription: !!profile && !recipe?.customModel,
+          payPerUse: money?.payPerUse === true,
+          extraUsageAt: money ? money.extraUsageAt : null,
+        };
+      },
       audit: (entry) => this.chatroomService.auditEntry({ ...entry }),
     });
     this.assignmentGoals = assignmentGoals;

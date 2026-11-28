@@ -1848,6 +1848,15 @@ Every 20 seconds the office compares that line with what it set before:
   turning at once. An employee whose turn has not come shows "goals start one
   at a time" as what its goal waits for. A goal whose typing was refused gives
   the turn to the next employee in the same look.
+- Never where the loop could cost money. No goal is set or replaced for an
+  employee on an API key or an endpoint of its own (no subscription plan, or a
+  custom model), on a plan the plan fallback's list says bills per use, on a
+  plan on which the plan fallback saw extra (paid) usage within its week, or
+  whose screen shows a usage limit or extra usage at the moment. Without the
+  plan fallback (an office without the laptop runtime) the office cannot know
+  about extra usage and sets no goal. The employee's `assignmentGoal.waiting`
+  says which of these holds. `/goal clear` of the office's own goal is still
+  typed: it starts no turn.
 - Its own goal showing and nothing open any more: it types `/goal clear`.
 - A goal it did not set: it leaves it alone while it stands, whoever set it and
   whatever its item. When that goal is gone (met, or cleared), the office's goal
