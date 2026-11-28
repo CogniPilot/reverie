@@ -78,7 +78,7 @@ export interface AssignmentGoalAuditEntry {
 }
 
 export interface AssignmentGoalDeps {
-  store: Pick<AssignmentGoalStore, 'get' | 'set'>;
+  store: Pick<AssignmentGoalStore, 'get' | 'set' | 'delete'>;
   employees(): readonly ModelEmployee[];
   session(sessionId: string): GoalSession | undefined;
   /** The Board's issues, as committed. */
@@ -329,7 +329,8 @@ export class AssignmentGoalService {
     const record: AssignmentGoalRecord = { text: goal.text, items: goal.items, state: 'typed', at: this.now() };
     await this.deps.store.set(employee.id, record);
     if (!(await this.type(employee, session, command))) {
-      if (previous) await this.deps.store.set(employee.id, previous);
+      // Nothing was typed: what the office owned before stands, and a goal typed by hand now is never taken for its own.
+      await (previous ? this.deps.store.set(employee.id, previous) : this.deps.store.delete(employee.id));
       return;
     }
     this.lastGoalAt.set(employee.id, this.now());

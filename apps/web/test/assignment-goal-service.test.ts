@@ -140,6 +140,23 @@ describe('setting the goal of an employee with open assignments', () => {
     expect(typed(h.session)).toEqual([expect.stringContaining('i-1 "Task i-1" (doing); i-2 "Task i-2"')]);
   });
 
+  it('keeps no record of a goal whose typing was refused, so a goal the owner types then is never taken for its own', async () => {
+    const h = harness();
+    h.session.writeViaMux = async (data, options) => {
+      h.session.writes.push({ data, ...(options ? { options } : {}) });
+      return false; // the owner started typing between the screen read and the write
+    };
+    await h.service.tick();
+    expect(h.store.get('ada')).toBeUndefined();
+    expect(h.service.status('ada').state).toBe('none');
+    h.session.screen = withGoal('0s'); // the owner's own goal
+    h.issues[0] = { ...h.issues[0], status: 'done' };
+    h.advance(GOAL_MIN_INTERVAL_MS);
+    await h.service.tick();
+    expect(h.session.writes.map((write) => write.data)).toEqual([GOAL_1]);
+    expect(h.audits).toEqual([]);
+  });
+
   it('gives its goal up when someone sets another over it, and never clears that one', async () => {
     const h = harness();
     await h.service.tick();

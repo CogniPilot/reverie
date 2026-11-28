@@ -66,6 +66,12 @@ export class AssignmentGoalStore {
     return this.save();
   }
 
+  /** Remove one employee's record and write the file. */
+  delete(employeeId: string): Promise<void> {
+    if (!this.#records.delete(employeeId)) return Promise.resolve();
+    return this.save();
+  }
+
   /** Serialized whole-file writes; a failed write is reported to the caller. */
   private save(): Promise<void> {
     if (!this.file) return Promise.resolve();
