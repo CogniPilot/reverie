@@ -139,6 +139,7 @@ fn make_operation(
         profile: None,
         preserved_networks: None,
         live_accounts: None,
+        model_container: None,
         stopped_backup: None,
     };
     Operation::create(

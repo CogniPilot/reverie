@@ -45,6 +45,7 @@ import { createServiceAuthorization } from '../service-authorization.js';
 import { MemoryScopePublisher } from '../memory-scope-publisher.js';
 import { registerMemoryScopeRoutes } from './routes/memory-scope-routes.js';
 import { DurableCompanyResearchBackend } from '../company-research-backend.js';
+import { StoreHold, guardHeldRoutes, heldStores } from '../held-store.js';
 import { companySessionRuntime } from '../company-session-runtime.js';
 import { registerCompanyRoutes } from './routes/company-routes.js';
 import {EmployeeGpuClient, registerEmployeeGpuRoutes} from '../employee-gpu-access.js';
@@ -59,6 +60,9 @@ import { type SleepingEndpoint } from './routes/custom-model-routes.js';
 import { servedByOfficeModel } from '../docker-employee-local-model.js';
 import { LOCAL_MODEL_TICK_MS, type LocalModelOnDemand } from '../local-model-on-demand.js';
 import { officeLocalModel } from '../local-model-office.js';
+import { officeModelContainer } from '../docker-office-model-container.js';
+import { modelContainerDown } from '../office-model-container.js';
+import { PackagedDockerEngineCommand } from '../docker-engine-command.js';
 import { getCasesDir } from '../config/cases-dir.js';
 import { EmbassyGuestClient } from '../embassy-guest-client.js';
 import { registerEmbassyGuestRoutes } from './routes/embassy-guest-routes.js';
@@ -123,7 +127,7 @@ import { deliverRecoveryPrompt } from '../company-recovery-prompt.js';
 import { CompanyWake } from '../company-wake.js';
 import { EmployeeSupervisor } from '../employee-supervisor.js';
 import { officeSupervisorPorts } from '../employee-supervisor-office.js';
-import { OfficeSelfRestart, OfficeSelfRestartRecord, operationHoldsRestart, ownCdiDevices, ownRestartPolicy } from '../office-self-restart.js';
+import { OfficeSelfRestart, OfficeSelfRestartRecord, operationHoldsRestart, ownCdiDevices, ownRestartPolicy, planMoveHoldsRestart } from '../office-self-restart.js';
 import { startOfficeRecoveryLoops } from '../office-recovery-loops.js';
 import { EmployeeSupervisorStore } from '../employee-supervisor-store.js';
 import { SupervisorEscalations } from '../supervisor-escalation.js';
@@ -200,6 +204,7 @@ import { RunSummaryTracker } from '../run-summary.js';
 import { PlanOrchestrator } from '../plan-orchestrator.js';
 import { OrchestratorLoop } from '../orchestrator-loop.js';
 import { getLifecycleLog } from '../session-lifecycle-log.js';
+import { versionBackupFailure, versionBackupWarning } from '../version-backup.js';
 import { applyWorkspaceHooks, pruneAgentSessionPreambles, removeAgentSessionPreamble } from '../hooks-config.js';
 import { PushSubscriptionStore } from '../push-store.js';
 import webpush from 'web-push';
@@ -551,6 +556,11 @@ export class WebServer extends EventEmitter {
   private embassyGuestClient!: EmbassyGuestClient;
   private embassyHost!: EmbassyHost;
   private embassyPairing!: EmbassyPairing;
+  /** Optional stores whose file could not be loaded hold only their feature and are loaded again on a timer. */
+  private readonly storeHolds: StoreHold[] = [];
+  private embassyPairingHold?: StoreHold;
+  /** The embassy polls run (never in test mode); a store loaded again later starts its own. */
+  private embassyLoopsStarted = false;
   private inputWatch?: ReturnType<typeof createInputWatch>;
   private chatBackup: ChatBackupScheduler | undefined;
   private companyService!: CompanyService;
@@ -565,6 +575,11 @@ export class WebServer extends EventEmitter {
   private assignmentGoals?: AssignmentGoalService;
   /** The office model server loaded on demand (local-model-on-demand.ts), when this office manages one. */
   private localModel?: LocalModelOnDemand;
+  /** The model container that holds the GPU, where the office container requests none (office-model-container.ts). */
+  private readonly modelContainer = officeModelContainer(new PackagedDockerEngineCommand(), {
+    log: (line) => console.log(line),
+    audit: (entry) => void appendAdminAudit(entry),
+  });
   /** The office model is unloaded: the periodic endpoint sweeps must not load it for nothing. */
   private readonly modelAsleep: SleepingEndpoint = (host) =>
     this.localModel?.quiet() === true && servedByOfficeModel(host);
@@ -1235,6 +1250,8 @@ export class WebServer extends EventEmitter {
       store: new OwnerAuthStore(dataPath('owner-auth.json')),
       auditFile: dataPath('owner-auth-audit.jsonl'),
     }, () => ({ name: this.companyService?.settings().ownerName, avatar: this.companyService?.settings().ownerAvatar }));
+    // While office-people.json cannot be read only the owner signs in, sign-in stays enforced, and it is read again.
+    void this.holdStore(new StoreHold('office-people.json', "sign-in of the office's other people", () => ownerAuth.reloadPeople()));
     // A machine credential is verified before the human transport layer. An
     // unavailable/mixed boxed backend refuses startup rather than falling back.
     const dockerRuntime = openDockerEmployeeRuntime(dataPath('docker-runtime'));
@@ -1636,7 +1653,9 @@ export class WebServer extends EventEmitter {
         ['plan-usage', 'routines'].some((name) => serviceVerifier({ service: ownerAuth, ctx }, name)(req)),
       this.rustRouteChannel(SUBSCRIPTION_PROFILES)
     );
-    registerSystemRoutes(this.app, ctx, verifiedOwner, this.rustRouteChannel(SETTINGS), () => this.clientChurn.snapshot());
+    registerSystemRoutes(this.app, ctx, verifiedOwner, this.rustRouteChannel(SETTINGS), () => this.clientChurn.snapshot(), () =>
+      modelContainerDown(this.modelContainer?.view())
+    );
     registerLaptopPowerRoutes(this.app, {
       verifiedOwner,
       stopIntent: async () => {
@@ -1665,11 +1684,15 @@ export class WebServer extends EventEmitter {
     registerTabLayoutRoutes(this.app, ctx);
     registerMcpSyncRoutes(this.app);
     registerDoctorRoutes(this.app);
-    this.localModel = officeLocalModel({
-      employees: () => this.companyService?.registeredEmployees() ?? [],
-      sessions: () => this.sessions.values(),
-      saved: (id) => this.store.getSession(id),
-    });
+    this.localModel = officeLocalModel(
+      {
+        employees: () => this.companyService?.registeredEmployees() ?? [],
+        sessions: () => this.sessions.values(),
+        saved: (id) => this.store.getSession(id),
+      },
+      process.env,
+      this.modelContainer
+    );
     registerCustomModelRoutes(this.app, { localModel: () => this.localModel });
     registerCliRegistryRoutes(this.app, verifiedOwner);
 
@@ -1810,7 +1833,7 @@ export class WebServer extends EventEmitter {
         join(homedir(), 'scratch', 'reverie', 'research', resolveTmuxSocketName()),
       runtime: companySessionRuntime(ctx),
     });
-    await research.init();
+    await this.holdStore(new StoreHold('company-research.json', 'company research', () => research.init()));
     // ONE service config load: its purpose registry goes to the canonical issuance facade AND to service authentication.
     const serviceConfig =
       this.serviceAuthConfig === undefined ? undefined : loadServiceAuthConfig(this.serviceAuthConfig);
@@ -2199,7 +2222,7 @@ export class WebServer extends EventEmitter {
     });
     // The server's board (one per console): issues, milestones, wins, blockers, decisions, focus. Audited writes.
     const boardStore = new BoardStore(dataPath('board.json'));
-    await boardStore.init();
+    guardHeldRoutes(this.app, await this.heldStore(new StoreHold('board.json', 'the Board', () => boardStore.init())), ['/api/board']);
     this.boardStore = boardStore;
     // Room views show each member's 'doing' cards: a saved Board write re-announces the rooms whose cards moved.
     boardStore.onChange(() => this.chatroomService.noteBoardChanged());
@@ -2261,11 +2284,18 @@ export class WebServer extends EventEmitter {
       dataPath('roles.json'),
       seedAssignmentsFromEnv(process.env.REVERIE_ROLES_SEED, (line) => console.warn(line))
     );
-    await roles.init();
+    await this.holdStore(new StoreHold('roles.json', 'roles', () => roles.init()));
     // Embassy rooms joined as a guest: own files, never the chatroom store, so imports wake nothing. The routes need a
     // verified owner session in every policy mode (not only under enforce) and refuse any agent session header.
-    this.embassyGuestClient = new EmbassyGuestClient({ file: dataPath('embassy-guest.json') });
-    await this.embassyGuestClient.init();
+    const embassyGuest = (this.embassyGuestClient = new EmbassyGuestClient({ file: dataPath('embassy-guest.json') }));
+    // Deliberate protection stays: an unreadable guest state is never reset. It holds only the rooms joined as a guest.
+    const guestHold = await this.heldStore(
+      new StoreHold('embassy-guest.json', 'embassy rooms joined as a guest', async () => {
+        await embassyGuest.init();
+        if (this.embassyLoopsStarted) embassyGuest.start();
+      })
+    );
+    guardHeldRoutes(this.app, guestHold, ['/api/embassy-guest', '/api/embassy-pairing']);
     registerEmbassyGuestRoutes(this.app, this.embassyGuestClient, verifiedOwner);
     // Two-scan pairing (contract r2): hosting through the loopback embassy channel, and pairing as a guest. The
     // channel secret stays in this backend. Fresh installations initialize a private built-in room.
@@ -2303,8 +2333,14 @@ export class WebServer extends EventEmitter {
       await builtinEmbassy.init();
       registerBuiltinEmbassyRoutes(this.app, builtinEmbassy, verifiedOwner, () => this.getHostPolicy());
     }
-    this.embassyPairing = new EmbassyPairing({ dir: dataPath('embassy-pairings'), guest: this.embassyGuestClient });
-    await this.embassyPairing.init();
+    const embassyPairing = (this.embassyPairing = new EmbassyPairing({ dir: dataPath('embassy-pairings'), guest: this.embassyGuestClient }));
+    this.embassyPairingHold = await this.heldStore(
+      new StoreHold('embassy-pairings', 'pairing with another office as a guest', async () => {
+        await embassyPairing.init();
+        if (this.embassyLoopsStarted) embassyPairing.start();
+      })
+    );
+    guardHeldRoutes(this.app, this.embassyPairingHold, ['/api/embassy-pairing']);
     registerEmbassyPairingRoutes(
       this.app,
       this.embassyHost,
@@ -2314,6 +2350,7 @@ export class WebServer extends EventEmitter {
       embassyGuestAvatars
     );
     registerOfficeRoutes(this.app, ownerAuth, this.chatroomService);
+    guardHeldRoutes(this.app, this.chatroomService.chatHold, ['/api/chatrooms']);
     registerChatroomRoutes(
       this.app,
       ctx,
@@ -2410,7 +2447,11 @@ export class WebServer extends EventEmitter {
     });
     // Delegated post-job authoring: the owner grants it to roles or employees (routines-grants.json, instance data).
     const routinesGrants = new RoutinesGrants(dataPath('routines-grants.json'));
-    await routinesGrants.init();
+    guardHeldRoutes(
+      this.app,
+      await this.heldStore(new StoreHold('routines-grants.json', 'who besides the owner may author routines', () => routinesGrants.init())),
+      ['/api/routines-grants']
+    );
     this.cronPort.routines = {
       grants: routinesGrants,
       findEmployee: (sessionId) => {
@@ -2776,15 +2817,8 @@ export class WebServer extends EventEmitter {
         allowed: () => this.companyService.view(undefined).settings.supervisorAutoRepair !== false,
         // Every employee is asked, in the office or not: a move or a laptop operation of anyone is cut off by a restart.
         operation: async () => {
-          const moves = await planMoves.list(undefined);
-          if (
-            moves.some(
-              (row) =>
-                !['completed', 'failed'].includes(row.phase) &&
-                (row.backend === 'docker' || row.phase !== 'recovery-required')
-            )
-          )
-            return 'a plan move that is open';
+          const move = await planMoveHoldsRestart(planMoves);
+          if (move) return move;
           if (
             this.companyService
               .registeredEmployees()
@@ -4430,14 +4464,28 @@ export class WebServer extends EventEmitter {
     return result.count;
   }
 
+  /** Load an optional store under `hold`: never throws; a store that cannot be loaded holds only its feature. */
+  private async holdStore(hold: StoreHold): Promise<boolean> {
+    this.storeHolds.push(hold);
+    return hold.attempt();
+  }
+
+  private async heldStore(hold: StoreHold): Promise<StoreHold> {
+    await this.holdStore(hold);
+    return hold;
+  }
+
   /**
    * Get lightweight state for SSE init - excludes full terminal buffers
    * to prevent browser freezes. Terminal buffers are fetched on-demand.
    */
   private getLightState(identity?: import('../types/user.js').AuthUser) {
     const base = { ...this.computeLightState(), statePublication: this.store.getStatePublicationStatus(),
+      // Optional stores that could not be loaded: what each holds, why, and when it is tried again.
+      heldStores: heldStores(),
       muxMetadataPublication: this.mux instanceof TmuxManager ? this.mux.getMuxMetadataPublicationStatus()
-        : { version: 1, kind: 'unsupported' } };
+        : { version: 1, kind: 'unsupported' },
+      versionBackup: versionBackupFailure() ?? null };
     // Multi-user: filter the shared cached blob per connection identity (the plan's
     // "filter AFTER the cache" approach). No-op for admins / single-user.
     if (isMultiUserMode() && identity && identity.role !== 'admin') {
@@ -4485,6 +4533,7 @@ export class WebServer extends EventEmitter {
     // count) with no per-user attribution — never expose it to a non-admin. The
     // header falls back to per-active-session totals when it is absent.
     delete filtered.globalStats;
+    delete filtered.versionBackup;
     return filtered;
   }
 
@@ -5003,6 +5052,9 @@ export class WebServer extends EventEmitter {
 
     await this.setupRoutes();
 
+    const backupWarning = versionBackupWarning(versionBackupFailure());
+    if (backupWarning) console.warn(backupWarning);
+
     const lifecycleLog = getLifecycleLog();
     lifecycleLog.log({ event: 'server_started', sessionId: '*' });
     await lifecycleLog.trimIfNeeded();
@@ -5225,8 +5277,9 @@ export class WebServer extends EventEmitter {
     // Main Codex subscription limits come from the signed-in local CLI. Keep
     // this read-only and host-scoped; multi-user SSE routing makes it admin-only.
     if (!this.testMode) {
+      this.embassyLoopsStarted = true;
       this.embassyGuestClient.start();
-      this.embassyPairing.start();
+      if (!this.embassyPairingHold?.status) this.embassyPairing.start();
       if (this.dockerEmployeeRuntime || process.env.REVERIE_WORKER_SOCKET) {
         void this.workerProviderHealth?.refresh();
         this.cleanup.setInterval(() => void this.workerProviderHealth?.refresh(), this.dockerEmployeeRuntime ? 10_000 : 5_000, { description: 'Read-only native command health' });
@@ -6446,6 +6499,7 @@ export class WebServer extends EventEmitter {
   }
 
   async stop(): Promise<void> {
+    for (const hold of this.storeHolds) hold.stop();
     const unsubscribe = this.statePublicationUnsubscribe;
     this.statePublicationUnsubscribe = undefined;
     unsubscribe?.();

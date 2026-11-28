@@ -542,3 +542,149 @@ fn apply_leaves_a_new_console_that_ran_and_exited_for_the_owner() {
         },
     );
 }
+
+fn model_container(labelled: bool, running: bool) -> Value {
+    let labels = if labelled {
+        json!({"org.reverie.purpose":"office-model-v1","reverie.office.model.office":"fixture"})
+    } else {
+        json!({"org.reverie.purpose":"something-else"})
+    };
+    json!({"Id":"9".repeat(64),"Name":"/fixture-model","Config":{"Labels":labels},
+        "State":{"Running":running,"Pid":if running { 7 } else { 0 }}})
+}
+fn model_container_outcome(f: &Fixture) -> Value {
+    let record: Value = serde_json::from_slice(
+        &std::fs::read(f.operation.directory.join("model-container-stop.json")).unwrap(),
+    )
+    .unwrap();
+    record["data"].clone()
+}
+/// Restores the original office that requests its GPU itself, as after a refused rehearsal.
+fn restore_gpu_office(f: &Fixture) {
+    let source = source_id();
+    journal(f, &["stop-attempt"]);
+    f.port.effect(
+        start(&source),
+        vec![(source.as_str(), running(f.source.clone()))],
+    );
+    f.ready_source();
+    let error = restore(f, rehearsal_refused());
+    assert!(matches!(
+        error.source_restore(),
+        Some(SourceRestore::Restored)
+    ));
+}
+
+#[test]
+fn restoring_an_office_with_its_own_gpu_stops_the_newer_model_container_first() {
+    namespace(
+        "restoring_an_office_with_its_own_gpu_stops_the_newer_model_container_first",
+        || {
+            let f = Fixture::gpu_office();
+            assert!(f.operation.plan.body["HostConfig"]["DeviceRequests"].is_null());
+            assert!(
+                f.operation
+                    .plan
+                    .preview
+                    .model_container
+                    .as_ref()
+                    .unwrap()
+                    .moved_from_office
+            );
+            let model = "9".repeat(64);
+            f.port.set(
+                "/containers/fixture-model/json".into(),
+                model_container(true, true),
+            );
+            f.port.effect(
+                stop(&model),
+                vec![(model.as_str(), model_container(true, false))],
+            );
+            restore_gpu_office(&f);
+            // Stopped, never removed, before the original office starts with the GPU again.
+            assert_eq!(f.port.posts(), vec![stop(&model), start(&source_id())]);
+            assert_eq!(model_container_outcome(&f)["outcome"], "STOPPED");
+            assert_eq!(status(&f).stage, "RESTORED");
+            f.close_adoption();
+        },
+    );
+}
+
+/// One restore beside a model container in the given state; only the original office starts.
+fn restore_beside(fact: Option<Value>, outcome: &str) {
+    let f = Fixture::gpu_office();
+    match fact {
+        Some(Value::Null) => {}
+        Some(container) => f
+            .port
+            .set("/containers/fixture-model/json".into(), container),
+        None => f.port.absent("fixture-model"),
+    }
+    restore_gpu_office(&f);
+    assert_eq!(f.port.posts(), vec![start(&source_id())], "{outcome}");
+    assert_eq!(model_container_outcome(&f)["outcome"], outcome);
+    f.close_adoption();
+}
+
+#[test]
+fn restoring_never_touches_a_container_the_office_did_not_make() {
+    namespace(
+        "restoring_never_touches_a_container_the_office_did_not_make",
+        || {
+            restore_beside(
+                Some(model_container(false, true)),
+                "NOT_THE_OFFICE_MODEL_CONTAINER",
+            )
+        },
+    );
+}
+
+#[test]
+fn restoring_leaves_a_stopped_model_container_as_it_is() {
+    namespace(
+        "restoring_leaves_a_stopped_model_container_as_it_is",
+        || {
+            restore_beside(Some(model_container(true, false)), "NOT_RUNNING");
+        },
+    );
+}
+
+#[test]
+fn restoring_goes_on_without_a_model_container() {
+    namespace("restoring_goes_on_without_a_model_container", || {
+        restore_beside(None, "ABSENT");
+    });
+}
+
+#[test]
+fn an_engine_that_does_not_answer_for_the_model_container_does_not_keep_the_office_down() {
+    namespace(
+        "an_engine_that_does_not_answer_for_the_model_container_does_not_keep_the_office_down",
+        || restore_beside(Some(Value::Null), "UNKNOWN"),
+    );
+}
+
+#[test]
+fn restoring_an_office_that_never_had_its_gpu_moved_asks_nothing_of_a_model_container() {
+    namespace(
+        "restoring_an_office_that_never_had_its_gpu_moved_asks_nothing_of_a_model_container",
+        || {
+            let f = Fixture::new();
+            assert!(f.operation.plan.preview.model_container.is_none());
+            restore_gpu_office(&f);
+            assert!(
+                f.port
+                    .calls()
+                    .iter()
+                    .all(|call| !call.contains("fixture-model"))
+            );
+            assert!(
+                !f.operation
+                    .directory
+                    .join("model-container-stop.json")
+                    .exists()
+            );
+            f.close_adoption();
+        },
+    );
+}

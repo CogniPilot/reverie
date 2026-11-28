@@ -219,6 +219,11 @@ fn normalized_host(value: &Value) -> Result<Value> {
     if value["Dns"].is_null() || value["Dns"].as_array().is_some_and(Vec::is_empty) {
         fields.insert("Dns".into(), Value::Null);
     }
+    // A candidate whose GPU moved to the model container requests none; the Engine may show that
+    // as null or as an empty list. A request that is there must match exactly.
+    if list(&value["DeviceRequests"]).is_ok_and(<[Value]>::is_empty) {
+        fields.insert("DeviceRequests".into(), Value::Null);
+    }
     check(list(&value["Binds"])?.is_empty())?;
     fields.remove("Binds");
     let mut mounts = list(&value["Mounts"])?

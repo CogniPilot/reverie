@@ -46,6 +46,9 @@ fn main() -> ExitCode {
         if let Some(control) = std::env::var_os("REVERIE_MODEL_CONTROL_SOCKET") {
             fs::write(state.join("control-path"), control.into_encoded_bytes()).unwrap();
         }
+        if let Some(shared) = std::env::var_os("REVERIE_MODEL_SHARED_DIR") {
+            fs::write(state.join("shared-path"), shared.into_encoded_bytes()).unwrap();
+        }
     }
     // A sibling may fail and trigger shutdown at any instruction. Publish the
     // complete observation only after its companion records are ready.

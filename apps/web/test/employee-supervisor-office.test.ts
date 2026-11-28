@@ -46,6 +46,9 @@ function office() {
       { employeeId: 'b', state: 'attached' },
     ] as Array<{ employeeId: string; state: 'attached' | 'held'; code?: string }>,
     moves: [] as PlanMoveRecord[],
+    /** Set while the plan move journal cannot be read. */
+    journalError: undefined as Error | undefined,
+    logs: [] as string[],
     publicationUnconfirmed: false,
     ownerStop: false,
     recovery: true,
@@ -108,7 +111,10 @@ function office() {
     providerHealth: () => ({ state: 'healthy' }),
     ownerStopPending: () => state.ownerStop,
     moves: {
-      list: async () => structuredClone(state.moves),
+      list: async () => {
+        if (state.journalError) throw state.journalError;
+        return structuredClone(state.moves);
+      },
       get: async (id: string) => structuredClone(state.moves.find((value) => value.id === id)),
       continueDocker: async (...args: unknown[]) => {
         state.calls.push(['continueDocker', ...args]);
@@ -147,7 +153,7 @@ function office() {
     load: () => new Map(),
     save: async () => {},
     audit: (entry: SupervisorAuditEntry) => state.audits.push(entry),
-    log: () => {},
+    log: (line: string) => state.logs.push(line),
     now: () => state.now,
   } as unknown as OfficeSupervisorDeps;
   const ports = officeSupervisorPorts(deps);
@@ -798,5 +804,26 @@ describe('office supervisor ports reading start-up screens off the event loop', 
     await o.ports.prepareGlance!(o.employee());
     expect(o.ports.glance(o.employee()).session.startupScreen).toBeUndefined();
     expect(syncReads).toBe(1);
+  });
+});
+
+describe('office supervisor ports: a plan move journal that cannot be read', () => {
+  it('holds only the move steps: every employee is still checked, and the journal is read again on the next pass', async () => {
+    const o = office();
+    o.state.moves = [move()];
+    o.state.journalError = new Error('Plan move journal exceeds its size bound');
+    const supervisor = new EmployeeSupervisor(o.ports, undefined, { actionsPerTick: 2, startupGraceMs: 0, actionWaitMs: 50, idleReadMs: 0, limitsCheckMs: 600_000 });
+    for (let pass = 0; pass < 3; pass++) {
+      await supervisor.tick();
+      o.state.now += 30_000;
+    }
+    expect(o.state.logs.filter((line) => line.includes('could not be checked'))).toEqual([]);
+    expect(o.state.logs.filter((line) => line.includes('plan move journal cannot be read'))).toHaveLength(1);
+    for (const id of ['a', 'b'])
+      expect(supervisor.reports(undefined).find((value) => value.employeeId === id)).toMatchObject({ condition: 'healthy' });
+    expect(o.state.calls).toEqual([]);
+    o.state.journalError = undefined;
+    expect(await o.ports.openMove(o.employee())).toMatchObject({ id: 'move-1', phase: 'recovery-required' });
+    expect(o.state.logs.at(-1)).toContain('can be read again');
   });
 });

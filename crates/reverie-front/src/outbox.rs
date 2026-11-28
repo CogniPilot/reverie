@@ -134,6 +134,17 @@ impl Outbox {
     pub fn control_bytes(&self) -> usize {
         self.control_bytes
     }
+    /// Whether a new control frame with `body` would fit the control limit now. The size of
+    /// a frame does not depend on its connection id.
+    pub fn control_fits(&self, body: &Body) -> bool {
+        Frame {
+            generation: self.generation,
+            id: 1,
+            body: body.clone(),
+        }
+        .encode(Direction::ToTs)
+        .is_ok_and(|wire| wire.len() <= self.control_limit.saturating_sub(self.control_bytes))
+    }
     pub fn control(&mut self, id: u64, body: Body) -> Result<(), QueueError> {
         if matches!(body, Body::Data(_) | Body::End) {
             return Err(QueueError::Charge);

@@ -65,7 +65,18 @@ once what is needed and why, and resumes by itself when it is done.
 
 Supervisor rules: `apps/web/test/employee-supervisor*.test.ts`,
 `docker-employee-supervisor-laptops.test.ts`, `employee-supervisor-pool.test.ts`.
-Runtime supervision: `crates/reverie-container-runtime/tests/`. Operating
-detail: [owner operations](../docs/owner-operations.md). Gaps remain where an
-optional part still ends its container or a fault still needs host hands; this
-spec stays DRAFT until those are closed and tested.
+Runtime supervision: `crates/reverie-container-runtime/tests/`. The model
+container that holds the GPU so that the office starts without it:
+`crates/reverie-container-runtime/tests/lifecycle.rs`,
+`apps/web/test/office-model-container.test.ts` and the deployment tool's
+`model::model_container` and `service::apply::restore` tests in
+`crates/reverie-deployment`; detail in
+[the model container](../docs/container-gpu.md#the-model-container). Operating
+detail: [owner operations](../docs/owner-operations.md).
+
+A GPU that cannot be attached no longer keeps the office from starting once its
+next update has moved the GPU to the model container, and a local model that
+cannot be set up no longer ends the office container. Gaps remain where an
+optional part still ends its container or a fault still needs host hands, for
+example a host folder the office mounts that is missing when Docker starts it;
+this spec stays DRAFT until those are closed and tested.

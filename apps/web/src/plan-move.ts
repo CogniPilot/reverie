@@ -390,25 +390,47 @@ export class PlanMoves {
     private readonly stepLimits: PlanMoveStepLimits = PLAN_MOVE_STEP_LIMITS
   ) {}
 
+  /**
+   * Reads the journal once. A read that fails is not kept: the next call reads again, so a transient I/O error or a
+   * journal that is repaired later no longer stops every plan move (and everything that asks about moves) for the
+   * rest of the process. Nothing is taken into memory until the whole journal has been read and checked.
+   */
   private init(): Promise<void> {
-    this.loaded ??= (async () => {
-      for (const saved of await this.port.load()) {
-        const record = {
-          ...saved,
-          ...(saved.resourceIntent ? { resourceIntent: resourceIntent(saved.resourceIntent) } : {}),
-        };
-        if (record.resourceIntent || !['completed', 'failed'].includes(record.phase)) {
-          record.phase = 'recovery-required';
-          record.error ??= record.resourceIntent
-            ? 'Resource transactions require fresh native reconciliation after restart'
-            : 'The server restarted during this move; inspect both sessions before retrying';
-          this.locked.add(record.employeeId);
-        }
-        this.coldLegacy.set(record.id, { raw: structuredClone(saved), loaded: dockerContinuationDigest(record) });
-        this.records.set(record.id, record);
+    const loading = (this.loaded ??= this.readJournal());
+    loading.catch(() => {
+      if (this.loaded === loading) this.loaded = undefined;
+    });
+    return loading;
+  }
+
+  private async readJournal(): Promise<void> {
+    const rows: Array<{ saved: PlanMoveRecord; record: PlanMoveRecord }> = [];
+    for (const saved of await this.port.load()) {
+      const record = {
+        ...saved,
+        ...(saved.resourceIntent ? { resourceIntent: resourceIntent(saved.resourceIntent) } : {}),
+      };
+      if (record.resourceIntent || !['completed', 'failed'].includes(record.phase)) {
+        record.phase = 'recovery-required';
+        record.error ??= record.resourceIntent
+          ? 'Resource transactions require fresh native reconciliation after restart'
+          : 'The server restarted during this move; inspect both sessions before retrying';
       }
-    })();
-    return this.loaded;
+      rows.push({ saved, record });
+    }
+    for (const { saved, record } of rows) {
+      if (record.phase === 'recovery-required') this.locked.add(record.employeeId);
+      this.coldLegacy.set(record.id, { raw: structuredClone(saved), loaded: dockerContinuationDigest(record) });
+      this.records.set(record.id, record);
+    }
+  }
+
+  /**
+   * Whether a step of any plan move runs in this process now. Read from memory only, so it answers while the
+   * journal cannot be read: no step can have started in this process before its journal was read.
+   */
+  stepsRunning(): boolean {
+    return this.aborts.size > 0 || this.intents.size > 0 || this.preparing.size > 0;
   }
 
   private save(): Promise<void> {

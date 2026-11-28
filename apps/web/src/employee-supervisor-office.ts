@@ -168,6 +168,7 @@ function shownTurn(session: OfficeSession | undefined): Partial<ReturnType<typeo
 
 export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSupervisorPorts {
   const now = deps.now ?? Date.now;
+  const log = deps.log ?? ((line: string) => console.log(line));
   const screens = new Map<string, { at: number; value: SupervisorScreenReading }>();
   // In the office's start-up order: the supervisor attends to employees who are level in that order.
   const employees = (): SupervisedEmployee[] =>
@@ -318,11 +319,32 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     allowedActions,
     toAccount: row.toAccount,
   });
+  /** The last reason the plan move journal could not be read, so that it is logged once and not on every pass. */
+  let journalUnread: string | undefined;
+  /**
+   * The employee's open moves, or undefined while the plan move journal cannot be read. An unreadable journal holds
+   * only the move steps: no step of a move can have started in this process before its journal was read, so the
+   * employee is checked and repaired as one without a move, and the journal is read again on the next pass.
+   */
+  const listMoves = async (employee: SupervisedEmployee): Promise<PlanMoveRecord[] | undefined> => {
+    try {
+      const rows = await deps.moves.list(employee.owner);
+      if (journalUnread !== undefined) log('[supervisor] the plan move journal can be read again');
+      journalUnread = undefined;
+      return rows;
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      if (journalUnread !== reason)
+        log(`[supervisor] the plan move journal cannot be read (${reason}); move steps wait, the rest goes on`);
+      journalUnread = reason;
+      return undefined;
+    }
+  };
   const openMove = async (employee: SupervisedEmployee): Promise<SupervisorMove | undefined> => {
     // Newest first, as the service lists them.
-    const rows = (await deps.moves.list(employee.owner)).filter(
-      (row) => row.employeeId === employee.id && !['completed', 'failed'].includes(row.phase)
-    );
+    const listed = await listMoves(employee);
+    if (!listed) return undefined;
+    const rows = listed.filter((row) => row.employeeId === employee.id && !['completed', 'failed'].includes(row.phase));
     // A held move of the retired runtime never gated a laptop: a laptop move, or any move that is working, is
     // shown before it.
     const open = rows.filter((row) => row.backend === 'docker' || row.phase !== 'recovery-required');
@@ -564,6 +586,6 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     load: () => deps.load(),
     save: (histories) => deps.save(histories),
     audit: (entry) => deps.audit(entry),
-    log: deps.log ?? ((line) => console.log(line)),
+    log,
   };
 }

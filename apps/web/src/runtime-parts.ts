@@ -3,8 +3,10 @@
  *
  * The container runtime (`crates/reverie-container-runtime/src/parts.rs`) supervises the model relay, GPU
  * telemetry and private access, starts each again with backoff while it fails, and publishes their state in a
- * private file whose path it passes as `REVERIE_RUNTIME_STATUS_FILE`. None of them can end the office. This reads
- * that file; it is DATA for the console and decides nothing.
+ * private file whose path it passes as `REVERIE_RUNTIME_STATUS_FILE`. The container start supervises the local voice
+ * services (`kokoro`, `speech`) the same way and publishes them in the same form as `REVERIE_VOICE_STATUS_FILE`
+ * (`crates/reverie-container-runtime/src/bin/reverie-container-start/voice.rs`). None of them can end the office.
+ * This reads both files; it is DATA for the console and decides nothing.
  */
 import { z } from 'zod';
 import { readBoundedFile } from './bounded-file.js';
@@ -35,12 +37,30 @@ const RuntimeStatusSchema = z.object({
   parts: z.record(z.string().max(40), RuntimePartSchema),
 });
 
-/** The published parts, or undefined where the office runs no such runtime or its file cannot be read. */
+/**
+ * The published parts, or undefined where the office has no such board or none can be read. By default the office's
+ * own runtime board and the voice board are read together; `variable` names one other board to read alone: the model
+ * container's (`REVERIE_MODEL_RUNTIME_STATUS_FILE`).
+ */
 export async function readRuntimeParts(
   env: Record<string, string | undefined> = process.env,
-  now = Date.now()
+  now = Date.now(),
+  variable = 'REVERIE_RUNTIME_STATUS_FILE'
 ): Promise<Readonly<Record<string, RuntimePart>> | undefined> {
-  const path = env.REVERIE_RUNTIME_STATUS_FILE?.trim();
+  const files =
+    variable === 'REVERIE_RUNTIME_STATUS_FILE'
+      ? [env.REVERIE_RUNTIME_STATUS_FILE, env.REVERIE_VOICE_STATUS_FILE]
+      : [env[variable]];
+  const boards = await Promise.all(files.map((path) => readBoard(path, now)));
+  const read = boards.filter((parts) => parts !== undefined);
+  return read.length > 0 ? Object.assign({}, ...read) : undefined;
+}
+
+async function readBoard(
+  file: string | undefined,
+  now: number
+): Promise<Readonly<Record<string, RuntimePart>> | undefined> {
+  const path = file?.trim();
   if (!path?.startsWith('/')) return undefined;
   const read = await readBoundedFile(path, MAX_FILE_BYTES);
   if (typeof read === 'string') return undefined;

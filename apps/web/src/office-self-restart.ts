@@ -93,6 +93,27 @@ export function operationHoldsRestart(
   return young(flights.setUpSince) || young(flights.rebuildSince) || young(flights.limitsSince);
 }
 
+/** What `planMoveHoldsRestart` reads of the plan moves. */
+export interface PlanMovesForRestart {
+  list(owner: undefined): Promise<ReadonlyArray<{ readonly phase: string; readonly backend?: string }>>;
+  stepsRunning(): boolean;
+}
+
+/**
+ * Whether an open plan move of any employee holds off a restart: one that is working, or a held move of a laptop.
+ * A plan move journal that cannot be read does not stop the check: no step of a move can have started in this
+ * process before its journal was read, and the steps that run are known from memory (`stepsRunning`).
+ */
+export async function planMoveHoldsRestart(moves: PlanMovesForRestart): Promise<string | undefined> {
+  const rows = await moves.list(undefined).catch(() => undefined);
+  if (!rows) return moves.stepsRunning() ? 'a plan move that is open' : undefined;
+  const open = rows.some(
+    (row) =>
+      !['completed', 'failed'].includes(row.phase) && (row.backend === 'docker' || row.phase !== 'recovery-required')
+  );
+  return open ? 'a plan move that is open' : undefined;
+}
+
 /** A request of the supervisor that was not repeated for this long no longer stands. It asks every half minute. */
 const REQUEST_LAPSE_MS = 2 * MINUTE;
 

@@ -67,22 +67,34 @@ fn protected_host(source: &Value) -> Result<Value> {
     fields.insert("Tmpfs".into(), ephemeral::options(source)?);
     Ok(host)
 }
+/// The candidate's host configuration. An office that requests the GPU for its own local model
+/// requests it no more: the model container holds it (see `model_container`).
 pub(super) fn host(source: &Value, profile: DeploymentProfile) -> Result<Value> {
-    match profile {
-        DeploymentProfile::Ordinary => crate::binds::project(source),
-        DeploymentProfile::ProtectedWebsite => protected_host(source),
+    let mut host = match profile {
+        DeploymentProfile::Ordinary => crate::binds::project(source)?,
+        DeploymentProfile::ProtectedWebsite => protected_host(source)?,
+    };
+    if super::model_container::office_gpu(source)?.is_some() {
+        super::model_container::without_office_gpu(&mut host);
     }
+    Ok(host)
 }
 pub(super) fn validate_body(
     source: &Value,
     body: &Value,
     profile: DeploymentProfile,
 ) -> Result<()> {
+    // A request recorded before the GPU moved to the model container kept it, and stays valid.
+    let moved = super::model_container::moved(source, body)?;
     if profile == DeploymentProfile::Ordinary {
         return Ok(());
     }
+    let mut expected = protected_host(source)?;
+    if moved {
+        super::model_container::without_office_gpu(&mut expected);
+    }
     require(
-        body["User"] == source["Config"]["User"] && body["HostConfig"] == protected_host(source)?,
+        body["User"] == source["Config"]["User"] && body["HostConfig"] == expected,
         "DEPLOYMENT_PROTECTED_PROFILE_CHANGED",
     )?;
     settings(body, &body["HostConfig"], &ephemeral::prospective(source)?)

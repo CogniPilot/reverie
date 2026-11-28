@@ -25,6 +25,7 @@ import {
   releaseOfficeNetwork,
   type OfficeNetwork,
 } from './docker-office-network.js';
+import { OFFICE_MODEL_OFFICE_LABEL, OFFICE_MODEL_PURPOSE } from './office-model-container.js';
 /** The one configuration rejection whose cause the request itself can name: a
  * bind whose host folder does not exist. The Engine's text and the host path
  * are dropped; only the container-side target of the request's own mount that
@@ -631,6 +632,23 @@ export class PackagedDockerEngineCommand implements DockerEngineCommand {
   create(name: string, configuration: Readonly<Record<string, unknown>>, requireCurrent: () => void): Promise<string> {
     if (!/^reverie-boxed-(?:(?:storage|anchor|pool|leaf)-)?[a-z0-9-]{1,100}$/.test(name))
       throw Error('Fixed boxed destination name required');
+    return this.#post(name, configuration, requireCurrent);
+  }
+  /** Creates the office's model container (office-model-container.ts) under its one name: the office's own with
+   * `-model` added, labelled with its purpose and its office. No other name or purpose is accepted here. */
+  createOfficeModel(name: string, configuration: Readonly<Record<string, unknown>>): Promise<string> {
+    const labels = (configuration.Labels ?? {}) as Readonly<Record<string, unknown>>,
+      office = labels[OFFICE_MODEL_OFFICE_LABEL];
+    if (
+      typeof office !== 'string' ||
+      !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(office) ||
+      name !== office + '-model' ||
+      labels['org.reverie.purpose'] !== OFFICE_MODEL_PURPOSE
+    )
+      throw Error('Fixed office model container required');
+    return this.#post(name, configuration, () => {});
+  }
+  #post(name: string, configuration: Readonly<Record<string, unknown>>, requireCurrent: () => void): Promise<string> {
     const body = Buffer.from(JSON.stringify(configuration));
     if (body.length > 1024 * 1024) throw Error('Boxed Docker configuration exceeds bound');
     requireCurrent();

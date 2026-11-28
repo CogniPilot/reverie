@@ -23,6 +23,22 @@ match its original image, both runtime package versions must agree, and every
 other argument and the command must remain unchanged. This does not admit an
 arbitrary entrypoint, change the GPU device grant or qualify a new image.
 
+An office that requests exactly one NVIDIA CDI device for its own local model
+(`REVERIE_LOCAL_MODEL` is set) is recorded without that device request and with
+`REVERIE_MODEL_CONTAINER_GPU` naming the device; nothing else of it changes. The
+new office then makes and supervises its model container, which holds the GPU
+(`docs/container-gpu.md`), so neither the update nor a later start of the office
+needs the GPU. The tool creates no model container and carries none over: the
+office derives it from its own image, user, folders and key, as it makes each
+new employee's network. Preview shows `model_container` (`name`, `gpu`,
+`moved_from_office`), and the plan check derives it again from the recorded
+request; plans recorded before this change, which kept the device, stay valid.
+Any other device request is kept as it is. A rollback or automatic restore to
+an office that requests the GPU itself first stops the newer office's model
+container, only the one under `<office>-model` with the office's labels, never
+removing it; a failure to stop it never keeps the original office down, and its
+outcome is journaled as `model-container-stop`.
+
 `preview --preserve-network-grants` selects the checked original dynamic bridge
 networks and aliases. The operation records exact native network IDs and
 configuration, reobserves them before effects and verifies the candidate's
@@ -112,6 +128,17 @@ anything:
   The archive and the rehearsal are added together when they share a
   filesystem. The size of a compressed archive is not known in advance and is
   not part of the requirement.
+
+- data the new image cannot start on (`DEPLOYMENT_DATA_CHECK_REFUSED`, or
+  `DEPLOYMENT_DATA_CHECK_FAILED` when the check ended without its report).
+  Every apply, with or without a backup, first runs the candidate image's
+  `reverie-start --check-data` in a throwaway container: the console data
+  mounted read-only, no network, a read-only root, no capabilities and none of
+  the office's ports or other mounts. It reads company.json and the image's
+  runtime configuration with the code the new office starts with. `detail.problems`
+  names each file and the reason. The container is removed afterwards. An image
+  without the `org.reverie.website.data-check` label predates the check and is
+  updated as before.
 
 `reverie-deployment --root ROOT check-storage [--rehearsal-root DIR]
 [--compress-backup]` runs the same storage checks at any time, including before

@@ -618,3 +618,58 @@ describe('connection rules, the receive pool and the writer', () => {
     expect(Buffer.concat(killed.received).length).toBeLessThan(300 * 1024);
   });
 });
+
+describe('a full control reserve keeps the generation', () => {
+  async function congested(): Promise<{ fake: FakeFront; front: FrontChannel; big: FakeConnection }> {
+    const server = Fastify();
+    server.get('/big', (_req, reply) => reply.send(Buffer.alloc(300 * 1024, 0x62)));
+    server.get('/ok', () => ({ ok: true }));
+    server.get(
+      '/later-kill',
+      (req) =>
+        new Promise(() => {
+          setTimeout(() => req.raw.socket.destroy(), 150);
+        })
+    );
+    // Room for two queued `credit` frames, not for more.
+    const { fake, front } = await fronted(server, { controlReserveBytes: 64 });
+    const big = fake.open();
+    await fake.until(() => big.credit > 0, 2000, 'credit for the big request');
+    return { fake, front, big };
+  }
+
+  it('holds new credit while the reserve is full and grants it once the channel drains', async () => {
+    const { fake, front, big } = await congested();
+    fake.peer.pause();
+    await fake.write(big, get('/big', 'Connection: close\r\n'));
+    await sleep(100);
+    const others = [fake.open(), fake.open(), fake.open(), fake.open()];
+    await sleep(50);
+    expect(front.endedBy).toBeUndefined();
+    fake.peer.resume();
+    await fake.closed(big);
+    for (const other of others) await fake.until(() => other.credit > 0, 2000, 'a held grant');
+    for (const other of others) {
+      await fake.write(other, get('/ok', 'Connection: close\r\n'));
+      await fake.closed(other);
+      expect(fake.text(other)).toContain('HTTP/1.1 200 OK');
+    }
+    expect(front.endedBy).toBeUndefined();
+  });
+
+  it('queues aborts past the reserve and delivers every one once the channel drains', async () => {
+    const { fake, front, big } = await congested();
+    const doomed = [fake.open(), fake.open(), fake.open(), fake.open()];
+    for (const connection of doomed) await fake.until(() => connection.credit > 0, 2000, 'credit');
+    for (const connection of doomed) await fake.write(connection, get('/later-kill'));
+    fake.peer.pause();
+    await fake.write(big, get('/big', 'Connection: close\r\n'));
+    await sleep(400);
+    expect(front.endedBy).toBeUndefined();
+    fake.peer.resume();
+    for (const connection of doomed) await fake.closed(connection);
+    expect(doomed.map((connection) => connection.aborted)).toEqual(['destroy', 'destroy', 'destroy', 'destroy']);
+    await fake.closed(big);
+    expect(front.endedBy).toBeUndefined();
+  });
+});

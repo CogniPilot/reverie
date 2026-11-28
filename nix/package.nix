@@ -142,7 +142,7 @@ let
         test/docker-employee-policy-import.test.ts \
         test/docker-employee-provider-launch.test.ts \
         test/docker-provider-exit.test.ts test/docker-laptop-other-work.test.ts test/docker-employee-local-model.test.ts \
-        test/local-model-on-demand.test.ts \
+        test/local-model-on-demand.test.ts test/office-model-container.test.ts \
         test/docker-employee-startup-restore.test.ts \
         test/boxed-fake-provider-input.test.ts \
         test/boxed-plan-provider.test.ts \
@@ -462,7 +462,7 @@ let
         test/header-stats-style.test.ts test/heic-jpeg-core.test.ts test/help-modal-shortcuts.test.ts test/history-list-controls.test.ts \
         test/history-notice-reveal.test.ts test/history-truncation-notice.test.ts test/home-path-abbreviation.test.ts \
         test/home-screen-exited-rows.test.ts test/home-sessions.test.ts test/hook-secret-selfheal.test.ts test/hooks-config.test.ts \
-        test/host-gpu.test.ts test/host-wake-banner.test.ts test/host-window-detach.test.ts test/http-contract.test.ts \
+        test/host-gpu.test.ts test/version-backup.test.ts test/unknown-keys.test.ts test/data-check.test.ts test/host-wake-banner.test.ts test/host-window-detach.test.ts test/http-contract.test.ts \
         test/http-range.test.ts test/i18n-branding.test.ts test/image-paste-trap.test.ts test/image-watcher.test.ts \
         test/independent-pairing-cold-retirement.test.ts test/input-cjk.test.ts test/input-socket-map.test.ts test/integration-flows.test.ts \
         test/intent-store.test.ts test/journal-map.test.ts test/keyboard-shortcuts.test.ts test/laptop-stop-agent-client.test.ts \
@@ -569,7 +569,7 @@ let
         test/sse-heartbeat.test.ts test/sse-policy-revocation.test.ts test/sse-registry-parity.test.ts test/sse-routing-remote.test.ts test/sse-staleness.test.ts test/sse-reconnect-backoff.test.ts \
         test/sse-subscription-filter.test.ts test/sse-subscription-ownership.test.ts test/sse-tile-grid-filter.test.ts test/stale-expiration-map.test.ts \
         test/stalled-seat-alert.test.ts test/stalled-seat-notice-resolution.test.ts test/stalled-seat-notice-routing.test.ts \
-        test/state-publication-status.test.ts test/state-store-publication.test.ts test/state-store-tab-layout.test.ts test/state-store.test.ts test/static-cache-headers.test.ts \
+        test/state-publication-status.test.ts test/state-store-publication.test.ts test/state-store-tab-layout.test.ts test/state-store.test.ts test/held-store.test.ts test/startup-optional-stores.test.ts test/static-cache-headers.test.ts \
         test/status-telemetry-attribution.test.ts
       npm test -- test/string-utilities.test.ts test/strip-ink-redraw-bloat.test.ts test/subagent-watcher.test.ts \
         test/subscription-ui.test.ts test/sw-fetch-skip.test.ts test/sw-precache-manifest.test.ts test/tab-cli-logos-setting.test.ts \
