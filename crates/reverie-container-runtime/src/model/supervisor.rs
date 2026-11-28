@@ -85,6 +85,10 @@ pub(super) struct Supervisor {
     ready_at: Option<Instant>,
     last_exit: Option<String>,
     since: SystemTime,
+    /// How long the office's `start` stands without another command (see `super::Layout`).
+    lapse: Option<Duration>,
+    /// When the office last sent a command.
+    heard_at: Instant,
 }
 
 async fn exited(child: &mut Option<Child>) -> std::io::Result<ExitStatus> {
@@ -117,7 +121,12 @@ async fn healthy(socket: &Path) -> bool {
 }
 
 impl Supervisor {
-    pub(super) fn new(model: Model, upstream: Arc<Path>, shared: Arc<Shared>) -> Self {
+    pub(super) fn new(
+        model: Model,
+        upstream: Arc<Path>,
+        shared: Arc<Shared>,
+        lapse: Option<Duration>,
+    ) -> Self {
         Self {
             model,
             upstream,
@@ -131,6 +140,8 @@ impl Supervisor {
             ready_at: None,
             last_exit: None,
             since: SystemTime::now(),
+            lapse,
+            heard_at: Instant::now(),
         }
     }
 
@@ -141,13 +152,15 @@ impl Supervisor {
     ) {
         loop {
             self.reconcile();
-            let (restart_at, probe_at) = (self.restart_at, self.probe_at());
+            let (restart_at, probe_at, lapse_at) =
+                (self.restart_at, self.probe_at(), self.lapse_at());
             tokio::select! {
                 Some(request) = requests.recv() => self.answer(request).await,
                 result = exited(&mut self.child) => self.exited(result),
                 () = self.shared.arrival.notified() => {}
                 () = due(restart_at) => self.restart_at = None,
                 () = due(probe_at) => self.probe().await,
+                () = due(lapse_at) => self.lapsed().await,
                 _ = &mut shutdown => break,
             }
         }
@@ -237,6 +250,7 @@ impl Supervisor {
     }
 
     async fn answer(&mut self, request: Request) {
+        self.heard_at = Instant::now();
         let accepted = match request.order {
             Order::Start => {
                 self.office_wants = true;
@@ -247,6 +261,23 @@ impl Supervisor {
             Order::Status => true,
         };
         let _ = request.reply.send(self.status(accepted));
+    }
+
+    /// When the office's `start` lapses, while one stands in a model container.
+    fn lapse_at(&self) -> Option<Instant> {
+        self.lapse
+            .filter(|_| self.office_wants)
+            .map(|lapse| self.heard_at + lapse)
+    }
+
+    /// The office sent nothing for the whole lapse, so its `start` no longer stands: the server is
+    /// stopped as on the office's own `stop`. An open request keeps it, and the lapse is counted
+    /// again from now.
+    async fn lapsed(&mut self) {
+        eprintln!("local inference: the office sent no command for a while; its start lapses");
+        if !self.stop_requested().await {
+            self.heard_at = Instant::now();
+        }
     }
 
     /// A `stop` while a request is open is refused: the office asks again later. A running server

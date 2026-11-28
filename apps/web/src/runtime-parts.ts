@@ -35,12 +35,16 @@ const RuntimeStatusSchema = z.object({
   parts: z.record(z.string().max(40), RuntimePartSchema),
 });
 
-/** The published parts, or undefined where the office runs no such runtime or its file cannot be read. */
+/**
+ * The published parts, or undefined where the office runs no such runtime or its file cannot be read. `variable` names
+ * another such file: the model container's (`REVERIE_MODEL_RUNTIME_STATUS_FILE`).
+ */
 export async function readRuntimeParts(
   env: Record<string, string | undefined> = process.env,
-  now = Date.now()
+  now = Date.now(),
+  variable = 'REVERIE_RUNTIME_STATUS_FILE'
 ): Promise<Readonly<Record<string, RuntimePart>> | undefined> {
-  const path = env.REVERIE_RUNTIME_STATUS_FILE?.trim();
+  const path = env[variable]?.trim();
   if (!path?.startsWith('/')) return undefined;
   const read = await readBoundedFile(path, MAX_FILE_BYTES);
   if (typeof read === 'string') return undefined;

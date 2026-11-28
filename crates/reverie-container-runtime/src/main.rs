@@ -1,15 +1,21 @@
 //! Docker-owned supervision for the website, local inference and GPU telemetry.
 //! The container never invokes Nix, Docker, systemctl or a host executable. Only the website's
-//! exit ends the container. The local model server (see `model`), the model relay, GPU telemetry
-//! and private access are optional parts: each is started again with backoff while it fails, and
-//! its state is published to the website (see `parts`).
+//! exit ends the office container. The local model server (see `model`), the model relay, GPU
+//! telemetry and private access are optional parts: each is started again with backoff while it
+//! fails, and its state is published to the website (see `parts`).
+//!
+//! Where the office container requests no GPU, the local model server and GPU telemetry run in a
+//! model container of their own, started by the office with `--model-only` (see
+//! [`model_container`]); the office then relays its model socket there.
 mod config;
+mod local;
 mod model;
 mod parts;
 mod tailscale;
 mod worker_gpu;
 
-use config::{Model, Result};
+use config::Result;
+use local::Placement;
 use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use parts::{Board, Liveness};
@@ -25,14 +31,25 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+/// The runtime's private directory: its sockets, part states and GPU readings.
 struct RuntimeDirectory(PathBuf);
+
+/// The runtime's private directory is made in the container's own `/tmp`, whatever `TMPDIR`
+/// the website is given: an office whose `TMPDIR` is on a mounted scratch disk must not depend
+/// on that disk for its sockets. `REVERIE_RUNTIME_DIRECTORY_PARENT` chooses another place, for
+/// tests.
+fn runtime_parent() -> PathBuf {
+    std::env::var_os("REVERIE_RUNTIME_DIRECTORY_PARENT")
+        .filter(|parent| !parent.is_empty())
+        .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from)
+}
 
 impl RuntimeDirectory {
     fn new() -> Result<Self> {
         let mut random = [0_u8; 12];
         getrandom::getrandom(&mut random).map_err(|error| error.to_string())?;
         let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let path = std::env::temp_dir().join(format!("reverie-container-{suffix}"));
+        let path = runtime_parent().join(format!("reverie-container-{suffix}"));
         DirBuilder::new().mode(0o700).create(&path)?;
         Ok(Self(path))
     }
@@ -50,6 +67,9 @@ fn program(variable: &str) -> Result<OsString> {
 
 /// GPU telemetry that wrote nothing for this long is taken to hang and is started again. It
 /// writes every 15 seconds, a reading or why there is none.
+/// The argument that makes this runtime a model container (see [`model_container`]).
+const MODEL_ONLY: &str = "--model-only";
+
 const TELEMETRY_STALE: Duration = Duration::from_secs(90);
 
 fn telemetry_stale() -> Duration {
@@ -87,6 +107,33 @@ pub(crate) async fn stop(child: &mut Child) {
     }
 }
 
+/// Which optional parts run, and where.
+#[derive(Default)]
+struct Selection {
+    /// The local model, set up again with backoff while it cannot be.
+    model: Option<Placement>,
+    /// The loopback model relay: the model socket and its port.
+    relay: Option<(PathBuf, u16)>,
+    /// GPU telemetry and the file it writes.
+    telemetry: Option<PathBuf>,
+    /// Private access, with the directory of its state.
+    tailscale: Option<PathBuf>,
+}
+
+impl Selection {
+    /// The parts of the office container. GPU telemetry runs where the GPU is.
+    fn office(directory: &Path) -> Self {
+        let model = Placement::office(directory);
+        Self {
+            relay: model.as_ref().and_then(|_| config::relay_endpoint()),
+            telemetry: (!matches!(model, Some(Placement::Relay)))
+                .then(|| directory.join("gpu.json")),
+            tailscale: tailscale::enabled().then(|| directory.to_path_buf()),
+            model,
+        }
+    }
+}
+
 /// The optional parts and what stops them.
 struct Parts {
     stop: watch::Sender<bool>,
@@ -94,11 +141,19 @@ struct Parts {
 }
 
 impl Parts {
-    /// Starts every optional part under supervision. None of them can fail this call.
-    fn start(relay: Option<(PathBuf, u16)>, directory: &Path, board: &Arc<Board>) -> Self {
+    /// Starts every selected part under supervision. None of them can fail this call.
+    fn start(selection: Selection, board: &Arc<Board>) -> Self {
         let (stop, stopped) = watch::channel(false);
         let mut tasks = Vec::new();
-        if let Some((socket, port)) = relay {
+        if let Some(placement) = selection.model {
+            tasks.push(parts::supervise(
+                "model",
+                Arc::clone(board),
+                stopped.clone(),
+                move |reporter, stop| local::attempt(placement.clone(), reporter, stop),
+            ));
+        }
+        if let Some((socket, port)) = selection.relay {
             tasks.push(parts::supervise(
                 "relay",
                 Arc::clone(board),
@@ -108,19 +163,19 @@ impl Parts {
                 },
             ));
         }
-        let output = directory.join("gpu.json");
-        let stale = telemetry_stale();
-        tasks.push(parts::supervise(
-            "telemetry",
-            Arc::clone(board),
-            stopped.clone(),
-            move |reporter, stop| {
-                let liveness: Liveness = parts::refreshes(output.clone(), stale);
-                parts::child(telemetry(&output), reporter, stop, liveness)
-            },
-        ));
-        if tailscale::enabled() {
-            let directory = directory.to_path_buf();
+        if let Some(output) = selection.telemetry {
+            let stale = telemetry_stale();
+            tasks.push(parts::supervise(
+                "telemetry",
+                Arc::clone(board),
+                stopped.clone(),
+                move |reporter, stop| {
+                    let liveness: Liveness = parts::refreshes(output.clone(), stale);
+                    parts::child(telemetry(&output), reporter, stop, liveness)
+                },
+            ));
+        }
+        if let Some(directory) = selection.tailscale {
             tasks.push(parts::supervise(
                 "tailscale",
                 Arc::clone(board),
@@ -139,24 +194,108 @@ impl Parts {
     }
 }
 
+/// What the website is told of the model server and the GPU. The paths are fixed before the
+/// model is first set up, and hold whether or not that has succeeded yet.
+fn model_environment(website: &mut Command, placement: Option<&Placement>, directory: &Path) {
+    let shared = match placement {
+        Some(Placement::Relay) => config::shared_path(),
+        _ => None,
+    };
+    let Some(shared) = shared else {
+        website.env("REVERIE_GPU_STATUS_FILE", directory.join("gpu.json"));
+        if matches!(placement, Some(Placement::Here(_))) {
+            website.env(
+                "REVERIE_MODEL_CONTROL_SOCKET",
+                model::Layout::office_control(directory),
+            );
+        }
+        return;
+    };
+    website
+        .env("REVERIE_GPU_STATUS_FILE", shared.join("gpu.json"))
+        .env(
+            "REVERIE_MODEL_RUNTIME_STATUS_FILE",
+            shared.join("runtime.json"),
+        )
+        .env(
+            "REVERIE_MODEL_CONTROL_SOCKET",
+            shared.join("model-control.sock"),
+        )
+        .env(config::SHARED_DIRECTORY, shared);
+}
+
 fn website(
     program: OsString,
     arguments: impl Iterator<Item = OsString>,
     directory: &Path,
     board: &Board,
-    server: Option<&model::Service>,
 ) -> Result<Child> {
     let mut website = Command::new(program);
     website
         .args(arguments)
-        .env("REVERIE_GPU_STATUS_FILE", directory.join("gpu.json"))
         .env("REVERIE_RUNTIME_STATUS_FILE", board.path())
         .env("REVERIE_MODEL_RELAY_MANAGED", "1")
         .kill_on_drop(true);
-    if let Some(server) = server {
-        website.env("REVERIE_MODEL_CONTROL_SOCKET", server.control());
-    }
+    model_environment(
+        &mut website,
+        Placement::office(directory).as_ref(),
+        directory,
+    );
     Ok(website.spawn()?)
+}
+
+async fn stopped(
+    terminate: &mut tokio::signal::unix::Signal,
+    interrupt: &mut tokio::signal::unix::Signal,
+) {
+    tokio::select! {
+        _ = terminate.recv() => {}
+        _ = interrupt.recv() => {}
+    }
+}
+
+/// The office container: the website, its local model or the relay to the model container, and
+/// the optional parts. Only the website's exit ends it.
+async fn office(web_program: OsString, arguments: impl Iterator<Item = OsString>) -> Result<i32> {
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+    let directory = RuntimeDirectory::new()?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let board = Board::new(directory.0.join("runtime.json"));
+    let parts = Parts::start(Selection::office(&directory.0), &board);
+    let mut website = website(web_program, arguments, &directory.0, &board)?;
+    let result = tokio::select! {
+        result = website.wait() => result?.code().unwrap_or(1),
+        () = stopped(&mut terminate, &mut interrupt) => 0,
+    };
+    tokio::join!(stop(&mut website), parts.stop());
+    Ok(result)
+}
+
+/// A model container: the local model server behind the shared directory, and GPU telemetry,
+/// with their state on a board in the shared directory. It runs until it is stopped; neither part
+/// can end it. Its office starts and supervises it (docs/container-gpu.md).
+async fn model_container() -> Result<i32> {
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+    let shared = config::shared_directory()?;
+    let directory = RuntimeDirectory::new()?;
+    let mut terminate = signal(SignalKind::terminate())?;
+    let mut interrupt = signal(SignalKind::interrupt())?;
+    let board = Board::new(shared.join("runtime.json"));
+    let parts = Parts::start(
+        Selection {
+            model: Some(Placement::Container {
+                shared: shared.clone(),
+                directory: directory.0.clone(),
+            }),
+            telemetry: Some(shared.join("gpu.json")),
+            ..Selection::default()
+        },
+        &board,
+    );
+    stopped(&mut terminate, &mut interrupt).await;
+    parts.stop().await;
+    Ok(0)
 }
 
 async fn run() -> Result<i32> {
@@ -165,44 +304,16 @@ async fn run() -> Result<i32> {
     if web_program == "--worker-gpu-projection" {
         return worker_gpu::project(arguments);
     }
+    if web_program == MODEL_ONLY {
+        return model_container().await;
+    }
     if web_program == "--help" {
         println!(
-            "reverie-container-runtime ENTRYPOINT [ARGS...]\nDocker supervises the website, optional local model and GPU telemetry. See docs/container-gpu.md."
+            "reverie-container-runtime ENTRYPOINT [ARGS...]\nreverie-container-runtime {MODEL_ONLY}\nDocker supervises the website, optional local model and GPU telemetry, or in a model container the local model and GPU telemetry alone. See docs/container-gpu.md."
         );
         return Ok(0);
     }
-    let model = Model::from_env()?;
-    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
-    let directory = RuntimeDirectory::new()?;
-    let mut terminate = signal(SignalKind::terminate())?;
-    let mut interrupt = signal(SignalKind::interrupt())?;
-    let board = Board::new(directory.0.join("runtime.json"));
-    let relay = model
-        .as_ref()
-        .map(|model| (model.socket.clone(), model.port));
-    let server = model
-        .map(|model| model::start(model, &directory.0))
-        .transpose()?;
-    let parts = Parts::start(relay, &directory.0, &board);
-    let mut website = website(
-        web_program,
-        arguments,
-        &directory.0,
-        &board,
-        server.as_ref(),
-    )?;
-    let result = tokio::select! {
-        result = website.wait() => result?.code().unwrap_or(1),
-        _ = terminate.recv() => 0,
-        _ = interrupt.recv() => 0,
-    };
-    let stop_server = async {
-        if let Some(server) = server {
-            server.stop().await;
-        }
-    };
-    tokio::join!(stop(&mut website), stop_server, parts.stop());
-    Ok(result)
+    office(web_program, arguments).await
 }
 
 #[tokio::main(flavor = "current_thread")]

@@ -177,13 +177,18 @@ pub(in crate::service) struct Fixture {
 }
 impl Fixture {
     pub(in crate::service) fn new() -> Self {
-        Self::selected(false, false)
+        Self::selected(false, false, false)
     }
     pub(in crate::service) fn live_accounts() -> Self {
-        Self::selected(true, false)
+        Self::selected(true, false, false)
     }
     pub(in crate::service) fn adopting() -> Self {
-        Self::selected(false, true)
+        Self::selected(false, true, false)
+    }
+    /// An office that requests its GPU for its own local model, updated to one whose model
+    /// container holds the GPU.
+    pub(in crate::service) fn gpu_office() -> Self {
+        Self::selected(false, false, true)
     }
     pub(in crate::service) fn missing_candidate() -> Self {
         Self::missing(Self::new())
@@ -220,7 +225,7 @@ impl Fixture {
         fixture.port.clear();
         fixture
     }
-    fn selected(live_accounts: bool, adopting: bool) -> Self {
+    fn selected(live_accounts: bool, adopting: bool, gpu: bool) -> Self {
         let port = Port::start();
         let health = health::Health::start();
         let root = Path::new("/tmp/deployment");
@@ -230,6 +235,14 @@ impl Fixture {
         installation::exclusive_json(&root.join("deployment.json"), &config).unwrap();
         let service = DeploymentService::capture(root).unwrap();
         let mut source = source(health.port());
+        if gpu {
+            source["Config"]["Env"] = json!([
+                "REVERIE_NATIVE_FRONT=1",
+                "REVERIE_LOCAL_MODEL=/models/m.gguf"
+            ]);
+            source["HostConfig"]["DeviceRequests"] = json!([{"Driver":"cdi","Count":0,
+                "DeviceIDs":["nvidia.com/gpu=GPU-35850527-2c54-02a5-1563-59b3042f27b0"],"Capabilities":null,"Options":null}]);
+        }
         if adopting {
             source["State"]["Running"] = json!(true);
             source["State"]["Status"] = json!("running");
@@ -425,6 +438,7 @@ fn operation(
         backup_metadata_scope: "controlled fixture".into(),
         profile: None,
         preserved_networks: Some(topology.preview()),
+        model_container: model::model_container::preview(source, &body, "fixture").unwrap(),
         stopped_backup: None,
         live_accounts: writers
             .as_ref()

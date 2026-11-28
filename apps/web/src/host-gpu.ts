@@ -6,6 +6,10 @@
  * that is not available says why (`reason`) wherever the office runs GPU telemetry at all, so that the console can
  * show the GPU as unavailable instead of leaving it out. The runtime's own state of its telemetry part
  * (`REVERIE_RUNTIME_STATUS_FILE`, see runtime-parts.ts) says why there is no reading while that part is failing.
+ *
+ * Where GPU telemetry runs in the model container (office-model-container.ts), the reading and the state of that
+ * part are files the model container writes in the directory it shares with the office
+ * (`REVERIE_MODEL_RUNTIME_STATUS_FILE`), and while the model container is not running the reason is that.
  */
 import { describePartFailure, plainReason, readRuntimeParts } from './runtime-parts.js';
 import { readBoundedFile } from './bounded-file.js';
@@ -34,16 +38,22 @@ function none(reason: string): HostGpu {
   return { ...NONE, reason };
 }
 
-/** The container runtime sets the path when it starts the publisher. */
+/**
+ * The container runtime sets the path when it starts the publisher. `holderDown` is why the model container that holds
+ * the GPU is not running, while it is not.
+ */
 export async function readConfiguredGpu(
   env: Record<string, string | undefined> = process.env,
-  now = Date.now()
+  now = Date.now(),
+  holderDown?: string
 ): Promise<HostGpu> {
   const path = env.REVERIE_GPU_STATUS_FILE?.trim();
   if (!path) return NONE;
+  if (holderDown) return none(plainReason(holderDown));
   const reading = await readHostGpu(path, now);
   if (reading.available) return reading;
-  const telemetry = (await readRuntimeParts(env, now))?.telemetry;
+  const variable = env.REVERIE_MODEL_RUNTIME_STATUS_FILE?.trim() ? 'REVERIE_MODEL_RUNTIME_STATUS_FILE' : undefined;
+  const telemetry = (await readRuntimeParts(env, now, variable))?.telemetry;
   const failure = telemetry ? describePartFailure('GPU telemetry', telemetry) : undefined;
   return failure ? none(failure) : reading;
 }

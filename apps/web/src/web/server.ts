@@ -59,6 +59,9 @@ import { type SleepingEndpoint } from './routes/custom-model-routes.js';
 import { servedByOfficeModel } from '../docker-employee-local-model.js';
 import { LOCAL_MODEL_TICK_MS, type LocalModelOnDemand } from '../local-model-on-demand.js';
 import { officeLocalModel } from '../local-model-office.js';
+import { officeModelContainer } from '../docker-office-model-container.js';
+import { modelContainerDown } from '../office-model-container.js';
+import { PackagedDockerEngineCommand } from '../docker-engine-command.js';
 import { getCasesDir } from '../config/cases-dir.js';
 import { EmbassyGuestClient } from '../embassy-guest-client.js';
 import { registerEmbassyGuestRoutes } from './routes/embassy-guest-routes.js';
@@ -564,6 +567,11 @@ export class WebServer extends EventEmitter {
   private assignmentGoals?: AssignmentGoalService;
   /** The office model server loaded on demand (local-model-on-demand.ts), when this office manages one. */
   private localModel?: LocalModelOnDemand;
+  /** The model container that holds the GPU, where the office container requests none (office-model-container.ts). */
+  private readonly modelContainer = officeModelContainer(new PackagedDockerEngineCommand(), {
+    log: (line) => console.log(line),
+    audit: (entry) => void appendAdminAudit(entry),
+  });
   /** The office model is unloaded: the periodic endpoint sweeps must not load it for nothing. */
   private readonly modelAsleep: SleepingEndpoint = (host) =>
     this.localModel?.quiet() === true && servedByOfficeModel(host);
@@ -1635,7 +1643,9 @@ export class WebServer extends EventEmitter {
         ['plan-usage', 'routines'].some((name) => serviceVerifier({ service: ownerAuth, ctx }, name)(req)),
       this.rustRouteChannel(SUBSCRIPTION_PROFILES)
     );
-    registerSystemRoutes(this.app, ctx, verifiedOwner, this.rustRouteChannel(SETTINGS), () => this.clientChurn.snapshot());
+    registerSystemRoutes(this.app, ctx, verifiedOwner, this.rustRouteChannel(SETTINGS), () => this.clientChurn.snapshot(), () =>
+      modelContainerDown(this.modelContainer?.view())
+    );
     registerLaptopPowerRoutes(this.app, {
       verifiedOwner,
       stopIntent: async () => {
@@ -1664,11 +1674,15 @@ export class WebServer extends EventEmitter {
     registerTabLayoutRoutes(this.app, ctx);
     registerMcpSyncRoutes(this.app);
     registerDoctorRoutes(this.app);
-    this.localModel = officeLocalModel({
-      employees: () => this.companyService?.registeredEmployees() ?? [],
-      sessions: () => this.sessions.values(),
-      saved: (id) => this.store.getSession(id),
-    });
+    this.localModel = officeLocalModel(
+      {
+        employees: () => this.companyService?.registeredEmployees() ?? [],
+        sessions: () => this.sessions.values(),
+        saved: (id) => this.store.getSession(id),
+      },
+      process.env,
+      this.modelContainer
+    );
     registerCustomModelRoutes(this.app, { localModel: () => this.localModel });
     registerCliRegistryRoutes(this.app, verifiedOwner);
 

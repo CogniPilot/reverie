@@ -184,6 +184,14 @@
             '.'
           );
         if (server.state === 'stopped') return 'Model not loaded; it loads when someone needs it.';
+        if (server.state === 'unavailable')
+          return (
+            'Model unavailable' +
+            (typeof server.reason === 'string' && server.reason ? ': ' + server.reason : '') +
+            '; the office tries again' +
+            (Number.isFinite(server.nextStartAt) ? ' within ' + minutes(server.nextStartAt) : '') +
+            '.'
+          );
         return 'The office could not read its model server.';
       }
 

@@ -1,5 +1,6 @@
 use super::*;
 mod missing_candidate;
+mod model_container;
 #[cfg(test)]
 pub(super) mod network_tests;
 impl DeploymentService {
@@ -109,6 +110,7 @@ impl DeploymentService {
             )?;
             self.engine.rename(source_id, &operation.plan.container)?;
         }
+        self.stop_model_container(operation)?;
         if source["State"]["Running"] == false {
             self.engine.start(source_id)?;
         }

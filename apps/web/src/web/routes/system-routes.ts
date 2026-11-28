@@ -154,7 +154,9 @@ export function registerSystemRoutes(
   ctx: SessionPort & EventPort & ConfigPort & InfraPort & AuthPort & TabLayoutPort,
   verifiedOwner: OwnerVerifier = NO_OWNER,
   rustSettings?: RouteChannel,
-  clientChurn?: () => ClientChurnSnapshot
+  clientChurn?: () => ClientChurnSnapshot,
+  /** Why the GPU cannot be read because the model container that holds it is not running (office-model-container.ts). */
+  gpuHolderDown?: () => string | undefined
 ): void {
   const windowStatesPath = dataPath('subagent-window-states.json');
   const parentMapPath = dataPath('subagent-parents.json');
@@ -971,7 +973,7 @@ export function registerSystemRoutes(
   });
 
   // GPU load as published by the host (src/host-gpu.ts); `available: false` when nothing fresh is published.
-  app.get('/api/system/gpu', async () => readConfiguredGpu());
+  app.get('/api/system/gpu', async () => readConfiguredGpu(process.env, Date.now(), gpuHolderDown?.()));
 
   // ========== Settings ==========
 

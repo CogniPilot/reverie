@@ -1,8 +1,12 @@
 # Self-contained Docker GPU runtime
 
 The optional GPU image runs the website, llama.cpp inference and GPU display
-telemetry inside the same container. Docker owns their lifetime and restart
-policy. No Reverie package belongs in the host's personal Nix profile, and no
+telemetry. In a fresh Compose deployment all three run in one container. In a
+boxed office (one whose laptops run in Docker), llama.cpp and GPU telemetry run
+in a model container of their own, made from the same image, that the office
+starts; the office container then requests no GPU and starts whatever the GPU
+does ([the model container](#the-model-container)). Docker owns their lifetime
+and restart policy. No Reverie package belongs in the host's personal Nix profile, and no
 Reverie systemd service or host telemetry publisher is required.
 
 The host supplies Docker, its NVIDIA driver and NVIDIA Container Toolkit/CDI.
@@ -79,9 +83,15 @@ migration.
 
 Only the website's exit ends the container, with the website's own exit status,
 and Docker then applies the declared restart policy. An explicit Docker stop
-remains stopped. The model server, the loopback model relay, GPU telemetry and
+remains stopped. The local model, the loopback model relay, GPU telemetry and
 private access (Tailscale) are optional parts: none of them can end the
-container or the website. A part that exits, cannot be started, or (for GPU
+container or the website. A model or projector file that is missing, a model
+setting that is not valid, a model socket still in use or a key that cannot be
+written makes the part `model` fail with that reason; it is set up again with
+the backoff below, and the Plans page shows the model as unavailable with the
+reason until it is. The runtime's private directory (its sockets, part states
+and GPU readings) is always made in the container's own `/tmp`, whatever
+`TMPDIR` the website is given. A part that exits, cannot be started, or (for GPU
 telemetry) writes nothing for 90 seconds is started again after 5 seconds,
 doubling up to 5 minutes, and from 5 seconds again once it has run for 10
 minutes. It is tried again for as long as the container runs. A GPU that fails,
@@ -90,8 +100,8 @@ readout unavailable and nothing else. `REVERIE_GPU_TELEMETRY_STALE_SECONDS`
 changes the 90 seconds.
 
 The runtime publishes the state of every optional part in a private file,
-passed to the website as `REVERIE_RUNTIME_STATUS_FILE`: for each of `relay`,
-`telemetry` and `tailscale` its `state` (`starting`, `running` with `since`,
+passed to the website as `REVERIE_RUNTIME_STATUS_FILE`: for each of `model`,
+`relay`, `telemetry` and `tailscale` its `state` (`starting`, `running` with `since`,
 `failing` with `reason`, `failures`, `since` and `nextTryAt`, or `stopped`).
 Telemetry reads the passed GPU directly and is consumed from a private container
 runtime file. On every pass, every 15 seconds, it writes either the readings or,
@@ -108,67 +118,106 @@ laptop its GPU, the office makes that laptop again without it and gives it the
 GPU back later, between its agent's turns; see
 [owner operations](owner-operations.md#a-gpu-that-cannot-be-attached).
 
-### The office container without its GPU
+### The model container
 
-The office container requests the GPU itself, by the same kind of CDI device
-request. What happens on a GPU fault therefore depends on whether Docker has to
-start the office container again:
+A boxed office whose deployment sets `REVERIE_MODEL_CONTAINER_GPU` requests no
+GPU itself. Its llama.cpp server and GPU telemetry run in the model container,
+which requests that GPU, so a GPU fault can no longer keep the office from
+starting: at worst Docker refuses to start the model container, and the office
+shows the model and the GPU as unavailable with the reason and tries again.
 
-- **The office keeps running.** Only the model server and GPU telemetry fail;
-  both are started again with backoff, the website, relay, Tailscale and all
-  laptops go on, and the office shows the GPU and the local model as
-  unavailable with the reason.
-- **Docker has to start it again** (a host restart, a Docker restart, an
-  explicit restart, or an exit of the website). Docker resolves the CDI device
-  at every start and refuses the start when it cannot: with the CDI
-  specification missing (“unresolvable CDI devices”), and also with the
-  specification present but the driver not loaded, because the specification
-  lists device nodes such as `/dev/nvidia0` and `/dev/nvidiactl` without device
-  numbers, plus driver files and an `nvidia-cdi-hook` in store paths, and the
-  engine looks each one up on the host. A start that fails is not tried again
-  by the restart policy. The office then stays down until the GPU can be
-  attached. The office never ends itself while a laptop start was refused for
-  that GPU and none has started with it since; nothing in the container can
-  prevent the other causes.
+**What it is.** The office makes it itself, through the same Engine port it
+uses for laptops, never through a host script. It is named after the office
+container with `-model` added (`reverie-model` for `reverie`) and labelled
+`org.reverie.purpose=office-model-v1`, `reverie.office.model.office=<office>`
+and the digest of its definition. Everything in it comes from the office's own
+container: its image (which carries llama.cpp and the GPU publisher; no
+separate image is built or loaded), its user, its `reverie-container-runtime`
+run with `--model-only`, the folders that hold the model and projector files
+(read-only, at the same paths), the office's API key file (read-only, at
+`/run/reverie-model-key/api-key`), and the one directory it shares with the
+office (`REVERIE_MODEL_SHARED_DIR`, writable, at `/run/reverie-model-shared`).
+It requests the selected CDI device and has no network, no capabilities, a
+read-only root, a small `/tmp`, no restart policy of its own and none of the
+company data, the laptops' model folder, the Engine socket or any other
+credential. The image is the office's own because the model needs exactly the
+inference runtime and the publisher the office image already contains, and a
+model container made from it always matches the office's runtime.
 
-The forms that were considered for starting the office without its GPU:
+**The shared directory.** By default it is `model-container` beside the
+laptops' model socket folder, for example `/run/reverie-control/model-container`
+beside `/run/reverie-control/models`; the runtime refuses one inside the folder
+the laptops mount. The office's runtime makes it (mode 0700). In it the model
+container serves its front (`model.sock`) and control socket
+(`model-control.sock`), and writes GPU telemetry (`gpu.json`) and the state of
+its parts (`runtime.json`). Its llama.cpp server listens on a socket in the
+model container's own private directory.
 
-- *Two recorded container definitions, one without the GPU, and something on
-  the host that switches to it.* Only Docker itself acts on the host, and its
-  restart policy starts the same definition again with no fallback. The office
-  is down at exactly the moment a switch would be needed, the deployment tool
-  runs only when the owner runs it, and Reverie installs no host service. Not
-  possible.
-- *A GPU attachment that does not block the start.* Device requests
-  (`--device`) and bind mounts of device nodes refuse missing nodes too. Binding
-  all of `/dev` and the whole host `/nix/store` with wildcard device rules would
-  not block, but it breaks the reviewed device policy (one selected GPU, no whole
-  store, no whole `/dev/dri`). A CDI specification that always resolves would
-  have to be written under `/etc/cdi` or `/run/cdi`, which needs host
-  administration, and could only point at the same missing nodes. Not
-  acceptable.
-- *A second, always-up container that serves the office while the GPU office
-  cannot start.* A second website would be a second writer of the company data,
-  a page that only says the office is down is not the office, and a container
-  that recreates the office through the Docker socket is a host recovery service
-  in a container. Not acceptable as stated.
+**The office side.** The office's runtime keeps the API key, binds the model
+socket at its configured path (unchanged for laptops) and relays every request
+to the model container's front. A request that arrives while the model
+container is not running waits there for at most 3 minutes. The website's
+`REVERIE_MODEL_CONTROL_SOCKET`, `REVERIE_GPU_STATUS_FILE` and
+`REVERIE_MODEL_RUNTIME_STATUS_FILE` point into the shared directory. The office
+runs no GPU telemetry of its own.
 
-The form that keeps every rule is to take the GPU out of the office container:
-the office container requests no GPU, and the GPU work (the llama.cpp server and
-GPU telemetry) runs in a separate model container of the same deployment that
-requests it. The office starts and stops that container through the engine
-socket it already uses for laptops, with the same backoff as today's model
-server, and shows it as unavailable while Docker refuses it. Docker then always
-starts the office; a GPU fault is only a refused start of the model container.
-This is not built yet. It needs the deployment tool to record the office
-container without its device request and the model container beside it (both
-through its reviewed preview, stop, retain and replace workflow, keeping every
-identity, volume and key), a model-only mode of this runtime whose server listens
-on a socket in a private directory shared by the two containers and mounted into
-no laptop, and the runtime's model supervisor starting that container instead of
-a child process. No host change is needed for it. Until it exists, an office
-that Docker cannot start again because the GPU cannot be attached needs the GPU
-(its driver or CDI specification) repaired on the host.
+**Supervision.** Every 10 seconds the office makes sure its model container
+runs: missing, it is made; stopped, it is started. A start the Engine refuses
+(for the GPU: “the GPU is unavailable: the container engine could not resolve
+the GPU device (CDI)”), or a model container that exits, is tried again after
+10 seconds, doubling up to 10 minutes, and from 10 seconds again once it has run
+for 10 minutes. This never ends. A model container made from another definition
+(the office now runs another image, or the deployment selected another GPU) is
+replaced, stopped, removed and made again, once its server has no open request.
+A container under that name that the office did not make is never touched; the
+model is shown as unavailable while it is in the way. Each creation, start and
+replacement is in the admin audit log (`model_container_create`,
+`model_container_start`, `model_container_replace`).
+
+**Kept running, loaded on demand.** The office keeps the model container
+running whether or not the model is loaded. Without the server it holds no GPU
+memory, it keeps GPU telemetry for the status bar, and it loads the model for a
+request at once without waiting for the office. The office loads and unloads
+the server in it as before
+([owner operations](owner-operations.md#the-office-model-server-loaded-on-demand)).
+The office leaves the model container running when the office itself stops or
+restarts, so that a restarted office finds the model still loaded. A model
+container whose office has sent no command for 15 minutes (it is stopped for an
+update, or for good) unloads the model once no request is open.
+
+**What is shown.** While the model container is not running, the Plans page
+says “Model unavailable: (reason); the office tries again within … min.” and
+`GET /api/system/gpu` answers `available: false` with “the model container that
+holds the GPU is not running (reason); the office tries it again at …”. While
+it runs, the GPU readout comes from its telemetry, and a failing telemetry part
+says why.
+
+**Moving the GPU there.** The next ordinary update does it; no owner step is
+needed. When the office container requests exactly one NVIDIA CDI device and
+has a local model, the deployment tool records the new office container without
+that device request and with `REVERIE_MODEL_CONTAINER_GPU` naming the device.
+Every other grant, folder, network, setting, identity and key is kept, including
+the API key file, the model alias and the model socket path. The preview shows
+it as `model_container` (`name`, `gpu`, `moved_from_office`). The update
+creates no model container: the new office makes it when it starts. The office
+update therefore no longer needs the GPU to work. An office that requests its
+GPU in any other form, or has no local model, is updated as before and keeps
+the GPU in its own container. A rollback to an office that requests the GPU
+itself stops the model container of the newer office (only that one, never
+removed) before starting the original, so the model is not held twice in GPU
+memory; see `crates/reverie-deployment/README.md`.
+
+**What still needs the host.** A host folder that the office container mounts
+and that is missing when Docker starts it, for example a scratch disk that was
+mounted too late at boot, still keeps the office from starting: Docker refuses a
+container whose bind source does not exist and does not try again. The forms
+Docker offers to avoid that each break a rule: letting Docker create the missing
+source (`CreateMountpoint`) writes scratch data onto the root disk beneath the
+mount point, and binding the always-present mount point instead grants the
+office the whole scratch disk and changes the scratch custody of every laptop.
+The deployment tool refuses both. The fix is the host's: start Docker only
+after that disk is mounted (for example `RequiresMountsFor=` on the Docker
+service, or the mount's own `x-systemd.before=docker.service`).
 
 ## Existing offices and updates
 

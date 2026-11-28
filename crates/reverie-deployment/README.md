@@ -23,6 +23,22 @@ match its original image, both runtime package versions must agree, and every
 other argument and the command must remain unchanged. This does not admit an
 arbitrary entrypoint, change the GPU device grant or qualify a new image.
 
+An office that requests exactly one NVIDIA CDI device for its own local model
+(`REVERIE_LOCAL_MODEL` is set) is recorded without that device request and with
+`REVERIE_MODEL_CONTAINER_GPU` naming the device; nothing else of it changes. The
+new office then makes and supervises its model container, which holds the GPU
+(`docs/container-gpu.md`), so neither the update nor a later start of the office
+needs the GPU. The tool creates no model container and carries none over: the
+office derives it from its own image, user, folders and key, as it makes each
+new employee's network. Preview shows `model_container` (`name`, `gpu`,
+`moved_from_office`), and the plan check derives it again from the recorded
+request; plans recorded before this change, which kept the device, stay valid.
+Any other device request is kept as it is. A rollback or automatic restore to
+an office that requests the GPU itself first stops the newer office's model
+container, only the one under `<office>-model` with the office's labels, never
+removing it; a failure to stop it never keeps the original office down, and its
+outcome is journaled as `model-container-stop`.
+
 `preview --preserve-network-grants` selects the checked original dynamic bridge
 networks and aliases. The operation records exact native network IDs and
 configuration, reobserves them before effects and verifies the candidate's

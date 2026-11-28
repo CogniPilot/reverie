@@ -135,6 +135,11 @@ impl Plan {
             }
         }
         require(
+            self.preview.model_container
+                == model::model_container::preview(&self.source, &self.body, &self.container)?,
+            "DEPLOYMENT_OPERATION_MODEL_CONTAINER_INVALID",
+        )?;
+        require(
             self.preview.claim_adoption
                 == self
                     .claim_adoption
