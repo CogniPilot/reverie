@@ -343,6 +343,13 @@ export class DockerEmployeeRuntime {
       ...(limitsSince === undefined ? {} : { limitsSince }),
     };
   }
+  /**
+   * Why the container engine last refused the deployment's laptop GPU, while no laptop with it has started since;
+   * undefined otherwise. The office container requests the same GPU, so the engine would refuse to start it again.
+   */
+  gpuRefusal(): string | undefined {
+    return this.#attached?.engine.gpu.standingRefusal();
+  }
   /** One read-only Engine command for the office's own use, where no laptop is involved. */
   engineRead(args: readonly string[]): Promise<string> {
     const attached = this.#attached;
@@ -799,6 +806,7 @@ export class DockerEmployeeRuntime {
       limits: a.limits,
       absent: a.absent,
       firstLaptop: a.firstLaptop,
+      gpu: a.engine.gpu,
       storage: {
         stopped: (row, current, layout) => a.engine.stoppedStorage(row, a.recoveryHelper, current, layout),
         capability: () => a.recoveryHelper?.capability() ?? 'none',

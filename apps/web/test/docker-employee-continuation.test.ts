@@ -1256,3 +1256,37 @@ describe('an office restart in the middle of a set-up step', () => {
     expect(f.provider.launch).toHaveBeenCalledOnce();
   });
 });
+
+describe('a laptop set-up whose GPU the container engine refuses', () => {
+  /** The engine refuses the first start for the GPU; `gpuRefused` remembers that operation. */
+  const refusing = () => {
+    const f = fixture();
+    const refused = new Set<string>();
+    Object.assign(f.engine, {
+      gpuRefused: vi.fn((row: DockerEmployeeContinuationRecord) => refused.has(row.request.operationId)),
+    });
+    f.engine.start.mockImplementationOnce(async () => {
+      refused.add(oid);
+      throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_GPU_UNAVAILABLE');
+    });
+    return { ...f, service: f.make() };
+  };
+
+  it('says so when the start is refused and on every read after it, so that the laptop is made again', async () => {
+    const f = refusing();
+    const first = await f.service.begin(eid, f.request, f.authority);
+    expect(first).toMatchObject({ state: 'held', phase: 'start-issued', code: 'DOCKER_CONTINUATION_GPU_UNAVAILABLE' });
+    const again = await f.service.observe(eid, oid, f.authority);
+    expect(again).toMatchObject({ state: 'held', phase: 'start-issued', code: 'DOCKER_CONTINUATION_GPU_UNAVAILABLE' });
+    expect(f.engine.start).toHaveBeenCalledTimes(1);
+  });
+
+  it('says that a ready laptop was made without the GPU, and nothing of the kind for one with it', async () => {
+    const f = fixture();
+    const ready = await f.service.begin(eid, f.request, f.authority);
+    expect(ready.state).toBe('ready');
+    expect(ready).not.toHaveProperty('gpuWithheld');
+    f.setDestination({ ...f.destination()!, gpuWithheld: true });
+    expect(await f.service.observe(eid, oid, f.authority)).toMatchObject({ state: 'ready', gpuWithheld: true });
+  });
+});

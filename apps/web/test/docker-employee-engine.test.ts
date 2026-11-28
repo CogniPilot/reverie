@@ -38,7 +38,7 @@ import {
   boxedMountConfiguration,
   boxedStorageMounts,
 } from '../src/docker-employee-engine-data.js';
-import { dockerContinuationDigest } from '../src/docker-employee-continuation.js';
+import { DockerEmployeeContinuationError, dockerContinuationDigest } from '../src/docker-employee-continuation.js';
 import type { DockerEngineCommand } from '../src/docker-engine-command.js';
 import { DockerWorkerReattachHelper } from '../src/docker-worker-reattach-helper.js';
 import { DockerStorageIdentityJournal } from '../src/docker-storage-identity-journal.js';
@@ -3407,5 +3407,104 @@ describe('the stored home of a stopped laptop after a host restart', () => {
     w.state.mounted.homeFilesystem.ext4 = false;
     await expect(w.helper.rememberRunning(w.f.row, destination, live, () => {})).resolves.toBe(false);
     expect(w.state.remembered).toEqual([]);
+  });
+});
+
+describe('a laptop whose GPU the container engine cannot attach', () => {
+  const device = 'nvidia.com/gpu=GPU-aaaaaaaa-1111-2222-3333-444444444444';
+  const driver = '/nix/store/00000000000000000000000000000000-nvidia-driver';
+  const refusal =
+    'Command failed: /bin/docker --host unix:///run/reverie-engine/docker.sock container start ' +
+    dest +
+    '\nError response from daemon: CDI device injection failed: unresolvable CDI devices ' +
+    device +
+    '\n';
+  /** A created laptop with the GPU, stopped, whose start the engine answers with `answer`. */
+  async function created(answer: () => string) {
+    const f = await dockerEncodedDestination(false, 'claude', { device, driverStorePaths: [driver] });
+    f.row.destination = boxedOriginal(f.observed, subject, 'fixture', true);
+    const run = vi.mocked(f.command.run).getMockImplementation()!;
+    vi.mocked(f.command.run).mockImplementation(async (args, input) =>
+      args[0] === 'container' && args[1] === 'start' ? answer() : run(args, input)
+    );
+    return f;
+  }
+
+  it('is refused as unable to get the GPU, and the next laptop is made without it and says so', async () => {
+    const f = await created(() => {
+      throw new Error(refusal);
+    });
+    await expect(f.engine.start(f.row, () => {})).rejects.toMatchObject({ code: 'DOCKER_CONTINUATION_GPU_UNAVAILABLE' });
+    expect(f.engine.gpuRefused(f.row)).toBe(true);
+    expect(f.engine.gpu.forNewLaptop()).toBe(false);
+    expect(f.engine.gpu.standingRefusal()).toBe('the container engine could not resolve the GPU device (CDI)');
+    // The next laptop requests no GPU device, binds no driver files and is marked as made without the GPU.
+    f.source.HostConfig.DeviceRequests = [{ Driver: 'cdi', Count: 0, DeviceIDs: [device], Capabilities: null, Options: null }];
+    f.row.original = boxedOriginal(f.source, subject, 'fixture');
+    await f.engine.createDestination({ ...f.row, destination: undefined }, () => {});
+    const withheld = f.created()!;
+    const host = withheld.HostConfig as { DeviceRequests?: unknown[]; Mounts: Array<{ Target: string }> };
+    expect(host.DeviceRequests).toEqual([]);
+    expect(host.Mounts.map((mount) => mount.Target)).not.toContain(driver);
+    expect(withheld.Env).not.toContain('VK_DRIVER_FILES=/etc/vulkan/icd.d/nvidia_icd.json');
+    expect(withheld.Labels).not.toHaveProperty('reverie.boxed.gpu');
+    expect(withheld.Labels).toMatchObject({ 'reverie.boxed.gpu-withheld': dockerContinuationDigest({ device, driverStorePaths: [driver] }) });
+    // Read back, that laptop is the recorded one and is reported as running without the GPU.
+    f.observed.Config.Labels = withheld.Labels as Record<string, string>;
+    f.observed.Config.Env = withheld.Env as string[];
+    f.observed.Mounts = f.observed.Mounts.filter((mount) => mount.Destination !== driver);
+    f.observed.HostConfig = {
+      ...f.observed.HostConfig,
+      DeviceRequests: host.DeviceRequests,
+      Mounts: (f.observed.HostConfig.Mounts as Array<{ Target: string }>).filter((mount) => mount.Target !== driver),
+    };
+    f.row.destination = boxedOriginal(f.observed, subject, 'fixture', true);
+    await expect(f.engine.observeDestination(f.row)).resolves.toMatchObject({ state: 'stopped', gpuWithheld: true });
+  });
+
+  it('gets the GPU again once a laptop with it has started', async () => {
+    let refuse = true;
+    const f = await created(() => {
+      if (refuse) throw new Error(refusal);
+      return '';
+    });
+    await expect(f.engine.start(f.row, () => {})).rejects.toMatchObject({ code: 'DOCKER_CONTINUATION_GPU_UNAVAILABLE' });
+    refuse = false;
+    await f.engine.start(f.row, () => {});
+    expect(f.engine.gpu.forNewLaptop()).toBe(true);
+    expect(f.engine.gpu.standingRefusal()).toBeUndefined();
+    expect(f.engine.gpu.view()).toEqual({ returnDue: true });
+    await expect(f.engine.observeDestination(f.row)).resolves.not.toHaveProperty('gpuWithheld');
+  });
+
+  it('leaves every other refusal of a start as it was', async () => {
+    const f = await created(() => {
+      throw new Error('Command failed: docker container start\nError response from daemon: no space left on device\n');
+    });
+    await expect(f.engine.start(f.row, () => {})).rejects.toThrow('no space left on device');
+    expect(f.engine.gpuRefused(f.row)).toBe(false);
+    expect(f.engine.gpu.forNewLaptop()).toBe(true);
+  });
+
+  it('is refused for the GPU when a driver folder it would bind is gone from the host', async () => {
+    const f = fixture('7'.repeat(64), false, 'claude', { device, driverStorePaths: [driver] });
+    vi.mocked(f.command.create).mockRejectedValueOnce(
+      new DockerEmployeeContinuationError('DOCKER_CONTINUATION_CREATE_BIND_SOURCE_MISSING', 409, {
+        cause: Object.freeze({ missingMountTarget: driver }),
+      })
+    );
+    await expect(f.engine.createDestination(f.row, () => {})).rejects.toMatchObject({
+      code: 'DOCKER_CONTINUATION_GPU_UNAVAILABLE',
+    });
+    expect(f.engine.gpu.standingRefusal()).toBe('a GPU driver folder is gone from the host');
+    // Another missing folder is the owner's bind, as before.
+    vi.mocked(f.command.create).mockRejectedValueOnce(
+      new DockerEmployeeContinuationError('DOCKER_CONTINUATION_CREATE_BIND_SOURCE_MISSING', 409, {
+        cause: Object.freeze({ missingMountTarget: '/workspace' }),
+      })
+    );
+    await expect(f.engine.createDestination(f.row, () => {})).rejects.toMatchObject({
+      code: 'DOCKER_CONTINUATION_CREATE_BIND_SOURCE_MISSING',
+    });
   });
 });

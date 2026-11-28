@@ -86,6 +86,7 @@ import { CompanyError, type CompanyService } from './company-service.js';
 import type { CompanyState } from './company-types.js';
 import type { DockerAbsentReprovision, DockerAbsentReprovisionPlanMoves } from './docker-absent-reprovision.js';
 import type { DockerFirstLaptop } from './docker-first-laptop.js';
+import type { DockerWorkerGpuAvailability } from './docker-worker-gpu-availability.js';
 import type { DockerLaptopLimitUpkeep } from './docker-laptop-limit-upkeep.js';
 import type { DockerPoolReconciliation } from './docker-pool-reconciliation.js';
 import { reprovisionHeads, type DockerLaptopTemplate } from './docker-absent-reprovision-data.js';
@@ -174,6 +175,8 @@ export interface DockerSupervisorLaptopDeps {
   /** The in-place repair of one finished laptop's own limits that does not ask where its employee is. */
   readonly limits?: Pick<DockerLaptopLimitUpkeep, 'finished' | 'restore' | 'flightActive'>;
   readonly absent: Pick<DockerAbsentReprovision, 'previewRebuild' | 'rebuild' | 'flightActive'>;
+  /** Whether the deployment's laptop GPU can be attached now (docker-worker-gpu-availability.ts). */
+  readonly gpu?: Pick<DockerWorkerGpuAvailability, 'view' | 'claimReturn'>;
   /** The first laptop of a newly hired employee (docker-first-laptop.ts). Absent where the office makes none. */
   readonly firstLaptop?: Pick<DockerFirstLaptop, 'pending' | 'ensure' | 'flightActive'>;
   /** The plan moves' journal, for the candidate laptops that abandoned moves of an employee left behind. */
@@ -447,6 +450,7 @@ export class DockerSupervisorLaptops {
         allowedActions: [...result.allowedActions],
         ...(result.providerExit ? { providerExit: describeDockerProviderExit(result.providerExit) } : {}),
         ...(result.message ? { message: result.message } : {}),
+        ...(result.gpuWithheld ? { gpu: { withheld: true as const, returnDue: false, ...this.deps.gpu?.view() } } : {}),
       };
     } catch (error) {
       return {
@@ -1140,6 +1144,9 @@ export class DockerSupervisorLaptops {
       // The hold that the rebuild was chosen for is read once more. A laptop that has finished meanwhile is kept.
       if (proved.includes('laptop-held') && (await this.read(employee, guard))?.state === 'ready')
         return { outcome: 'refused', detail: 'the laptop is no longer held' };
+      // A laptop is given the GPU back only while it still lacks it.
+      if (proved.includes('gpu-returned') && !(await this.read(employee, guard))?.gpu?.withheld)
+        return { outcome: 'refused', detail: 'the laptop no longer lacks the GPU' };
       const preview = await this.deps.absent.previewRebuild(employee.id, template, this.#authority(employee, guard));
       const blocked = 'code' in preview ? preview.code : undefined;
       if (blocked || !(preview.allowedActions as readonly string[]).includes('rebuild'))
@@ -1160,6 +1167,9 @@ export class DockerSupervisorLaptops {
       // first and waits on what it finds, without spending a round's two rebuilds on a read that gave no answer.
       const home = STORED_HOME_REFUSALS[(await this.storedHome(employee, guard)).found];
       if (home) return { outcome: 'busy', detail: home };
+      // The office's one try of the GPU at a time is taken last, when nothing else stops the rebuild.
+      if (proved.includes('gpu-returned') && !this.deps.gpu?.claimReturn())
+        return { outcome: 'busy', detail: 'another laptop is being given the GPU back, or the GPU is not due yet' };
       const result = await this.deps.absent.rebuild(
         employee.id,
         {

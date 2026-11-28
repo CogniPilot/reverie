@@ -8,6 +8,7 @@ import {
 import { DockerSupervisorLaptops, type DockerSupervisorLaptopDeps } from '../src/docker-employee-supervisor-laptops.js';
 import { layoutFor, ownLaptop, standingLayout, standingLimits } from '../src/docker-standing-defaults.js';
 import { SUPERVISOR_LIMITS, type SupervisedEmployee } from '../src/employee-supervisor.js';
+import { DockerWorkerGpuAvailability, GPU_RETRY_FIRST_MS } from '../src/docker-worker-gpu-availability.js';
 
 const EMPLOYEE: SupervisedEmployee = {
   id: '11111111-1111-4111-8111-111111111111',
@@ -1607,5 +1608,76 @@ describe('a rebuild that hangs after it began to stop the laptop', () => {
     await second;
     await new Promise((resolve) => setTimeout(resolve, 120));
     expect(quick.state.holds).toEqual(['hold ' + SESSION, 'release ' + SESSION]);
+  });
+});
+
+describe('a laptop made without the GPU', () => {
+  const BACK = ['agent-between-turns', 'gpu-returned'] as const;
+  /** A ready laptop made without the GPU, its agent running and idle, and the office-wide GPU record. */
+  const withoutGpu = (gpu = new DockerWorkerGpuAvailability(() => 0)) => {
+    const w = world({ gpu });
+    w.state.record = { ...w.state.record, phase: 'ready' };
+    w.state.result = { ...w.state.result, gpuWithheld: true };
+    w.state.preview = { ...w.state.preview, runningLaptops: [DESTINATION] };
+    w.state.observed = { state: 'running', provider: { kind: 'running', operationId: 'o', sessionId: 's' } };
+    w.state.session = { pid: 77, status: 'idle', isWorking: false, lastActivityAt: 1000 };
+    return w;
+  };
+
+  it('is read as running without it, with why and when the GPU is tried again', async () => {
+    const gpu = new DockerWorkerGpuAvailability(() => 0);
+    gpu.refused('op', 'the container engine could not resolve the GPU device (CDI)');
+    const w = withoutGpu(gpu);
+    expect(await w.laptops.read(EMPLOYEE, w.guard)).toMatchObject({
+      state: 'ready',
+      gpu: {
+        withheld: true,
+        returnDue: false,
+        reason: 'the container engine could not resolve the GPU device (CDI)',
+        retryAt: GPU_RETRY_FIRST_MS,
+      },
+    });
+    w.state.result = { ...w.state.result, gpuWithheld: undefined };
+    expect(await w.laptops.read(EMPLOYEE, w.guard)).not.toHaveProperty('gpu');
+  });
+
+  it('is given the GPU back between turns, one laptop at a time across the office', async () => {
+    const clock = { now: 0 };
+    const gpu = new DockerWorkerGpuAvailability(() => clock.now);
+    gpu.refused('op', 'refused');
+    const first = withoutGpu(gpu),
+      second = withoutGpu(gpu);
+    // Not due yet: nothing is tried.
+    expect(await first.laptops.rebuild(EMPLOYEE, first.guard, BACK)).toMatchObject({ outcome: 'busy' });
+    expect(first.made('rebuild')).toEqual([]);
+    clock.now = GPU_RETRY_FIRST_MS;
+    expect(await first.laptops.rebuild(EMPLOYEE, first.guard, BACK)).toEqual({ outcome: 'done', detail: 'rebuilt new' });
+    expect(first.made('rebuild')).toEqual([expect.objectContaining({ confirmDiscardRunning: true })]);
+    // While that try has no outcome, the other laptop waits; nothing of its attempts is spent.
+    expect(await second.laptops.rebuild(EMPLOYEE, second.guard, BACK)).toEqual({
+      outcome: 'busy',
+      detail: 'another laptop is being given the GPU back, or the GPU is not due yet',
+    });
+    expect(second.made('rebuild')).toEqual([]);
+    // Once a laptop with the GPU has started, every other one may be given it.
+    gpu.attached();
+    expect((await second.laptops.rebuild(EMPLOYEE, second.guard, BACK)).outcome).toBe('done');
+  });
+
+  it('is not rebuilt for the GPU once it has it, nor in the middle of a turn', async () => {
+    const has = withoutGpu();
+    has.state.result = { ...has.state.result, gpuWithheld: undefined };
+    expect(await has.laptops.rebuild(EMPLOYEE, has.guard, BACK)).toEqual({
+      outcome: 'refused',
+      detail: 'the laptop no longer lacks the GPU',
+    });
+    const working = withoutGpu();
+    working.state.session = { pid: 77, status: 'busy', isWorking: true, lastActivityAt: 1000 };
+    expect(await working.laptops.rebuild(EMPLOYEE, working.guard, BACK)).toEqual({
+      outcome: 'busy',
+      detail: 'the agent is in the middle of a turn',
+    });
+    expect(has.made('rebuild')).toEqual([]);
+    expect(working.made('rebuild')).toEqual([]);
   });
 });

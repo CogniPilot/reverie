@@ -1,6 +1,9 @@
 import { z } from 'zod';
 
 export const workerGpuLabel = 'reverie.boxed.gpu';
+/** A laptop made without the deployment's GPU because the container engine refused it. Its value is the digest of
+ * the profile that was withheld. A laptop made before the deployment had a profile carries neither label. */
+export const workerGpuWithheldLabel = 'reverie.boxed.gpu-withheld';
 const storePath = /^\/nix\/store\/[0-9abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]{1,178}$/;
 
 // Corresponds to the deployment-owned profile compiled by the Rust image tool.
