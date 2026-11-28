@@ -63,7 +63,10 @@ import { Session } from './session.js';
 import { CompanyDockerContinuationStore, dockerEmployeeProviderSourceDigest } from './docker-employee-store.js';
 import { DockerEmployeeEngine } from './docker-employee-engine.js';
 import { DockerWorkerGpu } from './docker-worker-gpu.js';
-import { DockerContainedResources } from './docker-contained-resource-controller.js';
+import {
+  DOCKER_PREVIOUS_LEAF_WRITER_IMAGES,
+  DockerContainedResources,
+} from './docker-contained-resource-controller.js';
 import { DockerResourceRepairJournal } from './docker-resource-repair-journal.js';
 import { PackagedDockerEngineCommand } from './docker-engine-command.js';
 import { DockerWorkerReattachHelper } from './docker-worker-reattach-helper.js';
@@ -94,6 +97,12 @@ export const DockerRuntimeConfiguration = z
     poolRestoreHelperImageId: sha.optional(),
     /** New `configure-high` leaf writers only. Never the anchor, storage or pool pin. */
     leafWriterHelperImageId: sha.optional(),
+    /** The leaf writer pins of earlier releases: their writers are still read, never issued again. */
+    previousLeafWriterHelperImageIds: z
+      .array(sha)
+      .max(DOCKER_PREVIOUS_LEAF_WRITER_IMAGES)
+      .refine((images) => new Set(images).size === images.length, 'Each previous leaf writer image once')
+      .optional(),
     recoveryHelperImageId: sha.optional(),
     apiUrl: z.string().url().max(2048),
     workerGpu: DockerWorkerGpu.optional(),
@@ -473,6 +482,7 @@ export class DockerEmployeeRuntime {
         memoryHighHelperImageId: configuration.memoryHighHelperImageId,
         poolRestoreHelperImageId: configuration.poolRestoreHelperImageId,
         leafWriterHelperImageId: configuration.leafWriterHelperImageId,
+        previousLeafWriterHelperImageIds: configuration.previousLeafWriterHelperImageIds,
         requireColdPoolIdle: () => coldPool.requireIdle(),
         repairs,
         approvedPoolCpuMax: () => cpuCeilings.acceptedCpuMax(),
@@ -713,6 +723,7 @@ export class DockerEmployeeRuntime {
           configuration.poolRestoreHelperImageId,
           configuration.leafWriterHelperImageId,
           configuration.recoveryHelperImageId,
+          ...(configuration.previousLeafWriterHelperImageIds ?? []),
         ].filter((id): id is string => id !== undefined),
       },
       {

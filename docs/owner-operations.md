@@ -2675,6 +2675,16 @@ Limits of this workflow, stated plainly:
   selected), so that image must be a build that carries the command. With an
   older image the helper exits at once, nothing is written, and the laptop
   stays held with the repair still offered.
+- A release that rebuilt the leaf writer image pins a new
+  `leafWriterHelperImageId`. The laptops already running were set up by
+  writers of the earlier pin, and the office reads their acknowledgements only
+  under images its runtime configuration names. That configuration therefore
+  lists the earlier pins in `previousLeafWriterHelperImageIds` (at most eight).
+  An acknowledgement written by one of them is checked exactly as before and
+  keeps the laptop running; those images are never used for a new writer.
+  A release that drops a pin from that list while a laptop it set up still
+  runs leaves that laptop held with
+  `DOCKER_RESOURCE_WORKER_HELPER_UNACKNOWLEDGED`.
 - A repair helper container is kept: it is the acknowledgement. Once a newer
   repair of the same pool or laptop is acknowledged and read back, the office
   removes the earlier repair helpers of that target itself (exited ones only,

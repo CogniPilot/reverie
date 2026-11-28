@@ -116,6 +116,21 @@ refused before any intent; there is no fallback to the baseline image. The same
 image is used for `restore-high`, which re-applies a running laptop's approved
 limits in place, so a selected image must be a build that carries that command.
 
+A release whose leaf writer image was rebuilt pins a new `leafWriterHelperImageId`.
+The writers that set up the laptops already running were issued with the earlier
+pin, and their acknowledgement is read under that image only. Without more, the
+office would read none of them and hold every running laptop for a rebuild. So the
+runtime configuration also carries `previousLeafWriterHelperImageIds`: the leaf
+writer pins of earlier releases, at most eight distinct image IDs. A writer of one
+of them is acknowledged exactly as before (its own fixed configuration under its own
+image, the journaled configuration digest, exit status 0, its printed observation,
+then fresh kernel facts). A pin in that list is never used to create or start a
+writer: a new writer always gets the current pin, and an intent journaled under an
+earlier pin that was never started is refused rather than issued. When a release
+changes `leafWriterHelperImageId`, add the pin it replaces to the front of the list
+and drop the oldest entry beyond eight. Keep a pin in the list while any laptop it
+set up still runs.
+
 Probes keep running the binary inside the existing anchor. They are read-only
 and the office already repeats a probe that lost a process.
 
