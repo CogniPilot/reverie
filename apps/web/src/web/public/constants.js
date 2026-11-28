@@ -2550,6 +2550,9 @@ const TILE_FONT_SIZE_DEFAULT = 13;
 // drop them (16 to 18 a second for one busy shell). Every other event still
 // arrives (test/sse-tile-grid-filter.test.ts pins the server's side of this).
 const TILE_GRID_SSE_FILTER = 'tile-grid';
+// What it names while the main terminal is not on screen (the conversation view
+// is): no session:terminal batches for a terminal nobody is looking at.
+const TERMINAL_HIDDEN_SSE_FILTER = 'terminal-hidden';
 
 /**
  * Columns and rows for `count` tiles, by count (the spec's table), and whether
@@ -3428,6 +3431,7 @@ if (typeof window !== 'undefined') {
     TILE_SCROLLBACK,
     TILE_FONT_SIZE_DEFAULT,
     TILE_GRID_SSE_FILTER,
+    TERMINAL_HIDDEN_SSE_FILTER,
   };
   window.ReverieRenderLiveness = { shouldKickRenderer, RENDER_STALL_MS, RENDER_LIVENESS_POLL_MS };
   window.ReverieFetchDeadline = {

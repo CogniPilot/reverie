@@ -4573,3 +4573,18 @@ it('renders named Markdown links as text labels, opens shared paths in Drive and
     expect(modified.defaultPrevented).toBe(false);expect(open).toHaveBeenCalledTimes(1);
   } finally {h.dom.window.close();}
 });
+
+describe('the terminal off screen', () => {
+  it('tells the page the terminal is hidden in the conversation view and shown in the debug view', async () => {
+    const h = await createHarness({ sessions, rooms: fixtureRooms() });
+    try {
+      const calls: boolean[] = [];
+      h.app.setTerminalHidden = (hidden: boolean) => calls.push(hidden);
+      h.shell.setView('debug');
+      h.shell.setView('chat');
+      expect(calls).toEqual([false, true]);
+    } finally {
+      h.dom.window.close();
+    }
+  });
+});

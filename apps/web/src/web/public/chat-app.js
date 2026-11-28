@@ -2457,6 +2457,8 @@ class ReverieChatApp {
     if (!initial) caWrite('session', 'reverie:view', this.view === 'debug' ? 'debug' : null);
     if (!initial && this.view === 'chat') caWrite('session', 'reverie:debug-session', null);
     this.els.root.hidden = this.view === 'debug';
+    // The terminal is on screen only in the debug view: elsewhere its socket and its output stream are let go.
+    this.app.setTerminalHidden?.(this.view !== 'debug');
     if (this.view === 'debug') this.suspendBoardFrame();
     else if (this._warmPages?.has(this.embed)) void this.openWarmPage(this.embed, { push: false });
     if (this.view === 'chat' && this.built) this.touchHint();

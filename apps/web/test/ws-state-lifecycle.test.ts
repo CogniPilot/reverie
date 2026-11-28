@@ -326,3 +326,37 @@ describe('WS upgrade cid — per-TAB identity (clientId:tabNonce)', () => {
     expect(FakeWebSocket.instances[0].url).not.toContain('cid=');
   });
 });
+
+describe('the main terminal while it is off screen (the conversation view is shown)', () => {
+  it('lets its socket and its output stream go, and reopens and reads the buffer when it is shown again', () => {
+    const { ReverieApp } = loadHarness();
+    const subscribed: Array<string | null> = [];
+    const needsRefresh = vi.fn(async () => true);
+    const { app } = makeApp(ReverieApp, {
+      _updateSseSubscription: vi.fn(async function (this: { _sseFilterSessionId(id: string): string }, id: string) {
+        subscribed.push(this._sseFilterSessionId(id));
+      }),
+      _onSessionNeedsRefresh: needsRefresh,
+    });
+    const view = app as unknown as { setTerminalHidden(hidden: boolean): void; _sseFilterSessionId(id: string): string };
+
+    app._connectWs('s1');
+    FakeWebSocket.instances[0].readyState = 1;
+    FakeWebSocket.instances[0].onopen?.();
+    view.setTerminalHidden(true);
+    expect(FakeWebSocket.instances[0].closed).toBe(true);
+    expect(app._ws).toBeNull();
+    expect(subscribed).toEqual(['terminal-hidden']);
+    // A selection or a reconnect meanwhile opens nothing.
+    app._connectWs('s1');
+    expect(FakeWebSocket.instances).toHaveLength(1);
+
+    view.setTerminalHidden(false);
+    expect(subscribed).toEqual(['terminal-hidden', 's1']);
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    FakeWebSocket.instances[1].readyState = 1;
+    FakeWebSocket.instances[1].onopen?.();
+    expect(app._wsState).toBe('connected');
+    expect(needsRefresh).toHaveBeenCalledWith({ id: 's1' });
+  });
+});

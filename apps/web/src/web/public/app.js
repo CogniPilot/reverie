@@ -1674,7 +1674,32 @@ class ReverieApp {
    */
   _sseFilterSessionId(sessionId) {
     if (this._tilesOwnTerminal?.()) return window.ReverieTileGrid?.TILE_GRID_SSE_FILTER || sessionId;
+    if (this._terminalHidden && sessionId) return window.ReverieTileGrid?.TERMINAL_HIDDEN_SSE_FILTER || sessionId;
     return sessionId;
+  }
+
+  /**
+   * The main terminal left the screen (the conversation view is shown) or came
+   * back. While it is away its socket is closed and the stream's filter names
+   * TERMINAL_HIDDEN_SSE_FILTER, so no output is sent for a terminal nobody is
+   * looking at. When it comes back the socket reopens and, as after any drop,
+   * its first open reads the buffer again. This uses only the socket's own
+   * intentional close and open, the ones every session switch makes: input
+   * queued meanwhile stays in the durable queue and goes out over HTTP or the
+   * reopened socket, exactly once, as across a switch. The tile grid keeps its
+   * own sockets and is left alone.
+   */
+  setTerminalHidden(hidden) {
+    if (!!this._terminalHidden === hidden) return;
+    this._terminalHidden = hidden;
+    if (this._tilesOwnTerminal?.()) return;
+    const id = this.activeSessionId;
+    if (hidden) this._disconnectWs();
+    if (id) void this._updateSseSubscription(id);
+    if (!hidden && id) {
+      this._wsOutputGapSession = id;
+      this._connectWs(id);
+    }
   }
 
   /** A live stream belongs to this page; the persistent device/input issuer is shared by tabs. */
@@ -3965,6 +3990,11 @@ class ReverieApp {
    */
   _connectWs(sessionId) {
     this._disconnectWs();
+    // Not while the terminal is off screen (setTerminalHidden): it opens when the terminal is shown, and reads the buffer then.
+    if (this._terminalHidden) {
+      this._wsOutputGapSession = sessionId;
+      return;
+    }
     this._wsState = 'connecting';
     this._updateConnectionIndicator();
 
