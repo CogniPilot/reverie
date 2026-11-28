@@ -53,6 +53,7 @@ import {
   moveOwnsLaptop,
   newSupervisorRound,
   officeReading,
+  requestedRebuildWait,
   resumeSupervisorHistory,
   sightEmployee,
   rollSupervisorHistory,
@@ -606,10 +607,12 @@ export class EmployeeSupervisor {
    * ladder's own step, taken at the start of the next pass instead of when the ladder would take it, and under every
    * bound the ladder keeps: one step per employee at a time, the attempt saved before its effect, the daily limit
    * per laptop, the office-wide limit of one rebuild an hour of a laptop an agent may run in, the owner's switch
-   * for repairs, and the step's own proofs. It is asked to prove only `agent-between-turns`: the laptop is rebuilt
-   * when nothing runs in it, or when the office terminal shows its agent idle and silent for two minutes, read
-   * again by the step itself immediately before the stop. A turn in progress, or a pane the office does not read,
-   * refuses. Resolves with how the step ended, or `busy` when it did not run.
+   * for repairs, and the step's own proofs. Every rule of the ladder's own rebuild of a laptop an agent may run in
+   * is applied on a read made then (`requestedRebuildWait`), work left running in the background or beside the
+   * agent and its grace among them. It is asked to prove only `agent-between-turns`: the laptop is rebuilt when the
+   * office terminal shows its agent idle and silent for two minutes, read again by the step itself immediately
+   * before the stop. A turn in progress, or a pane the office does not read, refuses. Resolves with how the step
+   * ended, or `busy` when it did not run.
    */
   requestRebuild(employeeId: string): Promise<SupervisorActionResult> {
     if (this.#closed) return Promise.resolve({ outcome: 'busy', detail: 'the office supervisor has stopped' });
@@ -629,7 +632,11 @@ export class EmployeeSupervisor {
       const refused =
         used >= seats
           ? { outcome: 'busy' as const, detail: 'the office took as many steps as it takes in one pass; ask again' }
-          : this.#requestedRebuildRefusal(employee, this.ports.now());
+          : (this.#requestedRebuildRefusal(employee, this.ports.now()) ??
+            (await this.#requestedRebuildWait(employee!).catch((error: unknown) => ({
+              outcome: 'busy' as const,
+              detail: describe(error),
+            }))));
       if (refused || !employee) {
         resolve(refused ?? { outcome: 'refused', detail: 'the employee is not on the books' });
         continue;
@@ -669,7 +676,39 @@ export class EmployeeSupervisor {
     return undefined;
   }
 
-  /** The requested rebuild, after `#requestedRebuildRefusal` found nothing against it. */
+  /**
+   * The rules of the ladder's own rebuild of a laptop an agent may run in, applied to a requested one on a read made
+   * now (`requestedRebuildWait`): what the office terminal shows, what runs in the laptop and whether anything else
+   * of the employee's runs beside the agent, as the ladder reads them immediately before its own rebuild. Work left
+   * running that was not seen before starts its grace now. Undefined when the rebuild may run.
+   */
+  async #requestedRebuildWait(employee: SupervisedEmployee): Promise<SupervisorActionResult | undefined> {
+    const now = this.ports.now();
+    const glance = this.ports.glance(employee);
+    const move = await this.ports.openMove(employee);
+    const provider = await this.ports
+      .readProvider(employee, this.#guard(employee, 'repair'))
+      .catch(() => 'unknown' as const);
+    await this.#readOtherWork(employee, provider, now);
+    const observed: SupervisorObservation = {
+      ...glance,
+      ...(move ? { move } : {}),
+      laptop: {
+        ...glance.laptop,
+        provider,
+        ...this.#otherWorkSeen(employee.id, now, glance.laptop.record?.operationId),
+      },
+    };
+    let history = this.#histories.get(employee.id) ?? EMPTY_SUPERVISOR_HISTORY;
+    if (sightEmployee(observed).background === true && history.backgroundSince === undefined) {
+      history = { ...history, backgroundSince: now };
+      this.#remember(employee.id, history);
+    }
+    const wait = requestedRebuildWait(observed, history, now, this.policy);
+    return wait === undefined ? undefined : { outcome: 'busy', detail: wait };
+  }
+
+  /** The requested rebuild, after `#requestedRebuildRefusal` and `#requestedRebuildWait` found nothing against it. */
   async #requestedRebuild(employee: SupervisedEmployee): Promise<SupervisorActionResult> {
     const now = this.ports.now();
     const report = this.#reports.get(employee.id)!;

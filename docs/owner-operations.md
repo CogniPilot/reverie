@@ -549,13 +549,23 @@ The rebuild is taken at the start of the supervisor's next pass, as the
 supervisor's own step and under all of its bounds: one step per employee at a
 time, the attempt saved before its effect, two rebuilds per laptop a day, one
 rebuild an hour across the office of a laptop an agent may run in, the owner's
-switch `supervisorAutoRepair`, and the step's own proof. The proof asked is
-that the agent is between turns: the laptop is rebuilt when nothing runs in
-it, or when the office terminal shows its agent idle and silent for two
-minutes, read again immediately before the stop. A turn in progress, or a pane
-the office does not read, refuses; the fixed two-hour rule above still covers
-a pane that cannot be read. The route answers within a minute with the
-outcome, or says that the rebuild is still asked for.
+switch `supervisorAutoRepair`, and the step's own proof. Every rule that keeps
+the supervisor's own rebuild of a laptop an agent may run in from costing work
+is applied to it on a read made at that pass (`requestedRebuildWait` in
+`employee-supervisor-policy.ts`): no operation of the office and no plan move
+holds the employee, the laptop layout is on record, an agent runs in the
+laptop or may (an empty or stopped laptop is left to the supervisor's own
+rules for one), and the agent is between turns. Between turns means the office
+terminal shows its agent idle and silent for two minutes, read again
+immediately before the stop; work the agent left running in the background,
+or that the read inside the laptop found beside the agent (or could not rule
+out), is given four hours from when the office first saw it, as for the
+supervisor's own rebuild. A turn in progress, or a pane the office does not
+read, refuses; the fixed two-hour rule above still covers a pane that cannot be
+read. The agent judges the cause, so the supervisor's rules about causes (a
+laptop whose own read says it is ready) do not apply; the rules about what a
+rebuild may cost do. The route answers within a minute with the outcome, or
+says that the rebuild is still asked for.
 
 The plan. The agent may choose the plan it judges best for the owner. It reads
 the plans the office has as the plan fallback reads them (provider, signed in
