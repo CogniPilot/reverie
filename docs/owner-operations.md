@@ -1892,8 +1892,10 @@ Every 20 seconds the office compares that line with what it set before:
   it (`assignment-goals.json` in the data folder) and the elapsed time on the
   indicator is not shorter than the time since then.
 - Its own goal gone by itself (the loop found it met or impossible, or someone
-  cleared it): the same line is not typed again until the set of open items
-  changes, or the agent starts a new conversation (`/clear` removes any goal).
+  cleared it): no goal is typed again until the set of open items or one of
+  their statuses changes, or the agent starts a new conversation (`/clear`
+  removes any goal). A new wording of the line (an edited title, a change in
+  how the office words goals) is not such a change.
 
 Everything is typed the way `/model` is: only into a running agent that takes
 input, never mid-turn, with no dialog, menu or start-up screen showing and an

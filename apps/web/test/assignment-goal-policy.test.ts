@@ -202,6 +202,18 @@ describe('which step the goal takes', () => {
     });
   });
 
+  it('knows an ended goal by its items and their statuses, never by its words', () => {
+    // A record from before the stop clause was added: the same item, other words.
+    const old = { ...record('ended'), text: goal.text.slice(0, -GOAL_STOP_CLAUSE.length) };
+    expect(plan({ record: old })).toMatchObject({ kind: 'none' });
+    // A title edit changes the words, not the assignments.
+    const keyed = { ...record('ended', 'other words'), key: goal.key };
+    expect(plan({ record: keyed })).toMatchObject({ kind: 'none' });
+    // A status change is a new assignment.
+    const todo = assignmentGoalText([issue('i-1')])!;
+    expect(plan({ record: keyed, desired: todo })).toEqual({ kind: 'set', goal: todo, replaces: false });
+  });
+
   it('lets go of a typed goal it never saw once nothing is open', () => {
     expect(plan({ record: record('typed'), desired: null })).toMatchObject({
       kind: 'none',

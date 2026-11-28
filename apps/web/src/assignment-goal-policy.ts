@@ -75,6 +75,11 @@ export interface AssignmentGoal {
   readonly items: readonly string[];
   /** All of the employee's open items, named or not. */
   readonly total: number;
+  /**
+   * Every open item with its status (`id:status`, sorted): what the goal stands for, whatever words it is put in. A
+   * goal that ended is set again only once this changes (`sameAssignments`).
+   */
+  readonly key: string;
 }
 
 /**
@@ -99,7 +104,26 @@ export function assignmentGoalText(open: readonly Issue[]): AssignmentGoal | nul
   // One item whose title alone is too long still fits: the line is cut, never dropped.
   if (text.length > budget) text = text.slice(0, budget - 1) + '…';
   text += GOAL_STOP_CLAUSE;
-  return { text, items: named.map((issue) => issue.id), total: open.length };
+  return { text, items: named.map((issue) => issue.id), total: open.length, key: assignmentsKey(open) };
+}
+
+/** The open items and their statuses, in a fixed order. */
+function assignmentsKey(open: readonly Issue[]): string {
+  return open
+    .map((issue) => `${issue.id}:${issue.status}`)
+    .sort()
+    .join(',');
+}
+
+/**
+ * Does a goal the office set stand for these same assignments? By the items and their statuses, never by the words:
+ * a new wording of the line (the stop clause, a title edit) is no new assignment. A record from before the key was
+ * kept is compared by its item ids.
+ */
+function sameAssignments(record: AssignmentGoalRecord, desired: AssignmentGoal): boolean {
+  if (record.key !== undefined) return record.key === desired.key;
+  const ids = (items: readonly string[]) => [...items].sort().join(',');
+  return desired.total === desired.items.length && ids(record.items) === ids(desired.items);
 }
 
 /** What the pane shows of the provider's goal loop. */
@@ -144,6 +168,8 @@ export interface AssignmentGoalRecord {
    * on screen until the replacement is seen there, so a replacement that never showed is typed again, never taken as set.
    */
   readonly previous?: ShownGoal;
+  /** The assignments it stood for (`AssignmentGoal.key`); absent in a record from before it was kept. */
+  readonly key?: string;
 }
 
 /** A goal of the office's that is on screen: its line, its items and when it was typed. */
@@ -151,6 +177,7 @@ export interface ShownGoal {
   readonly text: string;
   readonly items: readonly string[];
   readonly at: number;
+  readonly key?: string;
 }
 
 export type GoalPlan =
@@ -165,7 +192,13 @@ function withState(
   record: AssignmentGoalRecord | ShownGoal,
   state: AssignmentGoalRecord['state']
 ): AssignmentGoalRecord {
-  return { text: record.text, items: record.items, state, at: record.at };
+  return {
+    text: record.text,
+    items: record.items,
+    state,
+    at: record.at,
+    ...(record.key === undefined ? {} : { key: record.key }),
+  };
 }
 
 export interface GoalPlanInput {
@@ -208,7 +241,7 @@ export function planAssignmentGoal(input: GoalPlanInput): GoalPlan {
   const ended =
     record?.state === 'set' || (record?.state === 'typed' && !desired) ? { record: withState(record, 'ended') } : {};
   if (!desired) return { kind: 'none', why: 'no open assignments', ...ended };
-  if (state === 'ended' && record!.text === desired.text && input.newConversationAt <= record!.at)
+  if (state === 'ended' && sameAssignments(record!, desired) && input.newConversationAt <= record!.at)
     return {
       kind: 'none',
       why: 'the same goal ended by itself; it is set again once the assignments change',
@@ -236,7 +269,12 @@ function planOwnGoal(
       kind: 'set',
       goal: desired,
       replaces: true,
-      shown: { text: onScreen.text, items: onScreen.items, at: onScreen.at },
+      shown: {
+        text: onScreen.text,
+        items: onScreen.items,
+        at: onScreen.at,
+        ...(onScreen.key === undefined ? {} : { key: onScreen.key }),
+      },
     };
   if (onScreen !== record)
     return {

@@ -21,6 +21,8 @@ const Shown = z
     text: z.string().min(1).max(4000),
     items: z.array(z.string().min(1).max(64)).max(100),
     at: z.number().int().nonnegative().safe(),
+    /** The open items and their statuses the goal stood for. */
+    key: z.string().max(16_384).optional(),
   })
   .strict();
 const Record_ = Shown.extend({

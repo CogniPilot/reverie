@@ -417,6 +417,7 @@ export class AssignmentGoalService {
       items: goal.items,
       state: 'typed',
       at: this.now(),
+      key: goal.key,
       ...(shown ? { previous: shown } : {}),
     };
     await this.deps.store.set(employee.id, record);
@@ -437,7 +438,13 @@ export class AssignmentGoalService {
       return indicator?.state === 'set' && (!replaces || turnStarted || fresh <= this.now() - started + 60_000);
     });
     if (seen) {
-      await this.deps.store.set(employee.id, { text: goal.text, items: goal.items, state: 'set', at: record.at });
+      await this.deps.store.set(employee.id, {
+        text: goal.text,
+        items: goal.items,
+        state: 'set',
+        at: record.at,
+        key: goal.key,
+      });
       this.attempts.delete(employee.id);
       this.log(`${employee.name}: goal ${replaces ? 'replaced' : 'set'}: ${goal.text}`);
       this.audit(employee, replaces ? 'assignment_goal_replaced' : 'assignment_goal_set', {
