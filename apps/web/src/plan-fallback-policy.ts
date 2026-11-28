@@ -196,6 +196,8 @@ export interface FallbackPlan {
   /** When each window resets (epoch ms), from the same reading; null or absent when it does not say. */
   readonly fiveHourResetAt?: number | null;
   readonly weeklyResetAt?: number | null;
+  /** Weekly points used per hour lately (the Plans page's burn rate, `planPace`); null or absent without one. */
+  readonly weeklyPerHour?: number | null;
   /** Billed per use rather than a subscription. No plan the office lists is, today; the rule refuses one anyway. */
   readonly payPerUse: boolean;
   /** When a screen on this plan last showed extra (paid) usage. */
@@ -425,7 +427,7 @@ export function fallbackHandoff(input: {
   readonly back: boolean;
   readonly otherProvider: boolean;
   readonly reason: string;
-  /** Why the move away was made: the plan could not be used (the default), or it was at or near its usage limit. */
+  /** Why the move away was made: the plan could not be used (the default), or it was at or on course to its limit. */
   readonly cause?: 'unusable' | 'limit';
 }): string {
   const head = input.cause === 'limit' ? limitHandoffHead(input) : unusableHandoffHead(input);

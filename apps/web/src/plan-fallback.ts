@@ -56,6 +56,20 @@ import {
   type PlanFallbackState,
 } from './plan-fallback-store.js';
 import type { SupervisorReport } from './employee-supervisor.js';
+import {
+  describeForecast,
+  fitRefusal,
+  forecastPlan,
+  forecastReason,
+  PLAN_FORECAST_POLICY,
+  shareOf,
+  spreadOf,
+  spreadOrder,
+  type ForecastNoticeOutcome,
+  type PlanForecast,
+  type PlanForecastPolicy,
+  type PlanSpread,
+} from './plan-forecast.js';
 import { PlanLimits } from './plan-fallback-limits.js';
 import {
   describePlanLimit,
@@ -97,6 +111,8 @@ export interface FallbackEmployee {
   /** Works in a laptop (a Docker binding). */
   readonly docker: boolean;
   readonly plan?: { readonly id: string; readonly label: string; readonly provider: string };
+  /** Coordinates one of the owner's rooms: moved last ahead of a limit. */
+  readonly coordinator?: boolean;
 }
 
 /** One plan as the office's Plans page reads it, before the fallback adds what it knows. */
@@ -107,9 +123,10 @@ export type FallbackPlanReading = Omit<FallbackPlan, 'unusable' | 'extraUsageAt'
 
 /**
  * Which of the owner's standing grants a move of the office's own stands on: `unusable`, the plan fallback
- * (`supervisorPlanFallback`); `limit`, that and the move off a plan at its usage limit (`supervisorPlanLimitMove`).
+ * (`supervisorPlanFallback`); `limit`, that and the move off a plan at its usage limit (`supervisorPlanLimitMove`);
+ * `rebalance`, that and the move ahead of a plan's limit (`supervisorPlanRebalance`).
  */
-export type PlanMoveGrant = 'unusable' | 'limit';
+export type PlanMoveGrant = 'unusable' | 'limit' | 'rebalance';
 
 /** Who asks for a move: their name for the audit, and an executor that carries their own plan move authority. */
 export interface PlanMoveActor {
@@ -119,7 +136,7 @@ export interface PlanMoveActor {
 }
 
 /** What a move requested here is for. */
-export type FallbackMoveKind = 'away' | 'limit' | 'back' | 'choice';
+export type FallbackMoveKind = 'away' | 'limit' | 'rebalance' | 'back' | 'choice';
 
 export interface PlanMoveRequestInput {
   readonly employeeId: string;
@@ -210,6 +227,10 @@ export interface PlanFallbackPlanView extends FallbackPlan {
   readonly unusableReason?: string;
   /** The plan is at its usage limit, with the reset further away than the office waits for. */
   readonly limit?: PlanExhaustion;
+  /** Both windows projected to their resets at the current rate (plan-forecast.ts). */
+  readonly forecast?: PlanForecast;
+  /** On course to run out: how many of its employees the office moves ahead of it, and has moved. */
+  readonly spread?: { readonly need: number; readonly moved: number };
 }
 
 const quoted = (label: string) => `“${label}”`;
@@ -234,11 +255,16 @@ export class PlanFallback {
   #dirty = false;
   #closed = false;
   readonly #limits: PlanLimits;
+  /** Each plan on course to run out at the last pass, with whether a plan of its provider has room for one of them. */
+  readonly #spreads = new Map<string, PlanSpread & { room: boolean }>();
+  /** Every move record the move service lists, from the last pass. */
+  #records: readonly PlanMoveRecord[] = [];
 
   constructor(
     private readonly ports: PlanFallbackPorts,
     private readonly policy: PlanFallbackPolicy = PLAN_FALLBACK_POLICY,
-    limitPolicy: PlanLimitPolicy = PLAN_LIMIT_POLICY
+    limitPolicy: PlanLimitPolicy = PLAN_LIMIT_POLICY,
+    private readonly forecastPolicy: PlanForecastPolicy = PLAN_FORECAST_POLICY
   ) {
     this.#state = ports.load();
     this.#limits = new PlanLimits(policy, limitPolicy);
@@ -322,12 +348,15 @@ export class PlanFallback {
     return (await this.#plans(this.ports.employees(), true)).map((plan) => {
       const notTarget = this.#limitRefusal(plan) ?? targetRefusal(plan, undefined, now, this.policy),
         mark = this.#active(plan.id),
-        limit = this.#limits.of(plan.id);
+        limit = this.#limits.of(plan.id),
+        spread = this.#spreads.get(plan.id);
       return {
         ...plan,
         ...(notTarget ? { notTarget } : {}),
         ...(mark ? { unusableReason: mark.reason } : {}),
         ...(limit ? { limit } : {}),
+        forecast: forecastPlan(plan, now, this.forecastPolicy),
+        ...(spread ? { spread: { need: spread.need, moved: this.#movedOff(plan.id, now) } } : {}),
       };
     });
   }
@@ -408,6 +437,9 @@ export class PlanFallback {
     if (kind === 'away' && !mark) refuse('The employee’s plan can be used');
     if (kind === 'away' && mark!.kind === 'refused' && !this.#showsRefusal(employee, mark!))
       refuse('The employee’s own screen does not show the provider’s refusal');
+    const spread = this.#spreads.get(employee.plan!.id);
+    if (kind === 'rebalance' && (!spread || spread.need <= spread.moved))
+      refuse('The employee’s plan is not on course to run out before its reset');
     if (kind === 'limit' && !this.#limits.of(employee.plan!.id))
       refuse('The employee’s plan has not reached a usage limit the office moves anyone off');
     if (kind === 'back' && this.#state.placements[employee.id]?.originalAccountId !== input.toAccount)
@@ -474,6 +506,7 @@ export class PlanFallback {
       ...this.#state,
       inFlight: flight,
       lastMoveAt: { ...this.#state.lastMoveAt, [employee.id]: flight.at },
+      ownMoves: ownMovesWith(this.#state.ownMoves, moveId, flight.at),
     };
     await this.#save();
     const otherProvider = target.provider !== plan.provider;
@@ -503,7 +536,10 @@ export class PlanFallback {
           back: kind === 'back',
           otherProvider,
           reason: input.reason,
-          cause: kind === 'limit' || (kind === 'back' && placement?.cause === 'limit') ? 'limit' : 'unusable',
+          cause:
+            kind === 'limit' || kind === 'rebalance' || (kind === 'back' && placement?.cause !== undefined)
+              ? 'limit'
+              : 'unusable',
         }),
       },
       owner,
@@ -558,6 +594,7 @@ export class PlanFallback {
     const limited = this.#limitRefusal(target);
     if (limited) return limited;
     const strict = targetRefusal(target, undefined, now, this.policy);
+    if (kind === 'rebalance') return strict ?? this.#spreadRefusal(employee.plan!, target, now);
     if (strict !== NO_USAGE_READING || (kind !== 'away' && kind !== 'limit')) return strict;
     const choice = chooseFallbackTarget({
       currentAccountId: employee.plan!.id,
@@ -569,6 +606,147 @@ export class PlanFallback {
       refuse: (plan) => this.#limitRefusal(plan),
     });
     return choice.lastResort ? undefined : strict;
+  }
+
+  /**
+   * Ahead of a limit (`supervisorPlanRebalance`): every plan someone works on that is on course to run out more than
+   * `lostMs` before its reset (plan-forecast.ts), not at its limit and not unusable, has just enough of its employees
+   * moved, one per pass and between turns, to plans of the same provider that keep room with their share of its rate.
+   */
+  async #spread(employees: readonly FallbackEmployee[], now: number): Promise<void> {
+    this.#spreads.clear();
+    if (!this.#plansRead) return;
+    const plans = await this.#plans(employees, false);
+    for (const plan of plans) {
+      if (this.#limits.of(plan.id) || this.#active(plan.id)) continue;
+      const on = employees.filter((row) => row.plan?.id === plan.id && row.inOffice && row.docker);
+      const forecast = forecastPlan(plan, now, this.forecastPolicy);
+      const spread = spreadOf(forecast, on.length, this.#movedOff(plan.id, now), now, this.forecastPolicy);
+      if (!spread || !on.length) continue;
+      const room = !!this.#spreadChoice(plan, plans, spread, now, undefined).target;
+      this.#spreads.set(plan.id, { ...spread, room });
+      if (room && spread.need > spread.moved && !this.#state.inFlight && !this.#requesting)
+        await this.#spreadOne(plan, on, plans, spread, now);
+    }
+  }
+
+  /** One employee of a plan on course to run out moved, the one whose move disturbs least; or nobody this pass. */
+  async #spreadOne(
+    plan: FallbackPlan,
+    on: readonly FallbackEmployee[],
+    plans: readonly FallbackPlan[],
+    spread: PlanSpread,
+    now: number
+  ): Promise<void> {
+    for (const employee of spreadOrder(on, (row) => this.ports.turn(row).idleSince)) {
+      if (this.#held(employee, now, 'rebalance') || this.#chosenElsewhere(employee, now)) continue;
+      const target = this.#spreadChoice(plan, plans, spread, now, employee).target;
+      if (!target) continue;
+      const reason = forecastReason(plan.label, spread.forecast);
+      try {
+        await this.requestPlanMove({ employeeId: employee.id, toAccount: target.id, reason, kind: 'rebalance' });
+      } catch (error) {
+        this.ports.log(
+          `[plan-fallback] ${employee.id}: the move ahead of a limit was not started (${describe(error)})`
+        );
+      }
+      return;
+    }
+  }
+
+  #spreadChoice(
+    plan: FallbackPlan,
+    plans: readonly FallbackPlan[],
+    spread: PlanSpread,
+    now: number,
+    employee: FallbackEmployee | undefined
+  ) {
+    return chooseFallbackTarget({
+      currentAccountId: plan.id,
+      currentProvider: plan.provider,
+      plans,
+      ...(employee ? { failed: new Map(Object.entries(this.#state.failed[employee.id] ?? {})) } : {}),
+      now,
+      policy: this.policy,
+      refuse: (row) => this.#limitRefusal(row) ?? this.#fitRefusal(plan, row, spread, now),
+    });
+  }
+
+  /**
+   * Why a plan cannot take an employee moved ahead of a limit off `from`: another provider (a move made in advance
+   * keeps the conversation), or it would come near its own limit with their share of the rate.
+   */
+  #fitRefusal(
+    from: Pick<FallbackPlan, 'provider'>,
+    target: FallbackPlan,
+    spread: Pick<PlanSpread, 'share'>,
+    now: number
+  ): string | undefined {
+    if (target.provider !== from.provider) return 'another provider: a move ahead of a limit keeps the conversation';
+    // Those moved there ahead of a limit lately are not in its rate yet: each counts with the same share.
+    const times = 1 + this.#arrivedAt(target.id, now);
+    const share = { weekly: spread.share.weekly * times, fiveHour: spread.share.fiveHour * times };
+    return fitRefusal(target, share, now, this.policy, this.forecastPolicy);
+  }
+
+  /** Employees moved to this plan ahead of a limit within `settleMs`, or on their way. */
+  #arrivedAt(accountId: string, now: number): number {
+    const flight = this.#state.inFlight;
+    const placed = Object.values(this.#state.placements).filter(
+      (row) =>
+        row.movedTo === accountId && row.movedFrom !== undefined && now - row.movedAt < this.forecastPolicy.settleMs
+    ).length;
+    return placed + (flight?.kind === 'rebalance' && flight.toAccount === accountId ? 1 : 0);
+  }
+
+  #spreadRefusal(from: NonNullable<FallbackEmployee['plan']>, target: FallbackPlan, now: number): string | undefined {
+    const spread = this.#spreads.get(from.id);
+    return spread ? this.#fitRefusal(from, target, spread, now) : 'their plan is not on course to run out';
+  }
+
+  /**
+   * The way back of an employee moved ahead of a limit waits `settleMs` (their old plan's rate still counts them),
+   * and until their own plan keeps room with their share of the rate of the plan they are on.
+   */
+  #backAheadRefusal(
+    employee: FallbackEmployee,
+    placement: PlanFallbackState['placements'][string],
+    original: FallbackPlan,
+    plans: readonly FallbackPlan[],
+    now: number
+  ): string | undefined {
+    if (placement.cause !== 'rebalance') return undefined;
+    const settled = placement.movedAt + this.forecastPolicy.settleMs;
+    if (now < settled) return `the office lets the plans settle until ${iso(settled)}`;
+    const current = plans.find((row) => row.id === employee.plan?.id);
+    const on = this.ports.employees().filter((row) => row.plan?.id === current?.id).length;
+    const share = current ? shareOf(forecastPlan(current, now, this.forecastPolicy), on) : { weekly: 0, fiveHour: 0 };
+    return fitRefusal(original, share, now, this.policy, this.forecastPolicy);
+  }
+
+  /** Employees moved off this plan ahead of a limit within `settleMs`, or on their way: its rate still counts them. */
+  #movedOff(accountId: string, now: number): number {
+    const flight = this.#state.inFlight;
+    const placed = Object.values(this.#state.placements).filter(
+      (row) => row.movedFrom === accountId && now - row.movedAt < this.forecastPolicy.settleMs
+    ).length;
+    return placed + (flight?.kind === 'rebalance' && flight.fromAccount === accountId ? 1 : 0);
+  }
+
+  /**
+   * Someone other than the office (the owner, or an appointed agent) moved this employee onto the plan they are on
+   * within `chosenMs`: that choice is left alone ahead of a limit. At the limit itself they are moved all the same.
+   */
+  #chosenElsewhere(employee: FallbackEmployee, now: number): boolean {
+    const own = this.#state.ownMoves ?? {};
+    return this.#records.some(
+      (row) =>
+        row.employeeId === employee.id &&
+        row.phase === 'completed' &&
+        row.toAccount === employee.plan?.id &&
+        now - row.at < this.forecastPolicy.chosenMs &&
+        own[row.id] === undefined
+    );
   }
 
   /** A plan at its usage limit, by its reading or by a screen, takes nobody. */
@@ -654,14 +832,21 @@ export class PlanFallback {
     this.#reports.clear();
     this.#limits.clearReports();
     await this.#decide(employees, now);
+    await this.#spread(employees, now);
     this.#tell(employees, now);
     this.#tellLimits(employees, now);
+    this.#tellForecasts(employees, now);
   }
 
   async #openMoves(employees: readonly FallbackEmployee[]): Promise<Map<string, PlanMoveRecord>> {
     const open = new Map<string, PlanMoveRecord>();
+    const records: PlanMoveRecord[] = [];
     for (const owner of new Set(employees.map((employee) => employee.owner)))
-      for (const row of await this.ports.moves.list(owner)) if (!CLOSED.has(row.phase)) open.set(row.employeeId, row);
+      for (const row of await this.ports.moves.list(owner)) {
+        records.push(row);
+        if (!CLOSED.has(row.phase)) open.set(row.employeeId, row);
+      }
+    this.#records = records;
     return open;
   }
 
@@ -688,21 +873,24 @@ export class PlanFallback {
     const placements = { ...this.#state.placements };
     const prior = placements[employee.id];
     const line = arrivalLine(employee.name, flight, prior?.cause);
-    // A plan at its limit away from a plan that could not be used: the way back still waits for that plan first.
-    const limitCause = flight.kind === 'limit' && (prior === undefined || prior.cause === 'limit');
-    if (flight.kind === 'away' || flight.kind === 'limit')
+    // A move off a plan at or near its limit, away from a plan that could not be used: the way back still waits for
+    // that plan first, so the record keeps its cause.
+    const ahead = flight.kind === 'rebalance';
+    const cause = (flight.kind === 'limit' || ahead) && (prior === undefined || prior.cause !== undefined);
+    if (flight.kind === 'away' || flight.kind === 'limit' || ahead)
       placements[employee.id] = {
         originalAccountId: flight.originalAccountId,
         originalLabel: flight.originalLabel,
         movedTo: flight.toAccount,
         movedToLabel: flight.toLabel,
         movedAt: now,
-        ...(limitCause ? { cause: 'limit' as const } : {}),
+        ...(cause ? { cause: ahead ? ('rebalance' as const) : ('limit' as const) } : {}),
+        ...(ahead ? { movedFrom: flight.fromAccount } : {}),
       };
     else delete placements[employee.id];
     this.#state = { ...this.#state, placements };
     this.ports.post(employee.owner, line);
-    if (flight.kind === 'limit') this.ports.tellCoordinators?.(employee.owner, line);
+    if (flight.kind === 'limit' || ahead) this.ports.tellCoordinators?.(employee.owner, line);
     this.ports.audit({
       admin: flight.actor,
       action: 'plan-fallback-moved',
@@ -1001,9 +1189,10 @@ export class PlanFallback {
     const originalMark = this.#active(placement.originalAccountId);
     const refusal = original
       ? (targetRefusal(original, this.#state.failed[employee.id]?.[original.id], now, this.policy) ??
-        this.#limitRefusal(original))
+        this.#limitRefusal(original) ??
+        this.#backAheadRefusal(employee, placement, original, plans, now))
       : 'it is no longer listed';
-    const limit = placement.cause === 'limit';
+    const limit = placement.cause !== undefined;
     const report = (sentence: string, needsOwner?: string): void => {
       this.#reports.set(employee.id, {
         employeeId: employee.id,
@@ -1174,6 +1363,40 @@ export class PlanFallback {
     }
   }
 
+  /**
+   * One line per plan on course to run out, in the office room and to the coordinating agents, before it does: when,
+   * how long before its reset, and what the office does. Said once per reset, and again at most once per
+   * `noticeRepeatMs` while it lasts.
+   */
+  #tellForecasts(employees: readonly FallbackEmployee[], now: number): void {
+    const notices = { ...this.#state.notices };
+    for (const key of Object.keys(notices))
+      if (key.startsWith(FORECAST_NOTICE) && now - notices[key]!.at > 8 * 24 * HOUR) delete notices[key];
+    for (const [id, spread] of this.#spreads) {
+      const short = spread.forecast.short!,
+        key = `${FORECAST_NOTICE}${id}`,
+        episode = Math.round(short.resetAt / HOUR) * HOUR,
+        notice = notices[key];
+      if (notice && notice.since === episode && now - notice.at < this.forecastPolicy.noticeRepeatMs) continue;
+      const on = employees.filter((row) => row.plan?.id === id && row.inOffice && row.docker);
+      for (const owner of new Set(on.map((row) => row.owner))) {
+        const outcome: ForecastNoticeOutcome = !this.ports.granted(owner, 'rebalance')
+          ? { kind: 'grant-off' }
+          : spread.room
+            ? { kind: 'moving', count: Math.max(1, spread.need - spread.moved) }
+            : { kind: 'no-room' };
+        const line = describeForecast(on[0]!.plan!.label, spread.forecast, on.length, outcome);
+        this.ports.post(owner, line);
+        this.ports.tellCoordinators?.(owner, line);
+      }
+      notices[key] = { since: episode, at: now };
+    }
+    if (JSON.stringify(notices) !== JSON.stringify(this.#state.notices)) {
+      this.#state = { ...this.#state, notices };
+      this.#dirty = true;
+    }
+  }
+
   #limitOutcome(owner: string | undefined, affected: readonly FallbackEmployee[]): LimitNoticeOutcome {
     if (!this.ports.granted(owner, 'limit')) return { kind: 'grant-off' };
     const reports = affected.map((row) => this.#reports.get(row.id));
@@ -1233,18 +1456,20 @@ function raise(
 const iso = (at: number) => new Date(at).toISOString();
 
 /** The office-room line for a move requested here that arrived. `cause`: why the employee was moved off their plan. */
-function arrivalLine(name: string, flight: PlanFallbackInFlight, cause: 'limit' | undefined): string {
+function arrivalLine(name: string, flight: PlanFallbackInFlight, cause: 'limit' | 'rebalance' | undefined): string {
   const from = quoted(flight.fromLabel),
     to = quoted(flight.toLabel);
   switch (flight.kind) {
     case 'back':
-      return cause === 'limit'
+      return cause !== undefined
         ? `The plan ${to} has room again: the office moved ${name} back to it from ${from}.`
         : `The plan ${to} can be used again: the office moved ${name} back to it from ${from}.`;
     case 'away':
       return `The office moved ${name} from ${from} to ${to} because ${from} cannot be used (${flight.reason}).`;
     case 'limit':
       return `The office moved ${name} from ${from} to ${to}: ${flight.reason}.`;
+    case 'rebalance':
+      return `The office moved ${name} from ${from} to ${to} ahead of its limit: ${flight.reason}.`;
     case 'choice':
       return `${name} was moved from ${from} to ${to} at the request of ${flight.actor}: ${flight.reason}.`;
   }
@@ -1252,6 +1477,8 @@ function arrivalLine(name: string, flight: PlanFallbackInFlight, cause: 'limit' 
 
 /** The key prefix in `notices` of the owner's line about a plan at its usage limit. */
 const LIMIT_NOTICE = 'limit:';
+/** The key prefix in `notices` of the line about a plan on course to run out. */
+const FORECAST_NOTICE = 'forecast:';
 
 /** One limit, the same across looks and restarts: its reset to the hour, or when the office first saw it. */
 function limitEpisode(limit: PlanExhaustion, since: number): number {
@@ -1260,12 +1487,23 @@ function limitEpisode(limit: PlanExhaustion, since: number): number {
 
 /** The standing grant a move of the office's own of this kind stands on. */
 function grantOf(kind: FallbackMoveKind): PlanMoveGrant {
-  return kind === 'limit' ? 'limit' : 'unusable';
+  return kind === 'limit' || kind === 'rebalance' ? kind : 'unusable';
+}
+
+/** The moves requested here with one more, kept eight days. */
+function ownMovesWith(
+  own: PlanFallbackState['ownMoves'],
+  moveId: string,
+  at: number
+): NonNullable<PlanFallbackState['ownMoves']> {
+  const kept = Object.entries(own ?? {}).filter(([, when]) => at - when < 8 * 24 * HOUR);
+  return Object.fromEntries([...kept, [moveId, at]]);
 }
 
 const AUDIT_ACTION: Readonly<Record<FallbackMoveKind, string>> = {
   away: 'plan-fallback-move',
   limit: 'plan-fallback-limit-move',
+  rebalance: 'plan-fallback-rebalance-move',
   back: 'plan-fallback-move-back',
   choice: 'plan-move-request',
 };

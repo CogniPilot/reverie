@@ -903,6 +903,10 @@ describe('the standing grant and the record of a limit move', () => {
     expect(planMoveGranted({ supervisorPlanLimitMove: false })).toBe(true);
     expect(planMoveGranted({ supervisorPlanFallback: false }, 'limit')).toBe(false);
     expect(planMoveGranted({ supervisorAutoRepair: false }, 'limit')).toBe(false);
+    expect(planMoveGranted({}, 'rebalance')).toBe(true);
+    expect(planMoveGranted({ supervisorPlanRebalance: false }, 'rebalance')).toBe(false);
+    expect(planMoveGranted({ supervisorPlanRebalance: false }, 'limit')).toBe(true);
+    expect(planMoveGranted({ supervisorPlanFallback: false }, 'rebalance')).toBe(false);
   });
 
   it('keeps a limit move in flight and the way back across a restart', async () => {
@@ -946,5 +950,167 @@ describe('the standing grant and the record of a limit move', () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('plan fallback: ahead of a limit', () => {
+  // 70 % used at 0.9 points an hour with 60 hours to go: out after 33 hours. Two of three must leave.
+  const busy = (id: string, over: Partial<FallbackPlanReading> = {}) =>
+    reading(id, { fiveHour: 0, weekly: 70, weeklyPerHour: 0.9, weeklyResetAt: START + 60 * HOUR, ...over });
+  const roomy = (id: string, over: Partial<FallbackPlanReading> = {}) =>
+    reading(id, { fiveHour: 0, weekly: 10, weeklyPerHour: 0, weeklyResetAt: START + 100 * HOUR, ...over });
+  const three = () => [
+    employee('ada', 'max-a', { coordinator: true }),
+    employee('burt', 'max-a'),
+    employee('cleo', 'max-a'),
+  ];
+  const idleSince = (w: World, minutes: Record<string, number>) => {
+    for (const [id, ago] of Object.entries(minutes)) w.turns.set(id, { turn: 'idle', idleSince: w.now - ago * MIN });
+  };
+
+  it('moves just enough employees, least disruption first, to a plan of the same provider, and says so in advance', async () => {
+    const w = world(three(), [busy('max-a'), roomy('max-b')]);
+    idleSince(w, { ada: 90, burt: 30, cleo: 60 });
+    const told: string[] = [];
+    const fallback = new PlanFallback({ ...ports(w), tellCoordinators: (_o, text) => told.push(text) });
+    await look(w, fallback);
+    expect(w.begun.map((row) => [row.input.employeeId, row.input.toAccount])).toEqual([['cleo', 'max-b']]);
+    expect(w.begun[0]!.state.inFlight).toMatchObject({ kind: 'rebalance' });
+    expect(w.begun[0]!.input.handoff).toMatch(
+      /“MAX-A” is on course to reach its weekly limit around .*Your conversation continues/
+    );
+    expect(w.audits.map((row) => row.action)).toContain('plan-fallback-rebalance-move');
+    expect(w.posts).toEqual([
+      expect.stringMatching(
+        /^The plan “MAX-A” is on course to reach its weekly limit around 2026-11-28 18:21 UTC, about 27 hours before it resets .*\(3 on it, about 0\.9 points an hour, 70 % used\)\. The office moves 2 of them/
+      ),
+    ]);
+    expect(told).toEqual(w.posts);
+    const view = (await fallback.planView()).find((row) => row.id === 'max-a');
+    expect(view).toMatchObject({
+      forecast: { weekly: { projected: 124 }, short: { window: 'weekly' } },
+      spread: { need: 2, moved: 1 },
+    });
+    finish(w);
+    await look(w, fallback);
+    expect(fallback.placement('cleo')).toMatchObject({
+      cause: 'rebalance',
+      movedFrom: 'max-a',
+      originalAccountId: 'max-a',
+    });
+    expect(w.posts.at(-1)).toMatch(/^The office moved Cleo from “MAX-A” to “MAX-B” ahead of its limit/);
+    expect(w.begun.map((row) => row.input.employeeId)).toEqual(['cleo', 'burt']);
+    finish(w);
+    // Enough have left: the coordinator stays, and the rate is let settle.
+    await look(w, fallback);
+    await look(w, fallback, 30);
+    expect(w.begun).toHaveLength(2);
+    expect(w.posts.filter((text) => /^The plan “MAX-A” is on course/.test(text))).toHaveLength(1);
+  });
+
+  it('never moves anyone ahead of a limit to another provider, and says that no plan has room', async () => {
+    const w = world(three(), [busy('max-a'), roomy('codex')]);
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(w.begun).toHaveLength(0);
+    expect(w.posts).toEqual([
+      expect.stringMatching(/No plan of the same provider has room .* once the limit is reached/),
+    ]);
+  });
+
+  it('passes over a target that would itself run out with them', async () => {
+    const w = world(three(), [busy('max-a'), roomy('max-b', { weekly: 60, weeklyPerHour: 0.5 })]);
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(w.begun).toHaveLength(0);
+  });
+
+  it('leaves alone an employee someone else moved onto the plan this week', async () => {
+    const w = world(three(), [busy('max-a'), roomy('max-b')]);
+    idleSince(w, { ada: 90, burt: 30, cleo: 60 });
+    w.records.set('owner-move', {
+      id: 'owner-move',
+      employeeId: 'cleo',
+      name: 'cleo',
+      oldSession: 's-old',
+      fromAccount: 'max-b',
+      toAccount: 'max-a',
+      phase: 'completed',
+      at: w.now - 24 * HOUR,
+    });
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(w.begun.map((row) => row.input.employeeId)).toEqual(['burt']);
+  });
+
+  it('moves nobody ahead of a limit while supervisorPlanRebalance is off', async () => {
+    const w = world(three(), [busy('max-a'), roomy('max-b')]);
+    const fallback = new PlanFallback({ ...ports(w), granted: (_owner, grant) => grant !== 'rebalance' });
+    await look(w, fallback);
+    expect(w.begun).toHaveLength(0);
+    expect(w.posts).toEqual([expect.stringMatching(/supervisorPlanRebalance is off/)]);
+  });
+
+  it('moves them back once the plans have settled and their own plan has room for them', async () => {
+    // All of max-a's rate moves with Burt: max-b, with 10 % used and the same 60 hours to go, keeps room for it.
+    const target = roomy('max-b', { weeklyResetAt: START + 60 * HOUR });
+    const w = world([employee('burt', 'max-a')], [busy('max-a'), target]);
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    finish(w);
+    await look(w, fallback);
+    expect(fallback.placement('burt')).toMatchObject({ cause: 'rebalance' });
+    // The week of max-a now lasts: still no move back until the six hours have passed.
+    w.plans = [busy('max-a', { weeklyPerHour: 0.1 }), target];
+    await look(w, fallback, 3 * 60);
+    expect(w.begun).toHaveLength(1);
+    expect(fallback.reports(undefined)[0]!.sentence).toMatch(/lets the plans settle until/);
+    await look(w, fallback, 3 * 60 + 1);
+    expect(w.begun.map((row) => row.input.toAccount)).toEqual(['max-b', 'max-a']);
+    expect(w.begun[1]!.input.handoff).toMatch(/^Your own plan “MAX-A” has room again/);
+  });
+
+  it('reads the Plans page’s rate for the week, the average one included', async () => {
+    const { fallbackPlanReading } = await import('../src/plan-fallback-office.js');
+    const row = {
+      id: 'max-a',
+      label: 'A',
+      provider: 'anthropic',
+      signedIn: true,
+      authState: 'signed-in',
+      usageSource: 'provider',
+      usageStale: false,
+      pace: { fiveHour: 10, fiveHourReset: START + HOUR, weekly: 40, weekReset: START + 50 * HOUR, burnPerHour: 0.7 },
+    } as unknown as Parameters<typeof fallbackPlanReading>[0];
+    expect(fallbackPlanReading(row)).toMatchObject({
+      weeklyPerHour: 0.7,
+      weeklyResetAt: START + 50 * HOUR,
+      fiveHourResetAt: START + HOUR,
+    });
+    const average = {
+      ...row,
+      pace: { ...row.pace, burnPerHour: null, burnBasis: 'average', projected: 90, hoursToReset: 50 },
+    };
+    expect(fallbackPlanReading(average as typeof row).weeklyPerHour).toBe(1);
+  });
+});
+
+describe('plan fallback: ahead of a limit, the target counts those already sent there', () => {
+  it('stops sending employees to a plan once those sent lately would bring it near its limit', async () => {
+    // 70 % at 0.9 an hour, 60 hours to go, four on it: three must leave, 0.225 points an hour each.
+    const from = reading('max-a', { fiveHour: 0, weekly: 70, weeklyPerHour: 0.9, weeklyResetAt: START + 60 * HOUR });
+    // 70 % used: one share takes it to about 84 %, two to about 97 %.
+    const to = reading('max-b', { fiveHour: 0, weekly: 70, weeklyPerHour: 0, weeklyResetAt: START + 60 * HOUR });
+    const w = world(
+      ['ada', 'burt', 'cleo', 'dora'].map((id) => employee(id, 'max-a')),
+      [from, to]
+    );
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(w.begun).toHaveLength(1);
+    finish(w);
+    await look(w, fallback);
+    await look(w, fallback, 5);
+    expect(w.begun).toHaveLength(1);
   });
 });

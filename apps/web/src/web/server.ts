@@ -3022,6 +3022,10 @@ export class WebServer extends EventEmitter {
                     this.chatroomService.noticeMember(room.id, member.sessionId, text);
                   }
           },
+          coordinates: (sessionId) =>
+            this.chatroomService
+              .rooms()
+              .some((room) => !room.archivedAt && room.members.some((m) => m.sessionId === sessionId && m.role === 'coordinator')),
           audit: (entry) => void appendAdminAudit(entry),
           load: () => planFallbackStore.load(),
           save: (state) => planFallbackStore.save(state),

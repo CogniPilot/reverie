@@ -47,6 +47,8 @@ export interface OfficePlanFallbackDeps {
   post(owner: string | undefined, text: string): void;
   /** The same line delivered to the agents who coordinate the owner's rooms. */
   tellCoordinators?(owner: string | undefined, text: string): void;
+  /** The session coordinates one of its owner's open rooms. */
+  coordinates?(sessionId: string): boolean;
   audit: PlanFallbackPorts['audit'];
   load(): PlanFallbackState;
   save(state: PlanFallbackState): Promise<void>;
@@ -67,16 +69,23 @@ export function planFallbackGranted(
 
 /**
  * The owner's standing grant for one kind of the office's own moves: `unusable`, the plan fallback above; `limit`,
- * that and `supervisorPlanLimitMove` (absent means on).
+ * that and `supervisorPlanLimitMove`; `rebalance`, that and `supervisorPlanRebalance`. All are on when absent.
  */
 export function planMoveGranted(
   settings: Pick<
     CompanySettings,
-    'supervisorEnabled' | 'supervisorAutoRepair' | 'supervisorPlanFallback' | 'supervisorPlanLimitMove'
+    | 'supervisorEnabled'
+    | 'supervisorAutoRepair'
+    | 'supervisorPlanFallback'
+    | 'supervisorPlanLimitMove'
+    | 'supervisorPlanRebalance'
   >,
   grant: PlanMoveGrant = 'unusable'
 ): boolean {
-  return planFallbackGranted(settings) && (grant !== 'limit' || settings.supervisorPlanLimitMove !== false);
+  if (!planFallbackGranted(settings)) return false;
+  if (grant === 'limit') return settings.supervisorPlanLimitMove !== false;
+  if (grant === 'rebalance') return settings.supervisorPlanRebalance !== false;
+  return true;
 }
 
 /**
@@ -99,11 +108,23 @@ export function fallbackPlanReading(row: PlanRow): FallbackPlanReading {
     weekly,
     fiveHourResetAt: fresh ? (row.pace.fiveHourReset ?? null) : null,
     weeklyResetAt: fresh ? row.pace.weekReset : null,
+    weeklyPerHour: fresh ? weeklyRate(row.pace) : null,
     // Every plan the office lists is a subscription login (subscription-profiles.ts); an API key or a local model
     // is never a plan. The target rule refuses one billed per use all the same.
     payPerUse: false,
     harness: !!accountReplacementForProvider(row.provider),
   };
+}
+
+/**
+ * The weekly points per hour the Plans page projects with: its recent burn rate, else the average since the week
+ * began (`planPace`), which it gives only as the projection, so the rate is read back from it. Null without either.
+ */
+function weeklyRate(pace: PlanRow['pace']): number | null {
+  if (pace.burnPerHour !== null) return pace.burnPerHour;
+  if (pace.burnBasis !== 'average' || pace.projected === null || pace.weekly === null || !pace.hoursToReset)
+    return null;
+  return Math.max(0, (pace.projected - pace.weekly) / pace.hoursToReset);
 }
 
 export function officePlanFallbackPorts(deps: OfficePlanFallbackDeps): PlanFallbackPorts {
@@ -127,6 +148,7 @@ export function officePlanFallbackPorts(deps: OfficePlanFallbackDeps): PlanFallb
         bindingMigration: !!employee.bindingMigration,
         docker: !!employee.dockerBinding,
         ...(profile ? { plan: { id: profile.id, label: profile.label, provider: profile.provider } } : {}),
+        ...(deps.coordinates?.(employee.sessionId) ? { coordinator: true } : {}),
       };
     });
   return {
