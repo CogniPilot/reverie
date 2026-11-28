@@ -1,0 +1,418 @@
+/**
+ * @fileoverview Keeps each employee's own goal loop on their open Board assignments, and tells an agent that starts from
+ * a new or shortened context to reread the rules room.
+ *
+ * `tick()` runs every GOAL_TICK_MS and looks at every employee who should be in the office:
+ *
+ * 1. Rules reminder (company setting `rulesReminder`, absent means on). The session counts every new or shortened
+ *    context its agent reports (`Session.contextReset`: a compaction, a new conversation, or a session start of a CLI
+ *    without office hooks). After one, the office types one line, at the agent's next idle moment, telling it to reread
+ *    the room named `rules` with the agents' own read command. Nothing is sent when there is no such room or it is
+ *    empty. Several new contexts before the line is typed get one line, and at most one line per employee is typed per
+ *    RULES_REMINDER_MIN_INTERVAL_MS, so a compaction loop cannot flood the agent.
+ * 2. Assignment goal (company setting `assignmentGoals`, absent means on; CLIs with `capabilities.nativeGoal`, today
+ *    Claude Code). One goal line names every open (`todo`, `doing`) Board item the employee owns. The office types
+ *    `/goal <line>` when no goal is set, replaces its own goal when the line changed, and types `/goal clear` when
+ *    nothing is open any more. A goal the office did not set is left alone while it stands (assignment-goal-policy.ts).
+ *    When both are due, the rules line goes first; the goal waits for the next idle moment, since each starts a turn.
+ *
+ * Everything is typed through the model service's one safe path (`typeIntoIdlePane`): only while the agent runs and
+ * takes input, is not mid-turn, shows no start-up screen, dialog or menu, and its composer reads empty. Otherwise the
+ * step waits for the next tick; a turn is never interrupted. A goal that never shows on screen is typed at most
+ * GOAL_MAX_TRIES times, then tried again after GOAL_RETRY_BACKOFF_MS. Every reminder and every goal set, replaced,
+ * cleared, ended or superseded is written to the office audit trail.
+ *
+ * The canonical Goals of the company (`/api/goals`) are not created here: creating one needs an authenticated owner or
+ * employee principal, and the office has none of its own (docs/team-goal-management.md).
+ *
+ * Tests: `test/assignment-goal-service.test.ts`.
+ *
+ * @module assignment-goal-service
+ */
+import {
+  assignmentGoalText,
+  openAssignments,
+  planAssignmentGoal,
+  readGoalIndicator,
+  rulesReminderLine,
+  rulesRoom,
+  type AssignmentGoal,
+  type AssignmentGoalRecord,
+  type ContextResetCause,
+} from './assignment-goal-policy.js';
+import type { AssignmentGoalStore } from './assignment-goal-store.js';
+import type { Issue } from './board-types.js';
+import type { ChatRoom } from './chatroom-store.js';
+import type { CompanySettings } from './company-types.js';
+import { typeIntoIdlePane, type ModelEmployee, type TypingSession } from './employee-model-service.js';
+import type { SessionContextReset } from './session.js';
+
+/** How often every employee is looked at. */
+export const GOAL_TICK_MS = 20_000;
+/** The first look after boot waits for startup and restore. */
+export const GOAL_FIRST_TICK_MS = 60_000;
+/** How long a typed `/goal` is watched for on screen. */
+export const GOAL_CONFIRM_MS = 20_000;
+/** Typings of one goal that never showed on screen, before the office waits GOAL_RETRY_BACKOFF_MS. */
+export const GOAL_MAX_TRIES = 3;
+export const GOAL_RETRY_BACKOFF_MS = 6 * 60 * 60_000;
+/** The least time between two goals the office sets for one employee: each starts a turn. */
+export const GOAL_MIN_INTERVAL_MS = 5 * 60_000;
+/** The least time between two rules reminders to one employee. */
+export const RULES_REMINDER_MIN_INTERVAL_MS = 30 * 60_000;
+
+/** The session calls the service needs; `Session` satisfies it. */
+export interface GoalSession extends TypingSession {
+  readonly id: string;
+  readonly mode: string;
+  readonly contextReset: SessionContextReset;
+  readScreenAsync(): Promise<string | null>;
+}
+
+export interface AssignmentGoalAuditEntry {
+  readonly admin: 'office assignment goals';
+  readonly action: string;
+  readonly target: string;
+  readonly detail: Record<string, unknown>;
+}
+
+export interface AssignmentGoalDeps {
+  store: Pick<AssignmentGoalStore, 'get' | 'set'>;
+  employees(): readonly ModelEmployee[];
+  session(sessionId: string): GoalSession | undefined;
+  /** The Board's issues, as committed. */
+  issues(): readonly Issue[];
+  rooms(): readonly ChatRoom[];
+  settings(owner: string | undefined): Pick<CompanySettings, 'assignmentGoals' | 'rulesReminder'>;
+  /** Does this CLI have a goal loop the office can set (registry `capabilities.nativeGoal`)? */
+  takesGoal(mode: string): boolean;
+  /** May the office type a line into this CLI's pane (it has a composer, and does not read chat by polling)? */
+  takesTypedLine(mode: string): boolean;
+  /** The CLI's composer glyph (`capabilities.workDetect.promptGlyph`). */
+  glyph(mode: string): string;
+  /** Append to the office audit trail; may reject, never throws synchronously. */
+  audit(entry: AssignmentGoalAuditEntry): Promise<void> | void;
+  now?(): number;
+  sleep?(ms: number): Promise<void>;
+  log?(line: string): void;
+}
+
+/** What GET /api/company shows on an employee. */
+export interface AssignmentGoalView {
+  /** The goal line the office set or last set, and the Board items it names. */
+  text?: string;
+  items?: readonly string[];
+  state: AssignmentGoalRecord['state'] | 'none';
+  at?: number;
+  /** What the office is waiting for, in plain words, when a step is due but not taken yet. */
+  waiting?: string;
+}
+
+interface Attempt {
+  command: string;
+  tries: number;
+  failedAt?: number;
+}
+
+export class AssignmentGoalService {
+  /** Per employee: the session and its context-reset count already accounted for. */
+  private readonly seen = new Map<string, { sessionId: string; count: number }>();
+  /** Per employee: a new context whose reminder is still to be typed. */
+  private readonly pendingReminder = new Map<string, { cause: ContextResetCause; at: number }>();
+  private readonly lastReminderAt = new Map<string, number>();
+  /** Per employee: when its agent last started a new conversation, which removes any goal. */
+  private readonly newConversationAt = new Map<string, number>();
+  private readonly lastGoalAt = new Map<string, number>();
+  private readonly attempts = new Map<string, Attempt>();
+  private readonly waits = new Map<string, string>();
+  private readonly busy = new Set<string>();
+  private ticking = false;
+  private firstTick: ReturnType<typeof setTimeout> | undefined;
+  private interval: ReturnType<typeof setInterval> | undefined;
+
+  constructor(private readonly deps: AssignmentGoalDeps) {}
+
+  start(): void {
+    if (this.interval || this.firstTick) return;
+    this.firstTick = setTimeout(() => {
+      this.firstTick = undefined;
+      void this.tick();
+      this.interval = setInterval(() => void this.tick(), GOAL_TICK_MS);
+      this.interval.unref?.();
+    }, GOAL_FIRST_TICK_MS);
+    this.firstTick.unref?.();
+  }
+
+  stop(): void {
+    if (this.firstTick) clearTimeout(this.firstTick);
+    if (this.interval) clearInterval(this.interval);
+    this.firstTick = undefined;
+    this.interval = undefined;
+  }
+
+  private now(): number {
+    return (this.deps.now ?? Date.now)();
+  }
+
+  private log(line: string): void {
+    (this.deps.log ?? console.log)(`[goals] ${line}`);
+  }
+
+  private audit(employee: ModelEmployee, action: string, detail: Record<string, unknown>): void {
+    try {
+      void Promise.resolve(
+        this.deps.audit({
+          admin: 'office assignment goals',
+          action,
+          target: employee.id,
+          detail: { name: employee.name, ...detail },
+        })
+      ).catch(() => undefined);
+    } catch {
+      /* the log line is the record */
+    }
+  }
+
+  /** What the office set as this employee's goal, and what it waits for. Read-only. */
+  status(employeeId: string): AssignmentGoalView {
+    const record = this.deps.store.get(employeeId);
+    const waiting = this.waits.get(employeeId);
+    if (!record) return { state: 'none', ...(waiting ? { waiting } : {}) };
+    return {
+      text: record.text,
+      items: record.items,
+      state: record.state,
+      at: record.at,
+      ...(waiting ? { waiting } : {}),
+    };
+  }
+
+  /** One look at every employee; overlapping ticks are skipped. */
+  async tick(): Promise<void> {
+    if (this.ticking) return;
+    this.ticking = true;
+    try {
+      const employees = this.deps.employees().filter((e) => !e.onVacation && e.desiredRunning !== false);
+      await Promise.all(
+        employees.map((employee) =>
+          this.reconcile(employee).catch((error) => this.log(`${employee.name}: ${message(error)}`))
+        )
+      );
+    } finally {
+      this.ticking = false;
+    }
+  }
+
+  /** One step for one employee: the rules reminder if one is due, else the goal. Single-flight per employee. */
+  async reconcile(employee: ModelEmployee, waitMs = GOAL_CONFIRM_MS): Promise<void> {
+    if (this.busy.has(employee.id)) return;
+    const session = this.deps.session(employee.sessionId);
+    if (!session) return;
+    this.busy.add(employee.id);
+    try {
+      this.noteContextResets(employee, session);
+      const settings = this.deps.settings(employee.owner);
+      if (await this.remindRules(employee, session, settings.rulesReminder !== false)) return;
+      if (settings.assignmentGoals !== false && this.deps.takesGoal(session.mode))
+        await this.applyGoal(employee, session, waitMs);
+    } finally {
+      this.busy.delete(employee.id);
+    }
+  }
+
+  /** Take up the new contexts the session counted since the last look. A new session object counts from zero. */
+  private noteContextResets(employee: ModelEmployee, session: GoalSession): void {
+    const reset = session.contextReset;
+    const seen = this.seen.get(employee.id);
+    const before = seen && seen.sessionId === session.id && seen.count <= reset.count ? seen.count : 0;
+    this.seen.set(employee.id, { sessionId: session.id, count: reset.count });
+    if (reset.count <= before || reset.cause === 'none') return;
+    this.pendingReminder.set(employee.id, { cause: reset.cause, at: reset.at });
+    if (reset.conversationAt > (this.newConversationAt.get(employee.id) ?? 0))
+      this.newConversationAt.set(employee.id, reset.conversationAt);
+  }
+
+  // ─── Rules reminder ──────────────────────────────────────────────────────────
+
+  /** True when this look was spent on the reminder: it was typed, or it is due and the pane does not allow it yet. */
+  private async remindRules(employee: ModelEmployee, session: GoalSession, enabled: boolean): Promise<boolean> {
+    const pending = this.pendingReminder.get(employee.id);
+    if (!pending) return false;
+    const room =
+      enabled && this.deps.takesTypedLine(session.mode) ? rulesRoom(this.deps.rooms(), employee.owner) : undefined;
+    if (!room) {
+      this.pendingReminder.delete(employee.id);
+      return false;
+    }
+    const last = this.lastReminderAt.get(employee.id);
+    if (last !== undefined && this.now() - last < RULES_REMINDER_MIN_INTERVAL_MS) return false;
+    const line = rulesReminderLine(pending.cause, room);
+    const refused = await typeIntoIdlePane(session, this.deps.glyph(session.mode), line);
+    if (refused) {
+      this.waits.set(employee.id, `the rules reminder waits: ${refused}`);
+      return true;
+    }
+    this.waits.delete(employee.id);
+    this.pendingReminder.delete(employee.id);
+    this.lastReminderAt.set(employee.id, this.now());
+    this.log(`${employee.name}: told to reread the rules room after ${pending.cause}`);
+    this.audit(employee, 'rules_reminder_sent', { cause: pending.cause, contextAt: pending.at, roomId: room.id, line });
+    return true;
+  }
+
+  // ─── Assignment goal ─────────────────────────────────────────────────────────
+
+  private async applyGoal(employee: ModelEmployee, session: GoalSession, waitMs: number): Promise<void> {
+    if (session.pid === null || session.isWorking) return;
+    const indicator = readGoalIndicator(await session.readScreenAsync());
+    if (!indicator) return;
+    const record = this.deps.store.get(employee.id);
+    const desired = assignmentGoalText(openAssignments(this.deps.issues(), employee.id));
+    const plan = planAssignmentGoal({
+      desired,
+      record,
+      indicator,
+      now: this.now(),
+      newConversationAt: this.newConversationAt.get(employee.id) ?? 0,
+    });
+    if ((plan.kind === 'none' || plan.kind === 'leave') && plan.record && record)
+      await this.mark(employee, record, plan.record);
+    switch (plan.kind) {
+      case 'none':
+      case 'leave':
+        if (!this.pendingReminder.has(employee.id)) this.waits.delete(employee.id);
+        return;
+      case 'clear':
+        return this.clearGoal(employee, session, record!, waitMs);
+      case 'set':
+        return this.setGoal(employee, session, plan.goal, record, plan.replaces, waitMs);
+    }
+  }
+
+  /** Record a change the screen showed: the office's goal confirmed, ended by itself, or replaced by someone else. */
+  private async mark(employee: ModelEmployee, record: AssignmentGoalRecord, state: AssignmentGoalRecord['state']) {
+    await this.deps.store.set(employee.id, { ...record, state });
+    const action = state === 'set' ? 'assignment_goal_set' : `assignment_goal_${state}`;
+    this.log(`${employee.name}: goal ${state}: ${record.text}`);
+    this.audit(employee, action, { text: record.text, items: record.items });
+  }
+
+  /** May this command be typed now? Not while a goal was set a moment ago, nor while a failed one waits its backoff. */
+  private mayType(employee: ModelEmployee, command: string, rateLimited: boolean): boolean {
+    const last = this.lastGoalAt.get(employee.id);
+    if (rateLimited && last !== undefined && this.now() - last < GOAL_MIN_INTERVAL_MS) {
+      this.waits.set(employee.id, 'the last goal was set less than five minutes ago');
+      return false;
+    }
+    const attempt = this.attempts.get(employee.id);
+    if (attempt?.command !== command || attempt.failedAt === undefined) return true;
+    if (this.now() - attempt.failedAt < GOAL_RETRY_BACKOFF_MS) return false;
+    this.attempts.delete(employee.id);
+    return true;
+  }
+
+  private async setGoal(
+    employee: ModelEmployee,
+    session: GoalSession,
+    goal: AssignmentGoal,
+    previous: AssignmentGoalRecord | undefined,
+    replaces: boolean,
+    waitMs: number
+  ): Promise<void> {
+    const command = `/goal ${goal.text}`;
+    if (!this.mayType(employee, command, true)) return;
+    // Recorded before anything is typed, so an office restart in between still knows the goal is the office's.
+    const record: AssignmentGoalRecord = { text: goal.text, items: goal.items, state: 'typed', at: this.now() };
+    await this.deps.store.set(employee.id, record);
+    if (!(await this.type(employee, session, command))) {
+      if (previous) await this.deps.store.set(employee.id, previous);
+      return;
+    }
+    this.lastGoalAt.set(employee.id, this.now());
+    // A replacement shows as the indicator with a fresh elapsed time, or as the turn a new goal starts at once.
+    const started = this.now();
+    let turnStarted = false;
+    const shown = await this.watch(session, waitMs, (screen) => {
+      turnStarted ||= session.isWorking;
+      const indicator = readGoalIndicator(screen);
+      const fresh = (indicator?.state === 'set' && indicator.maxAgeMs) || 0;
+      return indicator?.state === 'set' && (!replaces || turnStarted || fresh <= this.now() - started + 60_000);
+    });
+    if (shown) {
+      await this.deps.store.set(employee.id, { ...record, state: 'set' });
+      this.attempts.delete(employee.id);
+      this.log(`${employee.name}: goal ${replaces ? 'replaced' : 'set'}: ${goal.text}`);
+      this.audit(employee, replaces ? 'assignment_goal_replaced' : 'assignment_goal_set', {
+        text: goal.text,
+        items: goal.items,
+        total: goal.total,
+        ...(previous ? { previous: previous.text } : {}),
+      });
+      return;
+    }
+    this.unconfirmed(employee, command);
+  }
+
+  private async clearGoal(
+    employee: ModelEmployee,
+    session: GoalSession,
+    record: AssignmentGoalRecord,
+    waitMs: number
+  ): Promise<void> {
+    const command = '/goal clear';
+    if (!this.mayType(employee, command, false) || !(await this.type(employee, session, command))) return;
+    const shown = await this.watch(
+      session,
+      waitMs,
+      (screen) => readGoalIndicator(screen)?.state === 'none' || /\b(?:Goal cleared:|No goal set)/.test(screen ?? '')
+    );
+    if (!shown) return this.unconfirmed(employee, command);
+    await this.deps.store.set(employee.id, { ...record, state: 'cleared', at: this.now() });
+    this.attempts.delete(employee.id);
+    this.log(`${employee.name}: goal cleared, no open assignments: ${record.text}`);
+    this.audit(employee, 'assignment_goal_cleared', { text: record.text, items: record.items });
+  }
+
+  private async type(employee: ModelEmployee, session: GoalSession, command: string): Promise<boolean> {
+    const refused = await typeIntoIdlePane(session, this.deps.glyph(session.mode), command);
+    if (refused) {
+      this.waits.set(employee.id, `the goal waits: ${refused}`);
+      return false;
+    }
+    this.waits.delete(employee.id);
+    return true;
+  }
+
+  /** Read the screen until `done` holds or the time is up. */
+  private async watch(
+    session: GoalSession,
+    waitMs: number,
+    done: (screen: string | null) => boolean
+  ): Promise<boolean> {
+    const sleep = this.deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+    const deadline = this.now() + waitMs;
+    for (;;) {
+      if (done(await session.readScreenAsync())) return true;
+      if (this.now() >= deadline) return false;
+      await sleep(1000);
+    }
+  }
+
+  /** A typed command did not show on screen: try again at a later idle moment, a few times, then after a long wait. */
+  private unconfirmed(employee: ModelEmployee, command: string): void {
+    const previous = this.attempts.get(employee.id);
+    const attempt: Attempt = { command, tries: previous?.command === command ? previous.tries + 1 : 1 };
+    if (attempt.tries >= GOAL_MAX_TRIES) {
+      attempt.failedAt = this.now();
+      this.waits.set(
+        employee.id,
+        `${command.slice(0, 40)}… did not show on screen after ${attempt.tries} tries; tried again in six hours`
+      );
+      this.audit(employee, 'assignment_goal_unconfirmed', { command, tries: attempt.tries });
+    }
+    this.attempts.set(employee.id, attempt);
+    this.log(`${employee.name}: ${command.slice(0, 60)} did not show on screen (try ${attempt.tries})`);
+  }
+}
+
+const message = (error: unknown) => (error instanceof Error ? error.message : String(error));

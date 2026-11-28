@@ -33,3 +33,12 @@ are separate. This feature neither resumes those loops nor sends terminal input,
 wakes employees or changes their office attendance. Canonical Goals use HOLD,
 not PAUSED. Deployment and an authenticated installed acceptance check remain
 separate from source tests.
+
+The office does set provider-native goals itself, from the Board and not from
+canonical Goals: each employee's own goal loop (Claude Code's `/goal`) follows
+their open Board assignments, and a goal set by hand is left alone (company
+setting `assignmentGoals`; see "Assignment goals and the rules reminder" in
+[owner operations](owner-operations.md)). It creates no canonical Goal, even
+where the broker is configured: creating one needs an authenticated owner or
+employee principal, and the office has none of its own. Giving it one would be
+a new service grant purpose for the owner to issue, which this does not add.

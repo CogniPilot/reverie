@@ -357,3 +357,50 @@ describe('hook-event-routes', () => {
     });
   });
 });
+
+// Payloads shaped as Claude Code's own hook stdin (code.claude.com/docs/en/hooks), as the curl hook forwards them.
+describe('hook-event-routes: a new or shortened context', () => {
+  let harness: LocalHarness;
+  beforeEach(async () => {
+    harness = await createEnvelopeHarness(registerHookEventRoutes);
+    harness.ctx._session.mode = 'claude';
+  });
+  afterEach(async () => {
+    await harness.app.close();
+  });
+  const post = (event: string, data: Record<string, unknown>) =>
+    harness.app.inject({ method: 'POST', url: '/api/hook-event', payload: { event, sessionId: harness.ctx._sessionId, data } });
+  const base = (conversation: string) => ({
+    session_id: conversation,
+    transcript_path: `/home/agent/.claude/projects/-cases-x/${conversation}.jsonl`,
+    cwd: '/cases/x',
+  });
+  const resets = () => harness.ctx._session.contextReset;
+
+  it('counts a finished compaction (SessionStart source compact), not its start', async () => {
+    await post('compact_started', { ...base('conv-1'), hook_event_name: 'PreCompact', trigger: 'auto', custom_instructions: '' });
+    const afterFirstSight = resets().count; // the first report of a conversation is a new conversation
+    await post('compact_started', { ...base('conv-1'), hook_event_name: 'PreCompact', trigger: 'manual', custom_instructions: '' });
+    expect(resets().count).toBe(afterFirstSight);
+    await post('compact_finished', { ...base('conv-1'), hook_event_name: 'SessionStart', source: 'compact' });
+    expect(resets()).toMatchObject({ count: afterFirstSight + 1, cause: 'compaction' });
+  });
+
+  it('counts a conversation the CLI reports that is not the one it was on, once', async () => {
+    const prompt = (conversation: string) =>
+      post('prompt_submitted', { ...base(conversation), hook_event_name: 'UserPromptSubmit', prompt: 'hello' });
+    await prompt('conv-1');
+    expect(resets()).toMatchObject({ count: 1, cause: 'new-conversation' });
+    await prompt('conv-1');
+    await post('stop', { ...base('conv-1'), hook_event_name: 'Stop', stop_hook_active: false });
+    expect(resets().count).toBe(1);
+    await prompt('conv-2'); // /clear
+    expect(resets()).toMatchObject({ count: 2, cause: 'new-conversation' });
+  });
+
+  it('does not count a hook from a CLI without office hooks', async () => {
+    harness.ctx._session.mode = 'shell';
+    await post('compact_finished', { ...base('conv-1'), hook_event_name: 'SessionStart', source: 'compact' });
+    expect(resets().cause).not.toBe('compaction');
+  });
+});

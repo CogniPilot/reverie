@@ -292,6 +292,15 @@ export function isExternalCliMode(mode: SessionMode): boolean {
  * reports a Claude model it did not run on, and `POST /api/sessions` refuses a `model` for
  * any CLI where it does not.
  */
+/** The newest new or shortened context of a session's agent (`Session.contextReset`). */
+export interface SessionContextReset {
+  readonly count: number;
+  readonly at: number;
+  readonly cause: 'none' | 'compaction' | 'new-conversation' | 'session-start';
+  /** When the newest new conversation or session start was (never a compaction), 0 when none. */
+  readonly conversationAt: number;
+}
+
 export function cliTakesSessionModel(mode: SessionMode): boolean {
   return getCli(mode)?.capabilities.model.source === 'claude-settings-file';
 }
@@ -3023,6 +3032,26 @@ export class Session extends EventEmitter {
   }
 
   static readonly COMPACTING_MAX_MS = 15 * 60_000;
+
+  /**
+   * How often the agent's context was replaced or shortened while this office process watched: a compaction its harness
+   * reported finished, a conversation it reported that is not the one it was on (a fresh launch, `/clear`, a switch to
+   * another conversation), or a session start its harness reported by reading its memory brief (a CLI without office
+   * hooks). Kept in memory only: a count that starts at zero after an office restart reminds nobody of anything.
+   * Read by the assignment goal service (assignment-goal-service.ts), which tells the agent to reread the rules room.
+   */
+  private _contextReset: SessionContextReset = { count: 0, at: 0, cause: 'none', conversationAt: 0 };
+
+  get contextReset(): SessionContextReset {
+    return this._contextReset;
+  }
+
+  /** Record that the agent now works from a new or shortened context. */
+  noteContextReset(cause: Exclude<SessionContextReset['cause'], 'none'>): void {
+    const at = Date.now();
+    const conversationAt = cause === 'compaction' ? this._contextReset.conversationAt : at;
+    this._contextReset = { count: this._contextReset.count + 1, at, cause, conversationAt };
+  }
 
   /** Record a compaction start (true) or end (false); returns whether the visible state changed. */
   noteCompaction(active: boolean): boolean {

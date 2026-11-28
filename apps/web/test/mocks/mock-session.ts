@@ -409,6 +409,12 @@ export class MockSession extends EventEmitter {
     this.compactingSince = next;
     return changed;
   }
+  /** Mirrors Session: each new or shortened context its harness reported. */
+  contextReset: { count: number; at: number; cause: string; conversationAt: number } = { count: 0, at: 0, cause: 'none', conversationAt: 0 };
+  noteContextReset(cause: string): void {
+    const at = Date.now();
+    this.contextReset = { count: this.contextReset.count + 1, at, cause, conversationAt: cause === 'compaction' ? this.contextReset.conversationAt : at };
+  }
   setAutoResume = vi.fn((enabled: boolean) => {
     this.autoResumeEnabled = enabled;
     if (!enabled) this.autoResumeAt = null;

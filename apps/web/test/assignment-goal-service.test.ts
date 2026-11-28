@@ -1,0 +1,321 @@
+/**
+ * The assignment goal service against a scripted Claude Code session: when it types `/goal`, when it waits, which goals
+ * it leaves alone, and the rules-room reminder after a new context. Frames: test/fixtures/claude-model-frames.ts and
+ * test/fixtures/assignment-goal-fixtures.ts.
+ */
+import { describe, expect, it } from 'vitest';
+import {
+  AssignmentGoalService,
+  GOAL_MIN_INTERVAL_MS,
+  GOAL_RETRY_BACKOFF_MS,
+  RULES_REMINDER_MIN_INTERVAL_MS,
+  type AssignmentGoalAuditEntry,
+  type GoalSession,
+} from '../src/assignment-goal-service.js';
+import { AssignmentGoalStore } from '../src/assignment-goal-store.js';
+import type { Issue } from '../src/board-types.js';
+import type { ChatRoom } from '../src/chatroom-store.js';
+import type { ModelEmployee } from '../src/employee-model-service.js';
+import type { SessionContextReset } from '../src/session.js';
+import { HOUR, NO_GOAL, goalCleared, issue, room, withGoal } from './fixtures/assignment-goal-fixtures.js';
+import { DRAFT, IDLE, MENU, NOW, WORKING } from './fixtures/claude-model-frames.js';
+
+class FakeSession implements GoalSession {
+  readonly id = 'session-1';
+  mode = 'claude';
+  pid: number | null = 42;
+  isWorking = false;
+  providerInputHeld = false;
+  terminalInputHeld = false;
+  contextReset: SessionContextReset = { count: 0, at: 0, cause: 'none', conversationAt: 0 };
+  screen: string = NO_GOAL;
+  writes: Array<{ data: string; options?: { requireIdle?: boolean; requireEmptyComposer?: boolean } }> = [];
+  /** Does this CLI know `/goal`? An older one shows nothing for it. */
+  knowsGoal = true;
+  readScreen() {
+    return this.screen;
+  }
+  async readScreenAsync() {
+    return this.screen;
+  }
+  startupScreen() {
+    return null;
+  }
+  async writeViaMux(data: string, options?: { requireIdle?: boolean; requireEmptyComposer?: boolean }) {
+    this.writes.push({ data, ...(options ? { options } : {}) });
+    const goal = /^\/goal (.+)\r$/.exec(data)?.[1];
+    if (goal === 'clear') this.screen = goalCleared('Each of your open');
+    else if (goal && this.knowsGoal) this.screen = withGoal('0s');
+    return true;
+  }
+  reset(cause: SessionContextReset['cause'], at: number) {
+    const conversationAt = cause === 'compaction' ? this.contextReset.conversationAt : at;
+    this.contextReset = { count: this.contextReset.count + 1, at, cause, conversationAt };
+  }
+}
+
+function harness(
+  options: { settings?: { assignmentGoals?: boolean; rulesReminder?: boolean }; rooms?: ChatRoom[] } = {}
+) {
+  let now = NOW;
+  const session = new FakeSession();
+  const store = new AssignmentGoalStore(undefined);
+  const audits: AssignmentGoalAuditEntry[] = [];
+  const issues: Issue[] = [issue('i-1', { status: 'doing' })];
+  const employee: ModelEmployee = {
+    id: 'ada',
+    name: 'Ada',
+    sessionId: session.id,
+    onVacation: false,
+    desiredRunning: true,
+  };
+  const rooms = options.rooms ?? [room()];
+  const service = new AssignmentGoalService({
+    store,
+    employees: () => [employee],
+    session: (id) => (id === session.id ? session : undefined),
+    issues: () => issues,
+    rooms: () => rooms,
+    settings: () => options.settings ?? {},
+    takesGoal: (mode) => mode === 'claude',
+    takesTypedLine: () => true,
+    glyph: () => '❯',
+    audit: (entry) => {
+      audits.push(entry);
+    },
+    now: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    log: () => undefined,
+  });
+  return { service, session, store, audits, issues, employee, advance: (ms: number) => (now += ms) };
+}
+
+const typed = (session: FakeSession) => session.writes.map((write) => write.data);
+const GOAL_1 =
+  '/goal Each of your open Reverie Board assignments is finished and moved to done (reverie board issue move <id> done): ' +
+  'i-1 "Task i-1" (doing).\r';
+
+describe('setting the goal of an employee with open assignments', () => {
+  it('types /goal into an idle empty composer through the gated write, records it and audits it', async () => {
+    const h = harness();
+    await h.service.tick();
+    expect(h.session.writes).toEqual([{ data: GOAL_1, options: { requireIdle: true, requireEmptyComposer: true } }]);
+    expect(h.service.status('ada')).toMatchObject({ state: 'set', items: ['i-1'], text: GOAL_1.slice(6, -1) });
+    expect(h.audits).toEqual([
+      expect.objectContaining({ admin: 'office assignment goals', action: 'assignment_goal_set', target: 'ada' }),
+    ]);
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1]);
+  });
+
+  for (const [name, setup, reason] of [
+    ['mid-turn', (s: FakeSession) => ((s.isWorking = true), (s.screen = WORKING)), 'the goal waits'],
+    ['with a draft in the composer', (s: FakeSession) => (s.screen = DRAFT), 'something is typed in its composer'],
+    ['with a menu open', (s: FakeSession) => (s.screen = MENU), 'a usage-limit menu is showing'],
+    ['while its input is held', (s: FakeSession) => (s.providerInputHeld = true), 'its terminal input is held'],
+  ] as const) {
+    it(`waits, without typing, while the pane is ${name}, and types at the next idle moment`, async () => {
+      const h = harness();
+      setup(h.session);
+      await h.service.tick();
+      expect(h.session.writes).toEqual([]);
+      if (!h.session.isWorking) expect(h.service.status('ada').waiting).toContain(reason);
+      Object.assign(h.session, { isWorking: false, providerInputHeld: false, screen: NO_GOAL });
+      await h.service.tick();
+      expect(typed(h.session)).toEqual([GOAL_1]);
+    });
+  }
+
+  it('leaves a goal it did not set alone while it stands, and sets its own once that one is gone', async () => {
+    const h = harness();
+    h.session.screen = IDLE; // ◎ /goal active (3h), set by hand
+    await h.service.tick();
+    h.issues.push(issue('i-2'));
+    await h.service.tick();
+    expect(h.session.writes).toEqual([]);
+    h.session.screen = NO_GOAL; // met, or cleared by the owner
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([expect.stringContaining('i-1 "Task i-1" (doing); i-2 "Task i-2"')]);
+  });
+
+  it('gives its goal up when someone sets another over it, and never clears that one', async () => {
+    const h = harness();
+    await h.service.tick();
+    h.advance(3 * HOUR);
+    h.session.screen = withGoal('10m'); // newer than the office's three-hour-old goal
+    h.issues[0] = { ...h.issues[0], status: 'done' };
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1]);
+    expect(h.service.status('ada').state).toBe('superseded');
+    expect(h.audits.map((a) => a.action)).toEqual(['assignment_goal_set', 'assignment_goal_superseded']);
+  });
+
+  it('replaces its own goal when the set of open items changed, not sooner than five minutes after the last', async () => {
+    const h = harness();
+    await h.service.tick();
+    h.issues.push(issue('i-2', { end: NOW + HOUR }));
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1]);
+    expect(h.service.status('ada').waiting).toContain('less than five minutes');
+    h.advance(GOAL_MIN_INTERVAL_MS);
+    h.session.screen = withGoal('5m');
+    await h.service.tick();
+    expect(typed(h.session)[1]).toContain('i-1 "Task i-1" (doing); i-2 "Task i-2".');
+    expect(h.service.status('ada')).toMatchObject({ state: 'set', items: ['i-1', 'i-2'] });
+    expect(h.audits.at(-1)).toMatchObject({
+      action: 'assignment_goal_replaced',
+      detail: { previous: GOAL_1.slice(6, -1) },
+    });
+    // Unchanged: nothing more is typed.
+    h.advance(GOAL_MIN_INTERVAL_MS);
+    await h.service.tick();
+    expect(h.session.writes).toHaveLength(2);
+  });
+
+  it('clears its own goal when nothing is open any more, and sets one again when something is', async () => {
+    const h = harness();
+    await h.service.tick();
+    h.issues[0] = { ...h.issues[0], status: 'done' };
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1, '/goal clear\r']);
+    expect(h.service.status('ada').state).toBe('cleared');
+    expect(h.audits.at(-1)).toMatchObject({ action: 'assignment_goal_cleared' });
+    h.issues.push(issue('i-3'));
+    h.advance(GOAL_MIN_INTERVAL_MS);
+    h.session.screen = NO_GOAL;
+    await h.service.tick();
+    expect(typed(h.session)[2]).toContain('i-3 "Task i-3"');
+  });
+
+  it('does not type the same goal again after it ended by itself, until a new conversation removed it', async () => {
+    const h = harness({ rooms: [] });
+    await h.service.tick();
+    h.advance(HOUR);
+    h.session.screen = NO_GOAL; // the goal loop decided it was met
+    await h.service.tick();
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1]);
+    expect(h.service.status('ada').state).toBe('ended');
+    h.session.reset('new-conversation', NOW + 2 * HOUR); // /clear, which also removes any goal
+    h.advance(HOUR);
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1, GOAL_1]);
+  });
+
+  it('still sees the new conversation when a compaction followed it before the next look', async () => {
+    const h = harness({ rooms: [] });
+    await h.service.tick();
+    h.advance(HOUR);
+    h.session.screen = NO_GOAL;
+    await h.service.tick();
+    h.session.reset('new-conversation', NOW + 2 * HOUR);
+    h.session.reset('compaction', NOW + 2 * HOUR + 1);
+    h.advance(HOUR);
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1, GOAL_1]);
+  });
+
+  it('types a goal that never shows at most three times, then again after six hours', async () => {
+    const h = harness();
+    h.session.knowsGoal = false;
+    for (let n = 0; n < 5; n++) {
+      await h.service.tick();
+      h.advance(GOAL_MIN_INTERVAL_MS);
+    }
+    expect(h.session.writes).toHaveLength(3);
+    expect(h.service.status('ada').waiting).toContain('tried again in six hours');
+    expect(h.audits.map((a) => a.action)).toEqual(['assignment_goal_unconfirmed']);
+    h.advance(GOAL_RETRY_BACKOFF_MS);
+    await h.service.tick();
+    expect(h.session.writes).toHaveLength(4);
+  });
+
+  it('types nothing when the owner switched it off, or for a CLI without a goal loop', async () => {
+    const off = harness({ settings: { assignmentGoals: false } });
+    await off.service.tick();
+    expect(off.session.writes).toEqual([]);
+    const codex = harness();
+    codex.session.mode = 'codex';
+    await codex.service.tick();
+    expect(codex.session.writes).toEqual([]);
+  });
+});
+
+describe('the rules reminder after a new context', () => {
+  const REMINDER =
+    'Reverie: your context was compacted. Reread the rules channel first with reverie agent chat read --room rules, then carry on.\r';
+
+  it('is typed once at the next idle moment, before the goal, which follows at the idle moment after', async () => {
+    const h = harness();
+    h.session.reset('compaction', NOW);
+    h.session.isWorking = true;
+    await h.service.tick();
+    expect(h.session.writes).toEqual([]);
+    h.session.isWorking = false;
+    await h.service.tick();
+    expect(h.session.writes).toEqual([{ data: REMINDER, options: { requireIdle: true, requireEmptyComposer: true } }]);
+    expect(h.audits[0]).toMatchObject({
+      action: 'rules_reminder_sent',
+      detail: { cause: 'compaction', roomId: 'room-rules' },
+    });
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([REMINDER, GOAL_1]);
+    await h.service.tick();
+    expect(h.session.writes).toHaveLength(2);
+  });
+
+  it('sends one line for many new contexts, and at most one per half hour', async () => {
+    const h = harness();
+    h.issues.length = 0;
+    h.session.reset('compaction', NOW);
+    h.session.reset('compaction', NOW);
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([REMINDER]);
+    h.advance(60_000);
+    h.session.reset('compaction', NOW + 60_000);
+    await h.service.tick();
+    expect(h.session.writes).toHaveLength(1);
+    h.advance(RULES_REMINDER_MIN_INTERVAL_MS);
+    await h.service.tick();
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([REMINDER, REMINDER]);
+  });
+
+  it('names a new conversation as a new context', async () => {
+    const h = harness();
+    h.issues.length = 0;
+    h.session.reset('new-conversation', NOW);
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([
+      'Reverie: you are starting from a new context. Reread the rules channel first with reverie agent chat read --room rules, then carry on.\r',
+    ]);
+  });
+
+  it('sends nothing without a rules room, with an empty one, or when the owner switched it off', async () => {
+    for (const h of [
+      harness({ rooms: [] }),
+      harness({ rooms: [room({ messages: [] })] }),
+      harness({ settings: { rulesReminder: false } }),
+    ]) {
+      h.issues.length = 0;
+      h.session.reset('compaction', NOW);
+      await h.service.tick();
+      await h.service.tick();
+      expect(h.session.writes).toEqual([]);
+    }
+  });
+
+  it('counts a new session object from zero', async () => {
+    const h = harness();
+    h.issues.length = 0;
+    h.session.reset('compaction', NOW);
+    h.session.reset('compaction', NOW);
+    await h.service.tick();
+    h.advance(RULES_REMINDER_MIN_INTERVAL_MS);
+    h.session.contextReset = { count: 1, at: NOW + 1, cause: 'new-conversation', conversationAt: NOW + 1 }; // a relaunched session object
+    await h.service.tick();
+    expect(h.session.writes).toHaveLength(2);
+  });
+});

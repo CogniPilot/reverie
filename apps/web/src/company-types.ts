@@ -385,6 +385,18 @@ export const CompanySettingsSchema = z.object({
    * (employee-model-service.ts). Absent means DEFAULT_MODEL_LIMIT_FALLBACK; null turns the switch off.
    */
   modelLimitFallback: z.string().max(100).regex(SESSION_MODEL_ID_PATTERN).nullable().optional(),
+  /**
+   * The office sets each employee's own goal loop (Claude Code's `/goal`) to all of their open Board assignments, and
+   * replaces or clears it when that set changes; a goal set by hand is left alone (assignment-goal-service.ts).
+   * Absent means on.
+   */
+  assignmentGoals: z.boolean().optional(),
+  /**
+   * After an employee's agent starts from a new or shortened context (a fresh conversation, a compaction, `/clear`),
+   * the office tells it once, at its next idle moment, to reread the `rules` room (assignment-goal-service.ts).
+   * Absent means on.
+   */
+  rulesReminder: z.boolean().optional(),
 });
 /** The fallback model when the company has not chosen one (`modelLimitFallback` absent). */
 export const DEFAULT_MODEL_LIMIT_FALLBACK = 'claude-opus-5-5';

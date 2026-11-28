@@ -1693,6 +1693,79 @@ further such wake in a row. The room shows the seat waiting with the reason
 `provider_error`. A turn started any other way, such as a `/model`, a
 `/compact` or the owner's own input, ends the series at once.
 
+## Assignment goals and the rules reminder
+
+Agents work better with a goal set, so the office sets each employee's own goal
+loop to their Board assignments. Today that is Claude Code's `/goal` (the
+registry's `nativeGoal` capability). Codex has a `/goal` too, behind its
+`features.goals` flag; no Codex pane showing it has been captured, so the office
+sets none there yet. The company's canonical Goals (`/api/goals`) are separate
+and are not created by this: creating one needs an authenticated owner or
+employee, and the office has no principal of its own.
+
+The goal names every open Board item the employee owns (`todo` and `doing`), in
+progress first, then by due time (`end`), then oldest first, each as its id and
+a title cut to 80 characters, with line breaks, double quotes and anything that
+looks like a secret taken out. It is one line of at most 600 characters, worded
+as the condition Claude's loop checks: each item finished and moved to done with
+`reverie board issue move <id> done`. Items that do not fit are counted ("and 3
+more") with `reverie board show --mine` to list them.
+
+Every 20 seconds the office compares that line with what it set before:
+
+- No goal showing (no `◎ /goal active` above the composer): it types
+  `/goal <line>`. Setting a goal starts a turn at once.
+- Its own goal showing and the line changed (an item was assigned, reassigned,
+  closed or changed status): it types `/goal <new line>`, which replaces it. Not
+  sooner than five minutes after the last goal it set for that employee.
+- Its own goal showing and nothing open any more: it types `/goal clear`.
+- A goal it did not set: it leaves it alone while it stands, whoever set it and
+  whatever its item. When that goal is gone (met, or cleared), the office's goal
+  takes over. A goal counts as the office's only when the office recorded typing
+  it (`assignment-goals.json` in the data folder) and the elapsed time on the
+  indicator is not shorter than the time since then.
+- Its own goal gone by itself (the loop found it met or impossible, or someone
+  cleared it): the same line is not typed again until the set of open items
+  changes, or the agent starts a new conversation (`/clear` removes any goal).
+
+Everything is typed the way `/model` is: only into a running agent that takes
+input, never mid-turn, with no dialog, menu or start-up screen showing and an
+empty composer; otherwise at the next idle moment. A typed goal is watched for
+20 seconds; a goal that never shows on screen is typed at most three times, then
+again after six hours.
+
+When an employee's agent starts from a new or shortened context, the office
+types one line at its next idle moment, before any goal: "Reverie: your context
+was compacted. Reread the rules channel first with reverie agent chat read
+--room rules, then carry on." (or "you are starting from a new context"). The
+room is found by its name `rules`, never by id; with no such room, or none with
+a message in it, nothing is sent. `--limit` is added when the room holds more
+than the 30 messages the command reads by default. What counts as a new context:
+
+- Claude Code: a compaction it reports finished (its `SessionStart` hook with
+  source `compact`, automatic or `/compact`), and a conversation it reports
+  that is not the one it was on: a fresh launch, `/clear`, or a switch to
+  another conversation. A rebuild or relaunch that resumes the same
+  conversation keeps its context and sends nothing; so does `/model`, which
+  keeps the conversation.
+- Codex and other CLIs without office hooks: a session start, seen when their
+  `SessionStart` hook reads the memory brief (installed in the project hooks
+  file, which Codex runs only once its own trust is given). The office cannot
+  see a Codex compaction.
+
+Several new contexts before the line is typed get one line, and at most one
+line per employee is sent per 30 minutes, so a compaction loop cannot flood the
+agent. The count is kept in memory: an office restart reminds nobody.
+
+Both are standing settings, on unless switched off:
+`PUT /api/company/settings` with `{"assignmentGoals": false}` or
+`{"rulesReminder": false}`. Every goal set, replaced, cleared, ended or
+superseded, every goal that never showed, and every reminder is a line in the
+office audit trail (`assignment_goal_*`, `rules_reminder_sent`, admin
+`office assignment goals`). `GET /api/company` shows on each employee
+`assignmentGoal`: the goal line, its Board items, its state (`typed`, `set`,
+`ended`, `superseded`, `cleared`), when, and what the office is waiting for.
+
 ## A browser in a reconnect loop
 
 A page retries its event stream with a jittered backoff (about 200 ms, then

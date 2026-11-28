@@ -400,6 +400,12 @@ export interface CliCapabilities {
   /** Positive opt-in: reads its server-authorized rooms through the API; never type into its pane. */
   chatDelivery?: 'poll';
   /**
+   * The CLI's own goal loop, which the office sets to an employee's open Board assignments (assignment-goal-service.ts).
+   * `claude-slash-goal`: Claude Code's `/goal <condition>`, `/goal clear` and its `/goal active` indicator. Absent: the
+   * office sets no provider goal (Codex has a `/goal` behind a feature flag, with screens nobody has captured yet).
+   */
+  nativeGoal?: 'claude-slash-goal';
+  /**
    * Non-Claude run mode that uses its own TUI and output format (`isExternalCliMode`):
    * no Claude transcript, no hooks, no Claude-format token/BashTool parsing. An explicit
    * field rather than derived from `hooks`/`kind`, precisely because it must stay

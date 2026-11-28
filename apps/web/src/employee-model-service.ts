@@ -166,6 +166,39 @@ const REFUSAL_TEXT: Readonly<
   'write-refused': 'its terminal was not idle when the command was about to be typed',
 };
 
+/** The session calls the one safe typing path needs. */
+export type TypingSession = Pick<
+  ModelSession,
+  'pid' | 'providerInputHeld' | 'terminalInputHeld' | 'isWorking' | 'readScreen' | 'startupScreen' | 'writeViaMux'
+>;
+
+/** Why nothing may be typed into this session now, or undefined when it may. Reads the screen. */
+function typingRefusal(session: TypingSession, glyph: string): keyof typeof REFUSAL_TEXT | undefined {
+  if (session.pid === null) return 'not-running';
+  // The same admission as typed chat and the owner's own input: a held launch of a new provider does not close the running one.
+  if (session.providerInputHeld || session.terminalInputHeld) return 'held';
+  if (session.isWorking) return 'working';
+  if (session.startupScreen()) return 'startup';
+  return paneRefusesCommand(session.readScreen(), glyph) ?? undefined;
+}
+
+/**
+ * The office's one way to type a line into an employee's pane: only while its agent runs and takes input, is not
+ * mid-turn, shows no start-up screen, dialog or menu, and its composer reads empty; and the write itself is idle and
+ * empty-composer gated, so a person's draft is never typed over. Returns undefined when the line was typed, otherwise
+ * why it was not, in plain words. The model service and the assignment goal service both type through it.
+ */
+export async function typeIntoIdlePane(
+  session: TypingSession,
+  glyph: string,
+  line: string
+): Promise<string | undefined> {
+  const refused = typingRefusal(session, glyph);
+  if (refused) return REFUSAL_TEXT[refused];
+  const sent = await session.writeViaMux(`${line}\r`, { requireIdle: true, requireEmptyComposer: true });
+  return sent ? undefined : REFUSAL_TEXT['write-refused'];
+}
+
 export class EmployeeModelService {
   private readonly attempts = new Map<string, Attempt>();
   private readonly waits = new Map<string, string>();
@@ -353,26 +386,11 @@ export class EmployeeModelService {
     }
   }
 
-  /** Why nothing may be typed into this session now, or undefined when it may. Reads the screen. */
-  private refusal(session: ModelSession): keyof typeof REFUSAL_TEXT | undefined {
-    if (session.pid === null) return 'not-running';
-    // The same admission as typed chat and the owner's own input: a held launch of a new provider does not close the running one.
-    if (session.providerInputHeld || session.terminalInputHeld) return 'held';
-    if (session.isWorking) return 'working';
-    if (session.startupScreen()) return 'startup';
-    return paneRefusesCommand(session.readScreen(), this.deps.glyph(session.mode)) ?? undefined;
-  }
-
   /** Type one slash command if the pane allows it; false (with the reason kept) when it did not. */
   private async typeCommand(employee: ModelEmployee, session: ModelSession, command: string): Promise<boolean> {
-    const refused = this.refusal(session);
+    const refused = await typeIntoIdlePane(session, this.deps.glyph(session.mode), command);
     if (refused) {
-      this.waits.set(employee.id, REFUSAL_TEXT[refused]);
-      return false;
-    }
-    const sent = await session.writeViaMux(`${command}\r`, { requireIdle: true, requireEmptyComposer: true });
-    if (!sent) {
-      this.waits.set(employee.id, REFUSAL_TEXT['write-refused']);
+      this.waits.set(employee.id, refused);
       return false;
     }
     this.waits.delete(employee.id);
