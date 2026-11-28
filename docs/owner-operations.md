@@ -2181,8 +2181,13 @@ time is recorded once, at the first start with retention, in
 copy older than it, failed ones included, is kept. Nothing that existed before
 is removed without the owner's decision. To apply the same rule to those older
 copies too, set `PUT /api/company/settings` with
-`{"chatBackupPruneOlder": true}`; the next nightly backup then prunes them. A
-record that cannot be read removes nothing and is logged.
+`{"chatBackupPruneOlder": true}`; the next nightly backup then prunes them.
+The time recorded is never earlier than one second after the newest copy in
+the folder, so a clock that is behind at the first start cannot make older
+copies count as new. The record is written under a temporary name and renamed
+into place; one that is missing, empty or unreadable is written again the
+same way, after the newest copy there is, and logged. A record that cannot be
+written removes nothing.
 
 ## Employee disk budget
 

@@ -4,7 +4,7 @@
  * and a posted result or alert each run.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChatroomService } from '../src/chatroom-service.js';
@@ -293,5 +293,53 @@ describe('chat backup retention', () => {
     await s.run();
     expect(s.list().length).toBeLessThan(10);
     expect(existsSync(join(backups, 'chat-20261001T000000Z.db.failed'))).toBe(false);
+  });
+});
+
+describe('the record of when retention was first seen', () => {
+  const DAY = 86_400_000;
+  const named = (at: number) => `chat-${new Date(at).toISOString().replace(/[-:]/g, '').replace(/\.\d+Z$/, 'Z')}.db`;
+  const prune = (s: ChatBackupScheduler, newest: string) =>
+    (s as unknown as { prune(newest: string): number }).prune(newest);
+  const record = () => join(dir, 'chat-backup-retention.json');
+  const withClock = (now: () => number, pruneOlder?: () => boolean) =>
+    new ChatBackupScheduler({
+      database: dbFile,
+      dir: backups,
+      now,
+      timeZone: () => ZONE,
+      notify: (text, failed) => posts.push({ text, failed }),
+      ...(pruneOlder ? { pruneOlder } : {}),
+    });
+
+  it('is taken after every copy there is when the clock is behind, so none of them is removed', () => {
+    mkdirSync(backups, { recursive: true, mode: 0o700 });
+    const existing = Array.from({ length: 30 }, (_, i) => named(NOW - i * DAY));
+    for (const name of existing) writeFileSync(join(backups, name), '');
+    // The first start with the clock a year behind.
+    expect(prune(withClock(() => NOW - 400 * DAY), existing[0])).toBe(0);
+    expect(readdirSync(backups)).toHaveLength(30);
+    const since = JSON.parse(readFileSync(record(), 'utf8')).since;
+    expect(since).toBe(NOW + 1000);
+    expect(statSync(record()).mode & 0o777).toBe(0o600);
+  });
+
+  it('is written again when it was left empty or unreadable, and retention goes on for the copies made since', () => {
+    mkdirSync(backups, { recursive: true, mode: 0o700 });
+    writeFileSync(record(), '');
+    const before = Array.from({ length: 10 }, (_, i) => named(NOW - i * DAY));
+    for (const name of before) writeFileSync(join(backups, name), '');
+    let clock = NOW + 1000;
+    const s = withClock(() => clock);
+    expect(prune(s, before[0])).toBe(0);
+    expect(JSON.parse(readFileSync(record(), 'utf8')).since).toBe(NOW + 1000);
+    // Thirty nightly copies made since: the rule applies to them, the ten from before are kept.
+    const after = Array.from({ length: 30 }, (_, i) => named(NOW + (i + 1) * DAY));
+    for (const name of after) writeFileSync(join(backups, name), '');
+    clock = NOW + 31 * DAY;
+    expect(prune(s, after.at(-1)!)).toBeGreaterThan(0);
+    const left = readdirSync(backups);
+    for (const name of before) expect(left).toContain(name);
+    expect(left.filter((name) => after.includes(name)).length).toBeLessThan(30);
   });
 });

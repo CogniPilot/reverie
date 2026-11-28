@@ -30,6 +30,33 @@ const PARTIAL_IN_USE_MS = 3_600_000;
 /** When retention was first seen, beside the backup folder: copies made before it are the owner's to have removed. */
 const SINCE_FILE = 'chat-backup-retention.json';
 
+/** The first-seen time in the record, or undefined when it is missing, empty or not one. */
+function readSince(file: string): number | undefined {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const since = (parsed as { since?: unknown } | null)?.since;
+    if (typeof since === 'number' && Number.isSafeInteger(since) && since >= 0) return since;
+    console.error(`[chat-backup] ${SINCE_FILE} holds no time; it is written again`);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT')
+      console.error(`[chat-backup] ${SINCE_FILE} could not be read; it is written again:`, err);
+  }
+  return undefined;
+}
+
+/** Write a whole small file under a temporary name and rename it into place: a failed write leaves no part of it. */
+function writeAtomically(file: string, body: string): void {
+  const temporary = `${file}.${process.pid}.tmp`;
+  const fd = fs.openSync(temporary, 'w', 0o600);
+  try {
+    fs.writeSync(fd, body);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(temporary, file);
+}
+
 /** The time in a backup's or a failed copy's name. */
 function stampedAt(name: string): number | undefined {
   const m = /^chat-(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z\.db/.exec(name);
@@ -201,6 +228,8 @@ export class ChatBackupScheduler {
     try {
       fs.mkdirSync(this.deps.dir, { recursive: true, mode: 0o700 });
       fs.chmodSync(this.deps.dir, 0o700);
+      // Taken before this copy exists, so the copy it is about to write is one made since.
+      this.retentionSince();
       // Written under a name list() ignores, and given its real name only once checked; a failed copy
       // stays as .failed (nothing is deleted) and never counts as a backup.
       const partial = join(this.deps.dir, `${name}.partial`);
@@ -281,26 +310,30 @@ export class ChatBackupScheduler {
    */
   private retentionSince(): number | undefined {
     const file = join(dirname(this.deps.dir), SINCE_FILE);
+    const read = readSince(file);
+    if (read !== undefined) return read;
+    // Missing, empty or unreadable: recorded (again) after every copy there is, whatever the clock says, so no copy
+    // that exists now is ever taken for one made since.
+    // Whole seconds, as the copies' names are, so a copy named in the same second counts as made since.
+    const since = Math.max(Math.floor(this.now() / 1000) * 1000, this.newestCopyAt() + 1000);
     try {
-      const parsed: unknown = JSON.parse(fs.readFileSync(file, 'utf8'));
-      const since = (parsed as { since?: unknown } | null)?.since;
-      if (typeof since === 'number' && Number.isSafeInteger(since) && since >= 0) return since;
-      console.error(`[chat-backup] ${SINCE_FILE} holds no time; retention removes nothing`);
-      return undefined;
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-        console.error(`[chat-backup] ${SINCE_FILE} could not be read; retention removes nothing:`, err);
-        return undefined;
-      }
-    }
-    const since = this.now();
-    try {
-      fs.writeFileSync(file, JSON.stringify({ version: 1, since }) + '\n', { flag: 'wx', mode: 0o600 });
+      writeAtomically(file, JSON.stringify({ version: 1, since }) + '\n');
       return since;
     } catch (err) {
       console.error(`[chat-backup] ${SINCE_FILE} could not be written; retention removes nothing:`, err);
       return undefined;
     }
+  }
+
+  /** The time in the name of the newest copy in the backup folder, checked or failed; 0 when there is none. */
+  private newestCopyAt(): number {
+    let names: string[];
+    try {
+      names = fs.readdirSync(this.deps.dir);
+    } catch {
+      return 0;
+    }
+    return names.reduce((newest, name) => Math.max(newest, stampedAt(name) ?? 0), 0);
   }
 
   private notify(text: string, failed: boolean): void {
