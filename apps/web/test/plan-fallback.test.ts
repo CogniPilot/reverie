@@ -629,3 +629,70 @@ describe('the money facts other readers ask for', () => {
     });
   });
 });
+
+describe('plan fallback: usage readings that do not disqualify a plan with room', () => {
+  it('reads a fresh reading with no five-hour window as an empty five-hour window, not as no reading', async () => {
+    const { fallbackPlanReading } = await import('../src/plan-fallback-office.js');
+    // The shape of a Claude plan nobody has used in the last five hours, as the office read it live.
+    const row = {
+      id: 'max-b',
+      label: 'B',
+      provider: 'anthropic',
+      signedIn: true,
+      authState: 'signed-in',
+      usageSource: 'provider',
+      usageStale: false,
+      pace: { fiveHour: null, weekly: 10 },
+    } as unknown as Parameters<typeof fallbackPlanReading>[0];
+    expect(fallbackPlanReading(row)).toMatchObject({ fiveHour: 0, weekly: 10 });
+    // No week either: no reading at all.
+    expect(fallbackPlanReading({ ...row, pace: { ...row.pace, weekly: null } })).toMatchObject({
+      fiveHour: null,
+      weekly: null,
+    });
+    // A stale reading stays no reading.
+    expect(fallbackPlanReading({ ...row, usageSource: 'statusline', usageStale: true })).toMatchObject({
+      fiveHour: null,
+      weekly: null,
+    });
+  });
+
+  it('moves an employee off a plan signed in nowhere to an unread plan when no plan with a reading qualifies', async () => {
+    const w = world(
+      [employee('ada', 'max-a')],
+      [
+        reading('max-a', { signedIn: false }),
+        reading('max-b', { fiveHour: null, weekly: null }),
+        reading('max-c', { weekly: 95 }),
+      ]
+    );
+    w.nowhere.add('max-a');
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(w.begun.map((row) => row.input.toAccount)).toEqual(['max-b']);
+  });
+
+  it('takes a plan with a reading over an unread one', async () => {
+    const w = world(
+      [employee('ada', 'max-a')],
+      [
+        reading('max-a', { signedIn: false }),
+        reading('max-b', { fiveHour: null, weekly: null }),
+        reading('codex', { weekly: 30 }),
+      ]
+    );
+    w.nowhere.add('max-a');
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(w.begun.map((row) => row.input.toAccount)).toEqual(['codex']);
+  });
+
+  it('refuses an appointed caller’s choice of an unread plan: the last resort is the office’s own move only', async () => {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b', { fiveHour: null, weekly: null })]);
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    await expect(
+      fallback.requestPlanMove({ employeeId: 'ada', toAccount: 'max-b', reason: 'agent choice', kind: 'choice' })
+    ).rejects.toThrow(/no recent usage reading/);
+  });
+});

@@ -33,6 +33,7 @@ import {
   describeWaiting,
   fallbackHandoff,
   fallbackTurnGate,
+  NO_USAGE_READING,
   nextRefusalRun,
   readPlanScreen,
   refusalHolds,
@@ -370,9 +371,10 @@ export class PlanFallback {
       plan = employee.plan!;
     if ((await this.ports.moves.list(owner)).some((row) => row.employeeId === employee.id && !CLOSED.has(row.phase)))
       throw new PlanMoveError('The employee already has a plan move open', 409);
-    const target = (await this.#plans(this.ports.employees(), true)).find((row) => row.id === input.toAccount);
+    const plans = await this.#plans(this.ports.employees(), true);
+    const target = plans.find((row) => row.id === input.toAccount);
     if (!target) throw new PlanMoveError('Unknown destination plan', 404);
-    const refusal = targetRefusal(target, undefined, this.ports.now(), this.policy);
+    const refusal = this.#targetRefusal(employee, target, plans, kind);
     if (refusal) throw new PlanMoveError(`The plan ${quoted(target.label)} cannot take them: ${refusal}`, 409);
     const executor = actor.executor(owner);
     const snapshot = await executor.snapshot(employee.id, owner);
@@ -475,6 +477,31 @@ export class PlanFallback {
       `The move is held before the old laptop is stopped: ${gate.waitingFor}. Nothing was stopped; the move is continued later.`,
       409
     );
+  }
+
+  /**
+   * Why the target cannot take this employee now, or undefined. A plan with no recent usage reading takes an employee
+   * moved off a plan that cannot be used only as the last resort: when the fixed rule, asked now, finds no plan with a
+   * reading that qualifies.
+   */
+  #targetRefusal(
+    employee: FallbackEmployee,
+    target: FallbackPlan,
+    plans: readonly FallbackPlan[],
+    kind: string
+  ): string | undefined {
+    const now = this.ports.now();
+    const strict = targetRefusal(target, undefined, now, this.policy);
+    if (strict !== NO_USAGE_READING || kind !== 'away') return strict;
+    const choice = chooseFallbackTarget({
+      currentAccountId: employee.plan!.id,
+      currentProvider: employee.plan!.provider,
+      plans,
+      now,
+      policy: this.policy,
+      lastResort: true,
+    });
+    return choice.lastResort ? undefined : strict;
   }
 
   /** A request that failed before the move service recorded its move leaves nothing in flight. */
@@ -856,6 +883,7 @@ export class PlanFallback {
       failed: new Map(Object.entries(this.#state.failed[employee.id] ?? {})),
       now,
       policy: this.policy,
+      lastResort: true,
     });
     const needsOwner = `Sign the plan ${quoted(plan.label)} in again (Plans).`;
     const held = choice.target ? this.#held(employee, now) : undefined;

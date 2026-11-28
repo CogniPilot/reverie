@@ -63,17 +63,24 @@ export function planFallbackGranted(
   );
 }
 
-/** Usage numbers count only from a reading that is not stale: a saved sample says nothing of the room left now. */
+/**
+ * Usage numbers count only from a reading that is not stale: a saved sample says nothing of the room left now. A
+ * fresh reading that gives the week but no five-hour window has no five-hour window open, and nothing is used in a
+ * window that is not open: Claude's usage read names the five-hour window only once a request has opened one (it has
+ * no reset time before that), and Codex's names only the windows a plan has. Such a plan has the whole five-hour
+ * window as room, not an unknown one.
+ */
 export function fallbackPlanReading(row: PlanRow): FallbackPlanReading {
   const fresh = row.usageSource === 'provider' || (row.usageSource === 'statusline' && !row.usageStale);
+  const weekly = fresh ? row.pace.weekly : null;
   return {
     id: row.id,
     label: row.label,
     provider: row.provider,
     signedIn: row.signedIn,
     signedOut: row.authState === 'signed-out',
-    fiveHour: fresh ? row.pace.fiveHour : null,
-    weekly: fresh ? row.pace.weekly : null,
+    fiveHour: fresh ? (row.pace.fiveHour ?? (weekly === null ? null : 0)) : null,
+    weekly,
     // Every plan the office lists is a subscription login (subscription-profiles.ts); an API key or a local model
     // is never a plan. The target rule refuses one billed per use all the same.
     payPerUse: false,
