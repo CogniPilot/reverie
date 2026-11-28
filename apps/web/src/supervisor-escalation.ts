@@ -20,6 +20,7 @@
  * on the employee.
  */
 import type { SupervisorActionResult, SupervisorAuditEntry, SupervisorReport } from './employee-supervisor.js';
+import type { PlanMoveActor } from './plan-fallback.js';
 import { limitPromptSurface, paneRefusesCommand } from './employee-model-policy.js';
 import {
   betterPlanNotice,
@@ -92,8 +93,18 @@ export interface SupervisorEscalationPorts {
   reports(owner: string | undefined): readonly SupervisorReport[];
   /** The office terminal shows this session's agent between turns. */
   idle(sessionId: string): boolean;
-  /** The plans the office has. */
+  /** The plans the office has, as the plan fallback reads them (`PlanFallback.planView`). */
   plans(): Promise<readonly EscalationPlanRow[]>;
+  /**
+   * A plan move through the plan fallback's one entry (`PlanFallback.requestPlanMove`): its checks of the employee
+   * and the target, its rule of one move in flight, and the move service with the agent's own executor.
+   */
+  movePlan(
+    input: { readonly employeeId: string; readonly toAccount: string; readonly reason: string },
+    actor: PlanMoveActor
+  ): Promise<{ readonly id: string; readonly phase: string }>;
+  /** The id of the move the plan fallback has in flight, if any. */
+  moveInFlight(): string | undefined;
   /** A room of the owner for one escalation, with the agent as its one agent member. Returns its id. */
   openRoom(owner: string | undefined, name: string, sessionId: string): string;
   /** A message in that room, delivered to the agent. */
@@ -167,6 +178,8 @@ export class SupervisorEscalations {
   readonly #grantUses = new Map<string, number>();
   readonly #unstaffed = new Map<string, number>();
   readonly #healthySince = new Map<string, number>();
+  /** Escalations whose own plan move request is being made right now. */
+  readonly #requesting = new Set<string>();
   #flight?: Promise<void>;
   #dirty = false;
 
@@ -269,6 +282,9 @@ export class SupervisorEscalations {
       now,
       this.policy
     );
+    // A move the agent started is not cut off by the clock or by a healthy reading: it ends first.
+    if (closing && this.#moving(followed) && (closing.outcome === 'recovered' || closing.outcome === 'timed-out'))
+      return;
     if (closing) this.#close(followed, closing.outcome, closing.reason, 'office');
   }
 
@@ -490,7 +506,11 @@ export class SupervisorEscalations {
         this.ports.settings(row.owner).enabled &&
         this.#fixerCurrent(row, employees) &&
         inOffice(employees.find((employee) => employee.employeeId === row.employeeId)) &&
-        escalationPermits(row, caller, targetEmployeeId, permission, { ...context, signedIn })
+        escalationPermits(row, caller, targetEmployeeId, permission, {
+          ...context,
+          signedIn,
+          moving: this.#moving(row),
+        })
     );
     if (escalation) this.#grantUsed(escalation, permission);
     return !!escalation;
@@ -504,6 +524,12 @@ export class SupervisorEscalations {
   permitsPlanMove(caller: EscalationBinding, targetEmployeeId: string, toAccount: string | undefined): boolean {
     const choice = this.#open().find((row) => row.employeeId === targetEmployeeId)?.planChoice?.accountId;
     return this.permits(caller, targetEmployeeId, 'movePlan', { toAccount: toAccount ?? choice });
+  }
+
+  /** The escalation's own move request is being made, or the move it started is the plan fallback's move in flight. */
+  #moving(escalation: SupervisorEscalation): boolean {
+    const moveId = escalation.planMove?.moveId;
+    return this.#requesting.has(escalation.id) || (moveId !== undefined && this.ports.moveInFlight() === moveId);
   }
 
   /** The agent holds an open escalation's grant for some other employee: why a refusal names the escalation. */
@@ -658,9 +684,65 @@ export class SupervisorEscalations {
     const escalation = this.#authorize(id, caller);
     if (escalation.closedAt !== undefined)
       throw new EscalationError('ESCALATION_CLOSED', 409, `This escalation is closed (${escalation.outcome})`);
+    if (caller.kind === 'agent' && this.#moving(escalation))
+      throw new EscalationError(
+        'ESCALATION_MOVE_IN_FLIGHT',
+        409,
+        'The plan move you started is still in flight; report back once it has ended'
+      );
     this.#close(escalation, outcome, reason, caller.kind === 'owner' ? 'owner' : escalation.fixer.name);
     await this.#persist();
     return view(this.#find(id)!);
+  }
+
+  /**
+   * Move the employee to the plan recorded as the escalation's choice, through the plan fallback's one entry for a
+   * plan move. `actor` builds the move's executor from the agent's own request, so the move service captures the
+   * agent's laptop identity, and the grant is asked again at every later check of the move.
+   */
+  async movePlan(
+    id: string,
+    caller: EscalationCaller,
+    input: { readonly accountId: string; readonly reason: string },
+    actor: (name: string, current: () => boolean) => PlanMoveActor
+  ): Promise<{ readonly moveId: string; readonly phase: string }> {
+    if (caller.kind !== 'agent') throw new EscalationError('ESCALATION_AGENT_ONLY', 403, 'Only the agent asked moves');
+    const escalation = this.#authorize(id, caller);
+    if (escalation.planChoice?.accountId !== input.accountId)
+      throw new EscalationError(
+        'ESCALATION_PLAN_NOT_CHOSEN',
+        409,
+        'Record this plan as your choice first (plan-choice); a move goes only to the recorded plan'
+      );
+    const binding = caller.binding,
+      toAccount = input.accountId;
+    const current = () => this.permits(binding, escalation.employeeId, 'movePlan', { toAccount });
+    this.#replace({ ...escalation, planMove: { at: this.ports.now(), accountId: toAccount } });
+    this.#requesting.add(id);
+    try {
+      const record = await this.ports.movePlan(
+        { employeeId: escalation.employeeId, toAccount, reason: redact(input.reason, 300) },
+        actor(escalation.fixer.name, current)
+      );
+      this.#replace({
+        ...this.#find(id)!,
+        planMove: { at: this.ports.now(), accountId: toAccount, moveId: record.id },
+      });
+      this.#acted(id, 'plan-move', { outcome: 'done', detail: `${toAccount}: move ${record.id} ${record.phase}` });
+      return { moveId: record.id, phase: record.phase };
+    } catch (error) {
+      const { planMove: _move, ...without } = this.#find(id)!;
+      this.#replace(without);
+      this.#acted(id, 'plan-move', { outcome: 'refused', detail: describe(error) });
+      const status = (error as { status?: unknown }).status;
+      throw new EscalationError(
+        'ESCALATION_PLAN_MOVE_REFUSED',
+        typeof status === 'number' && status >= 400 && status < 600 ? status : 409,
+        describe(error)
+      );
+    } finally {
+      this.#requesting.delete(id);
+    }
   }
 
   #acted(id: string, kind: string, result: { outcome: string; detail?: string }): void {

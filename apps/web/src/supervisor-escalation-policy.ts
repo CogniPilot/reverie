@@ -146,6 +146,8 @@ export interface SupervisorEscalation {
   };
   readonly healthySince?: number;
   readonly planChoice?: PlanChoice;
+  /** The plan move the agent asked for through the escalation (the plan fallback's move id, once it was given). */
+  readonly planMove?: { readonly at: number; readonly accountId: string; readonly moveId?: string };
   /** The supervisor's own steps for this problem before the escalation opened, for the brief. */
   readonly before: readonly EscalationStep[];
   /** What happened on the escalation: the grant used, the agent's actions, its choice, the close. */
@@ -368,14 +370,19 @@ export function chooseFixer(
  * Whether an open escalation lets this caller do this to this employee. The caller must be exactly the agent it was
  * granted to (employee, session and generation), the employee must be the one it is about, and the permission must
  * be on the grant. A plan move must go to the plan recorded as the escalation's choice, which must still be signed
- * in. Everything else is refused.
+ * in, and only while the escalation's own move request is being made or that move is in flight (`moving`): a move
+ * the agent forced past the plan fallback's checks is refused. Everything else is refused.
  */
 export function escalationPermits(
   escalation: SupervisorEscalation,
   caller: EscalationBinding,
   targetEmployeeId: string,
   permission: EscalationPermission,
-  context: { readonly toAccount?: string; readonly signedIn?: (accountId: string) => boolean } = {}
+  context: {
+    readonly toAccount?: string;
+    readonly signedIn?: (accountId: string) => boolean;
+    readonly moving?: boolean;
+  } = {}
 ): boolean {
   if (escalation.closedAt !== undefined || escalation.grant.revokedAt !== undefined) return false;
   if (escalation.employeeId !== targetEmployeeId || !escalation.grant.permissions.includes(permission)) return false;
@@ -388,7 +395,7 @@ export function escalationPermits(
     return false;
   if (permission !== 'movePlan') return true;
   const choice = escalation.planChoice?.accountId;
-  return !!choice && context.toAccount === choice && context.signedIn?.(choice) === true;
+  return !!choice && context.toAccount === choice && context.signedIn?.(choice) === true && context.moving === true;
 }
 
 // ─── Plans ────────────────────────────────────────────────────────────────────
@@ -402,6 +409,12 @@ export interface EscalationPlan {
   readonly status: string;
   /** The usage the office reads for it, in a few words, where it reads any. */
   readonly usage?: string;
+  /** Billed per use rather than a subscription: never chosen. */
+  readonly payPerUse: boolean;
+  /** Extra (paid) usage was seen on it within the plan fallback's week: never chosen. */
+  readonly extraUsage: boolean;
+  /** Why the plan fallback's fixed rule would not move an employee there now (room, a recent failure …). */
+  readonly notTarget?: string;
   /** The employee runs on it now. */
   readonly current: boolean;
 }
@@ -434,6 +447,14 @@ export function checkPlanChoice(plans: readonly EscalationPlan[], input: PlanCho
       message:
         'That plan is not signed in. The office never signs a plan in: choose a plan that is signed in, and name the ' +
         'better one as "better" so that the owner is told.',
+    };
+  if (plan.payPerUse || plan.extraUsage)
+    return {
+      ok: false,
+      code: 'ESCALATION_PLAN_SPENDS_MONEY',
+      message:
+        'That plan is billed per use, or extra (paid) usage was seen on it this week. The office never spends money on ' +
+        'a move: choose a subscription plan with no extra usage.',
     };
   if (input.better && !httpsLink(input.better.url))
     return {
@@ -542,7 +563,9 @@ function briefPlans(plans: readonly EscalationPlan[]): string[] {
     ...plans.map(
       (plan) =>
         `- ${plan.id} "${clean(plan.label, 80)}" ${plan.provider} ${plan.signedIn ? 'signed in' : 'NOT signed in'} ` +
-        `${plan.status}${plan.usage ? `, ${clean(plan.usage, 120)}` : ''}${plan.current ? ' (current)' : ''}`
+        `${plan.status}${plan.usage ? `, ${clean(plan.usage, 120)}` : ''}${plan.current ? ' (current)' : ''}` +
+        `${plan.payPerUse ? ', BILLED PER USE' : ''}${plan.extraUsage ? ', EXTRA USAGE SEEN' : ''}` +
+        `${plan.notTarget ? `; the office would not move anyone there now: ${clean(plan.notTarget, 160)}` : ''}`
     ),
   ];
 }
@@ -556,7 +579,7 @@ function briefRules(e: SupervisorEscalation): string[] {
     `- Model: PUT /api/company/employees/${id}/model {model} (reverie agent model ${id} <model>). The office types /model only at an idle, empty composer.`,
     `- Input: POST /api/company/escalations/${e.id}/input {key: "compact" | "escape"} (reverie agent escalation input ${e.id} compact). Escape closes a menu or a limit prompt; it is refused while a turn runs.`,
     `- Rebuild the laptop: POST /api/company/escalations/${e.id}/rebuild (reverie agent escalation rebuild ${e.id}). The office does it between turns only, under its own limits (two a day, one an hour across the office); the home directory and the conversation are kept.`,
-    `- Plan: decide which plan is best for the owner. Read the plans above; if you do not know which is best, or what a plan costs or offers now, look the latest plans up on the providers' own pricing pages with your own web tools. Record your choice first: POST /api/company/escalations/${e.id}/plan-choice {accountId, reason, better?: {label, url, reason}} (reverie agent escalation plan-choice ${e.id} <account-id> --reason "…"). Only a signed-in plan can be chosen. If the best plan is one the office does not have, name it as "better" with the provider's link: the owner is told once, and you choose the best signed-in plan meanwhile. Then move the employee: POST /api/plans/moves/force (reverie agent plan-move force <account-id> --employee ${id} --id <new-uuid> --handoff-file <file>), only to the plan you recorded.`,
+    `- Plan: decide which plan is best for the owner. Read the plans above; if you do not know which is best, or what a plan costs or offers now, look the latest plans up on the providers' own pricing pages with your own web tools. Record your choice first: POST /api/company/escalations/${e.id}/plan-choice {accountId, reason, better?: {label, url, reason}} (reverie agent escalation plan-choice ${e.id} <account-id> --reason "…"). Only a signed-in subscription plan can be chosen: never one billed per use or with extra usage seen. If the best plan is one the office does not have, name it as "better" with the provider's link: the owner is told once, and you choose the best signed-in plan meanwhile. Then move the employee: POST /api/company/escalations/${e.id}/plan-move {accountId, reason} (reverie agent escalation plan-move ${e.id} <account-id> --reason "…"), only to the plan you recorded. The office moves them through its plan fallback, between turns, one move at a time, to a plan with room (below 80% of the five-hour window and 90% of the week).`,
     "- Never: another employee, credentials, settings, resource limits, attendance, deleting a home, plan or history, /clear, signing a plan in, subscribing, buying or enabling usage credits. Those are refused or are the owner's.",
     `Report back when done: POST /api/company/escalations/${e.id}/close {outcome: "fixed" | "needs-owner", reason} (reverie agent escalation close ${e.id} --outcome fixed --reason "…"). "needs-owner" with a one-line reason tells the owner once; the office then does not ask again about this for a day.`,
   ];

@@ -2790,27 +2790,6 @@ export class WebServer extends EventEmitter {
           audit: (entry) => void appendAdminAudit(entry),
         })
       );
-      // The supervisor's last rung (supervisor-escalation.ts): another agent, under a grant scoped to one employee.
-      const escalationStore = new SupervisorEscalationStore(dataPath('supervisor-escalations.json'));
-      this.supervisorEscalations = new SupervisorEscalations(
-        officeEscalationPorts({
-          company: this.companyService,
-          session: (id) => this.sessions.get(id),
-          ready: () => this.companyWakeReady && dockerRuntime.current(),
-          reports: (owner) => this.employeeSupervisor?.reports(owner) ?? [],
-          rebuild: (id) =>
-            this.employeeSupervisor?.requestRebuild(id) ??
-            Promise.resolve({ outcome: 'refused', detail: 'this office has no supervisor' }),
-          planRows: async () => (await this.planService.rows()).accounts,
-          glyph: (mode) => getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '❯',
-          chat: this.chatroomService,
-          newId: () => randomUUID(),
-          load: () => escalationStore.load(),
-          save: (state) => escalationStore.save(state),
-          audit: (entry) => void appendAdminAudit(entry),
-          log: (line) => console.log(line),
-        })
-      );
       // An employee whose own plan cannot be used is moved to another plan and back, under the owner's standing
       // grant (company setting supervisorPlanFallback). The move is the owner's forced move with the supervisor's
       // plan fallback requester where the owner's sign-in stands; a held move is continued and closed by the
@@ -2859,10 +2838,48 @@ export class WebServer extends EventEmitter {
           save: (state) => planFallbackStore.save(state),
         })
       );
+      // The supervisor's last rung (supervisor-escalation.ts): another agent, under a grant scoped to one employee.
+      const escalationStore = new SupervisorEscalationStore(dataPath('supervisor-escalations.json'));
+      this.supervisorEscalations = new SupervisorEscalations(
+        officeEscalationPorts({
+          company: this.companyService,
+          session: (id) => this.sessions.get(id),
+          ready: () => this.companyWakeReady && dockerRuntime.current(),
+          reports: (owner) => this.employeeSupervisor?.reports(owner) ?? [],
+          rebuild: (id) =>
+            this.employeeSupervisor?.requestRebuild(id) ??
+            Promise.resolve({ outcome: 'refused', detail: 'this office has no supervisor' }),
+          fallback: this.planFallback,
+          glyph: (mode) => getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '❯',
+          chat: this.chatroomService,
+          newId: () => randomUUID(),
+          load: () => escalationStore.load(),
+          save: (state) => escalationStore.save(state),
+          audit: (entry) => void appendAdminAudit(entry),
+          log: (line) => console.log(line),
+        })
+      );
     }
     registerSupervisorEscalationRoutes(this.app, () => this.supervisorEscalations, {
       verifiedOwner,
       owner: (req) => ownerFor(req),
+      // The agent's own request carries its laptop identity into the move service; the escalation's grant is asked
+      // again at every later check of the move (supervisor-escalation.ts).
+      planMoveActor: (request, name, current) => ({
+        name,
+        executor: (owner) =>
+          planMoveExecutor(
+            {
+              ...requestPlanRuntime(request),
+              actor: name,
+              authorized: () => this.companyWakeReady && current(),
+              request: async () => {
+                throw new PlanMoveError('An escalation agent cannot start or replay a session', 403);
+              },
+            },
+            owner
+          ),
+      }),
     });
     this.workerViewerReconnect = new WorkerViewerReconnect({
       company: this.companyService,

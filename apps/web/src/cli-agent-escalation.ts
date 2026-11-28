@@ -11,7 +11,7 @@ import type { AgentDeps } from './cli-agent.js';
 import { AGENT_EXIT as EXIT } from './agent-exit-codes.js';
 
 const UUID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
-type Run = (json: boolean, work: (deps: AgentDeps) => Promise<number>) => unknown;
+type Run = (json: boolean, work: (deps: AgentDeps) => Promise<number>) => Promise<void>;
 
 const fail = (deps: AgentDeps, message: string, code: number = EXIT.error): number => {
   deps.io.err(message);
@@ -127,6 +127,16 @@ export function registerEscalationCommands(agent: Command, run: Run): void {
               : {}),
           });
         })
+    );
+  escalation
+    .command('plan-move <id> <account-id>')
+    .description('Move the employee to the plan you recorded, through the office plan fallback, between turns')
+    .requiredOption('--reason <text>', 'One line for the handoff and the audit')
+    .option('--json', 'Machine-readable move id and phase')
+    .action((id: string, accountId: string, options: { reason: string; json?: boolean }) =>
+      run(Boolean(options.json), (deps) =>
+        call(deps, 'POST', id, 'plan-move', { accountId, reason: options.reason }, 90_000)
+      )
     );
   escalation
     .command('close <id>')

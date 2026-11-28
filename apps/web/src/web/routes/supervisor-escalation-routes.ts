@@ -13,10 +13,16 @@ import { dockerWorkerIdentityOf } from '../../docker-worker-identity.js';
 import { EscalationError, type EscalationCaller, type SupervisorEscalations } from '../../supervisor-escalation.js';
 import { ESCALATION_KEYS } from '../../supervisor-escalation-policy.js';
 import { sameOrigin } from '../../owner-auth/policy.js';
+import type { PlanMoveActor } from '../../plan-fallback.js';
 
 export interface EscalationRouteAuthentication {
   verifiedOwner(request: FastifyRequest): boolean;
   owner(request: FastifyRequest): string | undefined;
+  /**
+   * The plan move's actor for this request: an executor built from the request itself, so that the move service
+   * captures the agent's own laptop identity, with `current` asked at every later check. Absent: no plan moves here.
+   */
+  planMoveActor?(request: FastifyRequest, name: string, current: () => boolean): PlanMoveActor;
 }
 
 const Id = z.object({ id: z.string().uuid() }).strict();
@@ -33,6 +39,7 @@ const PlanChoice = z
   })
   .strict();
 const Close = z.object({ outcome: z.enum(['fixed', 'needs-owner']), reason: Line(400) }).strict();
+const PlanMove = z.object({ accountId: Line(100), reason: Line(300) }).strict();
 /** How long a rebuild request waits for the supervisor's next pass before it answers that it is still queued. */
 const REBUILD_WAIT_MS = 60_000;
 
@@ -136,6 +143,15 @@ export function registerSupervisorEscalationRoutes(
     answer(reply, () => {
       const { id, caller, escalations } = scoped(request);
       return escalations.choosePlan(id, caller, PlanChoice.parse(request.body));
+    })
+  );
+  app.post('/api/company/escalations/:id/plan-move', async (request, reply) =>
+    answer(reply, () => {
+      const { id, caller, escalations } = scoped(request);
+      const body = PlanMove.parse(request.body);
+      const actor = auth.planMoveActor;
+      if (!actor) throw new EscalationError('ESCALATION_UNAVAILABLE', 503, 'This office cannot move a plan here');
+      return escalations.movePlan(id, caller, body, (name, current) => actor(request, name, current));
     })
   );
   app.post('/api/company/escalations/:id/close', async (request, reply) =>

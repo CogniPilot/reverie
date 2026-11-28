@@ -2,13 +2,15 @@
  * @fileoverview The ports of the office's escalations (supervisor-escalation.ts), composed from the running office.
  *
  * Every read and effect is a call to a service the office already has: the company record, the supervisor's
- * reports and its rebuild step, the office terminal of a session, the plans the office reads, and the chat rooms.
+ * reports and its rebuild step, the office terminal of a session, the plan fallback (its read of the plans and its one
+ * entry for a plan move), and the chat rooms.
  * Nothing here holds an Engine, an HTTP client or a credential.
  */
 import type { CompanyEmployee, CompanySettings } from './company-types.js';
 import type { SupervisorActionResult, SupervisorAuditEntry, SupervisorReport } from './employee-supervisor.js';
 import { readTerminalTurn, type SupervisedTerminal } from './employee-supervisor-policy.js';
-import type { PlanRow } from './plan-accounts.js';
+import type { PlanFallback, PlanFallbackPlanView } from './plan-fallback.js';
+import { PLAN_FALLBACK_POLICY } from './plan-fallback-policy.js';
 import { fullAccessAlertRoom } from './full-access-default.js';
 import {
   typeEscalationKey,
@@ -31,7 +33,7 @@ export interface OfficeEscalationDeps {
   ready(): boolean;
   reports(owner: string | undefined): readonly SupervisorReport[];
   rebuild(employeeId: string): Promise<SupervisorActionResult>;
-  planRows(): Promise<readonly PlanRow[]>;
+  readonly fallback: Pick<PlanFallback, 'planView' | 'requestPlanMove' | 'inFlight'>;
   glyph(mode: string): string;
   readonly chat: {
     rooms(): readonly { id: string; name: string; kind?: string; owner?: string; archivedAt?: number }[];
@@ -74,25 +76,28 @@ function employeeOf(deps: OfficeEscalationDeps, employee: CompanyEmployee): Esca
   };
 }
 
-/** The usage the office reads for a plan, in a few words. */
-function usageOf(row: PlanRow): string | undefined {
+/** The usage the plan fallback reads for a plan, in a few words. */
+function usageOf(row: PlanFallbackPlanView): string | undefined {
   const parts = [
-    row.pace.fiveHour !== null ? `five-hour ${Math.round(row.pace.fiveHour)}%` : '',
-    row.pace.weekly !== null ? `weekly ${Math.round(row.pace.weekly)}%` : '',
-    row.usageStale ? 'stale' : '',
+    row.fiveHour !== null ? `five-hour ${Math.round(row.fiveHour)}%` : '',
+    row.weekly !== null ? `weekly ${Math.round(row.weekly)}%` : '',
+    `${row.occupants} on it`,
   ].filter(Boolean);
-  return parts.length ? parts.join(', ') : undefined;
+  return parts.join(', ');
 }
 
-function planOf(row: PlanRow): EscalationPlanRow {
-  const usage = usageOf(row);
+/** One plan as the agent is shown it. Extra usage counts within the plan fallback's own week. */
+function planOf(row: PlanFallbackPlanView, now: number): EscalationPlanRow {
   return {
     id: row.id,
     label: row.label,
     provider: row.provider,
     signedIn: row.signedIn,
-    status: row.status,
-    ...(usage ? { usage } : {}),
+    status: row.unusableReason ? `cannot be used: ${row.unusableReason}` : row.harness ? 'usable' : 'no harness',
+    usage: usageOf(row),
+    payPerUse: row.payPerUse,
+    extraUsage: row.extraUsageAt !== undefined && now - row.extraUsageAt < PLAN_FALLBACK_POLICY.extraUsageMs,
+    ...(row.notTarget ? { notTarget: row.notTarget } : {}),
   };
 }
 
@@ -111,7 +116,9 @@ export function officeEscalationPorts(deps: OfficeEscalationDeps): SupervisorEsc
     employees: () => deps.company.registeredEmployees().map((employee) => employeeOf(deps, employee)),
     reports: deps.reports,
     idle: (sessionId) => readTerminalTurn(deps.session(sessionId)).turn === 'idle',
-    plans: async () => (await deps.planRows()).map(planOf),
+    plans: async () => (await deps.fallback.planView()).map((row) => planOf(row, Date.now())),
+    movePlan: (input, actor) => deps.fallback.requestPlanMove({ ...input, kind: 'choice' }, actor),
+    moveInFlight: () => deps.fallback.inFlight()?.moveId,
     openRoom: (owner, name, sessionId) => {
       const room = deps.chat.createRoom(name, owner);
       deps.chat.addMember(room.id, sessionId);

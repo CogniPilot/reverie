@@ -87,17 +87,20 @@ function employee(employeeId: string, name: string, patch: Partial<EscalationEmp
     ...patch,
   };
 }
+const plan = (row: Partial<EscalationPlanRow> & Pick<EscalationPlanRow, 'id' | 'label'>): EscalationPlanRow => ({
+  provider: 'anthropic',
+  signedIn: true,
+  status: 'usable',
+  payPerUse: false,
+  extraUsage: false,
+  ...row,
+});
 const PLANS: EscalationPlanRow[] = [
-  {
-    id: 'plan-max',
-    label: 'Claude Max',
-    provider: 'anthropic',
-    signedIn: true,
-    status: 'limited',
-    usage: 'weekly 100%',
-  },
-  { id: 'plan-pro', label: 'Claude Pro', provider: 'anthropic', signedIn: true, status: 'ready', usage: 'weekly 20%' },
-  { id: 'plan-codex', label: 'ChatGPT Pro', provider: 'openai', signedIn: false, status: 'signed-out' },
+  plan({ id: 'plan-max', label: 'Claude Max', usage: 'weekly 100%', notTarget: 'it is near its limit' }),
+  plan({ id: 'plan-pro', label: 'Claude Pro', usage: 'weekly 20%' }),
+  plan({ id: 'plan-codex', label: 'ChatGPT Pro', provider: 'openai', signedIn: false, status: 'usable' }),
+  plan({ id: 'plan-api', label: 'API key', payPerUse: true }),
+  plan({ id: 'plan-extra', label: 'Claude Team', extraUsage: true }),
 ];
 
 /** An office of three: a stuck employee, a healthy idle colleague, and another one. */
@@ -121,6 +124,9 @@ function office(options: { state?: EscalationState; idle?: Set<string> } = {}) {
     rebuilds: [] as string[],
     rebuildResult: { outcome: 'done', detail: 'rebuilt op-1' } as SupervisorActionResult,
     inputs: [] as string[],
+    moves: [] as Array<{ employeeId: string; toAccount: string; reason: string; actor: string; during: boolean }>,
+    moveInFlight: undefined as string | undefined,
+    moveRefusal: undefined as Error | undefined,
     audits: [] as SupervisorAuditEntry[],
     logs: [] as string[],
     stored: options.state ?? EMPTY_ESCALATION_STATE,
@@ -151,6 +157,19 @@ function office(options: { state?: EscalationState; idle?: Set<string> } = {}) {
       w.inputs.push(`${sessionId}:${key}`);
       return { outcome: 'done' };
     },
+    movePlan: async (input, actor) => {
+      if (w.moveRefusal) throw w.moveRefusal;
+      // The grant is asked by the move service during the request, as the requester capture does.
+      const during = escalations.permitsPlanMove(
+        { employeeId: FIXER, sessionId: 'session-' + FIXER, sessionGeneration: 1 },
+        input.employeeId,
+        input.toAccount
+      );
+      w.moves.push({ ...input, actor: actor.name, during });
+      w.moveInFlight = 'move-1';
+      return { id: 'move-1', phase: 'checking' };
+    },
+    moveInFlight: () => w.moveInFlight,
     newId: () => `e${String(++ids).padStart(7, '0')}-0000-4000-8000-000000000000`,
     load: () => w.stored,
     save: async (state) => {
@@ -303,17 +322,24 @@ describe('the grant', () => {
     ).toBe(false);
   });
 
-  it('moves the employee only to the plan recorded as the choice, and only while it is signed in', () => {
+  it('moves the employee only to the plan recorded as the choice, while signed in, and only as its own request', () => {
     const signedIn = (id: string) => id === 'plan-pro';
-    expect(escalationPermits(escalation(), fixer, STUCK, 'movePlan', { toAccount: 'plan-pro', signedIn })).toBe(false);
+    const moving = true;
+    expect(escalationPermits(escalation(), fixer, STUCK, 'movePlan', { toAccount: 'plan-pro', signedIn, moving })).toBe(
+      false
+    );
     const chosen = escalation({
       planChoice: { at: T0, accountId: 'plan-pro', label: 'Claude Pro', reason: 'room left' },
     });
-    expect(escalationPermits(chosen, fixer, STUCK, 'movePlan', { toAccount: 'plan-pro', signedIn })).toBe(true);
-    expect(escalationPermits(chosen, fixer, STUCK, 'movePlan', { toAccount: 'plan-max', signedIn })).toBe(false);
-    expect(escalationPermits(chosen, fixer, STUCK, 'movePlan', { toAccount: 'plan-pro', signedIn: () => false })).toBe(
+    expect(escalationPermits(chosen, fixer, STUCK, 'movePlan', { toAccount: 'plan-pro', signedIn, moving })).toBe(true);
+    // A move the agent forces past the escalation's own request (and so past the plan fallback) is refused.
+    expect(escalationPermits(chosen, fixer, STUCK, 'movePlan', { toAccount: 'plan-pro', signedIn })).toBe(false);
+    expect(escalationPermits(chosen, fixer, STUCK, 'movePlan', { toAccount: 'plan-max', signedIn, moving })).toBe(
       false
     );
+    expect(
+      escalationPermits(chosen, fixer, STUCK, 'movePlan', { toAccount: 'plan-pro', signedIn: () => false, moving })
+    ).toBe(false);
   });
 
   it("stands in for the recovery and model permissions in the company's own checks, for that employee only", async () => {
@@ -618,12 +644,91 @@ describe('what the agent may do', () => {
     // Choosing again with the same advice tells nobody twice.
     await f.escalations.choosePlan(id, f.agent, { accountId: 'plan-pro', reason: 'still', better });
     expect(f.w.owner).toHaveLength(1);
-    // The move may go to the recorded plan only; a read before the move is allowed once a choice is recorded.
-    expect(f.escalations.permitsPlanMove(f.fixer, STUCK, 'plan-pro')).toBe(true);
-    expect(f.escalations.permitsPlanMove(f.fixer, STUCK, undefined)).toBe(true);
-    expect(f.escalations.permitsPlanMove(f.fixer, STUCK, 'plan-max')).toBe(false);
-    expect(f.escalations.permitsPlanMove(f.fixer, OTHER, 'plan-pro')).toBe(false);
+    // A recorded choice alone opens no move: only the escalation's own request through the plan fallback does.
+    expect(f.escalations.permitsPlanMove(f.fixer, STUCK, 'plan-pro')).toBe(false);
     expect(f.escalations.forEmployee(STUCK)?.planChoice).toMatchObject({ accountId: 'plan-pro' });
+  });
+
+  it('never chooses a plan billed per use or one where extra usage was seen', async () => {
+    const f = office();
+    await f.tick(30);
+    const id = f.open()!.id;
+    for (const accountId of ['plan-api', 'plan-extra'])
+      await expect(f.escalations.choosePlan(id, f.agent, { accountId, reason: 'x' })).rejects.toMatchObject({
+        code: 'ESCALATION_PLAN_SPENDS_MONEY',
+      });
+  });
+
+  it('moves the employee through the plan fallback to the recorded plan, and keeps the grant while the move runs', async () => {
+    const f = office();
+    await f.tick(30);
+    const id = f.open()!.id;
+    const actor = (name: string, current: () => boolean) => ({
+      name,
+      executor: () => {
+        if (!current()) throw new Error('grant gone');
+        return {} as never;
+      },
+    });
+    await expect(
+      f.escalations.movePlan(id, f.agent, { accountId: 'plan-pro', reason: 'room' }, actor)
+    ).rejects.toMatchObject({
+      code: 'ESCALATION_PLAN_NOT_CHOSEN',
+    });
+    await f.escalations.choosePlan(id, f.agent, { accountId: 'plan-pro', reason: 'Pro has room' });
+    await expect(
+      f.escalations.movePlan(id, { kind: 'owner' }, { accountId: 'plan-pro', reason: 'x' }, actor)
+    ).rejects.toMatchObject({
+      code: 'ESCALATION_AGENT_ONLY',
+    });
+    expect(await f.escalations.movePlan(id, f.agent, { accountId: 'plan-pro', reason: 'Pro has room' }, actor)).toEqual(
+      {
+        moveId: 'move-1',
+        phase: 'checking',
+      }
+    );
+    expect(f.w.moves).toEqual([
+      { employeeId: STUCK, toAccount: 'plan-pro', reason: 'Pro has room', actor: 'Ada', during: true },
+    ]);
+    // While the move is the plan fallback's move in flight, the grant holds and the escalation stays open.
+    expect(f.escalations.permitsPlanMove(f.fixer, STUCK, 'plan-pro')).toBe(true);
+    expect(f.escalations.permitsPlanMove(f.fixer, STUCK, 'plan-max')).toBe(false);
+    await expect(f.escalations.close(id, f.agent, 'fixed', 'moved')).rejects.toMatchObject({
+      code: 'ESCALATION_MOVE_IN_FLIGHT',
+    });
+    await f.tick(120);
+    expect(f.open()?.id).toBe(id);
+    // Once the move has ended, the grant no longer opens a move, and the escalation closes as usual.
+    f.w.moveInFlight = undefined;
+    expect(f.escalations.permitsPlanMove(f.fixer, STUCK, 'plan-pro')).toBe(false);
+    await f.tick(1);
+    expect(f.w.stored.escalations[0]).toMatchObject({
+      outcome: 'timed-out',
+      planMove: { accountId: 'plan-pro', moveId: 'move-1' },
+    });
+    expect(f.w.audits.map((row) => row.action)).toContain('supervisor_escalation_plan_move');
+  });
+
+  it('says why the plan fallback refused the move, and opens no move after it', async () => {
+    const f = office();
+    await f.tick(30);
+    const id = f.open()!.id;
+    await f.escalations.choosePlan(id, f.agent, { accountId: 'plan-pro', reason: 'room' });
+    f.w.moveRefusal = Object.assign(new Error('Another plan move the office requested is still in flight'), {
+      status: 409,
+    });
+    await expect(
+      f.escalations.movePlan(id, f.agent, { accountId: 'plan-pro', reason: 'room' }, (name) => ({
+        name,
+        executor: () => ({}) as never,
+      }))
+    ).rejects.toMatchObject({
+      code: 'ESCALATION_PLAN_MOVE_REFUSED',
+      status: 409,
+      message: expect.stringContaining('still in flight'),
+    });
+    expect(f.open()?.planMove).toBeUndefined();
+    expect(f.escalations.permitsPlanMove(f.fixer, STUCK, 'plan-pro')).toBe(false);
   });
 });
 
@@ -654,7 +759,8 @@ describe('the brief', () => {
       '/input {key: "compact" | "escape"}',
       '/rebuild',
       '/plan-choice',
-      'POST /api/plans/moves/force',
+      '/plan-move {accountId, reason}',
+      'BILLED PER USE',
       '/clear',
       'never',
     ])

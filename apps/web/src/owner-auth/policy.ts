@@ -178,6 +178,7 @@ const AGENT_ROUTES = new Set([
   'POST /api/company/escalations/:id/input',
   'POST /api/company/escalations/:id/rebuild',
   'POST /api/company/escalations/:id/plan-choice',
+  'POST /api/company/escalations/:id/plan-move',
   'POST /api/company/escalations/:id/close',
   'GET /api/agent/memory-brief', // the calling agent's own session-start brief; the handler resolves the exact session
   'POST /api/agent/memory-scope', // fixed configured IDs; actual current employee and owner grant checked by handler
