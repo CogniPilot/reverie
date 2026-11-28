@@ -462,7 +462,7 @@ let
         test/header-stats-style.test.ts test/heic-jpeg-core.test.ts test/help-modal-shortcuts.test.ts test/history-list-controls.test.ts \
         test/history-notice-reveal.test.ts test/history-truncation-notice.test.ts test/home-path-abbreviation.test.ts \
         test/home-screen-exited-rows.test.ts test/home-sessions.test.ts test/hook-secret-selfheal.test.ts test/hooks-config.test.ts \
-        test/host-gpu.test.ts test/version-backup.test.ts test/unknown-keys.test.ts test/host-wake-banner.test.ts test/host-window-detach.test.ts test/http-contract.test.ts \
+        test/host-gpu.test.ts test/version-backup.test.ts test/unknown-keys.test.ts test/data-check.test.ts test/host-wake-banner.test.ts test/host-window-detach.test.ts test/http-contract.test.ts \
         test/http-range.test.ts test/i18n-branding.test.ts test/image-paste-trap.test.ts test/image-watcher.test.ts \
         test/independent-pairing-cold-retirement.test.ts test/input-cjk.test.ts test/input-socket-map.test.ts test/integration-flows.test.ts \
         test/intent-store.test.ts test/journal-map.test.ts test/keyboard-shortcuts.test.ts test/laptop-stop-agent-client.test.ts \

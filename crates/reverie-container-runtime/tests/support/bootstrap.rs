@@ -20,6 +20,13 @@ pub(super) fn run() -> ExitCode {
             println!("managed-provider-guard");
             ExitCode::SUCCESS
         }
+        "reverie" if args.get(1).is_some_and(|argument| argument == "check-data") => {
+            println!(
+                "{}",
+                json!({"argv": &args[1..], "console": env::var("REVERIE_DATA_DIR").unwrap()})
+            );
+            ExitCode::SUCCESS
+        }
         "reverie" => {
             let value = |key| env::var(key).unwrap();
             println!(

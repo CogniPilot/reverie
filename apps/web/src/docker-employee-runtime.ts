@@ -99,6 +99,8 @@ export const DockerRuntimeConfiguration = z
     workerGpu: DockerWorkerGpu.optional(),
   })
   .strict();
+/** Where the image keeps its runtime configuration. */
+export const BOXED_RUNTIME_CONFIGURATION = '/etc/reverie/boxed-runtime.json';
 /**
  * The image's runtime configuration. A key this build does not know (one a newer image builder added) is logged and
  * left out instead of stopping the office: the configuration is the image's own and is never written here.
@@ -138,7 +140,7 @@ function config(): {
   stamp: () => string;
   close: () => void;
 } {
-  const path = '/etc/reverie/boxed-runtime.json',
+  const path = BOXED_RUNTIME_CONFIGURATION,
     fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   let closed = false;
   let closeState: { kind: 'open' | 'closing' | 'closed' } | { kind: 'failed'; cause: unknown } = { kind: 'open' };

@@ -17,6 +17,8 @@ mod tests;
 #[derive(Clone, Copy)]
 enum ReplyPolicy {
     Json,
+    /// A log stream: its standard output, as text.
+    Stream,
     AbsentContainer,
     ContainerOrAbsent,
 }
@@ -198,6 +200,9 @@ impl Engine {
             return Ok(Value::Null);
         }
         require(success, "DEPLOYMENT_ENGINE_REFUSED")?;
+        if matches!(reply, ReplyPolicy::Stream) {
+            return Ok(Value::String(standard_output(&bytes)));
+        }
         if matches!(reply, ReplyPolicy::ContainerOrAbsent) {
             require(status == hyper::StatusCode::OK, "DEPLOYMENT_ENGINE_REFUSED")?;
             let value: Value = serde_json::from_slice(&bytes)?;
@@ -258,4 +263,58 @@ impl Engine {
         )
         .map(|_| ())
     }
+}
+impl Engine {
+    /// Creates a container under `name`, which the caller makes unique.
+    pub(super) fn create_named(&self, name: &str, body: &Value) -> Result<String> {
+        let created = self.json(
+            "POST",
+            &format!("/containers/create?name={name}"),
+            Some(body),
+        )?;
+        Ok(model::cid(model::string(&created, "Id")?)?.to_owned())
+    }
+    /// Waits for the container to exit and returns its exit code.
+    pub(super) fn wait(&self, id: &str, timeout: Duration) -> Result<i64> {
+        let waited =
+            self.json_with_policy("POST", &format!("/containers/{id}/wait"), None, timeout, 0)?;
+        waited["StatusCode"]
+            .as_i64()
+            .ok_or_else(|| DeploymentError::new("DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN"))
+    }
+    /// The last lines the container wrote to standard output.
+    pub(super) fn output(&self, id: &str) -> Result<String> {
+        let output = self.request_with_policy(
+            "GET",
+            &format!("/containers/{id}/logs?stdout=1&stderr=0&tail=64"),
+            None,
+            Duration::from_secs(75),
+            0,
+            ReplyPolicy::Stream,
+        )?;
+        Ok(output.as_str().unwrap_or_default().to_owned())
+    }
+    pub(super) fn remove(&self, id: &str) -> Result<()> {
+        self.json("DELETE", &format!("/containers/{id}?force=1"), None)
+            .map(|_| ())
+    }
+}
+
+/// Docker's log stream of a container without a terminal: frames of an eight-byte header (the stream, three zero
+/// bytes, a big-endian length) and that many bytes. Standard output (stream 1) is kept.
+fn standard_output(mut bytes: &[u8]) -> String {
+    let mut output = Vec::new();
+    while let Some((header, rest)) = bytes.split_first_chunk::<8>() {
+        let length = usize::try_from(u32::from_be_bytes([
+            header[4], header[5], header[6], header[7],
+        ]))
+        .unwrap_or(usize::MAX)
+        .min(rest.len());
+        let (frame, after) = rest.split_at(length);
+        if header[0] == 1 {
+            output.extend_from_slice(frame);
+        }
+        bytes = after;
+    }
+    String::from_utf8_lossy(&output).into_owned()
 }

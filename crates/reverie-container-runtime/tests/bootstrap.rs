@@ -420,3 +420,24 @@ fn speech_starts_only_for_the_opted_in_local_web_service() {
             .unwrap()
     ));
 }
+
+#[test]
+fn the_data_check_hands_the_paths_to_the_office_and_writes_nothing() {
+    let root = Root::new();
+    let data = root.data();
+    let output = succeeded(root.command().arg("--check-data").output().unwrap());
+    let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+    let console = data.join("console");
+    assert_eq!(
+        value["argv"],
+        json!(["check-data", "--data", console.to_str().unwrap()])
+    );
+    assert_eq!(value["console"], json!(console));
+    // Nothing was prepared: no folder, credential, .env, version marker or backup.
+    assert!(!data.exists());
+    assert!(
+        !String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("synthetic")
+    );
+}

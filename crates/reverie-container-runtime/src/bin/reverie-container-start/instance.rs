@@ -29,7 +29,7 @@ impl Instance {
         let directory = File::open(&data)?;
         let _lock = Flock::lock(directory, FlockArg::LockExclusive)
             .map_err(|(_, error)| io::Error::from(error))?;
-        let console = PathBuf::from(setting("REVERIE_DATA_DIR", data.join("console")));
+        let console = console_directory(&data);
         for path in [
             data.join("console"),
             data.join("backups"),
@@ -82,6 +82,11 @@ impl Instance {
             command.env("REVERIE_VERSION_BACKUP_FAILED", failure);
         }
     }
+}
+
+/// The console data directory of the instance at `data`.
+pub(super) fn console_directory(data: &Path) -> PathBuf {
+    PathBuf::from(setting("REVERIE_DATA_DIR", data.join("console")))
 }
 
 fn read_value(path: &Path) -> io::Result<Vec<u8>> {

@@ -113,6 +113,17 @@ anything:
   filesystem. The size of a compressed archive is not known in advance and is
   not part of the requirement.
 
+- data the new image cannot start on (`DEPLOYMENT_DATA_CHECK_REFUSED`, or
+  `DEPLOYMENT_DATA_CHECK_FAILED` when the check ended without its report).
+  Every apply, with or without a backup, first runs the candidate image's
+  `reverie-start --check-data` in a throwaway container: the console data
+  mounted read-only, no network, a read-only root, no capabilities and none of
+  the office's ports or other mounts. It reads company.json and the image's
+  runtime configuration with the code the new office starts with. `detail.problems`
+  names each file and the reason. The container is removed afterwards. An image
+  without the `org.reverie.website.data-check` label predates the check and is
+  updated as before.
+
 `reverie-deployment --root ROOT check-storage [--rehearsal-root DIR]
 [--compress-backup]` runs the same storage checks at any time, including before
 preview, and changes nothing.

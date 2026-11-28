@@ -18,6 +18,11 @@ fn setting(name: &str, default: impl AsRef<OsStr>) -> OsString {
         .unwrap_or_else(|| default.as_ref().to_owned())
 }
 
+/// The mounted instance directory.
+fn data_root() -> PathBuf {
+    PathBuf::from(setting("REVERIE_DATA", DEFAULT_DATA))
+}
+
 fn configured_command() -> (OsString, Vec<OsString>) {
     let mut arguments = env::args_os().skip(1);
     match arguments.next() {
@@ -37,7 +42,7 @@ fn configured_command() -> (OsString, Vec<OsString>) {
 
 fn prepare() -> io::Result<(instance::Instance, OsString)> {
     umask(Mode::from_bits_truncate(0o077));
-    let data = PathBuf::from(setting("REVERIE_DATA", DEFAULT_DATA));
+    let data = data_root();
     let runtime = instance::Instance::prepare(data)?;
     let previous_path = setting("PATH", "/usr/local/bin:/usr/bin:/bin");
     let path =
@@ -93,7 +98,34 @@ fn launch(instance: &instance::Instance, path: &OsStr) -> io::Error {
     command.args(arguments).exec()
 }
 
+/// `--check-data`: hands the data to the office's own read-only check (`reverie check-data`) with the paths a start
+/// would use. It creates and writes nothing, so a deployment can run it from a new image with the data mounted
+/// read-only before it stops the office.
+fn check_data() -> io::Error {
+    let data = data_root();
+    let console = instance::console_directory(&data);
+    Command::new("reverie")
+        .arg("check-data")
+        .arg("--data")
+        .arg(&console)
+        .env("REVERIE_DATA", &data)
+        .env("REVERIE_DATA_DIR", &console)
+        .exec()
+}
+
+fn exit_code(error: &io::Error) -> ExitCode {
+    ExitCode::from(match error.kind() {
+        ErrorKind::NotFound => 127,
+        _ => 126,
+    })
+}
+
 fn main() -> ExitCode {
+    if env::args_os().nth(1).as_deref() == Some(OsStr::new("--check-data")) {
+        let error = check_data();
+        eprintln!("reverie-start: could not run the data check: {error}");
+        return exit_code(&error);
+    }
     let (instance, path) = match prepare() {
         Ok(prepared) => prepared,
         Err(error) => {
@@ -103,8 +135,5 @@ fn main() -> ExitCode {
     };
     let error = launch(&instance, &path);
     eprintln!("reverie-start: could not launch command: {error}");
-    ExitCode::from(match error.kind() {
-        ErrorKind::NotFound => 127,
-        _ => 126,
-    })
+    exit_code(&error)
 }

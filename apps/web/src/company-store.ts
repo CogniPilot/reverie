@@ -93,6 +93,11 @@ export function serviceAuthorityFits(state: Pick<CompanyState, 'serviceGrants' |
   return serviceAuthorityBytes(state) + reserve <= SERVICE_AUTHORITY_BUDGET;
 }
 
+/** Parses company.json as the store reads it: keys a newer version wrote are taken out and returned, not fatal. */
+export function readCompanyState(text: string): { value: CompanyState; unknown: UnknownKey[] } {
+  return parseKeepingUnknownKeys(CompanyStateSchema, JSON.parse(text));
+}
+
 export class CompanyStore {
   publishDockerPoolObservation(
     receipt: DockerPoolReconciliationReceipt, beforeDigest:string, authority:()=>void
@@ -264,7 +269,7 @@ export class CompanyStore {
    * every write puts them back (`#keepingUnknownKeys`). Any other problem still fails the read.
    */
   #read(text: string): CompanyState {
-    const { value, unknown } = parseKeepingUnknownKeys(CompanyStateSchema, JSON.parse(text));
+    const { value, unknown } = readCompanyState(text);
     const names = unknown.map(describeUnknownKey).join(', ');
     if (names && names !== this.#unknownKeysLogged)
       console.warn(`[company] ${this.file} holds keys this version does not know (${names}); they are kept`);
@@ -571,7 +576,7 @@ export class CompanyStore {
             let current: CompanyState;
             let unknown: UnknownKey[] = [];
             try {
-              ({ value: current, unknown } = parseKeepingUnknownKeys(CompanyStateSchema, JSON.parse(await fs.readFile(this.file, 'utf8'))));
+              ({ value: current, unknown } = readCompanyState(await fs.readFile(this.file, 'utf8')));
             } catch (error) {
               if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || this.existed) throw error;
               current = structuredClone(this.state);

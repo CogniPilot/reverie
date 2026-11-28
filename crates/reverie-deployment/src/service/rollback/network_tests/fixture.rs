@@ -296,6 +296,14 @@ impl Fixture {
             format!("/containers/{}/json", "b".repeat(64)),
             candidate(&operation),
         );
+        // The candidate image predates the data check, so updates proceed as they did before it.
+        port.set(
+            format!(
+                "/images/{}/json",
+                operation.plan.body["Image"].as_str().unwrap()
+            ),
+            image('f'),
+        );
         if adopting {
             configure_adoption(&port, &health, &operation, &mut source);
         }

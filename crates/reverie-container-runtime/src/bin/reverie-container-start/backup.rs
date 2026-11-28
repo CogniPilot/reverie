@@ -78,7 +78,9 @@ fn required(bytes: u64) -> u64 {
 
 fn available(path: &Path) -> io::Result<u64> {
     let space = nix::sys::statvfs::statvfs(path).map_err(io::Error::from)?;
-    Ok(space.blocks_available().saturating_mul(space.fragment_size()))
+    Ok(space
+        .blocks_available()
+        .saturating_mul(space.fragment_size()))
 }
 
 /// The entries of `directory` that are copied, by name.

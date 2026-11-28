@@ -1,6 +1,7 @@
 use super::*;
 use reverie_host::deployment_snapshot::{RehearsalRoot, SnapshotTools};
 use std::io::{Read, Write};
+mod data_check;
 mod live_accounts;
 mod preflight;
 mod restore;
@@ -141,6 +142,7 @@ impl DeploymentService {
         )?;
         pins.running_mounts(&source)?;
         self.refuse_shared_writers(&source)?;
+        self.check_candidate_data(operation)?;
         self.verify_effect_pins(operation, pins)?;
         operation.attempt("stop-attempt")?;
         self.engine.stop(model::string(&source, "Id")?)?;
@@ -183,6 +185,7 @@ impl DeploymentService {
             )?;
             pins.running_mounts(&source)?;
             self.refuse_shared_writers(&source)?;
+            self.check_candidate_data(&operation)?;
             deadline.check()?;
             operation.record("unverified-backup-accepted", &json!({"backupVerified":false,
                 "backupCreated":false,"policy":"explicit-owner-skip-backup","sourceDataDeleted":false}))?;
@@ -332,6 +335,7 @@ impl DeploymentService {
             rehearsal,
             deadline.snapshot(),
         )?;
+        self.check_candidate_data(operation)?;
         deadline.check()?;
         if let Some((root, _)) = rehearsal {
             // Retention later removes only what this journal names.
