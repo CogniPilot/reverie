@@ -275,6 +275,17 @@ command of its own: it is the command `status` and a failed apply already name
 for this stage, and it decides from what it observes, as it does after its own
 attempt.
 
+A later update takes the claim over from such an operation as from any
+restored one; the default bridge may differ as described below. While an
+earlier update still holds the claim and has not ended, `prepare` refuses with
+`DEPLOYMENT_PREDECESSOR_NOT_TERMINAL` before it changes anything:
+`detail.operation` and `detail.stage` name that update, and the output's
+`rollbackCommand` is the command that closes it. Run it, then run `prepare`
+again; the new preview stays valid as long as the office was not restarted in
+between. A journal record that a step needs and that does not exist is
+reported as `DEPLOYMENT_RECORD_MISSING` with `detail.record` naming it, not as
+a general `DEPLOYMENT_IO_UNAVAILABLE`.
+
 ### After a Docker Engine restart
 
 Restarting the Engine (a host upgrade restarting `docker.service`, for one)

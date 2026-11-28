@@ -239,3 +239,90 @@ fn a_running_model_container_of_the_newer_office_refuses_and_a_stopped_one_does_
         },
     );
 }
+
+#[test]
+fn a_claim_held_by_an_update_stuck_at_its_stop_names_the_operation_to_close() {
+    namespace(
+        "a_claim_held_by_an_update_stuck_at_its_stop_names_the_operation_to_close",
+        || {
+            let f = Fixture::engine_bind();
+            stuck(&f);
+            let current = started_by_hand(&f);
+            let error = f
+                .operation
+                .claim_terminal(&current, None, &f.service.engine)
+                .err()
+                .unwrap();
+            assert_eq!(error.code(), "DEPLOYMENT_PREDECESSOR_NOT_TERMINAL");
+            let detail = error.detail().unwrap();
+            assert_eq!(detail["operation"], f.operation.plan.operation);
+            assert_eq!(detail["stage"], "STOP_UNCONFIRMED");
+            assert_eq!(detail["closedBy"], "rollback");
+            assert_eq!(rollback(&f).unwrap().stage, "RESTORED");
+            // Docker's recreated default bridge is the only network difference.
+            assert_eq!(
+                f.operation
+                    .claim_terminal(&current, None, &f.service.engine)
+                    .unwrap(),
+                "RESTORED"
+            );
+            let mut moved = current.clone();
+            moved["NetworkSettings"]["Networks"]["api"]["NetworkID"] = json!("4".repeat(64));
+            assert_eq!(
+                f.operation
+                    .claim_terminal(&moved, None, &f.service.engine)
+                    .err()
+                    .unwrap()
+                    .code(),
+                "DEPLOYMENT_NETWORK_CHANGED"
+            );
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn the_next_update_prepares_after_the_observed_restore() {
+    namespace(
+        "the_next_update_prepares_after_the_observed_restore",
+        || {
+            use crate::service::rollback::network_tests::fixture::{candidate, planned};
+            let f = Fixture::engine_bind();
+            stuck(&f);
+            assert_eq!(rollback(&f).unwrap().stage, "RESTORED");
+            // A new preview of the office as it runs now.
+            let current = started_by_hand(&f);
+            let topology = crate::networks::Topology::capture(&current, &f.service.engine).unwrap();
+            let next = planned(&f.service, &current, topology, None, "d".repeat(32));
+            let name = temporary_name(&next, "candidate");
+            let created = "c".repeat(64);
+            f.port.set(
+                format!("POST /containers/create?name={name}"),
+                json!({"Id":created,"Warnings":[]}),
+            );
+            let mut sleeping = candidate(&next);
+            sleeping["Id"] = json!(created);
+            observe(&f, &created, sleeping);
+            f.port.clear();
+            let status = f.service.prepare(&next.plan.operation).unwrap();
+            assert_eq!(status.stage, "PREPARED");
+            assert_eq!(
+                f.port.posts(),
+                vec![format!("POST /containers/create?name={name}")]
+            );
+            assert_eq!(f.operation.status().unwrap().stage, "SUPERSEDED");
+            let claim = fs::read(
+                f.service
+                    .installation
+                    .state
+                    .join("console-deployment-active.json"),
+            )
+            .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&claim).unwrap()["operation"],
+                next.plan.operation
+            );
+            f.close_adoption();
+        },
+    );
+}

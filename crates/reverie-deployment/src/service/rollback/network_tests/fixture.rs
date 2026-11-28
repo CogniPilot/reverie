@@ -335,6 +335,7 @@ impl Fixture {
             .unwrap()
         });
         let operation = operation(&service, &source, topology, writers);
+        prepared(&operation);
         installation::exclusive_json(
             &service
                 .installation
@@ -514,6 +515,16 @@ fn operation(
     topology: Topology,
     writers: Option<crate::live_accounts::Inventory>,
 ) -> Operation {
+    planned(service, source, topology, writers, "c".repeat(32))
+}
+/// A preview of `source` recorded as operation `id`, before its prepare.
+pub(in crate::service) fn planned(
+    service: &DeploymentService,
+    source: &Value,
+    topology: Topology,
+    writers: Option<crate::live_accounts::Inventory>,
+    id: String,
+) -> Operation {
     let (body, refreshed) = model::create_body_selection(
         source,
         &image('e'),
@@ -527,7 +538,7 @@ fn operation(
     pins.close().unwrap();
     let preview = DeploymentPreview {
         claim_adoption: None,
-        operation: "c".repeat(32),
+        operation: id,
         container: "fixture".into(),
         source_id: "a".repeat(64),
         source_image: image('e')["Id"].as_str().unwrap().into(),
@@ -544,7 +555,7 @@ fn operation(
             .as_ref()
             .map(crate::live_accounts::Inventory::preview),
     };
-    let operation = Operation::create(
+    Operation::create(
         &service.installation.state,
         Plan {
             claim_adoption: None,
@@ -560,7 +571,9 @@ fn operation(
             live_account_writers: writers,
         },
     )
-    .unwrap();
+    .unwrap()
+}
+fn prepared(operation: &Operation) {
     operation
         .record("candidate", &json!({"id":"b".repeat(64)}))
         .unwrap();
@@ -570,9 +583,9 @@ fn operation(
             &json!({"candidateId":"b".repeat(64),"validated":true}),
         )
         .unwrap();
-    operation
 }
-fn candidate(operation: &Operation) -> Value {
+/// The sleeping candidate of `operation` as the Engine reports it after its create.
+pub(in crate::service) fn candidate(operation: &Operation) -> Value {
     let mut config = operation.plan.body.clone();
     config.as_object_mut().unwrap().remove("HostConfig");
     config.as_object_mut().unwrap().remove("NetworkingConfig");

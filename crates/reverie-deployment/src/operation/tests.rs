@@ -162,3 +162,12 @@ fn network_operation_roundtrips_only_in_its_new_format_and_exact_request() {
     }
     fs::remove_dir_all(operation.directory).unwrap();
 }
+
+#[test]
+fn a_missing_record_the_operation_must_hold_is_named() {
+    let operation = fixture_operation();
+    let error = operation.candidate().err().unwrap();
+    fs::remove_dir_all(&operation.directory).unwrap();
+    assert_eq!(error.code(), "DEPLOYMENT_RECORD_MISSING");
+    assert_eq!(error.detail().unwrap()["record"], "candidate");
+}
