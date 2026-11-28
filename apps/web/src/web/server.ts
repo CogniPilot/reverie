@@ -123,7 +123,7 @@ import { deliverRecoveryPrompt } from '../company-recovery-prompt.js';
 import { CompanyWake } from '../company-wake.js';
 import { EmployeeSupervisor } from '../employee-supervisor.js';
 import { officeSupervisorPorts } from '../employee-supervisor-office.js';
-import { OfficeSelfRestart, OfficeSelfRestartRecord, operationHoldsRestart, ownCdiDevices, ownRestartPolicy } from '../office-self-restart.js';
+import { OfficeSelfRestart, OfficeSelfRestartRecord, operationHoldsRestart, ownCdiDevices, ownRestartPolicy, planMoveHoldsRestart } from '../office-self-restart.js';
 import { EmployeeSupervisorStore } from '../employee-supervisor-store.js';
 import { SupervisorEscalations } from '../supervisor-escalation.js';
 import { officeEscalationPorts } from '../supervisor-escalation-office.js';
@@ -2772,15 +2772,8 @@ export class WebServer extends EventEmitter {
         allowed: () => this.companyService.view(undefined).settings.supervisorAutoRepair !== false,
         // Every employee is asked, in the office or not: a move or a laptop operation of anyone is cut off by a restart.
         operation: async () => {
-          const moves = await planMoves.list(undefined);
-          if (
-            moves.some(
-              (row) =>
-                !['completed', 'failed'].includes(row.phase) &&
-                (row.backend === 'docker' || row.phase !== 'recovery-required')
-            )
-          )
-            return 'a plan move that is open';
+          const move = await planMoveHoldsRestart(planMoves);
+          if (move) return move;
           if (
             this.companyService
               .registeredEmployees()
