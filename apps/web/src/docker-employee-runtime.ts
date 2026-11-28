@@ -295,6 +295,8 @@ export class DockerEmployeeRuntime {
   readonly #viewPending = new Set<string>();
   /** Attaches of a restore that are still running, given up at their deadline or not, by employee. */
   readonly #attaching = new Map<string, Promise<DockerExistingViewRestoration>>();
+  /** Of those, the ones given up at their deadline: no longer restoring for anyone, though no second one starts. */
+  readonly #overdue = new Set<string>();
   #viewSettled?: (sessionId: string) => void;
   #resourceConvergence?: ReturnType<DockerResourceRevisionService['convergeAll']>;
   #resourceTimer?: ReturnType<typeof setInterval>;
@@ -1272,9 +1274,13 @@ export class DockerEmployeeRuntime {
     if (options.settled) this.#viewSettled = options.settled;
     return this.#restore(undefined, options.deadlineMs);
   }
-  /** The office's terminal of this employee's laptop is still being attached after the office started. */
+  /**
+   * The office's terminal of this employee's laptop is still being attached after the office started. An attach past
+   * its deadline no longer counts, whether or not it has returned: the employee is then one whose terminal is not
+   * connected, for the supervisor's ordinary ladder (`viewer-lost`), never one that everything leaves alone forever.
+   */
   viewRestoring(employeeId: string): boolean {
-    return this.#viewPending.has(employeeId) || this.#attaching.has(employeeId);
+    return this.#viewPending.has(employeeId) || (this.#attaching.has(employeeId) && !this.#overdue.has(employeeId));
   }
   /** `viewRestoring` for the employee of this session. */
   viewRestoringSession(sessionId: string): boolean {
@@ -1436,6 +1442,7 @@ export class DockerEmployeeRuntime {
       .finally(() => {
         if (this.#attaching.get(employeeId) !== running) return;
         this.#attaching.delete(employeeId);
+        this.#overdue.delete(employeeId);
         this.#viewIdle(employee);
       })
       .catch(() => {});
@@ -1446,6 +1453,7 @@ export class DockerEmployeeRuntime {
           `[docker-employee-continuation] the terminal of employee ${employeeId} was not attached within ` +
             `${Math.round(deadlineMs / 1000)} s; it is held and tried again later`
         );
+        if (this.#attaching.get(employeeId) === running) this.#overdue.add(employeeId);
         resolve(expire());
       }, deadlineMs);
       timer.unref?.();

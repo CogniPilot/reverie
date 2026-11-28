@@ -1957,7 +1957,13 @@ export class WebServer extends EventEmitter {
     this.companyWake = new CompanyWake({
       company: () => companyStore.snapshot(),
       saved: (id) => this.store.getSession(id) ?? undefined,
-      ...(dockerRuntime ? { dockerWake: (employee: CompanyEmployee, allowed: () => boolean) => dockerRuntime.attachExistingEmployee(employee, allowed) } : {}),
+      // A terminal attached by a wake (the supervisor's reconnect after a restore gave up) also resumes the chat that
+      // waited for it, as the restore's own attach does.
+      ...(dockerRuntime ? { dockerWake: async (employee: CompanyEmployee, allowed: () => boolean) => {
+        const outcome = await dockerRuntime.attachExistingEmployee(employee, allowed);
+        if (outcome === 'attached') void this.chatroomService.resumeDelivery(employee.sessionId).catch(() => undefined);
+        return outcome;
+      } } : {}),
       ...(process.env.REVERIE_WORKER_SOCKET ? { nativeHealth: (id: string) => {
         const employee=this.companyService.registeredEmployees().find(e=>e.sessionId===id);
         return employee ? this.workerProviderHealth?.read(employee)?.state ?? 'unknown' as const : 'unknown' as const;

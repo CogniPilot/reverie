@@ -829,21 +829,28 @@ background, one laptop after the other, and starts chat delivery and every
 loop at once. An attach that has not finished after three minutes is given
 up for that pass: the laptop reads
 `DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED` and is tried again by the
-ten-second reconciliation, and no second attach of it starts while the first
-has not returned. Until an employee's terminal is attached, or its attach has
-returned, that employee alone waits: chat delivery keeps the employee's
-messages, including those queued before the restart, and shows `waitingFor:
-the office is still attaching its terminal after a restart`. An attach that
-returns without the terminal (past its deadline, or failed) drops nothing:
-those deliveries, and everything posted to the employee meanwhile, wait for
-the next attach of that terminal and are delivered then. Until the attach
-has returned, the supervisor reports the employee as busy and takes no step; the plan fallback and the crash wake
-leave it alone; the model service types no `/model`; and the assignment goal
-service types neither a rules reminder nor a goal, and waits further until
+ten-second reconciliation, and the restore starts no second attach of it while
+the first has not returned. Until an employee's terminal is attached, its
+attach has returned, or its attach passed that deadline, that employee alone
+waits: chat delivery keeps the employee's messages, including those queued
+before the restart, and shows `waitingFor: the office is still attaching its
+terminal after a restart`; the supervisor reports the employee as busy and
+takes no step; the plan fallback and the crash wake leave it alone; the
+model service types no `/model`; and the assignment goal service types
+neither a rules reminder nor a goal, and waits further until
 chat delivery has put that employee's deliveries from before the restart back
-in its queue (the employee's `assignmentGoal.waiting` says which). A restore
-that fails as a whole is tried again after ten
-seconds, then at doubling intervals up to every five minutes.
+in its queue (the employee's `assignmentGoal.waiting` says which).
+
+From the deadline on, an attach that hangs keeps nothing waiting: the
+supervisor sees a terminal that is not connected (`viewer-lost`) and repairs
+it on its ordinary ladder (`reconnect-viewer`, a wake that attaches the
+terminal afresh while the attach given up is told to stop at its next check).
+An attach that ends without the terminal (past its deadline, or failed) drops
+nothing: the employee's deliveries from before the restart, and everything
+posted to it meanwhile, wait for the next attach of that terminal, by the
+restore or by such a wake, and are delivered then. A restore that fails as a
+whole is tried again after ten seconds, then at doubling intervals up to every
+five minutes.
 
 Nothing the office does on a timer should hold everyone else up while it
 waits. The nightly chat backup runs SQLite's full integrity check of the live

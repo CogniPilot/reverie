@@ -1722,7 +1722,7 @@ describe('in-place Docker existing-view renewal', () => {
       vi.useRealTimers();
     }
   });
-  it('gives up a laptop attach that hangs at its deadline and says whose terminal is still being restored', async () => {
+  it('gives up a laptop attach that hangs at its deadline, and from then on leaves its employee to the ladder', async () => {
     const f = await runtimeFixture();
     const capture = f.captured.getMockImplementation()!;
     let release!: () => void;
@@ -1737,12 +1737,16 @@ describe('in-place Docker existing-view renewal', () => {
     expect(f.runtime.viewRestoringSession(sid)).toBe(true);
     expect(f.runtime.viewRestoring('another-employee')).toBe(false);
     expect(await restore).toMatchObject([{ state: 'held', code: 'DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED' }]);
-    // The attach given up has not returned: still being restored, and nothing has been said to be settled.
-    expect(f.runtime.viewRestoring(eid)).toBe(true);
-    expect(settled).toEqual([]);
-    release();
-    await vi.waitFor(() => expect(f.runtime.viewRestoring(eid)).toBe(false));
+    // The attach given up has not returned, and may never: the employee is no longer being restored for anyone, so the
+    // supervisor treats its terminal as not connected and repairs it, and delivery is told its turn is over.
+    expect(f.runtime.viewRestoring(eid)).toBe(false);
+    expect(f.runtime.viewRestoringSession(sid)).toBe(false);
     expect(settled).toEqual([sid]);
+    // A later restore pass still starts no second attach beside it.
+    expect(await f.runtime.restoreExistingViews()).toMatchObject([{ state: 'held', code: 'DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED' }]);
+    release();
+    await vi.waitFor(() => expect(settled).toEqual([sid, sid]));
+    expect(f.runtime.viewRestoring(eid)).toBe(false);
     // It was told to stop at its next check: the late attach published no view.
     expect(f.session.dockerContinuationViewCurrent).toBe(false);
     expect(f.attach).not.toHaveBeenCalled();
