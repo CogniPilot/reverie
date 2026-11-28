@@ -6,17 +6,19 @@
 //! data, and an office that moves the GPU again makes it anew or replaces it. Only the container
 //! under the model container's name that carries this office's labels is stopped. A failure to
 //! stop it never keeps the original office down; its outcome is journaled as
-//! `model-container-stop`.
+//! `model-container-stop`, and a journal that cannot be written (a full disk) does not keep it
+//! down either: the record is best effort, the start of the original office is not.
 use super::*;
 
 impl DeploymentService {
-    pub(super) fn stop_model_container(&self, operation: &Operation) -> Result<()> {
+    pub(super) fn stop_model_container(&self, operation: &Operation) {
         let plan = &operation.plan;
-        if !model::model_container::moved(&plan.source, &plan.body)? {
-            return Ok(());
+        // Without the plan's answer the office cannot tell whether a model container is its own to stop.
+        if !model::model_container::moved(&plan.source, &plan.body).unwrap_or(false) {
+            return;
         }
         let outcome = self.model_container_stopped(&plan.container);
-        operation.record("model-container-stop", &outcome)
+        let _ = operation.record("model-container-stop", &outcome);
     }
 
     fn model_container_stopped(&self, office: &str) -> Value {

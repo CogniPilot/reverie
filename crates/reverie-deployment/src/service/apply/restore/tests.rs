@@ -688,3 +688,21 @@ fn restoring_an_office_that_never_had_its_gpu_moved_asks_nothing_of_a_model_cont
         },
     );
 }
+
+#[test]
+fn a_model_container_stop_that_cannot_be_journaled_still_starts_the_original_office() {
+    namespace(
+        "a_model_container_stop_that_cannot_be_journaled_still_starts_the_original_office",
+        || {
+            let f = Fixture::gpu_office();
+            f.port.absent("fixture-model");
+            // The record cannot be written (as on a full disk): something already holds its name.
+            std::fs::create_dir(f.operation.directory.join("model-container-stop.json")).unwrap();
+            restore_gpu_office(&f);
+            assert_eq!(f.port.posts(), vec![start(&source_id())]);
+            assert_eq!(status(&f).stage, "RESTORED");
+            std::fs::remove_dir(f.operation.directory.join("model-container-stop.json")).unwrap();
+            f.close_adoption();
+        },
+    );
+}

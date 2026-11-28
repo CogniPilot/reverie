@@ -110,7 +110,7 @@ impl DeploymentService {
             )?;
             self.engine.rename(source_id, &operation.plan.container)?;
         }
-        self.stop_model_container(operation)?;
+        self.stop_model_container(operation);
         if source["State"]["Running"] == false {
             self.engine.start(source_id)?;
         }
