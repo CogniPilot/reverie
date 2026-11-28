@@ -37,6 +37,13 @@ export const SUBMIT_VERIFY_DELAYS_MS: readonly number[] = [
 ];
 
 /**
+ * How long after an Enter a pane is not idle for anyone else's write, though it may not look busy yet: the turn that
+ * Enter starts is not on screen at once, and meanwhile the composer reads empty. The check's second look (5 s): the
+ * first, at 2 s, sees the common case taken, and the second covers a pane that was slow to paint.
+ */
+export const SUBMIT_SETTLE_MS = SUBMIT_VERIFY_DELAYS_MS[0] + SUBMIT_VERIFY_DELAYS_MS[1];
+
+/**
  * A long paste that the CLI folded into a placeholder instead of showing its text. Codex draws
  * `[Pasted Content 1801 chars]`, so the composer never starts with the prompt's head and the
  * check used to read it as somebody else's text and stop, leaving a room delivery unsent for

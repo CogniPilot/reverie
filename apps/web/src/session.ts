@@ -158,7 +158,7 @@ import { EXEC_TIMEOUT_MS } from './config/exec-timeout.js';
 import { getCli } from './config/cli-registry/registry.js';
 import { accountReplacementProfile } from './utils/account-replacement-profile.js';
 import { resolvedStockProtocol } from './utils/resolved-stock-protocol.js';
-import { composerGlyphVerified, composerIsEmpty, promptStillInComposer, SubmitVerifier } from './session-submit-verifier.js';
+import { composerGlyphVerified, composerIsEmpty, promptStillInComposer, SUBMIT_SETTLE_MS, SubmitVerifier } from './session-submit-verifier.js';
 import { withWriteGate } from './submit-settle.js';
 import { compileVersionRegex } from './config/cli-registry/patterns.js';
 import { resolveSessionCliVersion } from './utils/cli-resolver.js';
@@ -6880,6 +6880,14 @@ export class Session extends EventEmitter {
     return composerIsEmpty(screen !== undefined ? screen : this._mux.capturePaneText?.(this._muxSession.muxName, undefined, { escapes: true }), glyph);
   }
 
+  /**
+   * A line was submitted a moment ago (SUBMIT_SETTLE_MS), or a submit check is still deciding about one: the turn it
+   * starts may not show yet, so the pane is not idle for another write though it looks it.
+   */
+  private _submitSettling(): boolean {
+    return !!this._submitVerifier?.armed || Date.now() - this._lastSubmitAt < SUBMIT_SETTLE_MS;
+  }
+
   /** Idle and showing an empty composer on a harness whose composer glyph is verified; held input reads as not idle. */
   /**
    * This Claude session's own transcript, for delivery evidence: found only by the conversation id the CLI itself reported
@@ -6892,7 +6900,7 @@ export class Session extends EventEmitter {
 
   /** `screen`: a styled capture of the pane read just before (`readScreenStyledAsync`); otherwise the pane is read now. */
   composerProvablyIdle(screen?: string | null): boolean {
-    return !this._inputHeldForRecovery() && !this._viewerInputHeld && this._idleForWake(null, true, screen);
+    return !this._inputHeldForRecovery() && !this._viewerInputHeld && !this._submitSettling() && this._idleForWake(null, true, screen);
   }
 
   /** `screen`: as for `composerProvablyIdle`. */
@@ -6920,7 +6928,8 @@ export class Session extends EventEmitter {
     }
     // Idle-only is decided here, at the write, not by the route's earlier look: a turn can start during any await before it.
     // The check and the claim below (_beginMuxWrite) run with no await between them, so two wakes cannot both pass.
-    if (options.requireIdle && (!this._mux || !this._muxSession || !this._idleForWake(null, true))) {
+    // Not right after an Enter either, whoever pressed it: the turn it started may not show yet.
+    if (options.requireIdle && (!this._mux || !this._muxSession || this._submitSettling() || !this._idleForWake(null, true))) {
       options.onIdleRefused?.();
       return false;
     }

@@ -1805,6 +1805,14 @@ agent, so it does not delay the switch. Claude Code's faint placeholder after a
 failed request ("Once fixed, resend your message") counts as an empty composer.
 `GET /api/company/employees/:id/model` says why a switch is still pending.
 
+A pane is never idle for the office's typing for 5 seconds after any Enter
+(the office's own or the owner's), nor while the check that confirms a
+submitted line is still deciding. Right after Enter the turn it starts is not
+on screen yet and the composer reads empty; the submit check's second look, 5
+seconds after the write, is when a slow pane has shown it. This holds for chat
+delivery, `/model`, `/compact`, assignment goals, the rules reminder and an
+owed handoff alike.
+
 When the first turn on the model the office switched to fails at once with
 "Prompt is too long", the office types `/compact` once for that switch (Claude
 Code's own command: it shortens the conversation and keeps it), under the same
