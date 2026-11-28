@@ -646,9 +646,13 @@ Object.assign(ReverieApp.prototype, {
   async _loadChatRooms(preferId) {
     const res = await this._chatApi('/api/chatrooms');
     if (!res.ok) {
+      // The rooms shown stay, marked stale with the reason (chat-app.js roomsStaleNote), until a read succeeds.
+      this._chatRoomsStale = { error: res.error || '', at: this._chatRoomsReadAt || null };
       this.showToast?.(`Chat: ${res.error}`, 'error');
       return;
     }
+    this._chatRoomsStale = null;
+    this._chatRoomsReadAt = Date.now();
     this._chatRooms = (res.data.rooms || []).map((room) => this._chatFilterHistory(room));
     this._chatSelf = res.data.self || null;
     // What the server can do (unread counts, direct messages): the conversation shell shows only that.

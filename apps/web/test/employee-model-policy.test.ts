@@ -10,13 +10,18 @@ import {
   modelMatchesDisplay,
   paneRefusesCommand,
   planEmployeeModel,
+  promptTooLongAfterSwitch,
   readModelConfirmation,
   readModelLimit,
   type ModelPlanInput,
 } from '../src/employee-model-policy.js';
+import { composerIsEmpty } from '../src/session-submit-verifier.js';
 import {
   ACCOUNT_LIMIT,
   DRAFT,
+  RESEND_PLACEHOLDER,
+  RESEND_PLACEHOLDER_FAINT,
+  incidentFrame,
   FOOTER,
   IDLE,
   MENU,
@@ -218,5 +223,48 @@ describe('the next step for an employee', () => {
       kind: 'none',
       reason: 'fallback-limited',
     });
+  });
+});
+
+describe('the pane of an employee whose every turn failed on a per-model limit (Stan, 2026-11-27)', () => {
+  const now = Date.UTC(2026, 10, 27, 12, 0);
+  it('reads the placeholder Claude Code shows after a failed request as an empty composer', () => {
+    for (const placeholder of [RESEND_PLACEHOLDER, RESEND_PLACEHOLDER_FAINT]) {
+      const screen = incidentFrame(placeholder);
+      expect(composerIsEmpty(screen, glyph)).toBe(true);
+      expect(paneRefusesCommand(screen, glyph)).toBeNull();
+    }
+    // The same words typed by somebody are a draft, and a draft is never typed over.
+    expect(paneRefusesCommand(incidentFrame('Once fixed, resend your message'), glyph)).toBe('composer-not-empty');
+  });
+  it('reads the limit inside a failed compaction as the per-model limit, with its reset', () => {
+    expect(readModelLimit(incidentFrame(), now)).toEqual({
+      family: 'fable',
+      resetAt: Date.UTC(2026, 11, 2, 23, 0),
+      surface: 'notice',
+    });
+    expect(
+      planEmployeeModel({
+        fallbackModel: 'claude-opus-5-5',
+        display: 'Fable 5.2',
+        limit: readModelLimit(incidentFrame(), now),
+        now,
+      })
+    ).toMatchObject({ kind: 'fallback', escape: false, record: { family: 'fable', to: 'claude-opus-5-5' } });
+  });
+});
+
+describe('a conversation too long for the model switched to', () => {
+  const nudge =
+    '❯ Reverie: your fable usage limit was reached, so you now run on claude-opus-5-5. Continue where you left off.';
+  it('reads only a failed turn below the /model on the same frame', () => {
+    const switched = ['❯ /model claude-opus-5-5', '  ⎿  Set model to Opus 5.5'];
+    expect(promptTooLongAfterSwitch(frame([...switched, nudge, '  ⎿  Prompt is too long']), glyph)).toBe(true);
+    // The failures from before the switch, a turn that worked, the /model's own turn, a /compact's turn.
+    expect(promptTooLongAfterSwitch(incidentFrame(), glyph)).toBe(false);
+    expect(promptTooLongAfterSwitch(frame([...switched, nudge, '● Reading the room.']), glyph)).toBe(false);
+    expect(promptTooLongAfterSwitch(frame(switched), glyph)).toBe(false);
+    expect(promptTooLongAfterSwitch(frame([...switched, '❯ /compact', '  ⎿  Prompt is too long']), glyph)).toBe(false);
+    expect(promptTooLongAfterSwitch(frame([...switched, nudge, '  ⎿  API Error: 500']), glyph)).toBe(false);
   });
 });

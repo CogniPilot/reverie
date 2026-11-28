@@ -43,10 +43,10 @@ export interface UsageLimitDetection {
 
 /**
  * Limit phrases that indicate Claude stopped on a usage limit.
- * `\blimit reached` covers all "<X> limit reached" footer variants.
+ * `\blimit reached` covers all "<X> limit reached" footer variants. The apostrophe may be plain or typographic.
  */
 const LIMIT_PHRASE_PATTERN =
-  /(?:\blimit\s+reached\b|you'?ve\s+hit\s+your\s+(?:\w+\s+)?limit\b|you'?re\s+out\s+of\s+extra\s+usage\b)/gi;
+  /(?:\blimit\s+reached\b|you['’]?ve\s+hit\s+your\s+(?:\w+\s+)?limit\b|you['’]?re\s+out\s+of\s+extra\s+usage\b)/gi;
 
 /**
  * Reset-time spec following a limit phrase. Captures:

@@ -198,6 +198,7 @@ import { PushSubscriptionStore } from '../push-store.js';
 import webpush from 'web-push';
 import { sendChatPush } from '../chat-push.js';
 import { SseStreamManager } from './sse-stream-manager.js';
+import { ClientChurnMeter, churnPeer, countAbandonedRequests } from './client-churn.js';
 import { deriveTabLayoutSseHint } from './tab-layout-sse.js';
 import { deriveWebviewSseHint } from './webview-sse.js';
 import {
@@ -578,6 +579,8 @@ export class WebServer extends EventEmitter {
    */
   private remoteWake: RemoteWakeRegistry | null = null;
   private sse: SseStreamManager;
+  /** Stream reopens and abandoned requests per client over the last ten minutes, for the owner (client-churn.ts). */
+  private readonly clientChurn = new ClientChurnMeter();
   private store = getStore();
   private statePublicationUnsubscribe?: () => void;
   private muxMetadataUnsubscribe?: () => void;
@@ -1205,6 +1208,9 @@ export class WebServer extends EventEmitter {
 
     installResponseEnvelope(this.app, this.basePath);
 
+    // Requests a client left before their answer was written (client-churn.ts), for the owner's stats.
+    countAbandonedRequests(this.app, this.clientChurn);
+
     // Anti-DNS-rebinding Host allowlist + cross-site (CSRF) Origin guard. Registered
     // before auth so forged cross-site / rebound requests are rejected up front, even
     // on the default no-password install. See docs/reports/security-review-2026-06-09.md.
@@ -1450,6 +1456,7 @@ export class WebServer extends EventEmitter {
       // 127.0.0.1; detect tunnel traffic via Cf-Connecting-Ip header instead.
       const isRemote = !!req.headers['cf-connecting-ip'];
       this.sse.addBoundClient(reply, sessionFilter, isRemote, clientId, subscriptionBinding(req), query.streamNonce, readAdmission);
+      this.clientChurn.streamOpened(clientId ?? `peer:${churnPeer(req)}`, churnPeer(req));
 
       // Send initial state
       // Use light state for SSE init to avoid sending 2MB+ terminal buffers
@@ -1615,7 +1622,7 @@ export class WebServer extends EventEmitter {
         ['plan-usage', 'routines'].some((name) => serviceVerifier({ service: ownerAuth, ctx }, name)(req)),
       this.rustRouteChannel(SUBSCRIPTION_PROFILES)
     );
-    registerSystemRoutes(this.app, ctx, verifiedOwner, this.rustRouteChannel(SETTINGS));
+    registerSystemRoutes(this.app, ctx, verifiedOwner, this.rustRouteChannel(SETTINGS), () => this.clientChurn.snapshot());
     registerLaptopPowerRoutes(this.app, {
       verifiedOwner,
       stopIntent: async () => {

@@ -55,7 +55,8 @@ export interface DiskBudgetEmployee {
 export interface DiskBudgetNoticeTarget {
   readonly pid: number | null;
   readonly isWorking: boolean;
-  readonly providerDispatchHeld: boolean;
+  /** Input to the running provider is not admitted (not `providerDispatchHeld`, which fences only a new launch). */
+  readonly providerInputHeld: boolean;
   readonly terminalInputHeld: boolean;
   readonly paneDialog?: string | null;
   /** A session attached to a remote host is not this office's to prompt about local disk. */
@@ -257,7 +258,7 @@ export class EmployeeDiskBudgetService {
 /** Live here, not held, not mid-turn, no dialog on screen, and a composer that takes text. */
 function readyForNotice(session: DiskBudgetNoticeTarget): boolean {
   if (session.pid === null || session.remote) return false;
-  if (session.providerDispatchHeld || session.terminalInputHeld) return false;
+  if (session.providerInputHeld || session.terminalInputHeld) return false;
   if (session.isWorking || session.paneDialog) return false;
   return session.canAcceptChatInput?.() !== false;
 }

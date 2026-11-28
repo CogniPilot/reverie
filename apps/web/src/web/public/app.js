@@ -171,9 +171,80 @@ HTMLCanvasElement.prototype.getContext = function(type, ...args) {
 //   respawn:stepSent, respawn:aiCheckStarted, respawn:aiCheckCompleted,
 //   respawn:aiCheckFailed, respawn:aiCheckCooldown
 // How long an SSE stream must stay open before the reconnect backoff starts over
-// (connectSSE). Longer than a stream that is cut right after its init frame,
-// shorter than any real outage the fast first retry is meant for.
-const SSE_STABLE_OPEN_MS = 10000;
+// (connectSSE). Longer than a stream that is cut right after its init frame or
+// after its first few events (a browser short of memory drops its own
+// connections every few seconds), shorter than any real outage the fast first
+// retry is meant for.
+const SSE_STABLE_OPEN_MS = 30000;
+// How long the terminal socket must stay open before its reconnect backoff
+// starts over (_connectWs), for the same reason.
+const WS_STABLE_OPEN_MS = 30000;
+
+/**
+ * The wait before SSE reconnect attempt `attempts` (1 = the first): nominally
+ * 200 ms, 500 ms, 1 s, 2 s, 4 s ... capped at 30 s, and each drawn at random
+ * between half the nominal wait and all of it, so the tabs of one office do not
+ * come back in step after an outage. `random` is Math.random by default.
+ */
+function sseRetryDelay(attempts, random = Math.random) {
+  const nominal = attempts <= 1 ? 200 : Math.min(500 * Math.pow(2, attempts - 2), 30000);
+  return Math.round(nominal / 2 + (random() * nominal) / 2);
+}
+
+/** At most this many of the page's own state reads run at once after a (re)connect (handleInit). */
+const INIT_WAVE_PARALLEL = 4;
+
+/**
+ * The state reads one (re)connect starts (handleInit), run at most `limit` at a
+ * time instead of all at once. A newer (re)connect aborts the older wave: reads
+ * not started yet are dropped, and running ones see its signal abort. A read is
+ * started synchronously when a slot is free, so the first ones go out at once.
+ */
+class InitWave {
+  constructor(limit = INIT_WAVE_PARALLEL) {
+    this.limit = limit;
+    this.controller = new AbortController();
+    this.queue = [];
+    this.active = 0;
+  }
+
+  get aborted() {
+    return this.controller.signal.aborted;
+  }
+
+  /** Run `task(signal)` when a slot is free; resolves with its result, or undefined if the wave was aborted first. */
+  run(task) {
+    return new Promise((resolve) => {
+      this.queue.push({ task, resolve });
+      this._next();
+    });
+  }
+
+  abort() {
+    this.controller.abort();
+    for (const { resolve } of this.queue.splice(0)) resolve(undefined);
+  }
+
+  _next() {
+    while (!this.aborted && this.active < this.limit && this.queue.length) {
+      const { task, resolve } = this.queue.shift();
+      this.active++;
+      let running;
+      try {
+        running = Promise.resolve(task(this.controller.signal));
+      } catch {
+        running = Promise.resolve();
+      }
+      running
+        .catch(() => undefined)
+        .then((value) => {
+          this.active--;
+          resolve(this.aborted ? undefined : value);
+          this._next();
+        });
+    }
+  }
+}
 
 const _SSE_HANDLER_MAP = [
   // Core
@@ -1603,12 +1674,55 @@ class ReverieApp {
    */
   _sseFilterSessionId(sessionId) {
     if (this._tilesOwnTerminal?.()) return window.ReverieTileGrid?.TILE_GRID_SSE_FILTER || sessionId;
+    if (this._terminalHidden && sessionId) return window.ReverieTileGrid?.TERMINAL_HIDDEN_SSE_FILTER || sessionId;
     return sessionId;
+  }
+
+  /**
+   * The main terminal left the screen (the conversation view is shown) or came
+   * back. While it is away its socket is closed and the stream's filter names
+   * TERMINAL_HIDDEN_SSE_FILTER, so no output is sent for a terminal nobody is
+   * looking at. When it comes back the socket reopens and, as after any drop,
+   * its first open reads the buffer again. This uses only the socket's own
+   * intentional close and open, the ones every session switch makes: input
+   * queued meanwhile stays in the durable queue and goes out over HTTP or the
+   * reopened socket, exactly once, as across a switch. The tile grid keeps its
+   * own sockets and is left alone.
+   */
+  setTerminalHidden(hidden) {
+    if (!!this._terminalHidden === hidden) return;
+    this._terminalHidden = hidden;
+    if (this._tilesOwnTerminal?.()) return;
+    const id = this.activeSessionId;
+    if (hidden) this._disconnectWs();
+    if (id) void this._updateSseSubscription(id);
+    if (!hidden && id) {
+      this._wsOutputGapSession = id;
+      this._connectWs(id);
+    }
   }
 
   /** A live stream belongs to this page; the persistent device/input issuer is shared by tabs. */
   _liveStreamClientId() {
     return this._wsTabNonce;
+  }
+
+  /**
+   * Replace `source` after a failed live-subscription update, on the same
+   * jittered backoff as a dropped stream (sseRetryDelay). The stream in place
+   * keeps running until then; a newer stream cancels the replacement.
+   */
+  _replaceSseLater(source) {
+    if (this.eventSource !== source) return;
+    this._clearTimer('_sseStableTimer');
+    this.reconnectAttempts = (this.reconnectAttempts || 0) + 1;
+    const delay = sseRetryDelay(this.reconnectAttempts);
+    this._clearTimer('sseReconnectTimeout');
+    this._nextSseRetryAt = Date.now() + delay;
+    this.sseReconnectTimeout = setTimeout(() => {
+      this.sseReconnectTimeout = null;
+      if (this.eventSource === source) this.connectSSE();
+    }, delay);
   }
 
   _updateSseSubscription(sessionId) {
@@ -1637,7 +1751,7 @@ class ReverieApp {
             }),
             signal: controller.signal,
           });
-        } catch { /* The metadata update may have taken effect. Reconnect read-only. */ }
+        } catch { /* The metadata update may have taken effect. Reconnect read-only, later. */ }
         finally {
           clearTimeout(timer);
           if (state.controller === controller) state.controller = null;
@@ -1651,8 +1765,10 @@ class ReverieApp {
           this.showToast('Sign in again to refresh terminal output. Unsaved drafts are kept.', 'error');
         }
         // No POST replay: the new stream requests the latest selection with a
-        // fresh connection nonce and the browser's current authentication.
-        this.connectSSE();
+        // fresh connection nonce and the browser's current authentication. It is
+        // opened on the stream's own backoff, never at once: a server that keeps
+        // refusing the update must not be met with a new stream every time.
+        this._replaceSseLater(source);
         return;
       }
     })().finally(() => { state.running = null; });
@@ -2276,11 +2392,10 @@ class ReverieApp {
       source.close();
       // Clear any existing reconnect timeout before setting new one (prevents orphaned timeouts)
       this._clearTimer('sseReconnectTimeout');
-      // Exponential backoff: 200ms, 500ms, 1s, 2s, 4s, ... up to 30s
-      // Fast first retry (200ms) for server-restart case (COM deploy),
-      // then ramp up for real network issues.
-      const delay = this.reconnectAttempts <= 1 ? 200
-        : Math.min(500 * Math.pow(2, this.reconnectAttempts - 2), 30000);
+      // Exponential backoff with jitter (sseRetryDelay): about 200ms, 500ms, 1s,
+      // 2s, 4s, ... up to 30s. Fast first retry for the server-restart case
+      // (COM deploy), then ramp up for real network issues.
+      const delay = sseRetryDelay(this.reconnectAttempts);
       // Feeds the "Retrying in Ns" countdown. With a 30s cap on the backoff, a
       // silent wait that long is indistinguishable from a hung app.
       this._nextSseRetryAt = Date.now() + delay;
@@ -3875,6 +3990,11 @@ class ReverieApp {
    */
   _connectWs(sessionId) {
     this._disconnectWs();
+    // Not while the terminal is off screen (setTerminalHidden): it opens when the terminal is shown, and reads the buffer then.
+    if (this._terminalHidden) {
+      this._wsOutputGapSession = sessionId;
+      return;
+    }
     this._wsState = 'connecting';
     this._updateConnectionIndicator();
 
@@ -3899,7 +4019,13 @@ class ReverieApp {
       if (this._ws === ws) {
         this._wsReady = true;
         this._wsState = 'connected';
-        this._wsReconnectAttempts = 0;
+        // The backoff starts over only once this socket has STAYED open: one
+        // that opens and is cut again at once keeps backing off.
+        this._clearTimer('_wsStableTimer');
+        this._wsStableTimer = setTimeout(() => {
+          this._wsStableTimer = null;
+          if (this._ws === ws) this._wsReconnectAttempts = 0;
+        }, WS_STABLE_OPEN_MS);
         this._updateConnectionIndicator();
         // Send a typed resize over the fresh socket: syncs PTY dims after
         // (re)connects AND registers the desktop sizing claim server-side —
@@ -3969,6 +4095,7 @@ class ReverieApp {
       this._ws = null;
       this._wsSessionId = null;
       this._wsReady = false;
+      this._clearTimer('_wsStableTimer');
       this._stopMobileResizeRetry();
 
       // Decide what to do next from the close code + how many consecutive
@@ -4009,7 +4136,18 @@ class ReverieApp {
       this._wsOutputGapSession = sessionId;
 
       const stillActive = this.activeSessionId === sessionId;
-      if (plan.action === 'give-up') {
+      if (plan.action === 'refused') {
+        // 4003: the server refused this connection (Host, Origin or owner). A
+        // retry gets the same answer, so this socket is not retried; the HTTP
+        // fallback stays, and reconnecting by hand or a reload tries again.
+        this._wsState = stillActive ? 'fallback' : 'disconnected';
+        this._updateConnectionIndicator();
+        if (stillActive)
+          this.showToast?.(
+            'The server refused the live terminal connection, so it is not retried. Output still arrives more slowly; reload the page after signing in again.',
+            'warning'
+          );
+      } else if (plan.action === 'give-up') {
         this._wsState = stillActive ? 'fallback' : 'disconnected';
         this._updateConnectionIndicator();
       } else if (plan.action === 'reconnect') {
@@ -4905,6 +5043,9 @@ class ReverieApp {
     // Car mode was on when the page went away: reopen it (car-mode.js).
     this._restoreCarMode?.();
     const gen = ++this._initGeneration;
+    // This (re)connect's state reads, four at a time; an older wave still running is aborted.
+    this._initWave?.abort();
+    const wave = (this._initWave = new InitWave());
 
     // CJK input form: controlled by user setting (with server env as override)
     this._serverCjkOverride = data.inputCjkForm || false;
@@ -4918,7 +5059,7 @@ class ReverieApp {
     // back with an empty session list. The reboot-restore offer is built at boot,
     // before any client could be listening, so re-read it on every init rather than
     // only on the page-load path.
-    this.refreshRebootRestoreBanner?.();
+    void wave.run((signal) => this.refreshRebootRestoreBanner?.(signal));
 
     // Update version displays (header and toolbar)
     if (data.version) {
@@ -4987,7 +5128,7 @@ class ReverieApp {
 
     // (Re)read the owner tab layout on every init, including SSE reconnects: a
     // tab:layoutChanged sent while this client was disconnected is never replayed.
-    this._loadTabLayout();
+    void wave.run(() => this._loadTabLayout());
 
     if (data.respawnStatus) {
       this.respawnStatus = data.respawnStatus;
@@ -5019,7 +5160,7 @@ class ReverieApp {
 
     // Approvals Inbox: re-seed pending prompts from the server so alerts
     // survive reloads and SSE reconnects (methods in approvals-ui.js).
-    this.seedApprovals?.();
+    void wave.run((signal) => this.seedApprovals?.(signal));
 
     // Start/stop system stats polling based on session count
     if (this.sessions.size > 0) {
@@ -5046,7 +5187,8 @@ class ReverieApp {
       // This ensures connection lines are drawn to the correct tabs
       // Clear the in-memory map first to ensure fresh state from storage
       this.subagentParentMap.clear();
-      this.loadSubagentParentMap().then(() => {
+      void wave.run(() => this.loadSubagentParentMap()).then(() => {
+        if (wave.aborted) return;
         // Apply stored parent associations to agents
         for (const [agentId, sessionId] of this.subagentParentMap) {
           const agent = this.subagents.get(agentId);
@@ -5129,7 +5271,7 @@ class ReverieApp {
         // backoff reconnect, but if it is not on this session (dead socket, or
         // a give-up) nothing else would re-establish it from here.
         if (this._wsSessionId !== restoreId) this._connectWs(restoreId);
-        void this._onSessionNeedsRefresh({ id: restoreId });
+        void wave.run(() => this._onSessionNeedsRefresh({ id: restoreId }));
         // The split pane's second terminal reconnects on its own backoff (up to
         // 10 s between tries); the server is back now, so skip the wait. A no-op
         // while its socket is open, stopped for good, or destroyed.

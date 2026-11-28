@@ -2,7 +2,7 @@
  * @fileoverview Pure decisions behind an employee's Claude model (employee-model-service.ts).
  *
  * Everything here reads a captured pane frame or plain values and returns DATA; nothing types, waits or
- * stores. Three questions are answered:
+ * stores. Four questions are answered:
  *
  * - Is this pane safe to type a slash command into right now (`paneRefusesCommand`)? Only an idle
  *   composer that reads empty, with no dialog, menu, first-run screen or running turn on screen.
@@ -12,6 +12,8 @@
  *   is not one: switching models does not lift it.
  * - What should happen next (`planEmployeeModel`): nothing, a switch to the recorded choice, a fallback
  *   off a limited model, or a restore once the stated reset time has passed.
+ * - Did the first turn on a model just switched to fail because the conversation no longer fits it
+ *   (`promptTooLongAfterSwitch`)? Then the service sends `/compact` once.
  *
  * Model names: Claude's statusline reports a display name ("Opus 5.5"), a choice is an id
  * ("claude-opus-5-5") or a family alias ("opus"). `modelMatchesDisplay` compares their words.
@@ -25,6 +27,7 @@ import { stripAnsi } from './utils/index.js';
 import { detectUsageLimitPause } from './usage-limit-patterns.js';
 import { paneDialogFooter } from './session-activity.js';
 import { composerBody } from './session-submit-verifier.js';
+import { failedAtOnce, paneTurns } from './pane-turn-outcome.js';
 
 /** Claude model families a per-model limit can name. */
 export const MODEL_FAMILIES = ['fable', 'opus', 'sonnet', 'haiku'] as const;
@@ -264,4 +267,23 @@ export function planEmployeeModel(input: ModelPlanInput): ModelPlan {
 /** The one line typed after a fallback, so the agent's stopped turn resumes. Fixed, trusted text. */
 export function fallbackNudge(to: string, family: string, resetText: string | undefined): string {
   return `Reverie: your ${family} usage limit was reached, so you now run on ${to}${resetText ? ` until about ${resetText}` : ''}. Continue where you left off.`;
+}
+
+/**
+ * Whether the newest turn on the frame, started after a `/model` on the same frame, ended at once with "Prompt is too
+ * long": the conversation no longer fits the model just switched to. A turn that worked, a slash command's own turn and a
+ * frame that shows no `/model` above the failed turn (the failure may predate the switch) read false.
+ */
+export function promptTooLongAfterSwitch(screen: string | null | undefined, glyph: string): boolean {
+  const turns = paneTurns(screen, glyph);
+  const last = turns.at(-1);
+  const switched = turns.map((turn) => /^\/model\b/.test(turn.prompt)).lastIndexOf(true);
+  return (
+    switched >= 0 &&
+    switched < turns.length - 1 &&
+    !!last &&
+    !last.prompt.startsWith('/') &&
+    failedAtOnce(last) &&
+    last.errors.includes('prompt-too-long')
+  );
 }

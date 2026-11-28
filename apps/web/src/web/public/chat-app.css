@@ -252,6 +252,17 @@ html[data-skin='rose-pine-dawn'] .ca-root {
   font-size: 13px;
   line-height: 1.4;
 }
+/* Above a room list that could not be read again (chat-app.js roomsStaleNote). */
+.ca-stale-note {
+  margin: 8px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.4;
+}
 
 .ca-item,
 .ca-cat {

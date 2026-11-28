@@ -27,6 +27,7 @@ import { getCli } from './config/cli-registry/registry.js';
 import { findDeliveredTurn, markTranscript, type TranscriptMark } from './claude-delivery-evidence.js';
 import { STOCK_CLIS } from './config/cli-registry/stock.js';
 import { composerGlyphVerified } from './session-submit-verifier.js';
+import { failedAtOnce, lastPaneTurn } from './pane-turn-outcome.js';
 
 /**
  * Does a pane of this mode take room text as a prompt? Delivery TYPES the text and presses
@@ -81,6 +82,8 @@ export interface DeliverySession {
    * Types and clears nothing; false when the pane is not in exactly that state (Session.resubmitStranded).
    */
   resubmitStranded?(text: string, onOutcome?: (outcome: 'submitted' | 'stranded' | 'unverified') => void): boolean;
+  /** The pane's visible screen, styles kept, or null (Session.readScreen). Read for how the last wake's turn ended. */
+  readScreen?(): string | null;
 }
 
 /** A chat message that was in a delivery line. */
@@ -569,7 +572,8 @@ function wakeByRoom(
  * shown to the room and the owner.
  */
 export type DeliveryWaitReason =
-  | 'paused' | 'delivery_unavailable' | 'not_running' | 'dialog_open' | 'working' | 'input_closed' | 'unconfirmed_unread' | 'not_idle';
+  | 'paused' | 'delivery_unavailable' | 'not_running' | 'dialog_open' | 'working' | 'input_closed' | 'unconfirmed_unread' | 'not_idle'
+  | 'provider_error';
 
 /** Plain words for each reason, as the member list and `agent chat who` show them. */
 export const DELIVERY_WAIT_TEXT: Readonly<Record<DeliveryWaitReason, string>> = {
@@ -581,11 +585,17 @@ export const DELIVERY_WAIT_TEXT: Readonly<Record<DeliveryWaitReason, string>> = 
   input_closed: 'its terminal is not taking chat input',
   unconfirmed_unread: 'earlier lines are unconfirmed and its composer is not provably empty',
   not_idle: 'its terminal was not idle when the line was about to be typed',
+  provider_error: 'its last wake ended at once on a provider error, such as a usage limit or a prompt that is too long, so the next one waits a while',
 };
 /** The waits a composer that is not empty causes. Only a seat held by one of them is looked at for an unsent wake line. */
 const COMPOSER_WAITS: ReadonlySet<DeliveryWaitReason> = new Set(['input_closed', 'unconfirmed_unread', 'not_idle']);
 /** How long after Enter was pressed for an unsent wake line it may be pressed for one again: past the composer check's schedule. */
 export const UNSENT_WAKE_RETRY_MS = 2 * 60_000;
+/**
+ * How long the next wake waits after wakes whose turns ended at once on a provider error, by how many did in a row: 2, 5, 15,
+ * then 30 minutes. A turn that started any other way (a model switch, a /compact, the owner's own input) ends the series.
+ */
+export const WAKE_BACKOFF_MS: readonly number[] = [2 * 60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
 
 /** A seat whose waking lines have waited this long, for any reason but a busy turn, is reported (once per wait). */
 export const STALLED_ALERT_MS = 10 * 60_000;
@@ -619,6 +629,8 @@ export class ChatroomDelivery {
   private stalledReported = new Map<string, { since: number; at: number }>();
   /** When Enter was last asked for an unsent wake line of each session (takeUpUnsentWake). */
   private unsentWakeTaken = new Map<string, number>();
+  /** Wakes in a row whose turns ended at once on a provider error, the time the next may go in, and whether the newest is counted. */
+  private wakeBackoff = new Map<string, { failures: number; until: number; counted: boolean }>();
 
   /** When the oldest line that would wake the session was queued; undefined when none is queued. */
   private oldestWaking(sessionId: string): number | undefined {
@@ -707,8 +719,40 @@ export class ChatroomDelivery {
     if (!taken) return false;
     this.unsentWakeTaken.set(sessionId, now);
     this.lastDelivered.set(sessionId, now);
+    this.wakeWent(sessionId);
     this.checkStalled(sessionId);
     return true;
+  }
+
+  /**
+   * Whether the next wake must wait because the wakes before it failed at once. Observed 2026-11-27: an employee's every turn
+   * ended at once on "Prompt is too long · automatic compaction failed: You've hit your Fable limit", and delivery typed the
+   * same wake a dozen times into it. Now, when the newest turn on screen is a wake that ended on a provider error row with no
+   * tool call or answer, the next wake waits WAKE_BACKOFF_MS by the number of such wakes in a row. Read from the screen each
+   * time, so a turn started any other way (a /model, a /compact, the owner's own input) ends the series at once. A pane
+   * that cannot be read, or a CLI whose turns this reader does not know, never waits here.
+   */
+  private failedWakeWait(sessionId: string, session: DeliverySession, now: number): boolean {
+    const glyph = getCli(session.mode)?.capabilities.workDetect?.promptGlyph ?? '';
+    const turn = lastPaneTurn(session.readScreen?.() ?? null, glyph);
+    if (!failedAtOnce(turn) || turn?.prompt !== WAKE_LINE) {
+      this.wakeBackoff.delete(sessionId);
+      return false;
+    }
+    let backoff = this.wakeBackoff.get(sessionId);
+    if (!backoff?.counted) {
+      const failures = (backoff?.failures ?? 0) + 1;
+      const delay = WAKE_BACKOFF_MS[Math.min(failures, WAKE_BACKOFF_MS.length) - 1]!;
+      backoff = { failures, until: now + delay, counted: true };
+      this.wakeBackoff.set(sessionId, backoff);
+    }
+    return now < backoff.until;
+  }
+
+  /** A wake went in: how its turn ends is counted at the next look. */
+  private wakeWent(sessionId: string): void {
+    const backoff = this.wakeBackoff.get(sessionId);
+    if (backoff) backoff.counted = false;
   }
 
   /** Keep queued chat durable while a migration owns a session's composer. */
@@ -872,6 +916,7 @@ export class ChatroomDelivery {
     this.omitted.delete(sessionId);
     this.waits.delete(sessionId);
     this.unsentWakeTaken.delete(sessionId);
+    this.wakeBackoff.delete(sessionId);
   }
 
   /**
@@ -1170,6 +1215,10 @@ export class ChatroomDelivery {
     const now = (this.deps.now ?? Date.now)();
     const last = this.lastDelivered.get(sessionId) ?? 0;
     if (now - last < DELIVERY_SPACING_MS) return false;
+    if (this.failedWakeWait(sessionId, session, now)) {
+      this.noteWait(sessionId, 'provider_error');
+      return false;
+    }
     // Briefings and notices stay queued for the member's turn summary, even while this wake is in flight (its own prompt hook
     // can read them before the write returns); the wake stands for them but does not carry them.
     const hookItems = queue.filter(carriedByHook);
@@ -1290,6 +1339,7 @@ export class ChatroomDelivery {
       if (ok) for (const roomId of new Set(chat.map((p) => p.roomId))) this.deps.onWoken?.(sessionId, roomId, now);
       if (ok) this.noteReceived(sessionId, batch.slice(0, taken));
       if (ok) this.waits.delete(sessionId);
+      if (ok) this.wakeWent(sessionId);
       if (ok) for (const b of hookItems) b.woken = true;
       if (ok && lost > 0 && batch[0]) {
         // This wake stands for the count too: it waits, woken, for the member's hook.

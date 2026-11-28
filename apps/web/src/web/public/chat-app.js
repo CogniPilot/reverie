@@ -2477,6 +2477,8 @@ class ReverieChatApp {
     if (!initial) caWrite('session', 'reverie:view', this.view === 'debug' ? 'debug' : null);
     if (!initial && this.view === 'chat') caWrite('session', 'reverie:debug-session', null);
     this.els.root.hidden = this.view === 'debug';
+    // The terminal is on screen only in the debug view: elsewhere its socket and its output stream are let go.
+    this.app.setTerminalHidden?.(this.view !== 'debug');
     if (this.view === 'debug') this.suspendBoardFrame();
     else if (this._warmPages?.has(this.embed)) void this.openWarmPage(this.embed, { push: false });
     if (this.view === 'chat' && this.built) this.touchHint();
@@ -8989,6 +8991,8 @@ class ReverieChatApp {
     }
     this.keepFocus(sideScroll, () => {
       sideScroll.replaceChildren();
+      // A list that could not be read again is the last good one, said so with the reason; never an empty office.
+      if (this.app._chatRoomsStale) sideScroll.append(this.roomsStaleNote(this.app._chatRoomsStale));
       if (home) this.renderDmList(sideScroll);
       else this.renderChannelList(sideScroll);
     });
@@ -9619,6 +9623,7 @@ class ReverieChatApp {
       caEmployeeBySession(this.company)
     );
     if (!items.length) {
+      if (this.app._chatRoomsStale) return;
       into.append(
         this.el(
           'p',
@@ -9643,6 +9648,7 @@ class ReverieChatApp {
   }
 
   renderChannelList(into) {
+    const stale = this.app._chatRoomsStale;
     const hide = this.hideMuted;
     const shown = this.viewRooms.filter((r) => !(hide && r.muted && r.id !== this.roomId));
     const draft = this._order;
@@ -9656,7 +9662,7 @@ class ReverieChatApp {
       this.embed || this.embassy?.selected ? null : this.roomId
     );
     if (!items.length) {
-      into.append(this.el('p', 'ca-empty-note', 'No channels here yet. Use + to create one.'));
+      if (!stale) into.append(this.el('p', 'ca-empty-note', 'No channels here yet. Use + to create one.'));
       return;
     }
     const list = this.el('div', 'ca-list');
@@ -16158,7 +16164,14 @@ class ReverieChatApp {
    */
   async refreshRooms({ attempt = 0, reloadCurrent = false, keepRoom = false } = {}) {
     const res = await this.app._chatApi('/api/chatrooms');
-    if (!res.ok) return;
+    if (!res.ok) {
+      // Keep the list shown and say it is stale; it is read again when the stream is back or on Retry.
+      this.app._chatRoomsStale = { error: res.error || '', at: this.app._chatRoomsReadAt || null };
+      this.renderAll();
+      return;
+    }
+    this.app._chatRoomsStale = null;
+    this.app._chatRoomsReadAt = Date.now();
     this.app._chatRooms = (res.data.rooms || []).map((room) => this.app._chatFilterHistory(room));
     this.app._chatFeatures = res.data.features || this.app._chatFeatures;
     this.app._chatOwnerNames = Array.isArray(res.data.ownerNames) ? res.data.ownerNames : this.app._chatOwnerNames;
@@ -16173,6 +16186,26 @@ class ReverieChatApp {
       await new Promise((resolve) => setTimeout(resolve, 100 * (attempt + 1)));
       return this.refreshRooms({ attempt: attempt + 1, keepRoom: true });
     }
+  }
+
+  /** Read the room list again after a failed read: a refresh when a list is shown, else a first load. */
+  retryRooms() {
+    return this.app._chatRooms?.length ? this.refreshRooms({ keepRoom: true }) : this.loadRooms();
+  }
+
+  /** What stands above a room list that could not be read again: since when it is shown, why, and Retry. */
+  roomsStaleNote(stale) {
+    const note = this.el('div', 'ca-stale-note');
+    note.setAttribute('role', 'status');
+    const since = stale.at
+      ? `Showing the rooms as read at ${new Date(stale.at).toLocaleTimeString()}`
+      : 'The rooms could not be read yet';
+    const why = stale.error ? ` (${stale.error})` : '';
+    note.append(this.literalText('span', '', `${since}${why}. They are read again when the connection is back.`));
+    note.append(
+      this.button('ca-btn ca-stale-retry', 'Retry reading the rooms', () => void this.retryRooms(), { text: 'Retry' })
+    );
+    return note;
   }
 
   markReadSoon() {
@@ -16368,6 +16401,8 @@ function caInstall(proto) {
       const was = this._connectionStatus;
       original.setConnectionStatus?.call(this, status);
       if (status !== 'connected' || was === 'connected') return;
+      // A room list that could not be read is read again now that the stream is back.
+      if (this._chatRoomsStale) void this._chatApp?.retryRooms?.();
       if (this._chatRoomId && !this._chatApp?.embassy?.selected) this._chatBackfill?.();
     },
     // A session's state changes (a hook arrives or clears, its status changes): the member dots follow.
