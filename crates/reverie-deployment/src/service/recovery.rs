@@ -40,6 +40,28 @@ impl DeploymentService {
             Err(error) => DeploymentError::finalized(Err(error), pins.close()),
         }
     }
+    /// The original office as it runs after a return to it: the planned
+    /// container and configuration, every frozen network unchanged (the
+    /// default bridge as the recovery view has it), and any worker bridge it
+    /// has joined since the preview verified as a ready handover verifies it
+    /// (`networks::worker`), since a running office joins employees' bridges.
+    pub(super) fn restored_source_selection(
+        &self,
+        operation: &Operation,
+        current: &Value,
+    ) -> Result<()> {
+        operation.plan.source_matches_topology(current, None)?;
+        let Some(frozen) = &operation.plan.network_topology else {
+            return Ok(());
+        };
+        let joined = frozen.require_frozen_endpoints(current)?;
+        frozen.require_current(&self.engine)?;
+        if joined {
+            let observed = crate::networks::Topology::capture(current, &self.engine)?;
+            frozen.require_claim_successor(&observed, current, &self.engine)?;
+        }
+        Ok(())
+    }
     /// `rollback` over the recovery view of the operation.
     pub(super) fn recovery_rollback(&self, operation: &Operation) -> Result<DeploymentStatus> {
         let operation = self.recovery_operation(operation)?;

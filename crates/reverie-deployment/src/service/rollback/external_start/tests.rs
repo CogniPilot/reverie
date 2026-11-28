@@ -326,3 +326,48 @@ fn the_next_update_prepares_after_the_observed_restore() {
         },
     );
 }
+
+/// The bridge of an employee the running office has hired since the preview,
+/// with the office as its only member, and the office joined to it.
+fn joined_hire_bridge(f: &Fixture, labels: Value) -> Value {
+    let name = "reverie-boxed-api-12345678111141118111111111111111";
+    let id = "5".repeat(64);
+    f.port.set(
+        format!("/networks/{id}"),
+        json!({"Id":id,"Name":name,"Driver":"bridge","Scope":"local","Ingress":false,
+            "ConfigOnly":false,"Labels":labels,"Containers":{source_id():{"Name":"fixture"}}}),
+    );
+    let mut source = started_by_hand(f);
+    source["NetworkSettings"]["Networks"][name] = json!({"NetworkID":id,"Aliases":["fixture"]});
+    observe(f, &source_id(), source.clone());
+    source
+}
+
+#[test]
+fn an_office_that_joined_an_employee_bridge_since_the_preview_is_still_recorded() {
+    namespace(
+        "an_office_that_joined_an_employee_bridge_since_the_preview_is_still_recorded",
+        || {
+            let f = Fixture::engine_bind();
+            stuck(&f);
+            let foreign = json!({"reverie.boxed.employee":"12345678-1111-4111-8111-111111111111",
+                "other":"label"});
+            joined_hire_bridge(&f, foreign);
+            refused_without_effect(&f, "DEPLOYMENT_NETWORK_CHANGED", "unverified network");
+            let employee = json!({"reverie.boxed.employee":"12345678-1111-4111-8111-111111111111"});
+            let current = joined_hire_bridge(&f, employee);
+            assert_eq!(rollback(&f).unwrap().stage, "RESTORED");
+            assert!(f.port.posts().is_empty());
+            let status = f.service.status(&f.operation.plan.operation).unwrap();
+            assert_eq!(status.stage, "RESTORED");
+            let topology = crate::networks::Topology::capture(&current, &f.service.engine).unwrap();
+            assert_eq!(
+                f.operation
+                    .claim_terminal(&current, Some(&topology), &f.service.engine)
+                    .unwrap(),
+                "RESTORED"
+            );
+            f.close_adoption();
+        },
+    );
+}

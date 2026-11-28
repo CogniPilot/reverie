@@ -76,9 +76,9 @@ impl DeploymentService {
         &self,
         operation: &Operation,
         pins: &crate::pins::Pins,
-        candidate: &str,
     ) -> Result<DeploymentStatus> {
         stuck_at_stop(operation)?;
+        let candidate = &operation.candidate()?;
         let epoch = self.external_start_current(operation, pins, candidate)?;
         stuck_at_stop(operation)?;
         // The one-attempt latch, held before the receipt: no later rollback of
@@ -113,7 +113,7 @@ impl DeploymentService {
         self.require_untouched_candidate(operation, candidate)?;
         self.require_model_container_idle(operation)?;
         let after = self.engine.container(source_id)?;
-        self.original_source_selection(operation, &after)?;
+        self.restored_source_selection(operation, &after)?;
         require(
             observed(operation, &after) && Epoch::of(&after)? == epoch,
             "DEPLOYMENT_SOURCE_EPOCH_CHANGED",
@@ -130,7 +130,7 @@ impl DeploymentService {
         pins: &crate::pins::Pins,
         source: &Value,
     ) -> Result<Epoch> {
-        self.original_source_selection(operation, source)?;
+        self.restored_source_selection(operation, source)?;
         require(
             observed(operation, source)
                 && source["State"]["Paused"] == false

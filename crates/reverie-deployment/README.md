@@ -275,8 +275,10 @@ of the following twice, before and after it journals its one attempt:
   the planned process tree;
 - every bind has the identity saved at preview (the Engine socket may have
   been created again, see below);
-- every user-defined network is unchanged (the default bridge may have been
-  recreated, see below);
+- every user-defined network of the preview is unchanged (the default bridge
+  may have been recreated, see below); a worker bridge that the running office
+  has joined since, as it does when an employee enters, is accepted only when
+  it passes the checks a ready handover applies to it (`networks/worker.rs`);
 - for an office that requests its GPU itself, the newer office's model
   container is absent or stopped.
 
@@ -294,9 +296,11 @@ for this stage, and it decides from what it observes, as it does after its own
 attempt.
 
 A later update takes the claim over from such an operation as from any
-restored one; the default bridge may differ as described below. While an
-earlier update still holds the claim and has not ended, `prepare` refuses with
-`DEPLOYMENT_PREDECESSOR_NOT_TERMINAL` before it changes anything:
+restored one. As for a ready predecessor, the default bridge may differ as
+described below and checked worker bridges the office joined are carried
+forward. While an earlier update still holds the claim and has not ended,
+`prepare` refuses with `DEPLOYMENT_PREDECESSOR_NOT_TERMINAL` before it changes
+anything:
 `detail.operation` and `detail.stage` name that update, and the output's
 `rollbackCommand` is the command that closes it. Run it, then run `prepare`
 again; the new preview stays valid as long as the office was not restarted in

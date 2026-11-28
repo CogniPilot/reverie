@@ -69,6 +69,27 @@ impl Topology {
             && self.replaced_bridge.as_deref() == Some(actual.network_id.as_str())
     }
 
+    /// Every frozen endpoint of a running container is unchanged; returns
+    /// whether the container has joined other networks since. Reads no
+    /// network: the caller verifies those it joined.
+    pub(crate) fn require_frozen_endpoints(&self, container: &Value) -> Result<bool> {
+        self.validate()?;
+        let observed = endpoints(container)?;
+        for expected in &self.endpoints {
+            let actual = observed
+                .iter()
+                .find(|endpoint| endpoint.name == expected.name)
+                .ok_or_else(|| crate::DeploymentError::new(CHANGED))?;
+            require(
+                actual.aliases == expected.aliases
+                    && (actual.network_id == expected.network_id
+                        || self.replaced(expected, actual)),
+                CHANGED,
+            )?;
+        }
+        Ok(observed.len() > self.endpoints.len())
+    }
+
     /// Whether the Engine's default bridge now has another ID than the frozen
     /// one: a sign that the Engine restarted, not a proof of equal settings.
     pub(crate) fn bridge_recreated(&self, engine: &Engine) -> bool {

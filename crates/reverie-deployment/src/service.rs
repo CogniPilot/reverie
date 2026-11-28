@@ -454,7 +454,7 @@ impl DeploymentService {
             operation.plan.candidate_matches(&current, &self.engine)?;
             self.source_current(operation, false)?;
         } else {
-            self.original_source_selection(operation, &current)?;
+            self.restored_source_selection(operation, &current)?;
         }
         require(
             current["State"]["Running"] == true

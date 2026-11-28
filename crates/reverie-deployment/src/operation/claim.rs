@@ -87,25 +87,38 @@ impl Operation {
             self.plan.candidate_matches(current, engine)
         } else {
             require(terminal == "RESTORED", NOT_TERMINAL)?;
-            self.assert_restored_source(current, engine)
+            self.assert_restored_source(current, current_topology, engine)
         }
     }
     /// The original office that this operation returned to, or that `rollback`
     /// found running again (`observedExternalStart`), is the current source.
-    /// The Engine may have recreated its default bridge since the preview.
-    fn assert_restored_source(&self, current: &Value, engine: &Engine) -> Result<()> {
+    /// As for a ready predecessor, the Engine may have recreated the default
+    /// bridge, and the office may have joined worker bridges, since the preview.
+    fn assert_restored_source(
+        &self,
+        current: &Value,
+        current_topology: Option<&crate::networks::Topology>,
+        engine: &Engine,
+    ) -> Result<()> {
         if !self.record_present("rollback-attempt")? || !self.record_present("restored")? {
             return Err(self.not_terminal());
         }
         let receipt = self.read_record("restored")?;
-        let recreated = match &self.plan.network_topology {
-            Some(topology) => topology.after_engine_restart(engine)?,
-            None => None,
-        };
-        self.plan.source_matches_topology(
-            current,
-            recreated.as_ref().or(self.plan.network_topology.as_ref()),
-        )?;
+        match (&self.plan.network_topology, current_topology) {
+            (Some(previous), Some(current_topology)) => {
+                self.plan.source_matches_topology(current, None)?;
+                current_topology.require_container(current)?;
+                previous.require_claim_successor(current_topology, current, engine)?;
+            }
+            (Some(previous), None) => {
+                let recreated = previous.after_engine_restart(engine)?;
+                self.plan.source_matches_topology(
+                    current,
+                    Some(recreated.as_ref().unwrap_or(previous)),
+                )?;
+            }
+            (None, _) => self.plan.source_matches(current)?,
+        }
         require(
             receipt["containerId"] == self.plan.source["Id"]
                 && receipt["dataRestored"] == false

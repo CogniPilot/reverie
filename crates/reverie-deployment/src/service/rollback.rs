@@ -27,7 +27,7 @@ impl DeploymentService {
         require(!operation.record_present("restored")?, LATCHED)?;
         let source_id = model::string(&operation.plan.source, "Id")?;
         let source = self.engine.container(source_id)?;
-        self.original_source_selection(operation, &source)?;
+        self.restored_source_selection(operation, &source)?;
         let candidate = operation.candidate()?;
         let current = self.engine.container(&candidate)?;
         operation.plan.candidate_matches(&current, &self.engine)?;
@@ -57,6 +57,9 @@ impl DeploymentService {
         }
         let source_id = model::string(&operation.plan.source, "Id")?;
         let source = self.engine.container(source_id)?;
+        if external_start::observed(operation, &source) {
+            return self.record_external_start(operation, pins);
+        }
         self.original_source_selection(operation, &source)?;
         let candidate = operation.candidate()?;
         let Some(current) = self.engine.container_or_absent(&candidate)? else {
@@ -74,9 +77,6 @@ impl DeploymentService {
             current["Name"] == original_name || current["Name"] == candidate_name,
             "DEPLOYMENT_CANDIDATE_NAME_CHANGED",
         )?;
-        if external_start::observed(operation, &source) {
-            return self.record_external_start(operation, pins, &candidate);
-        }
         // A refusal that is already visible must not use up the one attempt.
         self.verify_effect_pins(operation, pins)?;
         operation.attempt("rollback-attempt")?;
@@ -131,7 +131,7 @@ impl DeploymentService {
         restored: &Value,
         pins: &crate::pins::Pins,
     ) -> Result<DeploymentStatus> {
-        self.original_source_selection(operation, restored)?;
+        self.restored_source_selection(operation, restored)?;
         require(
             restored["Name"] == format!("/{}", operation.plan.container)
                 && restored["State"]["Running"] == true,
