@@ -2,6 +2,7 @@
  * command route. JSON creation avoids secret values in process argv.
  */
 import { execFile } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { request, type ClientRequest } from 'node:http';
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
@@ -13,6 +14,12 @@ import {
   type DockerSeatDirectoryReceipt,
   type DockerSeatDirectorySpec,
 } from './docker-seat-directory.js';
+import {
+  prepareNewEmployeeStorage,
+  type DockerNewEmployeeStorageReceipt,
+  type DockerNewEmployeeStorageSpec,
+} from './docker-new-employee-storage.js';
+import { officeContainer, prepareOfficeNetwork, type OfficeNetwork } from './docker-office-network.js';
 /** The one configuration rejection whose cause the request itself can name: a
  * bind whose host folder does not exist. The Engine's text and the host path
  * are dropped; only the container-side target of the request's own mount that
@@ -76,6 +83,16 @@ export interface DockerEngineCommand {
     requireCurrent: () => void,
     auth?: string
   ): Promise<DockerSeatDirectoryReceipt>;
+  /** Makes the private home and scratch directories of a newly hired employee, as the laptop user, with a fixed
+   * helper program of the worker image (docker-new-employee-storage.ts). Only what is missing is added. */
+  prepareNewEmployeeStorage?(
+    name: string,
+    spec: DockerNewEmployeeStorageSpec,
+    requireCurrent: () => void
+  ): Promise<DockerNewEmployeeStorageReceipt>;
+  /** Makes the office network of a newly hired employee when it is missing, and attaches the office's own container
+   * to it under the deployment name (docker-office-network.ts). */
+  prepareOfficeNetwork?(employeeId: string, deployment: string, requireCurrent: () => void): Promise<OfficeNetwork>;
   /** Removes one recorded laptop container that hosts only its own init. */
   removeIdleLaptop?(containerId: string, requireCurrent: () => void): Promise<void>;
   /** Stops (if running) and removes one container the owner asked to discard
@@ -439,6 +456,22 @@ export class PackagedDockerEngineCommand implements DockerEngineCommand {
     auth?: string
   ): Promise<DockerSeatDirectoryReceipt> {
     return prepareSeatDirectory(this, name, spec, requireCurrent, auth);
+  }
+  prepareNewEmployeeStorage(
+    name: string,
+    spec: DockerNewEmployeeStorageSpec,
+    requireCurrent: () => void
+  ): Promise<DockerNewEmployeeStorageReceipt> {
+    return prepareNewEmployeeStorage(this, name, spec, requireCurrent);
+  }
+  /** The office is the container this process runs in, as its own mount table names it. */
+  async prepareOfficeNetwork(
+    employeeId: string,
+    deployment: string,
+    requireCurrent: () => void
+  ): Promise<OfficeNetwork> {
+    const office = await officeContainer(this, deployment, readFileSync('/proc/self/mountinfo', 'utf8'));
+    return prepareOfficeNetwork(this, { employeeId, deployment, office }, requireCurrent);
   }
   /** Removes one recorded laptop container that hosts no process beyond its
    * own init, never by force. The owning workflow separately proves that the
