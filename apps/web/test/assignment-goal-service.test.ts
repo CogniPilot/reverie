@@ -51,6 +51,13 @@ class FakeSession implements GoalSession {
     else if (goal && this.knowsGoal) this.screen = withGoal('0s');
     return true;
   }
+  prompts: Array<(prompt: string) => void> = [];
+  on(_event: 'promptSubmitted', listener: (prompt: string) => void) {
+    this.prompts.push(listener);
+  }
+  submit(prompt: string) {
+    for (const listener of this.prompts) listener(prompt);
+  }
   reset(cause: SessionContextReset['cause'], at: number) {
     const conversationAt = cause === 'compaction' ? this.contextReset.conversationAt : at;
     this.contextReset = { count: this.contextReset.count + 1, at, cause, conversationAt };
@@ -633,5 +640,53 @@ describe('a /goal whose Enter was withheld', () => {
     h.session.screen = NO_GOAL; // the composer is empty again
     await h.service.tick();
     expect(h.service.status('ada').waiting ?? '').not.toContain('unsent in the composer');
+  });
+});
+
+describe('a goal the owner sets over the office’s own', () => {
+  const closed = (h: ReturnType<typeof harness>) => (h.issues[0] = { ...h.issues[0], status: 'done' });
+
+  it('is his once he submits /goal through the office, whatever the indicator says later', async () => {
+    const h = harness();
+    await h.service.tick();
+    h.advance(30 * 60_000);
+    h.session.submit('/goal finish the report my way');
+    await Promise.resolve();
+    expect(h.store.get('ada')?.state).toBe('superseded');
+    h.advance(30 * 60_000);
+    h.session.screen = withGoal('1h'); // up to two hours: as old as the office's goal could be
+    closed(h);
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1]);
+    expect(h.audits.map((a) => a.action)).toEqual(['assignment_goal_set', 'assignment_goal_superseded']);
+  });
+
+  it('ends the office’s goal when he submits /goal clear, and sets no goal again for the same assignments', async () => {
+    const h = harness();
+    await h.service.tick();
+    h.session.submit('/goal clear');
+    await Promise.resolve();
+    expect(h.store.get('ada')?.state).toBe('ended');
+    h.session.screen = NO_GOAL;
+    h.advance(GOAL_MIN_INTERVAL_MS);
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1]);
+  });
+
+  it('is seen as his when the screen shows a goal set after the office typed its own, even mid-turn', async () => {
+    const h = harness();
+    await h.service.tick();
+    h.advance(30 * 60_000);
+    // Typed straight into the terminal: the office only sees the indicator start again, during the turn it starts.
+    h.session.isWorking = true;
+    h.session.screen = withGoal('0s');
+    await h.service.tick();
+    expect(h.store.get('ada')?.state).toBe('superseded');
+    h.session.isWorking = false;
+    h.advance(30 * 60_000);
+    h.session.screen = withGoal('1h');
+    closed(h);
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1]);
   });
 });

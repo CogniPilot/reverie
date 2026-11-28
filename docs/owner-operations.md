@@ -1890,7 +1890,13 @@ Every 20 seconds the office compares that line with what it set before:
   whatever its item. When that goal is gone (met, or cleared), the office's goal
   takes over. A goal counts as the office's only when the office recorded typing
   it (`assignment-goals.json` in the data folder) and the elapsed time on the
-  indicator is not shorter than the time since then.
+  indicator is not shorter than the time since then. The office reads the
+  indicator at every look, mid-turn too, and keeps the latest time the goal on
+  screen can have been set: a goal seen once to have been set after the
+  office's is someone else's, however coarse the elapsed time it shows later
+  (`(1h)` can mean up to two hours). A `/goal …` the owner submits through the
+  office's own input makes the goal his at once; his `/goal clear` ends the
+  office's goal, and it is not set again for the same assignments.
 - Its own goal gone by itself (the loop found it met or impossible, or someone
   cleared it): no goal is typed again until the set of open items or one of
   their statuses changes, or the agent starts a new conversation (`/clear`

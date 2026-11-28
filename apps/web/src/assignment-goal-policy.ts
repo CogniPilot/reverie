@@ -208,12 +208,19 @@ export interface GoalPlanInput {
   readonly now: number;
   /** When the agent last started a new conversation (fresh launch, `/clear`), which removes any goal; 0 when never. */
   readonly newConversationAt: number;
+  /**
+   * The latest time a goal on screen can have been set, over the looks since it showed (now less the most its
+   * elapsed time can mean, at each look). One shown set after the office typed its own is someone else's, however
+   * coarse the elapsed time it shows later (`(1h)` can mean up to two hours).
+   */
+  readonly seenSetAt?: number;
 }
 
 /** Is the goal on screen the one the office set? Only a goal it typed and has not seen replaced. */
 function officeOwns(input: GoalPlanInput): boolean {
   const { record, indicator, now } = input;
   if (!record || (record.state !== 'typed' && record.state !== 'set') || indicator.state !== 'set') return false;
+  if (input.seenSetAt !== undefined && input.seenSetAt > record.at + OWN_GOAL_MARGIN_MS) return false;
   // A goal that has run for less time than the office's has been set since, by someone else.
   return indicator.maxAgeMs === undefined || indicator.maxAgeMs >= now - record.at - OWN_GOAL_MARGIN_MS;
 }

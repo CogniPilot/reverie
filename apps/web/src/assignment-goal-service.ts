@@ -46,6 +46,7 @@ import {
   type AssignmentGoal,
   type AssignmentGoalRecord,
   type ContextResetCause,
+  type GoalIndicator,
   type GoalBilling,
   type ShownGoal,
 } from './assignment-goal-policy.js';
@@ -84,6 +85,8 @@ export interface GoalSession extends TypingSession {
   readScreenAsync(): Promise<string | null>;
   /** Press Enter for the office's own line left unsent, only while the whole composer is that line and idle. */
   resubmitStranded?(text: string): boolean;
+  /** A line a person submitted through the office (`Session` emits it for input from the owner's own routes). */
+  on?(event: 'promptSubmitted', listener: (prompt: string) => void): unknown;
 }
 
 export interface AssignmentGoalAuditEntry {
@@ -150,6 +153,10 @@ export class AssignmentGoalService {
   private readonly attempts = new Map<string, Attempt>();
   private readonly waits = new Map<string, string>();
   private readonly busy = new Set<string>();
+  /** Per employee: the latest time the goal on screen can have been set (`GoalPlanInput.seenSetAt`). */
+  private readonly seenSetAt = new Map<string, number>();
+  /** Sessions whose submitted lines this service hears. */
+  private readonly listening = new WeakSet<object>();
   /** Per employee: a line the office typed whose Enter was withheld, which may sit in the composer. */
   private readonly stranded = new Map<string, string>();
   /** When the office last typed a goal for anyone (GOAL_OFFICE_SPACING_MS). */
@@ -250,6 +257,7 @@ export class AssignmentGoalService {
     this.busy.add(employee.id);
     try {
       this.noteContextResets(employee, session);
+      this.listen(employee, session);
       // Nothing is typed before the office has attached the terminal again and put back the chat owed from before.
       const restoring = this.deps.restoring?.(employee.sessionId);
       if (restoring) {
@@ -319,7 +327,7 @@ export class AssignmentGoalService {
   // ─── Assignment goal ─────────────────────────────────────────────────────────
 
   private async applyGoal(employee: ModelEmployee, session: GoalSession, waitMs: number): Promise<void> {
-    if (session.pid === null || session.isWorking) return;
+    if (session.pid === null) return;
     // A Board that cannot be read is no change: an empty list would clear every goal, and set them all again on load.
     const issues = this.deps.issues();
     if (!issues) {
@@ -329,6 +337,7 @@ export class AssignmentGoalService {
     const screen = await session.readScreenAsync();
     const indicator = readGoalIndicator(screen);
     if (!indicator) return;
+    const seenSetAt = this.noteSetAt(employee, indicator);
     const record = this.deps.store.get(employee.id);
     const desired = assignmentGoalText(openAssignments(issues, employee.id));
     const plan = planAssignmentGoal({
@@ -337,7 +346,14 @@ export class AssignmentGoalService {
       indicator,
       now: this.now(),
       newConversationAt: this.newConversationAt.get(employee.id) ?? 0,
+      ...(seenSetAt === undefined ? {} : { seenSetAt }),
     });
+    // Mid-turn the screen is read too, so a goal someone set over the office's is seen while it is young; a pane
+    // mid-turn may not show the indicator, so nothing else is taken from it, and nothing is typed.
+    if (session.isWorking) {
+      if (plan.kind === 'leave' && plan.record && record) await this.mark(employee, plan.record);
+      return;
+    }
     if ((plan.kind === 'none' || plan.kind === 'leave') && plan.record && record)
       await this.mark(employee, plan.record);
     switch (plan.kind) {
@@ -361,6 +377,42 @@ export class AssignmentGoalService {
         return this.setGoal(employee, session, plan.goal, record, plan.shown, waitMs);
       }
     }
+  }
+
+  /** The latest time the goal on screen can have been set, over the looks since it showed. */
+  private noteSetAt(employee: ModelEmployee, indicator: GoalIndicator): number | undefined {
+    if (indicator.state !== 'set') {
+      this.seenSetAt.delete(employee.id);
+      return undefined;
+    }
+    const before = this.seenSetAt.get(employee.id);
+    if (indicator.maxAgeMs === undefined) return before;
+    const at = Math.max(before ?? 0, this.now() - indicator.maxAgeMs);
+    this.seenSetAt.set(employee.id, at);
+    return at;
+  }
+
+  /**
+   * A line the owner (or anyone at the terminal through the office) submitted. `/goal …` is a goal the office did not
+   * set taking the place of its own; `/goal clear` ends the office's goal. Either way the office's goal is no longer
+   * the one on screen, whatever the elapsed time the indicator shows later.
+   */
+  private async userPrompt(employee: ModelEmployee, prompt: string): Promise<void> {
+    const command = /^\s*\/goal(?:\s+(.*))?$/s.exec(prompt);
+    if (!command) return;
+    const record = this.deps.store.get(employee.id);
+    if (!record || (record.state !== 'typed' && record.state !== 'set')) return;
+    const cleared = (command[1] ?? '').trim().toLowerCase() === 'clear';
+    await this.mark(employee, { ...record, previous: undefined, state: cleared ? 'ended' : 'superseded' });
+  }
+
+  /** Hear what is submitted in this session from now on; once per session object. */
+  private listen(employee: ModelEmployee, session: GoalSession): void {
+    if (!session.on || this.listening.has(session)) return;
+    this.listening.add(session);
+    session.on('promptSubmitted', (prompt: string) => {
+      void this.userPrompt(employee, prompt).catch((error) => this.log(`${employee.name}: ${message(error)}`));
+    });
   }
 
   /** Record a change the screen showed: the office's goal confirmed, ended by itself, or replaced by someone else. */
