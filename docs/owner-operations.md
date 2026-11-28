@@ -829,8 +829,11 @@ ten-second reconciliation, and no second attach of it starts while the first
 has not returned. Until an employee's terminal is attached, or its attach has
 returned, that employee alone waits: chat delivery keeps the employee's
 messages, including those queued before the restart, and shows `waitingFor:
-the office is still attaching its terminal after a restart`; the supervisor
-reports it as busy and takes no step; the plan fallback and the crash wake
+the office is still attaching its terminal after a restart`. An attach that
+returns without the terminal (past its deadline, or failed) drops nothing:
+those deliveries, and everything posted to the employee meanwhile, wait for
+the next attach of that terminal and are delivered then. Until the attach
+has returned, the supervisor reports the employee as busy and takes no step; the plan fallback and the crash wake
 leave it alone; the model service types no `/model`; and the assignment goal
 service types neither a rules reminder nor a goal, and waits further until
 chat delivery has put that employee's deliveries from before the restart back

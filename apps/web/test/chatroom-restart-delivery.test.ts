@@ -1125,3 +1125,36 @@ describe('what other services wait for after a restart', () => {
     expect(b.deliveryRestoring('alice')).toBe(false);
   });
 });
+
+describe('a terminal restore that passed its deadline', () => {
+  it('keeps the member’s deliveries from before the restart until its terminal is back, losing nothing', async () => {
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task from before the restart', ['alice']);
+    await f.stop(a);
+    f.ready();
+    const alice = f.sessions.get('alice')!;
+    f.sessions.delete('alice');
+    const restoring = new Set(['alice']);
+    const b = await f.create(true, (id) => restoring.has(id));
+    await b.startDelivery();
+    // The attach was given up at its deadline and returned without a terminal: delivery resumes with none.
+    restoring.delete('alice');
+    await b.resumeDelivery('alice');
+    expect(b.deliveryRestoring('alice')).toBe(true);
+    // What is posted to her meanwhile is kept with it.
+    b.post(room.id, { kind: 'user', name: 'Owner' }, 'task while the terminal is missing', ['alice']);
+    await b.delivery.flushAll();
+    expect(b.delivery.waitingFor('alice')?.reason).toBe('restoring');
+    // A later attach brings the terminal back.
+    f.sessions.set('alice', alice);
+    await b.resumeDelivery('alice');
+    f.tick();
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+    expect(f.writes.alice[0]).toContain('task from before the restart');
+    expect(f.writes.alice[0]).toContain('task while the terminal is missing');
+  });
+});

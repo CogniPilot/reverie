@@ -410,7 +410,9 @@ export class ChatroomService {
     this.digestCursors = new LastSeenStore(deps.file ? join(dirname(deps.file), 'chat-digest-cursor.json') : undefined);
     this.delivery = new ChatroomDelivery({
       getSession: deps.getSession,
-      restoring: (sessionId) => this.deps.restoring?.(sessionId) === true,
+      // A session whose deliveries from before the restart still wait for its terminal is not gone either: what is
+      // posted to it meanwhile is kept, not forgotten with everything it is owed.
+      restoring: (sessionId) => this.deps.restoring?.(sessionId) === true || this.recoveryWaits.has(sessionId),
       messageVisible: (sessionId, roomId, messageId) => {
         try { this.exactVisibleMessage(sessionId, roomId, messageId); return true; }
         catch { return false; }
@@ -1377,8 +1379,11 @@ export class ChatroomService {
       const member = room?.members.find((m) => m.sessionId === entry.sessionId);
       const session = this.deps.getSession(entry.sessionId);
       if (!session) {
-        pending.forget(entry.sessionId);
         gone.add(entry.sessionId);
+        // A restore that ended without the terminal (its attach passed its deadline, or failed) is not a session that
+        // is gone: its entries wait for the next restore of that terminal, which resumes delivery again.
+        if (only !== undefined) this.recoveryWaits.add(entry.sessionId);
+        else pending.forget(entry.sessionId);
         continue;
       }
       const message = room?.messages.find((m) => m.id === entry.messageId)
