@@ -1114,3 +1114,27 @@ describe('plan fallback: ahead of a limit, the target counts those already sent 
     expect(w.begun).toHaveLength(1);
   });
 });
+
+describe('plan fallback: a plan at its usage limit, over hours', () => {
+  const atLimit = (id: string, resetIn = 86) =>
+    reading(id, { fiveHour: 0, weekly: 100, weeklyResetAt: START + resetIn * HOUR });
+
+  it('never escalates while only the owner can add room, however long it lasts', async () => {
+    const w = world([employee('ada', 'max-a')], [atLimit('max-a'), atLimit('max-b', 30)]);
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    await look(w, fallback, 3 * 60);
+    expect(fallback.escalationReports(undefined)[0]).toMatchObject({ condition: 'move-in-progress' });
+    expect(fallback.escalationReports(undefined)[0]).not.toHaveProperty('needsHuman');
+  });
+
+  it('escalates an employee the office has not moved off a plan at its limit for two hours', async () => {
+    const w = world([employee('ada', 'max-a')], [atLimit('max-a'), reading('max-b')]);
+    w.turns.set('ada', { turn: 'working' });
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(fallback.escalationReports(undefined)[0]).toMatchObject({ condition: 'move-in-progress' });
+    await look(w, fallback, 2 * 60);
+    expect(fallback.escalationReports(undefined)[0]).toMatchObject({ condition: 'unknown', since: START + MIN });
+  });
+});

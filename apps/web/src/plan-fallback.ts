@@ -1301,10 +1301,12 @@ export class PlanFallback {
       since,
       ...(ownerOnly ? { needsOwner: OWNER_ADDS_ROOM } : {}),
     });
+    // Nobody is asked while the owner switched these moves off, or when only the owner can add room.
     const grantOff = !this.ports.granted(employee.owner, 'limit');
     const stuck =
       !grantOff &&
-      ((!choice.target && !ownerOnly) ||
+      !ownerOnly &&
+      (!choice.target ||
         this.#limits.refused(employee.id) >= this.#limits.policy.refusedRequests ||
         now - since >= this.#limits.policy.stuckMs);
     this.#limits.report(employee, { stuck, sentence, since, now });
