@@ -1244,6 +1244,46 @@ names is recognised only for a CLI that declares both its composer mark and its
 composer glyph (Claude Code, Codex, OpenCode), because for any other the office
 cannot show that a pane is without a composer.
 
+## The office model server, loaded on demand
+
+The GPU office image keeps its local model server (llama.cpp) loaded only while
+someone needs it. Nothing needs to be done by hand: putting the last employee
+who uses the local model out of the office unloads it from GPU memory five
+minutes later, and returning anyone who uses it loads it again.
+
+- **Who needs it.** Employees in the office (not out of the office, not
+  stopped) whose recipe selects the office model endpoint
+  (`http://127.0.0.1:8092`), running sessions of no employee on that endpoint,
+  memory search when `REVERIE_EMBED_URL` names it, and every request open at the
+  model socket. The office computes this every 10 seconds and at once after an
+  attendance change.
+- **Load.** The office sends `start` as soon as anyone needs the server. A
+  request that arrives while the server is stopped or loading waits for it, for
+  at most 3 minutes, and the runtime loads the server for that request by
+  itself. An employee coming back therefore finds the model ready or waits for
+  it; their launch is never refused because the model is loading, and the
+  supervisor sees no fault.
+- **Unload.** After 5 minutes in which nobody needed it, counted from when the
+  server became ready if that is later. The runtime refuses the stop while any
+  request is open, and the office counts open requests as demand.
+- **Crashes.** A server that exits on its own is started again while anyone
+  still needs it, after 5 seconds, then 10, 20 and so on, doubling up to
+  5 minutes between attempts, for as long as it keeps failing. The wait is back
+  to 5 seconds once the server has answered for 10 minutes or after the office
+  stopped it. The office container keeps running throughout; a failure to load
+  is never a reason for Docker to restart the office.
+- **Seeing it.** The local model card on the Plans page says whether the model
+  is loaded, loading, unloading or restarting, who it is loaded for, and when it
+  will unload. `GET /api/model-endpoints` carries the same as `server` on the
+  office model endpoint.
+- **Audit.** Every `start` and `stop` the office sends is written to the admin
+  audit log (`local_model_load`, `local_model_unload`) and to the office log.
+
+The control socket that carries `start`, `stop` and `status` lives in the
+container's private runtime directory, which no laptop mounts. The details are
+in [the office model, loaded only while someone needs it](../apps/web/docs/custom-model-endpoints.md#the-office-model-loaded-only-while-someone-needs-it)
+and [the container GPU runtime](container-gpu.md).
+
 ## Employee disk budget
 
 Every employee has a fixed disk budget of 20 GiB for their case folder, the

@@ -178,3 +178,15 @@ describe('detectCustomModelSwapDisplacements', () => {
     expect(displacements.map((d) => d.sessionId).sort()).toEqual(['w1', 'w2']);
   });
 });
+
+describe('detectCustomModelSwapDisplacements and the office model loaded on demand', () => {
+  it('sends nothing to an endpoint that is asleep, which a request would load', async () => {
+    await writeCustomModelHosts(getDataDir(), [ENDPOINT]);
+    mockRunning([{ model: 'gemma', state: 'ready' }]);
+    const w1 = session({ id: 'w1', customModel: { endpointId: 'llama-swap', modelId: 'qwen3' } });
+
+    expect(await detectCustomModelSwapDisplacements([w1], new Set(), () => true)).toEqual([]);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(await detectCustomModelSwapDisplacements([w1], new Set(), () => false)).toHaveLength(1);
+  });
+});

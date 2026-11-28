@@ -32,10 +32,10 @@ export interface BoxedLocalModelSelection {
  * are what an older record still carries. */
 export function boxedLocalModelSelection(
   employee: Pick<CompanyEmployee, 'runtimeRecipe'>,
-  saved: SessionState
+  saved: Pick<SessionState, 'customModel'> | undefined
 ): BoxedLocalModelSelection | undefined {
-  const kept = (saved as { __customModel?: { endpointId?: unknown; modelId?: unknown } }).__customModel;
-  for (const chosen of [employee.runtimeRecipe?.customModel, kept, saved.customModel]) {
+  const kept = (saved as { __customModel?: { endpointId?: unknown; modelId?: unknown } } | undefined)?.__customModel;
+  for (const chosen of [employee.runtimeRecipe?.customModel, kept, saved?.customModel]) {
     if (chosen && typeof chosen.endpointId === 'string' && typeof chosen.modelId === 'string')
       return { endpointId: chosen.endpointId, modelId: chosen.modelId };
   }
@@ -73,6 +73,18 @@ function possessive(pronouns: string | undefined): string {
 function loopback(host: string): boolean {
   const name = host.toLowerCase().replace(/^\[|\]$/g, '');
   return name === 'localhost' || name.endsWith('.localhost') || name === '::1' || /^127(?:\.\d{1,3}){3}$/.test(name);
+}
+
+/** The endpoint is the office's own model server: the loopback relay port, in the office and in
+ * every laptop alike. Such an endpoint is loaded on demand (local-model-demand.ts). */
+export function servedByOfficeModel(host: Pick<CustomModelHost, 'baseUrl'>): boolean {
+  let url: URL;
+  try {
+    url = new URL(host.baseUrl);
+  } catch {
+    return false;
+  }
+  return url.protocol === 'http:' && loopback(url.hostname) && Number(url.port || 80) === BOXED_MODEL_RELAY_PORT;
 }
 
 function refused(code: string, message: string): BoxedLocalModelResolution {
