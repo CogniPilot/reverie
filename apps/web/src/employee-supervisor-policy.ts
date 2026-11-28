@@ -611,6 +611,9 @@ export interface SupervisedScreenTerminal extends SupervisedTerminal {
 
 export type SupervisorScreenReading = Pick<SupervisorObservation['session'], 'startupScreen'>;
 
+/** What `SupervisedScreenTerminal.startupScreen` answers when the pane shows a start-up screen. */
+export type SupervisedStartupScreen = NonNullable<ReturnType<NonNullable<SupervisedScreenTerminal['startupScreen']>>>;
+
 /**
  * The provider start-up screen one office terminal shows, when the office knows it by more than its words. The
  * observation is built with it and a step reads it again immediately before it acts. What the pane shows of a turn
@@ -619,11 +622,15 @@ export type SupervisorScreenReading = Pick<SupervisorObservation['session'], 'st
  * Nothing is reported for a pane the office is not reading, for an agent that is working, or for a screen the
  * office knows only by its words: none of those is a parked agent.
  */
-export function readParkedScreen(terminal: SupervisedScreenTerminal | undefined): SupervisorScreenReading {
+export function readParkedScreen(
+  terminal: SupervisedScreenTerminal | undefined,
+  /** The terminal's start-up screen as read just before, off the event loop; by default it is read now. */
+  read: (terminal: SupervisedScreenTerminal) => SupervisedStartupScreen | null = (shown) => shown.startupScreen!()
+): SupervisorScreenReading {
   if (!terminal?.startupScreen || !paneWatched(terminal) || terminal.status === 'busy') return {};
-  let screen: ReturnType<NonNullable<SupervisedScreenTerminal['startupScreen']>>;
+  let screen: SupervisedStartupScreen | null;
   try {
-    screen = terminal.startupScreen();
+    screen = read(terminal);
   } catch {
     return {};
   }

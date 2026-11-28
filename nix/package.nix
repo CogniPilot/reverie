@@ -607,7 +607,7 @@ let
         test/tui/tui-e2e.test.ts test/tui/tui-keys.test.ts test/tui/tui-layout.test.ts test/tui/tui-model.test.ts \
         test/tui/tui-render.test.ts test/tui/tui-sse.test.ts test/types.test.ts test/ui-update-visibility.test.ts test/update-notice.test.ts
       npm test -- test/usage-limit-patterns.test.ts test/usage-telemetry.test.ts test/user-store.test.ts \
-        test/utils/buffer-accumulator.test.ts test/utils/cleanup-manager.test.ts test/utils/lru-map.test.ts test/process-fault-budget.test.ts \
+        test/utils/buffer-accumulator.test.ts test/utils/cleanup-manager.test.ts test/utils/lru-map.test.ts test/process-fault-budget.test.ts test/pane-read-blocking.test.ts \
         test/utils/stale-expiration-map.test.ts test/validation-utilities.test.ts test/viewport-shape-change.test.ts \
         test/voice-input-target.test.ts test/voice-turn-heard.test.ts test/voice-turn-trace.test.ts test/wake-composer-ownership.test.ts \
         test/watching-no-alert.test.ts test/webhook-removal.test.ts test/webserver-bound-port.test.ts test/webview-auth-exemption.test.ts \

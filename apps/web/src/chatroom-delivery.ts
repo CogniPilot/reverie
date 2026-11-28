@@ -68,9 +68,12 @@ export interface DeliverySession {
   readonly paneDialog?: string | null;
   readonly pid: number | null;
   readonly mode: string;
-  canAcceptChatInput?(): boolean;
+  /** `screen`: a styled capture read just before (readScreenStyledAsync); without it the pane is read now. */
+  canAcceptChatInput?(screen?: string | null): boolean;
   /** Idle with a composer proven empty on screen (only harnesses whose composer glyph is verified); false when unsure. */
-  composerProvablyIdle?(): boolean;
+  composerProvablyIdle?(screen?: string | null): boolean;
+  /** The same capture as readScreen without holding the event loop while the pane answers. */
+  readScreenStyledAsync?(): Promise<string | null>;
   /** The session's own Claude transcript (claude-delivery-evidence.ts), when it has exactly one; otherwise undefined. */
   claudeTranscript?(): Promise<string | undefined>;
   writeViaMux(
@@ -630,6 +633,8 @@ export class ChatroomDelivery {
   /** The rooms the most recent line written to each session came from (one entry per room, in order of appearance). */
   private lastRooms = new Map<string, { roomIds: string[]; at: number }>();
   private inFlight = new Set<string>();
+  /** Sessions whose pane a flush is reading before its checks (preRead); a second flush meanwhile does nothing. */
+  private readonly screening = new Set<string>();
   private promptPauses = new Map<string, number>();
   /** The latest reason a session's queue was left untyped, and since when that reason has held; cleared by a written line. */
   private waits = new Map<string, { reason: DeliveryWaitReason; since: number }>();
@@ -685,13 +690,45 @@ export class ChatroomDelivery {
   }
 
   /** The pane state that keeps a line from being typed now, in the order a person would fix it. */
-  private paneWait(session: { pid: number | null; isWorking?: boolean; paneDialog?: unknown; canAcceptChatInput?: () => boolean }):
-    DeliveryWaitReason | undefined {
+  private paneWait(
+    session: { pid: number | null; isWorking?: boolean; paneDialog?: unknown; canAcceptChatInput?: (screen?: string | null) => boolean },
+    screen?: string | null
+  ): DeliveryWaitReason | undefined {
     if (session.pid === null) return 'not_running';
     if (session.paneDialog) return 'dialog_open';
     if (session.isWorking) return 'working';
-    if (session.canAcceptChatInput?.() === false) return 'input_closed';
+    if (session.canAcceptChatInput?.(screen) === false) return 'input_closed';
     return undefined;
+  }
+
+  /**
+   * Whether a flush reads the pane off the event loop before its checks: only a session that can, and only when no
+   * check that needs no screen already holds the line. Otherwise nothing is awaited and the checks read the pane
+   * themselves, as they always did.
+   */
+  private preReads(session: DeliverySession): boolean {
+    return !!session.readScreenStyledAsync && session.pid !== null && !session.paneDialog && !session.isWorking;
+  }
+
+  /**
+   * The pane's styled screen for the checks a flush makes before it writes, read off the event loop. False when the
+   * session's queue changed during the read: the next poll looks again. The write itself reads the pane again, at
+   * once, before its first key.
+   */
+  private async preRead(sessionId: string, session: DeliverySession, queue: Pending[]): Promise<string | null | false> {
+    if (this.screening.has(sessionId)) return false;
+    this.screening.add(sessionId);
+    let screen: string | null;
+    try {
+      screen = await session.readScreenStyledAsync!();
+    } catch {
+      screen = null;
+    } finally {
+      this.screening.delete(sessionId);
+    }
+    const moved = this.deps.getSession(sessionId) !== session || this.queues.get(sessionId) !== queue ||
+      this.inFlight.has(sessionId) || this.promptPauses.has(sessionId) || this.persistenceFailed;
+    return moved ? false : screen;
   }
 
   /**
@@ -740,9 +777,9 @@ export class ChatroomDelivery {
    * time, so a turn started any other way (a /model, a /compact, the owner's own input) ends the series at once. A pane
    * that cannot be read, or a CLI whose turns this reader does not know, never waits here.
    */
-  private failedWakeWait(sessionId: string, session: DeliverySession, now: number): boolean {
+  private failedWakeWait(sessionId: string, session: DeliverySession, now: number, screen?: string | null): boolean {
     const glyph = getCli(session.mode)?.capabilities.workDetect?.promptGlyph ?? '';
-    const turn = lastPaneTurn(session.readScreen?.() ?? null, glyph);
+    const turn = lastPaneTurn((screen !== undefined ? screen : session.readScreen?.()) ?? null, glyph);
     if (!failedAtOnce(turn) || turn?.prompt !== WAKE_LINE) {
       this.wakeBackoff.delete(sessionId);
       return false;
@@ -1207,7 +1244,9 @@ export class ChatroomDelivery {
       else this.queues.delete(sessionId);
       return false;
     }
-    const paneWait = this.paneWait(session);
+    const screen = this.preReads(session) ? await this.preRead(sessionId, session, queue) : undefined;
+    if (screen === false) return false;
+    const paneWait = this.paneWait(session, screen);
     // A composer that is not empty closes chat input, and the one thing that may be sitting in it is looked at first.
     if (paneWait !== 'input_closed' && paneWait) {
       this.noteWait(sessionId, paneWait);
@@ -1222,14 +1261,14 @@ export class ChatroomDelivery {
     // its composer is provably empty: an unsent earlier line cannot be sitting there to be submitted with it. Without that proof
     // the session waits, as before. A seat that never gets a line could never learn to read what is held.
     const held = this.inspectionHolds.get(sessionId)?.size ?? 0;
-    if (held && session.composerProvablyIdle?.() !== true) {
+    if (held && session.composerProvablyIdle?.(screen) !== true) {
       this.noteWait(sessionId, 'unconfirmed_unread');
       return false;
     }
     const now = (this.deps.now ?? Date.now)();
     const last = this.lastDelivered.get(sessionId) ?? 0;
     if (now - last < DELIVERY_SPACING_MS) return false;
-    if (this.failedWakeWait(sessionId, session, now)) {
+    if (this.failedWakeWait(sessionId, session, now, screen)) {
       this.noteWait(sessionId, 'provider_error');
       return false;
     }

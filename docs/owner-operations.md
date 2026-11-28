@@ -834,6 +834,17 @@ reports it as busy and takes no step; the plan fallback and the crash wake
 leave it alone. A restore that fails as a whole is tried again after ten
 seconds, then at doubling intervals up to every five minutes.
 
+Nothing the office does on a timer should hold everyone else up while it
+waits. The nightly chat backup runs SQLite's full integrity check of the live
+`chat.db` and of the copy on a worker thread, so the backup at 03:30 no longer
+stops the office for seconds; a file that fails the check is refused as
+before. Chat delivery and the supervisor read terminal panes through tmux
+without holding the office while tmux answers: delivery's look at a member's
+pane before it writes, the polls that wait for a pasted line to settle and for
+the turn to start after Enter, and the supervisor's look for a start-up screen
+on each pass. The one read that decides whether a key is sent, right before
+that key, stays immediate, so nothing can come between it and the key.
+
 ### A GPU that cannot be attached
 
 Every laptop of a deployment with a `workerGpu` profile is given that GPU by a

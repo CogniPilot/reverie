@@ -44,6 +44,8 @@ export interface OpencodeTypingIo {
   tmux(args: string[], stdin?: string): Promise<void>;
   /** The pane's visible text, or null when unknown. */
   capture(): string | null;
+  /** The same read off the event loop, for the polls that only watch the pane (`SubmitSettleIo.captureAsync`). */
+  captureAsync?(): Promise<string | null>;
   sleep(ms: number): Promise<void>;
   log?(message: string): void;
 }

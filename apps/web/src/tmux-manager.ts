@@ -4358,6 +4358,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
                     timeout: EXEC_TIMEOUT_MS,
                   }, args[0] !== 'load-buffer' && args[0] !== 'delete-buffer').then(() => undefined),
             capture: () => this.capturePaneText(session.muxName),
+            captureAsync: () => this.capturePaneTextAsync(session.muxName),
             sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
             log: (m) => console.log(m),
           },
@@ -4432,6 +4433,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       sendEnter: () => execAsync(`${this.tmux()} send-keys -t "${muxName}" Enter`, { timeout: EXEC_TIMEOUT_MS }),
       // With escapes: the composer checks must see Codex's dim placeholder as styling, not text (session-submit-verifier.ts).
       capture: () => this.capturePaneText(muxName, undefined, { escapes: true }),
+      captureAsync: () => this.capturePaneTextAsync(muxName, undefined, { escapes: true }),
       sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
       log: (m) => console.log(m),
     };
@@ -4628,10 +4630,14 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     }
   }
 
-  async capturePaneTextAsync(muxName: string): Promise<string | null> {
-    if (IS_TEST_MODE || !isValidMuxName(muxName)) return null;
+  /** `capturePaneText`, the same capture with the same result, without holding the event loop while tmux answers. */
+  async capturePaneTextAsync(muxName: string, paneTarget?: string, options: { escapes?: boolean } = {}): Promise<string | null> {
+    if (IS_TEST_MODE) return null;
+    const target = resolveTmuxPaneTarget(muxName, paneTarget);
+    if (!target) return null;
+    const args = ['-L', this.tmuxSocket, 'capture-pane', '-p', ...(options.escapes ? ['-e'] : []), '-t', target];
     try {
-      const { stdout } = await execFileAsync('tmux', ['-L', this.tmuxSocket, 'capture-pane', '-p', '-t', muxName], {
+      const { stdout } = await execFileAsync('tmux', args, {
         encoding: 'utf-8',
         timeout: EXEC_TIMEOUT_MS,
       });

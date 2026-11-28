@@ -1731,7 +1731,7 @@ describe('in-place Docker existing-view renewal', () => {
       return capture(...args);
     });
     const settled: string[] = [];
-    const restore = f.runtime.restoreExistingViews({ settled: (id) => settled.push(id), deadlineMs: 50 });
+    const restore = f.runtime.restoreExistingViews({ settled: (id) => settled.push(id), deadlineMs: 1000 });
     // From the call on, until its turn is over, this employee (and nobody else) is being restored.
     expect(f.runtime.viewRestoring(eid)).toBe(true);
     expect(f.runtime.viewRestoringSession(sid)).toBe(true);

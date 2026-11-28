@@ -185,6 +185,12 @@ export interface EmployeeSupervisorPorts {
   flags(owner: string | undefined): { readonly enabled: boolean; readonly autoRepair: boolean };
   /** Everything that is already in memory. No Engine call and no await. */
   glance(employee: SupervisedEmployee): Omit<SupervisorObservation, 'move' | 'planSignedIn' | 'laptopSignedIn'>;
+  /**
+   * Read, off the event loop, what the next `glance` of this employee would otherwise read from the pane at once
+   * (its start-up screen). Called right before the glance of a pass's look; the look the driver takes again before
+   * a step reads the pane itself.
+   */
+  prepareGlance?(employee: SupervisedEmployee): Promise<void>;
   openMove(employee: SupervisedEmployee): Promise<SupervisorMove | undefined>;
   planSignedIn?(accountId: string): Promise<boolean | undefined>;
   /**
@@ -1375,6 +1381,7 @@ export class EmployeeSupervisor {
 
   async #observe(employee: SupervisedEmployee, enabled: boolean, fresh = false): Promise<SupervisorObservation> {
     this.#reused = false;
+    await this.ports.prepareGlance?.(employee).catch(() => undefined);
     const glance = this.ports.glance(employee);
     if (!enabled) return glance;
     const guard = this.#guard(employee, 'retry');

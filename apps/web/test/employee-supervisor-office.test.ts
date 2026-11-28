@@ -766,3 +766,37 @@ describe('office supervisor ports while terminals are restored after a start', (
     expect(o.ports.glance(o.employee('a')).busy).toBeUndefined();
   });
 });
+
+describe('office supervisor ports reading start-up screens off the event loop', () => {
+  it("reads a pass's look of the pane asynchronously and the look before a step synchronously, with the same answer", async () => {
+    const o = office();
+    const session = o.state.sessions.get('session-a')!;
+    Object.assign(session, { isWorking: false, lastActivityAt: 900_000, paneStartedAt: 100_000 });
+    const screen = { id: 'login', label: "Claude's sign-in screen", kind: 'credential', answering: false, shown: 'widget' };
+    let syncReads = 0;
+    let asyncReads = 0;
+    session.startupScreen = () => {
+      syncReads++;
+      return screen;
+    };
+    session.startupScreenAsync = async () => {
+      asyncReads++;
+      return screen;
+    };
+    const proved = { label: "Claude's sign-in screen", kind: 'credential', answering: false, proof: 'widget' };
+    // The pass's look: read before the glance, off the event loop; the glance reads nothing from the pane itself.
+    await o.ports.prepareGlance!(o.employee());
+    expect(o.ports.glance(o.employee()).session.startupScreen).toEqual(proved);
+    expect([syncReads, asyncReads]).toEqual([0, 1]);
+    // The look the driver takes again right before a step reads the pane at once, never the earlier read.
+    expect(o.ports.glance(o.employee()).session.startupScreen).toEqual(proved);
+    expect([syncReads, asyncReads]).toEqual([1, 1]);
+    // A pane that could not be read reports nothing, as a failed synchronous read does.
+    session.startupScreenAsync = async () => {
+      throw new Error('tmux gone');
+    };
+    await o.ports.prepareGlance!(o.employee());
+    expect(o.ports.glance(o.employee()).session.startupScreen).toBeUndefined();
+    expect(syncReads).toBe(1);
+  });
+});

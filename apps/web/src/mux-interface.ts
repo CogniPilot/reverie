@@ -503,6 +503,6 @@ export interface TerminalMultiplexer extends EventEmitter {
    */
   /** `escapes` keeps SGR codes (`capture-pane -e`), for readers that must see styling such as Codex's dim placeholder. */
   capturePaneText?(muxName: string, paneTarget?: string, options?: { escapes?: boolean }): string | null;
-  /** Read a visible frame for background status checks without blocking live terminal I/O. */
-  capturePaneTextAsync?(muxName: string): Promise<string | null>;
+  /** `capturePaneText` without blocking live terminal I/O: the same capture, read for checks that may wait for it. */
+  capturePaneTextAsync?(muxName: string, paneTarget?: string, options?: { escapes?: boolean }): Promise<string | null>;
 }

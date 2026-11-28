@@ -5151,6 +5151,17 @@ export class Session extends EventEmitter {
     return typeof text === 'string' ? text : null;
   }
 
+  /** `readScreen` without blocking the server: the same styled capture, for a check that may wait for it. */
+  async readScreenStyledAsync(): Promise<string | null> {
+    const mux = this._mux;
+    const pane = this._muxSession;
+    if (!mux || !pane) return null;
+    const text = mux.capturePaneTextAsync
+      ? await mux.capturePaneTextAsync(pane.muxName, undefined, { escapes: true }).catch(() => null)
+      : mux.capturePaneText?.(pane.muxName, undefined, { escapes: true });
+    return typeof text === 'string' ? text : null;
+  }
+
   /** The visible screen as plain text without blocking the server (for periodic reads), or null. */
   async readScreenAsync(): Promise<string | null> {
     const mux = this._mux;
@@ -5175,6 +5186,15 @@ export class Session extends EventEmitter {
    */
   startupScreen(): StartupScreenStatus | null {
     const text = this._mux && this._muxSession ? this._mux.capturePaneText?.(this._muxSession.muxName) : null;
+    return this._startupScreenOf(text);
+  }
+
+  /** `startupScreen`, read without holding the event loop while the pane answers: the same capture and answer. */
+  async startupScreenAsync(): Promise<StartupScreenStatus | null> {
+    return this._startupScreenOf(await this.readScreenAsync());
+  }
+
+  private _startupScreenOf(text: string | null | undefined): StartupScreenStatus | null {
     if (typeof text !== 'string') return null;
     const scan = this._firstRunScan;
     const cli = getCli(this.mode)?.capabilities;
@@ -6851,13 +6871,13 @@ export class Session extends EventEmitter {
    * is only provable for harnesses whose composer the screen reader is verified on (Codex `›`, Claude Code `❯`); any other
    * harness fails closed rather than risk typing into a draft it cannot see.
    */
-  private _idleForWake(ownId: number | null, composer: boolean): boolean {
+  private _idleForWake(ownId: number | null, composer: boolean, screen?: string | null): boolean {
     if (this._viewerInputHeld || this.paneLifecycleInFlight || this._isStopped || this._isWorking || this._moveHolds > 0) return false;
     if ((this._workerBacked && this._paneExit) || this._otherMuxWrite(ownId)) return false;
     if (!composer) return true;
     const glyph = getCli(this.mode)?.capabilities.workDetect?.promptGlyph ?? '';
     if (!composerGlyphVerified(glyph) || !this._mux || !this._muxSession) return false;
-    return composerIsEmpty(this._mux.capturePaneText?.(this._muxSession.muxName, undefined, { escapes: true }), glyph);
+    return composerIsEmpty(screen !== undefined ? screen : this._mux.capturePaneText?.(this._muxSession.muxName, undefined, { escapes: true }), glyph);
   }
 
   /** Idle and showing an empty composer on a harness whose composer glyph is verified; held input reads as not idle. */
@@ -6870,15 +6890,17 @@ export class Session extends EventEmitter {
     return locateClaudeTranscript(this._claudeSessionId, this._claudeConfigDir());
   }
 
-  composerProvablyIdle(): boolean {
-    return !this._inputHeldForRecovery() && !this._viewerInputHeld && this._idleForWake(null, true);
+  /** `screen`: a styled capture of the pane read just before (`readScreenStyledAsync`); otherwise the pane is read now. */
+  composerProvablyIdle(screen?: string | null): boolean {
+    return !this._inputHeldForRecovery() && !this._viewerInputHeld && this._idleForWake(null, true, screen);
   }
 
-  canAcceptChatInput(): boolean {
+  /** `screen`: as for `composerProvablyIdle`. */
+  canAcceptChatInput(screen?: string | null): boolean {
     if (this._inputHeldForRecovery() || this._viewerInputHeld || this.paneLifecycleInFlight || (this._workerBacked && this._paneExit)) return false;
     if (!cliInputProtocol(this.mode).requiresEmptyComposer) return true;
     const glyph = getCli(this.mode)?.capabilities.workDetect?.promptGlyph ?? '';
-    return !!this._muxSession && composerIsEmpty(this._mux?.capturePaneText?.(this._muxSession.muxName, undefined, { escapes: true }), glyph);
+    return !!this._muxSession && composerIsEmpty(screen !== undefined ? screen : this._mux?.capturePaneText?.(this._muxSession.muxName, undefined, { escapes: true }), glyph);
   }
 
   async writeViaMux(data: string, options: SessionWriteOptions = {}): Promise<boolean> {

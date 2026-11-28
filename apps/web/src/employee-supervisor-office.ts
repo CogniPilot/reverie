@@ -59,6 +59,7 @@ import {
   readSupervisedTerminal,
   readTerminalTurn,
   type SupervisedScreenTerminal,
+  type SupervisedStartupScreen,
   type SupervisorBusy,
   type SupervisorHistory,
   type SupervisorPrecondition,
@@ -71,6 +72,8 @@ import { viewerHealth } from './worker-provider-health.js';
 interface OfficeSession extends SupervisedScreenTerminal {
   readonly runtimeHealth?: 'healthy' | 'dead' | 'disconnected' | 'unknown';
   readonly runtimeHealthScope?: 'provider' | 'terminal';
+  /** `startupScreen` without holding the event loop while the pane answers. */
+  startupScreenAsync?(): Promise<SupervisedStartupScreen | null>;
 }
 
 export interface OfficeSupervisorDeps {
@@ -190,16 +193,46 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     const settings = deps.company.view(owner).settings;
     return { enabled: settings.supervisorEnabled !== false, autoRepair: settings.supervisorAutoRepair !== false };
   };
+  /** A screen read for the next glance of a look, off the event loop (`prepareGlance`), by session; taken once. */
+  const ahead = new Map<
+    string,
+    { session: OfficeSession; value: SupervisedStartupScreen | null } | { session: OfficeSession; failed: true }
+  >();
+  const readable = (session: OfficeSession | undefined): session is OfficeSession =>
+    !!session?.startupScreen && session.pid !== null && !session.paneExit && session.status !== 'busy';
+  // A session that looked fine is read again a minute later. One that showed a screen is read at every look, so
+  // the look the driver takes before a step reads the pane and never a kept screen.
+  const kept = (employee: SupervisedEmployee) => {
+    const cached = screens.get(employee.sessionId);
+    return cached && !cached.value.startupScreen && now() - cached.at < SCREEN_READ_MS ? cached.value : undefined;
+  };
+  const prepareGlance = async (employee: SupervisedEmployee): Promise<void> => {
+    if (ahead.size > 512) ahead.clear();
+    ahead.delete(employee.sessionId);
+    const session = deps.session(employee.sessionId);
+    if (!readable(session) || !session.startupScreenAsync || kept(employee)) return;
+    try {
+      ahead.set(employee.sessionId, { session, value: await session.startupScreenAsync() });
+    } catch {
+      ahead.set(employee.sessionId, { session, failed: true });
+    }
+  };
   const screen = (employee: SupervisedEmployee, session: OfficeSession | undefined): SupervisorScreenReading => {
-    if (!session?.startupScreen || session.pid === null || session.paneExit || session.status === 'busy') {
+    const early = ahead.get(employee.sessionId);
+    ahead.delete(employee.sessionId);
+    if (!readable(session)) {
       screens.delete(employee.sessionId);
       return {};
     }
-    // A session that looked fine is read again a minute later. One that showed a screen is read at every look, so
-    // the look the driver takes before a step reads the pane and never a kept screen.
-    const cached = screens.get(employee.sessionId);
-    if (cached && !cached.value.startupScreen && now() - cached.at < SCREEN_READ_MS) return cached.value;
-    const value = readParkedScreen(session);
+    const cached = kept(employee);
+    if (cached) return cached;
+    const value =
+      early?.session === session
+        ? readParkedScreen(session, () => {
+            if ('failed' in early) throw new Error('the pane could not be read');
+            return early.value;
+          })
+        : readParkedScreen(session);
     if (screens.size > 512) screens.clear();
     screens.set(employee.sessionId, { at: now(), value });
     return value;
@@ -371,6 +404,7 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     employees,
     flags,
     glance,
+    prepareGlance,
     openMove,
     planSignedIn: (accountId) => deps.planSignedIn(accountId),
     laptopSignedIn: (employee) => {
