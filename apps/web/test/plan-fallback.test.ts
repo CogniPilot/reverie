@@ -696,3 +696,255 @@ describe('plan fallback: usage readings that do not disqualify a plan with room'
     ).rejects.toThrow(/no recent usage reading/);
   });
 });
+
+describe('plan fallback: a plan at its usage limit', () => {
+  const RESET = START + 86 * HOUR;
+  const atLimit = (id: string, over: Partial<FallbackPlanReading> = {}) =>
+    reading(id, { fiveHour: 0, weekly: 100, weeklyResetAt: RESET, ...over });
+  /** Claude Code's weekly limit menu, as Burt's screen showed it. */
+  const MENU = [
+    '⏺ Working on the board item.',
+    "  ⎿  You've hit your weekly limit · resets Dec 2, 9am (UTC)",
+    ' What do you want to do?',
+    ' ❯ 1. Stop and wait for limit to reset',
+    '   2. Wait here, then continue automatically',
+    '   3. Switch to usage credits',
+    ' Enter to confirm · Esc to cancel',
+  ].join('\n');
+  const withCoordinators = (w: World, told: string[], over: Partial<PlanFallbackPorts> = {}): PlanFallbackPorts => ({
+    ...ports(w),
+    tellCoordinators: (_owner, text) => told.push(text),
+    ...over,
+  });
+
+  it('moves everyone on it, one at a time between turns, to the plan with room, and tells the room and the coordinators once', async () => {
+    const w = world([employee('ada', 'max-a'), employee('burt', 'max-a')], [atLimit('max-a'), reading('max-b')]);
+    const told: string[] = [];
+    const fallback = new PlanFallback(withCoordinators(w, told));
+    await look(w, fallback);
+    expect(w.begun).toHaveLength(1);
+    expect(w.begun[0]!.input).toMatchObject({
+      employeeId: 'ada',
+      fromAccount: 'max-a',
+      toAccount: 'max-b',
+      forceBusy: true,
+    });
+    expect(w.begun[0]!.input.handoff).toMatch(
+      /moved you from the plan “MAX-A” to “MAX-B”: “MAX-A” reached its weekly limit/
+    );
+    expect(w.begun[0]!.state.inFlight).toMatchObject({ kind: 'limit', originalAccountId: 'max-a' });
+    expect(w.audits.map((row) => row.action)).toContain('plan-fallback-limit-move');
+    expect(w.posts).toEqual([
+      expect.stringMatching(
+        /^The plan “MAX-A” reached its weekly limit, which resets 2026-11-30 23:00 UTC\. On it: Ada and Burt\. The office moves them one at a time/
+      ),
+    ]);
+    expect(told).toEqual(w.posts);
+    // Burt waits for the one move in flight, and is not someone the escalations would ask for help meanwhile.
+    expect(fallback.reports(undefined).find((row) => row.employeeId === 'burt')).toMatchObject({ state: 'waiting' });
+    expect(fallback.escalationReports(undefined)).toEqual([
+      expect.objectContaining({ employeeId: 'burt', condition: 'move-in-progress', code: 'PLAN_LIMIT_NO_MOVE' }),
+    ]);
+    finish(w);
+    await look(w, fallback);
+    expect(w.posts.at(-1)).toMatch(/^The office moved Ada from “MAX-A” to “MAX-B”: “MAX-A” reached its weekly limit/);
+    expect(w.begun.map((row) => row.input.employeeId)).toEqual(['ada', 'burt']);
+    // Said once: the next looks repeat nothing.
+    await look(w, fallback);
+    expect(w.posts.filter((text) => text.startsWith('The plan “MAX-A”'))).toHaveLength(1);
+  });
+
+  it('reads the limit from the agent’s own screen when the plan has no reading, and types nothing into the menu', async () => {
+    const w = world(
+      [employee('burt', 'max-a')],
+      [reading('max-a', { fiveHour: null, weekly: null }), reading('max-b', { weekly: 10, fiveHour: 0 })]
+    );
+    w.screens.set('burt', MENU);
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(w.begun.map((row) => row.input.toAccount)).toEqual(['max-b']);
+    expect((await fallback.planView()).find((row) => row.id === 'max-a')).toMatchObject({
+      limit: { window: 'weekly', source: 'screen', resetAt: Date.UTC(2026, 11, 2, 9, 0) },
+      notTarget: expect.stringMatching(/reached its weekly limit/),
+    });
+  });
+
+  it('waits for a reset within half an hour, and for the agent between turns', async () => {
+    const soon = world(
+      [employee('ada', 'max-a')],
+      [atLimit('max-a', { weeklyResetAt: START + 20 * MIN }), reading('max-b')]
+    );
+    const near = new PlanFallback(ports(soon));
+    await look(soon, near);
+    expect(soon.begun).toHaveLength(0);
+    const busy = world([employee('ada', 'max-a')], [atLimit('max-a'), reading('max-b')]);
+    busy.turns.set('ada', { turn: 'working' });
+    const fallback = new PlanFallback(ports(busy));
+    await look(busy, fallback);
+    expect(busy.begun).toHaveLength(0);
+    expect(fallback.reports(undefined)[0]!.sentence).toMatch(
+      /The office moves them to “MAX-B”; it is waiting because the agent is in a turn/
+    );
+  });
+
+  it('never moves anyone to a plan at its limit; with every plan used up only the owner is told, once, with the soonest reset', async () => {
+    const w = world(
+      [employee('ada', 'max-a')],
+      [
+        atLimit('max-a'),
+        atLimit('max-b', { weeklyResetAt: START + 30 * HOUR }),
+        atLimit('codex', { weeklyResetAt: RESET }),
+      ]
+    );
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    expect(w.begun).toHaveLength(0);
+    expect(fallback.reports(undefined)[0]).toMatchObject({
+      state: 'waiting',
+      needsOwner: expect.stringMatching(/Sign in another plan/),
+    });
+    expect(w.posts).toEqual([expect.stringMatching(/Only you can sign in another plan or add one \(Plans\)/)]);
+    expect(w.posts[0]).toMatch(/The soonest reset is “MAX-B” at 2026-11-28 15:00 UTC/);
+    // Nothing for an agent to do: it is not escalated.
+    expect(fallback.escalationReports(undefined)[0]).toMatchObject({ condition: 'move-in-progress' });
+    expect(fallback.escalationReports(undefined)[0]).not.toHaveProperty('needsHuman');
+  });
+
+  it('asks an agent to look into it once the office’s own move failed and no other plan qualifies', async () => {
+    const w = world([employee('ada', 'max-a')], [atLimit('max-a'), reading('max-b')]);
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    finish(w, 'failed', false);
+    await look(w, fallback);
+    expect(w.audits.map((row) => row.action)).toContain('plan-fallback-move-failed');
+    expect(w.begun).toHaveLength(1);
+    expect(fallback.escalationReports(undefined)).toEqual([
+      expect.objectContaining({
+        employeeId: 'ada',
+        sessionId: 's-ada',
+        condition: 'unknown',
+        code: 'PLAN_LIMIT_NO_MOVE',
+        needsHuman: expect.stringMatching(/Choose a plan with room/),
+      }),
+    ]);
+    expect(fallback.reports(undefined)[0]).not.toHaveProperty('needsOwner');
+  });
+
+  it('moves nobody while the owner’s standing grant for limit moves is off, and asks nobody', async () => {
+    const w = world([employee('ada', 'max-a')], [atLimit('max-a'), reading('max-b')]);
+    const fallback = new PlanFallback({ ...ports(w), granted: (_owner, grant) => grant !== 'limit' });
+    await look(w, fallback);
+    expect(w.begun).toHaveLength(0);
+    expect(w.posts[0]).toMatch(/supervisorPlanLimitMove .* is off, so the office moves nobody/);
+    expect(fallback.escalationReports(undefined)[0]).toMatchObject({ condition: 'move-in-progress' });
+    await expect(
+      fallback.requestPlanMove({ employeeId: 'ada', toAccount: 'max-b', reason: 'test', kind: 'limit' })
+    ).rejects.toThrow(/supervisorPlanLimitMove/);
+  });
+
+  it('refuses a limit move off a plan that has room', async () => {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    await expect(
+      fallback.requestPlanMove({ employeeId: 'ada', toAccount: 'max-b', reason: 'test', kind: 'limit' })
+    ).rejects.toThrow(/has not reached a usage limit/);
+  });
+
+  it('moves them back once their own plan has room again', async () => {
+    const w = world([employee('ada', 'max-a')], [atLimit('max-a'), reading('max-b')]);
+    const fallback = new PlanFallback(ports(w));
+    await look(w, fallback);
+    finish(w);
+    await look(w, fallback);
+    expect(fallback.placement('ada')).toMatchObject({ originalAccountId: 'max-a', movedTo: 'max-b', cause: 'limit' });
+    // Still at its limit: no move back.
+    await look(w, fallback, 90);
+    expect(w.begun).toHaveLength(1);
+    w.plans = [reading('max-a', { weekly: 2, fiveHour: 0 }), reading('max-b')];
+    // The plans are read again within two minutes.
+    await look(w, fallback, 2);
+    expect(w.begun).toHaveLength(2);
+    expect(w.begun[1]!.input).toMatchObject({ fromAccount: 'max-b', toAccount: 'max-a' });
+    expect(w.begun[1]!.input.handoff).toMatch(/^Your own plan “MAX-A” has room again: the office moved you back to it/);
+    finish(w);
+    await look(w, fallback);
+    expect(w.posts.at(-1)).toMatch(/The plan “MAX-A” has room again: the office moved Ada back to it from “MAX-B”/);
+    expect(fallback.placement('ada')).toBeUndefined();
+  });
+});
+
+describe('the escalations read an employee on a plan at its limit', () => {
+  it('replaces a healthy supervisor report and keeps a laptop problem', async () => {
+    const { withPlanLimitReports } = await import('../src/plan-fallback-limits.js');
+    const base = { sessionId: 's', sessionGeneration: 1, sentence: 'x', checkedAt: START };
+    const limit = { ...base, employeeId: 'ada', condition: 'unknown' as const, code: 'PLAN_LIMIT_NO_MOVE' };
+    expect(
+      withPlanLimitReports(
+        [
+          { ...base, employeeId: 'ada', condition: 'healthy' },
+          { ...base, employeeId: 'burt', condition: 'viewer-lost' },
+        ],
+        [limit, { ...limit, employeeId: 'burt' }, { ...limit, employeeId: 'cleo' }]
+      ).map((row) => [row.employeeId, row.condition])
+    ).toEqual([
+      ['ada', 'unknown'],
+      ['burt', 'viewer-lost'],
+      ['cleo', 'unknown'],
+    ]);
+  });
+});
+
+describe('the standing grant and the record of a limit move', () => {
+  it('needs supervisorPlanLimitMove beside the plan fallback grant, both on when absent', async () => {
+    const { planMoveGranted } = await import('../src/plan-fallback-office.js');
+    expect(planMoveGranted({}, 'limit')).toBe(true);
+    expect(planMoveGranted({ supervisorPlanLimitMove: false }, 'limit')).toBe(false);
+    expect(planMoveGranted({ supervisorPlanLimitMove: false })).toBe(true);
+    expect(planMoveGranted({ supervisorPlanFallback: false }, 'limit')).toBe(false);
+    expect(planMoveGranted({ supervisorAutoRepair: false }, 'limit')).toBe(false);
+  });
+
+  it('keeps a limit move in flight and the way back across a restart', async () => {
+    const { mkdtemp, rm } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { PlanFallbackStore } = await import('../src/plan-fallback-store.js');
+    const dir = await mkdtemp(join(tmpdir(), 'plan-limit-store-'));
+    try {
+      const store = new PlanFallbackStore(join(dir, 'plan-fallback.json'));
+      const state = {
+        ...emptyPlanFallbackState(),
+        placements: {
+          ada: {
+            originalAccountId: 'a',
+            originalLabel: 'A',
+            movedTo: 'b',
+            movedToLabel: 'B',
+            movedAt: START,
+            cause: 'limit' as const,
+          },
+        },
+        inFlight: {
+          moveId: 'm1',
+          employeeId: 'burt',
+          kind: 'limit' as const,
+          actor: 'office supervisor',
+          fromAccount: 'a',
+          fromLabel: 'A',
+          toAccount: 'b',
+          toLabel: 'B',
+          originalAccountId: 'a',
+          originalLabel: 'A',
+          reason: 'at its limit',
+          at: START,
+        },
+        notices: { 'limit:a': { since: START, at: START } },
+      };
+      await store.save(state);
+      expect(store.load()).toEqual(state);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+});

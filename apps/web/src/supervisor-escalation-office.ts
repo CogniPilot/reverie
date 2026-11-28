@@ -11,6 +11,7 @@ import type { SupervisorActionResult, SupervisorAuditEntry, SupervisorReport } f
 import { readTerminalTurn, type SupervisedTerminal } from './employee-supervisor-policy.js';
 import type { PlanFallback, PlanFallbackPlanView } from './plan-fallback.js';
 import { PLAN_FALLBACK_POLICY } from './plan-fallback-policy.js';
+import { withPlanLimitReports } from './plan-fallback-limits.js';
 import { fullAccessAlertRoom } from './full-access-default.js';
 import {
   typeEscalationKey,
@@ -33,7 +34,8 @@ export interface OfficeEscalationDeps {
   ready(): boolean;
   reports(owner: string | undefined): readonly SupervisorReport[];
   rebuild(employeeId: string): Promise<SupervisorActionResult>;
-  readonly fallback: Pick<PlanFallback, 'planView' | 'requestPlanMove' | 'inFlight'>;
+  readonly fallback: Pick<PlanFallback, 'planView' | 'requestPlanMove' | 'inFlight'> &
+    Partial<Pick<PlanFallback, 'escalationReports'>>;
   glyph(mode: string): string;
   readonly chat: {
     rooms(): readonly { id: string; name: string; kind?: string; owner?: string; archivedAt?: number }[];
@@ -114,7 +116,8 @@ export function officeEscalationPorts(deps: OfficeEscalationDeps): SupervisorEsc
       };
     },
     employees: () => deps.company.registeredEmployees().map((employee) => employeeOf(deps, employee)),
-    reports: deps.reports,
+    // An employee left on a plan at its usage limit is escalated as the plan fallback reports them.
+    reports: (owner) => withPlanLimitReports(deps.reports(owner), deps.fallback.escalationReports?.(owner) ?? []),
     idle: (sessionId) => readTerminalTurn(deps.session(sessionId)).turn === 'idle',
     plans: async () => (await deps.fallback.planView()).map((row) => planOf(row, Date.now())),
     movePlan: (input, actor) => deps.fallback.requestPlanMove({ ...input, kind: 'choice' }, actor),

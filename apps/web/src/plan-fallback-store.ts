@@ -24,6 +24,8 @@ const Placement = z
     movedTo: id,
     movedToLabel: label,
     movedAt: time,
+    /** Why they were moved: their own plan could not be used (absent, as in records before this field), or it was at its limit. */
+    cause: z.enum(['limit']).optional(),
   })
   .strict();
 
@@ -32,8 +34,11 @@ const InFlight = z
     moveId: id,
     employeeId: id,
     owner: z.string().max(200).optional(),
-    /** `away`: off a plan that cannot be used. `back`: to the employee's own plan. `choice`: an appointed caller's. */
-    kind: z.enum(['away', 'back', 'choice']),
+    /**
+     * `away`: off a plan that cannot be used. `limit`: off a plan at its usage limit. `back`: to the employee's own
+     * plan. `choice`: an appointed caller's.
+     */
+    kind: z.enum(['away', 'limit', 'back', 'choice']),
     /** Who asked, for the audit and the office room: `office supervisor`, or the appointed caller's name. */
     actor: z.string().min(1).max(100),
     fromAccount: id,

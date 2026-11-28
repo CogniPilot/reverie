@@ -11,7 +11,7 @@ import type { CompanySettings } from './company-types.js';
 import { getCli } from './config/cli-registry/registry.js';
 import { readParkedScreen, readTerminalTurn, type SupervisedScreenTerminal } from './employee-supervisor-policy.js';
 import type { PlanAccount, PlanRow } from './plan-accounts.js';
-import type { FallbackEmployee, FallbackPlanReading, PlanFallbackPorts } from './plan-fallback.js';
+import type { FallbackEmployee, FallbackPlanReading, PlanFallbackPorts, PlanMoveGrant } from './plan-fallback.js';
 import type { PlanFallbackState } from './plan-fallback-store.js';
 import type { PlanMoveExecutor, PlanMoves } from './plan-move.js';
 import { planMoveHarness } from './plan-move-launch.js';
@@ -45,6 +45,8 @@ export interface OfficePlanFallbackDeps {
   supervisorExecutor(owner: string | undefined, current: () => boolean): PlanMoveExecutor;
   busy(employeeId: string): string | undefined;
   post(owner: string | undefined, text: string): void;
+  /** The same line delivered to the agents who coordinate the owner's rooms. */
+  tellCoordinators?(owner: string | undefined, text: string): void;
   audit: PlanFallbackPorts['audit'];
   load(): PlanFallbackState;
   save(state: PlanFallbackState): Promise<void>;
@@ -61,6 +63,20 @@ export function planFallbackGranted(
     settings.supervisorAutoRepair !== false &&
     settings.supervisorPlanFallback !== false
   );
+}
+
+/**
+ * The owner's standing grant for one kind of the office's own moves: `unusable`, the plan fallback above; `limit`,
+ * that and `supervisorPlanLimitMove` (absent means on).
+ */
+export function planMoveGranted(
+  settings: Pick<
+    CompanySettings,
+    'supervisorEnabled' | 'supervisorAutoRepair' | 'supervisorPlanFallback' | 'supervisorPlanLimitMove'
+  >,
+  grant: PlanMoveGrant = 'unusable'
+): boolean {
+  return planFallbackGranted(settings) && (grant !== 'limit' || settings.supervisorPlanLimitMove !== false);
 }
 
 /**
@@ -81,6 +97,8 @@ export function fallbackPlanReading(row: PlanRow): FallbackPlanReading {
     signedOut: row.authState === 'signed-out',
     fiveHour: fresh ? (row.pace.fiveHour ?? (weekly === null ? null : 0)) : null,
     weekly,
+    fiveHourResetAt: fresh ? (row.pace.fiveHourReset ?? null) : null,
+    weeklyResetAt: fresh ? row.pace.weekReset : null,
     // Every plan the office lists is a subscription login (subscription-profiles.ts); an API key or a local model
     // is never a plan. The target rule refuses one billed per use all the same.
     payPerUse: false,
@@ -90,7 +108,8 @@ export function fallbackPlanReading(row: PlanRow): FallbackPlanReading {
 
 export function officePlanFallbackPorts(deps: OfficePlanFallbackDeps): PlanFallbackPorts {
   const now = deps.now ?? Date.now;
-  const granted = (owner: string | undefined) => planFallbackGranted(deps.company.view(owner).settings);
+  const granted = (owner: string | undefined, grant?: PlanMoveGrant) =>
+    planMoveGranted(deps.company.view(owner).settings, grant);
   const fresh = (accountId: string) => {
     const report = deps.signIn?.report(accountId);
     return report && now() - report.checkedAt < SIGN_IN_FRESH_MS ? report : undefined;
@@ -141,9 +160,10 @@ export function officePlanFallbackPorts(deps: OfficePlanFallbackDeps): PlanFallb
     busy: (employee) => deps.busy(employee.id),
     supervisor: {
       name: 'office supervisor',
-      executor: (owner) => deps.supervisorExecutor(owner, () => deps.ready() && granted(owner)),
+      executor: (owner, grant) => deps.supervisorExecutor(owner, () => deps.ready() && granted(owner, grant)),
     },
     post: deps.post,
+    ...(deps.tellCoordinators ? { tellCoordinators: deps.tellCoordinators } : {}),
     audit: deps.audit,
     log: deps.log ?? ((line) => console.log(line)),
     load: deps.load,
