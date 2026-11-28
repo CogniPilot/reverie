@@ -30,10 +30,7 @@ export interface PaneTurn {
 
 const PROVIDER_ERRORS: ReadonlyArray<readonly [ProviderErrorKind, RegExp]> = [
   ['prompt-too-long', /\bprompt is too long\b/i],
-  [
-    'usage-limit',
-    /\b(?:hit|reached)\s+your\s+(?:\w+\s+)?limit\b|\blimit\s+reached\b|\bout\s+of\s+extra\s+usage\b/i,
-  ],
+  ['usage-limit', /\b(?:hit|reached)\s+your\s+(?:\w+\s+)?limit\b|\blimit\s+reached\b|\bout\s+of\s+extra\s+usage\b/i],
   ['api-error', /\bAPI\s+Error\b/i],
 ];
 

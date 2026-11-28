@@ -44,7 +44,8 @@ function fixture() {
   };
   const delivery = new ChatroomDelivery({ getSession: () => session, now: () => clock.now });
   let n = 0;
-  const send = () => delivery.enqueue('s', { id: 'office', name: 'office' }, `@Stan message ${++n}`, { messageId: `m-${n}` });
+  const send = () =>
+    delivery.enqueue('s', { id: 'office', name: 'office' }, `@Stan message ${++n}`, { messageId: `m-${n}` });
   /** One delivery attempt after `ms` (at least the spacing between two lines). */
   const poll = async (ms = DELIVERY_SPACING_MS) => {
     clock.now += ms;

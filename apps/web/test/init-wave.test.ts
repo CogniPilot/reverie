@@ -49,7 +49,11 @@ function page() {
         new Promise<void>((resolve) => running.push({ name, ...(signal ? { signal } : {}), settle: resolve }))
     );
   const init = () =>
-    app.handleInit({ sessions: [{ id: 's-a', name: 's-a', mode: 'claude', pid: 1 }], scheduledRuns: [], subagents: [] });
+    app.handleInit({
+      sessions: [{ id: 's-a', name: 's-a', mode: 'claude', pid: 1 }],
+      scheduledRuns: [],
+      subagents: [],
+    });
   return { app, running, init };
 }
 

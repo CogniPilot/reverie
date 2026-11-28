@@ -10,7 +10,9 @@ import { agent, createHarness, member, message, room } from './helpers/chat-app-
 
 const A = '00000026-002d-4000-8000-00000000003c';
 const sessions = [{ id: A, name: 'alpha', mode: 'claude' }];
-const rooms = () => [room('r1', 'General', [member(A, 'alpha')], { messages: [message('m1', 'r1', agent(A, 'alpha'), 'hi', 1000)] })];
+const rooms = () => [
+  room('r1', 'General', [member(A, 'alpha')], { messages: [message('m1', 'r1', agent(A, 'alpha'), 'hi', 1000)] }),
+];
 const settle = (ms = 40) => new Promise((resolve) => setTimeout(resolve, ms));
 
 it('keeps the last good room list on a failed read, says why, and Retry reads it again', async () => {
@@ -23,14 +25,18 @@ it('keeps the last good room list on a failed read, says why, and Retry reads it
     await settle();
     const note = h.document.querySelector('.ca-stale-note');
     expect(note?.getAttribute('role')).toBe('status');
-    expect(note?.textContent).toMatch(/^Showing the rooms as read at .+ \(Server busy\)\. They are read again when the connection is back\.Retry$/);
+    expect(note?.textContent).toMatch(
+      /^Showing the rooms as read at .+ \(Server busy\)\. They are read again when the connection is back\.Retry$/
+    );
     expect(sidebar().textContent).toContain('General');
     expect(sidebar().textContent).not.toContain('No channels here yet');
     h.server.roomsError = undefined;
     const reads = h.server.calls.filter((call) => call.method === 'GET' && call.path === '/api/chatrooms').length;
     h.document.querySelector<HTMLButtonElement>('button[aria-label="Retry reading the rooms"]')!.click();
     await settle();
-    expect(h.server.calls.filter((call) => call.method === 'GET' && call.path === '/api/chatrooms').length).toBe(reads + 1);
+    expect(h.server.calls.filter((call) => call.method === 'GET' && call.path === '/api/chatrooms').length).toBe(
+      reads + 1
+    );
     expect(h.document.querySelector('.ca-stale-note')).toBeNull();
   } finally {
     h.dom.window.close();
@@ -43,7 +49,9 @@ it('says the rooms could not be read rather than that there are none, and reads 
     h.server.roomsError = 'Network error';
     await h.startShell();
     await settle(80);
-    expect(h.document.querySelector('.ca-stale-note')?.textContent).toContain('The rooms could not be read yet (Network error)');
+    expect(h.document.querySelector('.ca-stale-note')?.textContent).toContain(
+      'The rooms could not be read yet (Network error)'
+    );
     expect(h.document.body.textContent).not.toContain('No channels here yet');
     h.server.roomsError = undefined;
     h.app.setConnectionStatus('reconnecting');

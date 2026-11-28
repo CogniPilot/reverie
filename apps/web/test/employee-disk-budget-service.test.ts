@@ -119,10 +119,7 @@ describe('employee disk budget service', () => {
 
   it.each([
     ['working', (s: FakeSession) => ((s.isWorking = true), () => (s.isWorking = false))],
-    [
-      'provider input held',
-      (s: FakeSession) => ((s.providerInputHeld = true), () => (s.providerInputHeld = false)),
-    ],
+    ['provider input held', (s: FakeSession) => ((s.providerInputHeld = true), () => (s.providerInputHeld = false))],
     ['terminal input held', (s: FakeSession) => ((s.terminalInputHeld = true), () => (s.terminalInputHeld = false))],
     ['showing a dialog', (s: FakeSession) => ((s.paneDialog = 'Allow?'), () => (s.paneDialog = null))],
     ['without a pid', (s: FakeSession) => ((s.pid = null), () => (s.pid = 4242))],

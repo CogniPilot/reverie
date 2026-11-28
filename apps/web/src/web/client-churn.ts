@@ -89,25 +89,29 @@ export class ClientChurnMeter {
   snapshot(): ClientChurnSnapshot {
     const since = this.now() - this.windowMs;
     this.prune(since);
-    const streams = [...this.streams].filter(([, events]) => events.at.length).map(([clientId, events]) => {
-      const opens = events.at.length;
-      return {
-        clientId,
-        ...(events.peer ? { peer: events.peer } : {}),
-        opens,
-        reconnects: events.firstAt >= since ? opens - 1 : opens,
+    const streams = [...this.streams]
+      .filter(([, events]) => events.at.length)
+      .map(([clientId, events]) => {
+        const opens = events.at.length;
+        return {
+          clientId,
+          ...(events.peer ? { peer: events.peer } : {}),
+          opens,
+          reconnects: events.firstAt >= since ? opens - 1 : opens,
+          lastAt: events.lastAt,
+        };
+      });
+    const requests = [...this.requests]
+      .filter(([, events]) => events.at.length)
+      .map(([peer, events]) => ({
+        peer,
+        abandoned: events.at.length,
         lastAt: events.lastAt,
-      };
-    });
-    const requests = [...this.requests].filter(([, events]) => events.at.length).map(([peer, events]) => ({
-      peer,
-      abandoned: events.at.length,
-      lastAt: events.lastAt,
-      routes: [...(events.routes ?? [])]
-        .map(([route, at]) => ({ route, count: at.length }))
-        .sort((a, b) => b.count - a.count)
-        .slice(0, TOP_ROUTES),
-    }));
+        routes: [...(events.routes ?? [])]
+          .map(([route, at]) => ({ route, count: at.length }))
+          .sort((a, b) => b.count - a.count)
+          .slice(0, TOP_ROUTES),
+      }));
     streams.sort((a, b) => b.reconnects - a.reconnects);
     requests.sort((a, b) => b.abandoned - a.abandoned);
     return {
@@ -157,7 +161,11 @@ export function churnPeer(req: { headers: Record<string, string | string[] | und
  * Count a request whose connection closed before its answer was written as abandoned. Not the event stream itself, whose
  * reopens are counted where it opens (`streamPath`), and not a socket upgrade.
  */
-export function countAbandonedRequests(app: FastifyInstance, meter: ClientChurnMeter, streamPath = '/api/events'): void {
+export function countAbandonedRequests(
+  app: FastifyInstance,
+  meter: ClientChurnMeter,
+  streamPath = '/api/events'
+): void {
   app.addHook('onRequest', (req, reply, done) => {
     if (!req.headers.upgrade && req.routeOptions?.url !== streamPath)
       reply.raw.once('close', () => {

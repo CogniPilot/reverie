@@ -288,7 +288,10 @@ describe('WS reconnect backoff — attempts survive the _connectWs → _disconne
     expect(timers.filter((t) => !t.cleared).length).toBe(before);
     expect(FakeWebSocket.instances).toHaveLength(1);
     expect(app._wsState).toBe('fallback');
-    expect(showToast).toHaveBeenCalledWith(expect.stringContaining('refused the live terminal connection, so it is not retried'), 'warning');
+    expect(showToast).toHaveBeenCalledWith(
+      expect.stringContaining('refused the live terminal connection, so it is not retried'),
+      'warning'
+    );
   });
 });
 
@@ -338,7 +341,10 @@ describe('the main terminal while it is off screen (the conversation view is sho
       }),
       _onSessionNeedsRefresh: needsRefresh,
     });
-    const view = app as unknown as { setTerminalHidden(hidden: boolean): void; _sseFilterSessionId(id: string): string };
+    const view = app as unknown as {
+      setTerminalHidden(hidden: boolean): void;
+      _sseFilterSessionId(id: string): string;
+    };
 
     app._connectWs('s1');
     FakeWebSocket.instances[0].readyState = 1;

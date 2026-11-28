@@ -354,7 +354,9 @@ describe('a conversation too long for the model switched to', () => {
     h.session.isWorking = false;
     h.session.screen = frame(['❯ /compact', '  ⎿  Compacted (ctrl+o to see full summary)'], { model: 'Opus 5.5' });
     await h.service.tick();
-    expect(typed(h.session).at(-1)).toMatch(/^Reverie: your fable usage limit was reached.*Continue where you left off\.\r$/);
+    expect(typed(h.session).at(-1)).toMatch(
+      /^Reverie: your fable usage limit was reached.*Continue where you left off\.\r$/
+    );
     // The same failure again after the compaction: /compact is not typed a second time for this switch.
     h.session.screen = failedOnOpus(['❯ /compact', '  ⎿  Compacted', ...NUDGE_ROWS, '  ⎿  Prompt is too long']);
     await h.service.tick();
