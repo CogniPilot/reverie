@@ -407,7 +407,7 @@ let
         test/buffer-accumulator.test.ts test/buffer-management.test.ts test/car-playback-notice.test.ts test/car-speaker.test.ts \
         test/car-voice-turn-wait.test.ts test/car-wake-lock.test.ts test/case-path-unreachable.test.ts test/case-path.test.ts \
         test/chat-app-helpers.test.ts
-      npm test -- test/chat-app-keyboard-scroll.test.ts test/chat-archive.test.ts test/chat-backup.test.ts test/chat-code-copy.test.ts \
+      npm test -- test/chat-app-keyboard-scroll.test.ts test/chat-archive.test.ts test/chat-backup.test.ts test/chat-db-backup-blocking.test.ts test/chat-code-copy.test.ts \
         test/chat-employee-avatar.test.ts test/chat-exact-read.test.ts test/chat-header-actions.test.ts test/chat-image-broker-wire.test.ts \
         test/chat-image-paths.test.ts test/chat-link-file-swap.test.ts test/chat-link-file.test.ts test/chat-media.test.ts \
         test/chat-members-chip.test.ts test/chat-message-identity.test.ts test/chat-multi-delete.test.ts test/chat-open-window.test.ts \
