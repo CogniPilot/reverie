@@ -5,6 +5,12 @@
  * sends `start` or `stop` when the plan says so. It ticks on a timer and whenever the office
  * changes something demand is made of (attendance, a recipe). Each order it sends is written to
  * the log and to the admin audit trail.
+ *
+ * Where the server runs in the model container (office-model-container.ts), every tick first makes
+ * sure that container runs. While it does not (the container engine refuses its GPU, or it exited
+ * and waits for its next try) nothing is ordered and the owner sees the model as unavailable with
+ * the reason. The container itself is kept running without the model loaded; only the server in
+ * it is loaded and unloaded here.
  */
 import {
   describeLocalModelUser,
@@ -13,6 +19,7 @@ import {
   type LocalModelUser,
 } from './local-model-demand.js';
 import type { LocalModelOrder, LocalModelServerStatus } from './local-model-server.js';
+import type { OfficeModelContainerView } from './office-model-container.js';
 
 /** How often demand is computed again when nothing has asked for it sooner. */
 export const LOCAL_MODEL_TICK_MS = 10_000;
@@ -26,7 +33,13 @@ export interface LocalModelAuditEntry {
 
 export interface LocalModelOnDemandPorts {
   order(order: LocalModelOrder): Promise<LocalModelServerStatus>;
-  users(server: LocalModelServerStatus): Promise<readonly LocalModelUser[]>;
+  /** Who needs the server. Without a status (the model container is not running) no request can be open. */
+  users(server: LocalModelServerStatus | undefined): Promise<readonly LocalModelUser[]>;
+  /**
+   * Where the server runs in the model container (office-model-container.ts): makes sure that container runs, and
+   * says why it does not. Absent where the server runs in the office container.
+   */
+  container?(): Promise<OfficeModelContainerView>;
   now(): number;
   log(line: string): void;
   audit(entry: LocalModelAuditEntry): void;
@@ -34,7 +47,8 @@ export interface LocalModelOnDemandPorts {
 
 /** What the owner is shown: the server's state and who it is loaded for. */
 export interface LocalModelView {
-  readonly state: LocalModelServerStatus['state'] | 'unknown';
+  /** `unavailable`: the model container is not running, and the office tries it again at `nextStartAt`. */
+  readonly state: LocalModelServerStatus['state'] | 'unknown' | 'unavailable';
   readonly users: readonly string[];
   /** When the server is unloaded if nobody needs it before then (ms since the epoch). */
   readonly unloadAt?: number;
@@ -44,6 +58,8 @@ export interface LocalModelView {
   readonly lastExit?: string;
   /** Why the office could not read the server, when it could not. */
   readonly error?: string;
+  /** Why the model container is not running, while it is not. */
+  readonly reason?: string;
 }
 
 export class LocalModelOnDemand {
@@ -92,6 +108,11 @@ export class LocalModelOnDemand {
   }
 
   async #once(): Promise<void> {
+    const container = await this.ports.container?.();
+    if (container?.state === 'unavailable') {
+      this.#unavailable(container, await this.ports.users(undefined));
+      return;
+    }
     const status = await this.ports.order('status');
     const users = await this.ports.users(status);
     const plan = planLocalModel(users, status, this.#idleSince, this.ports.now());
@@ -139,6 +160,21 @@ export class LocalModelOnDemand {
       restarts: status.restarts,
       ...(status.nextStartAt !== null ? { nextStartAt: status.nextStartAt } : {}),
       ...(status.lastExit !== null ? { lastExit: status.lastExit } : {}),
+    };
+  }
+
+  /** The model container is not running: nobody can be served, whoever needs the server, until it runs again. */
+  #unavailable(
+    container: Extract<OfficeModelContainerView, { state: 'unavailable' }>,
+    users: readonly LocalModelUser[]
+  ): void {
+    this.#view = {
+      state: 'unavailable',
+      users: users.map(describeLocalModelUser),
+      waiting: 0,
+      restarts: container.failures,
+      nextStartAt: container.nextTryAt,
+      reason: container.reason,
     };
   }
 

@@ -141,7 +141,7 @@ let
         test/docker-employee-policy-import.test.ts \
         test/docker-employee-provider-launch.test.ts \
         test/docker-provider-exit.test.ts test/docker-laptop-other-work.test.ts test/docker-employee-local-model.test.ts \
-        test/local-model-on-demand.test.ts \
+        test/local-model-on-demand.test.ts test/office-model-container.test.ts \
         test/docker-employee-startup-restore.test.ts \
         test/boxed-fake-provider-input.test.ts \
         test/boxed-plan-provider.test.ts \
