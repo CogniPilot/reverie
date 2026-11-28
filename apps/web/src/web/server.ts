@@ -1886,6 +1886,7 @@ export class WebServer extends EventEmitter {
       escalationGrant: (actor, target, permission) =>
         this.supervisorEscalations?.permits(actor, target, permission) === true,
       escalationScope: (actor) => this.supervisorEscalations?.grantScope(actor),
+      escalationActed: (actor, target, permission) => this.supervisorEscalations?.noteAction(actor, target, permission),
       escalationPlanMove: (actor, target, toAccount) =>
         this.supervisorEscalations?.permitsPlanMove(actor, target, toAccount) === true,
       bindIdentity: (employee) => {
