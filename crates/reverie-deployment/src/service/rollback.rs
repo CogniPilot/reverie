@@ -1,4 +1,5 @@
 use super::*;
+mod external_start;
 mod missing_candidate;
 mod model_container;
 #[cfg(test)]
@@ -6,11 +7,13 @@ pub(super) mod network_tests;
 impl DeploymentService {
     /// Restore only the exact retained old container. This never restores data,
     /// reconfigures the broker, deletes a container or invents a release receipt.
+    /// An Engine restart since preview is accepted as `recovery` describes.
+    /// An original office already running again under its own name, started
+    /// by someone else while the update was stuck at its stop, is recorded as
+    /// restored without any Docker effect (`external_start`).
     pub fn rollback(&self, id: &str) -> Result<DeploymentStatus> {
         let operation = self.effect_operation(id)?;
-        let pins = self.pins(&operation)?;
-        let result = self.rollback_pinned(&operation, &pins);
-        DeploymentError::finalized(result, pins.close())
+        self.recovery_rollback(&operation)
     }
     /// After the one rollback attempt, no effect is ever repeated. A later
     /// call only observes: when the original console is running under its
@@ -22,9 +25,12 @@ impl DeploymentService {
     ) -> Result<DeploymentStatus> {
         const LATCHED: &str = "DEPLOYMENT_ROLLBACK_ALREADY_ATTEMPTED";
         require(!operation.record_present("restored")?, LATCHED)?;
+        if operation.latched_external_start()? {
+            return self.finish_external_start(operation, pins);
+        }
         let source_id = model::string(&operation.plan.source, "Id")?;
         let source = self.engine.container(source_id)?;
-        self.original_source_selection(operation, &source)?;
+        self.restored_source_selection(operation, &source)?;
         let candidate = operation.candidate()?;
         let current = self.engine.container(&candidate)?;
         operation.plan.candidate_matches(&current, &self.engine)?;
@@ -54,6 +60,9 @@ impl DeploymentService {
         }
         let source_id = model::string(&operation.plan.source, "Id")?;
         let source = self.engine.container(source_id)?;
+        if external_start::observed(operation, &source) {
+            return self.record_external_start(operation, pins);
+        }
         self.original_source_selection(operation, &source)?;
         let candidate = operation.candidate()?;
         let Some(current) = self.engine.container_or_absent(&candidate)? else {
@@ -125,7 +134,7 @@ impl DeploymentService {
         restored: &Value,
         pins: &crate::pins::Pins,
     ) -> Result<DeploymentStatus> {
-        self.original_source_selection(operation, restored)?;
+        self.restored_source_selection(operation, restored)?;
         require(
             restored["Name"] == format!("/{}", operation.plan.container)
                 && restored["State"]["Running"] == true,

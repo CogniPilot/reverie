@@ -53,6 +53,12 @@ impl Observed {
             Self::File(value) => value.verify(),
         }
     }
+    pub(super) fn verify_grant(&self) -> Result<()> {
+        match self {
+            Self::Directory(value) => value.check(),
+            Self::File(value) => value.verify_grant(),
+        }
+    }
     pub(super) fn path(&self) -> &Path {
         match self {
             Self::Directory(value) => value.path(),
@@ -84,6 +90,20 @@ pub(super) struct Regular {
     parents: Ancestors,
 }
 impl Regular {
+    /// As `verify`, without the size, times and link count of the file.
+    fn verify_grant(&self) -> Result<()> {
+        self.parents.verify()?;
+        let held = self.file.metadata()?;
+        let named = fs::symlink_metadata(&self.canonical)?;
+        require(
+            held.is_file()
+                && named.is_file()
+                && native::Stamp::of(&held).same_grant(&self.stamp)
+                && native::Stamp::of(&named).same_grant(&self.stamp)
+                && fs::canonicalize(&self.original)? == self.canonical,
+            "SNAPSHOT_BIND_CHANGED",
+        )
+    }
     fn verify(&self) -> Result<()> {
         self.parents.verify()?;
         let held = self.file.metadata()?;

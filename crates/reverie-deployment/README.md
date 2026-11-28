@@ -212,6 +212,27 @@ Engine response also stops the restore, because the container may still be
 changing (`DEPLOYMENT_AUTOMATIC_RESTORE_OUTCOME_UNKNOWN`). In both cases the
 output and `status` name the rollback command.
 
+The Docker Engine can restart while the office is stopped, for example when a
+host upgrade restarts `docker.service` during the backup. The check that
+follows then fails, typically because the frozen default bridge no longer
+exists. Before it restores, apply looks for the signs of a restart: the Engine
+socket file it holds is no longer the one at `/run/docker.sock`, or, once the
+Engine answers again, the default bridge has another ID. It waits up to five
+minutes for the Engine to answer. When either sign is seen, the failure is
+reported as `DEPLOYMENT_ENGINE_RESTARTED`, with the original failure beneath
+it in `diagnostic.error.finalization` and `detail` saying which signs were
+seen (`engineSocketReplaced`, `defaultBridgeRecreated`, `engineAnswered`).
+The restore then returns to the original office across the restart, as
+described in "After a Docker Engine restart" below, and the output's
+`recovery` says that nothing needs fixing: begin a new preview. A response
+lost to the restart stops this restore, as any lost response does, unless
+nothing can still come of it: the stop was the last effect the update
+journaled, and the lost request went through the socket file the Engine has
+since replaced, so no daemon can still accept it (each request that changes
+something notes the socket file it connected to). Once a rename or the
+candidate start was sent, a restarted daemon can show a candidate as `created`
+although it ran and was killed, so the return stays the owner's decision. The update itself never continues after a restart.
+
 The decision is journaled as `automatic-restore` before any restore effect and
 appears in `status` as `automatic_restore`, with the cause and the outcome.
 This behaviour is part of apply and has no switch: a restore only starts the
@@ -237,6 +258,103 @@ console running under its own name and ready, with the candidate stopped, it
 records `restored`; otherwise it refuses with
 `DEPLOYMENT_ROLLBACK_ALREADY_ATTEMPTED`. The registered active-operation fence
 and private receipts stay available for review.
+
+### An original office that is already running again
+
+An update can stop the office and get no further, for example when the Docker
+Engine restarts under it. If the original office is then started again by
+someone else (`docker start`, say), `rollback OPERATION` closes the operation
+without sending Docker any request that changes a container. It records
+`restored` with `"observedExternalStart": true`, the office's new process
+(`observedPid`) and its start time (`observedStartedAt`), after observing all
+of the following twice, before and after it journals its one attempt:
+
+- the journal shows the stop and nothing after it: no rename, start, `started`,
+  `ready`, rollback or handover record;
+- the candidate is still `created` under its temporary name, has never run and
+  matches the plan;
+- the original container, under its own name, has the planned ID, image,
+  configuration and mounts, is running, answers its readiness check and shows
+  the planned process tree;
+- every bind is the file or directory saved at preview, with the same device,
+  inode, owner and mode (a bound file the office writes may have another size
+  and times; the Engine socket may have been created again, see below);
+- every user-defined network of the preview is unchanged (the default bridge
+  may have been recreated, see below), except that an employee's bridge the
+  office has left since, as when a laptop is removed, is accepted as gone; an
+  employee's bridge is known by its `reverie-boxed-api-` name, its employee
+  label and the office's alias on it. A bridge the running office has joined
+  since, as it does when an employee enters, is accepted only when it passes
+  the checks a ready handover applies to it (`networks/worker.rs`) or, when
+  its laptop is stopped and the office is its only member, carries an
+  employee's bridge name, the employee label as its only label and the
+  office's alias. Every other network must match exactly. An office may be on
+  up to 64 networks; the bound only keeps each check to a fixed number of
+  Engine reads;
+- for an office that requests its GPU itself, the newer office's model
+  container is absent or stopped.
+
+If the second round fails after the attempt is journaled, a later `rollback`
+runs every check again, from the start, and only then writes the same
+`restored` receipt with `observedExternalStart`.
+
+Anything else refuses before a record is written, with the code of the
+failed check, for example `DEPLOYMENT_CANDIDATE_ALREADY_STARTED`,
+`DEPLOYMENT_BIND_CHANGED`, `DEPLOYMENT_NETWORK_CHANGED`,
+`DEPLOYMENT_SOURCE_CHANGED`, `DEPLOYMENT_READINESS_UNCONFIRMED`,
+`DEPLOYMENT_MODEL_CONTAINER_RUNNING` or
+`DEPLOYMENT_EXTERNAL_START_LIFECYCLE_UNCONFIRMED`. Its output is the ordinary
+status: `stage: "RESTORED"` and `external_start` with the observed process and
+start time. `automatic_restore.outcome` stays `NOT_ATTEMPTED`, because the
+apply did not bring the office back. This is part of `rollback` rather than a
+command of its own: it is the command `status` and a failed apply already name
+for this stage, and it decides from what it observes, as it does after its own
+attempt.
+
+A later update takes the claim over from such an operation as from any
+restored one. As for a ready predecessor, the default bridge may differ as
+described below and checked worker bridges the office joined are carried
+forward. While an earlier update still holds the claim and has not ended,
+`prepare` refuses with `DEPLOYMENT_PREDECESSOR_NOT_TERMINAL` before it changes
+anything:
+`detail.operation` and `detail.stage` name that update, and the output's
+`rollbackCommand` is the command that closes it. Run it, then run `prepare`
+again; the new preview stays valid as long as the office was not restarted in
+between. A journal record that a step needs and that does not exist is
+reported as `DEPLOYMENT_RECORD_MISSING` with `detail.record` naming it, not as
+a general `DEPLOYMENT_IO_UNAVAILABLE`.
+
+### After a Docker Engine restart
+
+Restarting the Engine (a host upgrade restarting `docker.service`, for one)
+stops every container and changes two facts frozen at preview, neither of them
+a grant. It binds `/run/docker.sock` again, so the socket has a new inode, and
+it recreates the built-in `bridge` network under a new ID. A container created
+or stopped before the restart still names the old bridge; one started after it
+names the new one. A return to the original office (`rollback`, the automatic
+restore after a failed apply, and the readiness observation in `status` of a
+restored operation) accepts both:
+
+- The Engine socket is captured again with every existing check: the same
+  source path and read-only destination, the canonical `/run/docker.sock`
+  reached through root-owned directories that no group or other user can
+  write, a socket owned by root with the saved device, group and mode. Only
+  its inode may differ. Since only root can replace a file there, and every
+  Engine request still authenticates its peer as root, the new socket grants
+  exactly what the saved one did. A container started after the restart is
+  given the new socket, and that is what is compared inside it. Every other
+  bind keeps its exact device, inode, owner and mode; the size, times and link
+  count of a bound file, which the office changes as it writes it, are not
+  compared, neither against the preview nor while the return holds its pins.
+- The recreated bridge is accepted when it is the Engine's default bridge
+  (`com.docker.network.bridge.default_bridge`) and every setting other than
+  its ID and creation time is unchanged. This is the same tolerance a claim
+  handover already applies. User-defined networks keep their exact IDs and
+  configuration.
+
+Nothing is rewritten: the plan keeps its frozen values. Preview, prepare and
+apply keep the exact checks, so an update never continues across a restart;
+apply returns to the original office instead (see "When apply fails").
 
 `status` adds `recovery` and `rollbackCommand` when an operation is left at
 `STOP_UNCONFIRMED`, `SNAPSHOT_VERIFIED`, `SWAP_UNCONFIRMED`,

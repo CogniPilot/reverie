@@ -22,7 +22,8 @@ impl Operation {
             return Ok(None);
         }
         let mut data = self.read_record("automatic-restore")?;
-        let outcome = if data["decision"] != "ADMITTED" {
+        let outcome = if data["decision"] != "ADMITTED" || self.external_start()?.is_some() {
+            // An office started again by someone else was not restored by this decision.
             "NOT_ATTEMPTED"
         } else if self.record_present("restored")? {
             "RESTORED"
@@ -33,5 +34,29 @@ impl Operation {
         };
         data["outcome"] = json!(outcome);
         Ok(Some(data))
+    }
+    /// The original office that `rollback` found already running again and
+    /// recorded as restored without any Docker effect: its process and start.
+    pub(crate) fn external_start(&self) -> Result<Option<Value>> {
+        if !self.record_present("restored")? {
+            return Ok(None);
+        }
+        let restored = self.read_record("restored")?;
+        Ok((restored["observedExternalStart"] == true).then(|| {
+            json!({"observedPid":restored["observedPid"],
+                "observedStartedAt":restored["observedStartedAt"]})
+        }))
+    }
+}
+impl Operation {
+    /// The one-attempt latch is the observation-only one of an office found
+    /// running again (`observedExternalStart`).
+    pub(crate) fn latched_external_start(&self) -> Result<bool> {
+        if !self.record_present("rollback-attempt")? {
+            return Ok(false);
+        }
+        let latch = self.read_record("rollback-attempt")?;
+        Ok(latch["state"] == "OBSERVATION_ONLY_NO_NATIVE_EFFECTS"
+            && latch["observedExternalStart"] == true)
     }
 }

@@ -150,6 +150,7 @@ fn main() -> ExitCode {
         )
     );
     let rollback = rollback_command(&args);
+    let root = args.root.clone();
     let result = run(args);
     match result {
         Ok(mut value) => {
@@ -165,7 +166,7 @@ fn main() -> ExitCode {
             }
         }
         Err(error) => {
-            println!("{}", failure_report(&error, rollback.as_deref()));
+            println!("{}", failure_report(&error, rollback.as_deref(), &root));
             ExitCode::FAILURE
         }
     }
@@ -198,20 +199,46 @@ fn rollback_arguments(root: &std::path::Path, operation: &str) -> Vec<String> {
 fn failure_report(
     error: &reverie_deployment::DeploymentError,
     rollback: Option<&[String]>,
+    root: &std::path::Path,
 ) -> serde_json::Value {
     let mut report = serde_json::json!({"success":false,"code":error.code(),"finalizationCode":error.finalization_code(),"diagnostic":error.diagnostic(),
         "detail":error.detail(),"recovery":recovery_message(error.code())});
+    if let Some(command) = predecessor_command(error.code(), error.detail(), root) {
+        report["rollbackCommand"] = command.into();
+    }
     if let Some(restore) = error.source_restore() {
         report["sourceRestore"] = restore.report();
-        report["recovery"] = restore_message(restore).into();
+        report["recovery"] = restore_message(error.code(), restore).into();
         if !matches!(restore, SourceRestore::Restored) {
             report["sourceRestore"]["command"] = serde_json::json!(rollback);
         }
     }
     report
 }
-fn restore_message(restore: &SourceRestore) -> &'static str {
+/// The command that closes the earlier operation still holding the claim, for a
+/// handover refused because that operation has not ended.
+fn predecessor_command(
+    code: &str,
+    detail: Option<&serde_json::Value>,
+    root: &std::path::Path,
+) -> Option<Vec<String>> {
+    let operation = detail?["operation"].as_str()?;
+    (code == "DEPLOYMENT_PREDECESSOR_NOT_TERMINAL"
+        && operation.len() == 32
+        && operation
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()))
+    .then(|| rollback_arguments(root, operation))
+}
+fn restore_message(code: &str, restore: &SourceRestore) -> &'static str {
+    let restarted = code == "DEPLOYMENT_ENGINE_RESTARTED";
     match restore {
+        SourceRestore::Restored if restarted => {
+            "Docker restarted while this update had the office stopped, so the update was not applied. The original office was started again automatically and answered its readiness check. This operation is closed and nothing needs fixing: begin a new preview to update again."
+        }
+        SourceRestore::NotAttempted(_) if restarted => {
+            "Docker restarted while this update had the office stopped, so the update was not applied, and the original office was NOT started again automatically; it may be stopped. sourceRestore.code says why. Run sourceRestore.command once Docker answers again: it starts the original office, or records that it is already running again without changing any container."
+        }
         SourceRestore::Restored => {
             "The update was not applied. The original office was started again automatically and answered its readiness check. This operation is closed: fix the reported cause, then begin a new preview."
         }
@@ -228,7 +255,7 @@ fn restore_message(restore: &SourceRestore) -> &'static str {
 fn status_recovery(stage: &str) -> Option<&'static str> {
     match stage {
         "STOP_UNCONFIRMED" | "SNAPSHOT_VERIFIED" | "SWAP_UNCONFIRMED" => Some(
-            "This update stopped the original office and did not finish. Run the rollback command to start the original office again.",
+            "This update stopped the original office and did not finish. Run the rollback command to start the original office again. If the original office is already running again, the same command checks it and records that without changing any container.",
         ),
         "START_UNCONFIRMED" => Some(
             "The new console was started and is not confirmed ready. Inspect it first. The rollback command returns to the original console, which may not read data the new console wrote.",
@@ -256,6 +283,12 @@ fn recovery_message(code: &str) -> &'static str {
     match code {
         "DEPLOYMENT_NO_ACTIVE_OPERATION" => {
             "No operation holds the registered claim. For a preview, supply its operation ID to status."
+        }
+        "DEPLOYMENT_PREDECESSOR_NOT_TERMINAL" => {
+            "Nothing was changed. An earlier update, detail.operation, still holds the deployment claim and has not ended; detail.stage says where it stopped. Run rollbackCommand: it returns to the original office, or records that the original office is already running again, and closes that update. Then run this command again."
+        }
+        "DEPLOYMENT_RECORD_MISSING" => {
+            "A journal record this step needs does not exist; detail.record names it. Check status for the operation before another effect."
         }
         "DEPLOYMENT_SHARED_WRITABLE_MOUNT" => {
             "Another running container has a writable bind overlapping console data. Keep the current website running, coordinate authorized maintenance to quiesce that shared writer, then create a fresh verified deployment. Do not exclude account data or bypass backup verification."
@@ -526,6 +559,7 @@ mod tests {
             backup_verified: None,
             diagnostic: None,
             automatic_restore: None,
+            external_start: None,
             readiness_failure: None,
         };
         let root = std::path::Path::new("/office root");
@@ -556,6 +590,31 @@ mod tests {
             assert!(report.get("recovery").is_none(), "{stage}");
             assert!(report.get("rollbackCommand").is_none(), "{stage}");
         }
+    }
+    #[test]
+    fn a_claim_held_by_an_unfinished_update_names_its_rollback_command() {
+        let root = std::path::Path::new("/office root");
+        let detail = serde_json::json!({"operation":"c".repeat(32),"stage":"STOP_UNCONFIRMED"});
+        let code = "DEPLOYMENT_PREDECESSOR_NOT_TERMINAL";
+        assert_eq!(
+            predecessor_command(code, Some(&detail), root),
+            Some(rollback_arguments(root, &"c".repeat(32)))
+        );
+        assert!(predecessor_command("DEPLOYMENT_SOURCE_CHANGED", Some(&detail), root).is_none());
+        assert!(predecessor_command(code, None, root).is_none());
+        let foreign = serde_json::json!({"operation":"../../elsewhere"});
+        assert!(predecessor_command(code, Some(&foreign), root).is_none());
+        assert!(recovery_message(code).contains("rollbackCommand"));
+    }
+    #[test]
+    fn an_engine_restart_during_an_update_says_so_and_what_to_run() {
+        let code = "DEPLOYMENT_ENGINE_RESTARTED";
+        let restored = restore_message(code, &SourceRestore::Restored);
+        assert!(restored.contains("Docker restarted") && restored.contains("nothing needs fixing"));
+        assert_ne!(
+            restore_message("DEPLOYMENT_SNAPSHOT_REFUSED", &SourceRestore::Restored),
+            restored
+        );
     }
     #[test]
     fn body_and_close_errors_both_survive_cli_finalization() {

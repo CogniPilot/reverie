@@ -18,9 +18,13 @@ use std::{
 mod health;
 
 type Facts = Arc<Mutex<BTreeMap<String, VecDeque<(u16, Value)>>>>;
+/// A request after whose answer the Engine restarts, and the ID of the bridge it then recreates.
+type Restart = Arc<Mutex<Option<(String, String)>>>;
 pub(in crate::service) struct Port {
+    listener: Arc<Mutex<UnixListener>>,
     facts: Facts,
     calls: Arc<Mutex<Vec<String>>>,
+    restart: Restart,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -30,14 +34,19 @@ impl Port {
         let listener = UnixListener::bind("/run/docker.sock").unwrap();
         fs::set_permissions("/run/docker.sock", fs::Permissions::from_mode(0o660)).unwrap();
         listener.set_nonblocking(true).unwrap();
+        let listener = Arc::new(Mutex::new(listener));
         let facts = Facts::default();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let inputs = (facts.clone(), calls.clone(), stop.clone());
-        let thread = thread::spawn(move || serve(listener, inputs));
+        let restart = Restart::default();
+        let inputs = (facts.clone(), calls.clone(), restart.clone(), stop.clone());
+        let served = listener.clone();
+        let thread = thread::spawn(move || serve(&served, inputs));
         Self {
+            listener,
             facts,
             calls,
+            restart,
             stop,
             thread: Some(thread),
         }
@@ -79,6 +88,28 @@ impl Port {
         );
         facts.insert(request, vec![(200, Value::Null)].into());
     }
+    /// Close the connection of `request` without answering it.
+    pub(in crate::service) fn lose(&self, request: &str) {
+        self.facts
+            .lock()
+            .unwrap()
+            .insert(format!("LOSE {request}"), VecDeque::new());
+    }
+    /// Answer a read with these replies in turn, the last one from then on.
+    pub(in crate::service) fn statuses(&self, path: &str, values: Vec<(u16, Value)>) {
+        self.facts
+            .lock()
+            .unwrap()
+            .insert(path.into(), values.into());
+    }
+    /// The Engine restarts now (see `restart`).
+    pub(in crate::service) fn restart_engine(&self, bridge: &str) {
+        restart(&self.listener, &self.facts, bridge);
+    }
+    /// The Engine restarts right after it answers `request`.
+    pub(in crate::service) fn restart_after(&self, request: String, bridge: &str) {
+        *self.restart.lock().unwrap() = Some((request, bridge.into()));
+    }
     pub(in crate::service) fn posts(&self) -> Vec<String> {
         self.calls()
             .into_iter()
@@ -92,22 +123,73 @@ impl Port {
         self.calls.lock().unwrap().clear();
     }
 }
+/// What a restart of the Engine changes for this tool: the socket is bound again
+/// at the same path (a new inode; containers started from now on are given it),
+/// and the default bridge is recreated with the ID `bridge`.
+fn restart(listener: &Mutex<UnixListener>, facts: &Facts, bridge: &str) {
+    let fresh = UnixListener::bind("/run/docker.sock.new").unwrap();
+    fs::set_permissions("/run/docker.sock.new", fs::Permissions::from_mode(0o660)).unwrap();
+    fresh.set_nonblocking(true).unwrap();
+    fs::rename("/run/docker.sock.new", "/run/docker.sock").unwrap();
+    *listener.lock().unwrap() = fresh;
+    if Path::new(ENGINE_DESTINATION).exists() {
+        fs::remove_file(ENGINE_DESTINATION).unwrap();
+        fs::hard_link("/run/docker.sock", ENGINE_DESTINATION).unwrap();
+    }
+    let mut recreated = network("bridge", bridge);
+    recreated["Created"] = json!("after the restart");
+    let mut facts = facts.lock().unwrap();
+    let frozen = "1".repeat(64);
+    facts.insert(
+        format!("/networks/{frozen}"),
+        vec![(404, json!({"message":"network not found"}))].into(),
+    );
+    facts.insert(
+        format!("/networks/{bridge}"),
+        vec![(200, recreated.clone())].into(),
+    );
+    facts.insert("/networks/bridge".into(), vec![(200, recreated)].into());
+}
 impl Drop for Port {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.thread.take().unwrap().join().unwrap();
     }
 }
-fn serve(listener: UnixListener, inputs: (Facts, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>)) {
-    let (facts, calls, stop) = inputs;
+fn serve(
+    listener: &Mutex<UnixListener>,
+    inputs: (Facts, Arc<Mutex<Vec<String>>>, Restart, Arc<AtomicBool>),
+) {
+    let (facts, calls, restart_after, stop) = inputs;
     while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => respond(stream, &facts, &calls),
+        let accepted = listener.lock().unwrap().accept();
+        match accepted {
+            Ok((stream, _)) => {
+                respond(stream, &facts, &calls);
+                restart_if_due(listener, &facts, &calls, &restart_after);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(1))
             }
             Err(error) => panic!("controlled Engine accept: {error}"),
         }
+    }
+}
+/// Restart the Engine once the request it waits for has been answered.
+fn restart_if_due(
+    listener: &Mutex<UnixListener>,
+    facts: &Facts,
+    calls: &Mutex<Vec<String>>,
+    restart_after: &Restart,
+) {
+    let last = calls.lock().unwrap().last().cloned();
+    let mut pending = restart_after.lock().unwrap();
+    if pending
+        .as_ref()
+        .is_some_and(|(request, _)| Some(request) == last.as_ref())
+    {
+        let (_, bridge) = pending.take().unwrap();
+        restart(listener, facts, &bridge);
     }
 }
 fn respond(mut stream: UnixStream, facts: &Facts, calls: &Mutex<Vec<String>>) {
@@ -127,6 +209,14 @@ fn respond(mut stream: UnixStream, facts: &Facts, calls: &Mutex<Vec<String>>) {
     let method = words.next().unwrap_or("missing");
     let path = words.next().unwrap_or("missing");
     calls.lock().unwrap().push(format!("{method} {path}"));
+    if facts
+        .lock()
+        .unwrap()
+        .contains_key(&format!("LOSE {method} {path}"))
+    {
+        // The connection closes before any response: the outcome is unknown.
+        return;
+    }
     let value = response(facts, method, path);
     let (status, value) = value.unwrap_or_else(|| (500, json!({"message":"controlled refusal"})));
     let body = serde_json::to_vec(&value).unwrap();
@@ -168,6 +258,14 @@ fn response(facts: &Facts, method: &str, path: &str) -> Option<(u16, Value)> {
     reply
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    Plain,
+    LiveAccounts,
+    Adopting,
+    GpuOffice,
+    EngineBind,
+}
 pub(in crate::service) struct Fixture {
     pub(in crate::service) service: DeploymentService,
     pub(in crate::service) operation: Operation,
@@ -177,18 +275,22 @@ pub(in crate::service) struct Fixture {
 }
 impl Fixture {
     pub(in crate::service) fn new() -> Self {
-        Self::selected(false, false, false)
+        Self::selected(Variant::Plain)
     }
     pub(in crate::service) fn live_accounts() -> Self {
-        Self::selected(true, false, false)
+        Self::selected(Variant::LiveAccounts)
     }
     pub(in crate::service) fn adopting() -> Self {
-        Self::selected(false, true, false)
+        Self::selected(Variant::Adopting)
+    }
+    /// An office that is given the Engine socket, read-only, as the real office is.
+    pub(in crate::service) fn engine_bind() -> Self {
+        Self::selected(Variant::EngineBind)
     }
     /// An office that requests its GPU for its own local model, updated to one whose model
     /// container holds the GPU.
     pub(in crate::service) fn gpu_office() -> Self {
-        Self::selected(false, false, true)
+        Self::selected(Variant::GpuOffice)
     }
     pub(in crate::service) fn missing_candidate() -> Self {
         Self::missing(Self::new())
@@ -225,7 +327,12 @@ impl Fixture {
         fixture.port.clear();
         fixture
     }
-    fn selected(live_accounts: bool, adopting: bool, gpu: bool) -> Self {
+    fn selected(variant: Variant) -> Self {
+        let (live_accounts, adopting, gpu) = (
+            variant == Variant::LiveAccounts,
+            variant == Variant::Adopting,
+            variant == Variant::GpuOffice,
+        );
         let port = Port::start();
         let health = health::Health::start();
         let root = Path::new("/tmp/deployment");
@@ -258,13 +365,17 @@ impl Fixture {
         if live_accounts {
             live_accounts_source(root, &port, &mut source);
         }
-        for (name, id) in [("bridge", "1".repeat(64)), ("api", "2".repeat(64))] {
-            port.set(
-                format!("/networks/{id}"),
-                json!({"Id":id,"Name":name,"Driver":"bridge",
-                "Scope":"local","Ingress":false,"ConfigOnly":false,"Containers":{}}),
-            );
+        if variant == Variant::EngineBind {
+            engine_bind_source(&mut source);
         }
+        for (name, id) in [("bridge", "1".repeat(64)), ("api", "2".repeat(64))] {
+            port.set(format!("/networks/{id}"), network(name, &id));
+        }
+        port.set(
+            "/networks/bridge".into(),
+            network("bridge", &"1".repeat(64)),
+        );
+        port.set("/version".into(), json!({"ApiVersion":"1.51"}));
         let engine = Engine::new(Path::new("/var/run/docker.sock")).unwrap();
         let topology = Topology::capture(&source, &engine).unwrap();
         let writers = live_accounts.then(|| {
@@ -276,6 +387,7 @@ impl Fixture {
             .unwrap()
         });
         let operation = operation(&service, &source, topology, writers);
+        prepared(&operation);
         installation::exclusive_json(
             &service
                 .installation
@@ -329,6 +441,21 @@ impl Fixture {
     pub(in crate::service) fn refuse_health(&self) {
         self.health.refuse();
     }
+}
+const ENGINE_DESTINATION: &str = "/run/reverie-engine/docker.sock";
+/// The Engine socket bound read-only at its fixed destination; the hard link stands for
+/// what the running office sees there.
+fn engine_bind_source(source: &mut Value) {
+    fs::create_dir("/run/reverie-engine").unwrap();
+    fs::hard_link("/run/docker.sock", ENGINE_DESTINATION).unwrap();
+    source["Mounts"].as_array_mut().unwrap().push(json!({"Type":"bind",
+        "Source":"/var/run/docker.sock","Destination":ENGINE_DESTINATION,"RW":false,"Propagation":"rprivate"}));
+    source["HostConfig"]["Binds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(format!(
+            "/var/run/docker.sock:{ENGINE_DESTINATION}:ro"
+        )));
 }
 /// A source that writes live account data, beside a running worker that mounts it too.
 fn live_accounts_source(root: &Path, port: &Port, source: &mut Value) {
@@ -409,6 +536,16 @@ fn configure_adoption(
     );
     health.healthy();
 }
+/// A network as the Engine reports it; the built-in bridge is marked as Docker's default bridge.
+pub(in crate::service) fn network(name: &str, id: &str) -> Value {
+    let options = if name == "bridge" {
+        json!({"com.docker.network.bridge.default_bridge":"true"})
+    } else {
+        json!({})
+    };
+    json!({"Id":id,"Name":name,"Driver":"bridge","Scope":"local","Ingress":false,
+        "ConfigOnly":false,"Options":options,"Created":"first","Containers":{}})
+}
 pub(in crate::service) fn image(letter: char) -> Value {
     json!({"Id":format!("sha256:{}", letter.to_string().repeat(64)), "Config":{
         "Env":["REVERIE_NATIVE_FRONT=1"],"Entrypoint":["entry"],"Cmd":["web"],"Volumes":null}})
@@ -430,6 +567,16 @@ fn operation(
     topology: Topology,
     writers: Option<crate::live_accounts::Inventory>,
 ) -> Operation {
+    planned(service, source, topology, writers, "c".repeat(32))
+}
+/// A preview of `source` recorded as operation `id`, before its prepare.
+pub(in crate::service) fn planned(
+    service: &DeploymentService,
+    source: &Value,
+    topology: Topology,
+    writers: Option<crate::live_accounts::Inventory>,
+    id: String,
+) -> Operation {
     let (body, refreshed) = model::create_body_selection(
         source,
         &image('e'),
@@ -443,7 +590,7 @@ fn operation(
     pins.close().unwrap();
     let preview = DeploymentPreview {
         claim_adoption: None,
-        operation: "c".repeat(32),
+        operation: id,
         container: "fixture".into(),
         source_id: "a".repeat(64),
         source_image: image('e')["Id"].as_str().unwrap().into(),
@@ -460,7 +607,7 @@ fn operation(
             .as_ref()
             .map(crate::live_accounts::Inventory::preview),
     };
-    let operation = Operation::create(
+    Operation::create(
         &service.installation.state,
         Plan {
             claim_adoption: None,
@@ -476,7 +623,9 @@ fn operation(
             live_account_writers: writers,
         },
     )
-    .unwrap();
+    .unwrap()
+}
+fn prepared(operation: &Operation) {
     operation
         .record("candidate", &json!({"id":"b".repeat(64)}))
         .unwrap();
@@ -486,9 +635,9 @@ fn operation(
             &json!({"candidateId":"b".repeat(64),"validated":true}),
         )
         .unwrap();
-    operation
 }
-fn candidate(operation: &Operation) -> Value {
+/// The sleeping candidate of `operation` as the Engine reports it after its create.
+pub(in crate::service) fn candidate(operation: &Operation) -> Value {
     let mut config = operation.plan.body.clone();
     config.as_object_mut().unwrap().remove("HostConfig");
     config.as_object_mut().unwrap().remove("NetworkingConfig");

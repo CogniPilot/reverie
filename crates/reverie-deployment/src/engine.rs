@@ -6,7 +6,9 @@ use hyper::{Request, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::{
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use tokio::{net::UnixStream, runtime::Runtime};
@@ -27,6 +29,19 @@ pub(super) struct Engine {
     socket: PathBuf,
     runtime: Runtime,
     initial_website_end: Option<Instant>,
+    lost: LostMutations,
+}
+
+/// Which socket file each request that changes something went through when
+/// its response was lost: `None` when it cannot be told. A request whose
+/// response is lost may still be carried out later, but only by the daemon
+/// that holds the socket file it was queued on. Once the Engine has bound
+/// its socket again, a request queued on the replaced file can no longer
+/// be accepted by anyone.
+#[derive(Default)]
+struct LostMutations {
+    connected: Mutex<Option<(u64, u64)>>,
+    lost: Mutex<Vec<Option<(u64, u64)>>>,
 }
 impl Engine {
     pub(super) fn new(socket: &Path) -> Result<Self> {
@@ -45,6 +60,7 @@ impl Engine {
             socket: socket.to_owned(),
             runtime,
             initial_website_end: None,
+            lost: LostMutations::default(),
         })
     }
     pub(super) fn json(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
@@ -69,6 +85,40 @@ impl Engine {
         self.request_with_policy(method, path, body, timeout, expected_uid, ReplyPolicy::Json)
     }
     fn request_with_policy(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+        expected_uid: u32,
+        reply: ReplyPolicy,
+    ) -> Result<Value> {
+        let mutation = method != "GET";
+        if mutation {
+            *locked(&self.lost.connected) = None;
+        }
+        let result = self.dispatch(method, path, body, timeout, expected_uid, reply);
+        if mutation && result.as_ref().is_err_and(DeploymentError::outcome_unknown) {
+            let through = locked(&self.lost.connected).take();
+            locked(&self.lost.lost).push(through);
+        }
+        result
+    }
+    /// Whether every request that changes something and whose response was lost
+    /// went through a socket file the Engine has since replaced, so that no
+    /// daemon can still accept it. Vacuously true when none was lost.
+    pub(super) fn lost_only_to_replaced_socket(&self) -> bool {
+        let current = self.socket_file();
+        locked(&self.lost.lost)
+            .iter()
+            .all(|through| through.is_some_and(|file| Some(file) != current))
+    }
+    fn socket_file(&self) -> Option<(u64, u64)> {
+        std::fs::symlink_metadata(&self.socket)
+            .ok()
+            .map(|info| (info.dev(), info.ino()))
+    }
+    fn dispatch(
         &self,
         method: &str,
         path: &str,
@@ -111,7 +161,13 @@ impl Engine {
         expected_uid: u32,
         reply: ReplyPolicy,
     ) -> Result<Value> {
+        let before = self.socket_file();
         let stream = UnixStream::connect(&self.socket).await?;
+        if method != "GET" {
+            // The file connected to, when it is the same before and after.
+            let after = self.socket_file();
+            *locked(&self.lost.connected) = before.filter(|file| Some(*file) == after);
+        }
         let peer =
             nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::PeerCredentials)
                 .map_err(|_| DeploymentError::new("DEPLOYMENT_ENGINE_PEER_UNKNOWN"))?;
@@ -214,6 +270,13 @@ impl Engine {
         } else {
             Ok(serde_json::from_slice(&bytes)?)
         }
+    }
+    /// The Engine answers a read within `timeout`: a restarted daemon is back.
+    pub(super) fn answers(&self, timeout: Duration) -> bool {
+        !timeout.is_zero()
+            && self
+                .json_with_policy("GET", "/version", None, timeout, 0)
+                .is_ok()
     }
     pub(super) fn container(&self, id: &str) -> Result<Value> {
         self.json("GET", &format!("/containers/{id}/json"), None)
@@ -346,4 +409,7 @@ fn standard_output(mut bytes: &[u8]) -> String {
         bytes = after;
     }
     String::from_utf8_lossy(&output).into_owned()
+}
+fn locked<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
 }

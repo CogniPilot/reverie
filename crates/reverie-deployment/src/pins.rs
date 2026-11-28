@@ -23,11 +23,14 @@ impl Anchor {
             |_| DeploymentError::new("DEPLOYMENT_BIND_PIN_REFUSED"),
         )?))
     }
-    fn verify(&self) -> Result<()> {
+    fn verify(&self, returning: bool) -> Result<()> {
         match self {
-            Self::Ordinary(value) => value
-                .verify()
-                .map_err(|_| DeploymentError::new("DEPLOYMENT_BIND_CHANGED")),
+            Self::Ordinary(value) => if returning {
+                value.verify_grant()
+            } else {
+                value.verify()
+            }
+            .map_err(|_| DeploymentError::new("DEPLOYMENT_BIND_CHANGED")),
             Self::Engine(value) => value.verify(),
         }
     }
@@ -99,14 +102,42 @@ impl Identity {
             )),
         })
     }
+    /// The same file or directory, owner and mode: what a bind grants. A bound
+    /// file's size and times are not part of the grant.
+    fn same_file(&self, saved: &Self) -> bool {
+        Self {
+            file_generation: saved.file_generation,
+            ..self.clone()
+        } == *saved
+    }
+    /// The same Engine socket grant on a socket file created again: only the
+    /// inode differs (see `socket` for why that is no change of grant).
+    fn reanchored(&self, saved: &Self) -> bool {
+        self.inode != saved.inode
+            && Self {
+                inode: saved.inode,
+                ..self.clone()
+            } == *saved
+    }
 }
 pub(super) struct Pins {
     entries: Vec<(Anchor, Identity, String)>,
+    /// Pins of a return to the original office: a bound file the running office
+    /// writes keeps its pin while its size and times change (`Identity::same_file`).
+    returning: bool,
 }
 impl Pins {
     pub(super) fn capture(source: &Value) -> Result<Self> {
+        Self::capture_as(source, false)
+    }
+    /// Pins for a return to the original office; see `returning`.
+    pub(super) fn capture_for_return(source: &Value) -> Result<Self> {
+        Self::capture_as(source, true)
+    }
+    fn capture_as(source: &Value, returning: bool) -> Result<Self> {
         let mut owner = Self {
             entries: Vec::new(),
+            returning,
         };
         let result = owner.initialize(source);
         match result {
@@ -149,11 +180,47 @@ impl Pins {
         require(self.identities() == expected, "DEPLOYMENT_BIND_CHANGED")?;
         self.verify()
     }
+    /// Like `matches`, except that the Engine socket may have been created
+    /// again at its fixed path, as an Engine restart does; the anchor then
+    /// holds the new socket. Every ordinary bind is the same file or directory
+    /// (device and inode) with the same owner and mode; only a bound file's
+    /// size and times may differ, as the running office writes it.
+    /// Returns whether the socket was re-anchored. Used only to return to the
+    /// original office; the update itself keeps the exact `matches`.
+    pub(super) fn matches_reanchored(&self, expected: &[Identity]) -> Result<bool> {
+        require(
+            self.entries.len() == expected.len(),
+            "DEPLOYMENT_BIND_CHANGED",
+        )?;
+        let mut reanchored = false;
+        for ((held, actual, _), saved) in self.entries.iter().zip(expected) {
+            if actual == saved {
+                continue;
+            }
+            if let Anchor::Engine(_) = held {
+                require(actual.reanchored(saved), "DEPLOYMENT_BIND_CHANGED")?;
+                reanchored = true;
+            } else {
+                require(actual.same_file(saved), "DEPLOYMENT_BIND_CHANGED")?;
+            }
+        }
+        self.verify()?;
+        Ok(reanchored)
+    }
+    /// Whether the fixed path no longer names the Engine socket held here, a
+    /// sign that the Engine restarted. Reads the filesystem only.
+    pub(super) fn engine_socket_replaced(&self) -> bool {
+        self.entries.iter().any(|(held, _, _)| match held {
+            Anchor::Engine(socket) => socket.replaced(),
+            Anchor::Ordinary(_) => false,
+        })
+    }
     pub(super) fn verify(&self) -> Result<()> {
         for (held, expected, _) in &self.entries {
-            held.verify()?;
+            held.verify(self.returning)?;
+            let actual = held.identity(expected.path.clone())?;
             require(
-                &held.identity(expected.path.clone())? == expected,
+                actual == *expected || (self.returning && actual.same_file(expected)),
                 "DEPLOYMENT_BIND_CHANGED",
             )?;
         }

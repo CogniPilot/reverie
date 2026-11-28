@@ -52,6 +52,12 @@ impl DeploymentError {
     pub fn detail(&self) -> Option<&serde_json::Value> {
         self.detail.as_deref()
     }
+    /// A journal record that this operation must already hold, such as the
+    /// `ready` receipt a handover reads, does not exist. `detail.record` names
+    /// it, instead of the bare `DEPLOYMENT_IO_UNAVAILABLE` of any other I/O error.
+    pub(crate) fn missing_record(name: &str) -> Self {
+        Self::new("DEPLOYMENT_RECORD_MISSING").with_detail(serde_json::json!({"record":name}))
+    }
     pub(crate) fn with_detail(mut self, detail: serde_json::Value) -> Self {
         self.detail = Some(Box::new(detail));
         self
@@ -114,6 +120,8 @@ impl std::error::Error for DeploymentError {
         self.snapshot_error().map(|cause| cause as _)
     }
 }
+/// Any other I/O failure. A missing journal record is named instead, see
+/// `DeploymentError::missing_record`.
 impl From<io::Error> for DeploymentError {
     fn from(_: io::Error) -> Self {
         Self::new("DEPLOYMENT_IO_UNAVAILABLE")

@@ -282,6 +282,12 @@ impl ObservedPath {
     pub fn verify(&self) -> Result<()> {
         self.0.verify()
     }
+    /// The same file or directory, owner and mode, reached by the same path. A
+    /// file's size, times and link count, which change as it is written, are
+    /// not compared.
+    pub fn verify_grant(&self) -> Result<()> {
+        self.0.verify_grant()
+    }
     pub fn path(&self) -> &Path {
         self.0.path()
     }

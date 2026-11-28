@@ -706,3 +706,242 @@ fn a_model_container_stop_that_cannot_be_journaled_still_starts_the_original_off
         },
     );
 }
+
+/// The ID of the default bridge Docker created again when it restarted.
+fn bridge() -> String {
+    "3".repeat(64)
+}
+/// The failure of an apply whose Engine restarted after the stop, with the
+/// bind pins it held from before the stop.
+fn restore_across_restart(f: &Fixture, failure: DeploymentError) -> DeploymentError {
+    let pins = f.service.pins(&f.operation).unwrap();
+    f.port.restart_engine(&bridge());
+    let result = f
+        .service
+        .restoring_source(&f.operation, &pins, false, Err::<(), _>(failure));
+    pins.close().unwrap();
+    result.unwrap_err()
+}
+fn assert_restarted_and_restored(f: &Fixture, error: &DeploymentError, cause: &str) {
+    assert_eq!(error.code(), "DEPLOYMENT_ENGINE_RESTARTED");
+    assert_eq!(error.finalization_code(), Some(cause));
+    assert!(matches!(
+        error.source_restore(),
+        Some(SourceRestore::Restored)
+    ));
+    let status = status(f);
+    assert_eq!(status.stage, "RESTORED");
+    let decision = status.automatic_restore.unwrap();
+    assert_eq!(decision["decision"], "ADMITTED");
+    assert_eq!(decision["outcome"], "RESTORED");
+    assert_eq!(
+        decision["cause"]["error"]["code"],
+        "DEPLOYMENT_ENGINE_RESTARTED"
+    );
+    assert_eq!(decision["cause"]["error"]["finalization"][0]["code"], cause);
+}
+
+#[test]
+fn an_engine_restart_in_the_stop_window_starts_the_original_office_again() {
+    namespace(
+        "an_engine_restart_in_the_stop_window_starts_the_original_office_again",
+        || {
+            let f = Fixture::engine_bind();
+            let source = source_id();
+            journal(&f, &["stop-attempt"]);
+            f.port.effect(
+                start(&source),
+                vec![(source.as_str(), running(f.source.clone()))],
+            );
+            f.ready_source();
+            // As in the field: the frozen bridge is gone when the source is checked again.
+            let error =
+                restore_across_restart(&f, DeploymentError::new("DEPLOYMENT_ENGINE_REFUSED"));
+            assert_restarted_and_restored(&f, &error, "DEPLOYMENT_ENGINE_REFUSED");
+            let detail = error.detail().unwrap();
+            assert_eq!(detail["engineSocketReplaced"], true);
+            assert_eq!(detail["defaultBridgeRecreated"], true);
+            assert_eq!(f.port.posts(), vec![start(&source)]);
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn a_stop_response_lost_to_the_restart_does_not_hold_the_restore_back() {
+    namespace(
+        "a_stop_response_lost_to_the_restart_does_not_hold_the_restore_back",
+        || {
+            let f = Fixture::engine_bind();
+            let source = source_id();
+            journal(&f, &["stop-attempt"]);
+            // The stop went to the daemon that then exited; its socket file is replaced.
+            let lost = lost_stop(&f);
+            f.port.effect(
+                start(&source),
+                vec![(source.as_str(), running(f.source.clone()))],
+            );
+            f.ready_source();
+            let error = restore_across_restart(&f, lost);
+            assert_restarted_and_restored(&f, &error, "DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN");
+            assert_eq!(f.port.posts(), vec![stop(&source), start(&source)]);
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn an_engine_that_answers_again_only_after_a_while_is_waited_for() {
+    namespace(
+        "an_engine_that_answers_again_only_after_a_while_is_waited_for",
+        || {
+            let f = Fixture::new();
+            let source = source_id();
+            journal(&f, &["stop-attempt"]);
+            f.port.statuses(
+                "/version",
+                vec![
+                    (500, json!({"message":"starting"})),
+                    (500, json!({"message":"starting"})),
+                    (200, json!({"ApiVersion":"1.51"})),
+                ],
+            );
+            f.port.effect(
+                start(&source),
+                vec![(source.as_str(), running(f.source.clone()))],
+            );
+            f.ready_source();
+            let error =
+                restore_across_restart(&f, DeploymentError::new("DEPLOYMENT_IO_UNAVAILABLE"));
+            assert_restarted_and_restored(&f, &error, "DEPLOYMENT_IO_UNAVAILABLE");
+            let detail = error.detail().unwrap();
+            assert_eq!(detail["engineSocketReplaced"], false);
+            assert_eq!(detail["defaultBridgeRecreated"], true);
+            let waits = f
+                .port
+                .calls()
+                .iter()
+                .filter(|call| *call == "GET /version")
+                .count();
+            assert_eq!(waits, 3);
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn apply_brings_the_office_back_when_the_engine_restarts_after_the_stop() {
+    namespace(
+        "apply_brings_the_office_back_when_the_engine_restarts_after_the_stop",
+        || {
+            let f = Fixture::live_accounts();
+            let source = source_id();
+            f.port.effect(
+                stop(&source),
+                vec![(source.as_str(), stopped(f.source.clone()))],
+            );
+            f.port.restart_after(stop(&source), &bridge());
+            f.port.effect(
+                start(&source),
+                vec![(source.as_str(), running(f.source.clone()))],
+            );
+            f.ready_source();
+            let error = f
+                .service
+                .apply_live_without_backup(&f.operation.plan.operation)
+                .err()
+                .unwrap();
+            // The check right after the stop asks for the frozen bridge, which is gone.
+            assert_restarted_and_restored(&f, &error, "DEPLOYMENT_ENGINE_REFUSED");
+            assert_eq!(f.port.posts(), vec![stop(&source), start(&source)]);
+            assert!(!f.operation.exists("old-rename-attempt"));
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn an_update_never_continues_across_an_engine_restart() {
+    namespace("an_update_never_continues_across_an_engine_restart", || {
+        let f = Fixture::engine_bind();
+        f.port.restart_engine(&bridge());
+        let error = f.service.apply(&f.operation.plan.operation).err().unwrap();
+        assert_eq!(error.code(), "DEPLOYMENT_BIND_CHANGED");
+        assert!(error.source_restore().is_none());
+        assert!(f.port.posts().is_empty());
+        assert!(!f.operation.exists("stop-attempt"));
+        f.close();
+    });
+}
+
+/// The stop of the original office, sent and its response lost.
+fn lost_stop(f: &Fixture) -> DeploymentError {
+    let source = source_id();
+    f.port.lose(&stop(&source));
+    let lost = f.service.engine.stop(&source).unwrap_err();
+    assert_eq!(lost.code(), "DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN");
+    lost
+}
+fn assert_held_for_the_owner(f: &Fixture, error: &DeploymentError) {
+    assert_eq!(error.code(), "DEPLOYMENT_ENGINE_RESTARTED");
+    assert!(matches!(
+        error.source_restore(),
+        Some(SourceRestore::NotAttempted(_))
+    ));
+    assert_eq!(restore_code(error), Some(OUTCOME_UNKNOWN));
+    assert!(!f.operation.exists("rollback-attempt"));
+    assert_eq!(status(f).automatic_restore.unwrap()["decision"], "REFUSED");
+}
+
+#[test]
+fn a_candidate_start_lost_to_a_restart_is_never_followed_by_a_restore() {
+    namespace(
+        "a_candidate_start_lost_to_a_restart_is_never_followed_by_a_restore",
+        || {
+            let f = Fixture::engine_bind();
+            journal(
+                &f,
+                &[
+                    "stop-attempt",
+                    "old-rename-attempt",
+                    "old-renamed",
+                    "new-rename-attempt",
+                    "new-renamed",
+                    "start-attempt",
+                ],
+            );
+            // A restarted daemon still shows a candidate `created` whose task it
+            // killed; the candidate may have run and changed the data.
+            let error = restore_across_restart(
+                &f,
+                DeploymentError::new("DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN"),
+            );
+            assert_held_for_the_owner(&f, &error);
+            assert!(f.port.posts().is_empty());
+            f.close();
+        },
+    );
+}
+
+#[test]
+fn a_stop_queued_on_the_new_socket_holds_the_restore_back() {
+    namespace(
+        "a_stop_queued_on_the_new_socket_holds_the_restore_back",
+        || {
+            let f = Fixture::engine_bind();
+            journal(&f, &["stop-attempt"]);
+            let pins = f.service.pins(&f.operation).unwrap();
+            f.port.restart_engine(&bridge());
+            // Sent to the new socket: the new daemon may still carry it out.
+            let lost = lost_stop(&f);
+            let error = f
+                .service
+                .restoring_source(&f.operation, &pins, false, Err::<(), _>(lost))
+                .unwrap_err();
+            pins.close().unwrap();
+            assert_held_for_the_owner(&f, &error);
+            assert_eq!(f.port.posts(), vec![stop(&source_id())]);
+            f.close();
+        },
+    );
+}
