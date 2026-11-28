@@ -746,7 +746,8 @@ the pool's own journal.
 ### A GPU that cannot be attached
 
 Every laptop of a deployment with a `workerGpu` profile is given that GPU by a
-CDI device request, and so is the office container. The container engine
+CDI device request, and so is the office's model container (or, in an office
+not yet updated to the model container, the office container itself). The container engine
 refuses to start a container whose CDI device it cannot resolve (the driver
 failed or was updated, the card is gone, the CDI specification is missing) and
 refuses to create one whose GPU driver folders are gone. No laptop states that
@@ -778,6 +779,14 @@ fault never keeps a laptop down:
   the doubled wait. These rebuilds count against the limit of two per day and
   against the office-wide limit of one rebuild an hour of a laptop an agent
   runs in, so a GPU that keeps failing cannot loop.
+- **The model container is tried again.** In an office whose GPU is in its
+  model container, the office container requests no GPU and always starts. A
+  model container that the engine refuses, or that exits, is started again
+  after 10 seconds, doubling up to 10 minutes, for as long as it fails; the
+  Plans page shows the local model as unavailable with the reason and the next
+  try, and the status bar shows the GPU as `off` with “the model container that
+  holds the GPU is not running (…)”. See
+  [the model container](container-gpu.md#the-model-container).
 - **The office does not restart itself into a refused GPU.** While the last
   attempt to attach the GPU to a laptop was refused and no laptop with it has
   started since, and the office's own container requests a CDI device (or the
@@ -795,11 +804,13 @@ like any other. All waits are counted from what this office process has seen;
 an office restart starts them again, and treats the GPU as possibly back 15
 minutes after it started.
 
-What still needs the host: an office container that Docker has already been
-asked to start again (a host restart, a Docker restart, or the office's own
-exit for another reason) while its GPU cannot be attached does not start at
-all, because it requests the GPU itself. See
-[the office container without its GPU](container-gpu.md#the-office-container-without-its-gpu).
+An office not yet updated to the model container still requests the GPU
+itself; Docker does not start it again while that GPU cannot be attached. Its
+next ordinary update moves the GPU to the model container with no owner step
+([the model container](container-gpu.md#the-model-container)). What still needs
+the host after that: a host folder the office container mounts that is missing
+when Docker starts it (a scratch disk mounted too late at boot); the Docker
+service must wait for that disk.
 
 ### After a host restart
 
@@ -1724,6 +1735,15 @@ minutes later, and returning anyone who uses it loads it again.
 - **Unload.** After 5 minutes in which nobody needed it, counted from when the
   server became ready if that is later. The runtime refuses the stop while any
   request is open, and the office counts open requests as demand.
+- **Where it runs.** In an office whose GPU is in its model container, the
+  server runs there, and that container is kept running whether or not the
+  model is loaded (without it, it holds no GPU memory). The office starts that
+  container again with backoff whenever it is not running, and the card says
+  “Model unavailable: (reason)” meanwhile. A model the runtime cannot set up (a
+  missing model file, a setting that is not valid) is shown the same way, with
+  the runtime's reason, and is set up again after 5 seconds, doubling up to 5
+  minutes; the office itself starts and runs regardless. A model container that
+  has heard nothing from its office for 15 minutes unloads the model.
 - **Crashes.** A server that exits on its own is started again while anyone
   still needs it, after 5 seconds, then 10, 20 and so on, doubling up to
   5 minutes between attempts, for as long as it keeps failing. The wait is back
@@ -1735,10 +1755,13 @@ minutes later, and returning anyone who uses it loads it again.
   will unload. `GET /api/model-endpoints` carries the same as `server` on the
   office model endpoint.
 - **Audit.** Every `start` and `stop` the office sends is written to the admin
-  audit log (`local_model_load`, `local_model_unload`) and to the office log.
+  audit log (`local_model_load`, `local_model_unload`) and to the office log,
+  and so is every creation, start and replacement of the model container
+  (`model_container_create`, `model_container_start`, `model_container_replace`).
 
 The control socket that carries `start`, `stop` and `status` lives in the
-container's private runtime directory, which no laptop mounts. The details are
+container's private runtime directory, or, with a model container, in the
+directory the office shares with it; no laptop mounts either. The details are
 in [the office model, loaded only while someone needs it](../apps/web/docs/custom-model-endpoints.md#the-office-model-loaded-only-while-someone-needs-it)
 and [the container GPU runtime](container-gpu.md).
 
