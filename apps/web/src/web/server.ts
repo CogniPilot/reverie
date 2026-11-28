@@ -124,6 +124,7 @@ import { CompanyWake } from '../company-wake.js';
 import { EmployeeSupervisor } from '../employee-supervisor.js';
 import { officeSupervisorPorts } from '../employee-supervisor-office.js';
 import { OfficeSelfRestart, OfficeSelfRestartRecord, operationHoldsRestart, ownCdiDevices, ownRestartPolicy } from '../office-self-restart.js';
+import { startOfficeRecoveryLoops } from '../office-recovery-loops.js';
 import { EmployeeSupervisorStore } from '../employee-supervisor-store.js';
 import { SupervisorEscalations } from '../supervisor-escalation.js';
 import { officeEscalationPorts } from '../supervisor-escalation-office.js';
@@ -5205,17 +5206,20 @@ export class WebServer extends EventEmitter {
             for (const item of report.skipped)
               if (item.reason === 'kickoff-failed' || item.reason === 'wake-failed' || item.reason === 'start-unconfirmed')
                 console.error('[company] crash recovery needs owner attention:', item.employeeId, item.reason);
+              else if (item.reason === 'wake-deadline')
+                console.error('[company] crash wake pass passed its deadline; the next pass does not wait for it:', item.employeeId);
           })
           .catch((error: unknown) => console.error('[company] crash wake failed:', getErrorMessage(error)));
-      // The office supervisor rides the same half-minute pass, after the crash-recovery expert has had its turn.
-      // Neither promise rejects: each logs its own failure.
-      const tickRecovery = () =>
-        void tickWake()
-          .then(() => this.officeSelfRestart?.tick())
-          .then(() => this.employeeSupervisor?.tick())
-          .then(() => this.supervisorEscalations?.tick());
-      tickRecovery();
-      this.cleanup.setInterval(tickRecovery, 30_000, { description: 'Company crash recovery' });
+      // Each on its own half-minute timer (office-recovery-loops.ts): a wake that hangs holds up no repair.
+      // None of the passes rejects: each logs its own failure.
+      startOfficeRecoveryLoops(
+        {
+          wake: tickWake,
+          supervise: [() => this.officeSelfRestart?.tick(), () => this.employeeSupervisor?.tick()],
+          escalate: () => this.supervisorEscalations?.tick(),
+        },
+        (description, run) => this.cleanup.setInterval(run, 30_000, { description })
+      );
       // Loads the office model server for whoever needs it and unloads it once nobody has for five minutes.
       if (this.localModel) {
         this.localModel.nudge();

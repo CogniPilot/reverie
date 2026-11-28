@@ -356,3 +356,51 @@ describe('exclusive Docker-bound wake',()=>{
   await new CompanyWake({...f.deps,dockerWake}).wakeOne(f.root.id);expect(dockerWake).not.toHaveBeenCalled();expect(f.deps.wake).not.toHaveBeenCalled();
  });
 });
+
+describe('crash wake pass deadline', () => {
+  /** A Docker wake that never returns until the test lets it. */
+  function hanging() {
+    let release!: (outcome: 'attached') => void;
+    const gate = new Promise<'attached'>((resolve) => { release = resolve; });
+    const seen: Array<() => boolean> = [];
+    const dockerWake = vi.fn((_employee: unknown, allowed: () => boolean) => { seen.push(allowed); return gate; });
+    return { dockerWake, release: () => release('attached'), seen };
+  }
+
+  it('ends a pass whose wake hangs at its deadline, so later passes and owner starts do not wait for ever', async () => {
+    const f = fixture();
+    const stuck = hanging();
+    // One lease per session, as CompanyService.prepareWake keeps them.
+    const leases = new Set<string>();
+    const begin = (_id: string, sessionId: string) => {
+      if (leases.has(sessionId)) return undefined;
+      leases.add(sessionId);
+      return { current: () => true, finish: () => leases.delete(sessionId) };
+    };
+    const wake = new CompanyWake({ ...f.deps, begin, dockerWake: stuck.dockerWake, deadlineMs: 30 });
+    const first = await wake.tick();
+    expect(first).toEqual({ awakened: [], skipped: [{ employeeId: f.root.id, reason: 'wake-deadline' }] });
+    // The step that hangs is told to stop at its next check.
+    expect(stuck.seen[0]!()).toBe(false);
+    // A new pass runs; the employee whose step still hangs keeps its lease and is not started a second time.
+    const second = await wake.tick();
+    expect(second.skipped).toEqual([{ employeeId: f.root.id, reason: 'lifecycle-in-progress' }]);
+    expect(stuck.dockerWake).toHaveBeenCalledOnce();
+    // An owner's explicit start queues behind a flight only until the flight's deadline.
+    const owner = await wake.wakeOne(f.root.id, { explicitStart: true });
+    expect(owner.skipped).toEqual([{ employeeId: f.root.id, reason: 'lifecycle-in-progress' }]);
+    // The hung start returns late: no recovery prompt follows it, and the lease is given back.
+    stuck.release();
+    await new Promise((r) => setTimeout(r, 0));
+    expect(f.deps.kickoff).not.toHaveBeenCalled();
+    expect(leases.size).toBe(0);
+  });
+
+  it('leaves a pass that finishes in time untouched', async () => {
+    const f = fixture();
+    const dockerWake = vi.fn(async () => 'attached' as const);
+    const report = await new CompanyWake({ ...f.deps, dockerWake, deadlineMs: 1000 }).tick();
+    expect(report.awakened).toEqual([f.root.id]);
+    expect(f.deps.kickoff).toHaveBeenCalledOnce();
+  });
+});

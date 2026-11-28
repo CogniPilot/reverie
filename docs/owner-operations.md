@@ -810,6 +810,16 @@ every event hits keeps that rate, and a fresh process clears it. Errors from
 different places never add up. Before it exits, the office writes the reason,
 the place and the error to `process-fault-exit.json` in its data directory.
 
+The crash wake of the recovery expert, the supervisor and the escalation to
+another agent each run on their own half-minute timer, so a wake that hangs
+holds up no repair; the office's own restart check still runs just before each
+supervisor pass. A crash wake pass that has not finished after ten minutes is
+given up (`[company] crash wake pass passed its deadline`): the step it hangs
+in is told to stop at its next check, no recovery prompt follows a start that
+comes back late, and the next pass and any owner start no longer wait for it.
+The employee whose step still hangs keeps that step's hold, so no second start
+of the same employee begins until it returns.
+
 ### A GPU that cannot be attached
 
 Every laptop of a deployment with a `workerGpu` profile is given that GPU by a
