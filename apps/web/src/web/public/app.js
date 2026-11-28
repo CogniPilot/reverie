@@ -176,6 +176,9 @@ HTMLCanvasElement.prototype.getContext = function(type, ...args) {
 // connections every few seconds), shorter than any real outage the fast first
 // retry is meant for.
 const SSE_STABLE_OPEN_MS = 30000;
+// How long the terminal socket must stay open before its reconnect backoff
+// starts over (_connectWs), for the same reason.
+const WS_STABLE_OPEN_MS = 30000;
 
 /**
  * The wait before SSE reconnect attempt `attempts` (1 = the first): nominally
@@ -1679,6 +1682,24 @@ class ReverieApp {
     return this._wsTabNonce;
   }
 
+  /**
+   * Replace `source` after a failed live-subscription update, on the same
+   * jittered backoff as a dropped stream (sseRetryDelay). The stream in place
+   * keeps running until then; a newer stream cancels the replacement.
+   */
+  _replaceSseLater(source) {
+    if (this.eventSource !== source) return;
+    this._clearTimer('_sseStableTimer');
+    this.reconnectAttempts = (this.reconnectAttempts || 0) + 1;
+    const delay = sseRetryDelay(this.reconnectAttempts);
+    this._clearTimer('sseReconnectTimeout');
+    this._nextSseRetryAt = Date.now() + delay;
+    this.sseReconnectTimeout = setTimeout(() => {
+      this.sseReconnectTimeout = null;
+      if (this.eventSource === source) this.connectSSE();
+    }, delay);
+  }
+
   _updateSseSubscription(sessionId) {
     const source = this.eventSource;
     const state = this._sseSubscriptions?.get(source);
@@ -1705,7 +1726,7 @@ class ReverieApp {
             }),
             signal: controller.signal,
           });
-        } catch { /* The metadata update may have taken effect. Reconnect read-only. */ }
+        } catch { /* The metadata update may have taken effect. Reconnect read-only, later. */ }
         finally {
           clearTimeout(timer);
           if (state.controller === controller) state.controller = null;
@@ -1719,8 +1740,10 @@ class ReverieApp {
           this.showToast('Sign in again to refresh terminal output. Unsaved drafts are kept.', 'error');
         }
         // No POST replay: the new stream requests the latest selection with a
-        // fresh connection nonce and the browser's current authentication.
-        this.connectSSE();
+        // fresh connection nonce and the browser's current authentication. It is
+        // opened on the stream's own backoff, never at once: a server that keeps
+        // refusing the update must not be met with a new stream every time.
+        this._replaceSseLater(source);
         return;
       }
     })().finally(() => { state.running = null; });
@@ -3966,7 +3989,13 @@ class ReverieApp {
       if (this._ws === ws) {
         this._wsReady = true;
         this._wsState = 'connected';
-        this._wsReconnectAttempts = 0;
+        // The backoff starts over only once this socket has STAYED open: one
+        // that opens and is cut again at once keeps backing off.
+        this._clearTimer('_wsStableTimer');
+        this._wsStableTimer = setTimeout(() => {
+          this._wsStableTimer = null;
+          if (this._ws === ws) this._wsReconnectAttempts = 0;
+        }, WS_STABLE_OPEN_MS);
         this._updateConnectionIndicator();
         // Send a typed resize over the fresh socket: syncs PTY dims after
         // (re)connects AND registers the desktop sizing claim server-side —
@@ -4036,6 +4065,7 @@ class ReverieApp {
       this._ws = null;
       this._wsSessionId = null;
       this._wsReady = false;
+      this._clearTimer('_wsStableTimer');
       this._stopMobileResizeRetry();
 
       // Decide what to do next from the close code + how many consecutive
@@ -4076,7 +4106,18 @@ class ReverieApp {
       this._wsOutputGapSession = sessionId;
 
       const stillActive = this.activeSessionId === sessionId;
-      if (plan.action === 'give-up') {
+      if (plan.action === 'refused') {
+        // 4003: the server refused this connection (Host, Origin or owner). A
+        // retry gets the same answer, so this socket is not retried; the HTTP
+        // fallback stays, and reconnecting by hand or a reload tries again.
+        this._wsState = stillActive ? 'fallback' : 'disconnected';
+        this._updateConnectionIndicator();
+        if (stillActive)
+          this.showToast?.(
+            'The server refused the live terminal connection, so it is not retried. Output still arrives more slowly; reload the page after signing in again.',
+            'warning'
+          );
+      } else if (plan.action === 'give-up') {
         this._wsState = stillActive ? 'fallback' : 'disconnected';
         this._updateConnectionIndicator();
       } else if (plan.action === 'reconnect') {

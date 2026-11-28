@@ -14,7 +14,7 @@
  * Real code: the shared vm harness (test/mocks/tile-grid-vm.ts). Port: N/A.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { connectGridStream, makeGridApp, resetGridHarness, type GridApp } from './mocks/tile-grid-vm.js';
+import { connectGridStream, fetchSpy, makeGridApp, resetGridHarness, type GridApp } from './mocks/tile-grid-vm.js';
 
 interface FakeSource {
   readyState: number;
@@ -104,5 +104,36 @@ describe('SSE reconnect backoff', () => {
     vi.advanceTimersByTime(500);
     vi.advanceTimersByTime(30_000);
     expect(app.reconnectAttempts).toBeGreaterThanOrEqual(3);
+  });
+});
+
+describe('a failed live-subscription update', () => {
+  it('replaces the stream on the backoff, not at once, and keeps backing off while updates keep failing', async () => {
+    const app = makeApp();
+    delete app._updateSseSubscription;
+    app.activeSessionId = 's-a';
+    connectGridStream(app);
+    fetchSpy.mockImplementation(async () => ({ status: 503, ok: false }));
+    const waits: number[] = [];
+    for (let i = 0; i < 4; i++) {
+      const before: FakeSource = app.eventSource;
+      const timers = vi.spyOn(globalThis, 'setTimeout');
+      await app._updateSseSubscription('s-b');
+      const wait = timers.mock.calls.filter(([, ms]) => ms !== 5000).at(-1)?.[1] as number;
+      timers.mockRestore();
+      // The stream in place stays until the wait is over.
+      expect(app.eventSource).toBe(before);
+      vi.advanceTimersByTime(wait);
+      expect(app.eventSource).not.toBe(before);
+      (app.eventSource as FakeSource).readyState = 1;
+      (app.eventSource as FakeSource).onopen?.();
+      waits.push(wait);
+    }
+    const nominal = [200, 500, 1000, 2000];
+    waits.forEach((wait, i) => {
+      expect(wait).toBeGreaterThanOrEqual(nominal[i]! / 2);
+      expect(wait).toBeLessThanOrEqual(nominal[i]!);
+    });
+    fetchSpy.mockReset();
   });
 });

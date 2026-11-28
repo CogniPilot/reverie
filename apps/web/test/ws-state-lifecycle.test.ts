@@ -163,7 +163,7 @@ describe('WS state lifecycle — real _connectWs/onopen/onclose transitions', ()
 
     expect(app._wsState).toBe('connected');
     expect(app._wsReady).toBe(true);
-    expect(app._wsReconnectAttempts).toBe(0);
+    expect(app._wsReconnectAttempts ?? 0).toBe(0);
     // The chip must show the healthy transport from the REAL open path — the
     // 'connected' branch was dead code when only onclose wrote _wsState.
     expect(els.connectionText.textContent).toBe('WS');
@@ -240,7 +240,7 @@ describe('WS reconnect backoff — attempts survive the _connectWs → _disconne
     expect(t3.delay).toBeLessThan(750);
   });
 
-  it('a successful onopen (not an intentional disconnect) is what resets the counter', () => {
+  it('a socket that has stayed open for 30 s (not an intentional disconnect, not an open alone) resets the counter', () => {
     const { ReverieApp, timers } = loadHarness();
     const { app } = makeApp(ReverieApp);
 
@@ -253,8 +253,42 @@ describe('WS reconnect backoff — attempts survive the _connectWs → _disconne
     const ws2 = FakeWebSocket.instances[1];
     ws2.readyState = 1;
     ws2.onopen?.();
-    expect(app._wsReconnectAttempts).toBe(0);
+    // Open, but not for long yet: a socket cut again at once keeps backing off.
+    expect(app._wsReconnectAttempts).toBe(1);
     expect(app._wsState).toBe('connected');
+    const stable = timers.find((t) => !t.cleared && t.delay === 30000)!;
+    stable.cleared = true;
+    stable.fn();
+    expect(app._wsReconnectAttempts).toBe(0);
+  });
+
+  it('a socket cut before it stayed open does not reset the counter later', () => {
+    const { ReverieApp, timers } = loadHarness();
+    const { app } = makeApp(ReverieApp);
+
+    app._connectWs('s1');
+    const ws1 = FakeWebSocket.instances[0];
+    ws1.readyState = 1;
+    ws1.onopen?.();
+    const stable = timers.find((t) => !t.cleared && t.delay === 30000)!;
+    ws1.onclose?.({ code: 1006, reason: '' });
+    expect(stable.cleared).toBe(true);
+    expect(app._wsReconnectAttempts).toBe(1);
+  });
+
+  it('a refused connection (4003) is not retried, and the owner is told why', () => {
+    const { ReverieApp, timers } = loadHarness();
+    const showToast = vi.fn();
+    const { app } = makeApp(ReverieApp, { showToast });
+
+    app._connectWs('s1');
+    const ws = FakeWebSocket.instances[0];
+    const before = timers.filter((t) => !t.cleared).length;
+    ws.onclose?.({ code: 4003, reason: 'Forbidden' });
+    expect(timers.filter((t) => !t.cleared).length).toBe(before);
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    expect(app._wsState).toBe('fallback');
+    expect(showToast).toHaveBeenCalledWith(expect.stringContaining('refused the live terminal connection, so it is not retried'), 'warning');
   });
 });
 

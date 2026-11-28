@@ -629,7 +629,9 @@ function r1(n) {
 //
 // Decide what to do after a terminal WebSocket closes, given the close `code`
 // and `attempt` (0-based count of consecutive reconnects already made):
-//   - transient closes (code < 4004: 1000/1001/1005/1006/etc.) → 'reconnect'
+//   - 4003 (refused: Host, Origin or owner) → 'refused': permanent for this
+//     socket, since a retry gets the same answer; the caller stops and says so.
+//   - other transient closes (code < 4004: 1000/1001/1005/1006/etc.) → 'reconnect'
 //     with exponential backoff (0 on the first attempt; the caller adds jitter),
 //     250ms → 500 → 1000 → ... capped at 10s.
 //   - 4004 (session not found) / 4009 (session terminated) → 'give-up': the
@@ -639,6 +641,9 @@ function r1(n) {
 //     transport returns to WS once the transient condition clears (un-stick).
 // Pure: no DOM, no side effects.
 function planWsReconnect(code, attempt) {
+  if (code === 4003) {
+    return { action: 'refused', delayMs: 0 };
+  }
   if (code === 4004 || code === 4009) {
     return { action: 'give-up', delayMs: 0 };
   }
