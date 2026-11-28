@@ -970,6 +970,7 @@ async function publishedTargetFixture(
     store,
     sessions,
     moves,
+    ctx,
     run,
     create,
     launch,
@@ -2780,4 +2781,43 @@ it('says that a target read working on a turn is up, as description only', async
   expect(journal.read()).toEqual(before);
   expect(f.launch).not.toHaveBeenCalled();
   expect(f.native.command.create).not.toHaveBeenCalled();
+});
+
+it('takes the handoff at an idle Claude composer whose footer shows a background shell instead of its hint', async () => {
+  const f = await publishedTargetFixture('published'),
+    journal = await f.loadJournal();
+  // Claude drops `(shift+tab to cycle)` from its footer while a background shell runs: the frame Ada's laptop showed
+  // between turns on 2026-11-28, while her builds ran in the background. Controlled local UI observations, as above.
+  const screen = [
+    '● The handoff is posted.',
+    '  2% until auto-compact · ◎ /goal active (1h)',
+    '──────────────────────────────────────────── Ada ─',
+    '❯ ',
+    '──────────────────────────────────────────────────',
+    '  Opus 5.5  in:947,855 out:2  ctx:95%',
+    '  ⏵⏵ bypass permissions on · 1 shell',
+  ].join('\n');
+  vi.spyOn(f.native.target, 'pid', 'get').mockReturnValue(123);
+  vi.spyOn(f.native.target, 'muxName', 'get').mockReturnValue('controlled-existing-pane');
+  vi.spyOn(f.native.target, 'terminalBuffer', 'get').mockReturnValue(screen);
+  const capture = vi.fn(() => screen);
+  (f.ctx.mux as { capturePaneText?: typeof capture }).capturePaneText = capture;
+  await f.actor().verify(f.record, journal);
+  expect(capture).toHaveBeenCalled();
+  // The same frame while a turn runs, or behind a dialog, is still refused.
+  for (const hold of ['working', 'dialog'] as const) {
+    const g = await publishedTargetFixture('published'),
+      held = await g.loadJournal();
+    vi.spyOn(g.native.target, 'pid', 'get').mockReturnValue(123);
+    vi.spyOn(g.native.target, 'muxName', 'get').mockReturnValue('controlled-existing-pane');
+    vi.spyOn(g.native.target, 'terminalBuffer', 'get').mockReturnValue(screen);
+    if (hold === 'working') vi.spyOn(g.native.target, 'isWorking', 'get').mockReturnValue(true);
+    else vi.spyOn(g.native.target, 'paneDialog', 'get').mockReturnValue('Permission needed');
+    (g.ctx.mux as { capturePaneText?: typeof capture }).capturePaneText = capture;
+    const refused = await g
+      .actor()
+      .verify(g.record, held)
+      .catch((error: unknown) => error);
+    expect(refused, hold).toBeInstanceOf(PlanMoveComposerNotReady);
+  }
 });

@@ -26,6 +26,7 @@ import { dockerPlanMoveHandoffDigest } from './docker-plan-move-data.js';
 import { nativeThreadProfile } from './utils/native-thread-profile.js';
 import { submitRecoveryPrompt, recoveryComposerReady } from './company-recovery-prompt.js';
 import { composerIsEmpty } from './session-submit-verifier.js';
+import { claudeComposerIsReady } from './plan-move-composer.js';
 import { getCli } from './config/cli-registry/registry.js';
 import type { DockerResourceRevisionStore } from './docker-resource-revisions.js';
 import type { DockerResourceRepairJournal } from './docker-resource-repair-journal.js';
@@ -1371,11 +1372,19 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     const name = this.#d.company.store.view().employees.find((e) => e.id === record.employeeId)?.name;
     return name ? `${name}'s new session` : 'The new session';
   }
+  /**
+   * The target's composer is ready to take the handoff. Claude drops its `(shift+tab to cycle)` hint, the
+   * configured mark, from the footer while it runs a background shell (`⏵⏵ bypass permissions on · 1 shell`), so
+   * an agent that left a build running in the background was never at a "verified composer". For Claude the strict
+   * framed-composer shape the retired runtime already accepts (`claudeComposerIsReady`) is read from the pane
+   * instead, with the same working and dialog fences. Reads only; types nothing.
+   */
   #composerReady(session: Session, mark: string): boolean {
     if (recoveryComposerReady(session, mark)) return true;
-    if (session.mode !== 'codex' || session.isWorking || session.paneDialog || !session.muxName) return false;
+    if (!['codex', 'claude'].includes(session.mode) || session.isWorking || session.paneDialog || !session.muxName)
+      return false;
     const screen = this.#d.ctx.mux?.capturePaneText?.(session.muxName, undefined, { escapes: true });
-    return composerIsEmpty(screen, '›');
+    return session.mode === 'codex' ? composerIsEmpty(screen, '›') : claudeComposerIsReady(screen ?? '');
   }
   async #publish(
     record: Readonly<PlanMoveRecord>,
