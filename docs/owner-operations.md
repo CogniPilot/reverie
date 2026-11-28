@@ -515,6 +515,13 @@ supervisor's report:
 - three steps in a row for the same problem came back refused or failed (a
   step that found the employee busy tried nothing and is not counted).
 
+An employee on a plan at its usage limit whose laptop the supervisor finds
+healthy is read as the plan fallback reports them
+([below](#an-employee-whose-plan-reached-its-usage-limit)): `move-in-progress`
+while the office moves them or only the owner can add room, and stuck (code
+`PLAN_LIMIT_NO_MOVE`, with `needsHuman`) when the office's own move cannot be
+made or keeps failing. A laptop problem the supervisor found comes first.
+
 A healthy employee, one the owner stopped or sent out of the office, one whose
 laptop is starting, one whose plan move is in progress and one with a step of
 the supervisor running never escalate. One escalation is open per employee and
@@ -793,14 +800,17 @@ spends no attempt of a repair step. `GET /api/company` shows the last check as
 and an audit entry `supervisor_keep_limits` are written when limits were put
 back, and once when a check starts to be refused.
 
-Five company settings switch it (`PUT /api/company/settings`, owner only):
+Seven company settings switch it (`PUT /api/company/settings`, owner only):
 `supervisorEnabled` (observe, continue, wake, put a sign-in back, record the
 pool's observation), `supervisorAutoRepair` (abandon, rebuild, give standing
 limits, restart the office, recover the stopped pool),
-`supervisorStandingDefaults` (limits and layout for an employee who has none)
-and `supervisorPlanFallback` (move an employee whose own plan cannot be used,
-and back; [below](#an-employee-whose-own-plan-cannot-be-used)) are on when
-absent. `acceptStorageRenumbering` is off when absent: it is the
+`supervisorStandingDefaults` (limits and layout for an employee who has none),
+`supervisorPlanFallback` (move an employee whose own plan cannot be used,
+and back; [below](#an-employee-whose-own-plan-cannot-be-used)),
+`supervisorPlanLimitMove` (move an employee off a plan at its usage limit, and
+back; [below](#an-employee-whose-plan-reached-its-usage-limit)) and
+`supervisorPlanRebalance` (spread employees before a plan runs out;
+[below](#ahead-of-a-plans-limit)) are on when absent. `acceptStorageRenumbering` is off when absent: it is the
 owner's standing answer to a storage device change and is described
 [below](#the-stored-home-of-a-stopped-laptop). Its pacing state is
 `employee-supervisor.json` in the office data directory; deleting it only
@@ -1726,8 +1736,9 @@ office who works in a laptop on a plan:
   colleague on the same plan whose screen is clear stays where they are.
 - *Never a usage limit.* A screen that shows any limit (five-hour, weekly,
   per-model, rate limited, out of extra usage, "try again in") reads as a
-  limit whatever else it shows. A limit resets by itself; auto-resume and the
-  per-model fallback (`modelLimitFallback`) handle it.
+  limit whatever else it shows, never as a refusal. A per-model limit is the
+  model fallback's (`modelLimitFallback`); a plan at its account-wide limit is
+  [the next section's](#an-employee-whose-plan-reached-its-usage-limit).
 
 **The grant.** Company setting `supervisorPlanFallback` (absent means on),
 together with `supervisorEnabled` and `supervisorAutoRepair`. It is checked
@@ -1754,10 +1765,31 @@ on which extra (paid) usage was seen.
 A plan qualifies only when the Plans page reads it signed in, with a usage
 reading that is not stale showing the five-hour window under 80 % and the week
 under 90 %, not billed per use, without extra usage seen on it in the last
-seven days, not unusable itself, and not a plan a move of this employee failed
-to reach in the last six hours. Among those, the one with the fewest employees
-(counting a move on its way there), then the one with more room. When none
-qualifies, nobody is moved; the employee waits and the office keeps looking.
+seven days, not unusable itself, not at its usage limit, and not a plan a move
+of this employee failed to reach in the last six hours. Among those, the one
+with the fewest employees (counting a move on its way there), then the one with
+more room. When none qualifies, nobody is moved; the employee waits and the
+office keeps looking.
+
+*A five-hour window that is not open* is empty, not unread: a reading that is
+not stale and gives the week but no five-hour window counts the five-hour
+window as 0 %. Claude's usage read names that window only once a request has
+opened one, and Codex's names only the windows a plan has, so before this a
+plan nobody had used for five hours (live: one with 90 % of its week left)
+was passed over as "no recent usage reading". Every plan is read every five
+minutes (the account plan-usage refresh, and Codex's `account/rateLimits/read`
+poll), whether anyone works on it or not.
+
+*A plan with no reading at all* (its sign-in cannot read usage, or the last
+reading is older than thirty minutes) is the last resort, not out of every
+choice: for an employee who cannot work where they are (their plan cannot be
+used, or is at its limit), when no plan with a reading qualifies, the same
+rule runs once more admitting it, with every other condition kept (signed in,
+never billed per use, no extra usage seen, no recent failed move there). The
+risk is that it is itself at its limit; then the employee is no worse off, the
+next look finds the limit on their screen, and they are moved again within the
+hour. An appointed caller's own choice still needs a plan with a reading, and a
+move ahead of a limit never goes to one.
 
 **When a move is requested.** One at a time, office-wide, counting a move
 until the move service has closed it (a held move counts until the
@@ -1803,8 +1835,10 @@ completed move away or back. The employee's card (`GET /api/company`, field
 `planFallback`) says `waiting`, `moving`, `moved` or `moving-back`, the
 sentence, and `needsOwner` naming the plan to sign in. `GET /api/plans/fallback`
 (the signed-in owner) lists each plan as the rule reads it: provider, signed
-in, the two windows, billed per use, employees on it and why the rule would
-not choose it.
+in, the two windows and their resets, the week's rate, billed per use,
+employees on it and why the rule would not choose it, with `limit` for a plan at
+its usage limit and `forecast` (and `spread`) as described in the next two
+sections.
 
 Every request, arrival, failure and forgotten record is an admin audit entry
 (`plan-fallback-move`, `plan-fallback-move-back`, `plan-fallback-moved`,
@@ -1818,6 +1852,145 @@ counts toward the one move in flight.
 
 What remains the owner's: signing a plan in. If no plan qualifies, the
 employee waits until he signs one in, and the notice names it.
+
+### An employee whose plan reached its usage limit
+
+A plan at its account-wide usage limit (five-hour or weekly) leaves everyone
+on it with nothing to do until the reset, which for a weekly limit can be
+days away. Auto-resume waits for the reset; the office does not. Under the
+owner's standing grant it moves each employee on such a plan, between turns,
+to a plan with room, and back to their own plan once it has room again
+(`plan-fallback.ts`, rules in `plan-limit-policy.ts`).
+
+**What counts as at its limit.** Read on every look (once a minute):
+
+- *By the plan's reading*: a reading that is not stale shows the five-hour or
+  the weekly window at 100 %.
+- *By an employee's own screen*: the bottom rows of an agent that is not in a
+  turn show an account-wide limit notice with a reset time that parses and is
+  still ahead ("You've hit your weekly limit · resets Dec 2, 9am (UTC)",
+  "5-hour limit reached ∙ resets 8pm", "Limit reached · resets 1pm"). A notice
+  that names a model ("You've hit your Fable limit", "Opus weekly limit
+  reached") is the model fallback's and is not read here; a rate limit, an
+  overloaded provider or "try again in" passes in minutes and is not read
+  either. A screen limit counts for ten minutes after the last look that saw
+  it, and only while the plan's own fresh reading does not show room in both
+  windows (under 80 % and 90 %).
+
+Only a limit whose reset is more than thirty minutes away counts (or one whose
+reset nothing states): a nearer reset is waited for, as before.
+
+**The move.** The same request as every move of the plan fallback, with every
+check above: one move in flight office-wide, one move per employee an hour,
+never beside a laptop operation or a supervisor step, never for an employee out
+of the office, and only between turns (idle and silent for two minutes, work
+left running given thirty minutes, read again immediately before the move and
+before the old laptop stops). The target is the fixed rule's, the last resort
+included, never a plan at its limit itself (by its reading or by a screen). The
+employee's own plan is recorded first, so a restart keeps the way back.
+Nothing is typed into Claude's limit menu or its auto-continue footer: the move
+stops the old laptop and the conversation continues on the new plan, so the
+menu needs no answer, and the office can never choose "Switch to usage
+credits". The handoff tells the agent which limit was reached and that its
+conversation continues (or, on another provider, starts anew).
+
+**Back.** Once their own plan reads room again (the fixed rule's room, and not
+at its limit), the employee is moved back with the same checks; one line in the
+office room says so.
+
+**What the owner and the office are told.** One line per limit in the office
+room and to every agent that coordinates one of the owner's open rooms (between
+their turns): which plan, which limit and when it resets, who is on it, and
+what the office does. It is keyed by the limit's reset time, so an office
+restart does not repeat it; it is said again at most once a day while the limit
+lasts. Each completed move adds one line. The employee's card says `waiting`,
+`moving` or `moved` with the sentence; `GET /api/plans/fallback` shows the plan
+with `limit` (`window`, `resetAt`, `source`).
+
+**When no move can be made.** Two cases, told apart by why the fixed rule found
+no target:
+
+- *Only the owner can add room*: every other plan is at or near its limit,
+  signed out, unusable, billed per use or showing extra usage. The line says so
+  once, with the soonest reset of any plan at its limit, and the card carries
+  `needsOwner` ("Sign in another plan, or add one"). Nobody is escalated, since
+  no agent could do more; the employee carries on by themselves after a reset,
+  and the office keeps looking every minute meanwhile.
+- *Otherwise* (a move there failed in the last six hours, the office's own
+  requests were refused three times in a row, or the employee has been on the
+  plan at its limit for two hours without a move): the escalations read the
+  employee as stuck (condition `unknown`, code `PLAN_LIMIT_NO_MOVE`, with a
+  `needsHuman` sentence) and, after their usual five minutes, ask an agent,
+  which may choose and request a move through the escalation as for any other
+  problem. While the office is moving or waiting to move them, the escalations
+  read the employee as `move-in-progress`: they are not escalated and are not
+  asked to help another employee meanwhile.
+
+**The grant.** Company setting `supervisorPlanLimitMove` (absent means on),
+together with `supervisorPlanFallback`, `supervisorEnabled` and
+`supervisorAutoRepair`. It is checked when the move is requested and, through
+the same plan fallback requester, at every later check of the move. With it off
+the office moves nobody off a plan at its limit, says so once, and asks nobody.
+
+Audit entries: `plan-fallback-limit-move`, then `plan-fallback-moved` or
+`plan-fallback-move-failed`, and `plan-fallback-move-back` for the way back.
+
+### Ahead of a plan's limit
+
+The office also acts before a plan runs out (`plan-forecast.ts`). On every look
+it projects both windows of every plan someone works on to their resets at the
+current rate:
+
+- the week at the Plans page's burn rate: the slope of the last six hours of
+  usage samples within the same week, from at least an hour of them, else the
+  average since the week began (once six hours of it have passed);
+- the five-hour window at the points it used since it opened (five hours before
+  its stated reset), once it has been open thirty minutes.
+
+A plan with no rate or no reset is not forecast, so nothing is moved on a
+guess. A window is *short* when at that rate it reaches 100 % more than thirty
+minutes before its reset. For a short plan that is not at its limit and not
+unusable, the office works out how many of its employees must leave, each with
+an even share of the plan's rate (the reading cannot tell which employee used
+what), for the rest to last to the reset, counting those it moved off within
+the last six hours (the rate still counts them). It moves that many, one per
+look and one move in flight office-wide, under every check of the plan
+fallback above, between turns:
+
+- only to a plan of the same provider, so the conversation continues;
+- only to a plan that keeps room with them: at its own rate plus their share
+  (times the employees sent there within six hours, whose use its rate does not
+  show yet), the week stays under 90 % and the five-hour window under 80 %
+  until their resets. A share is in points of the plan it leaves; plans of one
+  provider and tier are alike, and the margin covers a target somewhat smaller
+  than the plan it leaves;
+- least disruption first: an employee who coordinates no room before one who
+  does, then the one idle longest;
+- never an employee someone else (the owner, or an appointed agent) moved onto
+  that plan within the last week: that choice stands. At the limit itself
+  (above) they are moved all the same, since they could not work there.
+
+After the moves the plan's rate is let settle for six hours. An employee moved
+ahead of a limit goes back to their own plan after those six hours, once it
+keeps room with their share of the rate of the plan they are on.
+
+One line goes to the office room and to the coordinating agents before the plan
+runs out, once per reset and again at most once a day: when it is on course to
+reach which limit, how long before its reset, how many are on it, how fast it
+is used, and whether the office moves some of them, finds no plan of the same
+provider with room (it looks again, and moves them at the limit), or the grant
+is off. `GET /api/plans/fallback` shows each plan's `forecast` (`weekly` and
+`fiveHour`: `used`, `perHour`, `projected`, `runsOutAt`, `resetAt`; `short`
+when one runs out early) and, for a short plan, `spread` (`need`, `moved`).
+
+The grant is company setting `supervisorPlanRebalance` (absent means on),
+together with `supervisorPlanFallback`, `supervisorEnabled` and
+`supervisorAutoRepair`. Audit entries: `plan-fallback-rebalance-move`, then
+`plan-fallback-moved` or `plan-fallback-move-failed`.
+
+What stays the owner's in all three sections: signing a plan in, and adding or
+buying one. No automatic move spends money: every target is a subscription the
+owner already has, with room, never billed per use and with no extra usage seen.
 
 ## Employee models and usage limits
 

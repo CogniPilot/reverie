@@ -17,8 +17,8 @@
  *   copy of the sign-in is not this: the sign-in reconciler replaces it, and with no working copy left anywhere the
  *   plan is `signed-out`.
  *
- * A usage limit is never "unusable": it resets by itself, auto-resume and the per-model fallback handle it, and a
- * screen that shows one is read as `limit` whatever else it shows.
+ * A usage limit is never "unusable": it resets by itself, and a screen that shows one is read as `limit` whatever
+ * else it shows. A per-model limit is the model fallback's; a plan at its account-wide limit is plan-limit-policy.ts's.
  *
  * The target of a move is chosen by one fixed rule (`chooseFallbackTarget`), and every move goes through
  * `PlanMoveRequests.requestPlanMove`, which checks it again.

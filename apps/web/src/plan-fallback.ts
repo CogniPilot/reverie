@@ -6,6 +6,11 @@
  * `supervisorPlanFallback`, with `supervisorEnabled` and `supervisorAutoRepair`; absent means on), moves one
  * employee at a time off such a plan, and back to their own plan once it can be used again.
  *
+ * Two more kinds of move stand on standing grants beside it: off a plan at its usage limit with the reset more than
+ * half an hour away (`supervisorPlanLimitMove`, plan-limit-policy.ts, with what it remembers in
+ * plan-fallback-limits.ts), and ahead of a plan's limit, when its forecast says it runs out before its reset
+ * (`supervisorPlanRebalance`, plan-forecast.ts). Both go the same way back once the plan has room again.
+ *
  * Every move is `requestPlanMove`, the one entry for a plan move the office or an appointed caller asks for itself.
  * It checks the employee (in the office, in a laptop, no move open, no other step of theirs running, between turns),
  * the target (the fixed safe rule: signed in, room, never billed per use), and then calls `PlanMoves.begin` exactly
