@@ -458,6 +458,7 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     ...(laptops
       ? { readOtherWork: (employee: SupervisedEmployee, guard: SupervisorGuard) => laptops.otherWork(employee, guard) }
       : {}),
+    ...(laptops ? { clientBehind: (employee: SupervisedEmployee) => laptops.clientBehind(employee.id) } : {}),
     ...(laptops
       ? {
           keepLimits: (employee: SupervisedEmployee, guard: SupervisorGuard) => laptops.keepLimits(employee, guard),

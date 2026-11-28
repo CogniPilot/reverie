@@ -1681,3 +1681,59 @@ describe('a laptop made without the GPU', () => {
     expect(working.made('rebuild')).toEqual([]);
   });
 });
+
+describe('a laptop whose reverie client cannot follow the office', () => {
+  const PROOFS = ['agent-between-turns', 'client-behind'] as const;
+  const OLD = 'a'.repeat(64);
+  /** A ready laptop built with the client OLD, its agent running and idle. */
+  const withClient = (clientFollows?: (digest: string) => boolean) => {
+    const w = world(clientFollows ? { clientFollows } : {});
+    w.state.record = {
+      ...w.state.record,
+      phase: 'ready',
+      workerImage: {
+        imageId: 'sha256:' + '8'.repeat(64),
+        sourceImageId: 'sha256:' + '8'.repeat(64),
+        clientManifestDigest: OLD,
+      },
+    };
+    w.state.preview = { ...w.state.preview, runningLaptops: [DESTINATION] };
+    w.state.observed = { state: 'running', provider: { kind: 'running', operationId: 'o', sessionId: 's' } };
+    w.state.session = { pid: 77, status: 'idle', isWorking: false, lastActivityAt: 1000 };
+    return w;
+  };
+
+  it('is told apart by the manifest digest its laptop record binds', () => {
+    const asked: string[] = [];
+    expect(withClient((digest) => (asked.push(digest), false)).laptops.clientBehind(EMPLOYEE.id)).toBe(true);
+    expect(asked).toEqual([OLD]);
+    expect(withClient(() => true).laptops.clientBehind(EMPLOYEE.id)).toBe(false);
+    // An office that cannot tell takes no laptop to lag behind, and a laptop that is not finished is not asked about.
+    expect(withClient().laptops.clientBehind(EMPLOYEE.id)).toBe(false);
+    const unfinished = withClient(() => false);
+    unfinished.state.record = { ...unfinished.state.record, phase: 'resources-issued' };
+    expect(unfinished.laptops.clientBehind(EMPLOYEE.id)).toBe(false);
+  });
+
+  it('is rebuilt between turns while its client still cannot follow, and not once it can', async () => {
+    let follows = false;
+    const w = withClient(() => follows);
+    expect(await w.laptops.rebuild(EMPLOYEE, w.guard, PROOFS)).toEqual({ outcome: 'done', detail: 'rebuilt new' });
+    expect(w.made('rebuild')).toEqual([expect.objectContaining({ confirmDiscardRunning: true })]);
+    follows = true;
+    const again = withClient(() => follows);
+    expect(await again.laptops.rebuild(EMPLOYEE, again.guard, PROOFS)).toEqual({
+      outcome: 'refused',
+      detail: "the laptop's reverie client follows the office's now",
+    });
+    expect(again.made('rebuild')).toEqual([]);
+    follows = false;
+    const working = withClient(() => follows);
+    working.state.session = { pid: 77, status: 'busy', isWorking: true, lastActivityAt: 1000 };
+    expect(await working.laptops.rebuild(EMPLOYEE, working.guard, PROOFS)).toEqual({
+      outcome: 'busy',
+      detail: 'the agent is in the middle of a turn',
+    });
+    expect(working.made('rebuild')).toEqual([]);
+  });
+});

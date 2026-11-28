@@ -40,6 +40,7 @@ import { agentCapabilities } from './cli-agent-capabilities.js';
 import { agentEmployeeOffice } from './cli-agent-office.js';
 import { agentEmployeeModel } from './cli-agent-model.js';
 import { registerEscalationCommands } from './cli-agent-escalation.js';
+import { registerApiCommand } from './cli-agent-api.js';
 import { agentViewerRecovery } from './cli-agent-viewer.js';
 import { agentForcePlanMove, agentMoveJournal } from './cli-agent-force.js';
 import { agentCredentialsInstall, agentCredentialsList } from './cli-agent-credentials.js';
@@ -2826,6 +2827,7 @@ export function registerAgentCommands(program: Command): Command {
   registerHireRequestCommands(agent, run);
   registerGoalCommands(agent, run);
   registerEscalationCommands(agent, run);
+  registerApiCommand(agent, run);
   registerRoutineCommands(program, run);
   const planMove = agent.command('plan-move').description('Request a permitted plan move or approve a handoff for this exact expert');
   planMove.command('force <account-id>')

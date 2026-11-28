@@ -338,7 +338,9 @@ export type SupervisorPrecondition =
   | 'laptop-held'
   | 'agent-parked-at-screen'
   | 'stored-home'
-  | 'gpu-returned';
+  | 'gpu-returned'
+  /** The laptop's reverie client cannot follow the office's own (worker-client-refresh.ts). */
+  | 'client-behind';
 
 /** The proofs that allow a rebuild to discard the one recorded laptop while an agent may run in it. */
 export const SUPERVISOR_OCCUPIED_PROOFS: readonly SupervisorPrecondition[] = [

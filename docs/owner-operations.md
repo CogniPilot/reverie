@@ -571,7 +571,10 @@ last steps and how they ended (codes and short phrases, with anything that
 could be a secret, a token or a home path, removed), the plans the office has,
 what the agent may and may not do, the calls it can make, and how to report
 back. `GET /api/company/escalations/:id` (`reverie agent escalation show <id>`)
-returns the same brief, the plans and what was done so far.
+returns the same brief, the plans and what was done so far. Each step in the
+brief names its route beside its command, so an agent whose client lacks the
+command calls the route with `reverie agent api` (see
+[the reverie command in a laptop](#the-reverie-command-in-a-laptop)).
 
 The grant. The escalation carries a grant for exactly one agent binding (its
 employee, session and generation) and exactly the one employee it is about. It
@@ -1347,6 +1350,87 @@ own file in the read it already makes.
 Nothing has to be rebuilt for this but the office: the in-laptop program is
 part of the office and is passed on each call, so laptops that already run
 answer it.
+
+### The reverie command in a laptop
+
+The `reverie` command an agent runs in its laptop is the worker client capsule
+of the image the laptop was built from (`/opt/reverie-worker-client`, bound by
+its manifest digest in the laptop record). A laptop that outlives an office
+update used to keep that client, and its agent lacked every command the office
+had gained since: an agent asked by an escalation to fix another employee's
+laptop could not run `reverie agent escalation …`.
+
+The office image carries the capsule its configuration names
+(`clientManifestDigest`), the same one its new laptops are built with. The
+office serves it to the laptops' agents, by their machine identity only:
+
+| Route | What it answers |
+| --- | --- |
+| `GET /api/worker-client` | the office's client: its manifest digest, the bundled script's digest and size, the Node major version |
+| `GET /api/worker-client/bundle` | the bundled script, the exact bytes the manifest lists |
+
+Both are read once and checked file by file against the configured digest
+(`apps/web/src/worker-client-office.ts`). A capsule that does not match is
+not served (503), and is read again a minute later.
+
+Before each agent or board command, the laptop's client asks the office which
+client it runs (`apps/web/src/worker-client-follow.ts`). The same client runs as
+before. A different one is fetched once, checked against the digest and size
+the office named, kept in `/tmp/reverie-worker-client-<uid>` (mode 0700, the
+agent user's, no link) and run in place of the laptop's script with the same
+arguments, standard streams and the environment the capsule's native entry has
+already reduced to the worker API context. Its exit status is the command's.
+It runs as the same user with the same credential, so it can do nothing the
+laptop's own client could not; every route keeps its own checks. What never
+follows the office: the capsule's own roles (`worker-client …`,
+`worker-callback …`, the native credential install and plan protocol), which
+the office qualifies against the laptop's bound manifest; a run as root; a run
+that is not the installed capsule script; and a run without the laptop's
+worker credential. An office that does not answer (an older office has no such
+route) leaves the laptop's own client to run; so does an office client that
+cannot be fetched, checked or started, with one line on standard error that
+says why.
+
+A command the client still lacks (the office could not hand its client over,
+or the office is older) answers with the route form instead of a bare unknown
+command: every `reverie agent` command calls one office route, and
+`reverie agent api <METHOD> <route> [--data '<json>']` calls that route with
+the laptop's own machine identity, to the office's own origin only
+(`apps/web/src/cli-agent-api.ts`). It is refused outside a laptop, where it
+would send a person's sign-in. The escalation brief names each step's route
+and says the same, and `reverie agent capabilities` lists the commands the
+client lacks with the same advice.
+
+A laptop whose client is from before laptops followed the office cannot run
+the office's client: only a rebuild onto the office's laptop image gives it one
+that does. The office records the client digest of every office from this one
+on in `worker-client-followers.json` of its laptop runtime directory; a laptop
+whose bound digest is not there is rebuilt for its client by the supervisor
+(`apps/web/src/worker-client-refresh.ts`, `#refreshClient` in
+`employee-supervisor.ts`). It is upkeep, the gentlest rebuild the office makes:
+
+- only while `supervisorAutoRepair` is on, and only for an employee who has
+  been healthy for ten minutes (since the supervisor started, for one who has
+  had no problem since);
+- only between the agent's turns: the office terminal shows the agent idle and
+  silent for two minutes, read again by the step immediately before the stop;
+- only while the laptop is seen to run nothing else: no work left running after
+  the turn and nothing of the employee's beside the agent, or a read that could
+  not say. There is no grace after which such work is ended; the rebuild waits
+  until there is none;
+- one employee looked at in a supervisor pass, each at most every ten minutes,
+  with a seat the repairs left over, under the limits of every rebuild of a
+  laptop an agent runs in (two a day per laptop, one an hour across the office);
+- that the client still cannot follow is read again immediately before the
+  step and once more by the step itself (`client-behind`).
+
+The home directory and the conversation are kept, and the agent is started
+again in its conversation. Each rebuild is recorded in the audit trail as
+`supervisor_rebuild_laptop` with condition `healthy` and the proofs
+`agent-between-turns` and `client-behind`; each look that waits writes one log
+line with the reason. A lost or unreadable record of digests holds only the
+running office's own, so the worst it does is rebuild a laptop that did not
+need it, under all of these rules.
 
 ### A plan move that stopped part-way
 

@@ -106,6 +106,19 @@ room and what the agent did on record (`apps/web/test/supervisor-escalation.test
 Detail: [provider start-up screens](../docs/owner-operations.md#provider-start-up-screens)
 and [another agent is asked](../docs/owner-operations.md#when-the-fixed-rules-are-not-enough-another-agent-is-asked).
 
+A laptop whose `reverie` client is older than the office: the office serves
+its own client to the laptops' agents and a laptop's client runs it in place
+of its own whenever the two differ, falling back to its own when the office
+cannot hand it over (`apps/web/test/worker-client-follow.test.ts`); a command
+a client still lacks names the route form, which `reverie agent api` calls with
+the laptop's own credential, and the escalation brief names each step's route
+(`apps/web/test/cli-agent-api.test.ts`); and a laptop whose client is from
+before laptops followed the office is rebuilt for it between turns, only while
+the employee is healthy and nothing else runs in the laptop
+(`apps/web/test/worker-client-refresh.test.ts`,
+`apps/web/test/docker-employee-supervisor-laptops.test.ts`). Detail:
+[the reverie command in a laptop](../docs/owner-operations.md#the-reverie-command-in-a-laptop).
+
 A GPU that cannot be attached no longer keeps the office from starting once its
 next update has moved the GPU to the model container, and a local model that
 cannot be set up no longer ends the office container. Gaps remain where an
