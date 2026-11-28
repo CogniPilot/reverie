@@ -294,6 +294,10 @@ of the following twice, before and after it journals its one attempt:
 - for an office that requests its GPU itself, the newer office's model
   container is absent or stopped.
 
+If the second round fails after the attempt is journaled, a later `rollback`
+runs every check again, from the start, and only then writes the same
+`restored` receipt with `observedExternalStart`.
+
 Anything else refuses before a record is written, with the code of the
 failed check, for example `DEPLOYMENT_CANDIDATE_ALREADY_STARTED`,
 `DEPLOYMENT_BIND_CHANGED`, `DEPLOYMENT_NETWORK_CHANGED`,

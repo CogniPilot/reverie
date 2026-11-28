@@ -480,3 +480,42 @@ fn an_employee_bridge_joined_while_its_laptop_is_stopped_is_accepted() {
         },
     );
 }
+
+/// The latch of a first call whose second round of checks failed.
+fn latched(f: &Fixture) {
+    f.operation
+        .record(
+            "rollback-attempt",
+            &json!({"state":"OBSERVATION_ONLY_NO_NATIVE_EFFECTS","observedExternalStart":true}),
+        )
+        .unwrap();
+}
+
+#[test]
+fn a_call_after_an_interrupted_observed_restore_checks_everything_again() {
+    namespace(
+        "a_call_after_an_interrupted_observed_restore_checks_everything_again",
+        || {
+            let f = Fixture::engine_bind();
+            stuck(&f);
+            latched(&f);
+            let created = f.service.engine.container(&candidate_id()).unwrap();
+            let mut ran = created.clone();
+            ran["State"]["Status"] = json!("exited");
+            observe(&f, &candidate_id(), ran);
+            f.port.clear();
+            assert_eq!(
+                rollback(&f).err().unwrap().code(),
+                "DEPLOYMENT_CANDIDATE_ALREADY_STARTED"
+            );
+            assert!(!f.operation.exists("restored"));
+            observe(&f, &candidate_id(), created);
+            assert_eq!(rollback(&f).unwrap().stage, "RESTORED");
+            assert!(f.port.posts().is_empty());
+            let restored = record(&f, "restored");
+            assert_eq!(restored["observedExternalStart"], true);
+            assert_eq!(restored["observedStartedAt"], "started by hand");
+            f.close_adoption();
+        },
+    );
+}

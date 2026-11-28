@@ -25,6 +25,9 @@ impl DeploymentService {
     ) -> Result<DeploymentStatus> {
         const LATCHED: &str = "DEPLOYMENT_ROLLBACK_ALREADY_ATTEMPTED";
         require(!operation.record_present("restored")?, LATCHED)?;
+        if operation.latched_external_start()? {
+            return self.finish_external_start(operation, pins);
+        }
         let source_id = model::string(&operation.plan.source, "Id")?;
         let source = self.engine.container(source_id)?;
         self.restored_source_selection(operation, &source)?;

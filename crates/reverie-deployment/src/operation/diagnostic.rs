@@ -48,3 +48,15 @@ impl Operation {
         }))
     }
 }
+impl Operation {
+    /// The one-attempt latch is the observation-only one of an office found
+    /// running again (`observedExternalStart`).
+    pub(crate) fn latched_external_start(&self) -> Result<bool> {
+        if !self.record_present("rollback-attempt")? {
+            return Ok(false);
+        }
+        let latch = self.read_record("rollback-attempt")?;
+        Ok(latch["state"] == "OBSERVATION_ONLY_NO_NATIVE_EFFECTS"
+            && latch["observedExternalStart"] == true)
+    }
+}

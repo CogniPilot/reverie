@@ -31,10 +31,15 @@ pub(super) fn observed(operation: &Operation, source: &Value) -> bool {
             || source["State"]["StartedAt"] != planned["StartedAt"])
 }
 
-/// Stopped by this operation and touched by nothing after the stop.
-fn stuck_at_stop(operation: &Operation) -> Result<()> {
+/// Stopped by this operation and touched by nothing after the stop, except,
+/// when `latched`, by the observation-only latch of an earlier call.
+fn stuck_at_stop(operation: &Operation, latched: bool) -> Result<()> {
     operation.prepared()?;
     require(operation.record_present("stop-attempt")?, LIFECYCLE)?;
+    require(
+        operation.record_present("rollback-attempt")? == latched,
+        LIFECYCLE,
+    )?;
     for marker in [
         "old-rename-attempt",
         "old-renamed",
@@ -43,7 +48,6 @@ fn stuck_at_stop(operation: &Operation) -> Result<()> {
         "start-attempt",
         "started",
         "ready",
-        "rollback-attempt",
         "restored",
         "successor-attempt",
         "superseded",
@@ -77,18 +81,42 @@ impl DeploymentService {
         operation: &Operation,
         pins: &crate::pins::Pins,
     ) -> Result<DeploymentStatus> {
-        stuck_at_stop(operation)?;
+        stuck_at_stop(operation, false)?;
         let candidate = &operation.candidate()?;
         let epoch = self.external_start_current(operation, pins, candidate)?;
-        stuck_at_stop(operation)?;
+        stuck_at_stop(operation, false)?;
         // The one-attempt latch, held before the receipt: no later rollback of
         // this operation issues an effect.
         operation.record(
             "rollback-attempt",
             &json!({"state":"OBSERVATION_ONLY_NO_NATIVE_EFFECTS","observedExternalStart":true}),
         )?;
+        self.publish_external_start(operation, pins, candidate, &epoch)
+    }
+
+    /// The second round after a latch that an interrupted earlier call left:
+    /// the same checks again, from the start, and the same receipt.
+    pub(super) fn finish_external_start(
+        &self,
+        operation: &Operation,
+        pins: &crate::pins::Pins,
+    ) -> Result<DeploymentStatus> {
+        stuck_at_stop(operation, true)?;
+        let candidate = &operation.candidate()?;
+        let epoch = self.external_start_current(operation, pins, candidate)?;
+        stuck_at_stop(operation, true)?;
+        self.publish_external_start(operation, pins, candidate, &epoch)
+    }
+
+    fn publish_external_start(
+        &self,
+        operation: &Operation,
+        pins: &crate::pins::Pins,
+        candidate: &str,
+        epoch: &Epoch,
+    ) -> Result<DeploymentStatus> {
         require(
-            self.external_start_current(operation, pins, candidate)? == epoch,
+            self.external_start_current(operation, pins, candidate)? == *epoch,
             "DEPLOYMENT_SOURCE_EPOCH_CHANGED",
         )?;
         operation.record(
