@@ -194,7 +194,11 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     }));
   const flags = (owner: string | undefined) => {
     const settings = deps.company.view(owner).settings;
-    return { enabled: settings.supervisorEnabled !== false, autoRepair: settings.supervisorAutoRepair !== false };
+    return {
+      enabled: settings.supervisorEnabled !== false,
+      autoRepair: settings.supervisorAutoRepair !== false,
+      clientRefresh: settings.supervisorClientRefresh !== false,
+    };
   };
   /** A screen read for the next glance of a look, off the event loop (`prepareGlance`), by session; taken once. */
   const ahead = new Map<

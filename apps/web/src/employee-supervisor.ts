@@ -189,7 +189,12 @@ export interface EmployeeSupervisorPorts {
   notReady?(): string | undefined;
   employees(): readonly SupervisedEmployee[];
   /** The owner's two switches. */
-  flags(owner: string | undefined): { readonly enabled: boolean; readonly autoRepair: boolean };
+  flags(owner: string | undefined): {
+    readonly enabled: boolean;
+    readonly autoRepair: boolean;
+    /** The owner's switch for the one-time client refresh rebuild (`supervisorClientRefresh`); absent means on. */
+    readonly clientRefresh?: boolean;
+  };
   /** Everything that is already in memory. No Engine call and no await. */
   glance(employee: SupervisedEmployee): Omit<SupervisorObservation, 'move' | 'planSignedIn' | 'laptopSignedIn'>;
   /**
@@ -819,7 +824,7 @@ export class EmployeeSupervisor {
     if (!employee) return;
     this.#clientLooks.set(employee.id, now);
     const flags = this.ports.flags(employee.owner);
-    if (!flags.enabled || !flags.autoRepair) return;
+    if (!flags.enabled || !flags.autoRepair || flags.clientRefresh === false) return;
     // No history is kept of an employee who has had no problem since the supervisor started.
     const remembered = this.#histories.get(employee.id);
     const healthySince = remembered ? remembered.healthySince : this.#startedAt;

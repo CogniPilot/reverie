@@ -196,6 +196,14 @@ describe('a laptop whose reverie client cannot follow the office', () => {
     expect([...off.state.acts, ...follows.state.acts]).toEqual([]);
   });
 
+  it("is not made while the owner has held it with supervisorClientRefresh, though repairs are on", async () => {
+    const held = world();
+    held.state.flags = { enabled: true, autoRepair: true, clientRefresh: false };
+    await held.tick();
+    await held.tick(30);
+    expect(held.state.acts).toEqual([]);
+  });
+
   it('is not made for an employee who has a problem; the repair steps see to that first', async () => {
     const w = world();
     // The office terminal lost its laptop: the ladder reconnects it.

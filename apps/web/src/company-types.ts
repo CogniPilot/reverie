@@ -379,6 +379,11 @@ export const CompanySettingsSchema = z.object({
    * needs supervisorPlanFallback, supervisorEnabled and supervisorAutoRepair. Absent means on.
    */
   supervisorPlanRebalance: z.boolean().optional(),
+  /**
+   * The one-time rebuild of a laptop whose reverie client cannot follow the office (worker-client-refresh.ts),
+   * between turns. Also needs supervisorEnabled and supervisorAutoRepair. Absent means on.
+   */
+  supervisorClientRefresh: z.boolean().optional(),
   crashWakeEmployeeId: z.string().min(1).optional(),
   timeZone: z
     .string()

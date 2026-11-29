@@ -176,11 +176,13 @@ describe('office supervisor ports', () => {
 
   it('is on unless the owner switched it off, one switch at a time', () => {
     const o = office();
-    expect(o.ports.flags(undefined)).toEqual({ enabled: true, autoRepair: true });
+    expect(o.ports.flags(undefined)).toEqual({ enabled: true, autoRepair: true, clientRefresh: true });
     o.state.settings = { supervisorAutoRepair: false };
-    expect(o.ports.flags(undefined)).toEqual({ enabled: true, autoRepair: false });
+    expect(o.ports.flags(undefined)).toEqual({ enabled: true, autoRepair: false, clientRefresh: true });
     o.state.settings = { supervisorEnabled: false };
-    expect(o.ports.flags(undefined)).toEqual({ enabled: false, autoRepair: true });
+    expect(o.ports.flags(undefined)).toEqual({ enabled: false, autoRepair: true, clientRefresh: true });
+    o.state.settings = { supervisorClientRefresh: false };
+    expect(o.ports.flags(undefined)).toEqual({ enabled: true, autoRepair: true, clientRefresh: false });
   });
 
   it('glances from memory: session, laptop record, last attach and whether another laptop runs', () => {
