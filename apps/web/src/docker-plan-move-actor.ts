@@ -20,7 +20,7 @@ import { dockerPlanMaterial, dockerPlanPayload, dockerPlanAuthDigest } from './d
 import { dockerPlanMoveHandoffDigest } from './docker-plan-move-data.js';
 import { nativeThreadProfile } from './utils/native-thread-profile.js';
 import { submitRecoveryPrompt, recoveryComposerReady } from './company-recovery-prompt.js';
-import { composerIsEmpty } from './session-submit-verifier.js';
+import { composerGlyphVerified, composerIsEmpty } from './session-submit-verifier.js';
 import { getCli } from './config/cli-registry/registry.js';
 import type { DockerResourceRevisionStore } from './docker-resource-revisions.js';
 import type { RuntimeRecipe } from './expert-runtime-recipe.js';
@@ -1283,9 +1283,11 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
   }
   #composerReady(session: Session, mark: string): boolean {
     if (recoveryComposerReady(session, mark)) return true;
-    if (session.mode !== 'codex' || session.isWorking || session.paneDialog || !session.muxName) return false;
+    // Otherwise only a composer glyph whose empty state composerIsEmpty is verified to read (as for chat wake lines).
+    const glyph = getCli(session.mode)?.capabilities.workDetect?.promptGlyph ?? '';
+    if (!composerGlyphVerified(glyph) || session.isWorking || session.paneDialog || !session.muxName) return false;
     const screen = this.#d.ctx.mux?.capturePaneText?.(session.muxName, undefined, { escapes: true });
-    return composerIsEmpty(screen, '›');
+    return composerIsEmpty(screen, glyph);
   }
   async #publish(
     record: Readonly<PlanMoveRecord>,
