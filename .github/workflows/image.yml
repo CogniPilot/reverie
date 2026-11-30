@@ -513,6 +513,11 @@ jobs:
           client="$RUNNER_TEMP/native-hook-client"
           test ! -e "$client" && test ! -L "$client"
           nix build .#workerNativeClient --out-link "$client" --print-build-logs --no-write-lock-file --max-jobs 2 --cores 2
+          # The image archive keeps no store reference to its guest helper, and a restored store
+          # cache may lack it; the test compares the guest copy with this exact declared path.
+          child="$RUNNER_TEMP/native-hook-worker-child"
+          test ! -e "$child" && test ! -L "$child"
+          nix build .#workerChild --out-link "$child" --print-build-logs --no-write-lock-file --max-jobs 2 --cores 2
           tag="reverie-native-hook-ci:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           images=$(docker --host unix:///var/run/docker.sock image ls --quiet --filter "reference=$tag")
           test -z "$images"
