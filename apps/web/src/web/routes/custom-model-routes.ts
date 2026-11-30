@@ -24,6 +24,8 @@ import { egressBlockedReason, webviewFetch } from '../webview-egress.js';
 import { CustomModelHostSchema } from '../schemas.js';
 import { readCustomModelHosts, writeCustomModelHosts, type CustomModelHost } from '../../custom-model-hosts.js';
 import type { CliEntry } from '../../config/cli-registry/types.js';
+import { servedByOfficeModel } from '../../docker-employee-local-model.js';
+import type { LocalModelOnDemand, LocalModelView } from '../../local-model-on-demand.js';
 
 const REVERIE_CONFIG_DIR = getDataDir();
 const DISCOVER_TIMEOUT_MS = 8000;
@@ -612,18 +614,25 @@ export async function readCustomModelEndpointsEnabled(): Promise<boolean> {
 }
 
 /**
+ * True for an endpoint the periodic sweeps below must leave alone this cycle: the office's own
+ * model server while it is unloaded (local-model-on-demand.ts). Any request there loads it.
+ */
+export type SleepingEndpoint = (host: Pick<CustomModelHost, 'baseUrl'>) => boolean;
+
+/**
  * Re-discovers every saved endpoint's models, best-effort. One endpoint being
  * unreachable (powered off, wrong network) must not stop the others from
  * refreshing, and a read-modify-write per host (rather than one batch write
  * at the end) means a crash or restart mid-sweep loses at most the endpoints
  * not yet reached, never a write already applied. Exported so both the
- * periodic timer (server.ts) and a test can drive it directly.
+ * periodic timer (server.ts) and a test can drive it directly. An `asleep`
+ * endpoint keeps its saved models until it is next loaded.
  */
-export async function refreshAllCustomModelHosts(): Promise<void> {
+export async function refreshAllCustomModelHosts(asleep: SleepingEndpoint = () => false): Promise<void> {
   const dataDir = getDataDir();
   const hosts = await readCustomModelHosts(dataDir);
   for (const host of hosts) {
-    if (isBlockedWebviewUrl(host.baseUrl)) continue;
+    if (isBlockedWebviewUrl(host.baseUrl) || asleep(host)) continue;
     let result: DiscoveryResult;
     try {
       result = await discoverModels(host);
@@ -675,7 +684,8 @@ export interface CustomModelSwapDisplacement {
  */
 export async function detectCustomModelSwapDisplacements(
   sessions: Iterable<CustomModelSessionLike>,
-  notifiedSessionIds: Set<string>
+  notifiedSessionIds: Set<string>,
+  asleep: SleepingEndpoint = () => false
 ): Promise<CustomModelSwapDisplacement[]> {
   const byEndpoint = new Map<string, CustomModelSessionLike[]>();
   for (const session of sessions) {
@@ -692,6 +702,7 @@ export async function detectCustomModelSwapDisplacements(
   for (const [endpointId, group] of byEndpoint) {
     const host = hosts.find((h) => h.id === endpointId);
     if (!host) continue; // endpoint deleted since these sessions were created — nothing to check
+    if (asleep(host)) continue; // the office model is unloaded: nothing is loaded to be displaced
     let status: LlamaSwapStatus;
     try {
       status = await getLlamaSwapStatus(host);
@@ -726,11 +737,20 @@ export async function detectCustomModelSwapDisplacements(
   return displacements;
 }
 
-export function registerCustomModelRoutes(app: FastifyInstance): void {
-  app.get('/api/model-endpoints', async (req): Promise<RedactedHost[]> => {
+export interface CustomModelRouteDeps {
+  /** The office model server loaded on demand, when this office manages one. */
+  localModel?: () => Pick<LocalModelOnDemand, 'view'> | undefined;
+}
+
+export function registerCustomModelRoutes(app: FastifyInstance, deps: CustomModelRouteDeps = {}): void {
+  // An endpoint served by the office model also says what that server is doing and who it is loaded for.
+  app.get('/api/model-endpoints', async (req): Promise<Array<RedactedHost & { server?: LocalModelView }>> => {
     if (isMultiUserMode() && !isAdmin(req)) return [];
     const hosts = await readCustomModelHosts(REVERIE_CONFIG_DIR);
-    return hosts.map(redactApiKey);
+    const server = deps.localModel?.()?.view();
+    return hosts.map((host) =>
+      server && servedByOfficeModel(host) ? { ...redactApiKey(host), server } : redactApiKey(host)
+    );
   });
 
   app.post('/api/model-endpoints', async (req, reply): Promise<ApiResponse<{ host: RedactedHost }>> => {

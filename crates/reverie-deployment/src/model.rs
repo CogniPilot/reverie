@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 mod image_profile;
+pub(crate) mod model_container;
 mod profile;
+pub use model_container::ModelContainerPreview;
 pub use profile::DeploymentProfile;
 #[cfg(test)]
 mod tests;
@@ -28,6 +30,36 @@ pub struct DeploymentPreview {
     pub preserved_networks: Option<BTreeMap<String, String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_accounts: Option<crate::live_accounts::LiveAccountDispositionPreview>,
+    /// The model container that holds the office's GPU, where it has one. Absent for an
+    /// office that requests its GPU itself or has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_container: Option<ModelContainerPreview>,
+    /// What a verified update copies while the office is stopped. Absent
+    /// for a plan that copies while the office runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_backup: Option<StoppedBackupPreview>,
+}
+#[derive(Serialize, Deserialize)]
+pub struct StoppedBackupPreview {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate: Option<StoppedBackupEstimate>,
+    /// Why the console could not be measured; apply would refuse the same
+    /// way before stopping anything.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimate_refusal: Option<String>,
+    pub note: String,
+}
+#[derive(Serialize, Deserialize)]
+pub struct StoppedBackupEstimate {
+    pub console_entries: u64,
+    pub console_regular_bytes: u64,
+    /// Space for the uncompressed archive.
+    pub archive_bytes: u64,
+    /// Space for the extracted restore rehearsal.
+    pub rehearsal_bytes: u64,
+    pub bytes_written_while_stopped: u64,
+    /// Across every verification read of the console, archive and rehearsal.
+    pub bytes_read_while_stopped: u64,
 }
 #[derive(Serialize, Deserialize)]
 pub struct DeploymentStatus {
@@ -38,6 +70,13 @@ pub struct DeploymentStatus {
     pub backup_verified: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<Value>,
+    /// Whether a failed apply brought the original console back, and why.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_restore: Option<Value>,
+    /// The original office that `rollback` found already running again, started
+    /// by someone else, and recorded as restored without any Docker effect.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_start: Option<Value>,
     /// Last terminal receipt and current observation error, when live readiness is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness_failure: Option<ReadinessFailure>,
@@ -247,6 +286,9 @@ pub(super) fn create_body_selection(
         }
     }
     merged.insert("REVERIE_NATIVE_FRONT".into(), "1".into());
+    if let Some(device) = model_container::office_gpu(source)? {
+        merged.insert(model_container::GPU_ENV.into(), device);
+    }
     let refreshed = previous
         .iter()
         .filter(|(key, value)| next.get(*key) != Some(value))

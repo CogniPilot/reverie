@@ -13,6 +13,8 @@ mod adoption;
 mod apply;
 mod claim;
 mod invalid_create;
+mod recovery;
+mod retention;
 mod rollback;
 mod scratch;
 mod shared_writers;
@@ -280,6 +282,8 @@ impl DeploymentService {
             profile: profile.preview(),
             preserved_networks: network_topology.as_ref().map(crate::networks::Topology::preview),
             live_accounts: live_account_writers.as_ref().map(crate::live_accounts::Inventory::preview),
+            model_container: model::model_container::preview(&source, &body, &self.installation.name)?,
+            stopped_backup: live_account_writers.is_none().then(|| self.stopped_backup(&source)),
         };
             let plan = Plan {
                 version: if claim_adoption.is_some() {
@@ -426,33 +430,47 @@ impl DeploymentService {
         candidate: bool,
         deadline: OperationDeadline,
     ) -> Result<()> {
-        let (id, front) = operation.readiness_target(candidate)?;
-        let pins = self.pins(operation)?;
-        let result = (|| {
-            let current = self.engine.container(&id)?;
-            if candidate {
-                operation.plan.candidate_matches(&current, &self.engine)?;
-                self.source_current(operation, false)?;
-            } else {
-                self.original_source_selection(operation, &current)?;
-            }
-            require(
-                current["State"]["Running"] == true
-                    && current["Name"] == format!("/{}", operation.plan.container),
-                "DEPLOYMENT_WEBSITE_EXITED",
-            )?;
-            model::port_binding(&current, self.installation.port)?;
-            pins.running_mounts(&current)?;
-            require(
-                apply::status_responds_scoped(self.installation.port, deadline),
-                "DEPLOYMENT_READINESS_UNCONFIRMED",
-            )?;
-            deadline.check()?;
-            self.process_tree(&id, front)?;
-            self.verify_observation_pins(operation, &pins)?;
-            deadline.check()
-        })();
+        if candidate {
+            let pins = self.pins(operation)?;
+            let result = self.observe_ready_pinned(operation, &pins, true, deadline);
+            return DeploymentError::finalized(result, pins.close());
+        }
+        // The original office may have come back across an Engine restart.
+        let operation = self.recovery_operation(operation)?;
+        let pins = self.recovery_pins(&operation)?;
+        let result = self.observe_ready_pinned(&operation, &pins, false, deadline);
         DeploymentError::finalized(result, pins.close())
+    }
+    fn observe_ready_pinned(
+        &self,
+        operation: &Operation,
+        pins: &crate::pins::Pins,
+        candidate: bool,
+        deadline: OperationDeadline,
+    ) -> Result<()> {
+        let (id, front) = operation.readiness_target(candidate)?;
+        let current = self.engine.container(&id)?;
+        if candidate {
+            operation.plan.candidate_matches(&current, &self.engine)?;
+            self.source_current(operation, false)?;
+        } else {
+            self.restored_source_selection(operation, &current)?;
+        }
+        require(
+            current["State"]["Running"] == true
+                && current["Name"] == format!("/{}", operation.plan.container),
+            "DEPLOYMENT_WEBSITE_EXITED",
+        )?;
+        model::port_binding(&current, self.installation.port)?;
+        pins.running_mounts(&current)?;
+        require(
+            apply::status_responds_scoped(self.installation.port, deadline),
+            "DEPLOYMENT_READINESS_UNCONFIRMED",
+        )?;
+        deadline.check()?;
+        self.process_tree(&id, front)?;
+        self.verify_observation_pins(operation, pins)?;
+        deadline.check()
     }
     fn operation(&self, id: &str) -> Result<Operation> {
         self.installation.current()?;

@@ -808,6 +808,12 @@ describe('machine load readout', () => {
     expect(g[2].title).toBe('GPU 91%, memory 8.0 GB of 24.0 GB');
     expect(view({ cpu: 5, gpu: { available: false, utilization: 50 } }).map((x) => x.key)).toEqual(['cpu']);
   });
+  it('shows a GPU the office runs telemetry for and cannot read as unavailable, with the reason', () => {
+    const v = view({ cpu: 5, gpu: { available: false, utilization: null, reason: 'no GPU reading: nvidia-smi failed (exit status: 9)' } });
+    expect(v.map((x) => [x.key, x.level])).toEqual([['cpu', 'ok'], ['gpu', 'off']]);
+    expect(v[1]).toMatchObject({ value: 0, text: 'off', title: 'GPU unavailable: no GPU reading: nvidia-smi failed (exit status: 9)' });
+    expect(view({ cpu: 5, gpu: { available: false, reason: '  ' } }).map((x) => x.key)).toEqual(['cpu']);
+  });
   it('copes with nothing, junk and out-of-range numbers', () => {
     expect(view(undefined)).toEqual([]);
     expect(view({ cpu: 'x', memory: { percent: null } })).toEqual([]);

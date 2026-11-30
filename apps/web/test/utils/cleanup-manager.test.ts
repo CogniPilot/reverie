@@ -299,3 +299,68 @@ describe('CleanupManager', () => {
     });
   });
 });
+
+describe('CleanupManager timer failures', () => {
+  // Before 2026-11 a throwing interval callback was an uncaught exception: five of them in a minute ended the office.
+  it('logs a throwing interval callback under its description and keeps the interval firing', async () => {
+    vi.useFakeTimers();
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const cleanup = new CleanupManager();
+    try {
+      let count = 0;
+      cleanup.setInterval(
+        () => {
+          count++;
+          throw new Error('broken feature');
+        },
+        10,
+        { description: 'feature loop' }
+      );
+      expect(() => vi.advanceTimersByTime(35)).not.toThrow();
+      expect(count).toBe(3);
+      expect(logged).toHaveBeenCalledWith(
+        expect.stringContaining('feature loop failed'),
+        expect.stringContaining('broken feature')
+      );
+    } finally {
+      cleanup.dispose();
+      logged.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it('catches a rejected promise returned by an interval or timeout callback', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    const cleanup = new CleanupManager();
+    try {
+      let fired = 0;
+      cleanup.setInterval(
+        async () => {
+          fired++;
+          throw new Error('async feature');
+        },
+        5,
+        { description: 'async loop' }
+      );
+      cleanup.setTimeout(() => Promise.reject(new Error('async timeout')), 5, { description: 'async timeout' });
+      await new Promise((r) => setTimeout(r, 40));
+      expect(fired).toBeGreaterThanOrEqual(2);
+      expect(unhandled).toEqual([]);
+      expect(logged).toHaveBeenCalledWith(
+        expect.stringContaining('async loop failed'),
+        expect.stringContaining('async feature')
+      );
+      expect(logged).toHaveBeenCalledWith(
+        expect.stringContaining('async timeout failed'),
+        expect.stringContaining('async timeout')
+      );
+    } finally {
+      cleanup.dispose();
+      process.off('unhandledRejection', onUnhandled);
+      logged.mockRestore();
+    }
+  });
+});

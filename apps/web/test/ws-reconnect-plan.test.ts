@@ -13,7 +13,7 @@ import { resolve } from 'node:path';
 import vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
 
-type Plan = { action: 'reconnect' | 'retry-fallback' | 'give-up'; delayMs: number };
+type Plan = { action: 'reconnect' | 'retry-fallback' | 'give-up' | 'refused'; delayMs: number };
 
 function loadHelper() {
   const context = vm.createContext({ window: {}, globalThis: {} });
@@ -71,9 +71,11 @@ describe('COD-134 WS reconnect plan policy', () => {
     expect(plan(4500, 0)).toEqual({ action: 'retry-fallback', delayMs: 5000 });
   });
 
-  it('treats a sub-4004 close (e.g. 4003 Forbidden) as a transient reconnect', () => {
+  it('treats a refused connection (4003) as permanent for that socket, and other sub-4004 closes as transient', () => {
     const { plan } = loadHelper();
-    // 4003 is < 4004, so it is NOT a give-up; it follows the transient backoff.
-    expect(plan(4003, 0)).toEqual({ action: 'reconnect', delayMs: 0 });
+    // A retry of a refused connection (Host, Origin or owner) gets the same answer.
+    expect(plan(4003, 0)).toEqual({ action: 'refused', delayMs: 0 });
+    expect(plan(4003, 5)).toEqual({ action: 'refused', delayMs: 0 });
+    expect(plan(4001, 0)).toEqual({ action: 'reconnect', delayMs: 0 });
   });
 });

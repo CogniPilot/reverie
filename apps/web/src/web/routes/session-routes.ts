@@ -57,6 +57,7 @@ import {
   isMuxMouseStripMode,
 } from '../../session.js';
 import type { PaneCaptureOptions } from '../../mux-interface.js';
+import { providerInputHeldBody } from '../../provider-hold-reconcile.js';
 import { SseEvent } from '../sse-events.js';
 import {LaunchReservation} from '../launch-reservation.js';
 import { webviewCapabilities } from '../../webview-capabilities.js';
@@ -226,6 +227,7 @@ import { appendClaudeCustomTitle } from '../../claude-session-title.js';
 import { UPLOADS_DIR } from '../paste-image-gc.js';
 import { CompanyError, type CompanyService, type RuntimeRestartIntent } from '../../company-service.js';
 import type { CompanyState } from '../../company-types.js';
+import type { DeferredLaunches } from '../../deferred-launch.js';
 import { normalizeIcon } from '../../chatroom-store.js';
 
 // Path to linked-cases registry (same file used by case-routes resolveCasePath)
@@ -977,6 +979,8 @@ export function registerSessionRoutes(
     resumeTakeover?: { rooms: () => readonly TakeoverRoom[]; audit: (entry: Record<string, unknown>) => Promise<void> };
     /** Called when a replacement launch fails after the old session was stopped (log, audit and alert the owner). */
     onReplacementFailed?: (info: { employeeId?: string; replacedSessionIds: string[]; error: string }) => void;
+    /** The office's one-time permissions to save a quick start's session without launching it (deferred-launch.ts). */
+    deferredLaunches?: Pick<DeferredLaunches, 'consume'>;
   } = {}
 ): RemoteWakeRegistry {
   registerInputReceiptRoutes(app, ctx);
@@ -2334,7 +2338,18 @@ export function registerSessionRoutes(
         reloadRequired: true,
         recoveryRequired: true,
       });
-    if (session.providerInputHeld !== false) return {...createErrorResponse(ApiErrorCode.CONFLICT, new ProviderDispatchUnconfirmedError().message), recoveryRequired: true};
+    // A getter over live state: read it again after the await below.
+    const providerInputHeld = () => session.providerInputHeld !== false;
+    if (providerInputHeld()) {
+      // The hold releases itself once the session's own terminal shows the running agent (provider-hold-reconcile.ts).
+      // Only THIS request is judged by the fresh reading: input refused earlier was never kept, so nothing is replayed.
+      const reconciled = await session.reconcileProviderHold();
+      if (ctx.sessions.get(id) !== session)
+        return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, 'The session changed while its terminal was being checked; nothing was typed'));
+      if (providerInputHeld()) return providerInputHeldBody(id, reconciled);
+      console.log(`[provider-hold] session ${id.slice(0, 8)} terminal check on input: ${reconciled.outcome}; input admitted, launch fence unchanged`);
+      ctx.broadcast(SseEvent.SessionUpdated, { session: ctx.getSessionStateWithRespawn(session) });
+    }
     if (session.terminalInputHeld) return {...createErrorResponse(ApiErrorCode.CONFLICT, new TerminalInputUnconfirmedError().message), recoveryRequired: true};
     const agentCaller =
       typeof req.headers['x-reverie-parent-session'] === 'string' && req.headers['x-reverie-parent-session'] !== '';
@@ -4384,6 +4399,7 @@ export function registerSessionRoutes(
 
     const {
       pinned,
+      launchDeferral,
       newCaseOnly,
       caseName = 'testcase',
       sessionName,
@@ -4420,6 +4436,10 @@ export function registerSessionRoutes(
     const qsProtocolAdmitted = () => qsProtocol() && (!replacement || replacement.current());
     if (!qsProtocolAdmitted()) return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'The selected launch protocol is unavailable');
     if (pinned && !(options.verifiedOwner ?? NO_OWNER)(req)) return reply.code(403).send(createErrorResponse(ApiErrorCode.FORBIDDEN, 'Only the verified owner may pin an expert runtime'));
+    // Consumed here, once: a deferral this office did not issue for this very request is refused, never ignored.
+    const qsDeferred = launchDeferral !== undefined;
+    if (qsDeferred && !(options.deferredLaunches?.consume(launchDeferral) && pinned && newCaseOnly && getCli(mode)?.kind === 'agent'))
+      return reply.code(403).send(createErrorResponse(ApiErrorCode.FORBIDDEN, 'Only the office itself may save a session without launching it'));
     if (incompatibleLegacyThreadBinding(mode)) return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'The selected CLI has an incompatible legacy thread config codec');
     const qsBinding = legacyThreadBinding(mode);
     let openCodeConfig = requestedOpenCodeConfig;
@@ -5185,7 +5205,10 @@ export function registerSessionRoutes(
     try {
       if (!qsProtocolAdmitted()) throw new Error('The original launch protocol changed before start');
       if (!qsClaim.admitDispatch()) throw new Error('The original replacement claim is no longer current; no provider start was admitted');
-      if (getCli(mode)?.capabilities.startMode === 'shell') {
+      // A deferred launch saves the session and starts nothing: the laptop's set-up launches the agent there.
+      if (qsDeferred) {
+        getLifecycleLog().log({ event: 'launch_deferred', sessionId: session.id, name: session.name, mode });
+      } else if (getCli(mode)?.capabilities.startMode === 'shell') {
         await session.startShell();
         getLifecycleLog().log({
           event: 'started',

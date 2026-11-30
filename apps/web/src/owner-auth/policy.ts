@@ -1,3 +1,4 @@
+import { guardedCallback } from '../utils/guarded-callback.js';
 import { dockerWorkerIdentityOf, dockerWorkerIdentityPresented } from '../docker-worker-identity.js';
 import { LIMITED_ROUTES, limitedAsset } from './limited-access.js';
 import { isEmbassyProtocolRoute } from '../embassy-public-routes.js';
@@ -115,15 +116,19 @@ const AGENT_ROUTES = new Set([
   'POST /api/company/employees/:id/vacation', // route checks explicit manageOffice, never title/admin status
   'POST /api/company/employees/:id/restart', // unchanged-recipe only; runtime settings remain owner-only
   'POST /api/company/employees/:id/wake', // route checks the explicit owner-granted recovery capability
+  'GET /api/company/employees/:id/model', // own model, or the explicit owner-granted manageModels capability
+  'PUT /api/company/employees/:id/model', // route checks the explicit owner-granted manageModels capability, never a title
   'POST /api/company/employees/:id/reconnect', // purpose-authenticated native proof and explicit recovery permission
   'POST /api/company/employees/:id/reconnect/status',
   'GET /api/company/employees/:id/docker-policy',
   'GET /api/company/employees/:id/docker-pool/status',
   'POST /api/company/employees/:id/docker-pool/reconcile',
+  'POST /api/company/employees/:id/docker-pool/repair', // re-applies the already approved limits; same recovery permission
   'GET /api/company/employees/:id/docker-stop/status',
   'POST /api/company/employees/:id/docker-stop/reconcile',
   'POST /api/company/employees/:id/docker-continuation',
   'POST /api/company/employees/:id/docker-continuation/observe',
+  'POST /api/company/employees/:id/docker-continuation/repair', // one running laptop's approved limits, in place
   'POST /api/plans/moves/force', // route requires a purpose proof; raw parent headers grant nothing
   'POST /api/plans/moves/:id/status',
   'POST /api/plans/moves/:id/resolve',
@@ -169,6 +174,16 @@ const AGENT_ROUTES = new Set([
   'GET /api/agent/journal/map',
   'GET /api/agent/journal/source',
   'GET /api/agent/journal/receipt/:turnId',
+  // A supervisor escalation: the handlers admit only the agent it was granted to (machine identity) or the owner.
+  'GET /api/company/escalations/:id',
+  'POST /api/company/escalations/:id/input',
+  'POST /api/company/escalations/:id/rebuild',
+  'POST /api/company/escalations/:id/plan-choice',
+  'POST /api/company/escalations/:id/plan-move',
+  'POST /api/company/escalations/:id/close',
+  // The office's own reverie client, which a laptop's client follows; the handlers answer a laptop's agent only.
+  'GET /api/worker-client',
+  'GET /api/worker-client/bundle',
   'GET /api/agent/memory-brief', // the calling agent's own session-start brief; the handler resolves the exact session
   'POST /api/agent/memory-scope', // fixed configured IDs; actual current employee and owner grant checked by handler
   ...BOARD_WRITE_ROUTES,
@@ -475,7 +490,10 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
   deps.service.policy();
 
   // Long-lived owner connections are re-checked every minute (expiry, a CLI epoch bump).
-  const sweep = setInterval(() => deps.service.closeEnded(), 60_000);
+  const sweep = setInterval(
+    guardedCallback('owner session sweep', () => deps.service.closeEnded()),
+    60_000
+  );
   sweep.unref?.();
   app.addHook('onClose', async () => clearInterval(sweep));
 

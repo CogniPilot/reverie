@@ -530,3 +530,20 @@ describe('owner journal recovery after restart', () => {
   });
 
 });
+
+describe('plan move journal that cannot be read', () => {
+  it('reads the journal again on the next call instead of keeping a failed read', async () => {
+    const h = harness([{ ...input, name: 'Casey', oldSession: 'old', fromAccount: 'first', phase: 'checking', at: 1 }]);
+    const actual = h.port.load;
+    h.port.load = vi.fn(async () => {
+      throw new Error('EIO: i/o error, read');
+    });
+    await expect(h.moves.list()).rejects.toThrow('EIO');
+    expect(h.moves.stepsRunning()).toBe(false);
+    h.port.load = actual;
+    expect(await h.moves.list()).toEqual([expect.objectContaining({ id: 'move-one', phase: 'recovery-required' })]);
+    // Read once only, after the failed read: the held move is not taken into memory twice.
+    expect(await h.moves.list()).toHaveLength(1);
+    await expect(h.moves.assertAvailable('casey')).rejects.toThrow();
+  });
+});

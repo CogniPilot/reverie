@@ -22,6 +22,10 @@ this local Linux backend; native website support on another OS is separate.
 `/tmp` is a bind of only the current laptop's private `tmp` directory on scratch.
 The host creates/validates its canonical, owned, mode-0700 ancestors before
 container creation and refuses symlinks, unsafe modes and non-identity paths.
+For a newly hired employee's first laptop the office makes the same directories
+before the laptop's source exists, with the worker image's fixed helper and the
+same rules (`docker-new-employee-storage.ts`); the laptop set-up then checks
+them as it checks every laptop's.
 It never mounts the scratch root or another employee's directory at `/tmp`.
 `TMPDIR`, `TMP` and `TEMP` are `/tmp`, including tools launched through Hands.
 Default build/cache/download locations use `/tmp/reverie/projects/<cwd-hash>/...`

@@ -2,6 +2,7 @@ use super::*;
 use reverie_contracts::route_frames_v2::{Direction, read_frame};
 use std::{io::Write, net::Shutdown, os::unix::net::UnixStream};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+mod accept_errors;
 #[cfg(target_os = "linux")]
 mod listener_release;
 mod receipts;
@@ -378,6 +379,7 @@ async fn qualify_queued_end_abort() {
         accepting: true,
         tls: None,
         epoch: 1,
+        resume: None,
     });
     let (events, _network) = mpsc::channel(4);
     state

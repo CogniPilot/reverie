@@ -14,6 +14,7 @@ export type MuxMetadataReconciliation = Readonly<{
 export type MuxMetadataIncidentSelector = Readonly<{ writerId: string; expectedIncidentId: string }>;
 export type MuxMetadataPublicationStatus = Readonly<
   | { version: 1; writerId: string; kind: 'no-hold-observed' }
+  | { version: 1; writerId: string; kind: 'retrying'; retryInMs: number }
   | { version: 1; writerId: string; kind: 'unconfirmed'; incidentId: string; incidentOrdinal: string }
   | MuxMetadataReconciliation
 >;
@@ -24,6 +25,20 @@ export class MuxMetadataPublicationUnconfirmedError extends Error {
     this.name = 'MuxMetadataPublicationUnconfirmedError';
   }
 }
+
+/** The newest observation is not on disk yet; the real file was never replaced and the writer tries again by itself. */
+export class MuxMetadataPublicationDeferredError extends Error {
+  constructor(cause: unknown) {
+    super('Mux metadata publication failed before it replaced the saved file; it is tried again automatically.', {
+      cause,
+    });
+    this.name = 'MuxMetadataPublicationDeferredError';
+  }
+}
+
+/** First wait before a failed write that never replaced the real file is tried again; doubles up to the maximum. */
+const RETRY_FIRST_MS = 1_000;
+const RETRY_MAX_MS = 60_000;
 
 export class MuxMetadataReconciliationRefusedError extends Error {
   constructor(readonly reason: 'changed' | 'busy') {
@@ -75,6 +90,8 @@ export class MuxSessionMetadataStore {
   #repair?: object;
   #lastRepairFailure?: unknown;
   #repaired?: Readonly<{ original: Incident; snapshot: Snapshot; result: MuxMetadataReconciliation }>;
+  #deferred?: Readonly<{ error: MuxMetadataPublicationDeferredError; timer: ReturnType<typeof setTimeout> }>;
+  #retryDelayMs = 0;
 
   constructor(filePath: string) {
     this.#path = filePath;
@@ -94,6 +111,8 @@ export class MuxSessionMetadataStore {
         incidentId: this.#incident.id,
         incidentOrdinal: this.#incident.ordinal,
       });
+    if (this.#deferred)
+      return Object.freeze({ version: 1, writerId: this.#writerId, kind: 'retrying', retryInMs: this.#retryDelayMs });
     return this.#repaired?.result ?? Object.freeze({ version: 1, writerId: this.#writerId, kind: 'no-hold-observed' });
   }
 
@@ -126,6 +145,7 @@ export class MuxSessionMetadataStore {
       throw this.#incident?.error ?? cause;
     }
     if (this.#incident) throw this.#incident.error;
+    if (this.#deferred) throw this.#deferred.error;
   }
 
   /** Code-only owner boundary. Callers cannot supply file bytes or grant data. */
@@ -219,6 +239,7 @@ export class MuxSessionMetadataStore {
       this.#repaired = Object.freeze({ original, snapshot, result });
       this.#pending = undefined;
       this.#incident = undefined;
+      this.#clearDeferred();
       // All original I/O is settled before observers run. A reentrant ordinary
       // observation owns a new queue operation, never this finished repair.
       if (this.#repair === token) this.#repair = undefined;
@@ -242,7 +263,7 @@ export class MuxSessionMetadataStore {
   }
 
   #start(): void {
-    if (this.#running || !this.#pending || this.#incident || this.#repair) return;
+    if (this.#running || !this.#pending || this.#incident || this.#repair || this.#deferred) return;
     const original = this.#drain();
     this.#running = original;
     this.#completion = original;
@@ -260,20 +281,61 @@ export class MuxSessionMetadataStore {
   }
 
   async #drain(): Promise<void> {
-    while (this.#pending && !this.#incident) {
+    while (this.#pending && !this.#incident && !this.#deferred) {
       const original = this.#pending;
       this.#pending = undefined;
       this.#active = original;
       try {
         await this.#publish(original);
         this.#lastConfirmed = original;
+        this.#recovered();
       } catch (cause) {
-        throw this.#hold(cause);
+        if (!(cause instanceof CheckedMetadataWriteError) || cause.renameIssued) throw this.#hold(cause);
+        this.#defer(original, cause);
       } finally {
         this.#active = undefined;
       }
     }
     if (this.#incident) throw this.#incident.error;
+  }
+
+  /**
+   * The temporary file never replaced the real one, so the saved file still holds the last confirmed
+   * snapshot and a fresh attempt cannot repeat an unknown effect. Keep the newest observation and try
+   * again after a backoff (for example once a full disk has space again).
+   */
+  #defer(original: Snapshot, cause: CheckedMetadataWriteError): void {
+    this.#pending ??= original;
+    const first = this.#retryDelayMs === 0;
+    this.#retryDelayMs = Math.min(RETRY_MAX_MS, first ? RETRY_FIRST_MS : this.#retryDelayMs * 2);
+    const timer = setTimeout(() => {
+      if (this.#deferred?.timer !== timer) return;
+      this.#deferred = undefined;
+      this.#start();
+    }, this.#retryDelayMs);
+    timer.unref?.();
+    this.#deferred = Object.freeze({
+      error: new MuxMetadataPublicationDeferredError(Object.freeze({ error: cause })),
+      timer,
+    });
+    if (first) {
+      this.#diagnostic('[TmuxManager] MUX_METADATA_PUBLICATION_DEFERRED: saved file unchanged; retrying with backoff');
+      this.#notify(this.getStatus());
+    }
+  }
+
+  /** First success after deferred attempts: normal writing resumes and observers learn it. */
+  #recovered(): void {
+    if (this.#retryDelayMs === 0) return;
+    this.#retryDelayMs = 0;
+    this.#diagnostic('[TmuxManager] MUX_METADATA_PUBLICATION_RESUMED: metadata saved after retry');
+    if (!this.#incident) this.#notify(this.getStatus());
+  }
+
+  #clearDeferred(): void {
+    if (this.#deferred) clearTimeout(this.#deferred.timer);
+    this.#deferred = undefined;
+    this.#retryDelayMs = 0;
   }
 
   async #publish(snapshot: Snapshot, validate: () => void = () => {}): Promise<void> {

@@ -6,7 +6,7 @@
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { existsSync, unlinkSync, mkdirSync, rmSync, readFileSync } from 'node:fs';
+import { existsSync, unlinkSync, mkdirSync, rmSync, readFileSync, chmodSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -543,6 +543,65 @@ describe('StateStore', () => {
       expect(store2.getSession('session-1')).toBeDefined();
       expect(store2.getTask('task-1')).toBeDefined();
       expect(store2.getRalphState('session-1')).toBeDefined();
+    });
+  });
+
+  describe('save breaker reopens by itself', () => {
+    const silence = () => {
+      vi.spyOn(console, 'error').mockImplementation(() => {});
+      vi.spyOn(console, 'warn').mockImplementation(() => {});
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+    };
+    const failSaves = async (store: StateStore, count: number) => {
+      for (let i = 0; i < count; i++) {
+        store.setSession(`full-${i}`, createMockSessionState(`full-${i}`));
+        await store.saveNowAsync();
+      }
+    };
+
+    it('writes the unsaved state once space returns, with no further save requested', async () => {
+      silence();
+      const store = new StateStore(testFilePath);
+      store.setSession('before', createMockSessionState('before'));
+      await store.saveNowAsync();
+      chmodSync(testDir, 0o500);
+      try {
+        await failSaves(store, 5);
+      } finally {
+        chmodSync(testDir, 0o700);
+      }
+      expect(Object.keys(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions)).toEqual(['before']);
+      await vi.advanceTimersByTimeAsync(61_000);
+      // Only the breaker's own timer writes here: wait for its write, do not request one.
+      await (store as unknown as { _saveInFlight: Promise<unknown> | null })._saveInFlight;
+      const sessions = Object.keys(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions);
+      expect(sessions).toEqual(expect.arrayContaining(['before', 'full-0', 'full-4']));
+      store.setSession('after', createMockSessionState('after'));
+      await store.saveNowAsync();
+      expect(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions.after).toBeDefined();
+      vi.restoreAllMocks();
+    });
+
+    it('lets an acknowledged write through an open breaker and closes it on success', async () => {
+      silence();
+      const store = new StateStore(testFilePath);
+      await store.saveNowAsync();
+      chmodSync(testDir, 0o500);
+      try {
+        await failSaves(store, 3);
+      } finally {
+        chmodSync(testDir, 0o700);
+      }
+      await store.commitCronWatch(() => {
+        store.getState().cronJobs = {};
+      });
+      const saved = JSON.parse(readFileSync(testFilePath, 'utf8'));
+      expect(saved.cronJobs).toEqual({});
+      expect(saved.sessions['full-2']).toBeDefined();
+      store.setSession('next', createMockSessionState('next'));
+      await store.saveNowAsync();
+      expect(JSON.parse(readFileSync(testFilePath, 'utf8')).sessions.next).toBeDefined();
+      vi.restoreAllMocks();
     });
   });
 

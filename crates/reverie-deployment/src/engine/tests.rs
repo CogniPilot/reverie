@@ -285,3 +285,16 @@ fn request_backpressure_timeout_never_resumes_body_on_next_call() {
         server.join().unwrap();
     });
 }
+#[test]
+fn a_log_stream_keeps_standard_output_only_and_survives_a_cut_frame() {
+    let mut stream = Vec::new();
+    for (kind, text) in [(1_u8, "{\"ok\":"), (2, "warning\n"), (1, "true}\n")] {
+        stream.extend_from_slice(&[kind, 0, 0, 0]);
+        stream.extend_from_slice(&u32::try_from(text.len()).unwrap().to_be_bytes());
+        stream.extend_from_slice(text.as_bytes());
+    }
+    assert_eq!(standard_output(&stream), "{\"ok\":true}\n");
+    stream.extend_from_slice(&[1, 0, 0, 0, 0, 0, 0, 99, b'x']);
+    assert_eq!(standard_output(&stream), "{\"ok\":true}\nx");
+    assert_eq!(standard_output(&[1, 0, 0]), "");
+}

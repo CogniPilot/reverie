@@ -1524,6 +1524,7 @@ dependencies = [
  "nix",
  "reverie-core",
  "reverie-local-model",
+ "rusqlite",
  "serde",
  "serde_json",
  "tokio",

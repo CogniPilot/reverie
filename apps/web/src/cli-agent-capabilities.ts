@@ -89,7 +89,7 @@ export async function agentCapabilities(deps: AgentDeps, references = githubCred
   const cliCompatibility = {
     missing,
     note: missing.length
-      ? 'This CLI is older than the server: it lacks the commands listed. Ask the operator to refresh the seat CLI; meanwhile /bin/reverie or the handbook API may have them.'
+      ? "This CLI is older than the server: it lacks the commands listed. In a laptop, reverie runs the office's own client whenever the office can hand it over, and the office rebuilds a laptop whose client cannot follow it between turns; meanwhile reverie agent api <METHOD> <route> calls the route a missing command would."
       : 'This CLI has every command the server CLI has (or the server predates this check).',
   };
   const report = {
@@ -122,6 +122,7 @@ export async function agentCapabilities(deps: AgentDeps, references = githubCred
       officeEnter: 'reverie agent office "<employee-id>" --in --json',
       officeLeave: 'reverie agent office "<employee-id>" --out --json',
       restartEmployee: 'reverie agent restart-employee "<employee-id>" --json',
+      employeeModel: 'reverie agent model "<employee-id>" ["<model-id>"] --json',
       wakeEmployee: 'reverie agent wake-employee "<employee-id>" --json',
       reconnectViewer: 'reverie agent reconnect-viewer "<employee-id>" --json',
       viewerStatus: 'reverie agent viewer-status "<employee-id>" --json',
@@ -144,7 +145,7 @@ export async function agentCapabilities(deps: AgentDeps, references = githubCred
   else {
     deps.io.out(`${capabilities.identity.name} · current session ${capabilities.identity.sessionId}`);
     if (missing.length)
-      deps.io.out(`! This CLI is older than the server and lacks ${missing.length} command${missing.length === 1 ? '' : 's'}: ${missing.slice(0, 12).join(', ')}${missing.length > 12 ? ', ...' : ''}. Ask the operator to refresh the seat CLI.`);
+      deps.io.out(`! This CLI is older than the server and lacks ${missing.length} command${missing.length === 1 ? '' : 's'}: ${missing.slice(0, 12).join(', ')}${missing.length > 12 ? ', ...' : ''}. reverie agent api <METHOD> <route> calls the route a missing command would.`);
     deps.io.out(
       `Board decision cards: ${capabilities.board.createDecision ? 'allowed' : 'denied'}; clear: ${capabilities.board.clearDecision ? 'allowed' : 'denied'} — ${capabilities.board.reason}`
     );
@@ -161,6 +162,7 @@ export async function agentCapabilities(deps: AgentDeps, references = githubCred
     deps.io.out(`Plan preconditions: ${capabilities.company.planPreconditions}`);
     deps.io.out(`Canonical team Goal management: ${capabilities.company.manageGoals === true ? 'allowed' : capabilities.company.manageGoals === false ? 'denied' : 'unknown (server does not report this grant)'}`);
     deps.io.out(`Goal preconditions: ${capabilities.company.goalPreconditions ?? 'Requires the separately authenticated canonical Goal broker and current grants; not provider-native /goal or PAUSED control.'}`);
+    deps.io.out(`Set employee models: ${capabilities.company.manageModels === true ? 'allowed' : capabilities.company.manageModels === false ? 'denied' : 'unknown (server does not report this grant)'}; read or set with ${report.commands.employeeModel}`);
     deps.io.out(
       `Website restart: host grant must be checked. Redeploy: host operator required; restart does not install new code.`
     );

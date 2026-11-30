@@ -23,7 +23,7 @@ import { EmployeeRecoveryService, registerEmployeeRecoveryRoutes, isEmployeeReco
 import { agentPlanJournalRecovery } from '../agent-plan-journal-recovery.js';
 import { laptopAgentStop, laptopPower, registerLaptopPowerRoutes } from './routes/laptop-power-routes.js';
 import { registerCommandFailureRoutes } from './routes/command-failure-routes.js';
-import { employeeRestContext, employeeBriefContext, employeeMemoryContext, type EmployeeMemoryRecall, type CompanyEmployee } from '../company-types.js';
+import { employeeRestContext, employeeBriefContext, employeeMemoryContext, type EmployeeMemoryRecall, type CompanyEmployee, modelLimitFallback } from '../company-types.js';
 import { expertRuntimeRecipe } from '../expert-runtime-recipe.js';
 import { AvatarStore } from '../agent-avatars.js';
 import { CompanyStore } from '../company-store.js';
@@ -45,9 +45,25 @@ import { createServiceAuthorization } from '../service-authorization.js';
 import { MemoryScopePublisher } from '../memory-scope-publisher.js';
 import { registerMemoryScopeRoutes } from './routes/memory-scope-routes.js';
 import { DurableCompanyResearchBackend } from '../company-research-backend.js';
+import { StoreHold, guardHeldRoutes, heldFeatures, heldStores, type HeldStoreStatus } from '../held-store.js';
 import { companySessionRuntime } from '../company-session-runtime.js';
 import { registerCompanyRoutes } from './routes/company-routes.js';
 import {EmployeeGpuClient, registerEmployeeGpuRoutes} from '../employee-gpu-access.js';
+import { EmployeeDiskBudgetService, caseFolderMeasurer } from '../employee-disk-budget-service.js';
+import { registerEmployeeDiskBudgetRoutes } from './routes/employee-disk-budget-routes.js';
+import { EmployeeModelService } from '../employee-model-service.js';
+import { EmployeeModelStore } from '../employee-model-store.js';
+import { AssignmentGoalService } from '../assignment-goal-service.js';
+import { AssignmentGoalStore } from '../assignment-goal-store.js';
+import { modelEmployee, registerEmployeeModelRoutes } from './routes/employee-model-routes.js';
+import { type SleepingEndpoint } from './routes/custom-model-routes.js';
+import { servedByOfficeModel } from '../docker-employee-local-model.js';
+import { LOCAL_MODEL_TICK_MS, type LocalModelOnDemand } from '../local-model-on-demand.js';
+import { officeLocalModel } from '../local-model-office.js';
+import { officeModelContainer } from '../docker-office-model-container.js';
+import { modelContainerDown } from '../office-model-container.js';
+import { PackagedDockerEngineCommand } from '../docker-engine-command.js';
+import { getCasesDir } from '../config/cases-dir.js';
 import { EmbassyGuestClient } from '../embassy-guest-client.js';
 import { registerEmbassyGuestRoutes } from './routes/embassy-guest-routes.js';
 import { registerEmbassyPairingRoutes } from './routes/embassy-pairing-routes.js';
@@ -89,7 +105,7 @@ import { WorkspaceIconStore } from '../workspace-icons.js';
  * @module web/server
  */
 
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import Fastify, { FastifyInstance, type FastifyRequest } from 'fastify';
 import fastifyCompress from '@fastify/compress';
 import fastifyCookie from '@fastify/cookie';
@@ -109,6 +125,18 @@ import { execSync } from 'node:child_process';
 import { hostname as getHostname, uptime as osUptime, homedir } from 'node:os';
 import { deliverRecoveryPrompt } from '../company-recovery-prompt.js';
 import { CompanyWake } from '../company-wake.js';
+import { EmployeeSupervisor } from '../employee-supervisor.js';
+import { officeSupervisorPorts } from '../employee-supervisor-office.js';
+import { OfficeSelfRestart, OfficeSelfRestartRecord, operationHoldsRestart, ownCdiDevices, ownRestartPolicy, planMoveHoldsRestart } from '../office-self-restart.js';
+import { startOfficeRecoveryLoops } from '../office-recovery-loops.js';
+import { EmployeeSupervisorStore } from '../employee-supervisor-store.js';
+import { SupervisorEscalations } from '../supervisor-escalation.js';
+import { officeEscalationPorts } from '../supervisor-escalation-office.js';
+import { SupervisorEscalationStore } from '../supervisor-escalation-store.js';
+import { registerSupervisorEscalationRoutes } from './routes/supervisor-escalation-routes.js';
+import { OfficeSignInCopy } from '../plan-signin-office-copy.js';
+import { PlanSignInReconciler, describePlanSignInNotice, type SignInHolderPort } from '../plan-signin-reconciler.js';
+import { ownerStopPending } from '../owner-stop-journal.js';
 import { HostResumeHandler, HostWorkerResumeStream } from '../host-worker-resume.js';
 import { spendRebootRestore, autoRestorePinnedIfEnabled } from './routes/reboot-restore-routes.js';
 import { planMoveHarness } from '../plan-move-launch.js';
@@ -127,8 +155,8 @@ import { normalizeBasePath, stripBasePath, joinBasePath } from '../config/base-p
 import { GLYPH, palette } from '../cli-style.js';
 import { getHookSecret } from '../config/hook-secret.js';
 import { EventEmitter } from 'node:events';
-import { Session, isExternalCliMode, type BackgroundTask } from '../session.js';
-import type { ClaudeMode, SessionAttachmentHistoryItem, SessionState, WorkflowRunInfo } from '../types.js';
+import { Session, cliTakesSessionModel, isExternalCliMode, type BackgroundTask } from '../session.js';
+import type { ClaudeMode, SessionAttachmentHistoryItem, SessionMode, SessionState, WorkflowRunInfo } from '../types.js';
 import { RespawnController, RespawnConfig } from '../respawn-controller.js';
 import type { TerminalMultiplexer } from '../mux-interface.js';
 import { createMultiplexer } from '../mux-factory.js';
@@ -160,6 +188,7 @@ import { getCli, enabledClis, listClis } from '../config/cli-registry/registry.j
 import { isCliEntryInstalled, probeStockCliAvailability } from '../utils/cli-installed-probes.js';
 import { readCustomModelHosts } from '../custom-model-hosts.js';
 import { applyCustomModelInjection, customModelConfigDir, removeConfigDir } from '../custom-model-injection-apply.js';
+import { absentLaptopViewRefusal } from '../absent-laptop-view.js';
 import type { CustomModelBookkeeping } from '../types/session.js';
 import { registerGeneratedArtifactAttachment } from '../generated-artifact-attachments.js';
 import {
@@ -175,11 +204,13 @@ import { RunSummaryTracker } from '../run-summary.js';
 import { PlanOrchestrator } from '../plan-orchestrator.js';
 import { OrchestratorLoop } from '../orchestrator-loop.js';
 import { getLifecycleLog } from '../session-lifecycle-log.js';
+import { versionBackupFailure, versionBackupWarning } from '../version-backup.js';
 import { applyWorkspaceHooks, pruneAgentSessionPreambles, removeAgentSessionPreamble } from '../hooks-config.js';
 import { PushSubscriptionStore } from '../push-store.js';
 import webpush from 'web-push';
 import { sendChatPush } from '../chat-push.js';
 import { SseStreamManager } from './sse-stream-manager.js';
+import { ClientChurnMeter, churnPeer, countAbandonedRequests } from './client-churn.js';
 import { deriveTabLayoutSseHint } from './tab-layout-sse.js';
 import { deriveWebviewSseHint } from './webview-sse.js';
 import {
@@ -281,7 +312,9 @@ import { registerEmployeeContextRoutes } from './routes/employee-context-routes.
 import { registerEmployeeJournalRoutes } from './routes/employee-journal-routes.js';
 import { EmployeeJournalStore } from '../employee-journal.js';
 import { registerCompanyHireRoutes } from './routes/company-hire-routes.js';
+import { DeferredLaunches } from '../deferred-launch.js';
 import { registerSessionRuntimeRoutes, resumeOwnerStops } from './routes/session-runtime-routes.js';
+import { registerProviderHoldRoutes } from './routes/provider-hold-routes.js';
 import { ServerHealthMetadataProvider } from '../session-health-provider.js';
 import { registerHealthMetadataProviderRoutes } from './routes/session-health-provider-routes.js';
 import { registerOwnerRoutes } from '../owner-auth/routes.js';
@@ -339,7 +372,7 @@ import {
 import { isLostWebviewFrameNavigation } from './webview-proxy.js';
 import { AuthorQuotaFile } from '../cron/author-quota.js';
 import { CronService } from '../cron/cron-service.js';
-import { ChatroomService } from '../chatroom-service.js';
+import { ChatroomService, type ChatroomServiceDeps } from '../chatroom-service.js';
 import { ChatBackupScheduler } from '../chat-backup.js';
 import { sendOwnerAlert } from '../owner-alert.js';
 import { DecisionAlerts, waitingForOwner } from '../decision-alert.js';
@@ -359,12 +392,20 @@ import { registerPlanMoveRoutes } from './routes/plan-move-routes.js';
 import { authenticatedPlanMover } from './plan-move-auth.js';
 import { PlanMoves, PlanMoveError } from '../plan-move.js';
 import { PlanMoveStore } from '../plan-move-store.js';
+import { PlanMoveHandoffStore } from '../plan-move-handoff-store.js';
+import { PlanMoveOwedHandoffs } from '../plan-move-owed-handoff.js';
 import { dockerPlanSourceRetirementSubject, dockerPlanSourceViewRetired, requireDockerPlanSourceRetirement } from '../docker-plan-source-retirement.js';
 import {
   captureDockerPlanMoveRequester,
   captureDockerPlanMoveOriginalRequester,
+  captureDockerPlanMoveSupervisorRequester,
+  captureDockerPlanMoveFallbackRequester,
   requireDockerPlanMoveRequesterSource,
 } from '../docker-plan-move-requester.js';
+import { PlanFallback } from '../plan-fallback.js';
+import { PlanFallbackStore } from '../plan-fallback-store.js';
+import { officePlanFallbackPorts, planFallbackGranted } from '../plan-fallback-office.js';
+import { registerPlanFallbackRoutes } from './routes/plan-fallback-routes.js';
 import { PlanMoveRequests } from '../plan-request.js';
 import { PlanRequestStore } from '../plan-request-store.js';
 import { PlanRequestCapabilities } from '../plan-request-capability.js';
@@ -413,6 +454,8 @@ const CUSTOM_MODEL_REDISCOVER_INTERVAL_MS = 5 * 60_000;
 // minutes. Cheap either way — one /running GET per distinct endpoint with at least
 // one live custom-model session, not per session.
 const CUSTOM_MODEL_SWAP_CHECK_INTERVAL_MS = 20_000;
+/** How often a session whose input a launch denial still holds has its terminal re-read. */
+const PROVIDER_HOLD_RECHECK_MS = 15_000;
 
 function escapeHtmlText(value: string): string {
   return value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
@@ -513,12 +556,37 @@ export class WebServer extends EventEmitter {
   private embassyGuestClient!: EmbassyGuestClient;
   private embassyHost!: EmbassyHost;
   private embassyPairing!: EmbassyPairing;
+  /** Optional stores whose file could not be loaded hold only their feature and are loaded again on a timer. */
+  private readonly storeHolds: StoreHold[] = [];
+  private embassyPairingHold?: StoreHold;
+  /** The embassy polls run (never in test mode); a store loaded again later starts its own. */
+  private embassyLoopsStarted = false;
   private inputWatch?: ReturnType<typeof createInputWatch>;
   private chatBackup: ChatBackupScheduler | undefined;
   private companyService!: CompanyService;
   private companyWake!: CompanyWake;
   private hostResumeStream?: HostWorkerResumeStream;
   private companyWakeReady = false;
+  /** Present only under the boxed laptop runtime. */
+  private employeeSupervisor?: EmployeeSupervisor;
+  /** The supervisor's last rung: another agent asked to fix what its fixed rules did not. */
+  private supervisorEscalations?: SupervisorEscalations;
+  /** Each employee's goal set from their open Board assignments, and the rules-room reminder. */
+  private assignmentGoals?: AssignmentGoalService;
+  /** The office model server loaded on demand (local-model-on-demand.ts), when this office manages one. */
+  private localModel?: LocalModelOnDemand;
+  /** The model container that holds the GPU, where the office container requests none (office-model-container.ts). */
+  private readonly modelContainer = officeModelContainer(new PackagedDockerEngineCommand(), {
+    log: (line) => console.log(line),
+    audit: (entry) => void appendAdminAudit(entry),
+  });
+  /** The office model is unloaded: the periodic endpoint sweeps must not load it for nothing. */
+  private readonly modelAsleep: SleepingEndpoint = (host) =>
+    this.localModel?.quiet() === true && servedByOfficeModel(host);
+  private officeSelfRestart?: OfficeSelfRestart;
+  private planSignIn?: PlanSignInReconciler;
+  /** Present only under the boxed laptop runtime. */
+  private planFallback?: PlanFallback;
   private workerViewerReconnect?: WorkerViewerReconnect;
   private workerProviderHealth?: Pick<WorkerProviderHealth, 'read' | 'refresh' | 'close'>;
   /** The console Board, once created; the chat digest reads it for an agent's own cards. */
@@ -540,6 +608,8 @@ export class WebServer extends EventEmitter {
    */
   private remoteWake: RemoteWakeRegistry | null = null;
   private sse: SseStreamManager;
+  /** Stream reopens and abandoned requests per client over the last ten minutes, for the owner (client-churn.ts). */
+  private readonly clientChurn = new ClientChurnMeter();
   private store = getStore();
   private statePublicationUnsubscribe?: () => void;
   private muxMetadataUnsubscribe?: () => void;
@@ -1054,6 +1124,7 @@ export class WebServer extends EventEmitter {
       persistSessionStateNow: this._persistSessionStateNow.bind(this),
       reapplyPersistedSessionState: this.reapplyPersistedSessionState.bind(this),
       discardPartiallyBuiltSession: this.discardPartiallyBuiltSession.bind(this),
+      discardAbsentLaptopView: this.discardAbsentLaptopView.bind(this),
       retireDockerPlanSource: this.retireDockerPlanSource.bind(this),
       getSessionStateWithRespawn: this.getSessionStateWithRespawn.bind(this),
       // EventPort
@@ -1166,6 +1237,9 @@ export class WebServer extends EventEmitter {
 
     installResponseEnvelope(this.app, this.basePath);
 
+    // Requests a client left before their answer was written (client-churn.ts), for the owner's stats.
+    countAbandonedRequests(this.app, this.clientChurn);
+
     // Anti-DNS-rebinding Host allowlist + cross-site (CSRF) Origin guard. Registered
     // before auth so forged cross-site / rebound requests are rejected up front, even
     // on the default no-password install. See docs/reports/security-review-2026-06-09.md.
@@ -1175,7 +1249,9 @@ export class WebServer extends EventEmitter {
     const ownerAuth = new OfficeAuthService({
       store: new OwnerAuthStore(dataPath('owner-auth.json')),
       auditFile: dataPath('owner-auth-audit.jsonl'),
-    }, () => ({ name: this.companyService?.view().settings.ownerName, avatar: this.companyService?.view().settings.ownerAvatar }));
+    }, () => ({ name: this.companyService?.settings().ownerName, avatar: this.companyService?.settings().ownerAvatar }));
+    // While office-people.json cannot be read only the owner signs in, sign-in stays enforced, and it is read again.
+    void this.holdStore(new StoreHold('office-people.json', "sign-in of the office's other people", () => ownerAuth.reloadPeople()));
     // A machine credential is verified before the human transport layer. An
     // unavailable/mixed boxed backend refuses startup rather than falling back.
     const dockerRuntime = openDockerEmployeeRuntime(dataPath('docker-runtime'));
@@ -1212,7 +1288,7 @@ export class WebServer extends EventEmitter {
         predecessor: runtimeLineage(
           process.env.REVERIE_RUNTIME_STATE || join(dirname(getDataDir()), 'controller-state.json')
         ),
-        employeeOf: (sessionId) => this.companyService?.view().employees.find((e) => e.sessionId === sessionId)?.id,
+        employeeOf: (sessionId) => this.companyService?.employeeRefs().find((e) => e.sessionId === sessionId)?.id,
         keepers: () => ownerAuth.keepers(),
         admins: () => ownerAuth.admins(),
       }),
@@ -1227,12 +1303,16 @@ export class WebServer extends EventEmitter {
       service: ownerAuth,
       ctx: { sessions: this.sessions } as unknown as OwnerPolicySessions,
     });
+    // Who is told why a store is held (its file, the error and the retry times): the owner, or an admin in multi-user
+    // mode. Everyone else, a guest or a pairing peer included, learns only which feature is held.
+    const heldDetail = (req: FastifyRequest) =>
+      verifiedOwner(req) || (isMultiUserMode() && req.authUser?.role === 'admin');
 
     // WebSocket support (terminal I/O — low-latency bidirectional channel)
     await this.app.register(fastifyWebsocket);
     const ownerTerminal = createOwnerTerminalRuntime(verifiedOwner, ownerAuth);
     registerOwnerTerminalRoutes(this.app, verifiedOwner, (request, employeeId) =>
-      this.companyService?.view(ownerFor(request)).employees.some(employee => employee.id === employeeId) === true,
+      this.companyService?.employeeRefs(ownerFor(request)).some(employee => employee.id === employeeId) === true,
     ownerAuth, ownerTerminal);
 
     // Multipart parsing (used by paste-image). Replaces a hand-rolled
@@ -1411,6 +1491,7 @@ export class WebServer extends EventEmitter {
       // 127.0.0.1; detect tunnel traffic via Cf-Connecting-Ip header instead.
       const isRemote = !!req.headers['cf-connecting-ip'];
       this.sse.addBoundClient(reply, sessionFilter, isRemote, clientId, subscriptionBinding(req), query.streamNonce, readAdmission);
+      this.clientChurn.streamOpened(clientId ?? `peer:${churnPeer(req)}`, churnPeer(req));
 
       // Send initial state
       // Use light state for SSE init to avoid sending 2MB+ terminal buffers
@@ -1565,7 +1646,7 @@ export class WebServer extends EventEmitter {
           .filter((row) => row.profileId === profileId)
           .flatMap((row) => row.sessions.map((s) => s.name));
         // A sleeping employee retains its configured plan, even without a live process.
-        const assigned = (this.companyService?.view().employees ?? [])
+        const assigned = (this.companyService?.employeeRefs() ?? [])
           .filter((employee) => this.store.getSession(employee.sessionId)?.subscriptionProfile?.id === profileId)
           .map((employee) => employee.name);
         return [...new Set([...running, ...assigned])];
@@ -1576,7 +1657,9 @@ export class WebServer extends EventEmitter {
         ['plan-usage', 'routines'].some((name) => serviceVerifier({ service: ownerAuth, ctx }, name)(req)),
       this.rustRouteChannel(SUBSCRIPTION_PROFILES)
     );
-    registerSystemRoutes(this.app, ctx, verifiedOwner, this.rustRouteChannel(SETTINGS));
+    registerSystemRoutes(this.app, ctx, verifiedOwner, this.rustRouteChannel(SETTINGS), () => this.clientChurn.snapshot(), () =>
+      modelContainerDown(this.modelContainer?.view())
+    );
     registerLaptopPowerRoutes(this.app, {
       verifiedOwner,
       stopIntent: async () => {
@@ -1605,7 +1688,16 @@ export class WebServer extends EventEmitter {
     registerTabLayoutRoutes(this.app, ctx);
     registerMcpSyncRoutes(this.app);
     registerDoctorRoutes(this.app);
-    registerCustomModelRoutes(this.app);
+    this.localModel = officeLocalModel(
+      {
+        employees: () => this.companyService?.registeredEmployees() ?? [],
+        sessions: () => this.sessions.values(),
+        saved: (id) => this.store.getSession(id),
+      },
+      process.env,
+      this.modelContainer
+    );
+    registerCustomModelRoutes(this.app, { localModel: () => this.localModel });
     registerCliRegistryRoutes(this.app, verifiedOwner);
 
     // Cron: build the service from the same context, recompute
@@ -1623,6 +1715,8 @@ export class WebServer extends EventEmitter {
     const chatroomFiles = new ChatFileStore(getDataDir());
     await chatroomFiles.initializeShared();
     let boardIssuesCache: { rev: number; issues: Issue[] } | undefined;
+    // The projected cards per owner, rebuilt only when the Board or an employee name changes: a room view asks once per member.
+    const boardViewCache = new Map<string, { rev: number; names: string; cards: ReturnType<NonNullable<ChatroomServiceDeps['boardIssues']>> }>();
     // The employee journal: opened on first use, in its own file beside the chat database. Briefs read its highlights.
     let employeeJournal: EmployeeJournalStore | undefined;
     this.app.addHook('onClose', async () => employeeJournal?.close());
@@ -1642,7 +1736,7 @@ export class WebServer extends EventEmitter {
       restContextOf: (sessionId) => {
         const employee = this.companyService?.registeredEmployees().find((e) => e.sessionId === sessionId);
         return employee
-          ? employeeBriefContext(employee, this.companyService.view(employee.owner).settings.coreBeliefs, journalHighlights(employee)) + `\nHuman-facing chat, deadline and reset times use ${displayTimeZone(this.companyService.view(employee.owner).settings.timeZone)}. Include the zone abbreviation; machine timestamps keep explicit offsets.`
+          ? employeeBriefContext(employee, this.companyService.settings(employee.owner).coreBeliefs, journalHighlights(employee)) + `\nHuman-facing chat, deadline and reset times use ${displayTimeZone(this.companyService.settings(employee.owner).timeZone)}. Include the zone abbreviation; machine timestamps keep explicit offsets.`
           : undefined;
       },
       // Rooms and messages live in SQLite; chatrooms.json is imported once, when chat.db does not exist yet.
@@ -1650,6 +1744,7 @@ export class WebServer extends EventEmitter {
       deferDeliveryRecovery: true,
       files: chatroomFiles,
       getSession: (id) => this.sessions.get(id),
+      restoring: (id) => this.dockerEmployeeRuntime?.viewRestoringSession(id) === true,
       providerHealth: (id, owner) => {
         const employee = this.companyService?.employeeForSession(id, owner);
         return employee ? this.workerProviderHealth?.read(employee, { owner }) : undefined;
@@ -1657,20 +1752,25 @@ export class WebServer extends EventEmitter {
       workerViewers: !!process.env.REVERIE_WORKER_SOCKET,
       broadcast: (event, data) => this.broadcast(event, data),
       // An agent's `@Owner` counts as a mention of the owner: the name is the one set in the company settings.
-      ownerNames: (owner) => [this.companyService?.view(owner).settings.ownerName ?? ''],
+      ownerNames: (owner) => [this.companyService?.settings(owner).ownerName ?? ''],
       // Dropped messages are archived in ISO-week files, weeks in the company zone.
-      timeZone: (owner) => this.companyService?.view(owner).settings.timeZone,
+      timeZone: (owner) => this.companyService?.settings(owner).timeZone,
       // An agent's digest lists its own Board cards and the cards they name, and room views show each member's 'doing'
       // cards (the Board store is created below, after chat).
       boardIssues: (owner) => {
-        const names = new Map((this.companyService?.view(owner).employees ?? []).map((e) => [e.id, e.name]));
+        const names = new Map((this.companyService?.employeeRefs(owner) ?? []).map((e) => [e.id, e.name]));
         // One copy of the Board per revision, not one per room view.
         const store = this.boardStore;
         if (store && boardIssuesCache?.rev !== store.rev) boardIssuesCache = { rev: store.rev, issues: store.snapshot().issues };
-        return (boardIssuesCache?.issues ?? []).map((issue) => ({
+        const key = owner ?? '', rev = boardIssuesCache?.rev ?? -1, signature = JSON.stringify([...names]);
+        const cached = boardViewCache.get(key);
+        if (cached && cached.rev === rev && cached.names === signature) return cached.cards;
+        const cards = Object.freeze((boardIssuesCache?.issues ?? []).map((issue) => Object.freeze({
           id: issue.id, title: issue.title, status: issue.status, owner: issue.owner, reason: issue.reason,
           ownerName: issue.owner ? names.get(issue.owner) : undefined, updatedAt: issue.updatedAt, end: issue.end,
-        }));
+        })));
+        boardViewCache.set(key, { rev, names: signature, cards });
+        return cards;
       },
       // Chat refused to start or went read-only: a push to the owner's devices (5 s cap: a refusal exits next).
       alert: (text) => sendOwnerAlert(this.pushStore, text, { multiUser: isMultiUserMode(), timeoutMs: 5000 }),
@@ -1691,11 +1791,13 @@ export class WebServer extends EventEmitter {
       void sendChatPush(this.pushStore, room, message, isMultiUserMode()).catch(() => undefined);
     });
     // Nightly chat.db backup at 03:30 company time (one catch-up at start when the newest is over a day
-    // old); every copy is kept. The result goes to #reverie; a failure is delivered to its members.
+    // old), with retention of the copies made since it was first seen. The result goes to #reverie; a failure is
+    // delivered to its members.
     this.chatBackup = new ChatBackupScheduler({
       database: dataPath('chat.db'),
       dir: dataPath('chat-backups'),
-      timeZone: () => this.companyService?.view(undefined).settings.timeZone,
+      pruneOlder: () => this.companyService?.settings(undefined).chatBackupPruneOlder === true,
+      timeZone: () => this.companyService?.settings(undefined).timeZone,
       notify: (text, failed) => {
         if (failed)
           void sendOwnerAlert(this.pushStore, 'Nightly chat backup failed. Details in #reverie and the console log.', {
@@ -1737,7 +1839,7 @@ export class WebServer extends EventEmitter {
         join(homedir(), 'scratch', 'reverie', 'research', resolveTmuxSocketName()),
       runtime: companySessionRuntime(ctx),
     });
-    await research.init();
+    await this.holdStore(new StoreHold('company-research.json', 'company research', () => research.init()));
     // ONE service config load: its purpose registry goes to the canonical issuance facade AND to service authentication.
     const serviceConfig =
       this.serviceAuthConfig === undefined ? undefined : loadServiceAuthConfig(this.serviceAuthConfig);
@@ -1780,6 +1882,13 @@ export class WebServer extends EventEmitter {
       },
       chatrooms: this.chatroomService,
       research,
+      // An open office supervisor escalation grants its one agent these permissions for its one employee only.
+      escalationGrant: (actor, target, permission) =>
+        this.supervisorEscalations?.permits(actor, target, permission) === true,
+      escalationScope: (actor) => this.supervisorEscalations?.grantScope(actor),
+      escalationActed: (actor, target, permission) => this.supervisorEscalations?.noteAction(actor, target, permission),
+      escalationPlanMove: (actor, target, toAccount) =>
+        this.supervisorEscalations?.permitsPlanMove(actor, target, toAccount) === true,
       bindIdentity: (employee) => {
         const session = this.sessions.get(employee.sessionId);
         if (!session || session.owner !== employee.owner) return;
@@ -1855,7 +1964,13 @@ export class WebServer extends EventEmitter {
     this.companyWake = new CompanyWake({
       company: () => companyStore.snapshot(),
       saved: (id) => this.store.getSession(id) ?? undefined,
-      ...(dockerRuntime ? { dockerWake: (employee: CompanyEmployee, allowed: () => boolean) => dockerRuntime.attachExistingEmployee(employee, allowed) } : {}),
+      // A terminal attached by a wake (the supervisor's reconnect after a restore gave up) also resumes the chat that
+      // waited for it, as the restore's own attach does.
+      ...(dockerRuntime ? { dockerWake: async (employee: CompanyEmployee, allowed: () => boolean) => {
+        const outcome = await dockerRuntime.attachExistingEmployee(employee, allowed);
+        if (outcome === 'attached') void this.chatroomService.resumeDelivery(employee.sessionId).catch(() => undefined);
+        return outcome;
+      } } : {}),
       ...(process.env.REVERIE_WORKER_SOCKET ? { nativeHealth: (id: string) => {
         const employee=this.companyService.registeredEmployees().find(e=>e.sessionId===id);
         return employee ? this.workerProviderHealth?.read(employee)?.state ?? 'unknown' as const : 'unknown' as const;
@@ -1864,7 +1979,9 @@ export class WebServer extends EventEmitter {
         const session = this.sessions.get(id);
         return !!session && session.pid !== null && !session.paneExit && session.status !== 'stopped';
       },
-      closing: (id) => !this.companyWakeReady || this.cleaningUp.has(id),
+      // A terminal that the office is still attaching after its start is the restore's to attach, not a wake's.
+      closing: (id) =>
+        !this.companyWakeReady || this.cleaningUp.has(id) || this.dockerEmployeeRuntime?.viewRestoringSession(id) === true,
       noteRunning: (id) => this.companyService.recordObservedRunning(id, () => !this.cleaningUp.has(id)),
       begin: (employeeId, sessionId) => this.companyService.prepareWake(employeeId, sessionId),
       claim: (employeeId, sessionId, now, automatic, stillCurrent) =>
@@ -1919,9 +2036,13 @@ export class WebServer extends EventEmitter {
         );
       },
     });
+    // The hire's one-time permissions to save a new employee's session without launching it in the office: in the
+    // laptop runtime the laptop's set-up launches the agent, in the employee's own laptop.
+    const deferredLaunches = new DeferredLaunches();
     this.remoteWake = registerSessionRoutes(this.app, ctx, {
       verifiedOwner,
       company: this.companyService,
+      deferredLaunches,
       resumeTakeover: {
         rooms: () => this.chatroomService.rooms(),
         audit: (entry) => this.chatroomService.auditEntry(entry),
@@ -1966,6 +2087,11 @@ export class WebServer extends EventEmitter {
       company: owner => this.companyService.view(owner),
       journal: openJournal,
       visibleMessage: (sessionId, roomId, messageId) => this.chatroomService.agentVisibleMessage(sessionId, roomId, messageId),
+      // A CLI without office hooks reads its memory brief at each session start: the only sign of its new context.
+      sessionStarted: (sessionId) => {
+        const session = this.sessions.get(sessionId);
+        if (session && getCli(session.mode)?.capabilities.hooks !== 'always') session.noteContextReset('session-start');
+      },
     });
     registerMemoryScopeRoutes(this.app, ctx, {
       agentSession: currentAgentSession,
@@ -1974,6 +2100,36 @@ export class WebServer extends EventEmitter {
     const employeeGpu = new EmployeeGpuClient(process.env.REVERIE_WORKER_SOCKET, ownerAuth);
     registerEmployeeGpuRoutes(this.app, this.companyService, employeeGpu, verifiedOwner);
     this.app.addHook('onClose', async () => employeeGpu.close());
+    // Per-employee disk budget: measures case folders in the background and tells an employee that is over.
+    const employeeDiskBudget = new EmployeeDiskBudgetService({
+      employees: () => this.companyService.registeredEmployees(),
+      workingDir: (id) => this.sessions.get(id)?.workingDir ?? this.store.getSession(id)?.workingDir,
+      session: (id) => this.sessions.get(id),
+      measure: caseFolderMeasurer(getCasesDir),
+    });
+    registerEmployeeDiskBudgetRoutes(this.app, this.companyService, employeeDiskBudget, verifiedOwner);
+    employeeDiskBudget.start();
+    this.app.addHook('onClose', async () => employeeDiskBudget.stop());
+    // Employee models: a recorded choice per employee, applied with /model at an idle empty composer, and a switch off a
+    // model that reached its per-model usage limit (employee-model-service.ts). Owner and manageModels-granted agents only.
+    const employeeModels = new EmployeeModelService({
+      store: new EmployeeModelStore(dataPath('employee-models.json')),
+      employees: () => this.companyService.registeredEmployees().map(modelEmployee),
+      session: (id) => this.sessions.get(id),
+      takesModel: (mode) => cliTakesSessionModel(mode as SessionMode),
+      glyph: (mode) => getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '❯',
+      fallbackModel: (owner) => modelLimitFallback(this.companyService.settings(owner)),
+      timeZone: (owner) => this.companyService.settings(owner).timeZone,
+      post: (owner, text) => {
+        const room = fullAccessAlertRoom(this.chatroomService.rooms(), owner);
+        if (room && !room.archivedAt) this.chatroomService.post(room.id, { kind: 'system', name: 'Models' }, text, 'all', { deliver: false });
+      },
+      // As chat delivery: nothing is typed into a terminal the office is still attaching after it started.
+      restoring: (id) => this.dockerEmployeeRuntime?.viewRestoringSession(id) === true,
+    });
+    registerEmployeeModelRoutes(this.app, { ctx, company: this.companyService, models: employeeModels, verifiedOwner });
+    employeeModels.start();
+    this.app.addHook('onClose', async () => employeeModels.stop());
     registerCompanyRoutes(
       this.app,
       ctx,
@@ -1985,6 +2141,11 @@ export class WebServer extends EventEmitter {
         verifiedOwner,
         boxedRuntime: this.dockerEmployeeRuntime !== undefined,
         boxedViewRestorations: () => this.dockerEmployeeRuntime?.restorationReports ?? [],
+        employeeSupervisor: (owner) => this.employeeSupervisor?.reports(owner) ?? [],
+        employeeEscalation: (id) => this.supervisorEscalations?.forEmployee(id),
+        assignmentGoal: (id) => this.assignmentGoals?.status(id),
+        planFallback: (owner) => this.planFallback?.reports(owner) ?? [],
+        demandChanged: () => this.localModel?.nudge(),
         serviceRebind: (req) => !isMultiUserMode() && serviceVerifier({ service: ownerAuth, ctx }, 'watcher')(req),
         boardCoordinator: (sessionId) => isBoardCoordinator(this.chatroomService.rooms(), sessionId),
         publicationTokens: publicationVault,
@@ -1996,6 +2157,7 @@ export class WebServer extends EventEmitter {
         },
       }
     );
+    registerProviderHoldRoutes(this.app, ctx, verifiedOwner);
     const startOfficeEmployee = registerSessionRuntimeRoutes(this.app, ctx, verifiedOwner, (id, req) => {
       // Boxed creation/reattachment belongs to its authenticated runtime. A
       // missing saved row must never create a local control-plane employee.
@@ -2036,7 +2198,18 @@ export class WebServer extends EventEmitter {
           const value = req.headers[name];
           if (typeof value === 'string') headers[name] = value;
         }
-        const response = await this.app.inject({ method: 'POST', url: '/api/quick-start', headers, payload: body });
+        const deferral = dockerRuntime ? deferredLaunches.issue() : undefined;
+        let response: Awaited<ReturnType<typeof this.app.inject>>;
+        try {
+          response = await this.app.inject({
+            method: 'POST',
+            url: '/api/quick-start',
+            headers,
+            payload: deferral ? { ...body, launchDeferral: deferral } : body,
+          });
+        } finally {
+          if (deferral) deferredLaunches.release(deferral);
+        }
         const json = response.json() as {
           success?: boolean;
           error?: string;
@@ -2053,13 +2226,67 @@ export class WebServer extends EventEmitter {
       },
       stop: (id) => this.cleanupSession(id, true, 'hire_rollback'),
       forget: (owner, id) => this.companyService.removeTemporaryAgent(owner, id).catch(() => undefined),
+      ...(dockerRuntime
+        ? {
+            laptop: {
+              request: (sessionId: string, owner: string | undefined) => dockerRuntime.requestFirstLaptop(sessionId, owner),
+              hired: (sessionId: string) => this.discardPartiallyBuiltSession(sessionId),
+            },
+          }
+        : {}),
     });
     // The server's board (one per console): issues, milestones, wins, blockers, decisions, focus. Audited writes.
     const boardStore = new BoardStore(dataPath('board.json'));
-    await boardStore.init();
+    guardHeldRoutes(this.app, await this.heldStore(new StoreHold('board.json', 'the Board', () => boardStore.init())), ['/api/board'], heldDetail);
     this.boardStore = boardStore;
     // Room views show each member's 'doing' cards: a saved Board write re-announces the rooms whose cards moved.
     boardStore.onChange(() => this.chatroomService.noteBoardChanged());
+    // Each employee's own goal loop follows their open Board items, and an agent with a new or shortened context is told
+    // to reread the rules room; both typed only at an idle empty composer (assignment-goal-service.ts).
+    const assignmentGoals = new AssignmentGoalService({
+      store: new AssignmentGoalStore(dataPath('assignment-goals.json')),
+      employees: () => this.companyService.registeredEmployees().map(modelEmployee),
+      session: (id) => this.sessions.get(id),
+      issues: () => (boardStore.held ? undefined : boardStore.committed().issues),
+      rooms: () => this.chatroomService.rooms(),
+      settings: (owner) => this.companyService.settings(owner),
+      takesGoal: (mode) => getCli(mode)?.capabilities.nativeGoal === 'claude-slash-goal',
+      takesTypedLine: (mode) => {
+        const capabilities = getCli(mode)?.capabilities;
+        return !!capabilities?.workDetect?.promptGlyph && capabilities.chatDelivery !== 'poll';
+      },
+      glyph: (mode) => getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '❯',
+      // Nothing is typed before the terminal is attached again and chat has put back what it owed from before the start.
+      restoring: (id) =>
+        this.dockerEmployeeRuntime?.viewRestoringSession(id)
+          ? 'the office has attached its terminal again after the start'
+          : this.chatroomService.deliveryRestoring(id)
+            ? 'chat delivery has put back what it owed from before the restart'
+            : undefined,
+      // The plan fallback's money facts: a goal loop is started only where its turns cannot cost money.
+      billing: async (employee) => {
+        const recipe = this.companyService.registeredEmployees().find((e) => e.id === employee.id)?.runtimeRecipe;
+        const profile = recipe?.subscriptionProfile;
+        const money = profile ? await this.planFallback?.moneyFacts(profile.id) : undefined;
+        return {
+          subscription: !!profile && !recipe?.customModel,
+          readable: money?.readable === true,
+          payPerUse: money?.payPerUse === true,
+          extraUsageAt: money ? money.extraUsageAt : null,
+          ...(money?.limitAt === undefined ? {} : { limitAt: money.limitAt }),
+        };
+      },
+      // What the goal service reads of a screen, mid-turn too, goes into the same money facts.
+      noteMoney: (employee, seen) => {
+        const profile = this.companyService.registeredEmployees().find((e) => e.id === employee.id)?.runtimeRecipe
+          ?.subscriptionProfile;
+        if (profile) this.planFallback?.noteMoneyScreen(profile.id, seen);
+      },
+      audit: (entry) => this.chatroomService.auditEntry({ ...entry }),
+    });
+    this.assignmentGoals = assignmentGoals;
+    assignmentGoals.start();
+    this.app.addHook('onClose', async () => assignmentGoals.stop());
     registerBoardRoutes(this.app, ctx, {
       verifiedOwner,
       store: boardStore,
@@ -2098,11 +2325,18 @@ export class WebServer extends EventEmitter {
       dataPath('roles.json'),
       seedAssignmentsFromEnv(process.env.REVERIE_ROLES_SEED, (line) => console.warn(line))
     );
-    await roles.init();
+    await this.holdStore(new StoreHold('roles.json', 'roles', () => roles.init()));
     // Embassy rooms joined as a guest: own files, never the chatroom store, so imports wake nothing. The routes need a
     // verified owner session in every policy mode (not only under enforce) and refuse any agent session header.
-    this.embassyGuestClient = new EmbassyGuestClient({ file: dataPath('embassy-guest.json') });
-    await this.embassyGuestClient.init();
+    const embassyGuest = (this.embassyGuestClient = new EmbassyGuestClient({ file: dataPath('embassy-guest.json') }));
+    // Deliberate protection stays: an unreadable guest state is never reset. It holds only the rooms joined as a guest.
+    const guestHold = await this.heldStore(
+      new StoreHold('embassy-guest.json', 'embassy rooms joined as a guest', async () => {
+        await embassyGuest.init();
+        if (this.embassyLoopsStarted) embassyGuest.start();
+      })
+    );
+    guardHeldRoutes(this.app, guestHold, ['/api/embassy-guest', '/api/embassy-pairing'], heldDetail);
     registerEmbassyGuestRoutes(this.app, this.embassyGuestClient, verifiedOwner);
     // Two-scan pairing (contract r2): hosting through the loopback embassy channel, and pairing as a guest. The
     // channel secret stays in this backend. Fresh installations initialize a private built-in room.
@@ -2140,8 +2374,14 @@ export class WebServer extends EventEmitter {
       await builtinEmbassy.init();
       registerBuiltinEmbassyRoutes(this.app, builtinEmbassy, verifiedOwner, () => this.getHostPolicy());
     }
-    this.embassyPairing = new EmbassyPairing({ dir: dataPath('embassy-pairings'), guest: this.embassyGuestClient });
-    await this.embassyPairing.init();
+    const embassyPairing = (this.embassyPairing = new EmbassyPairing({ dir: dataPath('embassy-pairings'), guest: this.embassyGuestClient }));
+    this.embassyPairingHold = await this.heldStore(
+      new StoreHold('embassy-pairings', 'pairing with another office as a guest', async () => {
+        await embassyPairing.init();
+        if (this.embassyLoopsStarted) embassyPairing.start();
+      })
+    );
+    guardHeldRoutes(this.app, this.embassyPairingHold, ['/api/embassy-pairing'], heldDetail);
     registerEmbassyPairingRoutes(
       this.app,
       this.embassyHost,
@@ -2151,6 +2391,7 @@ export class WebServer extends EventEmitter {
       embassyGuestAvatars
     );
     registerOfficeRoutes(this.app, ownerAuth, this.chatroomService);
+    guardHeldRoutes(this.app, this.chatroomService.chatHold, ['/api/chatrooms'], heldDetail);
     registerChatroomRoutes(
       this.app,
       ctx,
@@ -2159,7 +2400,7 @@ export class WebServer extends EventEmitter {
       verifiedOwner,
       roles,
       (sessionId) =>
-        this.companyService?.view(this.sessions.get(sessionId)?.owner).employees.find((e) => e.sessionId === sessionId)
+        this.companyService?.employeeRefs(this.sessions.get(sessionId)?.owner).find((e) => e.sessionId === sessionId)
           ?.id,
       { pendingStatus: (req) => !isMultiUserMode() && serviceVerifier({ service: ownerAuth, ctx }, 'stall-watch')(req), human: req => ownerAuth.identity(req.cookies?.[OWNER_COOKIE]), humanNames: room => ownerAuth.members(room).map(person => person.name), messageOwner: id => ownerAuth.isMessageOwner(id), readAt: (id, roomId) => ownerAuth.cursor(id, roomId), markRead: (id, roomId, at) => ownerAuth.markRead(id, roomId, at) }
     );
@@ -2173,9 +2414,9 @@ export class WebServer extends EventEmitter {
     );
     const botWatches = await registerBotWatches(this.app, {
       dataPath, bots: chatBots, chat: this.chatroomService, board: boardStore,
-      employees: () => companyStore.snapshot().employees,
-      timeZone: owner => this.companyService?.view(owner).settings.timeZone,
-      coordinatorId: owner => companyStore.snapshot().settings.find(s => s.owner === owner)?.coordinatorEmployeeId,
+      employees: () => structuredClone(companyStore.view().employees),
+      timeZone: owner => this.companyService?.settings(owner).timeZone,
+      coordinatorId: owner => companyStore.view().settings.find(s => s.owner === owner)?.coordinatorEmployeeId,
       running: id => { const s = this.sessions.get(id); return !!s && s.pid !== null && s.pid > 0 && !s.paneExit; },
       verifiedOwner, multiUser: isMultiUserMode(), credentials:publicationVault,
       alert: (text) => sendOwnerAlert(this.pushStore, text, { multiUser: isMultiUserMode(), title: 'Disk critical', timeoutMs: 5000 }),
@@ -2183,7 +2424,7 @@ export class WebServer extends EventEmitter {
     this.cleanup.setInterval(() => void botWatches.tick(), 30_000, { description: 'typed assignment, public issue and disk-space watchers' });
     this.inputWatch = createInputWatch({
       ledgerFile: dataPath('input-watch-ledger.json'),
-      timeZone: owner => this.companyService.view(owner).settings.timeZone,
+      timeZone: owner => this.companyService.settings(owner).timeZone,
       bot: () => (isMultiUserMode() ? undefined : chatBots.get('input-watch')),
       employee: (sessionId) => {
         const session = this.sessions.get(sessionId);
@@ -2247,7 +2488,12 @@ export class WebServer extends EventEmitter {
     });
     // Delegated post-job authoring: the owner grants it to roles or employees (routines-grants.json, instance data).
     const routinesGrants = new RoutinesGrants(dataPath('routines-grants.json'));
-    await routinesGrants.init();
+    guardHeldRoutes(
+      this.app,
+      await this.heldStore(new StoreHold('routines-grants.json', 'who besides the owner may author routines', () => routinesGrants.init())),
+      ['/api/routines-grants'],
+      heldDetail
+    );
     this.cronPort.routines = {
       grants: routinesGrants,
       findEmployee: (sessionId) => {
@@ -2395,7 +2641,8 @@ export class WebServer extends EventEmitter {
     });
     // Plans: every subscription account paced against its weekly window, plus the GPU.
     this.planService = new PlanService({
-      reader: this.subscriptionUsageReader,
+      // Pages answer from the last reading and refresh it behind the scenes; the five-minute refresh below keeps it warm.
+      reader: { read: (profile) => this.subscriptionUsageReader.readCached(profile) },
       sessions: () => this.sessions.values(),
       coordinatorIds: () =>
         this.chatroomService
@@ -2424,9 +2671,9 @@ export class WebServer extends EventEmitter {
       this.accountLogins,
       {
         callerSession: (req) => resolveParentSessionId(ctx, req, undefined, ownerFor(req)),
-        timeZone: owner => this.companyService.view(owner).settings.timeZone,
+        timeZone: owner => this.companyService.settings(owner).timeZone,
         employees: (owner) =>
-          this.companyService.view(owner).employees.map(({ id, name, sessionId, icon, avatar }) => ({
+          this.companyService.employeeRefs(owner).map(({ id, name, sessionId, icon, avatar }) => ({
             id,
             name,
             sessionId,
@@ -2442,7 +2689,7 @@ export class WebServer extends EventEmitter {
             ) ||
           roles.can(
             {
-              employeeId: this.companyService?.view().employees.find((e) => e.sessionId === id)?.id,
+              employeeId: this.companyService?.employeeRefs().find((e) => e.sessionId === id)?.id,
               leadOfAny: leadsALiveRoom(id),
               memberId: id,
             },
@@ -2461,6 +2708,9 @@ export class WebServer extends EventEmitter {
       mux: this.mux,
       cleanup: (id, killMux, reason) => this.cleanupSession(id, killMux, reason),
       dockerReplacement: dockerRuntime?.planMoveActor(this.planService, planMoveStore, this.chatroomService),
+      // A move the plan fallback requested (for itself or an escalation agent) is held before its stop once a turn
+      // has started; the owner's own forced move passes unread (PlanFallback.sourceStopFence).
+      sourceStopFence: (record) => this.planFallback?.sourceStopFence(record),
       ...(dockerRuntime ? {
         verifyBoxedLegacyTarget: (record, current) => dockerRuntime.verifyBoxedLegacyTarget(record, current),
       } : {}),
@@ -2518,7 +2768,312 @@ export class WebServer extends EventEmitter {
         claim: (...args) => planMoveStore.dockerClaim(...args),
         phase: (...args) => planMoveStore.dockerPhase(...args),
         closeRestored: (...args) => planMoveStore.closeRestoredDockerMove(...args),
+        abandonAbsent: (...args) => planMoveStore.abandonAbsentDockerMove(...args),
+        abandonOwner: (...args) => planMoveStore.abandonOwnerDockerMove(...args),
       },
+    });
+    dockerRuntime?.bindPlanMoves(planMoves);
+    dockerRuntime?.bindSeatAccounts(this.planService);
+    if (dockerRuntime) {
+      // One Claude plan sign-in is held by the office and by every laptop that was given a copy of it, and each
+      // copy is renewed by a different client. This keeps them the same sign-in (plan-signin-sync.ts says how).
+      // An employee whose plan is being moved is left to the move, a held move included. The laptop holder is the
+      // employee's recorded laptop, filed under the plan they are on; a move's candidate keeps the sign-in of the
+      // plan it moves TO in a folder of its own, and the move verifies exactly the account material it reserved. A
+      // copy placed there from here would be another plan's, or one the move's own check refuses.
+      this.planSignIn = new PlanSignInReconciler({
+        now: Date.now,
+        ready: () => this.companyWakeReady && dockerRuntime.current(),
+        plans: async () => {
+          const laptops = new Map<string, SignInHolderPort[]>();
+          const moving = new Map<string | undefined, Set<string>>();
+          for (const employee of this.companyService.registeredEmployees()) {
+            const profile = employee.runtimeRecipe?.subscriptionProfile;
+            if (!profile || profile.provider !== 'anthropic' || employee.bindingMigration) continue;
+            if (!moving.has(employee.owner))
+              moving.set(
+                employee.owner,
+                new Set(
+                  (await planMoves.list(employee.owner))
+                    .filter((row) => !['completed', 'failed'].includes(row.phase))
+                    .map((row) => row.employeeId)
+                )
+              );
+            if (moving.get(employee.owner)!.has(employee.id)) continue;
+            const holder = dockerRuntime.signInHolder(employee.id, employee.name, profile.id);
+            if (holder) laptops.set(profile.id, [...(laptops.get(profile.id) ?? []), holder]);
+          }
+          return [...laptops].map(([accountId, holders]) => ({
+            accountId,
+            holders: [
+              new OfficeSignInCopy(async () => {
+                const account = await this.planService.account(accountId);
+                return account?.provider === 'anthropic' ? account.realDir : undefined;
+              }),
+              ...holders,
+            ],
+          }));
+        },
+        log: (line) => console.log(line),
+        // A plan that is signed in nowhere is told once in each owner's office room, with who runs on it, before
+        // those employees stop at a sign-in screen. Only the account holder can sign a plan in.
+        notice: ({ accountId, usable }) => {
+          const onPlan = this.companyService
+            .registeredEmployees()
+            .filter((employee) => employee.runtimeRecipe?.subscriptionProfile?.id === accountId);
+          for (const owner of new Set(onPlan.map((employee) => employee.owner))) {
+            const rows = onPlan.filter((employee) => employee.owner === owner);
+            const room = fullAccessAlertRoom(this.chatroomService.rooms(), owner);
+            if (!room || room.archivedAt) continue;
+            const line = describePlanSignInNotice(
+              rows[0]!.runtimeRecipe!.subscriptionProfile!.label,
+              rows.map((employee) => employee.name),
+              usable
+            );
+            this.chatroomService.post(room.id, { kind: 'system', name: 'Plans' }, line, 'all', { deliver: false });
+          }
+        },
+      });
+    }
+    if (dockerRuntime) {
+      // The office recovery supervisor. Every step it takes is a call to the service method behind the owner's
+      // own route for that step; what it presents instead of an owner request is documented in
+      // employee-supervisor-office.ts and docker-employee-supervisor-laptops.ts.
+      // A laptop runtime that is no longer the one the office started with is settled by a new office process and
+      // by nothing else. office-self-restart.ts says when the office may end itself for it, and how often.
+      const restartRecord = new OfficeSelfRestartRecord(dataPath('office-self-restart.json'));
+      // The mount table names the office's own container; without it the host name alone is tried.
+      const ownMounts = () => {
+        try {
+          return readFileSync('/proc/self/mountinfo', 'utf8');
+        } catch {
+          return '';
+        }
+      };
+      const officeSelfRestart = new OfficeSelfRestart({
+        now: Date.now,
+        started: () => this.companyWakeReady,
+        stale: () => !dockerRuntime.current(),
+        stamp: () => dockerRuntime.identityStamp(),
+        startable: () => dockerRuntime.restartWouldKeepIdentity(),
+        allowed: () => this.companyService.view(undefined).settings.supervisorAutoRepair !== false,
+        // Every employee is asked, in the office or not: a move or a laptop operation of anyone is cut off by a restart.
+        operation: async () => {
+          const move = await planMoveHoldsRestart(planMoves);
+          if (move) return move;
+          if (
+            this.companyService
+              .registeredEmployees()
+              .some((employee) => operationHoldsRestart(dockerRuntime.laptopOperations(employee.id), Date.now()))
+          )
+            return 'a laptop operation that is running';
+          // The supervisor's own steps: one for the pool every laptop shares belongs to no employee, and a wake, a
+          // sign-in put back or an owed handoff being typed is no laptop operation, so neither of the two checks
+          // above sees them. A handoff cut off while it is typed can never be typed again.
+          // The passes on their own timers that type into a pane or start an agent: a crash wake or owner start, a key
+          // an escalation asked for, a rules reminder or goal, a model switch. Each runs for seconds, so it is waited for.
+          return (
+            this.employeeSupervisor?.stepInFlight() ??
+            this.companyWake.passRunning() ??
+            this.supervisorEscalations?.typing() ??
+            this.assignmentGoals?.typing() ??
+            employeeModels.typing()
+          );
+        },
+        restartPolicy: () => ownRestartPolicy((args) => dockerRuntime.engineRead(args), getHostname(), ownMounts()),
+        // The engine refused a laptop the GPU a moment ago. Docker would refuse the office container the same way
+        // when it requests a CDI device too, or when the office cannot tell whether it does.
+        gpuRefusal: async () => {
+          const refused = dockerRuntime.gpuRefusal();
+          if (!refused) return undefined;
+          const own = await ownCdiDevices((args) => dockerRuntime.engineRead(args), getHostname(), ownMounts());
+          return own === null || own.length ? refused : undefined;
+        },
+        load: () => restartRecord.load(),
+        save: (times) => restartRecord.save(times),
+        // The process's usual graceful shutdown, as for a stop signal from outside.
+        exit: () => void process.emit('SIGTERM'),
+        log: (line) => console.log(line),
+        audit: (entry) => void appendAdminAudit(entry),
+      });
+      this.officeSelfRestart = officeSelfRestart;
+      const supervisorStore = new EmployeeSupervisorStore(dataPath('employee-supervisor.json'));
+      // The handoff a closed plan move still owes: typed once, through the terminal's own guarded writer.
+      const owedHandoffs = new PlanMoveOwedHandoffs({
+        moves: planMoves,
+        store: new PlanMoveHandoffStore(dataPath('plan-move-handoffs.json')),
+        session: (id) => this.sessions.get(id),
+        capturePane: (muxName) => this.mux?.capturePaneText?.(muxName, undefined, { escapes: true }),
+      });
+      this.employeeSupervisor = new EmployeeSupervisor(
+        officeSupervisorPorts({
+          company: this.companyService,
+          session: (id) => this.sessions.get(id),
+          inputHeldOnRecord: (id) => this.store.getSession(id)?.terminalInputHeld === true,
+          ready: () => this.companyWakeReady && dockerRuntime.current(),
+          notReady: () => officeSelfRestart.status(),
+          officeRestart: {
+            request: (reason) => officeSelfRestart.request(reason),
+            lastAt: () => officeSelfRestart.lastAt(),
+            nextAt: () => officeSelfRestart.nextAllowedAt(),
+          },
+          laptops: dockerRuntime.supervisorLaptops({
+            // While a rebuild is about to stop a laptop its agent runs in, nothing may be typed into that session and
+            // chat for it stays queued. Both are the holds a plan move takes; the chat is delivered to the new laptop.
+            holdInput: (sessionId) => {
+              const releases = [
+                this.chatroomService.delivery.pauseForMigration(sessionId),
+                this.sessions.get(sessionId)?.pauseCapacityRetry() ?? (() => {}),
+              ];
+              return () => {
+                for (const release of releases) release();
+              };
+            },
+          }),
+          restorations: () => dockerRuntime.restorationReports,
+          viewRestoring: (id) => dockerRuntime.viewRestoring(id),
+          providerHealth: (employee) => this.workerProviderHealth?.read(employee),
+          ownerStopPending,
+          moves: planMoves,
+          // Only the original of a held move, and only while the supervisor may act: no new choice, no session
+          // start and no HTTP request of its own.
+          moveExecutor: (employee, current) =>
+            planMoveExecutor(
+              {
+                ...planMoveRuntime,
+                actor: 'office supervisor',
+                authorized: () => this.companyWakeReady && current(),
+                request: async () => {
+                  throw new PlanMoveError('The office supervisor cannot start or replay a session', 403);
+                },
+                dockerRequester: () => {
+                  throw new PlanMoveError('The office supervisor never chooses a plan', 403);
+                },
+                dockerOriginalRequester: (id) =>
+                  captureDockerPlanMoveSupervisorRequester(id, planMoveStore, this.companyService, requirePlanRuntime, {
+                    current: () => this.companyWakeReady && current(),
+                  }),
+              },
+              employee.owner
+            ),
+          ...(this.planSignIn ? { signIn: this.planSignIn } : {}),
+          planSignedIn: async (accountId) =>
+            (await this.planService.rows()).accounts.find((account) => account.id === accountId)?.signedIn,
+          handoffs: owedHandoffs,
+          wake: (id, options) => this.companyWake.wakeOne(id, options),
+          load: () => supervisorStore.load(),
+          save: (histories) => supervisorStore.save(histories),
+          audit: (entry) => void appendAdminAudit(entry),
+        })
+      );
+      // An employee whose own plan cannot be used is moved to another plan and back, under the owner's standing
+      // grant (company setting supervisorPlanFallback). The move is the owner's forced move with the supervisor's
+      // plan fallback requester where the owner's sign-in stands; a held move is continued and closed by the
+      // supervisor as every other. Signing a plan in stays the owner's (plan-fallback.ts).
+      const planFallbackStore = new PlanFallbackStore(dataPath('plan-fallback.json'));
+      this.planFallback = new PlanFallback(
+        officePlanFallbackPorts({
+          company: this.companyService,
+          session: (id) => this.sessions.get(id),
+          ready: () => this.companyWakeReady && dockerRuntime.current(),
+          ...(this.planSignIn ? { signIn: this.planSignIn } : {}),
+          plans: this.planService,
+          moves: planMoves,
+          ...(this.accountLogins ? { logins: this.accountLogins } : {}),
+          supervisorExecutor: (owner, current) =>
+            planMoveExecutor(
+              {
+                ...planMoveRuntime,
+                actor: 'office supervisor',
+                authorized: () => this.companyWakeReady && current(),
+                request: async () => {
+                  throw new PlanMoveError('The office supervisor cannot start or replay a session', 403);
+                },
+                dockerRequester: (target) =>
+                  captureDockerPlanMoveFallbackRequester(target, this.companyService, requirePlanRuntime, {
+                    owner,
+                    current: () => this.companyWakeReady && dockerRuntime.current() && current(),
+                  }),
+                dockerOriginalRequester: (id) =>
+                  captureDockerPlanMoveSupervisorRequester(id, planMoveStore, this.companyService, requirePlanRuntime, {
+                    current: () => this.companyWakeReady && current(),
+                  }),
+              },
+              owner
+            ),
+          busy: (id) =>
+            operationHoldsRestart(dockerRuntime.laptopOperations(id), Date.now())
+              ? 'a laptop operation'
+              : dockerRuntime.viewRestoring(id)
+                ? 'the office attaching its terminal again after a restart'
+                : this.employeeSupervisor?.stepInFlight(),
+          post: (owner, text) => {
+            const room = fullAccessAlertRoom(this.chatroomService.rooms(), owner);
+            if (room && !room.archivedAt)
+              this.chatroomService.post(room.id, { kind: 'system', name: 'Plans' }, text, 'all', { deliver: false });
+          },
+          // Each agent that coordinates one of the owner's open rooms, once, in the first such room, between turns.
+          tellCoordinators: (owner, text) => {
+            const told = new Set<string>();
+            for (const room of this.chatroomService.rooms())
+              if (room.owner === owner && !room.archivedAt)
+                for (const member of room.members)
+                  if (member.role === 'coordinator' && !told.has(member.sessionId)) {
+                    told.add(member.sessionId);
+                    this.chatroomService.noticeMember(room.id, member.sessionId, text);
+                  }
+          },
+          coordinates: (sessionId) =>
+            this.chatroomService
+              .rooms()
+              .some((room) => !room.archivedAt && room.members.some((m) => m.sessionId === sessionId && m.role === 'coordinator')),
+          audit: (entry) => void appendAdminAudit(entry),
+          load: () => planFallbackStore.load(),
+          save: (state) => planFallbackStore.save(state),
+        })
+      );
+      // The supervisor's last rung (supervisor-escalation.ts): another agent, under a grant scoped to one employee.
+      const escalationStore = new SupervisorEscalationStore(dataPath('supervisor-escalations.json'));
+      this.supervisorEscalations = new SupervisorEscalations(
+        officeEscalationPorts({
+          company: this.companyService,
+          session: (id) => this.sessions.get(id),
+          ready: () => this.companyWakeReady && dockerRuntime.current(),
+          reports: (owner) => this.employeeSupervisor?.reports(owner) ?? [],
+          rebuild: (id) =>
+            this.employeeSupervisor?.requestRebuild(id) ??
+            Promise.resolve({ outcome: 'refused', detail: 'this office has no supervisor' }),
+          fallback: this.planFallback,
+          glyph: (mode) => getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '❯',
+          chat: this.chatroomService,
+          newId: () => randomUUID(),
+          load: () => escalationStore.load(),
+          save: (state) => escalationStore.save(state),
+          audit: (entry) => void appendAdminAudit(entry),
+          log: (line) => console.log(line),
+        })
+      );
+    }
+    registerSupervisorEscalationRoutes(this.app, () => this.supervisorEscalations, {
+      verifiedOwner,
+      owner: (req) => ownerFor(req),
+      // The agent's own request carries its laptop identity into the move service; the escalation's grant is asked
+      // again at every later check of the move (supervisor-escalation.ts).
+      planMoveActor: (request, name, current) => ({
+        name,
+        executor: (owner) =>
+          planMoveExecutor(
+            {
+              ...requestPlanRuntime(request),
+              actor: name,
+              authorized: () => this.companyWakeReady && current(),
+              request: async () => {
+                throw new PlanMoveError('An escalation agent cannot start or replay a session', 403);
+              },
+            },
+            owner
+          ),
+      }),
     });
     this.workerViewerReconnect = new WorkerViewerReconnect({
       company: this.companyService,
@@ -2615,6 +3170,8 @@ export class WebServer extends EventEmitter {
       if (!row?.signedIn) throw new PlanMoveError('Sign in to the destination plan before moving an expert');
       return { mode: planMoveHarness(account) };
     };
+    registerPlanFallbackRoutes(this.app, verifiedOwner, () => this.planFallback, (owner) =>
+      planFallbackGranted(this.companyService.view(owner).settings));
     registerPlanMoveRoutes(
       this.app,
       planMoves,
@@ -2661,7 +3218,7 @@ export class WebServer extends EventEmitter {
       save: (records) => planRequestStore.save(records),
       moves: planMoves,
       binding: (employeeId, owner) =>
-        this.companyService.view(owner).employees.find((employee) => employee.id === employeeId)?.sessionId,
+        this.companyService.employeeRefs(owner).find((employee) => employee.id === employeeId)?.sessionId,
       validateTarget: async (_snapshot, target) => availablePlanTarget(target),
       capability: {
         write: value => planRequestCapabilities.write(value),
@@ -3972,14 +4529,28 @@ export class WebServer extends EventEmitter {
     return result.count;
   }
 
+  /** Load an optional store under `hold`: never throws; a store that cannot be loaded holds only its feature. */
+  private async holdStore(hold: StoreHold): Promise<boolean> {
+    this.storeHolds.push(hold);
+    return hold.attempt();
+  }
+
+  private async heldStore(hold: StoreHold): Promise<StoreHold> {
+    await this.holdStore(hold);
+    return hold;
+  }
+
   /**
    * Get lightweight state for SSE init - excludes full terminal buffers
    * to prevent browser freezes. Terminal buffers are fetched on-demand.
    */
   private getLightState(identity?: import('../types/user.js').AuthUser) {
     const base = { ...this.computeLightState(), statePublication: this.store.getStatePublicationStatus(),
+      // Optional stores that could not be loaded: what each holds, why, and when it is tried again.
+      heldStores: heldStores(),
       muxMetadataPublication: this.mux instanceof TmuxManager ? this.mux.getMuxMetadataPublicationStatus()
-        : { version: 1, kind: 'unsupported' } };
+        : { version: 1, kind: 'unsupported' },
+      versionBackup: versionBackupFailure() ?? null };
     // Multi-user: filter the shared cached blob per connection identity (the plan's
     // "filter AFTER the cache" approach). No-op for admins / single-user.
     if (isMultiUserMode() && identity && identity.role !== 'admin') {
@@ -4013,6 +4584,8 @@ export class WebServer extends EventEmitter {
         : arr;
     const filtered: Record<string, unknown> = {
       ...base,
+      // Which features are held, never why: the reasons name files and carry error text.
+      heldStores: heldFeatures((base.heldStores as HeldStoreStatus[] | undefined) ?? []),
       sessions,
       sessionOrder: Array.isArray(base.sessionOrder)
         ? (base.sessionOrder as string[]).filter((id) => ownedIds.has(id))
@@ -4027,6 +4600,7 @@ export class WebServer extends EventEmitter {
     // count) with no per-user attribution — never expose it to a non-admin. The
     // header falls back to per-active-session totals when it is absent.
     delete filtered.globalStats;
+    delete filtered.versionBackup;
     return filtered;
   }
 
@@ -4208,6 +4782,72 @@ export class WebServer extends EventEmitter {
     }
     this.closeCleanlyExitedSessions();
     void this.workerViewerReconnect?.tick().catch(() => undefined);
+    this.reconcileProviderHolds();
+  }
+
+  /**
+   * The first restore of the laptop terminals, started without waiting for it. Each employee whose turn is over has
+   * its held input read and its chat deliveries from before the restart recovered, as the whole office had before it
+   * started delivery. A restore that fails as a whole is tried again, after 10 s and then up to every five minutes.
+   */
+  private restoreBoxedViews(runtime: DockerEmployeeRuntime, attempt = 0): void {
+    const settled = (sessionId: string) => {
+      this.reconcileProviderHolds();
+      void this.chatroomService.resumeDelivery(sessionId).catch((error: unknown) =>
+        console.error('[chatroom] delivery recovery after a terminal restore failed:', getErrorMessage(error))
+      );
+    };
+    runtime.restoreExistingViews({ settled }).then(
+      () => this.reconcileProviderHolds(),
+      (error: unknown) => {
+        if (this.cleanup.isStopped || !runtime.current()) return;
+        const delay = Math.min(300_000, 10_000 * 2 ** attempt);
+        console.error(
+          `[docker-employee-continuation] restoring the laptop terminals failed; trying again in ${delay / 1000} s:`,
+          getErrorMessage(error)
+        );
+        this.cleanup.setTimeout(() => this.restoreBoxedViews(runtime, attempt + 1), delay, {
+          description: 'Laptop terminal restore',
+        });
+      }
+    );
+  }
+
+  /** When each still-held session's terminal was last re-read. */
+  private providerHoldChecks = new Map<string, number>();
+
+  /**
+   * Re-read the terminal of every session whose input a launch denial still holds, so the hold releases itself
+   * once the pane shows the running agent (provider-hold-reconcile.ts). Runs after restore and on the pane-exit
+   * tick, at most once per {@link PROVIDER_HOLD_RECHECK_MS} per session. It only reads: nothing is typed, replayed,
+   * launched or retired, and a session the office cannot read stays held for the owner to settle.
+   */
+  private reconcileProviderHolds(): void {
+    const now = Date.now();
+    for (const id of this.providerHoldChecks.keys()) if (!this.sessions.has(id)) this.providerHoldChecks.delete(id);
+    for (const session of this.sessions.values()) {
+      if (!session.providerInputHeld) {
+        this.providerHoldChecks.delete(session.id);
+        continue;
+      }
+      const last = this.providerHoldChecks.get(session.id);
+      if (last !== undefined && now - last < PROVIDER_HOLD_RECHECK_MS) continue;
+      this.providerHoldChecks.set(session.id, now);
+      void session
+        .reconcileProviderHold()
+        .then((result) => {
+          if (this.sessions.get(session.id) !== session) return;
+          const held = session.providerInputHeld;
+          if (!held)
+            console.log(
+              `[provider-hold] session ${session.id.slice(0, 8)} terminal check: ${result.outcome}; input admitted, launch fence unchanged`
+            );
+          // A release always, and the first reading of a hold that stands (a restore, or a confirmation that
+          // lapsed with its pane): nothing else announces either.
+          if (!held || last === undefined) this.broadcastSessionStateDebounced(session.id);
+        })
+        .catch(() => undefined);
+    }
   }
 
   /**
@@ -4479,6 +5119,9 @@ export class WebServer extends EventEmitter {
 
     await this.setupRoutes();
 
+    const backupWarning = versionBackupWarning(versionBackupFailure());
+    if (backupWarning) console.warn(backupWarning);
+
     const lifecycleLog = getLifecycleLog();
     lifecycleLog.log({ event: 'server_started', sessionId: '*' });
     await lifecycleLog.trimIfNeeded();
@@ -4596,12 +5239,16 @@ export class WebServer extends EventEmitter {
       this.broadcast(SseEvent.MuxMetadataPublication, status);
     });
     // An existing boxed provider survives the control container. Restore its
-    // freshly proved viewer after HTTP/origin readiness and before chat replay.
+    // freshly proved viewer after HTTP/origin readiness, in the background: chat
+    // delivery and every loop start at once, and each waits only for the employees
+    // whose terminal is still being restored (DockerEmployeeRuntime.viewRestoring).
     // Auto-wake may be disabled: this branch cannot start a provider.
     if (this.dockerEmployeeRuntime) {
       getHookSecret();
-      await this.dockerEmployeeRuntime.restoreExistingViews();
+      this.restoreBoxedViews(this.dockerEmployeeRuntime);
     }
+    // A restored session whose saved launch intent holds its input is read once now, before chat replay.
+    this.reconcileProviderHolds();
     // Registry restoration and HTTP readiness must precede replay: prompted members can call the API immediately.
     try {
       await this.chatroomService.startDelivery();
@@ -4697,8 +5344,9 @@ export class WebServer extends EventEmitter {
     // Main Codex subscription limits come from the signed-in local CLI. Keep
     // this read-only and host-scoped; multi-user SSE routing makes it admin-only.
     if (!this.testMode) {
+      this.embassyLoopsStarted = true;
       this.embassyGuestClient.start();
-      this.embassyPairing.start();
+      if (!this.embassyPairingHold?.status) this.embassyPairing.start();
       if (this.dockerEmployeeRuntime || process.env.REVERIE_WORKER_SOCKET) {
         void this.workerProviderHealth?.refresh();
         this.cleanup.setInterval(() => void this.workerProviderHealth?.refresh(), this.dockerEmployeeRuntime ? 10_000 : 5_000, { description: 'Read-only native command health' });
@@ -4714,10 +5362,29 @@ export class WebServer extends EventEmitter {
             for (const item of report.skipped)
               if (item.reason === 'kickoff-failed' || item.reason === 'wake-failed' || item.reason === 'start-unconfirmed')
                 console.error('[company] crash recovery needs owner attention:', item.employeeId, item.reason);
+              else if (item.reason === 'wake-deadline')
+                console.error('[company] crash wake pass passed its deadline; the next pass does not wait for it:', item.employeeId);
           })
           .catch((error: unknown) => console.error('[company] crash wake failed:', getErrorMessage(error)));
-      void tickWake();
-      this.cleanup.setInterval(() => void tickWake(), 30_000, { description: 'Company crash recovery' });
+      // Each on its own half-minute timer (office-recovery-loops.ts): a wake that hangs holds up no repair.
+      // None of the passes rejects: each logs its own failure.
+      startOfficeRecoveryLoops(
+        {
+          wake: tickWake,
+          supervise: [() => this.officeSelfRestart?.tick(), () => this.employeeSupervisor?.tick()],
+          escalate: () => this.supervisorEscalations?.tick(),
+        },
+        (description, run) => this.cleanup.setInterval(run, 30_000, { description })
+      );
+      // Loads the office model server for whoever needs it and unloads it once nobody has for five minutes.
+      if (this.localModel) {
+        this.localModel.nudge();
+        this.cleanup.setInterval(() => this.localModel?.nudge(), LOCAL_MODEL_TICK_MS, { description: 'Local model demand' });
+      }
+      // Asked often, reads once a minute; every few seconds only around the renewal of a shared sign-in.
+      this.cleanup.setInterval(() => void this.planSignIn?.tick(), 5_000, { description: 'Plan sign-in copies' });
+      // Asked often, looks once a minute (plan-fallback.ts).
+      this.cleanup.setInterval(() => void this.planFallback?.tick(), 15_000, { description: 'Plan fallback' });
       void tickCompany();
       this.cleanup.setInterval(() => void tickCompany(), 30_000, { description: 'Company research schedule' });
       void this.refreshCodexPlanUsage();
@@ -4747,7 +5414,7 @@ export class WebServer extends EventEmitter {
           void readCustomModelEndpointsEnabled()
             .then((enabled) => {
               if (!enabled) return;
-              return refreshAllCustomModelHosts();
+              return refreshAllCustomModelHosts(this.modelAsleep);
             })
             .catch((err) => {
               console.error('[custom-model] periodic re-discovery failed:', getErrorMessage(err));
@@ -4769,7 +5436,7 @@ export class WebServer extends EventEmitter {
     if (!this.testMode) {
       this.cleanup.setInterval(
         () => {
-          detectCustomModelSwapDisplacements(this.sessions.values(), this._customModelDisplacedNotified)
+          detectCustomModelSwapDisplacements(this.sessions.values(), this._customModelDisplacedNotified, this.modelAsleep)
             .then((displacements) => {
               for (const displacement of displacements) {
                 this.broadcast(SseEvent.CustomModelSwappedOut, displacement);
@@ -5182,6 +5849,67 @@ export class WebServer extends EventEmitter {
       );
       if (this.sessions.has(sessionId))
         throw new Error('Partial cleanup required: a successor appeared before notification');
+      this.broadcast(SseEvent.SessionDeleted, { id: sessionId });
+    } finally {
+      this.cleaningUp.delete(sessionId);
+      this.killingSessions.delete(sessionId);
+      if (current()) session.markClosing(false);
+    }
+  }
+
+  /**
+   * Forget the office-side viewer of a boxed laptop that no longer exists.
+   *
+   * {@link discardPartiallyBuiltSession} cannot do this: its guarded stop refuses
+   * a boxed viewer (a wrapper proves nothing about the native job behind it) and
+   * needs a live pane, while a laptop that is gone leaves a dead one. Here the
+   * caller's Engine listing is the authority: only when it positively reports no
+   * container under the exact ID this viewer was attached to is the ordinary
+   * local stop used, which ends this office's terminal client and its local
+   * pane and nothing else. The observers and the map entry are removed exactly
+   * as the partial discard removes them, and the persisted record is kept.
+   */
+  async discardAbsentLaptopView(
+    sessionId: string,
+    containerAbsent: (containerId: string) => Promise<boolean>
+  ): Promise<void> {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    const owner = session.owner,
+      docker = session.docker;
+    const current = () =>
+      this.sessions.get(sessionId) === session && session.owner === owner && session.docker === docker;
+    const refusal = () => absentLaptopViewRefusal(session, sessionId, this.cleaningUp.has(sessionId));
+    const reason = refusal();
+    if (reason) throw new Error('Laptop viewer discard refused: ' + reason);
+    if (!(await containerAbsent(docker!.containerName)))
+      throw new Error('Laptop viewer discard refused: its laptop container still exists');
+    const changed = !current() ? 'the session changed' : refusal();
+    if (changed) throw new Error('Laptop viewer discard refused: ' + changed);
+    this.cleaningUp.add(sessionId);
+    this.killingSessions.add(sessionId);
+    session.markClosing(true);
+    try {
+      await this.tabLayouts.runFailedSessionRollback(
+        { id: sessionId, owner },
+        async () => {
+          if (!current()) throw new Error('Laptop viewer discard refused: the session changed');
+          await session.stop(true);
+          if (!current()) throw new Error('Laptop viewer discard unconfirmed: the session changed');
+          // From here to the map entry's removal nothing awaits, and the launch
+          // this viewer owned is released first: the state "viewer forgotten,
+          // its launch still live" cannot exist, and a repeat finds no live launch.
+          this.store.releaseAbsentLaptopViewLaunch(session);
+          this.discardPartialSessionObservers(session);
+          this.sessions.delete(sessionId);
+        },
+        () => {
+          if (this.sessions.has(sessionId))
+            throw new Error('Laptop viewer discard unconfirmed: a successor appeared before layout publication');
+        }
+      );
+      if (this.sessions.has(sessionId))
+        throw new Error('Laptop viewer discard unconfirmed: a successor appeared before notification');
       this.broadcast(SseEvent.SessionDeleted, { id: sessionId });
     } finally {
       this.cleaningUp.delete(sessionId);
@@ -5838,6 +6566,7 @@ export class WebServer extends EventEmitter {
   }
 
   async stop(): Promise<void> {
+    for (const hold of this.storeHolds) hold.stop();
     const unsubscribe = this.statePublicationUnsubscribe;
     this.statePublicationUnsubscribe = undefined;
     unsubscribe?.();
@@ -5847,6 +6576,9 @@ export class WebServer extends EventEmitter {
     this.muxMetadataService?.close();
     this.muxMetadataPublisher?.close();
     this.companyWakeReady = false;
+    this.employeeSupervisor?.close();
+    this.planSignIn?.close();
+    this.planFallback?.close();
     this.workerProviderHealth?.close();
     this.hostResumeStream?.close();
     if (this.goalPorts && 'kind' in this.goalPorts) this.goalPorts.close?.();

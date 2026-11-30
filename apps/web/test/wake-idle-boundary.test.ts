@@ -153,3 +153,44 @@ describe('typeAndSubmit idle gate', () => {
     expect(m.keys).toEqual(['wake', 'Enter']);
   });
 });
+
+describe('a pane right after an Enter', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('is not idle for another write until the turn has had time to show and the submit check has decided', async () => {
+    vi.useFakeTimers();
+    const h = await harness('claude', CLAUDE_EMPTY);
+    // A chat wake is pressed: the pane does not look busy yet and the composer reads empty.
+    expect(await h.session.writeViaMux('wake\r', { requireIdle: true, requireEmptyComposer: true })).toBe(true);
+    expect(h.mux.sendInput).toHaveBeenCalledOnce();
+    // A /model, a goal or another delivery a moment later must not pass.
+    expect(h.session.composerProvablyIdle()).toBe(false);
+    expect(await h.session.writeViaMux('/model opus\r', { requireIdle: true, requireEmptyComposer: true })).toBe(false);
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(await h.session.writeViaMux('/model opus\r', { requireIdle: true, requireEmptyComposer: true })).toBe(false);
+    expect(h.mux.sendInput).toHaveBeenCalledOnce();
+    // The turn never showed: once the check has decided and the window has passed, the pane is idle again.
+    await vi.advanceTimersByTimeAsync(3_000);
+    expect(h.session.composerProvablyIdle()).toBe(true);
+    expect(await h.session.writeViaMux('/model opus\r', { requireIdle: true, requireEmptyComposer: true })).toBe(true);
+  });
+});
+
+describe('the moment after an Enter, when the wall clock steps', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('is measured on the monotonic clock: a clock set back does not hold every write for as long', async () => {
+    vi.useFakeTimers();
+    const h = await harness('claude', CLAUDE_EMPTY);
+    expect(await h.session.writeViaMux('wake\r', { requireIdle: true, requireEmptyComposer: true })).toBe(true);
+    await vi.advanceTimersByTimeAsync(6_000);
+    // The wall clock is set back an hour (an NTP step): the Enter was not "an hour in the future".
+    vi.setSystemTime(Date.now() - 60 * 60_000);
+    expect(h.session.composerProvablyIdle()).toBe(true);
+    expect(await h.session.writeViaMux('/model opus\r', { requireIdle: true, requireEmptyComposer: true })).toBe(true);
+  });
+});

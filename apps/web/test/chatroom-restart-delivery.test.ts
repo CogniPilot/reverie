@@ -1,6 +1,6 @@
 import {TerminalInputAttempt} from '../src/terminal-input-outcome.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ChatroomService, type ChatSessionLike } from '../src/chatroom-service.js';
@@ -47,14 +47,16 @@ function fixture(database = false) {
       },
     });
   const alerts: string[] = [];
-  const create = async (deferDeliveryRecovery = false) => {
+  const create = async (deferDeliveryRecovery = false, restoring?: (id: string) => boolean) => {
     const s = new ChatroomService({
       file: join(dir, 'chatrooms.json'),
       deferDeliveryRecovery,
+      restoring,
       database: database ? join(dir, 'chat.db') : undefined,
       getSession: (id) => sessions.get(id),
       broadcast: () => {},
       now: () => clock,
+      reopenFirstMs: 20,
       alert: (text) => {
         alerts.push(text);
         if (alertThrows) throw new Error('notification transport unavailable');
@@ -851,7 +853,7 @@ describe('pending delivery durability', () => {
     store.close();
   });
 
-  it('a failed durable write stops delivery before any pane input', async () => {
+  it('a failed durable write stops delivery before any pane input and keeps the identity owed', async () => {
     const file = join(mkdtempSync(join(tmpdir(), 'pending-delivery-')), 'pending.db');
     const store = PendingDeliveryStore.open(file);
     const write = vi.fn(async () => true);
@@ -861,15 +863,23 @@ describe('pending delivery durability', () => {
       pendingStore: () => store,
       onPersistenceError: alert,
     });
-    vi.spyOn(store, 'add').mockImplementation(() => {
+    const add = vi.spyOn(store, 'add').mockImplementation(() => {
       throw new Error('disk full');
     });
-    expect(() =>
-      d.enqueue('alice', { id: 'room', name: 'Workshop' }, 'message', { messageId: 'm', durable: true })
-    ).toThrow('disk full');
+    // The message is committed: its identity is owed, not thrown away, and nothing is typed for it.
+    d.enqueue('alice', { id: 'room', name: 'Workshop' }, 'message', { messageId: 'm', durable: true });
+    d.enqueue('alice', { id: 'room', name: 'Workshop' }, 'second', { messageId: 'n', durable: true });
     await d.flushAll();
     expect(write).not.toHaveBeenCalled();
     expect(alert).toHaveBeenCalledOnce();
+    expect(d.persistenceHeld).toBe(true);
+    add.mockRestore();
+    d.resumePersistence(store);
+    expect(d.persistenceHeld).toBe(false);
+    expect(store.list()).toMatchObject([
+      { sessionId: 'alice', messageId: 'm', state: 'queued' },
+      { sessionId: 'alice', messageId: 'n', state: 'queued' },
+    ]);
     d.stop();
     store.close();
   });
@@ -939,5 +949,273 @@ describe('pending delivery durability', () => {
     db.exec('PRAGMA user_version = 2');
     db.close();
     expect(() => PendingDeliveryStore.open(future)).toThrow('Unsupported pending delivery schema');
+  });
+});
+
+describe('restart delivery while one terminal is still being restored', () => {
+  it('delivers to everyone else at once and to that member once its terminal is back, losing nothing', async () => {
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    a.addMember(room.id, 'bob', {});
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task from before the restart', ['alice', 'bob']);
+    await f.stop(a);
+    f.ready();
+    // The office restarted: bob's terminal is back, alice's laptop runs but her terminal is not attached yet.
+    const alice = f.sessions.get('alice')!;
+    f.sessions.delete('alice');
+    const restoring = new Set(['alice']);
+    const b = await f.create(true, (id) => restoring.has(id));
+    await b.startDelivery();
+    b.post(room.id, { kind: 'user', name: 'Owner' }, 'task during the restore', ['alice']);
+    await b.delivery.flushAll();
+    expect(f.writes.bob).toHaveLength(1);
+    expect(f.writes.bob[0]).toContain('task from before the restart');
+    expect(f.writes.alice).toEqual([]);
+    expect(b.delivery.waitingFor('alice')?.reason).toBe('restoring');
+    // Her terminal is attached again: what waited for her is delivered once.
+    f.sessions.set('alice', alice);
+    restoring.delete('alice');
+    await b.resumeDelivery('alice');
+    f.tick();
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+    expect(f.writes.alice[0]).toContain('task from before the restart');
+    expect(f.writes.alice[0]).toContain('task during the restore');
+    expect(f.writes.bob).toHaveLength(1);
+  });
+});
+
+describe('chat delivery reopens by itself when storage works again', () => {
+  it('pauses delivery on a failed pending write and resumes it in place, delivering the owed message once', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    f.ready();
+    let full = true;
+    const add = PendingDeliveryStore.prototype.add;
+    const probe = PendingDeliveryStore.prototype.probe;
+    vi.spyOn(PendingDeliveryStore.prototype, 'add').mockImplementation(function (this: PendingDeliveryStore, entry) {
+      if (full) throw new Error('database or disk is full');
+      return add.call(this, entry);
+    });
+    vi.spyOn(PendingDeliveryStore.prototype, 'probe').mockImplementation(function (this: PendingDeliveryStore) {
+      if (full) throw new Error('database or disk is full');
+      return probe.call(this);
+    });
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task while the disk is full', ['alice']);
+    await a.delivery.flushAll();
+    expect(f.writes.alice).toEqual([]);
+    expect(f.alerts).toEqual([expect.stringMatching(/^Chat delivery paused/)]);
+    expect(() => a.post(room.id, { kind: 'user', name: 'Owner' }, 'refused', ['alice'])).toThrow(/read-only for now/);
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    expect(f.alerts).toHaveLength(1);
+    full = false;
+    await vi.waitFor(() => expect(f.alerts.at(-1)).toMatch(/^Chat works again/), { timeout: 5_000 });
+    expect(f.alerts.join('\n')).not.toMatch(/restart/i);
+    await a.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+    expect(f.writes.alice[0]).toContain('task while the disk is full');
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'after the disk was freed', ['alice']);
+    f.ready();
+    await a.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(2);
+    expect(f.writes.alice[1]).toContain('after the disk was freed');
+  });
+
+  it('starts chat when the pending delivery store cannot be opened, and opens it later by itself', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const f = fixture(true);
+    const pending = join(f.dir, 'chat-pending-delivery.db');
+    mkdirSync(pending);
+    const a = await f.create();
+    expect(f.alerts).toEqual([expect.stringMatching(/^Chat delivery paused/)]);
+    expect(a.rooms()).toEqual([]);
+    rmSync(pending, { recursive: true });
+    await vi.waitFor(() => expect(f.alerts.at(-1)).toMatch(/^Chat works again/), { timeout: 5_000 });
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    f.ready();
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'first task', ['alice']);
+    await a.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+    expect(statSync(pending).isFile()).toBe(true);
+  });
+});
+
+describe('restart delivery while a terminal is restored and storage is down', () => {
+  it('leaves a restored member to the reopen while delivery waits for storage, and delivers to it once', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    a.addMember(room.id, 'bob', {});
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task from before the restart', ['alice']);
+    await f.stop(a);
+    f.ready();
+    const alice = f.sessions.get('alice')!;
+    f.sessions.delete('alice');
+    const restoring = new Set(['alice']);
+    const b = await f.create(true, (id) => restoring.has(id));
+    await b.startDelivery();
+    // The disk fills: delivery waits for its pending store.
+    let full = true;
+    const add = PendingDeliveryStore.prototype.add;
+    const probe = PendingDeliveryStore.prototype.probe;
+    vi.spyOn(PendingDeliveryStore.prototype, 'add').mockImplementation(function (this: PendingDeliveryStore, entry) {
+      if (full) throw new Error('database or disk is full');
+      return add.call(this, entry);
+    });
+    vi.spyOn(PendingDeliveryStore.prototype, 'probe').mockImplementation(function (this: PendingDeliveryStore) {
+      if (full) throw new Error('database or disk is full');
+      return probe.call(this);
+    });
+    b.post(room.id, { kind: 'user', name: 'Owner' }, 'task for bob', ['bob']);
+    expect(b.delivery.persistenceHeld).toBe(true);
+    // Alice's terminal is back while storage is still down: nothing is recovered or typed for her yet.
+    f.sessions.set('alice', alice);
+    restoring.delete('alice');
+    await b.resumeDelivery('alice');
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toEqual([]);
+    // Storage works again: the reopen rebuilds every queue, hers included, and each line goes in once.
+    full = false;
+    await vi.waitFor(() => expect(f.alerts.at(-1)).toMatch(/^Chat works again/), { timeout: 5_000 });
+    f.tick();
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+    expect(f.writes.alice[0]).toContain('task from before the restart');
+    expect(f.writes.bob).toHaveLength(1);
+    expect(f.writes.bob[0]).toContain('task for bob');
+    await b.resumeDelivery('alice');
+    f.tick();
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+  });
+});
+
+describe('what other services wait for after a restart', () => {
+  it('says a session is still being restored until its deliveries from before the restart are queued again', async () => {
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    a.addMember(room.id, 'bob', {});
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task from before the restart', ['alice', 'bob']);
+    await f.stop(a);
+    f.ready();
+    const restoring = new Set(['alice']);
+    const b = await f.create(true, (id) => restoring.has(id));
+    expect(b.deliveryRestoring('bob')).toBe(true);
+    await b.startDelivery();
+    expect(b.deliveryRestoring('bob')).toBe(false);
+    expect(b.deliveryRestoring('alice')).toBe(true);
+    restoring.delete('alice');
+    await b.resumeDelivery('alice');
+    expect(b.deliveryRestoring('alice')).toBe(false);
+  });
+});
+
+describe('a terminal restore that passed its deadline', () => {
+  it('keeps the member’s deliveries from before the restart until its terminal is back, losing nothing', async () => {
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task from before the restart', ['alice']);
+    await f.stop(a);
+    f.ready();
+    const alice = f.sessions.get('alice')!;
+    f.sessions.delete('alice');
+    const restoring = new Set(['alice']);
+    const b = await f.create(true, (id) => restoring.has(id));
+    await b.startDelivery();
+    // The attach was given up at its deadline and returned without a terminal: delivery resumes with none.
+    restoring.delete('alice');
+    await b.resumeDelivery('alice');
+    expect(b.deliveryRestoring('alice')).toBe(true);
+    // What is posted to her meanwhile is kept with it.
+    b.post(room.id, { kind: 'user', name: 'Owner' }, 'task while the terminal is missing', ['alice']);
+    await b.delivery.flushAll();
+    expect(b.delivery.waitingFor('alice')?.reason).toBe('restoring');
+    // A later attach brings the terminal back.
+    f.sessions.set('alice', alice);
+    await b.resumeDelivery('alice');
+    f.tick();
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+    expect(f.writes.alice[0]).toContain('task from before the restart');
+    expect(f.writes.alice[0]).toContain('task while the terminal is missing');
+  });
+});
+
+describe('a message posted while a terminal is restored', () => {
+  it('is queued once, after what was owed from before the restart', async () => {
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task from before the restart', ['alice']);
+    await f.stop(a);
+    f.ready();
+    const alice = f.sessions.get('alice')!;
+    f.sessions.delete('alice');
+    const restoring = new Set(['alice']);
+    const b = await f.create(true, (id) => restoring.has(id));
+    await b.startDelivery();
+    b.post(room.id, { kind: 'user', name: 'Owner' }, 'task during the restore', ['alice']);
+    f.sessions.set('alice', alice);
+    restoring.delete('alice');
+    alice.isWorking = true; // mid-turn: the queue stays as it is for a look
+    await b.resumeDelivery('alice');
+    const text = (id: string) => room.messages.concat(b.room(room.id)!.messages).find((m) => m.id === id)?.text;
+    expect(b.delivery.queuedMessagesFor('alice').map((m) => text(m.messageId))).toEqual([
+      'task from before the restart',
+      'task during the restore',
+    ]);
+    alice.isWorking = false;
+    f.tick();
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+  });
+});
+
+describe('a member whose terminal attach was given up, through a storage reopen', () => {
+  it('keeps its deliveries through a full recovery, and has them delivered once its terminal is back by any way', async () => {
+    const f = fixture(true);
+    const a = await f.create();
+    const room = a.createRoom('Workshop', undefined);
+    a.addMember(room.id, 'alice', {});
+    a.post(room.id, { kind: 'user', name: 'Owner' }, 'task from before the restart', ['alice']);
+    await f.stop(a);
+    f.ready();
+    const alice = f.sessions.get('alice')!;
+    f.sessions.delete('alice');
+    const restoring = new Set(['alice']);
+    const b = await f.create(true, (id) => restoring.has(id));
+    await b.startDelivery();
+    restoring.delete('alice');
+    await b.resumeDelivery('alice'); // the attach was given up: no terminal
+    // Storage came back: the reopen rebuilds every queue with a full recovery.
+    await (b as unknown as { recoverPendingDeliveries(): Promise<void> }).recoverPendingDeliveries();
+    expect(b.deliveryRestoring('alice')).toBe(true);
+    // Her terminal is back through a wake or a rebuild, which tells chat nothing: the next delivery pass finds it.
+    f.sessions.set('alice', alice);
+    await b.delivery.flushAll();
+    await vi.waitFor(() => expect(b.deliveryRestoring('alice')).toBe(false));
+    f.tick();
+    await b.delivery.flushAll();
+    expect(f.writes.alice).toHaveLength(1);
+    expect(f.writes.alice[0]).toContain('task from before the restart');
   });
 });

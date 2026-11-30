@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -64,8 +64,21 @@ describe('employee phone mode prototype', () => {
       schema: 1,
       employees: { 'employee-a': { mode: 'ring', at: 1000001 } },
     });
-    writeFileSync(preferences, JSON.stringify({ schema: 1, employees: { 'employee-b': { mode: 'loud', at: 1 } } }));
-    expect(() => new EmployeeAlertModes(leases, () => now, preferences)).toThrow('Invalid alert preference');
+    const invalid = JSON.stringify({ schema: 1, employees: { 'employee-b': { mode: 'loud', at: 1 } } });
+    writeFileSync(preferences, invalid);
+    // An unreadable file holds only phone modes: the defaults apply, nothing is written over it, and it is read again.
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const held = new EmployeeAlertModes(leases, () => now, preferences);
+    expect(held.held).toBe(true);
+    expect(held.effective('employee-a', DEFAULT_EMPLOYEE_ALERT_MODE)).toEqual({ mode: 'vibrate', source: 'default' });
+    expect(() => held.prefer('employee-a', 'silent')).toThrow('could not be read');
+    expect(() => held.set('employee-a', 'silent', 1000)).toThrow('could not be read');
+    expect(() => held.reload()).toThrow('Invalid alert preference');
+    expect(readFileSync(preferences, 'utf8')).toBe(invalid);
+    writeFileSync(preferences, JSON.stringify({ schema: 1, employees: { 'employee-a': { mode: 'ring', at: 1 } } }));
+    held.reload();
+    expect(held.held).toBe(false);
+    expect(held.preference('employee-a')).toBe('ring');
     expect(() => modes.prefer('employee-a', 'loud' as never)).toThrow();
   });
   it.each([0, -1, Infinity, NaN, MAX_ALERT_LEASE_MS + 1])('refuses unbounded/invalid duration %s', (duration) => {

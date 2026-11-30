@@ -262,11 +262,55 @@ it.each(['write', 'file-sync', 'directory-sync', 'directory-close'] as const)(
     expect(failure).toMatchObject({
       cause: { error: { error: primary, renameIssued: phase.startsWith('directory') } },
     });
-    incident(f.store);
+    // Before the rename the real file is untouched: the writer retries by itself instead of holding.
+    if (phase.startsWith('directory')) incident(f.store);
+    else expect(f.store.getStatus()).toMatchObject({ kind: 'retrying' });
     if (phase.startsWith('directory')) expect(JSON.parse(await readFile(f.file, 'utf8'))[0].name).toBe('original');
     else expect(storage.rename).not.toHaveBeenCalled();
   }
 );
+
+it('retries a write that never replaced the saved file and resumes normal writing on the first success', async () => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    const f = await fixture();
+    const actual = await vi.importActual<typeof storage>('node:fs/promises');
+    const full = () => Object.assign(new Error('no space left on device'), { code: 'ENOSPC' });
+    let failures = 2;
+    vi.mocked(storage.open).mockImplementation(async (...args) => {
+      const handle = await actual.open(...args);
+      if (args[0] !== f.directory && failures > 0) {
+        failures--;
+        vi.spyOn(handle, 'writeFile').mockRejectedValueOnce(full());
+      }
+      return handle;
+    });
+    const statuses: string[] = [];
+    f.store.onStatus((status) => {
+      statuses.push(status.kind);
+    });
+    f.store.request([row('first')]);
+    await expect(f.store.flush()).rejects.toThrow('tried again automatically');
+    f.store.request([row('newest')]);
+    await expect(f.store.flush()).rejects.toThrow('tried again automatically');
+    expect(f.store.getStatus()).toMatchObject({ kind: 'retrying', retryInMs: 1_000 });
+    await vi.advanceTimersByTimeAsync(1_000);
+    await f.store.flush().catch(() => undefined);
+    expect(f.store.getStatus()).toMatchObject({ kind: 'retrying', retryInMs: 2_000 });
+    await vi.advanceTimersByTimeAsync(2_000);
+    await f.store.flush();
+    expect(JSON.parse(await readFile(f.file, 'utf8'))[0].name).toBe('newest');
+    expect(f.store.getStatus()).toMatchObject({ kind: 'no-hold-observed' });
+    f.store.request([row('later')]);
+    await f.store.flush();
+    expect(JSON.parse(await readFile(f.file, 'utf8'))[0].name).toBe('later');
+    expect(statuses).toEqual(['retrying', 'no-hold-observed']);
+    expect(storage.rename).toHaveBeenCalledTimes(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it('joins the original pending I/O after a later snapshot serialization fails', async () => {
   const f = await fixture(),

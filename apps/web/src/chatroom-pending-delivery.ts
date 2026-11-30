@@ -166,6 +166,16 @@ export class PendingDeliveryStore {
     this.db.prepare(`DELETE FROM pending WHERE ${parts.join(' AND ')}`).run(...values);
   }
 
+  /** A test write that leaves nothing behind: one row written and removed in one committed transaction. Throws while writes fail. */
+  probe(): void {
+    if (this.closed) throw new Error('Pending delivery store is closed');
+    const id = `probe-${randomUUID()}`;
+    this.transaction(() => {
+      this.db.prepare("INSERT INTO pending VALUES (?, '', '', '', 0, 0, 'queued')").run(id);
+      this.db.prepare('DELETE FROM pending WHERE id = ?').run(id);
+    });
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

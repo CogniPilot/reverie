@@ -11,6 +11,8 @@ mod claim;
 mod diagnostic;
 mod invalid_create;
 pub(crate) use invalid_create::PROOF as INVALID_CREATE_PROOF;
+mod retention;
+pub(crate) use retention::RecordedRoot;
 #[cfg(test)]
 mod tests;
 
@@ -51,11 +53,20 @@ impl Plan {
         )
     }
     pub(super) fn source_matches(&self, current: &Value) -> Result<()> {
+        self.source_matches_topology(current, self.network_topology.as_ref())
+    }
+    /// As `source_matches`, with `topology` in place of the frozen one, such as
+    /// the frozen one with the default bridge an Engine restart recreated.
+    pub(super) fn source_matches_topology(
+        &self,
+        current: &Value,
+        topology: Option<&crate::networks::Topology>,
+    ) -> Result<()> {
         require(
             model::projection(current) == model::projection(&self.source),
             "DEPLOYMENT_SOURCE_CHANGED",
         )?;
-        if let Some(topology) = &self.network_topology {
+        if let Some(topology) = topology {
             topology.require_container(current)?;
         }
         Ok(())
@@ -132,6 +143,11 @@ impl Plan {
                 model::validate_profile_body(&self.source, &self.body, profile)?;
             }
         }
+        require(
+            self.preview.model_container
+                == model::model_container::preview(&self.source, &self.body, &self.container)?,
+            "DEPLOYMENT_OPERATION_MODEL_CONTAINER_INVALID",
+        )?;
         require(
             self.preview.claim_adoption
                 == self
@@ -220,6 +236,11 @@ impl Operation {
     }
     fn read_record(&self, name: &str) -> Result<Value> {
         let path = self.directory.join(format!("{name}.json"));
+        if std::fs::symlink_metadata(&path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        {
+            return Err(DeploymentError::missing_record(name));
+        }
         private(&path, false)?;
         let value: Value = serde_json::from_slice(&read_bounded(&path, 64 * 1024)?)?;
         require(
@@ -308,6 +329,8 @@ impl Operation {
                 None
             },
             diagnostic: self.snapshot_diagnostic()?,
+            automatic_restore: self.automatic_restore()?,
+            external_start: self.external_start()?,
             readiness_failure: None,
         })
     }

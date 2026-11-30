@@ -11,6 +11,7 @@ import { flattenOwnerSessionOrder, type TabLayout } from '../src/tab-layout.js';
 import { WebServer } from '../src/web/server.js';
 import { SseEvent } from '../src/web/sse-events.js';
 import type {Session} from '../src/session.js';
+import { StoreHold } from '../src/held-store.js';
 
 describe('Stable HTTP contract (live server)', () => {
   let server: WebServer;
@@ -92,6 +93,28 @@ describe('Stable HTTP contract (live server)', () => {
       internals.store.setSessionOrder(previousOrder);
       internals.cachedLightState = null;
       internals.cachedSessionsList = null;
+    }
+  });
+
+  it('shows a regular user only which features are held, never the file or the reason', async () => {
+    const internals = server as unknown as {
+      getLightState(identity?: { username: string; role: 'admin' | 'user' }): Record<string, unknown>;
+    };
+    const hold = new StoreHold('board.json', 'the Board', () => {
+      throw new Error('EIO: i/o error, open /srv/private/data/board.json');
+    }, { log: () => undefined });
+    try {
+      await hold.attempt();
+      vi.stubEnv('REVERIE_MULTIUSER', '1');
+      const user = JSON.stringify(internals.getLightState({ username: 'alice', role: 'user' }).heldStores);
+      expect(JSON.parse(user)).toEqual([{ feature: 'the Board' }]);
+      expect(user).not.toContain('/srv/private');
+      expect(internals.getLightState({ username: 'root', role: 'admin' }).heldStores).toEqual([
+        expect.objectContaining({ store: 'board.json', reason: expect.stringContaining('/srv/private') }),
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+      hold.stop();
     }
   });
 

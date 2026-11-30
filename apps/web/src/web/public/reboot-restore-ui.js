@@ -127,8 +127,9 @@ Object.assign(ReverieApp.prototype, {
   },
 
   /** Re-read the offer after a reconnect, for a tab that was open across the reboot. */
-  async refreshRebootRestoreBanner() {
-    const data = await this._apiJson('/api/reboot-restore');
+  async refreshRebootRestoreBanner(signal) {
+    const data = await this._apiJson('/api/reboot-restore', signal ? { signal } : {});
+    if (signal?.aborted) return;
     this._rebootRestoreSessions = data?.sessions ?? [];
     this.renderRebootRestoreBanner();
   },

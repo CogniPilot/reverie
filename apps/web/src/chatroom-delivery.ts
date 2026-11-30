@@ -19,7 +19,7 @@ import { isChatRaster } from './chat-image-paths.js';
 
 import { sharedAttachmentPath } from './shared-attachments.js';
 import { randomUUID } from 'node:crypto';
-import type { PendingDeliveryStore } from './chatroom-pending-delivery.js';
+import type { PendingDelivery, PendingDeliveryStore } from './chatroom-pending-delivery.js';
 import { chatReadCommand, cutQuoted, quoteChatBody, quoteForPane, QUOTE_REOPEN } from './pane-quote.js';
 import type { ChatMember, ChatMessage, ChatRoom } from './chatroom-store.js';
 import { USER_RECIPIENT, isDm, textMentions } from './chatroom-store.js';
@@ -27,6 +27,7 @@ import { getCli } from './config/cli-registry/registry.js';
 import { findDeliveredTurn, markTranscript, type TranscriptMark } from './claude-delivery-evidence.js';
 import { STOCK_CLIS } from './config/cli-registry/stock.js';
 import { composerGlyphVerified } from './session-submit-verifier.js';
+import { failedAtOnce, lastPaneTurn } from './pane-turn-outcome.js';
 
 /**
  * Does a pane of this mode take room text as a prompt? Delivery TYPES the text and presses
@@ -67,15 +68,25 @@ export interface DeliverySession {
   readonly paneDialog?: string | null;
   readonly pid: number | null;
   readonly mode: string;
-  canAcceptChatInput?(): boolean;
+  /** `screen`: a styled capture read just before (readScreenStyledAsync); without it the pane is read now. */
+  canAcceptChatInput?(screen?: string | null): boolean;
   /** Idle with a composer proven empty on screen (only harnesses whose composer glyph is verified); false when unsure. */
-  composerProvablyIdle?(): boolean;
+  composerProvablyIdle?(screen?: string | null): boolean;
+  /** The same capture as readScreen without holding the event loop while the pane answers. */
+  readScreenStyledAsync?(): Promise<string | null>;
   /** The session's own Claude transcript (claude-delivery-evidence.ts), when it has exactly one; otherwise undefined. */
   claudeTranscript?(): Promise<string | undefined>;
   writeViaMux(
     data: string,
     options?: { opencodeGuard?: boolean; requireIdle?: boolean; requireEmptyComposer?: boolean; onIdleRefused?: () => void; onOutcome?: (outcome: 'submitted' | 'stranded' | 'unverified') => void }
   ): Promise<boolean>;
+  /**
+   * Press Enter for `text` that this office typed earlier and that is still the whole composer of an otherwise idle pane.
+   * Types and clears nothing; false when the pane is not in exactly that state (Session.resubmitStranded).
+   */
+  resubmitStranded?(text: string, onOutcome?: (outcome: 'submitted' | 'stranded' | 'unverified') => void): boolean;
+  /** The pane's visible screen, styles kept, or null (Session.readScreen). Read for how the last wake's turn ended. */
+  readScreen?(): string | null;
 }
 
 /** A chat message that was in a delivery line. */
@@ -85,12 +96,21 @@ export interface DeliveredMessage {
 }
 
 export interface DeliveryDeps {
+  /** Called at the start of every pass over the queues (`flushAll`): the owner of delivery looks at what waits. */
+  beforeFlushAll?: () => void;
   /** A seat's waking lines have waited STALLED_ALERT_MS for a reason other than a busy turn (checkStalled). */
   onStalled?: (sessionId: string, stall: DeliveryStall) => void;
   /** When an unconfirmed Claude line is looked for in the session's transcript (TRANSCRIPT_CHECK_DELAYS_MS by default). */
   transcriptCheckDelaysMs?: readonly number[];
   /** False while the server is restoring its session registry; missing entries are not gone yet. */
   isReady?: () => boolean;
+  /**
+   * True while the office is still attaching this one session's terminal after it started (its laptop runs; the
+   * office has not reached it, or the attach has not finished). Its missing entry is not gone yet and nothing is
+   * typed into it: its queue waits for it, as the whole registry did before delivery started. Every other session
+   * is delivered to meanwhile.
+   */
+  restoring?: (sessionId: string) => boolean;
   /** Opened before delivery starts; only message identities are persisted. */
   pendingStore?: () => PendingDeliveryStore | undefined;
   onPersistenceError?: (error: unknown) => void;
@@ -163,6 +183,8 @@ export const MAX_DELIVERY_CHARS = 3000;
 export const MAX_PENDING_PER_SESSION = 100;
 /** How many passive (read-later) fragments a session keeps; the oldest drop first. They stay in the room history. */
 export const MAX_PASSIVE_PER_SESSION = 40;
+/** Owed durable identities kept in memory while the pending store fails (the store holds at most 50 000). */
+const MAX_OWED_DELIVERIES = 50_000;
 /**
  * At most this many Reverie notices wait per session for its hook; the oldest go first, and the next notice block says how many
  * were dropped (a notice has no copy in the room history to fall back on).
@@ -564,7 +586,8 @@ function wakeByRoom(
  * shown to the room and the owner.
  */
 export type DeliveryWaitReason =
-  | 'paused' | 'delivery_unavailable' | 'not_running' | 'dialog_open' | 'working' | 'input_closed' | 'unconfirmed_unread' | 'not_idle';
+  | 'paused' | 'delivery_unavailable' | 'not_running' | 'dialog_open' | 'working' | 'input_closed' | 'unconfirmed_unread' | 'not_idle'
+  | 'provider_error' | 'restoring';
 
 /** Plain words for each reason, as the member list and `agent chat who` show them. */
 export const DELIVERY_WAIT_TEXT: Readonly<Record<DeliveryWaitReason, string>> = {
@@ -575,8 +598,19 @@ export const DELIVERY_WAIT_TEXT: Readonly<Record<DeliveryWaitReason, string>> = 
   working: 'busy with a turn',
   input_closed: 'its terminal is not taking chat input',
   unconfirmed_unread: 'earlier lines are unconfirmed and its composer is not provably empty',
+  restoring: 'the office is still attaching its terminal after a restart',
   not_idle: 'its terminal was not idle when the line was about to be typed',
+  provider_error: 'its last wake ended at once on a provider error, such as a usage limit or a prompt that is too long, so the next one waits a while',
 };
+/** The waits a composer that is not empty causes. Only a seat held by one of them is looked at for an unsent wake line. */
+const COMPOSER_WAITS: ReadonlySet<DeliveryWaitReason> = new Set(['input_closed', 'unconfirmed_unread', 'not_idle']);
+/** How long after Enter was pressed for an unsent wake line it may be pressed for one again: past the composer check's schedule. */
+export const UNSENT_WAKE_RETRY_MS = 2 * 60_000;
+/**
+ * How long the next wake waits after wakes whose turns ended at once on a provider error, by how many did in a row: 2, 5, 15,
+ * then 30 minutes. A turn that started any other way (a model switch, a /compact, the owner's own input) ends the series.
+ */
+export const WAKE_BACKOFF_MS: readonly number[] = [2 * 60_000, 5 * 60_000, 15 * 60_000, 30 * 60_000];
 
 /** A seat whose waking lines have waited this long, for any reason but a busy turn, is reported (once per wait). */
 export const STALLED_ALERT_MS = 10 * 60_000;
@@ -603,11 +637,17 @@ export class ChatroomDelivery {
   /** The rooms the most recent line written to each session came from (one entry per room, in order of appearance). */
   private lastRooms = new Map<string, { roomIds: string[]; at: number }>();
   private inFlight = new Set<string>();
+  /** Sessions whose pane a flush is reading before its checks (preRead); a second flush meanwhile does nothing. */
+  private readonly screening = new Set<string>();
   private promptPauses = new Map<string, number>();
   /** The latest reason a session's queue was left untyped, and since when that reason has held; cleared by a written line. */
   private waits = new Map<string, { reason: DeliveryWaitReason; since: number }>();
   /** The wait last reported as stalled for each session, and when. */
   private stalledReported = new Map<string, { since: number; at: number }>();
+  /** When Enter was last asked for an unsent wake line of each session (takeUpUnsentWake). */
+  private unsentWakeTaken = new Map<string, number>();
+  /** Wakes in a row whose turns ended at once on a provider error, the time the next may go in, and whether the newest is counted. */
+  private wakeBackoff = new Map<string, { failures: number; until: number; counted: boolean }>();
 
   /** When the oldest line that would wake the session was queued; undefined when none is queued. */
   private oldestWaking(sessionId: string): number | undefined {
@@ -654,13 +694,114 @@ export class ChatroomDelivery {
   }
 
   /** The pane state that keeps a line from being typed now, in the order a person would fix it. */
-  private paneWait(session: { pid: number | null; isWorking?: boolean; paneDialog?: unknown; canAcceptChatInput?: () => boolean }):
-    DeliveryWaitReason | undefined {
+  private paneWait(
+    session: { pid: number | null; isWorking?: boolean; paneDialog?: unknown; canAcceptChatInput?: (screen?: string | null) => boolean },
+    screen?: string | null
+  ): DeliveryWaitReason | undefined {
     if (session.pid === null) return 'not_running';
     if (session.paneDialog) return 'dialog_open';
     if (session.isWorking) return 'working';
-    if (session.canAcceptChatInput?.() === false) return 'input_closed';
+    if (session.canAcceptChatInput?.(screen) === false) return 'input_closed';
     return undefined;
+  }
+
+  /**
+   * Whether a flush reads the pane off the event loop before its checks: only a session that can, and only when no
+   * check that needs no screen already holds the line. Otherwise nothing is awaited and the checks read the pane
+   * themselves, as they always did.
+   */
+  private preReads(session: DeliverySession): boolean {
+    return !!session.readScreenStyledAsync && session.pid !== null && !session.paneDialog && !session.isWorking;
+  }
+
+  /**
+   * The pane's styled screen for the checks a flush makes before it writes, read off the event loop. False when the
+   * session's queue changed during the read: the next poll looks again. The write itself reads the pane again, at
+   * once, before its first key.
+   */
+  private async preRead(sessionId: string, session: DeliverySession, queue: Pending[]): Promise<string | null | false> {
+    if (this.screening.has(sessionId)) return false;
+    this.screening.add(sessionId);
+    let screen: string | null;
+    try {
+      screen = await session.readScreenStyledAsync!();
+    } catch {
+      screen = null;
+    } finally {
+      this.screening.delete(sessionId);
+    }
+    const moved = this.deps.getSession(sessionId) !== session || this.queues.get(sessionId) !== queue ||
+      this.inFlight.has(sessionId) || this.promptPauses.has(sessionId) || this.persistenceFailed;
+    return moved ? false : screen;
+  }
+
+  /**
+   * A wake line that was typed and never submitted must not hold the seat for good. The office types the text and its Enter
+   * as two steps, and withholds the Enter whenever it cannot see, right then, that the composer holds exactly that text: a
+   * pane it could not read (a laptop it had just lost its connection to), a gate that closed while the text settled, a CLI
+   * that ignored the Enter. The text then stays in the composer. Every later wake needs an empty composer, so none was ever
+   * typed again and the member was unreachable until someone cleared that line by hand.
+   *
+   * The wake line is the only text delivery types, a constant that carries no message. When it is the WHOLE composer of a
+   * pane that is idle in every other respect, the session presses Enter for it (Session.resubmitStranded), under the same
+   * rule as any wake: only while the complete composer is still exactly that line. Nothing is typed here and nothing is
+   * cleared, so a line a person added to is never touched. The turn that Enter starts reads what is queued; the queue and
+   * the unconfirmed earlier lines are left as they are and settle through the member's own read.
+   *
+   * It is looked for only on a seat whose last attempt was held by a composer that was not empty, so a seat that takes its
+   * lines pays nothing for it, and at most once per UNSENT_WAKE_RETRY_MS. The seat's wait keeps its reason and its start: a
+   * line that no Enter moves is still reported as stalled.
+   */
+  private takeUpUnsentWake(sessionId: string, session: DeliverySession): boolean {
+    const wait = this.waits.get(sessionId);
+    if (!wait || !COMPOSER_WAITS.has(wait.reason) || !session.resubmitStranded) return false;
+    const now = (this.deps.now ?? Date.now)();
+    if (now - (this.lastDelivered.get(sessionId) ?? 0) < DELIVERY_SPACING_MS) return false;
+    const before = this.unsentWakeTaken.get(sessionId);
+    if (before !== undefined && now - before < UNSENT_WAKE_RETRY_MS) return false;
+    let taken = false;
+    try {
+      taken = session.resubmitStranded(WAKE_LINE) === true;
+    } catch {
+      taken = false;
+    }
+    if (!taken) return false;
+    this.unsentWakeTaken.set(sessionId, now);
+    this.lastDelivered.set(sessionId, now);
+    this.wakeWent(sessionId);
+    this.checkStalled(sessionId);
+    return true;
+  }
+
+  /**
+   * Whether the next wake must wait because the wakes before it failed at once. Observed 2026-11-27: an employee's every turn
+   * ended at once on "Prompt is too long · automatic compaction failed: You've hit your Fable limit", and delivery typed the
+   * same wake a dozen times into it. Now, when the newest turn on screen is a wake that ended on a provider error row with no
+   * tool call or answer, the next wake waits WAKE_BACKOFF_MS by the number of such wakes in a row. Read from the screen each
+   * time, so a turn started any other way (a /model, a /compact, the owner's own input) ends the series at once. A pane
+   * that cannot be read, or a CLI whose turns this reader does not know, never waits here.
+   */
+  private failedWakeWait(sessionId: string, session: DeliverySession, now: number, screen?: string | null): boolean {
+    const glyph = getCli(session.mode)?.capabilities.workDetect?.promptGlyph ?? '';
+    const turn = lastPaneTurn((screen !== undefined ? screen : session.readScreen?.()) ?? null, glyph);
+    if (!failedAtOnce(turn) || turn?.prompt !== WAKE_LINE) {
+      this.wakeBackoff.delete(sessionId);
+      return false;
+    }
+    let backoff = this.wakeBackoff.get(sessionId);
+    if (!backoff?.counted) {
+      const failures = (backoff?.failures ?? 0) + 1;
+      const delay = WAKE_BACKOFF_MS[Math.min(failures, WAKE_BACKOFF_MS.length) - 1]!;
+      backoff = { failures, until: now + delay, counted: true };
+      this.wakeBackoff.set(sessionId, backoff);
+    }
+    return now < backoff.until;
+  }
+
+  /** A wake went in: how its turn ends is counted at the next look. */
+  private wakeWent(sessionId: string): void {
+    const backoff = this.wakeBackoff.get(sessionId);
+    if (backoff) backoff.counted = false;
   }
 
   /** Keep queued chat durable while a migration owns a session's composer. */
@@ -679,6 +820,12 @@ export class ChatroomDelivery {
   private omitted = new Map<string, number>();
   private timer: ReturnType<typeof setInterval> | undefined;
   private persistenceFailed = false;
+  /**
+   * Durable identities of committed messages that could not be saved while persistence failed. Nothing was typed for
+   * them; they are written first when persistence comes back (`resumePersistence`), so the start-up recovery delivers
+   * them like any other queued identity. Bounded like the store itself.
+   */
+  private owed: PendingDelivery[] = [];
   private inspectionHolds = new Map<string, Map<string, DeliveredMessage>>();
   /** Transcript turns that already confirmed a delivery, per session: one turn never confirms two. */
   private confirmedTurns = new Map<string, Set<number>>();
@@ -749,6 +896,47 @@ export class ChatroomDelivery {
       this.deps.onPersistenceError?.(error);
       throw error;
     }
+  }
+
+  /** Save one new durable identity, or keep it owed while persistence fails. True when it was saved. */
+  private saveOrOwe(entry: PendingDelivery): boolean {
+    if (!this.persistenceFailed) {
+      try {
+        this.durable((store) => store.add(entry));
+        return true;
+      } catch {
+        /* durable() has stopped delivery and reported the failure. */
+      }
+    }
+    if (this.owed.length < MAX_OWED_DELIVERIES) this.owed.push(entry);
+    else console.error(`[chatroom] delivery to ${entry.sessionId.slice(0, 8)} not recorded: too many owed deliveries`);
+    return false;
+  }
+
+  /** The pending store cannot be used (it did not open): delivery waits, as after a failed write. */
+  holdPersistence(error: unknown): void {
+    if (this.persistenceFailed) return;
+    this.persistenceFailed = true;
+    if (this.timer) clearInterval(this.timer);
+    this.timer = undefined;
+    this.deps.onPersistenceError?.(error);
+  }
+
+  /** Whether delivery waits for its pending store to work again. */
+  get persistenceHeld(): boolean {
+    return this.persistenceFailed;
+  }
+
+  /**
+   * Storage works again: write the owed identities, then accept durable writes again. The caller then rebuilds every
+   * queue from the store with the start-up recovery. Throws, still held, when an owed identity cannot be written.
+   */
+  resumePersistence(store: PendingDeliveryStore): void {
+    while (this.owed.length) {
+      store.add(this.owed[0]);
+      this.owed.shift();
+    }
+    this.persistenceFailed = false;
   }
 
   private discard(pending: Pending[]): void {
@@ -823,6 +1011,8 @@ export class ChatroomDelivery {
     this.lastRooms.delete(sessionId);
     this.omitted.delete(sessionId);
     this.waits.delete(sessionId);
+    this.unsentWakeTaken.delete(sessionId);
+    this.wakeBackoff.delete(sessionId);
   }
 
   /**
@@ -846,19 +1036,25 @@ export class ChatroomDelivery {
       if (options.deliveryId) this.durable((store) => store.remove([options.deliveryId!]));
       return;
     }
-    if (this.deps.isReady?.() !== false && !this.deps.getSession(sessionId)) {
+    if (this.deps.isReady?.() !== false && !this.deps.getSession(sessionId) && !this.deps.restoring?.(sessionId)) {
       this.forget(sessionId);
       return;
     }
     let queue = this.queues.get(sessionId) ?? [];
+    // A recovered identity that is queued already (posted while its terminal was being restored) is queued once.
+    const queued = (p: Pending) => p.deliveryId === options.deliveryId;
+    if (options.deliveryId && (queue.some(queued) || this.preparing.get(sessionId)?.some(queued))) return;
     if (options.brief) queue = queue.filter((p) => !(p.brief && p.roomId === room.id));
     const at = options.at ?? (this.deps.now ?? Date.now)();
     const deliveryId = options.deliveryId ?? (options.durable && options.messageId ? randomUUID() : undefined);
-    if (deliveryId && options.messageId && !options.deliveryId) this.durable((store) => store.add({
-      id: deliveryId, sessionId, roomId: room.id, messageId: options.messageId!,
+    // The message is committed: an identity that cannot be saved now is owed, never lost, and nothing is typed for it.
+    if (deliveryId && options.messageId && !options.deliveryId && !this.saveOrOwe({
+      id: deliveryId, sessionId, roomId: room.id, messageId: options.messageId,
       passive: !!options.passive, at, state: 'queued',
-    }));
-    queue.push({ deliveryId, roomId: room.id, roomName: deliveryRoomName(room), text, localImages: options.localImages, brief: options.brief, notice: options.notice, noticeId: options.notice ? randomUUID() : undefined, messageId: options.messageId, passive: options.passive, noReply: options.noReply, at });
+    })) return;
+    // In the order the messages were posted: one recovered from before a restart goes ahead of those posted since.
+    const before = queue.findIndex((p) => p.at !== undefined && p.at > at);
+    queue.splice(before < 0 ? queue.length : before, 0, { deliveryId, roomId: room.id, roomName: deliveryRoomName(room), text, localImages: options.localImages, brief: options.brief, notice: options.notice, noticeId: options.notice ? randomUUID() : undefined, messageId: options.messageId, passive: options.passive, noReply: options.noReply, at });
     const candidates = queue.slice();
     if (options.passive) {
       // Older read-later fragments go first, so a quiet member never loses a wake-up message to a pile of them.
@@ -1044,6 +1240,11 @@ export class ChatroomDelivery {
   }
 
   async flushAll(): Promise<void> {
+    try {
+      this.deps.beforeFlushAll?.();
+    } catch {
+      /* A look at what waits changes no queue. */
+    }
     const sessions = new Set([...this.queues.keys(), ...this.inspectionHolds.keys()]);
     await Promise.all([...sessions].map((id) => this.flush(id)));
   }
@@ -1056,6 +1257,12 @@ export class ChatroomDelivery {
     }
     if (this.persistenceFailed || this.deps.isReady?.() === false) {
       this.noteWait(sessionId, 'delivery_unavailable');
+      return false;
+    }
+    // Also while its terminal object exists but the attach that made it has not finished: what was unconfirmed
+    // before the restart is held for inspection only once it has.
+    if (this.deps.restoring?.(sessionId)) {
+      this.noteWait(sessionId, 'restoring');
       return false;
     }
     const session = this.deps.getSession(sessionId);
@@ -1099,7 +1306,15 @@ export class ChatroomDelivery {
       else this.queues.delete(sessionId);
       return false;
     }
-    const paneWait = this.paneWait(session);
+    const screen = this.preReads(session) ? await this.preRead(sessionId, session, queue) : undefined;
+    if (screen === false) return false;
+    const paneWait = this.paneWait(session, screen);
+    // A composer that is not empty closes chat input, and the one thing that may be sitting in it is looked at first.
+    if (paneWait !== 'input_closed' && paneWait) {
+      this.noteWait(sessionId, paneWait);
+      return false;
+    }
+    if (this.takeUpUnsentWake(sessionId, session)) return false;
     if (paneWait) {
       this.noteWait(sessionId, paneWait);
       return false;
@@ -1108,13 +1323,17 @@ export class ChatroomDelivery {
     // its composer is provably empty: an unsent earlier line cannot be sitting there to be submitted with it. Without that proof
     // the session waits, as before. A seat that never gets a line could never learn to read what is held.
     const held = this.inspectionHolds.get(sessionId)?.size ?? 0;
-    if (held && session.composerProvablyIdle?.() !== true) {
+    if (held && session.composerProvablyIdle?.(screen) !== true) {
       this.noteWait(sessionId, 'unconfirmed_unread');
       return false;
     }
     const now = (this.deps.now ?? Date.now)();
     const last = this.lastDelivered.get(sessionId) ?? 0;
     if (now - last < DELIVERY_SPACING_MS) return false;
+    if (this.failedWakeWait(sessionId, session, now, screen)) {
+      this.noteWait(sessionId, 'provider_error');
+      return false;
+    }
     // Briefings and notices stay queued for the member's turn summary, even while this wake is in flight (its own prompt hook
     // can read them before the write returns); the wake stands for them but does not carry them.
     const hookItems = queue.filter(carriedByHook);
@@ -1235,6 +1454,7 @@ export class ChatroomDelivery {
       if (ok) for (const roomId of new Set(chat.map((p) => p.roomId))) this.deps.onWoken?.(sessionId, roomId, now);
       if (ok) this.noteReceived(sessionId, batch.slice(0, taken));
       if (ok) this.waits.delete(sessionId);
+      if (ok) this.wakeWent(sessionId);
       if (ok) for (const b of hookItems) b.woken = true;
       if (ok && lost > 0 && batch[0]) {
         // This wake stands for the count too: it waits, woken, for the member's hook.

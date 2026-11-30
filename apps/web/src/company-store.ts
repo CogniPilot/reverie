@@ -11,6 +11,7 @@ import {DockerEmployeeContinuationError} from './docker-employee-continuation.js
 import { restMetadataId, restMetadataSessionId, type RestEmployeeMetadata } from './rest-canonical-metadata.js';
 import {EmployeeRecoveryAttempt} from './employee-recovery-attempt.js';
 import { recoveryDataDigest, supersedeStoppedRecoveryHistory } from './employee-recovery-operation.js';
+import { describeUnknownKey, parseKeepingUnknownKeys, withUnknownKeys, type UnknownKey } from './unknown-keys.js';
 
 /** Commit sensitive state and launch intent across process crashes and power loss. */
 export async function writeCompanyStateFile(
@@ -90,6 +91,11 @@ export function serviceAuthorityFits(state: Pick<CompanyState, 'serviceGrants' |
     .filter((g) => !revoked.has(g.id))
     .reduce((sum, g) => sum + serviceRevocationBytes(g.owner), 0);
   return serviceAuthorityBytes(state) + reserve <= SERVICE_AUTHORITY_BUDGET;
+}
+
+/** Parses company.json as the store reads it: keys a newer version wrote are taken out and returned, not fatal. */
+export function readCompanyState(text: string): { value: CompanyState; unknown: UnknownKey[] } {
+  return parseKeepingUnknownKeys(CompanyStateSchema, JSON.parse(text));
 }
 
 export class CompanyStore {
@@ -256,11 +262,67 @@ export class CompanyStore {
     this.healthWitness = before !== undefined && before === after ? { state: this.state, stamp: after } : undefined;
   }
 
+  /** Names of the keys last read that this version does not know, so each set is logged once. */
+  #unknownKeysLogged = '';
+  /**
+   * Parses the file, keeping keys a newer version wrote that this one does not know: they stay in the file and
+   * every write puts them back (`#keepingUnknownKeys`). Any other problem still fails the read.
+   */
+  #read(text: string): CompanyState {
+    const { value, unknown } = readCompanyState(text);
+    const names = unknown.map(describeUnknownKey).join(', ');
+    if (names && names !== this.#unknownKeysLogged)
+      console.warn(`[company] ${this.file} holds keys this version does not know (${names}); they are kept`);
+    this.#unknownKeysLogged = names;
+    return value;
+  }
+  /**
+   * What a write stores: `state` with the unknown keys read from the file put back. A write that would lose one is
+   * refused. Keys of list elements without an `id` that this write changed beyond telling which element is which are
+   * kept in their own record beside the file (`#keepApart`), never put into another element, and the write goes on.
+   */
+  async #keepingUnknownKeys(state: CompanyState, unknown: readonly UnknownKey[]): Promise<CompanyState> {
+    const kept = withUnknownKeys(state, unknown);
+    if (kept.dropped.length > 0)
+      throw new Error(
+        `This change was not saved: it removes records that hold keys a newer version wrote (${kept.dropped.join(', ')}), ` +
+          'and this version cannot keep them.'
+      );
+    if (kept.apart.length > 0) await this.#keepApart(kept.apart);
+    return kept.value;
+  }
+
+  /** The side record of keys a newer version wrote that this one could not put back: `company.json.kept-keys.json`. */
+  get keptKeysFile(): string {
+    return `${this.file}.kept-keys.json`;
+  }
+
+  /**
+   * Add keys to the side record, with where they were and when they were set apart. Written whole and renamed into
+   * place; a record that cannot be written refuses the save, so nothing is lost.
+   */
+  async #keepApart(entries: readonly UnknownKey[]): Promise<void> {
+    let earlier: unknown[] = [];
+    try {
+      const parsed: unknown = JSON.parse(await fs.readFile(this.keptKeysFile, 'utf8'));
+      if (Array.isArray(parsed)) earlier = parsed;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+    const now = Date.now();
+    const added = entries.map((entry) => ({ where: describeUnknownKey(entry), key: entry.key, value: entry.value, at: entry.at, keptAt: now }));
+    await writeCompanyStateFile(this.keptKeysFile, JSON.stringify([...earlier, ...added].slice(-1000), null, 2));
+    console.warn(
+      `[company] ${this.file}: keys a newer version wrote could not be put back into the same list element ` +
+        `(${added.map((row) => row.where).join(', ')}); they are kept in ${this.keptKeysFile}`
+    );
+  }
+
   async init(): Promise<void> {
     this.assertWritable();
     const before = this.possibleHealthStamp();
     try {
-      this.state = CompanyStateSchema.parse(JSON.parse(await fs.readFile(this.file, 'utf8')));
+      this.state = this.#read(await fs.readFile(this.file, 'utf8'));
       this.existed = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || this.existed) throw error;
@@ -342,7 +404,7 @@ export class CompanyStore {
     this.readStamp = undefined;
     // This is an internal private canonical file, never a user-selected remote workspace path.
     try {
-      this.state = CompanyStateSchema.parse(JSON.parse(readFileSync(this.file, 'utf8')));
+      this.state = this.#read(readFileSync(this.file, 'utf8'));
       this.existed = true;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || this.existed) throw error;
@@ -354,6 +416,13 @@ export class CompanyStore {
   snapshot(): CompanyState {
     this.refreshState();
     return structuredClone(this.state);
+  }
+  /** Shared state for hot read paths: the store replaces it and never edits it,
+   * so no copy is taken. Callers must not edit it and must copy any part they
+   * hand on; use `snapshot()` for a private whole copy. */
+  view(): CompanyState {
+    this.refreshState();
+    return this.state;
   }
   allowsPersonalSessionRestore(sessionId: string): boolean {
     if (this.writeUncertain) return false;
@@ -536,8 +605,9 @@ export class CompanyStore {
           const value = await this.locked(async () => {
             writable();
             let current: CompanyState;
+            let unknown: UnknownKey[] = [];
             try {
-              current = CompanyStateSchema.parse(JSON.parse(await fs.readFile(this.file, 'utf8')));
+              ({ value: current, unknown } = readCompanyState(await fs.readFile(this.file, 'utf8')));
             } catch (error) {
               if ((error as NodeJS.ErrnoException).code !== 'ENOENT' || this.existed) throw error;
               current = structuredClone(this.state);
@@ -569,7 +639,8 @@ export class CompanyStore {
                 records.push(structuredClone(pool.record));
               }
             }
-            if (current.dockerSharedPoolLineages?.length || current.dockerPoolObservations?.length)
+            if (current.dockerSharedPoolLineages?.length || current.dockerPoolObservations?.length ||
+                current.retiredDockerEmployeeContinuations?.length)
               current.version=2;
             CompanyStateSchema.parse(current);
             const goalBytes = Buffer.byteLength(
@@ -585,7 +656,7 @@ export class CompanyStore {
               const validation = validateAuthority();
               if (validation !== undefined) await validation;
             }
-            const serialized = JSON.stringify(current);
+            const serialized = JSON.stringify(await this.#keepingUnknownKeys(current, unknown));
             if (observation || stopped) observationAttempted = JSON.stringify(CompanyStateSchema.parse(current));
             await writeCanonicalState(this.file, serialized, validateAuthority, () => {
               issued = true;

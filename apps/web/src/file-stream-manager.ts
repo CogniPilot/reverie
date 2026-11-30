@@ -11,6 +11,7 @@
  * @module file-stream-manager
  */
 
+import { guardedCallback } from './utils/guarded-callback.js';
 import { spawn, ChildProcess } from 'node:child_process';
 import { existsSync, statSync, realpathSync } from 'node:fs';
 import { resolve, relative, isAbsolute } from 'node:path';
@@ -132,7 +133,10 @@ export class FileStreamManager extends EventEmitter {
   constructor() {
     super();
     // Start cleanup timer for inactive streams
-    this.cleanupTimer = setInterval(() => this.cleanupInactiveStreams(), CLEANUP_CHECK_INTERVAL_MS);
+    this.cleanupTimer = setInterval(
+      guardedCallback('file stream cleanup', () => this.cleanupInactiveStreams()),
+      CLEANUP_CHECK_INTERVAL_MS
+    );
   }
 
   // ========== Public Methods ==========

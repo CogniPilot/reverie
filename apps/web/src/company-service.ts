@@ -71,6 +71,12 @@ export interface ExpectedCompanyBinding {
   ) & { source: Session; sourceFacts: ReturnType<typeof resourceSessionSourceFacts> };
 }
 
+/** What an employee action says when its grant is missing, or when the grant or binding changed under it. */
+const ACTION_REFUSALS = {
+  manageOffice: { required: 'Office management permission is required', changed: 'Office permission or employee binding changed' },
+  recoverEmployees: { required: 'Employee recovery permission is required', changed: 'Recovery permission or employee binding changed' },
+  manageModels: { required: 'Employee model permission is required', changed: 'Model permission or employee binding changed' },
+} as const;
 function persistedEmployee(employee: Readonly<CompanyEmployee>): CompanyEmployee {
   return EmployeeSchema.parse(JSON.parse(JSON.stringify(employee)));
 }
@@ -194,8 +200,31 @@ export interface CompanyServiceDeps {
   showSelfProfile?(sessionId: string, name?: string): void;
   /** The owner's own profile (their picture) changed: tell open pages to reload it. */
   ownerProfileChanged?(owner: string | undefined): void;
+  /**
+   * An open office supervisor escalation lets this exact agent binding use this permission for this one employee
+   * (supervisor-escalation.ts). Asked only where the agent lacks the owner-granted permission itself; never for
+   * office attendance.
+   */
+  escalationGrant?(actor: EscalationActorBinding, targetEmployeeId: string, permission: EscalationGrantable): boolean;
+  /**
+   * An agent acted on another employee through its own owner-granted permission. An open escalation that asked
+   * this agent about that employee records it (supervisor-escalation.ts `noteAction`). Grants nothing.
+   */
+  escalationActed?(actor: EscalationActorBinding, targetEmployeeId: string, permission: EscalationGrantable): void;
+  /** The employee whose escalation this agent was granted for, where it holds one: named in a refusal. */
+  escalationScope?(actor: EscalationActorBinding): string | undefined;
+  /** An open escalation lets this agent binding move this one employee to this plan (its recorded choice). */
+  escalationPlanMove?(actor: EscalationActorBinding, targetEmployeeId: string, toAccount: string | undefined): boolean;
   now?: () => number;
 }
+/** The binding an escalation grant names. */
+export interface EscalationActorBinding {
+  readonly employeeId: string;
+  readonly sessionId: string;
+  readonly sessionGeneration: number;
+}
+/** The owner-granted permissions an escalation grant can stand in for, for its one employee. */
+export type EscalationGrantable = 'recoverEmployees' | 'manageModels';
 
 /** A room refusal (full, archived, a non-agent pane) is the caller's error, not a server fault. */
 function asCompanyError<T>(work: () => T): T {
@@ -429,7 +458,7 @@ export class CompanyService {
   }
 
   registeredEmployees() {
-    return this.store.snapshot().employees;
+    return structuredClone(this.store.view().employees);
   }
   allowsPersonalSessionRestore(sessionId: string): boolean {
     return this.store.allowsPersonalSessionRestore(sessionId);
@@ -448,11 +477,62 @@ export class CompanyService {
   recoveryAction(employeeId: string, owner: string | undefined, callerSessionId?: string) {
     return this.employeeAction(employeeId, owner, callerSessionId, 'recoverEmployees');
   }
+  /**
+   * Recovery of the pool every laptop shares, reached through one employee. The owner-granted recovery permission
+   * only: a supervisor escalation's grant covers one employee, never what every laptop shares, and the supervisor
+   * repairs the pool by itself.
+   */
+  sharedPoolRecoveryAction(employeeId: string, owner: string | undefined, callerSessionId?: string) {
+    return this.employeeAction(employeeId, owner, callerSessionId, 'recoverEmployees', false);
+  }
+  /** Choosing another employee's model (or one's own) shares the same exact revocable actor and target binding. */
+  modelAction(employeeId: string, owner: string | undefined, callerSessionId?: string) {
+    return this.employeeAction(employeeId, owner, callerSessionId, 'manageModels');
+  }
+  /**
+   * An open supervisor escalation stands in for the owner-granted permission of this exact actor binding, for the
+   * one employee it is about. Never for attendance (`manageOffice`).
+   */
+  private escalationGrants(
+    actor: Readonly<CompanyEmployee>,
+    targetEmployeeId: string,
+    permission: 'manageOffice' | EscalationGrantable
+  ): boolean {
+    if (permission === 'manageOffice' || !this.deps.escalationGrant) return false;
+    const binding = { employeeId: actor.id, sessionId: actor.sessionId, sessionGeneration: actor.sessionGeneration };
+    return this.deps.escalationGrant(binding, targetEmployeeId, permission) === true;
+  }
+
+  /** Whether a refused actor holds an escalation grant for another employee, said in the refusal with its code. */
+  private escalationScopeNote(actor: Readonly<CompanyEmployee> | undefined): string {
+    if (!actor || !this.deps.escalationScope) return '';
+    const scope = this.deps.escalationScope({
+      employeeId: actor.id,
+      sessionId: actor.sessionId,
+      sessionGeneration: actor.sessionGeneration,
+    });
+    return scope ? ` (SUPERVISOR_ESCALATION_SCOPE: your escalation grant covers only ${scope})` : '';
+  }
+
+  /**
+   * Whether an open supervisor escalation lets this agent session move this employee to this plan
+   * (supervisor-escalation.ts). Asked by the plan-move requester where the agent lacks an owner-granted plan
+   * permission. The move's own checks and paid-dispatch fences apply unchanged.
+   */
+  escalationPlanMove(callerSessionId: string, targetEmployeeId: string, toAccount: string | undefined): boolean {
+    const actor = this.store.snapshot().employees.find((e) => e.sessionId === callerSessionId);
+    if (!actor || !this.deps.escalationPlanMove) return false;
+    const binding = { employeeId: actor.id, sessionId: actor.sessionId, sessionGeneration: actor.sessionGeneration };
+    return this.deps.escalationPlanMove(binding, targetEmployeeId, toAccount) === true;
+  }
+
   private employeeAction(
     employeeId: string,
     owner: string | undefined,
     callerSessionId: string | undefined,
-    permission: 'manageOffice' | 'recoverEmployees'
+    permission: 'manageOffice' | 'recoverEmployees' | 'manageModels',
+    /** Whether an open supervisor escalation may stand in for the permission (`escalationGrants`). */
+    escalation = true
   ) {
     const initial = this.store.snapshot();
     const target = initial.employees.find((e) => e.id === employeeId && sameOwner(e.owner, owner));
@@ -477,14 +557,18 @@ export class CompanyService {
             !e.bindingMigration &&
             !e.onVacation &&
             e.desiredRunning !== false &&
-            e.permissions[permission] === true
+            (e.permissions[permission] === true || (escalation && this.escalationGrants(e, target.id, permission)))
         ));
     if (!actorMatches(initial))
       throw new CompanyError(
-        permission === 'manageOffice'
-          ? 'Office management permission is required'
-          : 'Employee recovery permission is required',
+        ACTION_REFUSALS[permission].required + this.escalationScopeNote(actor),
         403
+      );
+    if (actor && permission !== 'manageOffice' && actor.permissions[permission] === true)
+      this.deps.escalationActed?.(
+        { employeeId: actor.id, sessionId: actor.sessionId, sessionGeneration: actor.sessionGeneration },
+        target.id,
+        permission
       );
     const recipe = JSON.stringify(target.runtimeRecipe);
     const current = (state = this.store.snapshot()) =>
@@ -503,9 +587,7 @@ export class CompanyService {
       require: (state?: CompanyState) => {
         if (!current(state))
           throw new CompanyError(
-            permission === 'manageOffice'
-              ? 'Office permission or employee binding changed'
-              : 'Recovery permission or employee binding changed',
+            ACTION_REFUSALS[permission].changed,
             409
           );
       },
@@ -634,8 +716,31 @@ export class CompanyService {
       },
     };
   }
+  /** One owner's company settings, the same value `view(owner).settings` returns, without copying and
+   * projecting every employee: name, avatar and time-zone readers run on every request. */
+  settings(owner?: string): CompanySettings {
+    const settings = this.store.view().settings.find((s) => sameOwner(s.owner, owner));
+    return settings ? structuredClone(settings) : CompanySettingsSchema.parse({ owner });
+  }
+  /** The identity fields of one owner's employees, for lookups by id, name or session that need no
+   * health projection. Fresh objects: a caller cannot change the store through them. */
+  employeeRefs(owner?: string): { id: string; name: string; sessionId: string; owner?: string; icon?: string; avatar?: string }[] {
+    return this.store
+      .view()
+      .employees.filter((e) => sameOwner(e.owner, owner))
+      .map(({ id, name, sessionId, owner: who, icon, avatar }) => ({ id, name, sessionId, owner: who, icon, avatar }));
+  }
   view(owner?: string) {
-    const state = this.store.snapshot();
+    // Copy only what this view returns: the laptop records are most of the store and none of it is used here.
+    const shared = this.store.view();
+    const state = structuredClone({
+      employees: shared.employees,
+      settings: shared.settings,
+      cycles: shared.cycles,
+      memories: shared.memories,
+      temporaryAgents: shared.temporaryAgents,
+      retired: shared.retired,
+    });
     const employees = state.employees.filter((e) => sameOwner(e.owner, owner));
     const sessionCounts = new Map<string, number>();
     for (const employee of state.employees)
@@ -995,6 +1100,11 @@ export class CompanyService {
         !state.employees.some((e) => e.id === settings.crashWakeEmployeeId && sameOwner(e.owner, owner))
       )
         throw new CompanyError('Choose an active company crash recovery expert');
+      if (
+        settings.supervisorEscalationEmployeeId &&
+        !state.employees.some((e) => e.id === settings.supervisorEscalationEmployeeId && sameOwner(e.owner, owner))
+      )
+        throw new CompanyError('Choose a registered company employee to ask about escalations');
       const index = state.settings.findIndex((s) => sameOwner(s.owner, owner));
       if (index < 0) state.settings.push(settings);
       else {

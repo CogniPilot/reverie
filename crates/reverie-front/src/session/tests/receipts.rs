@@ -13,6 +13,7 @@ async fn draining_response() -> (State, TcpStream) {
         accepting: true,
         tls: None,
         epoch: 1,
+        resume: None,
     });
     let (events, mut network) = mpsc::channel(8);
     state

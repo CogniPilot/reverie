@@ -94,6 +94,49 @@ describe('reading the host GPU file', () => {
     expect((await readHostGpu(link, NOW)).available).toBe(false);
   });
 
+  it('says why there is no reading: none yet, a stale one, or the reason the publisher wrote', async () => {
+    expect(await readHostGpu(join(dir, 'nope.json'), NOW)).toMatchObject({ available: false, reason: 'no GPU reading has been published yet' });
+    write({ updatedAt: NOW - GPU_STALE_MS - 1, gpus: [gpu()] });
+    expect((await readHostGpu(file, NOW)).reason).toBe('the last GPU reading is more than a minute old');
+    write({ updatedAt: NOW, gpus: [], unavailable: 'nvidia-smi failed (exit status: 9)\n\u0007' });
+    expect(await readHostGpu(file, NOW)).toEqual({
+      available: false,
+      utilization: null,
+      memoryUsedMb: null,
+      memoryTotalMb: null,
+      count: 0,
+      reason: 'no GPU reading: nvidia-smi failed (exit status: 9)',
+    });
+    write({ updatedAt: NOW, gpus: [], unavailable: 'x'.repeat(5000) });
+    expect((await readHostGpu(file, NOW)).reason!.length).toBeLessThanOrEqual(320);
+  });
+
+  it('names the GPU telemetry part that the container runtime is starting again, and nothing without a runtime', async () => {
+    const status = join(dir, 'runtime.json');
+    const env = { REVERIE_GPU_STATUS_FILE: file, REVERIE_RUNTIME_STATUS_FILE: status };
+    writeFileSync(
+      status,
+      JSON.stringify({
+        updatedAt: NOW,
+        parts: { telemetry: { state: 'failing', reason: 'exited: exit status: 1', failures: 3, since: NOW, nextTryAt: NOW + 20_000 } },
+      })
+    );
+    const failing = await readConfiguredGpu(env, NOW);
+    expect(failing.available).toBe(false);
+    expect(failing.reason).toMatch(/^GPU telemetry is not running \(exited: exit status: 1\); the office starts it again at \d\d:\d\d:\d\d UTC, after 3 failures in a row$/);
+    // A fresh reading wins over what the runtime said earlier.
+    write({ updatedAt: NOW, gpus: [gpu()] });
+    expect((await readConfiguredGpu(env, NOW)).available).toBe(true);
+    // An office without GPU telemetry says nothing at all, so the console leaves the GPU out.
+    expect(await readConfiguredGpu({ REVERIE_RUNTIME_STATUS_FILE: status }, NOW)).toEqual({
+      available: false,
+      utilization: null,
+      memoryUsedMb: null,
+      memoryTotalMb: null,
+      count: 0,
+    });
+  });
+
   it('reads only the telemetry file selected by the container runtime', async () => {
     write({ updatedAt: NOW, gpus: [gpu({ utilization: 42 })] });
     expect((await readConfiguredGpu({ REVERIE_GPU_STATUS_FILE: file }, NOW)).utilization).toBe(42);

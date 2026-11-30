@@ -23,6 +23,22 @@ match its original image, both runtime package versions must agree, and every
 other argument and the command must remain unchanged. This does not admit an
 arbitrary entrypoint, change the GPU device grant or qualify a new image.
 
+An office that requests exactly one NVIDIA CDI device for its own local model
+(`REVERIE_LOCAL_MODEL` is set) is recorded without that device request and with
+`REVERIE_MODEL_CONTAINER_GPU` naming the device; nothing else of it changes. The
+new office then makes and supervises its model container, which holds the GPU
+(`docs/container-gpu.md`), so neither the update nor a later start of the office
+needs the GPU. The tool creates no model container and carries none over: the
+office derives it from its own image, user, folders and key, as it makes each
+new employee's network. Preview shows `model_container` (`name`, `gpu`,
+`moved_from_office`), and the plan check derives it again from the recorded
+request; plans recorded before this change, which kept the device, stay valid.
+Any other device request is kept as it is. A rollback or automatic restore to
+an office that requests the GPU itself first stops the newer office's model
+container, only the one under `<office>-model` with the office's labels, never
+removing it; a failure to stop it never keeps the original office down, and its
+outcome is journaled as `model-container-stop`.
+
 `preview --preserve-network-grants` selects the checked original dynamic bridge
 networks and aliases. The operation records exact native network IDs and
 configuration, reobserves them before effects and verifies the candidate's
@@ -74,11 +90,71 @@ source, and only then swaps names and starts. Readiness requires the HTTP status
 and an actual Rust-front/Node process relationship. This remains hybrid readiness;
 the one-employee message, laptop, perf and restart trial is separate acceptance.
 
-Check free space before stopping the office. The operation directory is
+## What the office is stopped for
+
+The verified backup needs the office stopped. The archive, its comparison with
+the console and the restore rehearsal are one proof about one set of bytes, and
+that proof holds only while nothing writes the console. Running the copy while
+the office is up would need a frozen view of the data, such as a filesystem
+snapshot or a reflink clone taken during a brief stop; the tool has neither.
+The `--live-account-writers-fix-forward` plan copies without stopping and its
+copy is unverified for that reason.
+
+Preview therefore states the cost. Its `stopped_backup.estimate` gives the
+console's entries and bytes, the space the archive and the rehearsal need, and
+`bytes_written_while_stopped` and `bytes_read_while_stopped`. A verified update
+writes the data twice and reads it back about nineteen times across the console,
+the archive and the restored copy, which is why a 27 GB console took about
+fourteen minutes. The figures are measured while the office runs; if the
+console cannot be measured, `estimate_refusal` gives the code instead.
+
+## Checks before the stop
+
+Apply decides everything it can while the office is still running. After the
+candidate, bind, network and shared-writer checks it refuses, without stopping
+anything:
+
+- a rehearsal root that is missing, not a directory, reached through a
+  symbolic link, not owned by you with mode 0700, not empty, or a view of the
+  console or operation storage (`DEPLOYMENT_REHEARSAL_ROOT_REFUSED`; the
+  snapshot code says which, for example `SNAPSHOT_REHEARSAL_ROOT_MISSING`);
+- a backup destination that already exists or whose parent others can write
+  (`DEPLOYMENT_SNAPSHOT_REFUSED`);
+- a console with more entries or deeper nesting than the capture accepts
+  (`DEPLOYMENT_BACKUP_ESTIMATE_REFUSED`);
+- too little free space (`DEPLOYMENT_BACKUP_SPACE_INSUFFICIENT`). `detail`
+  lists each filesystem, the copies it will hold, and the bytes required and
+  available. The requirement is the estimate plus one sixteenth plus 256 MiB.
+  The archive and the rehearsal are added together when they share a
+  filesystem. The size of a compressed archive is not known in advance and is
+  not part of the requirement.
+
+- data the new image cannot start on (`DEPLOYMENT_DATA_CHECK_REFUSED`: the
+  check ran and the new version could not read the data), or a check that
+  could not run to its end (`DEPLOYMENT_DATA_CHECK_FAILED`: it ended without
+  its report, which says nothing about the data; `detail.cause` says why, for
+  example a check that was killed, exit code 137, or an image that cannot run
+  its check, exit codes 125 to 127).
+  Every apply, with or without a backup, first runs the candidate image's
+  `reverie-start --check-data` in a throwaway container: the console data
+  mounted read-only, no network, a read-only root, no capabilities and none of
+  the office's ports or other mounts. It reads company.json and the image's
+  runtime configuration with the code the new office starts with. `detail.problems`
+  names each file and the reason. The container is removed afterwards. An image
+  without the `org.reverie.website.data-check` label predates the check and is
+  updated as before.
+
+`reverie-deployment --root ROOT check-storage [--rehearsal-root DIR]
+[--compress-backup]` runs the same storage checks at any time, including before
+preview, and changes nothing.
+
+The operation directory is
 `runtime/update-state/console-deployments/<operation>/` under the installation.
 Ordinary apply keeps the archive and extracted rehearsal there. To put the
 extraction on a separate filesystem, pass `--rehearsal-root /absolute/private/directory`
-to apply. Choose an empty owner-only directory outside worker mounts.
+to apply. Create it first, for example with `mkdir -m 700`. Any name is
+accepted; it does not have to match the operation. Choose a directory outside
+worker mounts.
 
 Add `--compress-backup` to stage both the raw tar and its extraction on the
 rehearsal disk. Budget for both copies there. The operation directory then
@@ -94,10 +170,223 @@ An image archive can be staged on scratch. Importing it still requires space
 in Docker's image storage for new layers. When Docker and the operation directory
 share a filesystem, leave room for the image import and the backup together.
 
+## Mounts during the backup
+
+The backup proves that its destination is not a view of the console, and that
+proof is read from the kernel mount table. The table is read again around every
+verification. A mount is compared when its mount point is, lies above, or lies
+inside one of the paths the backup uses: the console data root, the directory
+holding the archive, a separate rehearsal root, the compressed-backup
+directory, `/proc`, and `/nix/store` where the installed tools and their
+libraries live. For each such mount the identity, parent, device, root, mount
+point and filesystem type must be unchanged, and none may appear or disappear.
+A change refuses with `SNAPSHOT_MOUNTS_CHANGED`.
+
+Mounts elsewhere are ignored. Another container starting or exiting, an image
+build, or a removable disk no longer fails an update. Mount options are not
+part of the comparison because the shared mount parser does not record them;
+they were not compared before either.
+
+## When apply fails
+
+If apply fails after it has stopped the office, it starts the original console
+again itself. This is the same checked rollback as the `rollback` command: one
+journaled attempt, fresh inspection of both containers, the bind and network
+checks, and a readiness check before the `restored` receipt. The output keeps
+the original failure in `code` and `diagnostic` and adds `sourceRestore`:
+
+- `RESTORED`: the original console is running and answered its readiness
+  check. The operation is closed; begin a new preview after fixing the cause.
+- `NOT_ATTEMPTED`: no restore request was issued and `sourceRestore.code`
+  says why. The office may be stopped. `sourceRestore.command` is the rollback
+  command to run once the cause is understood.
+- `UNPROVEN`: the one rollback attempt was used and its result could not be
+  confirmed. The office may be stopped. `sourceRestore.command` is the same
+  rollback command; see below for what it does after an attempt.
+
+The restore is issued only while the new console has provably never run, which
+the Engine reports as the `created` state. Once it has started, it may have
+written data the old console cannot read, so returning to the old code stays
+the owner's decision (`DEPLOYMENT_AUTOMATIC_RESTORE_CANDIDATE_STARTED`). A lost
+Engine response also stops the restore, because the container may still be
+changing (`DEPLOYMENT_AUTOMATIC_RESTORE_OUTCOME_UNKNOWN`). In both cases the
+output and `status` name the rollback command.
+
+The Docker Engine can restart while the office is stopped, for example when a
+host upgrade restarts `docker.service` during the backup. The check that
+follows then fails, typically because the frozen default bridge no longer
+exists. Before it restores, apply looks for the signs of a restart: the Engine
+socket file it holds is no longer the one at `/run/docker.sock`, or, once the
+Engine answers again, the default bridge has another ID. It waits up to five
+minutes for the Engine to answer. When either sign is seen, the failure is
+reported as `DEPLOYMENT_ENGINE_RESTARTED`, with the original failure beneath
+it in `diagnostic.error.finalization` and `detail` saying which signs were
+seen (`engineSocketReplaced`, `defaultBridgeRecreated`, `engineAnswered`).
+The restore then returns to the original office across the restart, as
+described in "After a Docker Engine restart" below, and the output's
+`recovery` says that nothing needs fixing: begin a new preview. A response
+lost to the restart stops this restore, as any lost response does, unless
+nothing can still come of it: the stop was the last effect the update
+journaled, and the lost request went through the socket file the Engine has
+since replaced, so no daemon can still accept it (each request that changes
+something notes the socket file it connected to). Once a rename or the
+candidate start was sent, a restarted daemon can show a candidate as `created`
+although it ran and was killed, so the return stays the owner's decision. The update itself never continues after a restart.
+
+The decision is journaled as `automatic-restore` before any restore effect and
+appears in `status` as `automatic_restore`, with the cause and the outcome.
+This behaviour is part of apply and has no switch: a restore only starts the
+original container, every journal, container and backup stays in place for
+review, and it refuses by itself in the cases above.
+
+After an automatic restore the operation is closed, so `activate-retained` no
+longer accepts it. To fix forward with an unverified copy, prepare a fresh
+operation and use `activate-retained --stop-running-source`. That command
+restores the original console the same way if it fails after its own stop.
+
+The bounded initial rollout (`rollout_initial_website` and
+`update_uninstalled_website`) is unchanged. It settles its own failure under
+one deadline and does not restore the console.
+
 Rollback addresses only the original retained container identities. It retains
 both containers, never bulk-wakes employees and never automatically restores data.
-An attempted effect is not automatically retried after a lost response. The
-registered active-operation fence and private receipts stay available for review.
+It checks the binds and networks before it journals its one attempt, so a
+refusal that is already visible does not use the attempt up. An attempted effect
+is not automatically retried after a lost response. After the attempt, running
+`rollback OPERATION` again issues no request: when it observes the original
+console running under its own name and ready, with the candidate stopped, it
+records `restored`; otherwise it refuses with
+`DEPLOYMENT_ROLLBACK_ALREADY_ATTEMPTED`. The registered active-operation fence
+and private receipts stay available for review.
+
+### An original office that is already running again
+
+An update can stop the office and get no further, for example when the Docker
+Engine restarts under it. If the original office is then started again by
+someone else (`docker start`, say), `rollback OPERATION` closes the operation
+without sending Docker any request that changes a container. It records
+`restored` with `"observedExternalStart": true`, the office's new process
+(`observedPid`) and its start time (`observedStartedAt`), after observing all
+of the following twice, before and after it journals its one attempt:
+
+- the journal shows the stop and nothing after it: no rename, start, `started`,
+  `ready`, rollback or handover record;
+- the candidate is still `created` under its temporary name, has never run and
+  matches the plan;
+- the original container, under its own name, has the planned ID, image,
+  configuration and mounts, is running, answers its readiness check and shows
+  the planned process tree;
+- every bind is the file or directory saved at preview, with the same device,
+  inode, owner and mode (a bound file the office writes may have another size
+  and times; the Engine socket may have been created again, see below);
+- every user-defined network of the preview is unchanged (the default bridge
+  may have been recreated, see below), except that an employee's bridge the
+  office has left since, as when a laptop is removed, is accepted as gone; an
+  employee's bridge is known by its `reverie-boxed-api-` name, its employee
+  label and the office's alias on it. A bridge the running office has joined
+  since, as it does when an employee enters, is accepted only when it passes
+  the checks a ready handover applies to it (`networks/worker.rs`) or, when
+  its laptop is stopped and the office is its only member, carries an
+  employee's bridge name, the employee label as its only label and the
+  office's alias. Every other network must match exactly. An office may be on
+  up to 64 networks; the bound only keeps each check to a fixed number of
+  Engine reads;
+- for an office that requests its GPU itself, the newer office's model
+  container is absent or stopped.
+
+If the second round fails after the attempt is journaled, a later `rollback`
+runs every check again, from the start, and only then writes the same
+`restored` receipt with `observedExternalStart`.
+
+Anything else refuses before a record is written, with the code of the
+failed check, for example `DEPLOYMENT_CANDIDATE_ALREADY_STARTED`,
+`DEPLOYMENT_BIND_CHANGED`, `DEPLOYMENT_NETWORK_CHANGED`,
+`DEPLOYMENT_SOURCE_CHANGED`, `DEPLOYMENT_READINESS_UNCONFIRMED`,
+`DEPLOYMENT_MODEL_CONTAINER_RUNNING` or
+`DEPLOYMENT_EXTERNAL_START_LIFECYCLE_UNCONFIRMED`. Its output is the ordinary
+status: `stage: "RESTORED"` and `external_start` with the observed process and
+start time. `automatic_restore.outcome` stays `NOT_ATTEMPTED`, because the
+apply did not bring the office back. This is part of `rollback` rather than a
+command of its own: it is the command `status` and a failed apply already name
+for this stage, and it decides from what it observes, as it does after its own
+attempt.
+
+A later update takes the claim over from such an operation as from any
+restored one. As for a ready predecessor, the default bridge may differ as
+described below and checked worker bridges the office joined are carried
+forward. While an earlier update still holds the claim and has not ended,
+`prepare` refuses with `DEPLOYMENT_PREDECESSOR_NOT_TERMINAL` before it changes
+anything:
+`detail.operation` and `detail.stage` name that update, and the output's
+`rollbackCommand` is the command that closes it. Run it, then run `prepare`
+again; the new preview stays valid as long as the office was not restarted in
+between. A journal record that a step needs and that does not exist is
+reported as `DEPLOYMENT_RECORD_MISSING` with `detail.record` naming it, not as
+a general `DEPLOYMENT_IO_UNAVAILABLE`.
+
+### After a Docker Engine restart
+
+Restarting the Engine (a host upgrade restarting `docker.service`, for one)
+stops every container and changes two facts frozen at preview, neither of them
+a grant. It binds `/run/docker.sock` again, so the socket has a new inode, and
+it recreates the built-in `bridge` network under a new ID. A container created
+or stopped before the restart still names the old bridge; one started after it
+names the new one. A return to the original office (`rollback`, the automatic
+restore after a failed apply, and the readiness observation in `status` of a
+restored operation) accepts both:
+
+- The Engine socket is captured again with every existing check: the same
+  source path and read-only destination, the canonical `/run/docker.sock`
+  reached through root-owned directories that no group or other user can
+  write, a socket owned by root with the saved device, group and mode. Only
+  its inode may differ. Since only root can replace a file there, and every
+  Engine request still authenticates its peer as root, the new socket grants
+  exactly what the saved one did. A container started after the restart is
+  given the new socket, and that is what is compared inside it. Every other
+  bind keeps its exact device, inode, owner and mode; the size, times and link
+  count of a bound file, which the office changes as it writes it, are not
+  compared, neither against the preview nor while the return holds its pins.
+- The recreated bridge is accepted when it is the Engine's default bridge
+  (`com.docker.network.bridge.default_bridge`) and every setting other than
+  its ID and creation time is unchanged. This is the same tolerance a claim
+  handover already applies. User-defined networks keep their exact IDs and
+  configuration.
+
+Nothing is rewritten: the plan keeps its frozen values. Preview, prepare and
+apply keep the exact checks, so an update never continues across a restart;
+apply returns to the original office instead (see "When apply fails").
+
+`status` adds `recovery` and `rollbackCommand` when an operation is left at
+`STOP_UNCONFIRMED`, `SNAPSHOT_VERIFIED`, `SWAP_UNCONFIRMED`,
+`START_UNCONFIRMED` or `ROLLBACK_UNCONFIRMED`, for example after the updater
+process itself was killed.
+
+## Removing old backups
+
+Each verified update keeps a full archive in its operation directory and a
+full extracted copy in the rehearsal location. `reverie-deployment --root ROOT
+prune-deployments` reports what earlier operations still hold, and with
+`--apply` removes it.
+
+The command follows the journaled claim handovers back from the active
+operation. It does not list directories or match names. For each operation it
+considers only the `snapshot` and `retained-copy` directories inside that
+operation, and the `rehearsal` and `snapshot` directories inside a separate
+rehearsal root that the operation journaled before writing there. The
+rehearsal root itself, anything else in it, the operation journals and both
+containers are kept.
+
+An operation's storage is removed only when the operation ended ready, restored
+or refused and a later operation took over its claim. The active operation is
+always kept. So are the `--keep` most recent operations that hold storage,
+counting the active one (default 2), and any operation that did not close.
+History stops at the first operation the installation cannot read, and nothing
+older is considered. A rehearsal root that has been replaced, or that a newer
+operation used again, is not attributed to the older operation.
+
+Apply journals the rehearsal root from this version on. A rehearsal copy made
+by an earlier version was not journaled and is not removed; delete it by hand
+once the report shows the operation as closed.
 
 Run `reverie-deployment --root ROOT status` to inspect the operation holding
 the installation claim. This works after losing the operation ID. A preview

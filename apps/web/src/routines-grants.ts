@@ -26,14 +26,23 @@ const norm = (s: string): string => s.trim().toLowerCase();
 export class RoutinesGrants {
   private state: RoutinesGrantsState = { roles: [...DEFAULT_ROUTINE_ROLES], employees: {} };
   private chain: Promise<unknown> = Promise.resolve();
+  /**
+   * Set while the grants file could not be read. Nothing is written over it and nobody but the owner may author
+   * routines: the shipped defaults could grant what the file denied.
+   */
+  private unreadable = false;
   constructor(private readonly file: string) {}
 
   async init(): Promise<void> {
     try {
       this.state = RoutinesGrants.parse(JSON.parse(await fs.readFile(this.file, 'utf8')));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.unreadable = true;
+        throw error;
+      }
     }
+    this.unreadable = false;
   }
 
   /** A stored or submitted state, or a RoutinesGrantsError saying what is wrong. */
@@ -60,6 +69,7 @@ export class RoutinesGrants {
 
   /** An override wins over the role; an employee with neither has no permission. */
   allows(employee: { id: string; position: string }): boolean {
+    if (this.unreadable) return false;
     const override = this.state.employees[employee.id];
     if (override !== undefined) return override;
     return this.state.roles.some((r) => norm(r) === norm(employee.position));
@@ -68,6 +78,7 @@ export class RoutinesGrants {
   set(raw: unknown): Promise<RoutinesGrantsState> {
     const next = RoutinesGrants.parse(raw);
     const run = this.chain.then(async () => {
+      if (this.unreadable) throw new RoutinesGrantsError('routines-grants.json could not be read; nothing is written over it until it loads');
       await fs.mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
       const tmp = `${this.file}.${randomUUID()}.tmp`;
       try {

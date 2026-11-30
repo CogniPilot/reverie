@@ -69,6 +69,15 @@ impl Drop for Fixture {
     }
 }
 
+/// The published file holds no GPU and the reason there is none.
+fn assert_unavailable(fixture: &Fixture, reason: &str) {
+    let published = Fixture::read(&fixture.output_path());
+    assert_eq!(published["gpus"], serde_json::json!([]));
+    assert!(published["updatedAt"].as_u64().is_some());
+    let said = published["unavailable"].as_str().unwrap();
+    assert!(said.contains(reason), "{said}");
+}
+
 fn successful(output: Output) {
     assert!(
         output.status.success(),
@@ -119,7 +128,7 @@ fn display_contract_discovers_the_provider_and_publishes_multiple_devices() {
 }
 
 #[test]
-fn unavailable_or_excessive_readings_clear_the_container_file() {
+fn unavailable_or_excessive_readings_publish_why_there_is_no_reading() {
     let fixture = Fixture::new();
     for bad in [
         "".to_owned(),
@@ -137,24 +146,35 @@ fn unavailable_or_excessive_readings_clear_the_container_file() {
         successful(fixture.publish());
         fixture.csv(&bad);
         successful(fixture.publish());
-        assert!(!fixture.output_path().exists());
+        assert_unavailable(&fixture, "nvidia-smi");
     }
     fixture.csv(GOOD);
     successful(fixture.publish());
     fs::write(fixture.provider().with_extension("fail"), "").unwrap();
     successful(fixture.publish());
-    assert!(!fixture.output_path().exists());
+    assert_unavailable(&fixture, "nvidia-smi failed (exit status: 9)");
+    successful(
+        fixture
+            .command()
+            .env("NVIDIA_SMI", fixture.0.join("absent"))
+            .arg("--once")
+            .arg("--output")
+            .arg(fixture.output_path())
+            .output()
+            .unwrap(),
+    );
+    assert_unavailable(&fixture, "not available in this container");
 }
 
 #[test]
-fn a_hung_driver_has_a_bounded_runtime_and_clears_the_reading() {
+fn a_hung_driver_has_a_bounded_runtime_and_says_so() {
     let fixture = Fixture::new();
     successful(fixture.publish());
     fs::write(fixture.provider().with_extension("hang"), "").unwrap();
     let start = Instant::now();
     successful(fixture.publish());
     assert!(start.elapsed() < Duration::from_secs(8));
-    assert!(!fixture.output_path().exists());
+    assert_unavailable(&fixture, "did not answer within 3s");
 }
 
 #[test]

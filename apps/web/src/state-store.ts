@@ -44,6 +44,15 @@ import { validateTabLayout, type TabLayout } from './tab-layout.js';
 import { Session, NativeProviderRetirementRequiredError, ProviderDispatchUnconfirmedError } from './session.js';
 import { dockerPlanSourceRetirementMatches, requireDockerPlanSourceRetirement } from './docker-plan-source-retirement.js';
 import { EmployeeRecoveryAttempt } from './employee-recovery-attempt.js';
+import {
+  dockerAbsentSessionReference,
+  requireDockerAbsentSessionRetirement,
+} from './docker-absent-reprovision-proof.js';
+import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
+/** A local denial was written inside an office container. It may be cleared
+ * only together with a saved boxed view of a container proven absent: that
+ * office incarnation, and any process it launched, no longer exists. */
+const DOCKER_ABSENT_LAUNCH_TRANSPORTS: readonly string[] = ['docker', 'local-mux', 'local-pty'];
 import { PROVIDER_LAUNCH_DISK_KEY, decodeProviderLaunchIntents, stageProviderLaunch, type ProviderLaunchSource, type ProviderLaunchIntent, ProviderLaunchPublication } from './provider-launch-publication.js';
 
 /** Debounce delay for batching state writes (ms) */
@@ -72,6 +81,10 @@ const SAVE_DEBOUNCE_MS = 500;
  */
 /** Maximum consecutive save failures before circuit breaker opens */
 const MAX_CONSECUTIVE_FAILURES = 3;
+/** First wait of an open breaker before it tries one save again; doubles on every failed try. */
+const BREAKER_FIRST_RETRY_MS = 2_000;
+/** Longest wait between two tries of an open breaker. A full disk costs one small failed write per minute. */
+const BREAKER_MAX_RETRY_MS = 60_000;
 
 /** A main-state publication may have reached disk. Retrying this cached writer is unsafe. */
 export class StatePublicationUnconfirmedError extends Error {
@@ -331,6 +344,10 @@ export class StateStore {
   // Circuit breaker for save failures (prevents hammering disk on persistent errors)
   private consecutiveSaveFailures: number = 0;
   private circuitBreakerOpen: boolean = false;
+  // An open breaker is never final: after this wait it lets one save through and closes on success.
+  private breakerRetryDelayMs = 0;
+  private breakerRetryAt = 0;
+  private breakerRetryTimer: ReturnType<typeof setTimeout> | undefined;
 
   // Guard against concurrent saveNowAsync() calls (debounce can race with in-flight write)
   private _saveInFlight: Promise<unknown> | null = null;
@@ -605,10 +622,52 @@ export class StateStore {
 
   private _resetCircuitBreaker(): void {
     this.consecutiveSaveFailures = 0;
+    this.breakerRetryDelayMs = 0;
+    this.breakerRetryAt = 0;
+    if (this.breakerRetryTimer) clearTimeout(this.breakerRetryTimer);
+    this.breakerRetryTimer = undefined;
     if (this.circuitBreakerOpen) {
       console.log('[StateStore] Circuit breaker CLOSED - save succeeded');
       this.circuitBreakerOpen = false;
     }
+  }
+
+  /** True while an open breaker is still inside its wait. After the wait one save is let through. */
+  private breakerHolds(): boolean {
+    return this.circuitBreakerOpen && Date.now() < this.breakerRetryAt;
+  }
+
+  /** Count one failed save; at the threshold open the breaker and schedule its next try. */
+  private recordSaveFailure(what: 'writes' | 'serialization'): void {
+    this.consecutiveSaveFailures++;
+    if (this.consecutiveSaveFailures < MAX_CONSECUTIVE_FAILURES) return;
+    if (!this.circuitBreakerOpen) {
+      this.circuitBreakerOpen = true;
+      try {
+        console.error(`[StateStore] Circuit breaker OPEN - ${what} failing repeatedly; trying again with backoff`);
+      } catch {
+        /* Denial remains installed. */
+      }
+    }
+    this.breakerRetryDelayMs = Math.min(
+      BREAKER_MAX_RETRY_MS,
+      this.breakerRetryDelayMs ? this.breakerRetryDelayMs * 2 : BREAKER_FIRST_RETRY_MS
+    );
+    this.breakerRetryAt = Date.now() + this.breakerRetryDelayMs;
+    this.scheduleBreakerRetry();
+  }
+
+  /** Unsaved state is written by itself once space returns, even when nothing else asks for a save. */
+  private scheduleBreakerRetry(): void {
+    if (this.breakerRetryTimer) clearTimeout(this.breakerRetryTimer);
+    this.breakerRetryTimer = setTimeout(() => {
+      this.breakerRetryTimer = undefined;
+      if (!this.dirty || this.#publicationUncertainty) return;
+      this.saveNowAsync().catch((err) => {
+        console.error('[StateStore] Breaker retry save failed:', err);
+      });
+    }, this.breakerRetryDelayMs);
+    this.breakerRetryTimer.unref?.();
   }
 
   private ensureDir(): void {
@@ -770,6 +829,111 @@ export class StateStore {
       );
     });
   }
+  /** Same strict main writer. Removes ONLY a saved boxed view of a container
+   * the Engine positively reported absent, the holds that view carried, and its
+   * unowned `docker` launch denial. Conversation and recipe fields are kept, so
+   * a later first launch resumes the same thread. The proof re-reads the
+   * canonical retirement before and after publication. */
+  /** Denial DATA for the preview: why this writer could not later remove the
+   * session's launch denial. Reveals no row and grants nothing. */
+  dockerAbsentReprovisionBlocker(
+    sessionId: string,
+    owner: string | undefined,
+    /** The live boxed viewer that the owner's confirmed rebuild will discard.
+     * Its own launch is not foreign to that rebuild; any other live launch is. */
+    discardedViewer?: object
+  ): string | undefined {
+    const row = this.#providerLaunchIntents[sessionId];
+    if (this.#publicationUncertainty) return 'DOCKER_REPROVISION_STATE_PUBLICATION_UNCONFIRMED';
+    if (this.#providerLaunchHistory !== 'observed') return 'DOCKER_REPROVISION_LAUNCH_HISTORY_UNCONFIRMED';
+    const live = this.#providerLaunchOwners.get(sessionId)?.deref();
+    if (
+      row &&
+      (!DOCKER_ABSENT_LAUNCH_TRANSPORTS.includes(row.transport) ||
+        (row.transport !== 'docker' && !this.state.sessions[sessionId]?.docker) ||
+        row.owner !== (owner ?? null) ||
+        (live && !(discardedViewer && live.owns(discardedViewer))))
+    )
+      return 'DOCKER_REPROVISION_LAUNCH_INTENT_FOREIGN';
+    return undefined;
+  }
+  /** Whether the live launch recorded for this session is this very viewer's. */
+  absentLaptopViewOwnsLaunch(viewer: { readonly id: string }): boolean {
+    return this.#providerLaunchOwners.get(viewer.id)?.deref()?.owns(viewer) === true;
+  }
+  /** The office-side viewer of a laptop whose container the Engine positively
+   * reports absent has been stopped and is being forgotten: the launch it owned
+   * can no longer be in flight. Only the in-memory owner link is dropped, in
+   * the same synchronous step that forgets the viewer, so no state exists in
+   * which the viewer is gone and its launch still looks live. The row itself
+   * stays as an unowned denial, exactly what a restarted office would load, and
+   * only the canonical retirement removes it (`commitDockerAbsentReprovision`).
+   * A live launch that is not this viewer's is refused and left alone. */
+  releaseAbsentLaptopViewLaunch(viewer: { readonly id: string }): void {
+    const live = this.#providerLaunchOwners.get(viewer.id)?.deref();
+    if (!live) return;
+    if (!live.owns(viewer)) throw new Error('Laptop viewer discard refused: another launch owns this session');
+    this.#providerLaunchOwners.delete(viewer.id);
+  }
+  async commitDockerAbsentReprovision(proof: unknown): Promise<'cleared' | 'unchanged'> {
+    return this.serializeWrite(() => {
+      const scope = requireDockerAbsentSessionRetirement(proof);
+      const refuse = (code: string): never => {
+        throw new DockerEmployeeContinuationError(code);
+      };
+      const validate = () => {
+        requireDockerAbsentSessionRetirement(proof);
+        const saved = this.state.sessions[scope.sessionId],
+          row = this.#providerLaunchIntents[scope.sessionId];
+        if (!saved || saved.id !== scope.sessionId || saved.owner !== scope.owner || saved.remote)
+          refuse('DOCKER_REPROVISION_SAVED_SESSION_REQUIRED');
+        if (saved!.nativePlanRetiredBy !== undefined) refuse('DOCKER_REPROVISION_SESSION_RETIRED');
+        const stale = dockerAbsentSessionReference(saved!.docker, scope);
+        if (saved!.docker && !stale) refuse('DOCKER_REPROVISION_SESSION_VIEW_FOREIGN');
+        if (!stale && (saved!.providerDispatchHeld || saved!.terminalInputHeld))
+          refuse('DOCKER_REPROVISION_SESSION_HELD');
+        if (this.#providerLaunchHistory !== 'observed') refuse('DOCKER_REPROVISION_LAUNCH_HISTORY_UNCONFIRMED');
+        if (
+          row &&
+          (!DOCKER_ABSENT_LAUNCH_TRANSPORTS.includes(row.transport) ||
+            (row.transport !== 'docker' && !stale) ||
+            row.owner !== (scope.owner ?? null) ||
+            this.#providerLaunchOwners.get(scope.sessionId)?.deref())
+        )
+          refuse('DOCKER_REPROVISION_LAUNCH_INTENT_FOREIGN');
+      };
+      validate();
+      const before = this.state.sessions[scope.sessionId]!,
+        row = this.#providerLaunchIntents[scope.sessionId];
+      if (!before.docker && !row) return 'unchanged';
+      this.acknowledgeMainState(
+        () => {
+          validate();
+          const next = { ...this.state.sessions[scope.sessionId]!, status: 'stopped' as const, pid: null };
+          if (next.docker) {
+            delete next.docker;
+            delete next.providerDispatchHeld;
+            delete next.terminalInputHeld;
+            delete next.viewerInputHeld;
+          }
+          this.state.sessions[scope.sessionId] = next;
+          this.dirtySessions.add(scope.sessionId);
+          delete this.#providerLaunchIntents[scope.sessionId];
+          this.#providerLaunchOwners.delete(scope.sessionId);
+        },
+        // After mutation only the canonical retirement remains to re-check.
+        () => void requireDockerAbsentSessionRetirement(proof),
+        (serialized) => {
+          const saved = (JSON.parse(serialized) as AppState).sessions[scope.sessionId];
+          if (saved) this.state.sessions[scope.sessionId] = saved;
+          this.dirtySessions.add(scope.sessionId);
+          if (row) this.#providerLaunchIntents[scope.sessionId] = row;
+        },
+        'config'
+      );
+      return 'cleared';
+    });
+  }
   /** Sole strict acknowledged writer, under the existing main-state queue. */
   private acknowledgeMainState(
     mutate: () => void,
@@ -783,7 +947,8 @@ export class StateStore {
       if (!recovery || recovery.uncertainty !== this.#publicationUncertainty) throw this.#publicationUncertainty;
       this.assertStoppedDisk(recovery);
     } else this.assertMainPublication();
-    if (this.circuitBreakerOpen) throw new Error('Acknowledged state publication unavailable');
+    // An acknowledged write is never refused by the save breaker: it is rare, it reports its own failure to its
+    // caller, and its success is the first proof that space has returned, which closes the breaker.
     validate();
     this.saveDeb.cancel();
     const before = this.serializeState();
@@ -954,11 +1119,7 @@ export class StateStore {
         return JSON.stringify({ ...this.state, [PROVIDER_LAUNCH_DISK_KEY]: this.privateProviderState() });
       } catch (err) {
         console.error('[StateStore] Failed to serialize state (circular reference or invalid data):', err);
-        this.consecutiveSaveFailures++;
-        if (this.consecutiveSaveFailures >= MAX_CONSECUTIVE_FAILURES) {
-          console.error('[StateStore] Circuit breaker OPEN - serialization failing repeatedly');
-          this.circuitBreakerOpen = true;
-        }
+        this.recordSaveFailure('serialization');
         return null;
       }
     }
@@ -970,8 +1131,8 @@ export class StateStore {
       return;
     }
 
-    // Circuit breaker: stop attempting writes after too many failures
-    if (this.circuitBreakerOpen) {
+    // Circuit breaker: wait out the backoff after repeated failures, then let one save through
+    if (this.breakerHolds()) {
       console.warn('[StateStore] Circuit breaker open - skipping save (too many consecutive failures)');
       return;
     }
@@ -1027,7 +1188,6 @@ export class StateStore {
       }
       // Re-mark dirty so the data is retried on the next save cycle
       this.dirty = true;
-      this.consecutiveSaveFailures++;
 
       // Cleanup never retries a consumed descriptor or replaces the original uncertainty.
       let cleanupError: unknown;
@@ -1046,16 +1206,7 @@ export class StateStore {
       }
 
       if (renameIssued) throw this.holdMainPublication(Object.freeze({ error: err, cleanupError }));
-
-      // Check circuit breaker threshold
-      if (this.consecutiveSaveFailures >= MAX_CONSECUTIVE_FAILURES) {
-        this.circuitBreakerOpen = true;
-        try {
-          console.error('[StateStore] Circuit breaker OPEN - writes failing repeatedly');
-        } catch {
-          /* Denial remains installed. */
-        }
-      }
+      this.recordSaveFailure('writes');
     }
   }
   /**
@@ -1075,7 +1226,7 @@ export class StateStore {
       return;
     }
 
-    if (this.circuitBreakerOpen) {
+    if (this.breakerHolds()) {
       console.warn('[StateStore] Circuit breaker open - skipping save (too many consecutive failures)');
       return;
     }
@@ -1125,7 +1276,6 @@ export class StateStore {
       } catch {
         /* Logging cannot replace the original write outcome. */
       }
-      this.consecutiveSaveFailures++;
       let cleanupError: unknown;
       if (fd !== undefined) {
         try {
@@ -1140,14 +1290,7 @@ export class StateStore {
         cleanupError = cleanupError === undefined ? cleanup : { close: cleanupError, unlink: cleanup };
       }
       if (renameIssued) throw this.holdMainPublication(Object.freeze({ error: err, cleanupError }));
-      if (this.consecutiveSaveFailures >= MAX_CONSECUTIVE_FAILURES) {
-        this.circuitBreakerOpen = true;
-        try {
-          console.error('[StateStore] Circuit breaker OPEN - writes failing repeatedly');
-        } catch {
-          /* Denial remains installed. */
-        }
-      }
+      this.recordSaveFailure('writes');
     }
   }
 
@@ -1174,8 +1317,7 @@ export class StateStore {
         this.dirtySessions.clear();
         console.log('[StateStore] Successfully recovered state from backup');
         // Reset circuit breaker after successful recovery
-        this.circuitBreakerOpen = false;
-        this.consecutiveSaveFailures = 0;
+        this._resetCircuitBreaker();
         this.save();
         return true;
       }
@@ -1190,8 +1332,7 @@ export class StateStore {
    */
   resetCircuitBreaker(): void {
     this.assertMainPublication();
-    this.circuitBreakerOpen = false;
-    this.consecutiveSaveFailures = 0;
+    this._resetCircuitBreaker();
     console.log('[StateStore] Circuit breaker manually reset');
   }
 

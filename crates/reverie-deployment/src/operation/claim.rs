@@ -1,5 +1,7 @@
 use super::*;
 
+const NOT_TERMINAL: &str = "DEPLOYMENT_PREDECESSOR_NOT_TERMINAL";
+
 impl Operation {
     pub(crate) fn stale_ready(&self, own_pending: bool) -> Result<()> {
         self.prepared()?;
@@ -40,8 +42,10 @@ impl Operation {
             "INVALID_CREATE_REFUSED"
         } else if self.record_present("rollback-attempt")? || self.record_present("restored")? {
             "RESTORED"
-        } else {
+        } else if self.record_present("ready")? {
             "HYBRID_READY"
+        } else {
+            return Err(self.not_terminal());
         };
         self.assert_claim_source(terminal, current, current_topology, engine)?;
         Ok(terminal)
@@ -82,18 +86,57 @@ impl Operation {
             }
             self.plan.candidate_matches(current, engine)
         } else {
-            require(
-                terminal == "RESTORED" && self.record_present("rollback-attempt")?,
-                "DEPLOYMENT_PREDECESSOR_NOT_TERMINAL",
-            )?;
-            let receipt = self.read_record("restored")?;
-            self.plan.source_matches(current)?;
-            require(
-                receipt["containerId"] == self.plan.source["Id"]
-                    && receipt["dataRestored"] == false
-                    && receipt["brokerChanged"] == false,
-                "DEPLOYMENT_PREDECESSOR_SOURCE_CHANGED",
-            )
+            require(terminal == "RESTORED", NOT_TERMINAL)?;
+            self.assert_restored_source(current, current_topology, engine)
         }
+    }
+    /// The original office that this operation returned to, or that `rollback`
+    /// found running again (`observedExternalStart`), is the current source.
+    /// As for a ready predecessor, the Engine may have recreated the default
+    /// bridge, and the office may have joined worker bridges, since the preview.
+    fn assert_restored_source(
+        &self,
+        current: &Value,
+        current_topology: Option<&crate::networks::Topology>,
+        engine: &Engine,
+    ) -> Result<()> {
+        if !self.record_present("rollback-attempt")? || !self.record_present("restored")? {
+            return Err(self.not_terminal());
+        }
+        let receipt = self.read_record("restored")?;
+        match (&self.plan.network_topology, current_topology) {
+            (Some(previous), Some(current_topology)) => {
+                self.plan.source_matches_topology(current, None)?;
+                current_topology.require_container(current)?;
+                previous.require_return_successor(current_topology, current, engine)?;
+            }
+            (Some(previous), None) => {
+                let kept = previous.without_departed_workers(current)?;
+                let recreated = kept.after_engine_restart(engine)?;
+                self.plan
+                    .source_matches_topology(current, Some(recreated.as_ref().unwrap_or(&kept)))?;
+            }
+            (None, _) => self.plan.source_matches(current)?,
+        }
+        require(
+            receipt["containerId"] == self.plan.source["Id"]
+                && receipt["dataRestored"] == false
+                && receipt["brokerChanged"] == false
+                && (receipt["observedExternalStart"].is_null()
+                    || (receipt["observedExternalStart"] == true
+                        && receipt["observedPid"].as_u64().is_some_and(|pid| pid > 0)
+                        && receipt["observedStartedAt"].is_string())),
+            "DEPLOYMENT_PREDECESSOR_SOURCE_CHANGED",
+        )
+    }
+    /// This operation holds the claim and has not ended: the next update can
+    /// take the claim over only once it is closed. `detail` names it and its
+    /// stage; the client names the `rollback` command that closes it.
+    fn not_terminal(&self) -> DeploymentError {
+        DeploymentError::new(NOT_TERMINAL).with_detail(json!({
+            "operation":self.plan.operation,
+            "stage":self.status().ok().map(|status| status.stage),
+            "closedBy":"rollback",
+        }))
     }
 }

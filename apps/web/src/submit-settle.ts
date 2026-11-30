@@ -56,8 +56,14 @@ export function settleBudgetMs(length: number, floorMs: number = SHORT_SETTLE_MS
 export interface SubmitSettleIo {
   /** Press Enter once, as its own tmux command. */
   sendEnter(): Promise<unknown>;
-  /** The pane's visible text, or null when it cannot be read. */
+  /** The pane's visible text, or null when it cannot be read. Read right before a key is decided on. */
   capture(): string | null;
+  /**
+   * The same read without holding the event loop while the pane answers. Used by the polls that only watch the pane
+   * (a paste settling, a turn starting); every read that decides whether a key is sent stays `capture`, so nothing
+   * can run between that read and the key.
+   */
+  captureAsync?(): Promise<string | null>;
   sleep(ms: number): Promise<void>;
   log?(message: string): void;
 }
@@ -66,6 +72,11 @@ export interface SubmitSettleIo {
  * Wait until a just-typed text has settled. Short text waits the fixed `floorMs`. Long text waits at least SETTLE_MIN_MS, then
  * until two pane reads in a row agree, never past settleBudgetMs. Returns the time waited.
  */
+/** A read made only to watch the pane: off the event loop when the io can. */
+function watch(io: SubmitSettleIo): Promise<string | null> | string | null {
+  return io.captureAsync ? io.captureAsync() : io.capture();
+}
+
 export async function waitForPasteSettle(io: SubmitSettleIo, length: number, floorMs: number = SHORT_SETTLE_MS): Promise<number> {
   const budget = settleBudgetMs(length, floorMs);
   if (length <= SHORT_TEXT_CHARS) {
@@ -75,12 +86,12 @@ export async function waitForPasteSettle(io: SubmitSettleIo, length: number, flo
   const first = Math.min(budget, Math.max(floorMs, SETTLE_MIN_MS));
   await io.sleep(first);
   let waited = first;
-  let prev = io.capture();
+  let prev = await watch(io);
   while (waited < budget) {
     const step = Math.min(SETTLE_POLL_MS, budget - waited);
     await io.sleep(step);
     waited += step;
-    const cur = io.capture();
+    const cur = await watch(io);
     if (cur !== null && cur === prev) break;
     prev = cur;
   }
@@ -122,7 +133,7 @@ async function watchForTurn(io: SubmitSettleIo, text: string, signals: TurnSigna
   let seen: boolean | undefined;
   for (let waited = 0; waited < CONFIRM_WINDOW_MS; waited += CONFIRM_POLL_MS) {
     await io.sleep(CONFIRM_POLL_MS);
-    seen = turnStarted(io.capture(), text, signals, heldBefore, fromEmptyComposer);
+    seen = turnStarted(await watch(io), text, signals, heldBefore, fromEmptyComposer);
     if (seen !== false) return seen;
   }
   return seen;

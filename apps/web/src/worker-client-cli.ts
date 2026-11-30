@@ -3,13 +3,19 @@ import { Command } from 'commander';
 import { workerCallback, workerHookSettings } from './worker-client-callback.js';
 import { workerClientStatus, workerCredentialStatus } from './worker-client-manifest.js';
 const program = new Command().name('reverie');
+/** The office's own client ran in place of this one (worker-client-follow.ts) and ended with this status. */
+let followed: number | undefined;
 if (!['worker-client', 'worker-callback'].includes(process.argv[2] ?? '')) {
-  const [{ registerAgentCommands }, { registerBoardCommands }] = await Promise.all([
+  const { followOfficeClient, liveFollowDeps } = await import('./worker-client-follow.js');
+  followed = await followOfficeClient(liveFollowDeps());
+  const [{ registerAgentCommands }, { registerBoardCommands }, { explainMissingCommands }] = await Promise.all([
     import('./cli-agent.js'),
     import('./cli-board.js'),
+    import('./cli-agent-api.js'),
   ]);
   registerAgentCommands(program);
   registerBoardCommands(program);
+  explainMissingCommands(program);
 }
 const client = program
   .command('worker-client')
@@ -54,4 +60,5 @@ for (const kind of ['hook-event', 'status-telemetry'] as const) {
     }
   });
 }
-await program.parseAsync(process.argv);
+if (followed === undefined) await program.parseAsync(process.argv);
+else process.exitCode = followed;

@@ -24,7 +24,7 @@ const ROOM = 'room-one';
 describe('employee journal routes', () => {
   let root: string, app: FastifyInstance, ownerToken: string, serviceToken: string;
   let employees: CompanyEmployee[]; let store: EmployeeJournalStore;
-  let messages: ChatMessage[]; let members: Set<string>;
+  let messages: ChatMessage[]; let members: Set<string>; let started: string[];
   let session: { id: string; owner: undefined; pid: number | null };
   const hire = (id: string, sessionId: string) => EmployeeSchema.parse({ id, name: id, icon: 'A', position: 'Engineer', expertise: ['Testing'],
     sessionId, sessionGeneration: 1, createdAt: 1, desiredRunning: true });
@@ -40,13 +40,13 @@ describe('employee journal routes', () => {
     session = { id: SID, owner: undefined, pid: 123 };
     const ctx = { sessions: new Map([[SID, session], [OTHER, { id: OTHER, owner: undefined, pid: 456 }]]) } as unknown as SessionPort;
     store = EmployeeJournalStore.open(':memory:', () => Date.parse('2026-10-30T04:00:00Z'));
-    messages = []; members = new Set([SID, OTHER]);
+    messages = []; members = new Set([SID, OTHER]); started = [];
     post('m-source', 'Please use exact UTC times in every record.', 100);
     post('m-turn', 'Remember this: records carry exact UTC times.', 200);
     app = Fastify(); await app.register(cookie); registerOwnerRoutes(app, service, false);
     registerEmployeeJournalRoutes(app, ctx, { verifiedOwner: ownerVerifier({ service, ctx }),
       agentSession: request => { const caller = callerOf(request, { service, ctx }); return caller.kind === 'agent' ? caller.session : undefined; },
-      company: () => ({ employees }), journal: () => store,
+      company: () => ({ employees }), journal: () => store, sessionStarted: (id) => started.push(id),
       visibleMessage: (sessionId, roomId, messageId) => {
         const message = messages.find(row => row.roomId === roomId && row.id === messageId);
         if (!members.has(sessionId) || !message) throw new Error('not visible');
@@ -117,6 +117,8 @@ describe('employee journal routes', () => {
       await app.inject({ url: '/api/agent/memory-brief' }),
     ]) expect(response.statusCode).toBe(403);
     expect((await app.inject({ url: '/api/agent/memory-brief?employeeId=employee-two', headers: as(SID) })).statusCode).toBe(400);
+    // Each brief served is a session start the office learns of (a CLI without office hooks has no other sign); a refused one is not.
+    expect(started).toEqual([SID, SID, OTHER]);
   });
 
   it('writes only to the caller’s own journal and refuses owner, service and spoofed callers', async () => {

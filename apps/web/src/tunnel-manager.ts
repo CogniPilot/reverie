@@ -13,6 +13,7 @@
  *   Any state → stop() → IDLE
  */
 
+import { guardedCallback } from './utils/guarded-callback.js';
 import { EventEmitter } from 'node:events';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -300,7 +301,10 @@ export class TunnelManager extends EventEmitter {
   startTokenRotation(): void {
     this.stopTokenRotation();
     this.rotateToken();
-    this.rotationTimer = setInterval(() => this.rotateToken(), QR_TOKEN_TTL_MS);
+    this.rotationTimer = setInterval(
+      guardedCallback('QR token rotation', () => this.rotateToken()),
+      QR_TOKEN_TTL_MS
+    );
     this.qrRateLimitResetTimer = setInterval(() => {
       this.qrAttemptCount = 0;
     }, QR_RATE_LIMIT_WINDOW_MS);

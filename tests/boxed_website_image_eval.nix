@@ -76,6 +76,35 @@ let
       selected = existing // { recoveryHelperImageId = distinctId "d"; };
     in (make existing baseConfig).passthru.runtimeConfiguration == existing
       && (make selected baseConfig).passthru.runtimeConfiguration == selected;
+    leafWriterHelperIsOptInAndIndependentlyPinned = let
+      distinctId = digit: "sha256:${builtins.concatStringsSep "" (builtins.genList (_: digit) 64)}";
+      existing = cfg // {
+        memoryHighHelperImageId = distinctId "b";
+        poolRestoreHelperImageId = distinctId "c";
+        recoveryHelperImageId = distinctId "d";
+      };
+      selected = existing // { leafWriterHelperImageId = distinctId "e"; };
+    in (make existing baseConfig).passthru.runtimeConfiguration == existing
+      && (make selected baseConfig).passthru.runtimeConfiguration == selected
+      && (make selected baseConfig).passthru.runtimeConfiguration.helperImageId == cfg.helperImageId
+      && !(accepts (cfg // { leafWriterHelperImageId = null; }) baseConfig)
+      && !(accepts (cfg // { leafWriterHelperImageId = "latest"; }) baseConfig)
+      && !(accepts (cfg // { leafWriterHelperImageId = "sha256:${id}x"; }) baseConfig);
+    previousLeafWritersAreBoundedImageIds = let
+      distinctId = digit: "sha256:${builtins.concatStringsSep "" (builtins.genList (_: digit) 64)}";
+      selected = cfg // {
+        leafWriterHelperImageId = distinctId "e";
+        previousLeafWriterHelperImageIds = [ (distinctId "b") (distinctId "c") ];
+      };
+      digits = [ "0" "1" "2" "3" "4" "5" "6" "7" "8" ];
+    in (make selected baseConfig).passthru.runtimeConfiguration == selected
+      && accepts (cfg // { previousLeafWriterHelperImageIds = []; }) baseConfig
+      && accepts (cfg // { previousLeafWriterHelperImageIds = map distinctId (builtins.genList (i: builtins.elemAt digits i) 8); }) baseConfig
+      && !(accepts (cfg // { previousLeafWriterHelperImageIds = map distinctId digits; }) baseConfig)
+      && !(accepts (cfg // { previousLeafWriterHelperImageIds = [ (distinctId "b") (distinctId "b") ]; }) baseConfig)
+      && !(accepts (cfg // { previousLeafWriterHelperImageIds = distinctId "b"; }) baseConfig)
+      && !(accepts (cfg // { previousLeafWriterHelperImageIds = [ "latest" ]; }) baseConfig)
+      && !(accepts (cfg // { previousLeafWriterHelperImageIds = null; }) baseConfig);
     backendNotDuplicated = (make cfg (baseConfig // {
       Env = [ "KEPT=yes" "REVERIE_RUNTIME_BACKEND=boxed-docker-v1" ];
     })).config == image.config;

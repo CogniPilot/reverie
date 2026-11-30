@@ -6,7 +6,9 @@ use hyper::{Request, client::conn::http1};
 use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::{
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::{Mutex, PoisonError},
     time::{Duration, Instant},
 };
 use tokio::{net::UnixStream, runtime::Runtime};
@@ -17,6 +19,8 @@ mod tests;
 #[derive(Clone, Copy)]
 enum ReplyPolicy {
     Json,
+    /// A log stream: its standard output, as text.
+    Stream,
     AbsentContainer,
     ContainerOrAbsent,
 }
@@ -25,6 +29,19 @@ pub(super) struct Engine {
     socket: PathBuf,
     runtime: Runtime,
     initial_website_end: Option<Instant>,
+    lost: LostMutations,
+}
+
+/// Which socket file each request that changes something went through when
+/// its response was lost: `None` when it cannot be told. A request whose
+/// response is lost may still be carried out later, but only by the daemon
+/// that holds the socket file it was queued on. Once the Engine has bound
+/// its socket again, a request queued on the replaced file can no longer
+/// be accepted by anyone.
+#[derive(Default)]
+struct LostMutations {
+    connected: Mutex<Option<(u64, u64)>>,
+    lost: Mutex<Vec<Option<(u64, u64)>>>,
 }
 impl Engine {
     pub(super) fn new(socket: &Path) -> Result<Self> {
@@ -43,6 +60,7 @@ impl Engine {
             socket: socket.to_owned(),
             runtime,
             initial_website_end: None,
+            lost: LostMutations::default(),
         })
     }
     pub(super) fn json(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
@@ -67,6 +85,40 @@ impl Engine {
         self.request_with_policy(method, path, body, timeout, expected_uid, ReplyPolicy::Json)
     }
     fn request_with_policy(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+        timeout: Duration,
+        expected_uid: u32,
+        reply: ReplyPolicy,
+    ) -> Result<Value> {
+        let mutation = method != "GET";
+        if mutation {
+            *locked(&self.lost.connected) = None;
+        }
+        let result = self.dispatch(method, path, body, timeout, expected_uid, reply);
+        if mutation && result.as_ref().is_err_and(DeploymentError::outcome_unknown) {
+            let through = locked(&self.lost.connected).take();
+            locked(&self.lost.lost).push(through);
+        }
+        result
+    }
+    /// Whether every request that changes something and whose response was lost
+    /// went through a socket file the Engine has since replaced, so that no
+    /// daemon can still accept it. Vacuously true when none was lost.
+    pub(super) fn lost_only_to_replaced_socket(&self) -> bool {
+        let current = self.socket_file();
+        locked(&self.lost.lost)
+            .iter()
+            .all(|through| through.is_some_and(|file| Some(file) != current))
+    }
+    fn socket_file(&self) -> Option<(u64, u64)> {
+        std::fs::symlink_metadata(&self.socket)
+            .ok()
+            .map(|info| (info.dev(), info.ino()))
+    }
+    fn dispatch(
         &self,
         method: &str,
         path: &str,
@@ -109,7 +161,13 @@ impl Engine {
         expected_uid: u32,
         reply: ReplyPolicy,
     ) -> Result<Value> {
+        let before = self.socket_file();
         let stream = UnixStream::connect(&self.socket).await?;
+        if method != "GET" {
+            // The file connected to, when it is the same before and after.
+            let after = self.socket_file();
+            *locked(&self.lost.connected) = before.filter(|file| Some(*file) == after);
+        }
         let peer =
             nix::sys::socket::getsockopt(&stream, nix::sys::socket::sockopt::PeerCredentials)
                 .map_err(|_| DeploymentError::new("DEPLOYMENT_ENGINE_PEER_UNKNOWN"))?;
@@ -198,6 +256,9 @@ impl Engine {
             return Ok(Value::Null);
         }
         require(success, "DEPLOYMENT_ENGINE_REFUSED")?;
+        if matches!(reply, ReplyPolicy::Stream) {
+            return Ok(Value::String(standard_output(&bytes)));
+        }
         if matches!(reply, ReplyPolicy::ContainerOrAbsent) {
             require(status == hyper::StatusCode::OK, "DEPLOYMENT_ENGINE_REFUSED")?;
             let value: Value = serde_json::from_slice(&bytes)?;
@@ -209,6 +270,13 @@ impl Engine {
         } else {
             Ok(serde_json::from_slice(&bytes)?)
         }
+    }
+    /// The Engine answers a read within `timeout`: a restarted daemon is back.
+    pub(super) fn answers(&self, timeout: Duration) -> bool {
+        !timeout.is_zero()
+            && self
+                .json_with_policy("GET", "/version", None, timeout, 0)
+                .is_ok()
     }
     pub(super) fn container(&self, id: &str) -> Result<Value> {
         self.json("GET", &format!("/containers/{id}/json"), None)
@@ -224,6 +292,35 @@ impl Engine {
             ReplyPolicy::ContainerOrAbsent,
         )?;
         Ok((!value.is_null()).then_some(value))
+    }
+    /// The container the Engine names exactly so, or `None` after its authenticated 404. A
+    /// container whose name differs (the Engine also resolves ID prefixes) is refused.
+    pub(super) fn named_or_absent(&self, name: &str) -> Result<Option<Value>> {
+        require(
+            !name.is_empty()
+                && name.len() <= 128
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+                && name.as_bytes()[0].is_ascii_alphanumeric(),
+            "DEPLOYMENT_CONTAINER_NAME_INVALID",
+        )?;
+        let value = self.request_with_policy(
+            "GET",
+            &format!("/containers/{name}/json"),
+            None,
+            Duration::from_secs(75),
+            0,
+            ReplyPolicy::ContainerOrAbsent,
+        )?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        require(
+            value["Name"] == format!("/{name}"),
+            "DEPLOYMENT_ENGINE_METADATA_INVALID",
+        )?;
+        Ok(Some(value))
     }
     /// Only an authenticated complete HTTP404 from this exact immutable CID.
     /// No error text, empty inventory or transport failure implies absence.
@@ -258,4 +355,61 @@ impl Engine {
         )
         .map(|_| ())
     }
+}
+impl Engine {
+    /// Creates a container under `name`, which the caller makes unique.
+    pub(super) fn create_named(&self, name: &str, body: &Value) -> Result<String> {
+        let created = self.json(
+            "POST",
+            &format!("/containers/create?name={name}"),
+            Some(body),
+        )?;
+        Ok(model::cid(model::string(&created, "Id")?)?.to_owned())
+    }
+    /// Waits for the container to exit and returns its exit code.
+    pub(super) fn wait(&self, id: &str, timeout: Duration) -> Result<i64> {
+        let waited =
+            self.json_with_policy("POST", &format!("/containers/{id}/wait"), None, timeout, 0)?;
+        waited["StatusCode"]
+            .as_i64()
+            .ok_or_else(|| DeploymentError::new("DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN"))
+    }
+    /// The last lines the container wrote to standard output.
+    pub(super) fn output(&self, id: &str) -> Result<String> {
+        let output = self.request_with_policy(
+            "GET",
+            &format!("/containers/{id}/logs?stdout=1&stderr=0&tail=64"),
+            None,
+            Duration::from_secs(75),
+            0,
+            ReplyPolicy::Stream,
+        )?;
+        Ok(output.as_str().unwrap_or_default().to_owned())
+    }
+    pub(super) fn remove(&self, id: &str) -> Result<()> {
+        self.json("DELETE", &format!("/containers/{id}?force=1"), None)
+            .map(|_| ())
+    }
+}
+
+/// Docker's log stream of a container without a terminal: frames of an eight-byte header (the stream, three zero
+/// bytes, a big-endian length) and that many bytes. Standard output (stream 1) is kept.
+fn standard_output(mut bytes: &[u8]) -> String {
+    let mut output = Vec::new();
+    while let Some((header, rest)) = bytes.split_first_chunk::<8>() {
+        let length = usize::try_from(u32::from_be_bytes([
+            header[4], header[5], header[6], header[7],
+        ]))
+        .unwrap_or(usize::MAX)
+        .min(rest.len());
+        let (frame, after) = rest.split_at(length);
+        if header[0] == 1 {
+            output.extend_from_slice(frame);
+        }
+        bytes = after;
+    }
+    String::from_utf8_lossy(&output).into_owned()
+}
+fn locked<T>(value: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    value.lock().unwrap_or_else(PoisonError::into_inner)
 }

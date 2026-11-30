@@ -6,6 +6,11 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 const INVALID: &str = "DEPLOYMENT_NETWORK_UNSUPPORTED";
+/// A bound on the networks of one office, only to keep each observation to a
+/// fixed number of Engine reads and the plan small. A running office joins the
+/// bridge of every employee, so it is set well above a real office.
+const MAX_NETWORKS: usize = 64;
+mod restart;
 #[cfg(test)]
 mod tests;
 mod worker;
@@ -24,6 +29,14 @@ pub(super) struct Topology {
     version: u32,
     endpoints: Vec<Endpoint>,
     configurations: BTreeMap<String, Value>,
+    /// Only in memory, never in a plan: the frozen ID of a default bridge that
+    /// a restarted Engine recreated (see `restart`).
+    #[serde(skip)]
+    replaced_bridge: Option<String>,
+    /// Only in memory: frozen worker bridges the office has left since the
+    /// preview. A container created before, the candidate, still names them.
+    #[serde(skip)]
+    departed: Vec<Endpoint>,
 }
 
 fn name(value: &str) -> bool {
@@ -62,7 +75,7 @@ fn endpoints(source: &Value) -> Result<Vec<Endpoint>> {
         .as_object()
         .ok_or_else(|| crate::DeploymentError::new(INVALID))?;
     require(
-        !rows.is_empty() && rows.len() <= 16 && rows.contains_key("bridge"),
+        !rows.is_empty() && rows.len() <= MAX_NETWORKS && rows.contains_key("bridge"),
         INVALID,
     )?;
     let mut output = Vec::new();
@@ -212,6 +225,8 @@ impl Topology {
             version: 1,
             endpoints,
             configurations,
+            replaced_bridge: None,
+            departed: Vec::new(),
         })
     }
 
@@ -219,7 +234,7 @@ impl Topology {
         require(
             self.version == 1
                 && !self.endpoints.is_empty()
-                && self.endpoints.len() <= 16
+                && self.endpoints.len() <= MAX_NETWORKS
                 && self.configurations.len() == self.endpoints.len(),
             INVALID,
         )?;
@@ -295,31 +310,41 @@ impl Topology {
     pub(super) fn require_container(&self, source: &Value) -> Result<()> {
         self.validate()?;
         let observed = endpoints(source)?;
+        let joined_others = self.require_frozen_endpoints(source)?;
+        // Nothing else, except a departed worker bridge exactly as frozen.
         require(
-            observed.len() == self.endpoints.len(),
+            !joined_others
+                || observed.iter().all(|actual| {
+                    self.endpoints
+                        .iter()
+                        .any(|expected| expected.name == actual.name)
+                        || self.departed.contains(actual)
+                }),
             "DEPLOYMENT_NETWORK_CHANGED",
-        )?;
-        for (actual, expected) in observed.iter().zip(&self.endpoints) {
-            require(
-                actual.name == expected.name
-                    && actual.aliases == expected.aliases
-                    && actual.network_id == expected.network_id,
-                "DEPLOYMENT_NETWORK_CHANGED",
-            )?;
-        }
-        Ok(())
+        )
     }
 
-    fn claim_additions<'a>(&self, current: &'a Self) -> Result<Vec<&'a Endpoint>> {
+    /// With `departed`, the name of the office: a frozen worker bridge it has
+    /// left since is accepted as gone, as on a return to the original office.
+    fn claim_additions<'a>(
+        &self,
+        current: &'a Self,
+        departed: Option<&str>,
+    ) -> Result<Vec<&'a Endpoint>> {
         self.validate()?;
         current.validate()?;
         let changed = "DEPLOYMENT_NETWORK_CHANGED";
         for previous in &self.endpoints {
-            let current_endpoint = current
+            let found = current
                 .endpoints
                 .iter()
-                .find(|endpoint| endpoint.name == previous.name)
-                .ok_or_else(|| crate::DeploymentError::new(changed))?;
+                .find(|endpoint| endpoint.name == previous.name);
+            if found.is_none()
+                && departed.is_some_and(|office| self.frozen_worker(previous, office))
+            {
+                continue;
+            }
+            let current_endpoint = found.ok_or_else(|| crate::DeploymentError::new(changed))?;
             require(previous.aliases == current_endpoint.aliases, changed)?;
             let mut before =
                 configuration(self.configurations[&previous.network_id].clone(), previous)?;

@@ -96,6 +96,14 @@ pub(crate) struct Stamp {
     ctime: (i64, i64),
 }
 impl Stamp {
+    /// The same file, owner and mode; its size, times and links may differ.
+    pub(crate) fn same_grant(&self, other: &Self) -> bool {
+        self.device == other.device
+            && self.inode == other.inode
+            && self.uid == other.uid
+            && self.gid == other.gid
+            && self.mode == other.mode
+    }
     pub(crate) fn matches_rename_metadata(&self, other: &Self) -> bool {
         self.device == other.device
             && self.inode == other.inode

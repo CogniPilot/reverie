@@ -10,7 +10,9 @@
  *  3. one stream queue per connection, served round-robin, holding its `data` and then its `end` in
  *     order, so a graceful `end` is never written before the bytes queued ahead of it.
  * Any frame, rule or credit fault ends the generation: every connection is aborted and the channel is
- * closed. TS never recovers a generation; the front exits with TS's status and its supervisor restarts both.
+ * closed. A full control reserve is not a fault: a new `credit` waits for room, and an `abort` or lifecycle
+ * frame, which the protocol bounds, is queued past it. TS never recovers a generation; the front exits with
+ * TS's status and its supervisor restarts both.
  */
 import { EventEmitter } from 'node:events';
 import type { FastifyInstance } from 'fastify';
@@ -46,7 +48,6 @@ export type FrontFaultCode =
   | 'GENERATION'
   | 'LIFECYCLE'
   | 'CREDIT_OVERRUN'
-  | 'CONTROL_RESERVE'
   | 'CHANNEL_CLOSED';
 
 /** The reason a generation ended. */
@@ -89,6 +90,8 @@ interface ControlItem {
   bytes: number;
   /** The frame, encoded when it is written; undefined if it is no longer needed. */
   wire: () => Buffer | undefined;
+  /** False once the frame is no longer needed, so a full reserve can drop it unsent. Absent: always needed. */
+  needed?: () => boolean;
 }
 
 /** `fault` once, when the generation ends; `shutdown` when the front forwards a signal. */
@@ -106,6 +109,10 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
   private poolUsed = 0;
   private readonly control: ControlItem[] = [];
   private controlBytes = 0;
+  /** Set while the control queue is past its reserve, so that is logged once per episode. */
+  private overReserve = false;
+  /** Connections with an `abort` queued and not yet written. */
+  private readonly queuedAborts = new Set<bigint>();
   /** One pending `credit` per connection: later grants add to it. */
   private readonly pendingCredit = new Map<bigint, number>();
   private readonly streams = new Map<bigint, Buffer[]>();
@@ -146,6 +153,8 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
     channel.on('drain', () => {
       this.writable = true;
       this.pump();
+      if (this.controlBytes <= this.controlReserveBytes) this.overReserve = false;
+      this.feedStarved();
     });
   }
 
@@ -307,7 +316,10 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
       }
       case 'abort': {
         const outcome = this.table.receive(id, { kind: 'abort' });
-        if (outcome.received !== 'aborted') return;
+        if (outcome.received !== 'aborted') {
+          this.queuedAborts.delete(id);
+          return;
+        }
         const { socket } = this.connection(id);
         this.settle(id);
         this.dropStream(id);
@@ -380,6 +392,11 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
     if (!connection) return;
     const wanted = this.grantBytes - connection.granted - connection.unread;
     if (wanted <= 0) return;
+    if (!this.pendingCredit.has(id) && !this.controlRoom(HEADER_AND_CREDIT)) {
+      // No room to queue its grant: it waits as for pool space, and is fed when the channel drains.
+      this.starved.add(id);
+      return;
+    }
     const bytes = Math.min(wanted, this.poolBytes - this.poolUsed);
     if (bytes < wanted) this.starved.add(id);
     else this.starved.delete(id);
@@ -400,12 +417,16 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
     const pending = this.pendingCredit.get(id);
     this.pendingCredit.set(id, (pending ?? 0) + bytes);
     if (pending !== undefined) return;
-    this.queueControl(HEADER_AND_CREDIT, () => {
-      const granted = this.pendingCredit.get(id);
-      this.pendingCredit.delete(id);
-      if (!granted || !this.table.send(id, { kind: 'credit', bytes: granted })) return undefined;
-      return encode({ generation: this.generation, id, body: { kind: 'credit', bytes: granted } }, 'to_front');
-    });
+    this.queueControl(
+      HEADER_AND_CREDIT,
+      () => {
+        const granted = this.pendingCredit.get(id);
+        this.pendingCredit.delete(id);
+        if (!granted || !this.table.send(id, { kind: 'credit', bytes: granted })) return undefined;
+        return encode({ generation: this.generation, id, body: { kind: 'credit', bytes: granted } }, 'to_front');
+      },
+      () => this.pendingCredit.has(id)
+    );
     this.pump();
   }
 
@@ -432,7 +453,13 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
     this.dropStream(id);
     this.settle(id);
     const wire = encode({ generation: this.generation, id, body: { kind: 'abort', reason: 'destroy' } }, 'to_front');
-    this.queueControl(wire.length, () => wire);
+    // An abort from the front that crosses this one closes the connection there too; this one is then unneeded.
+    this.queuedAborts.add(id);
+    this.queueControl(
+      wire.length,
+      () => (this.queuedAborts.delete(id) ? wire : undefined),
+      () => this.queuedAborts.has(id)
+    );
     this.pump();
   }
 
@@ -454,13 +481,34 @@ export class FrontChannel extends EventEmitter<{ fault: [FrontFault]; shutdown: 
     this.pump();
   }
 
-  private queueControl(bytes: number, wire: () => Buffer | undefined): void {
-    if (this.controlBytes + bytes > this.controlReserveBytes) {
-      this.fault('CONTROL_RESERVE');
-      return;
+  /**
+   * Queues a frame that must be sent. Past the reserve it is still queued: once frames no longer needed are
+   * dropped, `abort` and lifecycle frames are bounded by the connections the front holds open and the
+   * listeners, while `credit`, which could grow with every connection opened, waits for room in `regrant`.
+   */
+  private queueControl(bytes: number, wire: () => Buffer | undefined, needed?: () => boolean): void {
+    if (!this.controlRoom(bytes) && !this.overReserve) {
+      this.overReserve = true;
+      console.warn(
+        `Native front control queue is past its ${this.controlReserveBytes} byte reserve; new credit waits until it drains`
+      );
     }
     this.controlBytes += bytes;
-    this.control.push({ bytes, wire });
+    this.control.push({ bytes, wire, needed });
+  }
+
+  /** Whether `bytes` more control fit the reserve, after dropping queued frames that are no longer needed. */
+  private controlRoom(bytes: number): boolean {
+    if (this.controlBytes + bytes <= this.controlReserveBytes) return true;
+    let kept = 0;
+    this.controlBytes = 0;
+    for (const item of this.control) {
+      if (!(item.needed?.() ?? true)) continue;
+      this.control[kept++] = item;
+      this.controlBytes += item.bytes;
+    }
+    this.control.length = kept;
+    return this.controlBytes + bytes <= this.controlReserveBytes;
   }
 
   private queueStream(id: bigint, wire: Buffer): void {

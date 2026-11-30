@@ -1,4 +1,5 @@
-import { composerIsEmpty } from './session-submit-verifier.js';
+import { getCli } from './config/cli-registry/registry.js';
+import { composerGlyphVerified, composerIsEmpty } from './session-submit-verifier.js';
 import { CLAUDE_WORKING_LINE_PATTERN, stripAnsi } from './utils/index.js';
 
 /** Additional Claude task-footer observation for plan recovery only. This proves
@@ -24,4 +25,21 @@ export function claudeComposerIsReady(screen: string): boolean {
       /[❯›⏵]|trust|sign[ -]?in|log[ -]?in|permission|approve|allow|esc to interrupt/iu.test(line))) return false;
   return /^❯[ \t\u00a0]*$/u.test(tail[bottom - 1]) &&
     /^─{8,}(?: [^\r\n]{1,80} ─+)?$/u.test(tail[bottom - 2].trim());
+}
+
+/** Whether plan recovery can read this CLI's composer from a pane capture: its registry glyph is one
+ * `composerIsEmpty` is verified to read. Check before capturing. */
+export function planMoveComposerReadable(mode: string): boolean {
+  return composerGlyphVerified(getCli(mode)?.capabilities.workDetect?.promptGlyph ?? '');
+}
+
+/** The pane shows this CLI's empty composer: its named stricter reader (`capabilities.composerReader`), else its
+ * verified registry glyph read empty. Reads only; types nothing. */
+export function planMoveComposerReady(mode: string, screen: string | null | undefined): boolean {
+  const capabilities = getCli(mode)?.capabilities;
+  const glyph = capabilities?.workDetect?.promptGlyph ?? '';
+  if (!composerGlyphVerified(glyph)) return false;
+  return capabilities?.composerReader === 'claude-framed-composer'
+    ? claudeComposerIsReady(screen ?? '')
+    : composerIsEmpty(screen, glyph);
 }

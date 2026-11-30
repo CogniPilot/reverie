@@ -18,9 +18,13 @@ use std::{
 mod health;
 
 type Facts = Arc<Mutex<BTreeMap<String, VecDeque<(u16, Value)>>>>;
+/// A request after whose answer the Engine restarts, and the ID of the bridge it then recreates.
+type Restart = Arc<Mutex<Option<(String, String)>>>;
 pub(in crate::service) struct Port {
+    listener: Arc<Mutex<UnixListener>>,
     facts: Facts,
     calls: Arc<Mutex<Vec<String>>>,
+    restart: Restart,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -30,14 +34,19 @@ impl Port {
         let listener = UnixListener::bind("/run/docker.sock").unwrap();
         fs::set_permissions("/run/docker.sock", fs::Permissions::from_mode(0o660)).unwrap();
         listener.set_nonblocking(true).unwrap();
+        let listener = Arc::new(Mutex::new(listener));
         let facts = Facts::default();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let stop = Arc::new(AtomicBool::new(false));
-        let inputs = (facts.clone(), calls.clone(), stop.clone());
-        let thread = thread::spawn(move || serve(listener, inputs));
+        let restart = Restart::default();
+        let inputs = (facts.clone(), calls.clone(), restart.clone(), stop.clone());
+        let served = listener.clone();
+        let thread = thread::spawn(move || serve(&served, inputs));
         Self {
+            listener,
             facts,
             calls,
+            restart,
             stop,
             thread: Some(thread),
         }
@@ -64,6 +73,49 @@ impl Port {
             .unwrap()
             .insert(format!("/containers/{id}/json"), values.into());
     }
+    /// Accept one mutation request and make later inspections of the named
+    /// containers report its result. Other mutations stay refused.
+    pub(in crate::service) fn effect(&self, request: String, then: Vec<(&str, Value)>) {
+        let mut facts = self.facts.lock().unwrap();
+        facts.insert(
+            format!("THEN {request}"),
+            then.into_iter()
+                .map(|(id, value)| {
+                    let path = format!("/containers/{id}/json");
+                    (0, json!({"path":path,"value":value}))
+                })
+                .collect(),
+        );
+        facts.insert(request, vec![(200, Value::Null)].into());
+    }
+    /// Close the connection of `request` without answering it.
+    pub(in crate::service) fn lose(&self, request: &str) {
+        self.facts
+            .lock()
+            .unwrap()
+            .insert(format!("LOSE {request}"), VecDeque::new());
+    }
+    /// Answer a read with these replies in turn, the last one from then on.
+    pub(in crate::service) fn statuses(&self, path: &str, values: Vec<(u16, Value)>) {
+        self.facts
+            .lock()
+            .unwrap()
+            .insert(path.into(), values.into());
+    }
+    /// The Engine restarts now (see `restart`).
+    pub(in crate::service) fn restart_engine(&self, bridge: &str) {
+        restart(&self.listener, &self.facts, bridge);
+    }
+    /// The Engine restarts right after it answers `request`.
+    pub(in crate::service) fn restart_after(&self, request: String, bridge: &str) {
+        *self.restart.lock().unwrap() = Some((request, bridge.into()));
+    }
+    pub(in crate::service) fn posts(&self) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .filter(|call| call.starts_with("POST "))
+            .collect()
+    }
     pub(in crate::service) fn calls(&self) -> Vec<String> {
         self.calls.lock().unwrap().clone()
     }
@@ -71,22 +123,73 @@ impl Port {
         self.calls.lock().unwrap().clear();
     }
 }
+/// What a restart of the Engine changes for this tool: the socket is bound again
+/// at the same path (a new inode; containers started from now on are given it),
+/// and the default bridge is recreated with the ID `bridge`.
+fn restart(listener: &Mutex<UnixListener>, facts: &Facts, bridge: &str) {
+    let fresh = UnixListener::bind("/run/docker.sock.new").unwrap();
+    fs::set_permissions("/run/docker.sock.new", fs::Permissions::from_mode(0o660)).unwrap();
+    fresh.set_nonblocking(true).unwrap();
+    fs::rename("/run/docker.sock.new", "/run/docker.sock").unwrap();
+    *listener.lock().unwrap() = fresh;
+    if Path::new(ENGINE_DESTINATION).exists() {
+        fs::remove_file(ENGINE_DESTINATION).unwrap();
+        fs::hard_link("/run/docker.sock", ENGINE_DESTINATION).unwrap();
+    }
+    let mut recreated = network("bridge", bridge);
+    recreated["Created"] = json!("after the restart");
+    let mut facts = facts.lock().unwrap();
+    let frozen = "1".repeat(64);
+    facts.insert(
+        format!("/networks/{frozen}"),
+        vec![(404, json!({"message":"network not found"}))].into(),
+    );
+    facts.insert(
+        format!("/networks/{bridge}"),
+        vec![(200, recreated.clone())].into(),
+    );
+    facts.insert("/networks/bridge".into(), vec![(200, recreated)].into());
+}
 impl Drop for Port {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Release);
         self.thread.take().unwrap().join().unwrap();
     }
 }
-fn serve(listener: UnixListener, inputs: (Facts, Arc<Mutex<Vec<String>>>, Arc<AtomicBool>)) {
-    let (facts, calls, stop) = inputs;
+fn serve(
+    listener: &Mutex<UnixListener>,
+    inputs: (Facts, Arc<Mutex<Vec<String>>>, Restart, Arc<AtomicBool>),
+) {
+    let (facts, calls, restart_after, stop) = inputs;
     while !stop.load(Ordering::Acquire) {
-        match listener.accept() {
-            Ok((stream, _)) => respond(stream, &facts, &calls),
+        let accepted = listener.lock().unwrap().accept();
+        match accepted {
+            Ok((stream, _)) => {
+                respond(stream, &facts, &calls);
+                restart_if_due(listener, &facts, &calls, &restart_after);
+            }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(1))
             }
             Err(error) => panic!("controlled Engine accept: {error}"),
         }
+    }
+}
+/// Restart the Engine once the request it waits for has been answered.
+fn restart_if_due(
+    listener: &Mutex<UnixListener>,
+    facts: &Facts,
+    calls: &Mutex<Vec<String>>,
+    restart_after: &Restart,
+) {
+    let last = calls.lock().unwrap().last().cloned();
+    let mut pending = restart_after.lock().unwrap();
+    if pending
+        .as_ref()
+        .is_some_and(|(request, _)| Some(request) == last.as_ref())
+    {
+        let (_, bridge) = pending.take().unwrap();
+        restart(listener, facts, &bridge);
     }
 }
 fn respond(mut stream: UnixStream, facts: &Facts, calls: &Mutex<Vec<String>>) {
@@ -106,6 +209,14 @@ fn respond(mut stream: UnixStream, facts: &Facts, calls: &Mutex<Vec<String>>) {
     let method = words.next().unwrap_or("missing");
     let path = words.next().unwrap_or("missing");
     calls.lock().unwrap().push(format!("{method} {path}"));
+    if facts
+        .lock()
+        .unwrap()
+        .contains_key(&format!("LOSE {method} {path}"))
+    {
+        // The connection closes before any response: the outcome is unknown.
+        return;
+    }
     let value = response(facts, method, path);
     let (status, value) = value.unwrap_or_else(|| (500, json!({"message":"controlled refusal"})));
     let body = serde_json::to_vec(&value).unwrap();
@@ -128,13 +239,33 @@ fn response(facts: &Facts, method: &str, path: &str) -> Option<(u16, Value)> {
         return None;
     };
     let values = facts.get_mut(key)?;
-    if values.len() > 1 {
+    let reply = if values.len() > 1 {
         values.pop_front()
     } else {
         values.front().cloned()
+    };
+    // A controlled effect changes what later observations report.
+    let effects = facts
+        .get(&format!("THEN {key}"))
+        .cloned()
+        .unwrap_or_default();
+    for (_, effect) in effects {
+        facts.insert(
+            effect["path"].as_str().unwrap().to_owned(),
+            vec![(200, effect["value"].clone())].into(),
+        );
     }
+    reply
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Variant {
+    Plain,
+    LiveAccounts,
+    Adopting,
+    GpuOffice,
+    EngineBind,
+}
 pub(in crate::service) struct Fixture {
     pub(in crate::service) service: DeploymentService,
     pub(in crate::service) operation: Operation,
@@ -144,13 +275,22 @@ pub(in crate::service) struct Fixture {
 }
 impl Fixture {
     pub(in crate::service) fn new() -> Self {
-        Self::selected(false, false)
+        Self::selected(Variant::Plain)
     }
     pub(in crate::service) fn live_accounts() -> Self {
-        Self::selected(true, false)
+        Self::selected(Variant::LiveAccounts)
     }
     pub(in crate::service) fn adopting() -> Self {
-        Self::selected(false, true)
+        Self::selected(Variant::Adopting)
+    }
+    /// An office that is given the Engine socket, read-only, as the real office is.
+    pub(in crate::service) fn engine_bind() -> Self {
+        Self::selected(Variant::EngineBind)
+    }
+    /// An office that requests its GPU for its own local model, updated to one whose model
+    /// container holds the GPU.
+    pub(in crate::service) fn gpu_office() -> Self {
+        Self::selected(Variant::GpuOffice)
     }
     pub(in crate::service) fn missing_candidate() -> Self {
         Self::missing(Self::new())
@@ -187,7 +327,12 @@ impl Fixture {
         fixture.port.clear();
         fixture
     }
-    fn selected(live_accounts: bool, adopting: bool) -> Self {
+    fn selected(variant: Variant) -> Self {
+        let (live_accounts, adopting, gpu) = (
+            variant == Variant::LiveAccounts,
+            variant == Variant::Adopting,
+            variant == Variant::GpuOffice,
+        );
         let port = Port::start();
         let health = health::Health::start();
         let root = Path::new("/tmp/deployment");
@@ -197,6 +342,14 @@ impl Fixture {
         installation::exclusive_json(&root.join("deployment.json"), &config).unwrap();
         let service = DeploymentService::capture(root).unwrap();
         let mut source = source(health.port());
+        if gpu {
+            source["Config"]["Env"] = json!([
+                "REVERIE_NATIVE_FRONT=1",
+                "REVERIE_LOCAL_MODEL=/models/m.gguf"
+            ]);
+            source["HostConfig"]["DeviceRequests"] = json!([{"Driver":"cdi","Count":0,
+                "DeviceIDs":["nvidia.com/gpu=GPU-35850527-2c54-02a5-1563-59b3042f27b0"],"Capabilities":null,"Options":null}]);
+        }
         if adopting {
             source["State"]["Running"] = json!(true);
             source["State"]["Status"] = json!("running");
@@ -210,32 +363,19 @@ impl Fixture {
             fs::create_dir_all(root.join("data/console")).unwrap();
         }
         if live_accounts {
-            fs::create_dir_all(root.join("data/console/accounts/profile")).unwrap();
-            fs::remove_file(root.join("data/disjoint-source")).unwrap();
-            fs::create_dir(root.join("data/disjoint-source")).unwrap();
-            source["Mounts"][0]["Destination"] = json!("/instances/default");
-            source["Mounts"][0]["RW"] = json!(true);
-            source["HostConfig"]["Binds"] = json!(["/tmp/deployment/data:/instances/default:rw"]);
-            source["State"]["Running"] = json!(true);
-            source["State"]["Status"] = json!("running");
-            source["State"]["Pid"] = json!(std::process::id());
-            let worker = worker();
-            port.set(
-                format!("/containers/{}/json", "d".repeat(64)),
-                worker.clone(),
-            );
-            port.set("/containers/json".into(), json!([
-                {"Id":"a".repeat(64),"State":"running","ImageID":source["Image"],"Mounts":source["Mounts"]},
-                {"Id":"d".repeat(64),"State":"running","ImageID":worker["Image"],"Mounts":worker["Mounts"]}
-            ]));
+            live_accounts_source(root, &port, &mut source);
+        }
+        if variant == Variant::EngineBind {
+            engine_bind_source(&mut source);
         }
         for (name, id) in [("bridge", "1".repeat(64)), ("api", "2".repeat(64))] {
-            port.set(
-                format!("/networks/{id}"),
-                json!({"Id":id,"Name":name,"Driver":"bridge",
-                "Scope":"local","Ingress":false,"ConfigOnly":false,"Containers":{}}),
-            );
+            port.set(format!("/networks/{id}"), network(name, &id));
         }
+        port.set(
+            "/networks/bridge".into(),
+            network("bridge", &"1".repeat(64)),
+        );
+        port.set("/version".into(), json!({"ApiVersion":"1.51"}));
         let engine = Engine::new(Path::new("/var/run/docker.sock")).unwrap();
         let topology = Topology::capture(&source, &engine).unwrap();
         let writers = live_accounts.then(|| {
@@ -247,6 +387,7 @@ impl Fixture {
             .unwrap()
         });
         let operation = operation(&service, &source, topology, writers);
+        prepared(&operation);
         installation::exclusive_json(
             &service
                 .installation
@@ -255,14 +396,7 @@ impl Fixture {
             &json!({"operation":operation.plan.operation}),
         )
         .unwrap();
-        port.set(
-            format!("/containers/{}/json", "a".repeat(64)),
-            source.clone(),
-        );
-        port.set(
-            format!("/containers/{}/json", "b".repeat(64)),
-            candidate(&operation),
-        );
+        serve_source_and_candidate(&port, &source, &operation);
         if adopting {
             configure_adoption(&port, &health, &operation, &mut source);
         }
@@ -292,9 +426,76 @@ impl Fixture {
         self.service.close().unwrap();
         assert!(self.health.requests() > 0);
     }
+    /// The original console answers its readiness check and shows the
+    /// expected front process tree.
+    pub(in crate::service) fn ready_source(&self) {
+        self.port.set(
+            format!(
+                "/containers/{}/top?ps_args=-eo%20pid,ppid,comm",
+                "a".repeat(64)
+            ),
+            json!({"Processes":[["1","0","reverie-front"],["2","1","node"]]}),
+        );
+        self.health.healthy();
+    }
     pub(in crate::service) fn refuse_health(&self) {
         self.health.refuse();
     }
+}
+const ENGINE_DESTINATION: &str = "/run/reverie-engine/docker.sock";
+/// The Engine socket bound read-only at its fixed destination; the hard link stands for
+/// what the running office sees there.
+fn engine_bind_source(source: &mut Value) {
+    fs::create_dir("/run/reverie-engine").unwrap();
+    fs::hard_link("/run/docker.sock", ENGINE_DESTINATION).unwrap();
+    source["Mounts"].as_array_mut().unwrap().push(json!({"Type":"bind",
+        "Source":"/var/run/docker.sock","Destination":ENGINE_DESTINATION,"RW":false,"Propagation":"rprivate"}));
+    source["HostConfig"]["Binds"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(format!(
+            "/var/run/docker.sock:{ENGINE_DESTINATION}:ro"
+        )));
+}
+/// A source that writes live account data, beside a running worker that mounts it too.
+fn live_accounts_source(root: &Path, port: &Port, source: &mut Value) {
+    fs::create_dir_all(root.join("data/console/accounts/profile")).unwrap();
+    fs::remove_file(root.join("data/disjoint-source")).unwrap();
+    fs::create_dir(root.join("data/disjoint-source")).unwrap();
+    source["Mounts"][0]["Destination"] = json!("/instances/default");
+    source["Mounts"][0]["RW"] = json!(true);
+    source["HostConfig"]["Binds"] = json!(["/tmp/deployment/data:/instances/default:rw"]);
+    source["State"]["Running"] = json!(true);
+    source["State"]["Status"] = json!("running");
+    source["State"]["Pid"] = json!(std::process::id());
+    let worker = worker();
+    port.set(
+        format!("/containers/{}/json", "d".repeat(64)),
+        worker.clone(),
+    );
+    port.set("/containers/json".into(), json!([
+        {"Id":"a".repeat(64),"State":"running","ImageID":source["Image"],"Mounts":source["Mounts"]},
+        {"Id":"d".repeat(64),"State":"running","ImageID":worker["Image"],"Mounts":worker["Mounts"]}
+    ]));
+}
+/// The source, the candidate and the candidate's image as the Engine reports them.
+fn serve_source_and_candidate(port: &Port, source: &Value, operation: &Operation) {
+    port.set(
+        format!("/containers/{}/json", "a".repeat(64)),
+        source.clone(),
+    );
+    port.set(
+        format!("/containers/{}/json", "b".repeat(64)),
+        candidate(operation),
+    );
+    // The candidate image predates the data check, so updates proceed as they did before it.
+    port.set(
+        format!(
+            "/images/{}/json",
+            operation.plan.body["Image"].as_str().unwrap()
+        ),
+        image('f'),
+    );
 }
 fn configure_adoption(
     port: &Port,
@@ -335,6 +536,16 @@ fn configure_adoption(
     );
     health.healthy();
 }
+/// A network as the Engine reports it; the built-in bridge is marked as Docker's default bridge.
+pub(in crate::service) fn network(name: &str, id: &str) -> Value {
+    let options = if name == "bridge" {
+        json!({"com.docker.network.bridge.default_bridge":"true"})
+    } else {
+        json!({})
+    };
+    json!({"Id":id,"Name":name,"Driver":"bridge","Scope":"local","Ingress":false,
+        "ConfigOnly":false,"Options":options,"Created":"first","Containers":{}})
+}
 pub(in crate::service) fn image(letter: char) -> Value {
     json!({"Id":format!("sha256:{}", letter.to_string().repeat(64)), "Config":{
         "Env":["REVERIE_NATIVE_FRONT=1"],"Entrypoint":["entry"],"Cmd":["web"],"Volumes":null}})
@@ -356,6 +567,16 @@ fn operation(
     topology: Topology,
     writers: Option<crate::live_accounts::Inventory>,
 ) -> Operation {
+    planned(service, source, topology, writers, "c".repeat(32))
+}
+/// A preview of `source` recorded as operation `id`, before its prepare.
+pub(in crate::service) fn planned(
+    service: &DeploymentService,
+    source: &Value,
+    topology: Topology,
+    writers: Option<crate::live_accounts::Inventory>,
+    id: String,
+) -> Operation {
     let (body, refreshed) = model::create_body_selection(
         source,
         &image('e'),
@@ -369,7 +590,7 @@ fn operation(
     pins.close().unwrap();
     let preview = DeploymentPreview {
         claim_adoption: None,
-        operation: "c".repeat(32),
+        operation: id,
         container: "fixture".into(),
         source_id: "a".repeat(64),
         source_image: image('e')["Id"].as_str().unwrap().into(),
@@ -380,11 +601,13 @@ fn operation(
         backup_metadata_scope: "controlled fixture".into(),
         profile: None,
         preserved_networks: Some(topology.preview()),
+        model_container: model::model_container::preview(source, &body, "fixture").unwrap(),
+        stopped_backup: None,
         live_accounts: writers
             .as_ref()
             .map(crate::live_accounts::Inventory::preview),
     };
-    let operation = Operation::create(
+    Operation::create(
         &service.installation.state,
         Plan {
             claim_adoption: None,
@@ -400,7 +623,9 @@ fn operation(
             live_account_writers: writers,
         },
     )
-    .unwrap();
+    .unwrap()
+}
+fn prepared(operation: &Operation) {
     operation
         .record("candidate", &json!({"id":"b".repeat(64)}))
         .unwrap();
@@ -410,9 +635,9 @@ fn operation(
             &json!({"candidateId":"b".repeat(64),"validated":true}),
         )
         .unwrap();
-    operation
 }
-fn candidate(operation: &Operation) -> Value {
+/// The sleeping candidate of `operation` as the Engine reports it after its create.
+pub(in crate::service) fn candidate(operation: &Operation) -> Value {
     let mut config = operation.plan.body.clone();
     config.as_object_mut().unwrap().remove("HostConfig");
     config.as_object_mut().unwrap().remove("NetworkingConfig");

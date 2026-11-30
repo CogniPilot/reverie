@@ -55,6 +55,7 @@ function run(
     accountDev?: string;
     accountIno?: string;
     historical?: string;
+    relative?: string;
     dev?: string;
     ino?: string;
   } = {}
@@ -84,6 +85,7 @@ function run(
     options.accountDev ?? '',
     options.accountIno ?? '',
     options.historical ?? '',
+    options.relative ?? '',
   ];
   return spawnSync(
     options.protected === false ? process.execPath : 'setpriv',
@@ -402,5 +404,41 @@ describe.runIf(process.platform === 'linux' && process.getuid!() > 0)('fixed sou
       relative: ['.reverie', 'plan-moves', operation, 'generation-' + projection, 'codex'],
     });
     expect(context.conversation?.nativeId).toBe(nativeId);
+  });
+});
+
+describe('the reason a source read is refused', () => {
+  const reason = (r: ReturnType<typeof run>) => /^Source metadata refused: (.*)$/m.exec(r.stderr)?.[1];
+  it('names a missing provider directory in the home', () => {
+    const f = fixture();
+    fs.rmSync(f.dir, { recursive: true });
+    const r = run(f);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe('');
+    expect(reason(r)).toBe('fs-enoent');
+  });
+  it('names an account folder that is not the one the office selected', () => {
+    const f = fixture(),
+      s = fs.statSync(f.account, { bigint: true }),
+      r = run(f, { kind: 'account', accountDev: String(s.dev), accountIno: '99999' });
+    expect(reason(r)).toBe('root-identity');
+  });
+  it('names a history directory that others may write', () => {
+    const f = fixture();
+    fs.chmodSync(join(f.dir, 'projects'), 0o777);
+    expect(reason(run(f))).toBe('custody');
+  });
+  it('names a conversation that is not there, or there twice', () => {
+    const f = fixture();
+    expect(reason(run(f, { nativeId: '12345678-1234-4234-8234-000000000000' }))).toBe('conversation-missing');
+    fs.mkdirSync(join(f.dir, 'projects', 'duplicate'), { mode: 0o700 });
+    fs.copyFileSync(f.file, join(f.dir, 'projects', 'duplicate', nativeId + '.jsonl'));
+    expect(reason(run(f))).toBe('conversation-ambiguous');
+  });
+  it('prints only the reason, never a path or file content', () => {
+    const f = fixture();
+    fs.chmodSync(join(f.dir, 'projects'), 0o777);
+    const r = run(f);
+    expect(r.stderr).toBe('Source metadata refused: custody\n');
   });
 });

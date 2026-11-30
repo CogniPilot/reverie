@@ -1228,6 +1228,18 @@ export async function stopWebAndExit(
   return exit(0);
 }
 
+// Read-only: a deployment runs it from a new image, with the data mounted read-only, before it stops the office.
+program
+  .command('check-data')
+  .description('Read the office data as this version would start on it, changing nothing; exit 3 names what it cannot read')
+  .option('--data <dir>', 'Console data directory (defaults to REVERIE_DATA_DIR)')
+  .action(async (options: { data?: string }) => {
+    const { checkOfficeData } = await import('./data-check.js');
+    const report = checkOfficeData(options.data ?? configuredDataDir());
+    console.log(JSON.stringify(report));
+    process.exitCode = report.ok ? 0 : 3;
+  });
+
 // A compatibility refusal only. No host service installer/control module is loaded.
 program
   .command('service [retired-arguments...]', { hidden: true })

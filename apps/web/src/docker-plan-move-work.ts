@@ -1,3 +1,4 @@
+import type { DockerWorkerGpuAvailability } from './docker-worker-gpu-availability.js';
 import { dockerPlanWorkerContainerIds } from './docker-plan-worker-inventory.js';
 /** One original target's existing Engine/helper tasks in the SAME PlanMoves
  * journal. No independent task writer or replacement effect retry exists. */
@@ -5,6 +6,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { DockerEmployeeEngine, type DockerEmployeeImageConfiguration } from './docker-employee-engine.js';
 import { DockerContainedResources } from './docker-contained-resource-controller.js';
 import type { DockerResourceRevisionStore } from './docker-resource-revisions.js';
+import type { DockerResourceRepairJournal } from './docker-resource-repair-journal.js';
 import type { CompanyDockerContinuationStore } from './docker-employee-store.js';
 import type { PlanMoveStore } from './plan-move-store.js';
 import type { DockerEngineCommand } from './docker-engine-command.js';
@@ -54,11 +56,16 @@ export interface DockerPlanWorkComposition {
   readonly helperImageId: string;
   readonly memoryHighHelperImageId?: string;
   readonly poolRestoreHelperImageId?: string;
+  readonly leafWriterHelperImageId?: string;
+  readonly previousLeafWriterHelperImageIds?: readonly string[];
   readonly target: DockerEmployeeImageConfiguration;
   readonly canonical: CompanyDockerContinuationStore;
   readonly moves: PlanMoveStore;
   readonly revisions: DockerResourceRevisionStore;
+  readonly repairs?: DockerResourceRepairJournal;
   readonly providerMode: string;
+  /** The office-wide record of whether the laptop GPU can be attached (docker-worker-gpu-availability.ts). */
+  readonly gpu?: DockerWorkerGpuAvailability;
 }
 export class DockerPlanMoveWork {
   readonly engine: DockerEmployeeEngine;
@@ -107,6 +114,8 @@ export class DockerPlanMoveWork {
         helperImageId: d.helperImageId,
         memoryHighHelperImageId: d.memoryHighHelperImageId,
         poolRestoreHelperImageId: d.poolRestoreHelperImageId,
+        leafWriterHelperImageId: d.leafWriterHelperImageId,
+        previousLeafWriterHelperImageIds: d.previousLeafWriterHelperImageIds,
         selectedWorkerContainerIds: () =>
           dockerPlanWorkerContainerIds(
             () => d.canonical.resourceInventory(),
@@ -119,6 +128,7 @@ export class DockerPlanMoveWork {
             d.helperImageId,
             d.boxId
           ),
+        ...(d.repairs ? { repairs: d.repairs } : {}),
       },
       d.revisions
     );
@@ -130,7 +140,10 @@ export class DockerPlanMoveWork {
       port,
       d.helperImageId,
       d.boxId,
-      () => d.providerMode
+      () => d.providerMode,
+      undefined,
+      undefined,
+      d.gpu
     );
   }
   row() {

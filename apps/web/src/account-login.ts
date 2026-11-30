@@ -216,6 +216,8 @@ export function credentialPath(account: Pick<LoginAccount, 'provider' | 'configD
 
 export class AccountLoginService {
   private logins = new Map<string, LoginRecord>();
+  /** When a sign-in started here last ended signed in, by account. Kept while the office runs. */
+  private readonly signedIn = new Map<string, number>();
 
   constructor(private readonly deps: LoginDeps) {}
 
@@ -269,6 +271,15 @@ export class AccountLoginService {
     record.timer = this.deps.setInterval(() => void this.poll(id), POLL_MS);
     await this.poll(id);
     return { ...record.view };
+  }
+
+  /**
+   * When the owner last signed this account in here (a sign-in on the Plans page that ended `signed_in`), or
+   * undefined. Only that is a sign-in: a token refresh or a copy of the sign-in rewrites the credential file too,
+   * and is never counted.
+   */
+  signedInAt(accountId: string): number | undefined {
+    return this.signedIn.get(accountId);
   }
 
   get(id: string): LoginView | undefined {
@@ -372,6 +383,7 @@ export class AccountLoginService {
     if (r.snapshot.state !== 'signed_in') r.view.code = r.view.state === 'cancelled' ? null : r.view.code;
     if (r.settledAt === null) {
       r.settledAt = this.deps.now();
+      if (r.snapshot.state === 'signed_in') this.signedIn.set(r.account.id, r.settledAt);
       if (r.snapshot.state === 'cancelled') this.deps.log(`[AccountLogin] ${r.account.label}: cancelled`);
     }
     await this.deps.tmux(['kill-session', '-t', r.pane]).catch(() => '');

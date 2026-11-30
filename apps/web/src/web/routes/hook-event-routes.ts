@@ -119,6 +119,8 @@ export function registerHookEventRoutes(
       if (event === 'compact_started' || event === 'compact_finished' || event === 'stop' || event === 'prompt_submitted') {
         if (waitSession.noteCompaction(event === 'compact_started')) persistAndBroadcastSession(ctx, waitSession);
       }
+      // The agent now works from a compacted context: it is told to reread the rules room (assignment-goal-service.ts).
+      if (event === 'compact_finished') waitSession.noteContextReset('compaction');
     }
 
     if (!currentReport()) return {};
@@ -154,6 +156,7 @@ export function registerHookEventRoutes(
       const session = ctx.sessions.get(sessionId);
       const prevClaudeSessionId = session?.claudeSessionId;
       const prevChainLength = session?.claudeSessionChain.length ?? 0;
+      const prevConversation = session?.claudeSessionChain.at(-1);
       // FIRST-HAND: this payload came from the CLI process itself and reached us
       // because the pane's own $REVERIE_SESSION_ID addressed it. No cwd, no
       // timestamp, nothing a sibling pane on the same folder could win — so the
@@ -167,6 +170,9 @@ export function registerHookEventRoutes(
         // pane last submit" silently degraded.
         session?.markPromptSubmitted();
       }
+      // The CLI itself reports a conversation that is not the one it was on: a fresh launch, `/clear`, or a switch to
+      // another conversation. Its context is new, so it is told to reread the rules room (assignment-goal-service.ts).
+      if (session && session.claudeSessionChain.at(-1) !== prevConversation) session.noteContextReset('new-conversation');
       // Persist when the conversation actually moved: `/clear` emits no
       // completion event, so without this the successor id is lost on restart
       // and recovery falls back to the launch conversation.

@@ -54,6 +54,17 @@ export interface CompanyHireDeps {
   captureRuntime?(sessionId: string): RuntimeRecipe;
   stop(sessionId: string): Promise<void>;
   forget(owner: string | undefined, sessionId: string): Promise<void>;
+  /**
+   * The laptop runtime only. There `start` saves the session without launching its agent. `request` records the
+   * hire's request for the employee's first laptop, keyed by that session, before the employee is published; the
+   * office's supervisor then makes the laptop, starts it and launches the agent in it (docker-first-laptop.ts).
+   * `hired` runs once the employee is published: the office keeps the saved session and lets go of its own unlaunched
+   * terminal object, so that nothing can start the agent inside the office meanwhile.
+   */
+  laptop?: {
+    request(sessionId: string, owner: string | undefined): Promise<void>;
+    hired(sessionId: string): Promise<void>;
+  };
 }
 
 export function registerCompanyHireRoutes(app: FastifyInstance, deps: CompanyHireDeps): void {
@@ -175,6 +186,7 @@ export function registerCompanyHireRoutes(app: FastifyInstance, deps: CompanyHir
           ...(customModel ? { customModel } : {}),
         });
         try {
+          await deps.laptop?.request(sessionId, owner);
           const employee = await deps.company.hire({
             name: body.name,
             icon: body.icon,
@@ -194,7 +206,10 @@ export function registerCompanyHireRoutes(app: FastifyInstance, deps: CompanyHir
             dreamEnabled: body.dreamEnabled,
             desiredRunning: true,
           });
-          return { employee, sessionId };
+          if (!deps.laptop) return { employee, sessionId };
+          // The employee is published: a failure here is never undone by stopping or forgetting them.
+          await deps.laptop.hired(sessionId).catch(() => undefined);
+          return { employee, sessionId, laptop: 'requested' as const };
         } catch (error) {
           // Never leave a running anonymous replacement when durable registration fails.
           await deps.stop(sessionId);

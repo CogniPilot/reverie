@@ -20,7 +20,19 @@ export interface CompanyWakeDeps {
   dockerWake?(employee: CompanyEmployee, allowed: () => boolean): Promise<DockerWakeOutcome>;
   now?(): number;
   kickoff?(employee: CompanyEmployee, allowed: () => boolean): Promise<void>;
+  /** How long one pass may run before later passes stop waiting for it (WAKE_PASS_DEADLINE_MS by default). */
+  deadlineMs?: number;
 }
+
+/**
+ * A pass awaits Docker reads, a process start and the recovery prompt, and each of those can hang. Past this time the
+ * pass is given up: its report says `wake-deadline` for the employee it was on, its permission to go on is withdrawn
+ * (every step checks it, so a start that comes back late is not followed by the prompt), and the next pass or owner
+ * start no longer waits for it. The step that hangs keeps that employee's lifecycle lease until it returns, so no later
+ * pass starts the same employee a second time meanwhile. Ten minutes is far beyond a slow laptop attach (each Engine
+ * call is bounded to 30 s) and the recovery prompt's minute of waiting for the composer together.
+ */
+export const WAKE_PASS_DEADLINE_MS = 10 * 60_000;
 export interface CompanyWakeReport {
   awakened: string[];
   skipped: Array<{ employeeId: string; reason: string }>;
@@ -59,10 +71,34 @@ export class CompanyWake {
   private flight?: Promise<CompanyWakeReport>;
   constructor(private readonly deps: CompanyWakeDeps) {}
 
-  /** Startup and timer passes share one flight, including all awaited process starts. */
+  /** A crash wake or owner start pass is running and not past its deadline: an office restart would cut it off. */
+  passRunning(): string | undefined {
+    return this.flight ? 'a wake pass that is running' : undefined;
+  }
+
+  /** Startup and timer passes share one flight, including all awaited process starts, until its deadline. */
   tick(): Promise<CompanyWakeReport> {
-    if (this.flight) return this.flight;
-    const flight = this.run();
+    return this.flight ?? this.fly((stillCurrent, progress) => this.run(undefined, false, stillCurrent, progress));
+  }
+
+  /** Run one pass as the flight, ended at the latest by the deadline. */
+  private fly(
+    work: (stillCurrent: () => boolean, progress: { employeeId?: string }) => Promise<CompanyWakeReport>
+  ): Promise<CompanyWakeReport> {
+    let abandoned = false;
+    const progress: { employeeId?: string } = {};
+    const pass = work(() => !abandoned, progress);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<CompanyWakeReport>((resolve) => {
+      timer = setTimeout(() => {
+        abandoned = true;
+        resolve({ awakened: [], skipped: [{ employeeId: progress.employeeId ?? '', reason: 'wake-deadline' }] });
+      }, this.deps.deadlineMs ?? WAKE_PASS_DEADLINE_MS);
+      timer.unref?.();
+    });
+    // A pass given up may still settle, or fail, long after; nobody waits for it then.
+    pass.catch(() => {});
+    const flight = Promise.race([pass, deadline]).finally(() => clearTimeout(timer));
     this.flight = flight;
     void flight
       .finally(() => {
@@ -87,16 +123,18 @@ export class CompanyWake {
       while (this.flight) await this.flight.catch(() => {});
     }
     if (this.flight) return { awakened: [], skipped: [{ employeeId, reason: 'recovery-in-progress' }] };
-    const flight = this.run(employeeId, options.explicitStart === true, options.stillCurrent);
-    this.flight = flight;
-    try {
-      return await flight;
-    } finally {
-      if (this.flight === flight) this.flight = undefined;
-    }
+    const asked = options.stillCurrent ?? (() => true);
+    return this.fly((current, progress) =>
+      this.run(employeeId, options.explicitStart === true, () => current() && asked(), progress)
+    );
   }
 
-  private async run(manualId?: string, explicitStart = false, stillCurrent: () => boolean = () => true): Promise<CompanyWakeReport> {
+  private async run(
+    manualId: string | undefined,
+    explicitStart: boolean,
+    stillCurrent: () => boolean,
+    progress: { employeeId?: string }
+  ): Promise<CompanyWakeReport> {
     const report: CompanyWakeReport = { awakened: [], skipped: [] };
     const snapshot = this.deps.company();
     const order = companyWakeOrder(snapshot);
@@ -118,6 +156,7 @@ export class CompanyWake {
       .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id));
     if (manualId && targets.length === 0) report.skipped.push({ employeeId: manualId, reason: 'changed-or-stopping' });
     for (const planned of targets) {
+      progress.employeeId = planned.id;
       const binding = {
         id: planned.id,
         sessionId: planned.sessionId,

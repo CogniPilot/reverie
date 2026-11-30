@@ -22,6 +22,7 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { join } from 'node:path';
+import { Worker } from 'node:worker_threads';
 import { shownMessage, type ChatMessage, type ChatRoom } from './chatroom-store.js';
 
 export const CHAT_DB_SCHEMA_VERSION = 1;
@@ -49,6 +50,61 @@ export function sqlite(): SqliteModule {
 }
 
 export class ChatDbError extends Error {}
+
+/**
+ * The database itself was refused: it failed its integrity check, or it is of a newer schema than this build knows.
+ * Opening the same file again gives the same answer, so a held chat tries again only once the file changed.
+ */
+export class ChatDbRefusal extends ChatDbError {}
+
+type IntegrityRows = Array<Record<string, unknown>>;
+
+/** Refuse `file` unless SQLite's integrity check of it answered exactly `ok`. */
+function requireIntegrity(file: string, check: IntegrityRows): void {
+  if (check.length !== 1 || check[0].integrity_check !== 'ok')
+    throw new ChatDbRefusal(`chat database ${file} failed its integrity check: ${JSON.stringify(check.slice(0, 5))}`);
+}
+
+/**
+ * The worker's code. Evaluated, not bundled, so that the build needs no second entry. It opens the file read-only on
+ * its own connection, so the check reads one consistent snapshot of a database another connection keeps writing.
+ */
+const INTEGRITY_WORKER = `
+const { parentPort, workerData } = require('node:worker_threads');
+let db;
+try {
+  const { DatabaseSync } = require('node:sqlite');
+  db = new DatabaseSync(workerData.file, { readOnly: true });
+  db.exec('PRAGMA busy_timeout = 5000');
+  parentPort.postMessage({ rows: db.prepare('PRAGMA integrity_check').all().map((row) => ({ ...row })) });
+} catch (error) {
+  parentPort.postMessage({ error: String((error && error.message) || error) });
+} finally {
+  try { if (db) db.close(); } catch {}
+}
+`;
+
+/**
+ * SQLite's full integrity check of `file`, run on a worker thread. On the office's 256 MB chat.db the check takes
+ * seconds, and on the event loop that is seconds in which no request, terminal or timer of the office is served.
+ */
+export function integrityCheckOffThread(file: string): Promise<IntegrityRows> {
+  return new Promise((resolve, reject) => {
+    const worker = new Worker(INTEGRITY_WORKER, { eval: true, workerData: { file } });
+    let settled = false;
+    const settle = (finish: () => void) => {
+      if (settled) return;
+      settled = true;
+      finish();
+      void worker.terminate();
+    };
+    worker.once('message', (answer: { rows?: IntegrityRows; error?: string }) =>
+      settle(() => (answer.rows ? resolve(answer.rows) : reject(new Error(answer.error ?? 'no answer from the check'))))
+    );
+    worker.once('error', (error) => settle(() => reject(error)));
+    worker.once('exit', (code) => settle(() => reject(new Error(`the integrity check ended with code ${code}`))));
+  });
+}
 
 /**
  * A sync that wrote nothing to the database. `journaled`: its lines (all carrying one `txn`) did
@@ -141,27 +197,44 @@ export class ChatDb {
    * by a newer schema: the console must not run on data it cannot trust.
    */
   static open(file: string): ChatDb {
+    return ChatDb.openAfter(file, (db) => requireIntegrity(file, db.prepare('PRAGMA integrity_check').all()));
+  }
+
+  /**
+   * `open` for a file that exists, with the same integrity check run on a worker thread first: for an open that
+   * must not hold the event loop, such as the nightly backup's.
+   */
+  static async openChecked(file: string): Promise<ChatDb> {
+    let check: IntegrityRows;
+    try {
+      check = await integrityCheckOffThread(file);
+    } catch (err) {
+      throw new ChatDbError(`chat database ${file} could not be opened: ${(err as Error).message}`);
+    }
+    requireIntegrity(file, check);
+    return ChatDb.openAfter(file, () => {});
+  }
+
+  /** Open `file`; `check` is its integrity check, run on the new connection before anything else reads it. */
+  private static openAfter(file: string, check: (db: SqlDatabase) => void): ChatDb {
     createPrivate(file);
     const db = new (sqlite().DatabaseSync)(file);
     try {
       db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
-      const check = db.prepare('PRAGMA integrity_check').all();
-      if (check.length !== 1 || check[0].integrity_check !== 'ok') {
-        throw new ChatDbError(`chat database ${file} failed its integrity check: ${JSON.stringify(check.slice(0, 5))}`);
-      }
+      check(db);
       // Refuse a newer database before installing this build's additive indexes.
       // A fresh database has no meta table until SCHEMA is installed below.
       if (db.prepare("SELECT 1 AS hit FROM sqlite_master WHERE type = 'table' AND name = 'meta'").get()) {
         const existingVersion = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value;
         if (existingVersion !== undefined && Number(existingVersion) > CHAT_DB_SCHEMA_VERSION)
-          throw new ChatDbError(`chat database ${file} has schema ${existingVersion}; this build knows ${CHAT_DB_SCHEMA_VERSION}`);
+          throw new ChatDbRefusal(`chat database ${file} has schema ${existingVersion}; this build knows ${CHAT_DB_SCHEMA_VERSION}`);
       }
       db.exec(SCHEMA);
       const version = db.prepare("SELECT value FROM meta WHERE key = 'schema_version'").get()?.value;
       if (version === undefined) {
         db.prepare("INSERT INTO meta(key, value) VALUES ('schema_version', ?)").run(String(CHAT_DB_SCHEMA_VERSION));
       } else if (Number(version) > CHAT_DB_SCHEMA_VERSION) {
-        throw new ChatDbError(`chat database ${file} has schema ${version}; this build knows ${CHAT_DB_SCHEMA_VERSION}`);
+        throw new ChatDbRefusal(`chat database ${file} has schema ${version}; this build knows ${CHAT_DB_SCHEMA_VERSION}`);
       }
     } catch (err) {
       db.close();
@@ -641,7 +714,8 @@ export async function backupChatDb(source: string, dest: string): Promise<{ room
   if (fs.existsSync(dest)) throw new ChatDbError(`${dest} already exists`);
   // Opening creates a missing file: a wrong path must fail, not back up a new empty database.
   if (!fs.existsSync(source)) throw new ChatDbError(`no chat database at ${source}`);
-  const src = ChatDb.open(source);
+  // Both integrity checks run on a worker thread: each takes seconds on a large database (SQLite's full check).
+  const src = await ChatDb.openChecked(source);
   let before: { rooms: number; messages: number };
   try {
     before = src.counts();
@@ -651,7 +725,7 @@ export async function backupChatDb(source: string, dest: string): Promise<{ room
     src.close();
   }
   fs.chmodSync(dest, 0o600);
-  const copy = ChatDb.open(dest);
+  const copy = await ChatDb.openChecked(dest);
   try {
     const after = copy.counts();
     if (after.messages < before.messages) throw new ChatDbError(`backup ${dest} holds ${after.messages} messages; the source held ${before.messages}`);

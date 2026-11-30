@@ -266,6 +266,9 @@ pkgs.dockerTools.buildLayeredImage rec {
       "org.reverie.worker.child-manifest" = childManifest;
     } // pkgs.lib.optionalAttrs (worker && perfGuestCapsule != null) {
       "org.reverie.worker.perf-capsule-manifest" = "${perfGuestCapsule}/opt/reverie/perf/build-inputs.json";
+    } // pkgs.lib.optionalAttrs (!worker) {
+      # `reverie-start --check-data`: the deployment runs it before it stops the office.
+      "org.reverie.website.data-check" = "1";
     } // pkgs.lib.optionalAttrs resourceReplacement {
       "org.reverie.website.runtime" = "resource";
     } // pkgs.lib.optionalAttrs (browserRuntime != null) {

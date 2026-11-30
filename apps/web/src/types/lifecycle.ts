@@ -28,7 +28,8 @@ export type LifecycleEventType =
   | 'qr_auth' // Device authenticated via QR code scan
   | 'thread_set' // Owner pointed an OpenCode session at another thread (extra: from, to, by)
   | 'mode_set' // Owner switched a session's CLI and restarted its pane in place (extra: from, to, by, oldPid, newPid)
-  | 'full_access_missing'; // A local launch's real argv lacks its CLI bypass flag (extra: pid, missing, reason)
+  | 'full_access_missing' // A local launch's real argv lacks its CLI bypass flag (extra: pid, missing, reason)
+  | 'launch_deferred'; // Session saved without launching its agent: the laptop's set-up launches it (deferred-launch.ts)
 
 /** A single entry in the session lifecycle audit log */
 export interface LifecycleEntry {

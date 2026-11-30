@@ -164,6 +164,37 @@
         }
       }
 
+      /** What the office model server is doing and who it is loaded for (GET /api/model-endpoints `server`). */
+      function localModelServerLine(server) {
+        const users = Array.isArray(server.users) ? server.users.filter((u) => typeof u === 'string') : [];
+        const who = users.length ? ' for ' + users.join(', ') : '';
+        const minutes = (at) => Math.max(1, Math.ceil((at - Date.now()) / 60000)) + ' min';
+        if (server.state === 'ready')
+          return Number.isFinite(server.unloadAt)
+            ? 'Model loaded. Nobody needs it now; it unloads within ' + minutes(server.unloadAt) + '.'
+            : 'Model loaded' + who + '.';
+        if (server.state === 'loading')
+          return 'Model loading' + who + (server.waiting > 0 ? '; ' + server.waiting + ' waiting' : '') + '.';
+        if (server.state === 'stopping') return 'Model unloading.';
+        if (server.state === 'restarting')
+          return (
+            'Model server stopped unexpectedly; it starts again' +
+            (Number.isFinite(server.nextStartAt) ? ' within ' + minutes(server.nextStartAt) : '') +
+            who +
+            '.'
+          );
+        if (server.state === 'stopped') return 'Model not loaded; it loads when someone needs it.';
+        if (server.state === 'unavailable')
+          return (
+            'Model unavailable' +
+            (typeof server.reason === 'string' && server.reason ? ': ' + server.reason : '') +
+            '; the office tries again' +
+            (Number.isFinite(server.nextStartAt) ? ' within ' + minutes(server.nextStartAt) : '') +
+            '.'
+          );
+        return 'The office could not read its model server.';
+      }
+
       function localPlanCards() {
         return localPlans
           .map((plan) => {
@@ -183,6 +214,7 @@
       <div class="who">${esc(plan.defaultModelId || plan.models?.[0] || 'No model selected')}</div>
       <div class="plan-members" data-local-members="${esc(plan.id)}" aria-label="${esc('People allocated to ' + plan.label)}">${people.length ? people.map(planAvatarHtml).join('') : '<span class="plan-member-state">No employees allocated</span>'}</div>
       <div class="stats"><div><b>${utilization == null ? '–' : Math.round(utilization) + '%'}</b>GPU utilization</div><div><b>${used == null || total == null ? '–' : (used / 1024).toFixed(1) + ' / ' + (total / 1024).toFixed(1) + ' GiB'}</b>shared GPU memory</div></div>
+      ${plan.server ? `<p class="hint" data-local-model-server>${esc(localModelServerLine(plan.server))}</p>` : ''}
       <p class="hint">${local ? 'Runs on your hardware. No subscription quota or weekly reset. GPU capacity is shared.' : 'Uses your configured model endpoint.'}</p>
       <p class="hint">Choose this plan in an expert’s Runtime settings.</p></div>`;
           })

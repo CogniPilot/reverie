@@ -1,0 +1,158 @@
+/** An optional store that cannot be loaded is held, never written over, and loaded again by itself. */
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { StoreHold, StoreHeldError, heldStores } from '../src/held-store.js';
+import { BoardStore } from '../src/board-store.js';
+import { RoutinesGrants } from '../src/routines-grants.js';
+import { SessionLifecycleLog } from '../src/session-lifecycle-log.js';
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+const quiet = () => vi.spyOn(console, 'error').mockImplementation(() => {});
+
+describe('StoreHold', () => {
+  it('holds with the reason, backs off, and lets go on the first load that succeeds', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    quiet();
+    let failures = 2;
+    const load = vi.fn(() => {
+      if (failures-- > 0) throw new Error('Unexpected end of JSON input');
+    });
+    const hold = new StoreHold('example.json', 'the example', load, { firstRetryMs: 1_000 });
+    expect(await hold.attempt()).toBe(false);
+    expect(hold.status).toMatchObject({ store: 'example.json', reason: 'Unexpected end of JSON input', failures: 1 });
+    expect(hold.status!.nextTryAt - Date.now()).toBe(1_000);
+    expect(heldStores()).toContainEqual(hold.status);
+    expect(() => hold.assertLoaded()).toThrow(StoreHeldError);
+    try {
+      hold.assertLoaded();
+    } catch (error) {
+      expect(error).toMatchObject({ statusCode: 503, code: 'STORE_HELD' });
+      expect((error as Error).message).toMatch(
+        /^held: the example is unavailable because example.json could not be loaded/
+      );
+    }
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(hold.status).toMatchObject({ failures: 2 });
+    expect(hold.status!.nextTryAt - Date.now()).toBe(2_000);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(hold.status).toBeUndefined();
+    expect(heldStores()).not.toContainEqual(expect.objectContaining({ store: 'example.json' }));
+    expect(load).toHaveBeenCalledTimes(3);
+    hold.stop();
+  });
+});
+
+describe('stores that cannot be read', () => {
+  it('the Board refuses every write, keeps the file, and works once the file reads again', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    quiet();
+    const dir = mkdtempSync(join(tmpdir(), 'held-board-'));
+    const file = join(dir, 'board.json');
+    writeFileSync(file, '{not json');
+    const board = new BoardStore(file);
+    const hold = new StoreHold('board.json', 'the Board', () => board.init(), { firstRetryMs: 1_000 });
+    expect(await hold.attempt()).toBe(false);
+    await expect(board.update({}, () => undefined)).rejects.toMatchObject({ status: 503 });
+    expect(board.held).toBe(true);
+    expect(readFileSync(file, 'utf8')).toBe('{not json');
+    rmSync(file);
+    await vi.advanceTimersByTimeAsync(1_000);
+    // The retry reads the file with real I/O.
+    await vi.waitFor(() => expect(hold.status).toBeUndefined());
+    expect(board.held).toBe(false);
+    await expect(board.update({}, () => 'ok')).resolves.toMatchObject({ rev: 1, result: 'ok' });
+    hold.stop();
+  });
+
+  it('routines grants deny everyone but the owner while their file cannot be read', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'held-grants-'));
+    const file = join(dir, 'routines-grants.json');
+    writeFileSync(file, '');
+    const grants = new RoutinesGrants(file);
+    await expect(grants.init()).rejects.toThrow();
+    expect(grants.allows({ id: 'e1', position: 'CTO' })).toBe(false);
+    await expect(grants.set({ roles: ['CTO'] })).rejects.toThrow(/could not be read/);
+    expect(readFileSync(file, 'utf8')).toBe('');
+    writeFileSync(file, JSON.stringify({ roles: ['CTO'], employees: {} }));
+    await grants.init();
+    expect(grants.allows({ id: 'e1', position: 'CTO' })).toBe(true);
+  });
+});
+
+describe('session lifecycle log trim', () => {
+  const long = (n: number) =>
+    Array.from({ length: n }, (_, i) => JSON.stringify({ ts: i, event: 'x' })).join('\n') + '\n';
+
+  it('writes the trimmed log to a new file and renames it over the old one', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lifecycle-'));
+    const file = join(dir, 'session-lifecycle.jsonl');
+    writeFileSync(file, long(10_001));
+    const inode = statSync(file).ino;
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    await new SessionLifecycleLog(file).trimIfNeeded();
+    expect(readFileSync(file, 'utf8').trim().split('\n')).toHaveLength(8_000);
+    expect(statSync(file).ino).not.toBe(inode);
+  });
+
+  it('keeps the log as it is and never throws when the trim cannot be written or the log cannot be read', async () => {
+    quiet();
+    const dir = mkdtempSync(join(tmpdir(), 'lifecycle-'));
+    const file = join(dir, 'session-lifecycle.jsonl');
+    const original = long(10_001);
+    writeFileSync(file, original);
+    chmodSync(dir, 0o500);
+    try {
+      await expect(new SessionLifecycleLog(file).trimIfNeeded()).resolves.toBeUndefined();
+    } finally {
+      chmodSync(dir, 0o700);
+    }
+    expect(readFileSync(file, 'utf8')).toBe(original);
+    const folder = join(dir, 'folder.jsonl');
+    mkdirSync(folder);
+    await expect(new SessionLifecycleLog(folder).trimIfNeeded()).resolves.toBeUndefined();
+  });
+});
+
+describe('a held route answered to someone who is not an admin', () => {
+  it('says only which feature is held; the owner is told the file, the reason and the retry time', async () => {
+    const { default: Fastify } = await import('fastify');
+    const { guardHeldRoutes } = await import('../src/held-store.js');
+    const app = Fastify({ logger: false });
+    const hold = new StoreHold(
+      'board.json',
+      'the Board',
+      () => {
+        throw new Error('EIO: i/o error, open /srv/private/data/board.json');
+      },
+      { log: () => undefined }
+    );
+    await hold.attempt();
+    guardHeldRoutes(app, hold, ['/api/board'], (request) => request.headers['x-test-owner'] === '1');
+    app.get('/api/board', async () => ({ ok: true }));
+    try {
+      const guest = await app.inject({ method: 'GET', url: '/api/board' });
+      expect(guest.statusCode).toBe(503);
+      expect(guest.json()).toEqual({
+        success: false,
+        code: 'STORE_HELD',
+        error: 'held: the Board is unavailable for now and is tried again by itself',
+        held: { feature: 'the Board' },
+      });
+      expect(guest.body).not.toContain('/srv/private');
+      expect(guest.body).not.toContain('board.json');
+      const owner = await app.inject({ method: 'GET', url: '/api/board', headers: { 'x-test-owner': '1' } });
+      expect(owner.json()).toMatchObject({
+        held: { store: 'board.json', reason: expect.stringContaining('/srv/private') },
+      });
+    } finally {
+      hold.stop();
+      await app.close();
+    }
+  });
+});

@@ -62,6 +62,7 @@ import { AUTH_COOKIE_NAME, browserAuthSession } from '../middleware/auth.js';
 import { QR_AUTH_FAILURE_MAX } from '../../config/tunnel-config.js';
 import { AUTH_SESSION_TTL_MS } from '../../config/auth-config.js';
 import { resolveTerminalHistoryConfig } from '../../config/terminal-history.js';
+import type { ClientChurnSnapshot } from '../client-churn.js';
 
 /**
  * Defaults for `POST /api/deepseek/install-profile`.
@@ -152,7 +153,10 @@ export function registerSystemRoutes(
   app: FastifyInstance,
   ctx: SessionPort & EventPort & ConfigPort & InfraPort & AuthPort & TabLayoutPort,
   verifiedOwner: OwnerVerifier = NO_OWNER,
-  rustSettings?: RouteChannel
+  rustSettings?: RouteChannel,
+  clientChurn?: () => ClientChurnSnapshot,
+  /** Why the GPU cannot be read because the model container that holds it is not running (office-model-container.ts). */
+  gpuHolderDown?: () => string | undefined
 ): void {
   const windowStatesPath = dataPath('subagent-window-states.json');
   const parentMapPath = dataPath('subagent-parents.json');
@@ -959,12 +963,17 @@ export function registerSystemRoutes(
 
   // ========== System Stats ==========
 
-  app.get('/api/system/stats', async () => {
-    return { ...getSystemStats(), disks: await getDiskStats() };
+  // The verified owner also reads how often each page reopened its stream and abandoned requests (client-churn.ts).
+  app.get('/api/system/stats', async (req) => {
+    return {
+      ...getSystemStats(),
+      disks: await getDiskStats(),
+      ...(clientChurn && verifiedOwner(req) ? { clientChurn: clientChurn() } : {}),
+    };
   });
 
   // GPU load as published by the host (src/host-gpu.ts); `available: false` when nothing fresh is published.
-  app.get('/api/system/gpu', async () => readConfiguredGpu());
+  app.get('/api/system/gpu', async () => readConfiguredGpu(process.env, Date.now(), gpuHolderDown?.()));
 
   // ========== Settings ==========
 

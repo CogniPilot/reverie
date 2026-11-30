@@ -33,8 +33,10 @@ Object.assign(ReverieApp.prototype, {
    * Seed pending approvals from the server. Called from handleInit, i.e. on
    * every page load AND SSE reconnect; this is what makes pending alerts
    * survive a reload (pre-inbox they lived only in SSE-transient memory).
+   * `wave` is the signal of the (re)connect that asked (handleInit): when a
+   * newer one replaces it, this read is dropped without a word.
    */
-  async seedApprovals() {
+  async seedApprovals(wave) {
     if (!this.approvals) this.approvals = new Map();
     const revision = (this._approvalSeedRevision || 0) + 1;
     this._approvalSeedRevision = revision;
@@ -51,6 +53,7 @@ Object.assign(ReverieApp.prototype, {
     // behind the setting.
     let data;
     const controller = new AbortController();
+    wave?.addEventListener?.('abort', () => controller.abort(), { once: true });
     let timer;
     let timedOut = false;
     const deadline = new Promise((resolve) => {
@@ -69,6 +72,7 @@ Object.assign(ReverieApp.prototype, {
     }
     if (revision !== this._approvalSeedRevision) return;
     this._approvalReading = false;
+    if (wave?.aborted && !timedOut) return;
     if (!data || !Array.isArray(data.approvals)) {
       this._approvalReadChanges?.clear();
       this._approvalReadSessions?.clear();
@@ -77,18 +81,23 @@ Object.assign(ReverieApp.prototype, {
           ...item,
           answerState: 'held',
           heldReason: timedOut
-            ? 'Approval refresh timed out. Reopen the inbox to check readiness.'
-            : 'Approval readiness could not be refreshed. Reopen the inbox to check again.',
+            ? 'Approval refresh timed out. The page reads approvals again when its connection is back, or on Retry.'
+            : 'Approval readiness could not be refreshed. The page reads approvals again when its connection is back, or on Retry.',
         });
+      // The last good list stays on screen, marked stale with the reason; the next (re)connect reads it again.
+      this._approvalsStale = { at: this._approvalsReadAt || null, timedOut };
       this.renderApprovals();
       this.showToast(
         timedOut
-          ? 'Approval refresh timed out. Answers remain held. No automatic retry was made.'
-          : 'Could not refresh approvals. Answers remain held. No automatic retry was made.',
-        'warning'
+          ? 'Approval refresh timed out. Answers stay held until approvals are read again, when the connection is back or on Retry.'
+          : 'Could not refresh approvals. Answers stay held until approvals are read again, when the connection is back or on Retry.',
+        'warning',
+        { action: { label: 'Retry', onClick: () => void this.seedApprovals() } }
       );
       return;
     }
+    this._approvalsStale = null;
+    this._approvalsReadAt = Date.now();
     const snapshot = new Map();
     for (const item of data.approvals) {
       if ((this._approvalReadChanges?.get(item.id)?.revision || 0) > mutationStart) continue;
@@ -361,11 +370,12 @@ Object.assign(ReverieApp.prototype, {
         };
     }
     for (const id of this._approvalDrafts.keys()) if (!this.approvals?.has(id)) this._approvalDrafts.delete(id);
+    const stale = this._approvalsStaleHtml();
     if (items.length === 0) {
-      list.innerHTML = '<div class="approvals-empty">No pending approvals</div>';
+      list.innerHTML = stale || '<div class="approvals-empty">No pending approvals</div>';
       return;
     }
-    list.innerHTML = items.map((item) => this._approvalCardHtml(item)).join('');
+    list.innerHTML = stale + items.map((item) => this._approvalCardHtml(item)).join('');
     for (const input of list.querySelectorAll('.approval-text-input')) {
       const id = input.closest('[data-approval-id]')?.dataset.approvalId;
       if (id && this._approvalDrafts.has(id)) input.value = this._approvalDrafts.get(id);
@@ -383,6 +393,17 @@ Object.assign(ReverieApp.prototype, {
       const slot = card && card.querySelector('.approval-quiet');
       if (slot) slot.textContent = 'quiet, ' + item.acknowledgedReason;
     }
+  },
+
+  /** The note above a list that could not be read again: it is the last good one, and says since when and why. */
+  _approvalsStaleHtml() {
+    const stale = this._approvalsStale;
+    if (!stale) return '';
+    const why = stale.timedOut ? 'the last read timed out' : 'the last read failed';
+    const since = stale.at
+      ? `These are the approvals as read at ${escapeHtml(new Date(stale.at).toLocaleTimeString())}`
+      : 'No approvals could be read yet';
+    return `<div class="approvals-stale" role="status">${since}; ${why}. The page reads them again when its connection is back.</div>`;
   },
 
   _approvalCardHtml(item) {

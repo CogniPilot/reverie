@@ -19,7 +19,14 @@ export class BoardStore {
   private state: BoardState = emptyBoard();
   private chain: Promise<unknown> = Promise.resolve();
   private listeners: Array<(rev: number) => void> = [];
+  /** Set while the board file could not be read: nothing is written over it (held-store.ts loads it again). */
+  private unreadable = false;
   constructor(readonly file: string) {}
+
+  /** The board file could not be read: what `committed()` holds says nothing about what the file holds. */
+  get held(): boolean {
+    return this.unreadable;
+  }
 
   /** The revision of the committed board: it moves on every saved write. */
   get rev(): number {
@@ -35,12 +42,25 @@ export class BoardStore {
     try {
       this.state = BoardStateSchema.parse(JSON.parse(await fs.readFile(this.file, 'utf8')));
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.unreadable = true;
+        throw error;
+      }
     }
+    this.unreadable = false;
   }
 
   snapshot(): BoardState {
     return structuredClone(this.state);
+  }
+
+  /**
+   * The committed board itself, for a reader that only projects or serializes it (GET /api/board), so a read does not
+   * copy every card. A write never edits it: `update` mutates a copy and then replaces it, so a reference taken here
+   * stays one consistent revision. The caller must not change it; take `snapshot()` to edit.
+   */
+  committed(): Readonly<BoardState> {
+    return this.state;
   }
 
   /** Read one committed issue without copying unrelated cards, decisions or history. */
@@ -54,6 +74,7 @@ export class BoardStore {
     mutate: (state: BoardState) => T
   ): Promise<{ rev: number; result: T }> {
     const run = this.chain.then(async () => {
+      if (this.unreadable) throw new BoardError('The board file could not be read; nothing is written over it until it loads', 503);
       if (options.ifRev !== undefined && options.ifRev !== this.state.rev) {
         throw new BoardError(`The board changed (rev ${this.state.rev}, you sent ${options.ifRev}); reload and try again`, 409);
       }

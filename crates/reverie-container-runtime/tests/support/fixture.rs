@@ -1,10 +1,12 @@
 //! Isolated process fixture; never included in the default runtime package.
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
 mod bootstrap;
+mod model;
 
 fn main() -> ExitCode {
     if std::env::var_os("REVERIE_BOOT_FIXTURE").is_some() {
@@ -36,18 +38,66 @@ fn main() -> ExitCode {
             std::env::var("REVERIE_GPU_STATUS_FILE").unwrap(),
         )
         .unwrap();
+        fs::write(
+            state.join("runtime-path"),
+            std::env::var("REVERIE_RUNTIME_STATUS_FILE").unwrap(),
+        )
+        .unwrap();
+        if let Some(control) = std::env::var_os("REVERIE_MODEL_CONTROL_SOCKET") {
+            fs::write(state.join("control-path"), control.into_encoded_bytes()).unwrap();
+        }
+        if let Some(shared) = std::env::var_os("REVERIE_MODEL_SHARED_DIR") {
+            fs::write(state.join("shared-path"), shared.into_encoded_bytes()).unwrap();
+        }
     }
     // A sibling may fail and trigger shutdown at any instruction. Publish the
     // complete observation only after its companion records are ready.
     let temporary = state.join(format!("{role}.pid.tmp"));
     fs::write(&temporary, std::process::id().to_string()).unwrap();
     fs::rename(temporary, state.join(format!("{role}.pid"))).unwrap();
-    if std::env::var("REVERIE_FIXTURE_FAIL").is_ok_and(|fail| fail == role) {
+    if role == "model" {
+        return model::run(&args, &state);
+    }
+    let mut starts = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(state.join(format!("{role}.starts")))
+        .unwrap();
+    writeln!(starts, "{}", std::process::id()).unwrap();
+    if selected("REVERIE_FIXTURE_FAIL", role) {
         return ExitCode::from(42);
     }
+    // Crashes once, a moment after it started, and runs normally from its next start.
+    let crashed = state.join(format!("{role}.crashed"));
+    if selected("REVERIE_FIXTURE_CRASH", role) && !crashed.exists() {
+        fs::write(crashed, "").unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        return ExitCode::from(43);
+    }
+    let output = (role == "telemetry" && !selected("REVERIE_FIXTURE_HANG", role))
+        .then(|| PathBuf::from(&args[1]));
     loop {
+        if let Some(output) = &output {
+            telemetry(output);
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+/// The named stand-in is the one this variable selects.
+fn selected(variable: &str, role: &str) -> bool {
+    std::env::var(variable).is_ok_and(|value| value == role)
+}
+
+/// What the GPU publisher writes when the driver gives no reading.
+fn telemetry(output: &Path) {
+    let temporary = output.with_extension("fixture");
+    fs::write(
+        &temporary,
+        r#"{"updatedAt":1,"gpus":[],"unavailable":"synthetic driver is absent"}"#,
+    )
+    .unwrap();
+    fs::rename(temporary, output).unwrap();
 }
 
 fn gpu_provider(args: &[String]) -> ExitCode {

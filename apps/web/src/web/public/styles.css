@@ -13372,6 +13372,14 @@ kbd {
   padding: 24px 8px;
 }
 
+/* The last good list is shown under this note when a refresh failed (approvals-ui.js). */
+.approvals-stale {
+  color: var(--text-dim);
+  font-size: 0.74rem;
+  padding: 6px 8px;
+  border-bottom: 1px dashed var(--border);
+}
+
 .approval-card {
   border: 1px solid var(--border);
   border-radius: 8px;

@@ -32,6 +32,7 @@
  * @module workflow-run-watcher
  */
 
+import { guardedCallback } from './utils/guarded-callback.js';
 import { EventEmitter } from 'node:events';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -264,7 +265,10 @@ export class WorkflowRunWatcher extends EventEmitter {
     if (this._isRunning) return;
     this._isRunning = true;
     this.poll();
-    this.pollTimer = setInterval(() => this.poll(), WORKFLOW_RUN_POLL_INTERVAL_MS);
+    this.pollTimer = setInterval(
+      guardedCallback('workflow run watcher', () => this.poll()),
+      WORKFLOW_RUN_POLL_INTERVAL_MS
+    );
   }
 
   stop(): void {

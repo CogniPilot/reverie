@@ -16,13 +16,19 @@ import { DockerEmployeeInspect } from './docker-employee-engine-data.js';
 import { ephemeralRetainedProjection } from './docker-ephemeral-data.js';
 import { DockerPlanMoveWork } from './docker-plan-move-work.js';
 import { DockerPlanSourceHolder } from './docker-plan-source-holder.js';
+import {
+  dockerPlanHistoryNarrowName,
+  dockerPlanSourceConfigRelative,
+  narrowDockerPlanSourceHistory,
+} from './docker-plan-source-history.js';
 import { dockerPlanMaterial, dockerPlanPayload, dockerPlanAuthDigest } from './docker-plan-material.js';
 import { dockerPlanMoveHandoffDigest } from './docker-plan-move-data.js';
 import { nativeThreadProfile } from './utils/native-thread-profile.js';
 import { submitRecoveryPrompt, recoveryComposerReady } from './company-recovery-prompt.js';
-import { composerGlyphVerified, composerIsEmpty } from './session-submit-verifier.js';
+import { planMoveComposerReadable, planMoveComposerReady } from './plan-move-composer.js';
 import { getCli } from './config/cli-registry/registry.js';
 import type { DockerResourceRevisionStore } from './docker-resource-revisions.js';
+import type { DockerResourceRepairJournal } from './docker-resource-repair-journal.js';
 import type { RuntimeRecipe } from './expert-runtime-recipe.js';
 import { Session } from './session.js';
 import type { DockerPlanSourceContext } from './docker-plan-source-data.js';
@@ -45,6 +51,7 @@ import {
   PlanMoveAccountSnapshotChanged,
   PlanMoveComposerNotReady,
   PlanMoveError,
+  type PlanMoveWaitingAt,
   type PlanMoveInput,
   type PlanMoveRecord,
   type PlanMoveSnapshot,
@@ -75,6 +82,7 @@ import type { DockerRuntimeConfiguration } from './docker-employee-runtime.js';
 
 import type { SessionState } from './types.js';
 import { accountReplacementProfile } from './utils/account-replacement-profile.js';
+import { dockerReplacementKeepsLimits } from './docker-cpu-reservation-data.js';
 
 type Context = SessionPort &
   ConfigPort &
@@ -97,6 +105,8 @@ export interface DockerPlanMoveComposition {
   readonly authentication: DockerWorkerIdentityAuthentication;
   readonly current: () => void;
   readonly revisions: DockerResourceRevisionStore;
+  /** The office's in-place limit repairs: their pool writers are part of every closed-writer census. */
+  readonly repairs?: DockerResourceRepairJournal;
   readonly renewPublishedView?: (row: DockerEmployeeContinuationRecord, session: Session, current: () => void) => Promise<void>;
   readonly requireReconciledSourcePool?: (row: DockerEmployeeContinuationRecord, current: () => void) => Promise<void>;
   readonly retain: (actor: DockerPlanMoveActor) => void;
@@ -505,8 +515,11 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     if (!nativeThreadProfile(state.seed.target.provider === 'anthropic' ? 'claude' : 'codex'))
       throw new PlanMoveError('The selected target protocol changed', 409);
     const policy = this.#d.store.newOperationPolicy(record.employeeId);
-    if (!same(policy, { ...state.seed.source.record.policy, memoryHighBytes: policy.memoryHighBytes }))
-      throw new PlanMoveError('Plan moves cannot change shared pool or other resource limits', 409);
+    if (!dockerReplacementKeepsLimits(policy, state.seed.source.record.policy))
+      throw new PlanMoveError(
+        'Plan moves cannot change shared pool or resource limits other than memory and CPU set',
+        409
+      );
     await this.#requireSourcePool(state.seed.source.record, () => journal.current());
     const target = await this.#snapshot(record, journal);
     try {
@@ -732,6 +745,8 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
           helperImageId: this.#d.configuration.helperImageId,
           memoryHighHelperImageId: this.#d.configuration.memoryHighHelperImageId,
           poolRestoreHelperImageId: this.#d.configuration.poolRestoreHelperImageId,
+          leafWriterHelperImageId: this.#d.configuration.leafWriterHelperImageId,
+          previousLeafWriterHelperImageIds: this.#d.configuration.previousLeafWriterHelperImageIds,
           target: {
             imageId: state.seed.target.workerImage.imageId,
             clientManifestDigest: state.seed.target.workerImage.clientManifestDigest,
@@ -741,7 +756,9 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
           canonical: this.#d.store,
           moves: this.#d.moves,
           revisions: this.#d.revisions,
+          repairs: this.#d.repairs,
           providerMode: state.seed.target.provider === 'anthropic' ? 'claude' : 'codex',
+          gpu: this.#d.engine.gpu,
         },
         journal
       );
@@ -850,6 +867,8 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     }
     const nativeId = nativeThreadProfile(source.mode ?? 'claude')?.read(source);
     if (!nativeId) throw new PlanMoveError('The stopped source native conversation is unconfirmed', 409);
+    const relative = await this.#configRelative(record, journal);
+    if (relative) await this.#narrowHistory(record, journal, relative);
     if (seed.source.record.version === 3) {
       await holder.open(record, journal);
       const initial = await this.#d.engine.planReplacementOriginal(seed.source.record, () => journal.current());
@@ -859,11 +878,15 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     const candidate = await this.#candidate(record, journal, source);
     try {
       await holder.open(record, journal, candidate);
-      const result = await holder.context(record, journal, {
-        kind: candidate ? 'account' : 'legacy',
-        provider: seed.target.provider,
-        nativeId,
-      });
+      // A provider folder inside the home is read through the home, also when a bind (a sign-in seat) shows it to
+      // the laptop elsewhere. Only a folder outside the home is an external account intake.
+      const result = await holder.context(
+        record,
+        journal,
+        relative
+          ? { kind: 'legacy', provider: seed.target.provider, nativeId, relative }
+          : { kind: candidate ? 'account' : 'legacy', provider: seed.target.provider, nativeId }
+      );
       journal.current();
       const actual = this.#d.ctx.store.getSession(source.id);
       if (!actual || nativeThreadProfile(actual.mode ?? 'claude')?.read(actual) !== nativeId)
@@ -873,6 +896,51 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
       candidate?.snapshot.close();
       throw error;
     }
+  }
+  /** The stopped source's provider folder as a path inside the employee's home, or undefined when it lies outside
+   * the home (`dockerPlanSourceConfigRelative`). It is read from the laptop's own environment and mounts. */
+  async #configRelative(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal) {
+    const seed = this.#originalRow(record, journal).seed,
+      provider = seed.target.provider,
+      key = provider === 'anthropic' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME';
+    const text = await this.#command.run(['container', 'inspect', seed.source.binding.containerId]);
+    journal.current();
+    const raw = z.array(DockerEmployeeInspect).length(1).parse(JSON.parse(text))[0]!,
+      entries = raw.Config.Env.filter((e) => e.startsWith(key + '='));
+    if (entries.length > 1) throw new PlanMoveError('The source account projection is ambiguous', 409);
+    const path = entries[0]?.slice(key.length + 1) ?? '/home/agent/' + (provider === 'anthropic' ? '.claude' : '.codex');
+    return dockerPlanSourceConfigRelative(path, raw.Mounts, seed.source.record.destination!.home.source);
+  }
+  /** Makes the stopped source's history readable under the read's custody (`DOCKER_PLAN_HISTORY_NARROW_PROGRAM`).
+   * It runs only while the source is stopped and before any target work exists. It only takes write access away
+   * from others, so an attempt whose outcome was lost is settled by running it again. */
+  async #narrowHistory(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal, relative: string[]) {
+    const state = journal.read(),
+      seed = state.seed,
+      current = () => journal.current();
+    if (state.sourceStop?.phase !== 'closed' || state.work || state.paidDispatch)
+      throw new PlanMoveError('The source history is prepared only while the source is stopped', 409);
+    const home = await this.#d.engine.planReplacementHome(
+      seed.source.record,
+      current,
+      'stopped',
+      this.#retainedStorage(journal)
+    );
+    current();
+    const receipt = await narrowDockerPlanSourceHistory(
+      this.#command,
+      dockerPlanHistoryNarrowName(this.#d.boxId, record.id),
+      {
+        imageId: seed.target.workerImage.imageId,
+        user: home.user,
+        homeSource: home.source,
+        relative,
+        provider: seed.target.provider,
+      },
+      current
+    );
+    if (receipt.home.dev !== home.dev || receipt.home.ino !== home.ino)
+      throw new PlanMoveError('The source home changed while its history was prepared', 409);
   }
   async #candidate(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal, source: SessionState) {
     const seed = this.#originalRow(record, journal).seed;
@@ -959,8 +1027,11 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
         .length(1)
         .parse(JSON.parse(await this.#command.run(['container', 'inspect', seed.source.binding.containerId])))[0]!;
     journal.current();
-    if (!same(resourcePolicy, { ...seed.source.record.policy, memoryHighBytes: resourcePolicy.memoryHighBytes }))
-      throw new PlanMoveError('Plan moves cannot change non-memory resource limits', 409);
+    if (!dockerReplacementKeepsLimits(resourcePolicy, seed.source.record.policy))
+      throw new PlanMoveError(
+        'Plan moves cannot change shared pool or resource limits other than memory and CPU set',
+        409
+      );
     const ephemeral = ephemeralRetainedProjection(raw, seed.source.record.destination!);
     const networkIds = await this.#d.engine.planReplacementNetworkIds(seed.source.record, () => journal.current());
     journal.current();
@@ -1281,13 +1352,38 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
       templateDigest: state.seed.target.templateDigest,
     });
   }
+  /** Description only, for a target read short of its composer: the provider start-up screen it shows, if the office
+   * can name one. One read-only pane capture; it types nothing and is no readiness or authority evidence. */
+  #waitingAt(record: Readonly<PlanMoveRecord>, session: Session): PlanMoveWaitingAt | undefined {
+    const screen = session.startupScreen();
+    if (!screen) return undefined;
+    return { who: this.#newSessionName(record), ...screen };
+  }
+  /** Description only: the refusal for a target that is not at its composer, naming what it showed instead. An
+   * agent read working on a turn, with no start-up screen named, is up, and the refusal says so. */
+  #notAtComposer(record: Readonly<PlanMoveRecord>, session: Session): PlanMoveComposerNotReady {
+    const waitingAt = this.#waitingAt(record, session);
+    return waitingAt || !session.isWorking
+      ? new PlanMoveComposerNotReady(waitingAt)
+      : new PlanMoveComposerNotReady(undefined, this.#newSessionName(record));
+  }
+  #newSessionName(record: Readonly<PlanMoveRecord>): string {
+    const name = this.#d.company.store.view().employees.find((e) => e.id === record.employeeId)?.name;
+    return name ? `${name}'s new session` : 'The new session';
+  }
+  /**
+   * The target's composer is ready to take the handoff. Claude drops its `(shift+tab to cycle)` hint, the
+   * configured mark, from the footer while it runs a background shell (`⏵⏵ bypass permissions on · 1 shell`), so
+   * an agent that left a build running in the background was never at a "verified composer". For Claude the strict
+   * framed-composer shape the retired runtime already accepts (`claudeComposerIsReady`) is read from the pane
+   * instead, with the same working and dialog fences. Reads only; types nothing.
+   */
   #composerReady(session: Session, mark: string): boolean {
     if (recoveryComposerReady(session, mark)) return true;
-    // Otherwise only a composer glyph whose empty state composerIsEmpty is verified to read (as for chat wake lines).
-    const glyph = getCli(session.mode)?.capabilities.workDetect?.promptGlyph ?? '';
-    if (!composerGlyphVerified(glyph) || session.isWorking || session.paneDialog || !session.muxName) return false;
+    if (!planMoveComposerReadable(session.mode) || session.isWorking || session.paneDialog || !session.muxName)
+      return false;
     const screen = this.#d.ctx.mux?.capturePaneText?.(session.muxName, undefined, { escapes: true });
-    return composerIsEmpty(screen, glyph);
+    return planMoveComposerReady(session.mode, screen);
   }
   async #publish(
     record: Readonly<PlanMoveRecord>,
@@ -1427,7 +1523,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     const mark = getCli(session.mode)?.capabilities.composerReadyMark;
     if (!mark) throw new PlanMoveError('The target provider has no protected composer', 409);
     if (!state.handoff && (!this.#composerReady(session, mark) || session.pid === null))
-      throw new PlanMoveComposerNotReady();
+      throw this.#notAtComposer(record, session);
     await this.#accountProbe(row, () => {
       journal.current();
       current();
@@ -1453,7 +1549,8 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     }
     await this.#canonicalAccount(journal, current);
     view.require(session.id, session.docker);
-    if (session.providerInputHeld && session.providerDispatchHoldKind === 'loaded-intent') {
+    // The Engine view itself, as before: a pane observation that admits input never stands in for its renewal here.
+    if (session.providerDispatchHoldKind === 'loaded-intent' && !session.dockerContinuationViewCurrent) {
       if (!this.#d.renewPublishedView) throw new PlanMoveError('The original published target reader cannot be renewed', 409);
       await this.#d.renewPublishedView(publishedWork(journal.read().work), session, () => {
         journal.current(); current();

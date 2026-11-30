@@ -37,6 +37,7 @@ import { z } from 'zod';
 import { dataPath } from '../../config/instance.js';
 import { parseBody } from '../route-helpers.js';
 import { NO_OWNER, ownerMark, type OwnerVerifier } from '../../owner-auth/marks.js';
+import { describePartFailure, readRuntimeParts, type RuntimePart } from '../../runtime-parts.js';
 
 /** Client voice/keyboard trace uploaded from a phone, for diagnosing what only a real device shows. */
 const VoiceDiagSchema = z
@@ -122,10 +123,37 @@ export interface VoiceTurnDeps {
   verifiedOwner?: OwnerVerifier;
   /** How long a turn waits for the member's answer; tests shorten it. */
   replyWaitMs?: number;
+  /** What the container says of the local voice services it keeps running; tests supply it. */
+  voiceParts?: () => Promise<Readonly<Record<string, RuntimePart>> | undefined>;
 }
 
 function fail(reply: FastifyReply, status: number, code: ApiErrorCode, message: string): FastifyReply {
   return reply.code(status).send(createErrorResponse(code, message));
+}
+
+const VOICE_PARTS = { speech: 'The local speech service', kokoro: 'Kokoro' } as const;
+
+/** The state of the local voice services the container keeps running; a part it does not run is absent. */
+async function localVoiceParts(
+  read: VoiceTurnDeps['voiceParts'] = () => readRuntimeParts()
+): Promise<Partial<Record<keyof typeof VOICE_PARTS, RuntimePart>>> {
+  const parts = await read().catch(() => undefined);
+  const local: Partial<Record<keyof typeof VOICE_PARTS, RuntimePart>> = {};
+  for (const name of Object.keys(VOICE_PARTS) as (keyof typeof VOICE_PARTS)[]) {
+    const part = parts?.[name];
+    if (part) local[name] = part;
+  }
+  return local;
+}
+
+/** The message, followed by a sentence for each local voice service that is failing and when it is tried again. */
+function withPartFailures(message: string, parts: Partial<Record<keyof typeof VOICE_PARTS, RuntimePart>>): string {
+  const failures = (Object.keys(VOICE_PARTS) as (keyof typeof VOICE_PARTS)[]).flatMap((name) => {
+    const part = parts[name];
+    const sentence = part ? describePartFailure(VOICE_PARTS[name], part) : undefined;
+    return sentence ? [sentence + '.'] : [];
+  });
+  return [message, ...failures].join(' ');
 }
 
 export function registerVoiceTurnRoutes(
@@ -141,6 +169,7 @@ export function registerVoiceTurnRoutes(
   app.get('/api/voice/status', async (_req, reply) => {
     reply.header('Cache-Control', 'no-store');
     const service = voiceServiceLabel(base());
+    const supervised = await localVoiceParts(deps.voiceParts);
     try {
       const health = await voiceHealth(
         await fetch(`${base()}/health`, { signal: AbortSignal.timeout(2000), redirect: 'error' })
@@ -151,7 +180,11 @@ export function registerVoiceTurnRoutes(
         data: {
           available,
           service,
-          message: `${service} ${available ? 'is ready' : 'is not ready (Whisper and Piper must both be ready)'}`,
+          message: withPartFailures(
+            `${service} ${available ? 'is ready' : 'is not ready (Whisper and Piper must both be ready)'}`,
+            supervised
+          ),
+          parts: supervised,
         },
       };
     } catch {
@@ -160,7 +193,11 @@ export function registerVoiceTurnRoutes(
         data: {
           available: false,
           service,
-          message: `${service} is unavailable. Start the service or use browser dictation where available.`,
+          message: withPartFailures(
+            `${service} is unavailable. Start the service or use browser dictation where available.`,
+            supervised
+          ),
+          parts: supervised,
         },
       };
     }

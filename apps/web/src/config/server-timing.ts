@@ -78,16 +78,6 @@ export const ITERATION_PAUSE_MS = 2000;
 export const STATS_COLLECTION_INTERVAL_MS = 2000;
 
 // ============================================================================
-// Process Error Recovery
-// ============================================================================
-
-/** Max consecutive unhandled errors before auto-restart */
-export const MAX_CONSECUTIVE_ERRORS = 5;
-
-/** Error counter reset interval — forgives errors after quiet period (ms) */
-export const ERROR_RESET_MS = 60_000;
-
-// ============================================================================
 // Common Cleanup Intervals
 // ============================================================================
 

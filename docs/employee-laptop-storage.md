@@ -37,6 +37,16 @@ latest canonical data. It never restarts an old SID or copies stale data back.
 
 New employees may initialize fresh data. Existing SID homes/stores require the
 paired offline workflow; they are never hidden behind empty replacement data.
+
+In the boxed laptop runtime an employee hired through `POST /api/company/hire`
+gets this fresh data from the office itself: a fixed, networkless helper from the
+worker image, running as the laptop user, makes `<stateRoot>/employees/<id>`,
+its `home`, and the scratch `<scratchRoot>/employees/<id>` with its `tmp`, each
+mode 0700, where `<stateRoot>` is the one every other laptop record of the
+company names. It only adds what is missing and refuses links and foreign or
+wider directories. Only an employee whose session the hire recorded, and who has
+never had a laptop record, is given one (see "A newly hired employee's first
+laptop" in owner-operations.md).
 Source updates do not activate themselves. Ordinary owner source/host service
 activation, current checkpoint and independent review precede live use. Never
 replace personal NixOS configuration or use a container engine as host sudo.
