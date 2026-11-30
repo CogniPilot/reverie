@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { BoardStore } from '../src/board-store.js';
-import { AssignmentStatusWatch, type AssignmentEmployee } from '../src/assignment-status-watch.js';
+import { AssignmentStatusWatch, BLOCKED_RECHECK_MS, type AssignmentEmployee } from '../src/assignment-status-watch.js';
 import type { ChatMessage, ChatRoom } from '../src/chatroom-store.js';
 
 describe('typed assignment check-ins, real durable Board/ledger', () => {
@@ -566,6 +566,8 @@ describe('typed assignment check-ins, real durable Board/ledger', () => {
     const id = board.snapshot().issues.find((i) => i.tags.includes('assignment-attention'))!.id;
     const complete = () => board.update({}, (s) => { const row=s.issues.find((i)=>i.id===id)!; row.status='done'; row.doneAt=at; });
     await complete(); await watch.tick();
+    // An unchanged blocker is held; a changed one is asked about at the normal interval.
+    await board.update({}, (s) => { s.issues.find((i) => i.id === 'task')!.reason = 'newer dependency'; });
     at += 3600001; await watch.tick();
     expect(watch.status().entries).toHaveLength(2);
     at += 300001; await watch.tick();
@@ -601,6 +603,66 @@ describe('typed assignment check-ins, real durable Board/ledger', () => {
     expect(watch.status().entries[0]!.attentionPending).toBe(false);
     expect(posts).toHaveLength(1);
     expect(audits.some((e) => (e as { action?: string }).action === 'assignment-attention-opened')).toBe(false);
+  });
+  const closeAttention = async () => {
+    await board.update({}, (s) => {
+      for (const row of s.issues.filter((i) => i.tags.includes('assignment-attention') && i.status !== 'done')) {
+        row.status = 'done';
+        row.doneAt = at;
+      }
+    });
+    await watch.tick();
+  };
+  it('holds check-ins on a card blocked with an unchanged reported reason, until the reason changes', async () => {
+    await watch.tick();
+    reply('Blocked: waiting on the release tag');
+    await watch.tick();
+    await closeAttention();
+    expect(watch.status().entries).toHaveLength(1);
+    for (let hour = 0; hour < 5; hour++) {
+      at += 3600001;
+      await watch.tick();
+    }
+    expect(watch.status().entries).toHaveLength(1);
+    expect(board.snapshot().issues.filter((i) => i.tags.includes('assignment-attention') && i.status !== 'done')).toHaveLength(0);
+    await board.update({}, (s) => {
+      s.issues.find((i) => i.id === 'task')!.reason = 'waiting on review';
+    });
+    await watch.tick();
+    expect(watch.status().entries).toHaveLength(2);
+    expect(watch.status().entries[1]!.priorReason).toBe('waiting on review');
+  });
+  it('holds check-ins on a card already Blocked on the Board after one unanswered ask, then re-asks once a day', async () => {
+    await board.update({}, (s) => {
+      const task = s.issues.find((i) => i.id === 'task')!;
+      task.status = 'blocked';
+      task.reason = 'waiting on the owner';
+    });
+    await watch.tick();
+    expect(watch.status().entries[0]!.priorReason).toBe('waiting on the owner');
+    at += 300001;
+    await watch.tick();
+    await closeAttention();
+    at += 3600001 * 3;
+    await watch.tick();
+    expect(watch.status().entries).toHaveLength(1);
+    at = watch.status().entries[0]!.createdAt + BLOCKED_RECHECK_MS;
+    await watch.tick();
+    expect(watch.status().entries).toHaveLength(2);
+  });
+  it('still asks at the normal interval about a Blocked card with no stated reason or after it resumes', async () => {
+    await watch.tick();
+    reply('Blocked: dependency');
+    await watch.tick();
+    await closeAttention();
+    await board.update({}, (s) => {
+      const task = s.issues.find((i) => i.id === 'task')!;
+      task.status = 'doing';
+      delete task.reason;
+    });
+    at += 3600001;
+    await watch.tick();
+    expect(watch.status().entries).toHaveLength(2);
   });
   it('later unblock response is recorded with prior reason preserved', async () => {
     await watch.tick();
