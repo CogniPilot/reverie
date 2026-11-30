@@ -3,10 +3,11 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { checkInReaches, registerBotWatches } from '../src/bot-watches-runtime.js';
+import { checkInReaches, checkInStalled, registerBotWatches } from '../src/bot-watches-runtime.js';
 import { BoardStore } from '../src/board-store.js';
 import { ChatBotRegistry } from '../src/chat-bots.js';
 import type { ChatroomService } from '../src/chatroom-service.js';
+import { STALLED_ALERT_MS } from '../src/chatroom-delivery.js';
 describe('typed bot watch owner-only runtime integration', () => {
   let root: string, app: FastifyInstance, board: BoardStore, bots: ChatBotRegistry, multi: boolean;
   const config = {
@@ -170,5 +171,14 @@ describe('typed bot watch owner-only runtime integration', () => {
       true,
       false,
     ]);
+  });
+  it('holds check-ins for a seat whose chat lines have stalled on anything but a busy turn', () => {
+    const now = 1_000_000_000;
+    expect(checkInStalled(undefined, now)).toBe(false);
+    expect(checkInStalled({ reason: 'dialog_open', since: now - STALLED_ALERT_MS }, now)).toBe(true);
+    expect(checkInStalled({ reason: 'not_running', since: now - STALLED_ALERT_MS - 1 }, now)).toBe(true);
+    // A short wait is ordinary delivery latency, and a long turn still reads check-ins through its hook.
+    expect(checkInStalled({ reason: 'dialog_open', since: now - STALLED_ALERT_MS + 1 }, now)).toBe(false);
+    expect(checkInStalled({ reason: 'working', since: now - 10 * STALLED_ALERT_MS }, now)).toBe(false);
   });
 });
