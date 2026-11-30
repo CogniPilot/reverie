@@ -13,6 +13,7 @@ import { GithubRepositoryWatches } from './github-repository-watches.js';
 import { DiskSpaceWatch, type DiskSpaceWatchDeps } from './disk-space-watch.js';
 import type { PublicationCredentialVault } from './publication-credentials.js';
 import type { AlertMode } from './employee-alert-mode.js';
+import { STALLED_ALERT_MS, type DeliveryWaitReason } from './chatroom-delivery.js';
 
 export interface BotWatchesRuntimeDeps {
   dataPath(name: string): string;
@@ -39,6 +40,15 @@ export interface BotWatchesRuntimeDeps {
  */
 export function checkInReaches(mode: AlertMode): boolean {
   return mode !== 'silent';
+}
+/**
+ * A seat whose chat lines have been held back for STALLED_ALERT_MS by anything but a busy turn (a dialog open in its
+ * terminal, a stopped runtime, closed input) cannot read a check-in. It is not asked, and an open check-in's deadline
+ * stays paused, so the office is not sent a stream of unanswerable check-ins and manager pages while the seat is stuck.
+ * The stalled-seat report already tells the room why; check-ins resume once the queued lines are typed.
+ */
+export function checkInStalled(wait: { reason: DeliveryWaitReason; since: number } | undefined, now: number): boolean {
+  return !!wait && wait.reason !== 'working' && now - wait.since >= STALLED_ALERT_MS;
 }
 
 export async function registerBotWatches(app: FastifyInstance, d: BotWatchesRuntimeDeps) {
@@ -82,7 +92,8 @@ export async function registerBotWatches(app: FastifyInstance, d: BotWatchesRunt
         r.kind !== 'dm' &&
         r.owner === undefined &&
         r.members.some((m) => m.sessionId === sid) &&
-        checkInReaches(d.chat.alertMode(sid).mode)
+        checkInReaches(d.chat.alertMode(sid).mode) &&
+        !checkInStalled(d.chat.deliveryStatus(sid).deliveryWait, (d.now ?? Date.now)())
       );
     },
     coordinatorId: d.coordinatorId,
