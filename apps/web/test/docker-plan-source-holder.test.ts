@@ -849,6 +849,28 @@ describe('named source holder refusals', () => {
     expect(dockerPlanSourceReadRefusal(Error('Source metadata refused: {"secret":1}'))).toBeUndefined();
     expect(dockerPlanSourceReadRefusal('Source metadata refused: custody')).toBeUndefined();
   });
+  it('refuses a source read from a holder that was never opened', async () => {
+    const f = fixture();
+    await expect(f.holder.context(f.record, f.journal, selected)).rejects.toMatchObject({
+      code: 'DOCKER_PLAN_SOURCE_HOLDER_NOT_OPEN',
+    });
+  });
+  it('refuses a worker image that declares a volume before any helper effect', async () => {
+    const f = fixture();
+    const run = vi.mocked(f.command.run),
+      original = run.getMockImplementation()!;
+    run.mockImplementation(async (...call) => {
+      const text = await original(...call);
+      if (call[0][0] !== 'image') return text;
+      const [image] = JSON.parse(text);
+      image.Config.Volumes = { '/data': {} };
+      return JSON.stringify([image]);
+    });
+    await expect(f.holder.open(f.record, f.journal)).rejects.toMatchObject({
+      code: 'DOCKER_PLAN_SOURCE_HOLDER_IMAGE_VOLUMES',
+    });
+    expect(f.effects).toEqual([]);
+  });
   it('gives every refusal in the holder a code of its own', () => {
     const text = fs.readFileSync(new URL('../src/docker-plan-source-holder.ts', import.meta.url), 'utf8');
     expect(text).not.toMatch(/refuse\(\)/);
