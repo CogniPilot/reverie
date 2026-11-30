@@ -19,7 +19,7 @@ import { recoveryComposerReady, submitRecoveryPrompt, type RecoveryPromptSession
 import { getCli } from './config/cli-registry/registry.js';
 import type { PlanMoveOwedHandoff, PlanMoves } from './plan-move.js';
 import type { PlanMoveHandoffStore } from './plan-move-handoff-store.js';
-import { composerIsEmpty } from './session-submit-verifier.js';
+import { planMoveComposerReadable, planMoveComposerReady } from './plan-move-composer.js';
 
 /** The part of an office terminal that the handoff is typed through. */
 export interface OwedHandoffSession extends RecoveryPromptSession {
@@ -89,8 +89,9 @@ export class PlanMoveOwedHandoffs {
     const mark = getCli(session.mode)?.capabilities.composerReadyMark;
     if (!mark || session.pid === null || !session.composerProvablyIdle()) return false;
     if (recoveryComposerReady(session, mark)) return true;
-    if (session.mode !== 'codex' || session.isWorking || session.paneDialog || !session.muxName) return false;
-    return composerIsEmpty(this.deps.capturePane?.(session.muxName), '›');
+    if (!planMoveComposerReadable(session.mode) || session.isWorking || session.paneDialog || !session.muxName)
+      return false;
+    return planMoveComposerReady(session.mode, this.deps.capturePane?.(session.muxName));
   }
 
   /**

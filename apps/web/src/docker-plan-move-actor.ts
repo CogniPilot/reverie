@@ -25,8 +25,7 @@ import { dockerPlanMaterial, dockerPlanPayload, dockerPlanAuthDigest } from './d
 import { dockerPlanMoveHandoffDigest } from './docker-plan-move-data.js';
 import { nativeThreadProfile } from './utils/native-thread-profile.js';
 import { submitRecoveryPrompt, recoveryComposerReady } from './company-recovery-prompt.js';
-import { composerIsEmpty } from './session-submit-verifier.js';
-import { claudeComposerIsReady } from './plan-move-composer.js';
+import { planMoveComposerReadable, planMoveComposerReady } from './plan-move-composer.js';
 import { getCli } from './config/cli-registry/registry.js';
 import type { DockerResourceRevisionStore } from './docker-resource-revisions.js';
 import type { DockerResourceRepairJournal } from './docker-resource-repair-journal.js';
@@ -1381,10 +1380,10 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
    */
   #composerReady(session: Session, mark: string): boolean {
     if (recoveryComposerReady(session, mark)) return true;
-    if (!['codex', 'claude'].includes(session.mode) || session.isWorking || session.paneDialog || !session.muxName)
+    if (!planMoveComposerReadable(session.mode) || session.isWorking || session.paneDialog || !session.muxName)
       return false;
     const screen = this.#d.ctx.mux?.capturePaneText?.(session.muxName, undefined, { escapes: true });
-    return session.mode === 'codex' ? composerIsEmpty(screen, '›') : claudeComposerIsReady(screen ?? '');
+    return planMoveComposerReady(session.mode, screen);
   }
   async #publish(
     record: Readonly<PlanMoveRecord>,

@@ -406,6 +406,12 @@ export interface CliCapabilities {
    */
   nativeGoal?: 'claude-slash-goal';
   /**
+   * A stricter empty-composer reader for plan-move recovery than `composerIsEmpty` on the
+   * `workDetect.promptGlyph`: `claude-framed-composer` (src/plan-move-composer.ts) reads Claude's
+   * framed composer and background-shell footer. Absent, the verified glyph alone is read.
+   */
+  composerReader?: 'claude-framed-composer';
+  /**
    * Non-Claude run mode that uses its own TUI and output format (`isExternalCliMode`):
    * no Claude transcript, no hooks, no Claude-format token/BashTool parsing. An explicit
    * field rather than derived from `hooks`/`kind`, precisely because it must stay

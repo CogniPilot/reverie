@@ -54,6 +54,8 @@ const checkin = z
     suspendedMs: z.number().int().optional(),
     originalEnd: z.number().int().optional(),
     priorStatus: z.string().max(20),
+    /** The card's Blocked reason when it was asked, so an unchanged blocker is not asked about again. */
+    priorReason: z.string().max(500).optional(),
     phase: z.enum(['reserved', 'asked', 'not-delivered', 'unknown', 'answered', 'cancelled']),
     promptId: z.string().max(100).optional(),
     response: response.optional(),
@@ -110,6 +112,25 @@ export interface AssignmentWatchDeps {
   audit(entry: Record<string, unknown>): Promise<void>;
   now?: () => number;
 }
+/** A blocker that has not changed is still asked about once a day, so a stale card is not forgotten. */
+export const BLOCKED_RECHECK_MS = 24 * 3600000;
+/**
+ * Whether a Blocked card waits without a new check-in: its stated reason is the one the latest check-in already
+ * learned (the assignee's Blocked answer, or the reason the card carried when asked). A changed reason or status,
+ * or BLOCKED_RECHECK_MS since that check-in, asks again at the normal interval.
+ */
+const holdsBlocked = (task: Issue, previous: Entry | undefined, now: number) => {
+  if (task.status !== 'blocked' || !task.reason || !previous) return false;
+  if (now >= previous.createdAt + BLOCKED_RECHECK_MS) return false;
+  const answer = previous.response;
+  const known =
+    answer?.status === 'blocked' && answer.applied && !answer.withdrawn
+      ? answer.reason
+      : previous.priorStatus === 'blocked'
+        ? previous.priorReason
+        : undefined;
+  return known === task.reason;
+};
 const ended = (issue: Issue) => issue.status === 'done' || issue.status === 'wontdo';
 /** Cards a check-in is asked about; one that leaves this set (back to todo or triage, say) drops its check-in. */
 const checkedIn = (issue: Issue) => issue.status === 'doing' || issue.status === 'blocked';
@@ -489,6 +510,7 @@ export class AssignmentStatusWatch {
         continue;
       const previous = state.entries.filter((e) => e.taskId === task.id).sort((a, b) => b.createdAt - a.createdAt)[0];
       if (previous?.response && !previous.response.applied) continue;
+      if (holdsBlocked(task, previous, this.now())) continue;
       if (
         previous &&
         (!['answered', 'cancelled', 'not-delivered'].includes(previous.phase) ||
@@ -518,6 +540,7 @@ export class AssignmentStatusWatch {
         responseWindowMs: cfg.responseMinutes * 60000,
         originalEnd: task.end,
         priorStatus: task.status,
+        ...(task.status === 'blocked' && task.reason ? { priorReason: task.reason } : {}),
         phase: 'reserved',
         history: [],
         attentionPending: false,

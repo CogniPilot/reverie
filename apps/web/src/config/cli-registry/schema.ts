@@ -356,6 +356,7 @@ const capabilitiesSchema = z
     accountReplacementRefusal: z.string().min(1).max(240).optional(),
     chatDelivery: z.literal('poll').optional(),
     nativeGoal: z.literal('claude-slash-goal').optional(),
+    composerReader: z.literal('claude-framed-composer').optional(),
     external: z.boolean(),
     requiresMux: z.boolean(),
     hooks: z.enum(['none', 'always', 'supervised']),

@@ -336,11 +336,13 @@ fn nix_captures_the_git_index_and_supports_exported_sources() {
     );
 }
 
+/// The store path Nix captures for `reference`. `flake archive` copies it into the store; since Nix 2.35
+/// `flake metadata` reports the path without creating it.
 fn captured(reference: &str) -> PathBuf {
     let mut command = nix();
     command.args([
         "flake",
-        "metadata",
+        "archive",
         "--offline",
         "--no-write-lock-file",
         "--json",
