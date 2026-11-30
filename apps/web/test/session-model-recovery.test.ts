@@ -392,7 +392,11 @@ describe('a launch model and an advisor survive recovery together', () => {
         const literal = inner.slice(prefix.length, end);
         const source = literal.slice(1, -1).replaceAll("'\\''", "'");
         expect(shellescape(source)).toBe(literal); // Decode DATA only; execute no Docker/tmux program.
-        const first = source.split('\n')[0]!;
+        // The provider exit-evidence options are set before the session exists; the launch line follows them.
+        const lines = source.split('\n');
+        const launch = lines.findIndex((line) => line.startsWith('"new-session"'));
+        expect(lines.slice(0, launch).map((line) => line.split(' ')[0])).toEqual(['"set-option"', '"set-hook"']);
+        const first = lines[launch]!;
         const words = [...first.matchAll(/"((?:[^"\\]|\\[0-7]{3})*)"/g)];
         expect(words.map((word) => word[0]).join(' ')).toBe(first);
         const argv = words.map((word) =>
