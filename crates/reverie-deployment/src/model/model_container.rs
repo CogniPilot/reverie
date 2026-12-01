@@ -115,6 +115,19 @@ pub(crate) fn preview(
     }))
 }
 
+/// Whether a recorded request whose preview has no model container is valid as it was recorded.
+/// An update tool that predates the preview field copied the request of an office whose GPU was
+/// already in its model container: the request names the same device the source names and moves
+/// nothing. Such a plan stays readable, so a historical update that still holds the deployment
+/// claim can hand it to the next one.
+pub(crate) fn recorded_before_preview(source: &Value, body: &Value) -> Result<bool> {
+    if source["Config"]["Env"].is_null() {
+        return Ok(false);
+    }
+    let carried = environment(&source["Config"])?.get(GPU_ENV).cloned();
+    Ok(carried.is_some() && named_gpu(body)? == carried && !moved(source, body)?)
+}
+
 /// The model container's name for an office.
 pub(crate) fn name(office: &str) -> String {
     format!("{office}-model")
