@@ -99,7 +99,7 @@ function run(
         ],
     {
       encoding: 'utf8',
-      timeout: 11000,
+      timeout: 31000,
       maxBuffer: 512 * 1024,
       env: {
         PATH: process.env.PATH,
@@ -440,5 +440,39 @@ describe('the reason a source read is refused', () => {
     fs.chmodSync(join(f.dir, 'projects'), 0o777);
     const r = run(f);
     expect(r.stderr).toBe('Source metadata refused: custody\n');
+  });
+});
+
+describe('the size of the selected conversation', () => {
+  const MiB = 1024 * 1024;
+  function fileSha(file: string) {
+    const hash = createHash('sha256'),
+      buffer = Buffer.alloc(MiB),
+      fd = fs.openSync(file, 'r');
+    try {
+      for (let n; (n = fs.readSync(fd, buffer, 0, MiB, null)); ) hash.update(buffer.subarray(0, n));
+    } finally {
+      fs.closeSync(fd);
+    }
+    return hash.digest('hex');
+  }
+  it('hashes a long-lived seat transcript past 512 MiB in place', () => {
+    const f = fixture();
+    // A sparse file stands in for a real 544 MB transcript without using the disk.
+    fs.truncateSync(f.file, 600 * MiB);
+    const r = run(f);
+    expect(r.stderr).toBe('');
+    expect(r.status).toBe(0);
+    const context = JSON.parse(r.stdout).context;
+    expect(context.conversation.nativeId).toBe(nativeId);
+    expect(context.conversation.sha256).toBe(fileSha(f.file));
+  });
+  it('still refuses a conversation over 2 GiB by its size, before reading it', () => {
+    const f = fixture();
+    fs.truncateSync(f.file, 2 * 1024 * MiB + 1);
+    const r = run(f);
+    expect(r.status).toBe(1);
+    expect(r.stdout).toBe('');
+    expect(r.stderr).toBe('Source metadata refused: size\n');
   });
 });
