@@ -3,10 +3,26 @@ import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DockerRuntimeKey } from '../src/docker-runtime-key.js';
+import { dockerWorkerClientFollowersPath } from '../src/docker-employee-runtime.js';
+import { WorkerClientFollowers } from '../src/worker-client-followers.js';
 function fixture() {
   return fs.mkdtempSync(join(tmpdir(), 'docker-key-'));
 }
 describe('private container-owned callback key', () => {
+  it('stays current when the office records the laptop clients that follow its own', () => {
+    const dir = fixture(),
+      key = new DockerRuntimeKey(dir),
+      file = dockerWorkerClientFollowersPath(dir);
+    expect(file.startsWith(dir + '/')).toBe(false);
+    // The first ask of a laptop client writes the record; a write inside the key directory revoked the runtime.
+    const followers = WorkerClientFollowers.open(file, 'a'.repeat(64));
+    followers.follows('b'.repeat(64));
+    expect(fs.existsSync(file)).toBe(true);
+    expect(key.current()).toBe(true);
+    key.close();
+    fs.rmSync(dir, { recursive: true });
+    fs.rmSync(file, { force: true });
+  });
   it('initializes once and reopens the exact persisted key', () => {
     const dir = fixture(),
       first = new DockerRuntimeKey(dir),

@@ -38,7 +38,7 @@ import { isMultiUserMode } from './config/multiuser.js';
 /** Explicit Docker-only application composition. Config and journal are DATA;
  * only actual Engine/helper observations and current Company actions permit effects. */
 import fs from 'node:fs';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DockerResourceRevisionStore, dockerRevisedPolicy } from './docker-resource-revisions.js';
 import { DockerResourceRevisionService } from './docker-resource-revision-service.js';
 import { registerDockerResourceRevisionRoutes } from './web/routes/docker-resource-revision-routes.js';
@@ -363,7 +363,7 @@ export class DockerEmployeeRuntime {
    */
   #clientFollows(digest: string): boolean {
     this.#followers ??= WorkerClientFollowers.open(
-      join(this.#directory, 'worker-client-followers.json'),
+      dockerWorkerClientFollowersPath(this.#directory),
       this.clientManifestDigest(),
       (line) => console.log(line)
     );
@@ -1554,6 +1554,14 @@ export const DOCKER_STORED_HOME_CHECKS: Readonly<Record<'none' | DockerVerifierC
     'the recovery helper image did not answer the probe. What it can do is found out at the first read; until a ' +
     'home is confirmed no stopped laptop is rebuilt.',
 };
+/**
+ * Where the office records which laptop clients follow its own: beside the runtime key directory, never in it. The key
+ * is current only while that directory is unchanged on disk (`DockerRuntimeKey`), so a file written into it at the first
+ * client ask revoked the whole runtime and every Docker action of the office until restart.
+ */
+export function dockerWorkerClientFollowersPath(runtimeDirectory: string): string {
+  return join(dirname(runtimeDirectory), basename(runtimeDirectory) + '-worker-client-followers.json');
+}
 export function openDockerEmployeeRuntime(directory: string): DockerEmployeeRuntime | undefined {
   const mode = process.env.REVERIE_RUNTIME_BACKEND;
   if (mode === undefined) return;
