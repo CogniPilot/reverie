@@ -4,7 +4,9 @@ use super::{Failure, Result, need};
 use nix::unistd::geteuid;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-const HISTORY_LIMIT: u64 = 512 * 1024 * 1024;
+/// The selected conversation is hashed in place, never copied. A long-lived seat's transcript passes 512 MiB, so this
+/// matches the office's source reader (`DOCKER_PLAN_SOURCE_READ_PROGRAM`, 2 GiB); both hashes fit the 30 s file deadline.
+const HISTORY_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(super) struct RoleReadback {
