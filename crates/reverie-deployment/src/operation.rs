@@ -143,9 +143,12 @@ impl Plan {
                 model::validate_profile_body(&self.source, &self.body, profile)?;
             }
         }
+        let model_container =
+            model::model_container::preview(&self.source, &self.body, &self.container)?;
         require(
-            self.preview.model_container
-                == model::model_container::preview(&self.source, &self.body, &self.container)?,
+            self.preview.model_container == model_container
+                || (self.preview.model_container.is_none()
+                    && model::model_container::recorded_before_preview(&self.source, &self.body)?),
             "DEPLOYMENT_OPERATION_MODEL_CONTAINER_INVALID",
         )?;
         require(

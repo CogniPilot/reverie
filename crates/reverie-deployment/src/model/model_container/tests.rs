@@ -201,3 +201,25 @@ fn only_the_office_model_container_is_its_own() {
     foreign["Config"]["Labels"]["org.reverie.purpose"] = json!("boxed-nix-prepare-v1");
     assert!(!made_by(&foreign, "reverie"));
 }
+
+#[test]
+fn a_plan_from_before_the_preview_field_that_carried_the_model_container_gpu_stays_valid() {
+    // An office whose GPU was already in its model container, as an earlier update left it.
+    let mut source = office(Value::Null);
+    source["Config"]["Env"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!(format!("{GPU_ENV}={GPU}")));
+    let carried = json!({"Env":[format!("{GPU_ENV}={GPU}")],"HostConfig":{"DeviceRequests":null}});
+    assert!(recorded_before_preview(&source, &carried).unwrap());
+    // Naming another device is not a carried-over request.
+    let other = json!({"Env":[format!("{GPU_ENV}=nvidia.com/gpu=GPU-00000000-0000-0000-0000-000000000000")],
+        "HostConfig":{"DeviceRequests":null}});
+    assert!(!recorded_before_preview(&source, &other).unwrap());
+    // A request that moves the office's own GPU always needs its preview.
+    let office_gpu = office(request(GPU));
+    assert!(!recorded_before_preview(&office_gpu, &body(&office_gpu)).unwrap());
+    // An office with no model container GPU has nothing to carry.
+    let plain = office(Value::Null);
+    assert!(!recorded_before_preview(&plain, &carried).unwrap());
+}
