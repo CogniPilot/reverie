@@ -1337,6 +1337,104 @@ describe('actor authority across an actual account-selection await', () => {
   });
 });
 
+/** The read-only holder of a stopped source over a fixed synthetic Engine port. */
+function syntheticSourceHolder(
+  f: Awaited<ReturnType<typeof fixture>>,
+  home: { source: string; user: string; dev: string; ino: string }
+): void {
+  // Earn the actual closed SourceHolder cursor over a fixed synthetic Engine
+  // port. Frozen native guards stay intact, including configuration and birth.
+  let helper: (Record<string, unknown> & { State: Record<string, unknown> }) | undefined;
+  const helperId = '9'.repeat(64),
+    baseRun = f.run.getMockImplementation()!;
+  f.nativeCreate.mockImplementation(async (_name, config, current) => {
+    current();
+    const { Image, HostConfig, ...rest } = structuredClone(config);
+    const host = HostConfig as {
+      Mounts: Array<{ Type: string; Source: string; Target: string; ReadOnly?: boolean }>;
+    };
+    helper = {
+      Id: helperId,
+      Image,
+      Config: { ...rest, Volumes: null },
+      HostConfig: { ...host, RestartPolicy: { Name: 'no', MaximumRetryCount: 0 } },
+      Mounts: host.Mounts.map((m) => ({
+        Type: m.Type,
+        Source: m.Source,
+        Destination: m.Target,
+        RW: !m.ReadOnly,
+      })),
+      State: {
+        Running: false,
+        Status: 'created',
+        Pid: 0,
+        Paused: false,
+        Restarting: false,
+        Dead: false,
+        ExitCode: 0,
+      },
+    };
+    return helperId;
+  });
+  f.run.mockImplementation(async (args, input) => {
+    if (args[0] === 'image') {
+      const images = JSON.parse(await baseRun(args, input));
+      images[0].Config.Env = ['PATH=/bin'];
+      images[0].Config.Volumes = null;
+      return JSON.stringify(images);
+    }
+    if (args[0] === 'container' && args[1] === 'ls') return helper ? helperId : '';
+    if (args[0] === 'container' && args.includes(helperId) && helper) {
+      if (args[1] === 'inspect') return JSON.stringify([helper]);
+      if (args[1] === 'start' || args[1] === 'stop') {
+        helper.State = {
+          Running: args[1] === 'start',
+          Status: args[1] === 'start' ? 'running' : 'exited',
+          Pid: args[1] === 'start' ? 500 : 0,
+          Paused: false,
+          Restarting: false,
+          Dead: false,
+          ExitCode: args[1] === 'start' ? 0 : 143,
+        };
+        return helperId;
+      }
+    }
+    if (args.includes(helperId) && args.includes(DOCKER_PLAN_INIT_PROGRAM))
+      return JSON.stringify({ startTicks: '5000' });
+    if (args.includes(DOCKER_PLAN_SOURCE_READ_PROGRAM))
+        return JSON.stringify({
+        version: 1,
+        purpose: 'reverie-plan-source-home-v1',
+        homeDev: home.dev,
+        homeIno: home.ino,
+        uid: 1000,
+        gid: 100,
+      });
+    return baseRun(args, input);
+  });
+}
+
+describe('a forced move whose old conversation cannot be carried over', () => {
+  it('starts fresh on the new plan instead of being held', async () => {
+    const f = await fixture(false),
+      home = { source: f.seed.source.record.destination!.home.source, user: '1000:100', dev: '11', ino: '12' };
+    expect(f.seed.forceBusy).toBe(true);
+    vi.spyOn(f.engine, 'planReplacementHome').mockImplementation(async (_r, current) => {
+      current();
+      return home;
+    });
+    vi.spyOn(f.engine, 'planReplacementNetworkIds').mockResolvedValue(['e'.repeat(64)]);
+    const warned = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    syntheticSourceHolder(f, home);
+    await f.actor.stopSource(f.record, f.journal);
+    // The synthetic Engine makes no history readable and starts no laptop: the move gets past the read, then ends.
+    const ended = await f.actor.start(f.record, f.journal).catch((error: Error) => error.message);
+    expect(warned).toHaveBeenCalledWith(expect.stringMatching(/could not be carried over \(DOCKER_PLAN_HISTORY_NARROW_/));
+    expect(f.journal.read().material?.context, String(ended)).toEqual({ source: { kind: 'none' }, roles: [], conversation: null });
+    expect(f.journal.read().work?.planReplacement.moveId).toBe(f.record.id);
+  });
+});
+
 describe('issued cursors remain data after actor reconstruction', () => {
   it('never dispatches an issued paid operation again when its canonical Company target is absent', async () => {
     const f = await fixture(false),
@@ -2154,76 +2252,7 @@ describe('fresh owner original-recovery composition', () => {
       current();
       return home;
     });
-    // Earn the actual closed SourceHolder cursor over a fixed synthetic Engine
-    // port. Frozen native guards stay intact, including configuration and birth.
-    let helper: (Record<string, unknown> & { State: Record<string, unknown> }) | undefined;
-    const helperId = '9'.repeat(64),
-      baseRun = f.run.getMockImplementation()!;
-    f.nativeCreate.mockImplementation(async (_name, config, current) => {
-      current();
-      const { Image, HostConfig, ...rest } = structuredClone(config);
-      const host = HostConfig as {
-        Mounts: Array<{ Type: string; Source: string; Target: string; ReadOnly?: boolean }>;
-      };
-      helper = {
-        Id: helperId,
-        Image,
-        Config: { ...rest, Volumes: null },
-        HostConfig: { ...host, RestartPolicy: { Name: 'no', MaximumRetryCount: 0 } },
-        Mounts: host.Mounts.map((m) => ({
-          Type: m.Type,
-          Source: m.Source,
-          Destination: m.Target,
-          RW: !m.ReadOnly,
-        })),
-        State: {
-          Running: false,
-          Status: 'created',
-          Pid: 0,
-          Paused: false,
-          Restarting: false,
-          Dead: false,
-          ExitCode: 0,
-        },
-      };
-      return helperId;
-    });
-    f.run.mockImplementation(async (args, input) => {
-      if (args[0] === 'image') {
-        const images = JSON.parse(await baseRun(args, input));
-        images[0].Config.Env = ['PATH=/bin'];
-        images[0].Config.Volumes = null;
-        return JSON.stringify(images);
-      }
-      if (args[0] === 'container' && args[1] === 'ls') return helper ? helperId : '';
-      if (args[0] === 'container' && args.includes(helperId) && helper) {
-        if (args[1] === 'inspect') return JSON.stringify([helper]);
-        if (args[1] === 'start' || args[1] === 'stop') {
-          helper.State = {
-            Running: args[1] === 'start',
-            Status: args[1] === 'start' ? 'running' : 'exited',
-            Pid: args[1] === 'start' ? 500 : 0,
-            Paused: false,
-            Restarting: false,
-            Dead: false,
-            ExitCode: args[1] === 'start' ? 0 : 143,
-          };
-          return helperId;
-        }
-      }
-      if (args.includes(helperId) && args.includes(DOCKER_PLAN_INIT_PROGRAM))
-        return JSON.stringify({ startTicks: '5000' });
-      if (args.includes(DOCKER_PLAN_SOURCE_READ_PROGRAM))
-        return JSON.stringify({
-          version: 1,
-          purpose: 'reverie-plan-source-home-v1',
-          homeDev: home.dev,
-          homeIno: home.ino,
-          uid: 1000,
-          gid: 100,
-        });
-      return baseRun(args, input);
-    });
+    syntheticSourceHolder(f, home);
     await f.actor.stopSource(f.record, f.journal);
     const holderCommand = new PackagedDockerEngineCommand();
     const holder = new DockerPlanSourceHolder(

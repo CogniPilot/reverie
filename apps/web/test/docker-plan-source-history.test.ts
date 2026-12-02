@@ -10,6 +10,7 @@ import {
   DOCKER_PLAN_HISTORY_NARROW_PROGRAM,
   dockerPlanHistoryNarrowConfiguration,
   dockerPlanHistoryNarrowName,
+  dockerPlanSourceConfigPath,
   dockerPlanSourceConfigRelative,
   narrowDockerPlanSourceHistory,
   readDockerPlanHistoryNarrowResult,
@@ -34,6 +35,13 @@ describe('the provider folder of a stopped laptop', () => {
     expect(
       dockerPlanSourceConfigRelative('/instances/default/console/accounts/anthropic-a', mounts, HOME_SOURCE)
     ).toEqual(['.reverie', 'seat-auth', 'anthropic-a']);
+  });
+  it('is the seat of the account when only the agent, not the laptop, was told of it', () => {
+    const seat = '/instances/default/console/accounts/anthropic-a',
+      mounts = [bind(HOME_SOURCE, '/home/agent'), bind(HOME_SOURCE + '/.reverie/seat-auth/anthropic-a', seat)];
+    expect(dockerPlanSourceConfigPath('anthropic', undefined, mounts, 'anthropic-a')).toBe(seat);
+    expect(dockerPlanSourceConfigPath('anthropic', '/home/agent/x', mounts, 'anthropic-a')).toBe('/home/agent/x');
+    expect(dockerPlanSourceConfigPath('anthropic', undefined, mounts, 'anthropic-b')).toBe('/home/agent/.claude');
   });
   it('is the generation folder an earlier move left in the home', () => {
     const path = '/home/agent/.reverie/plan-moves/op/generation-abc/claude';
@@ -195,6 +203,39 @@ describe('making a stopped source history readable', () => {
     const again = narrow(h, seat);
     expect(again.status).toBe(0);
     expect(JSON.parse(again.stdout).narrowed).toBe(0);
+  });
+  it('reads a laptop rebuilt after an earlier plan move, whose history is that move\'s link to a seat', () => {
+    const h = home(seat),
+      moved = ['.reverie', 'plan-moves', 'op', 'generation-a', 'claude'],
+      config = join(h.dir, ...moved);
+    fs.mkdirSync(config, { recursive: true, mode: 0o700 });
+    fs.symlinkSync('/home/agent/' + seat.join('/') + '/projects', join(config, 'projects'));
+    const r = narrow(h, moved);
+    expect(r.status, r.stdout).toBe(0);
+    expect(JSON.parse(r.stdout).narrowed).toBe(4);
+    const after = read(h, moved);
+    expect(after.status, after.stderr).toBe(0);
+    // The source is the folder that holds the history, so the next move links to it directly.
+    expect(JSON.parse(after.stdout).context).toMatchObject({
+      source: { kind: 'home', relative: seat, ino: String(fs.statSync(h.config, { bigint: true }).ino) },
+      conversation: { nativeId, relative: ['projects', '-reverie-workspace-cases-expert', nativeId + '.jsonl'] },
+    });
+  });
+  it.each([
+    ['/instances/default/projects', 'history-link'],
+    ['/home/agent/../outside/projects', 'history-link'],
+    ['/home/agent/projects', 'history-link'],
+    ['/home/agent/.reverie/seat-auth/anthropic-a/sessions', 'history-link'],
+    ['../../../../seat-auth/anthropic-a/projects', 'history-link'],
+  ])('refuses a history link to %s', (target, reason) => {
+    const h = home(seat),
+      moved = ['.reverie', 'plan-moves', 'op', 'claude'],
+      config = join(h.dir, ...moved);
+    fs.mkdirSync(config, { recursive: true, mode: 0o700 });
+    fs.symlinkSync(target, join(config, 'projects'));
+    expect(narrow(h, moved).stdout).toBe('REFUSED ' + reason + '\n');
+    expect(read(h, moved).stderr).toMatch(/^Source metadata refused: (history-link|path)\n$/);
+    expect(mode(join(h.config, 'projects'))).toBe(0o777);
   });
   it('never follows a link out of the history', () => {
     const h = home(seat),
