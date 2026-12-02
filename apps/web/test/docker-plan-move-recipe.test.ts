@@ -184,6 +184,29 @@ describe('immutable Docker target recipe DATA', () => {
     ).toThrow();
   });
 });
+describe('the access an employee keeps on Codex', () => {
+  const codex: PlanAccount = { ...account, provider: 'openai', profile: { ...account.profile, provider: 'openai' } };
+  const render = (claudeMode: 'normal' | 'dangerously-skip-permissions', saved = source) =>
+    dockerPlanMoveTargetRecipe(
+      saved,
+      codex,
+      { ...input, targetMode: 'codex' },
+      { sessionId: targetId, owner: undefined, at: 2 },
+      { claudeMode },
+      { kind: 'resolved', nativeId: saved.mode === 'codex' ? native : null }
+    );
+  it('is full only where their permissions were already bypassed', () => {
+    expect(render('dangerously-skip-permissions').saved.codexConfig?.dangerouslyBypassApprovals).toBe(true);
+    expect(render('dangerously-skip-permissions').recipe.configs.codexConfig).toMatchObject({
+      dangerouslyBypassApprovals: true,
+    });
+    expect(render('normal').saved.codexConfig?.dangerouslyBypassApprovals).toBeUndefined();
+  });
+  it('never replaces an explicit choice', () => {
+    const asked = { ...source, mode: 'codex' as const, codexConfig: { dangerouslyBypassApprovals: false } };
+    expect(render('dangerously-skip-permissions', asked).saved.codexConfig?.dangerouslyBypassApprovals).toBe(false);
+  });
+});
 describe('managed generation permission persistence', () => {
   it.each(['normal', 'allowedTools'] as const)(
     'persists explicit %s policy only on v3 target and preserves public/legacy serialization',
