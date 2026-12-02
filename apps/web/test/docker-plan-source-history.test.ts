@@ -10,6 +10,7 @@ import {
   DOCKER_PLAN_HISTORY_NARROW_PROGRAM,
   dockerPlanHistoryNarrowConfiguration,
   dockerPlanHistoryNarrowName,
+  dockerPlanSourceConfigPath,
   dockerPlanSourceConfigRelative,
   narrowDockerPlanSourceHistory,
   readDockerPlanHistoryNarrowResult,
@@ -34,6 +35,13 @@ describe('the provider folder of a stopped laptop', () => {
     expect(
       dockerPlanSourceConfigRelative('/instances/default/console/accounts/anthropic-a', mounts, HOME_SOURCE)
     ).toEqual(['.reverie', 'seat-auth', 'anthropic-a']);
+  });
+  it('is the seat of the account when only the agent, not the laptop, was told of it', () => {
+    const seat = '/instances/default/console/accounts/anthropic-a',
+      mounts = [bind(HOME_SOURCE, '/home/agent'), bind(HOME_SOURCE + '/.reverie/seat-auth/anthropic-a', seat)];
+    expect(dockerPlanSourceConfigPath('anthropic', undefined, mounts, 'anthropic-a')).toBe(seat);
+    expect(dockerPlanSourceConfigPath('anthropic', '/home/agent/x', mounts, 'anthropic-a')).toBe('/home/agent/x');
+    expect(dockerPlanSourceConfigPath('anthropic', undefined, mounts, 'anthropic-b')).toBe('/home/agent/.claude');
   });
   it('is the generation folder an earlier move left in the home', () => {
     const path = '/home/agent/.reverie/plan-moves/op/generation-abc/claude';

@@ -18,6 +18,7 @@ import { DockerPlanMoveWork } from './docker-plan-move-work.js';
 import { DockerPlanSourceHolder, type DockerPlanSourceCandidate } from './docker-plan-source-holder.js';
 import {
   dockerPlanHistoryNarrowName,
+  dockerPlanSourceConfigPath,
   dockerPlanSourceConfigRelative,
   narrowDockerPlanSourceHistory,
 } from './docker-plan-source-history.js';
@@ -946,7 +947,12 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     const raw = z.array(DockerEmployeeInspect).length(1).parse(JSON.parse(text))[0]!,
       entries = raw.Config.Env.filter((e) => e.startsWith(key + '='));
     if (entries.length > 1) throw new PlanMoveError('The source account projection is ambiguous', 409);
-    const path = entries[0]?.slice(key.length + 1) ?? '/home/agent/' + (provider === 'anthropic' ? '.claude' : '.codex');
+    const path = dockerPlanSourceConfigPath(
+      provider,
+      entries[0]?.slice(key.length + 1),
+      raw.Mounts,
+      record.fromAccount
+    );
     return dockerPlanSourceConfigRelative(path, raw.Mounts, seed.source.record.destination!.home.source);
   }
   /** Makes the stopped source's history readable under the read's custody (`DOCKER_PLAN_HISTORY_NARROW_PROGRAM`).
@@ -991,8 +997,12 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
       key = account.provider === 'anthropic' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME',
       entries = raw.Config.Env.filter((e) => e.startsWith(key + '='));
     if (entries.length > 1) throw new PlanMoveError('The source account projection is ambiguous', 409);
-    const path =
-      entries[0]?.slice(key.length + 1) ?? '/home/agent/' + (account.provider === 'anthropic' ? '.claude' : '.codex');
+    const path = dockerPlanSourceConfigPath(
+      account.provider,
+      entries[0]?.slice(key.length + 1),
+      raw.Mounts,
+      account.id
+    );
     const external =
       raw.Mounts.some(
         (m) =>

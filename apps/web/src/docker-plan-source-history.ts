@@ -56,6 +56,22 @@ export function dockerPlanSourceConfigRelative(
   return parts;
 }
 
+/**
+ * The provider folder a laptop's agent uses, as a path in the laptop. The laptop's own environment names it, unless
+ * the agent was started with a sign-in seat: that folder is named only when the agent starts, and the laptop shows it
+ * as the mount of the account. Otherwise it is the provider's default folder.
+ */
+export function dockerPlanSourceConfigPath(
+  provider: 'anthropic' | 'openai',
+  env: string | undefined,
+  mounts: readonly Readonly<{ Type: string; Destination: string }>[],
+  accountId: string
+): string {
+  if (env !== undefined) return env;
+  const seats = mounts.filter((m) => m.Type === 'bind' && m.Destination.endsWith('/accounts/' + accountId));
+  return seats.length === 1 ? seats[0]!.Destination : HOME + (provider === 'anthropic' ? '/.claude' : '/.codex');
+}
+
 /** Removes the group and other write bits from every directory of the history below one provider folder of the
  * home, as the laptop user, through held handles. Nothing else is changed: no file, no owner, no link target, no
  * folder on the way to the history and not the home. The source read and the plan installer refuse a history
