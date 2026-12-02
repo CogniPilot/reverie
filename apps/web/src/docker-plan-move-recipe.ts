@@ -26,13 +26,14 @@ export function dockerPlanMoveTargetRecipe(
     throw new PlanMoveError('The selected target renderer changed', 409);
   let nativeId: string | undefined;
   if (context.kind === 'resolved') {
-    if (same && !context.nativeId) throw new PlanMoveError('The closed source conversation is unconfirmed', 409);
+    // A forced move may start fresh when the old conversation cannot be carried over.
+    if (same && !context.nativeId && !input.forceBusy) throw new PlanMoveError('The closed source conversation is unconfirmed', 409);
     if (!same && context.nativeId !== null)
       throw new PlanMoveError('A different provider cannot inherit a native identifier', 409);
     nativeId = context.nativeId ?? undefined;
   } else if (same) {
     nativeId = nativeThreadProfile(source.mode)?.read(source);
-    if (context.sourceState === 'stopped' && !nativeId)
+    if (context.sourceState === 'stopped' && !nativeId && !input.forceBusy)
       throw new PlanMoveError('The stopped source native conversation is unconfirmed', 409);
   }
   const profile = payload.subscriptionProfileId

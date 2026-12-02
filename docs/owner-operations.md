@@ -1698,6 +1698,9 @@ office finds the provider folder from the laptop's own `CLAUDE_CONFIG_DIR` (or
   That covers `~/.claude`, the generation folder an earlier move left, and a
   sign-in seat (`~/.reverie/seat-auth/<plan>`, which the laptop sees under
   `/instances/default/console/accounts/<plan>`).
+- Where that folder's history is the link an earlier plan move installed (a
+  laptop rebuilt after a move), the folder the link names is read instead. The
+  link is followed once, and only into the same home.
 - Only a folder outside the home is read as an office account folder.
 
 The read refuses a history directory that other users may write. A laptop
@@ -1713,9 +1716,17 @@ a provider folder or a folder on the way to it that others may write.
 
 Every refusal of the holder and of its read names the check that failed: the
 move's error is a code such as `DOCKER_PLAN_SOURCE_READ_CUSTODY` (a history
-directory others may write), `DOCKER_PLAN_SOURCE_READ_ROOT_IDENTITY` (the folder
+directory others may write), `DOCKER_PLAN_SOURCE_READ_HISTORY_LINK` (the history
+is a link that does not name a history in this home),
+`DOCKER_PLAN_SOURCE_READ_ROOT_IDENTITY` (the folder
 is not the one selected) or `DOCKER_PLAN_SOURCE_READ_FS_ENOENT` (the folder is
 missing), and a refusal of the narrowing helper is `DOCKER_PLAN_HISTORY_NARROW_<reason>`.
+
+A forced move is not held because the old conversation cannot be found or read.
+It goes through and the agent starts a fresh conversation on the new plan, with
+the move's handoff, the same home, workspace and memory. The old history stays
+where it is. The office log names the check that failed. A move that was not
+forced is held, and so is any move whose stopped source or home is not proven.
 
 ### Provider start-up screens
 

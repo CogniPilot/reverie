@@ -196,6 +196,39 @@ describe('making a stopped source history readable', () => {
     expect(again.status).toBe(0);
     expect(JSON.parse(again.stdout).narrowed).toBe(0);
   });
+  it('reads a laptop rebuilt after an earlier plan move, whose history is that move\'s link to a seat', () => {
+    const h = home(seat),
+      moved = ['.reverie', 'plan-moves', 'op', 'generation-a', 'claude'],
+      config = join(h.dir, ...moved);
+    fs.mkdirSync(config, { recursive: true, mode: 0o700 });
+    fs.symlinkSync('/home/agent/' + seat.join('/') + '/projects', join(config, 'projects'));
+    const r = narrow(h, moved);
+    expect(r.status, r.stdout).toBe(0);
+    expect(JSON.parse(r.stdout).narrowed).toBe(4);
+    const after = read(h, moved);
+    expect(after.status, after.stderr).toBe(0);
+    // The source is the folder that holds the history, so the next move links to it directly.
+    expect(JSON.parse(after.stdout).context).toMatchObject({
+      source: { kind: 'home', relative: seat, ino: String(fs.statSync(h.config, { bigint: true }).ino) },
+      conversation: { nativeId, relative: ['projects', '-reverie-workspace-cases-expert', nativeId + '.jsonl'] },
+    });
+  });
+  it.each([
+    ['/instances/default/projects', 'history-link'],
+    ['/home/agent/../outside/projects', 'history-link'],
+    ['/home/agent/projects', 'history-link'],
+    ['/home/agent/.reverie/seat-auth/anthropic-a/sessions', 'history-link'],
+    ['../../../../seat-auth/anthropic-a/projects', 'history-link'],
+  ])('refuses a history link to %s', (target, reason) => {
+    const h = home(seat),
+      moved = ['.reverie', 'plan-moves', 'op', 'claude'],
+      config = join(h.dir, ...moved);
+    fs.mkdirSync(config, { recursive: true, mode: 0o700 });
+    fs.symlinkSync(target, join(config, 'projects'));
+    expect(narrow(h, moved).stdout).toBe('REFUSED ' + reason + '\n');
+    expect(read(h, moved).stderr).toMatch(/^Source metadata refused: (history-link|path)\n$/);
+    expect(mode(join(h.config, 'projects'))).toBe(0o777);
+  });
   it('never follows a link out of the history', () => {
     const h = home(seat),
       outside = join(h.root, 'outside');

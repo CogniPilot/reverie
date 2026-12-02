@@ -115,15 +115,27 @@ try {
   process.umask(0o077);
   const home = held(HOME, 'home');
   if ((home.stat.mode & 0o777n) !== 0o700n) refuse('home-mode');
-  let at = home;
-  for (const name of relative) {
-    at = held('/proc/self/fd/' + at.fd + '/' + name, 'config');
-    if ((at.stat.mode & 0o022n) !== 0n) refuse('config-mode');
-  }
-  const path = '/proc/self/fd/' + at.fd + '/' + argv[1];
-  let seen = null;
-  try { seen = fs.lstatSync(path, { bigint: true }); } catch (error) {
-    if (!error || error.code !== 'ENOENT') refuse('history-unreadable');
+  const enter = (names) => {
+    let at = home;
+    for (const name of names) {
+      at = held('/proc/self/fd/' + at.fd + '/' + name, 'config');
+      if ((at.stat.mode & 0o022n) !== 0n) refuse('config-mode');
+    }
+    const path = '/proc/self/fd/' + at.fd + '/' + argv[1];
+    let seen = null;
+    try { seen = fs.lstatSync(path, { bigint: true }); } catch (error) {
+      if (!error || error.code !== 'ENOENT') refuse('history-unreadable');
+    }
+    return { path, seen };
+  };
+  let { path, seen } = enter(relative);
+  // The history link an earlier plan move installed, followed once and only into this home (as the read does).
+  if (seen && seen.isSymbolicLink()) {
+    const target = fs.readlinkSync(path), parts = target.split('/');
+    if (!target.startsWith('/home/agent/') || parts.length < 5 || parts.pop() !== argv[1]) refuse('history-link');
+    const names = parts.slice(3);
+    if (names.length > 32 || !names.every(component)) refuse('history-link');
+    ({ path, seen } = enter(names));
   }
   if (seen && seen.isDirectory()) {
     const history = held(path, 'history');
