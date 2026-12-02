@@ -5,8 +5,11 @@ mod diagnostics;
 use std::{
     ffi::{OsStr, OsString},
     fs::{self, File},
-    io::{Read, Seek, SeekFrom},
-    os::{fd::OwnedFd, unix::fs::MetadataExt},
+    io::{Read, Seek, SeekFrom, Write},
+    os::{
+        fd::OwnedFd,
+        unix::{ffi::OsStrExt, fs::MetadataExt},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{Arc, Mutex},
@@ -108,6 +111,58 @@ impl Tools {
             Some(maximum),
         )
         .map_err(|error| SnapshotError::caused("SNAPSHOT_TAR_CREATE", error))
+    }
+    /// Archive exactly the listed entries, without what is below a listed
+    /// directory. While the console runs (`live`) tar may report entries that
+    /// changed or went away; the caller verifies the extracted copy instead.
+    pub(super) fn create_listed(
+        &self,
+        source: &Arc<Directory>,
+        destination: &Arc<Directory>,
+        archive: &File,
+        listed: &[&Path],
+        end: Instant,
+        live: bool,
+    ) -> Result<()> {
+        let mut list = destination.temporary()?;
+        let result = (|| {
+            for path in listed {
+                list.write_all(path.as_os_str().as_bytes())?;
+                list.write_all(&[0])?;
+            }
+            list.seek(SeekFrom::Start(0))?;
+            let arguments = strings(&[
+                "--create",
+                "--format=pax",
+                "--sparse",
+                "--numeric-owner",
+                "--acls",
+                "--xattrs",
+                "--xattrs-include=*",
+                "--no-recursion",
+                "--null",
+                "--verbatim-files-from",
+                "--files-from=-",
+                "--file=-",
+            ]);
+            let mut command = self.tar.command(source, &arguments)?;
+            command
+                .stdin(list.try_clone()?)
+                .stdout(archive.try_clone()?);
+            run(
+                command,
+                vec![source.clone(), destination.clone()],
+                vec![archive.try_clone()?],
+                end,
+                None,
+            )
+        })();
+        let result = match result {
+            Err(error) if live && tool_exited(&error) => Ok(()),
+            result => result,
+        };
+        super::combine(result, crate::native::close(list).map_err(Into::into))
+            .map_err(|error| SnapshotError::caused("SNAPSHOT_TAR_CREATE", error))
     }
     pub(super) fn compare(
         &self,
@@ -404,6 +459,12 @@ fn complete(
         let _ = reverie_diagnostics::stderr(&message);
     }
     result
+}
+/// tar's own report of a warning (1) or of entries it could not read (2).
+fn tool_exited(error: &SnapshotError) -> bool {
+    std::error::Error::source(error)
+        .and_then(|cause| cause.downcast_ref::<ToolExit>())
+        .is_some_and(|exit| matches!(exit.0, 1 | 2))
 }
 #[derive(Debug)]
 struct ToolExit(u8);
