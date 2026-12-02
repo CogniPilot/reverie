@@ -149,6 +149,22 @@ async function fixture(forceBusy = false) {
   };
 }
 describe('native plan coordinator with recording actor and actual protected journal', () => {
+  it('continues a move that only lost a read, without an owner, and never repeats what was done', async () => {
+    const f = await fixture(true);
+    vi.mocked(f.actor.prepare).mockRejectedValueOnce(new Error('DOCKER_PLAN_SOURCE_UNCONFIRMED'));
+    await f.moves.begin(f.input, f.owner);
+    expect(await f.settled()).toMatchObject({ phase: 'completed' });
+    expect(f.actor.prepare).toHaveBeenCalledTimes(2);
+    expect(f.actor.stopSource).toHaveBeenCalledTimes(1);
+    expect(f.actor.start).toHaveBeenCalledTimes(1);
+  });
+  it('holds a move that stopped with anything else at once', async () => {
+    const f = await fixture(true);
+    vi.mocked(f.actor.prepare).mockRejectedValueOnce(new Error('The selected account changed'));
+    await f.moves.begin(f.input, f.owner);
+    expect(await f.settled()).toMatchObject({ phase: 'recovery-required', error: 'The selected account changed' });
+    expect(f.actor.prepare).toHaveBeenCalledTimes(1);
+  });
   it('retires the source view only after checked completion, and retries failed cleanup without rewriting or replaying the move', async () => {
     const f = await fixture();
     let fail = true;

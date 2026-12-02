@@ -67,6 +67,9 @@ function subject(row: DockerEmployeeContinuationRecord) {
     desiredRunning: true,
   };
 }
+/** How long a native observation of a plan move's source may be acted on. Its own reads run one after another; on a
+ * busy machine they alone took more than the five seconds this once was, and every move was refused. */
+export const DOCKER_PLAN_PROOF_MS = 20_000;
 export class DockerPlanSourceProof {
   readonly #rowDigest: string;
   readonly #binding: DockerEmployeeBinding;
@@ -95,7 +98,7 @@ export class DockerPlanSourceProof {
     try {
       this.#current();
       const age = performance.now() - this.#at;
-      if (age > 5000) {
+      if (age > DOCKER_PLAN_PROOF_MS) {
         // Static, bounded provenance only: never log row/binding, command,
         // environment, credentials or an arbitrary caught error. Revocation
         // below makes this a once-per-proof diagnostic, not a retry signal.
@@ -279,7 +282,7 @@ export class DockerPlanSourceReader {
     check();
     // Qualification may include preliminary native checks. All returned source
     // facts are freshly sampled below, with the existing first/last bookends;
-    // their five-second lifetime begins before that first dynamic sample.
+    // their lifetime (`DOCKER_PLAN_PROOF_MS`) begins before that first dynamic sample.
     const at = performance.now();
     const first = await this.#inspect(row, binding, check);
     if (!first.State.Running) {

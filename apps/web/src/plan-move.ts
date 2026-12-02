@@ -373,6 +373,20 @@ export function planMoveComposerWaitContinues(error: PlanMoveComposerNotReady, e
   return error.waitingAt?.answering === true && elapsedMs < PLAN_MOVE_COMPOSER_WAIT_MS + PLAN_MOVE_FIRST_RUN_GRACE_MS;
 }
 
+/** How often, and after how long, a move that only lost a read is continued before it is held. */
+export const PLAN_MOVE_READ_RETRIES = 6;
+export const PLAN_MOVE_READ_RETRY_MS = 3_000;
+/** The move stopped at a read that timed out, came back empty or fell into a moment of change. */
+export function planMoveLostRead(error: string | undefined): boolean {
+  const text = error ?? '';
+  return (
+    /^(?:DOCKER_PLAN_SOURCE_UNCONFIRMED|DOCKER_RESOURCE_PROBE_DEADLINE|DOCKER_RESOURCE_OBSERVATION_CHANGED|Unexpected end of JSON input)$/.test(
+      text
+    ) ||
+    // Another laptop of the office went away while its first process was read.
+    /^Command failed: \/bin\/docker [^\n]* exec [a-f0-9]{64} \/bin\/cat \/proc\/1\/stat\s*$/.test(text)
+  );
+}
 export class PlanMoves {
   readonly #recoveryOwner = true;
   private records = new Map<string, PlanMoveRecord>();
@@ -1749,11 +1763,7 @@ export class PlanMoves {
     const watch = this.watchStep(record, abort, executor);
     try {
       if (!this.port.dockerJournal) throw new PlanMoveError('The private Docker journal is unavailable', 503);
-      const retirement = await runDockerPlanMove(
-        record,
-        executor,
-        this.port.dockerJournal,
-        {
+      const flight = {
           signal: abort.signal,
           released: () => watch.released(),
           current: () => {
@@ -1765,9 +1775,25 @@ export class PlanMoves {
               throw new PlanMoveError('The original Docker move flight changed');
             watch.progress();
           },
-        },
-        mode
-      );
+        };
+      let retirement = await runDockerPlanMove(record, executor, this.port.dockerJournal, flight, mode);
+      // A read that a busy machine lost says nothing about the move. It is continued here, as the owner's or the
+      // supervisor's continue would do it, instead of being held for one of them.
+      for (let attempt = 1; attempt <= PLAN_MOVE_READ_RETRIES; attempt++) {
+        if (watch.released() || record.phase !== 'recovery-required' || !planMoveLostRead(record.error)) break;
+        await delay(PLAN_MOVE_READ_RETRY_MS * attempt, undefined, { signal: abort.signal, ref: false });
+        watch.progress();
+        const disk = await this.port.dockerJournal.record(record.id);
+        if (!disk.dockerReplacement || disk.phase !== 'recovery-required') break;
+        Object.assign(record, structuredClone(disk));
+        retirement = await runDockerPlanMove(
+          record,
+          executor,
+          this.port.dockerJournal,
+          flight,
+          disk.dockerReplacement.paidDispatch ? 'adopt' : 'continue'
+        );
+      }
       if (retirement && !watch.released()) this.sourceRetirements.set(record.id, retirement);
     } catch (error) {
       // A step the move was taken from has no say about the record any more.

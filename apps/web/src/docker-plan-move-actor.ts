@@ -66,7 +66,7 @@ import {
   requireDockerPlanMoveRequesterCurrent,
 } from './docker-plan-move-requester.js';
 import { requireDockerPlanDecisionScope } from './docker-plan-request-decision.js';
-import { DockerPlanSourceReader } from './docker-plan-source.js';
+import { DOCKER_PLAN_PROOF_MS, DockerPlanSourceReader } from './docker-plan-source.js';
 import { DockerPlanAccountSnapshot } from './docker-plan-account.js';
 import { dockerProviderRuntimeRecipeDigest } from './docker-employee-source-correlation.js';
 import type { DockerEmployeeEngine } from './docker-employee-engine.js';
@@ -1802,7 +1802,7 @@ class NativeContinuation {
       state.paidDispatch ||
       actor !== this.#actor ||
       age < 0 ||
-      age > 5000 ||
+      age > DOCKER_PLAN_PROOF_MS ||
       dockerContinuationDigest(state) !== this.#digest
     )
       throw new PlanMoveError('The original pre-paid inspection changed', 409);

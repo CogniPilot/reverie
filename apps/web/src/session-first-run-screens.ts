@@ -116,6 +116,8 @@ export type ProviderScreenAnswer =
   | {
       /** A menu: Enter once `❯` is on an `accept` option, an arrow while it is on a `decline` one. */
       readonly kind: 'choose';
+      /** The glyph that marks the selected option, when it is not `SELECTION_MARK`. */
+      readonly mark?: string;
       readonly accept: readonly string[];
       readonly decline: readonly string[];
     }
@@ -189,6 +191,13 @@ export const PROVIDER_SCREENS: readonly ProviderScreenPattern[] = [
     answer: { kind: 'continue', anchor: 'pressentertocontinue' },
   },
   WORKSPACE_TRUST_SCREEN,
+  {
+    // Codex 0.172. The office already launches Codex with the folder trusted; this is the same answer on its screen.
+    id: 'codex-workspace-trust',
+    label: "Codex's folder trust question",
+    markers: [['trustthisfolder?'], ['backtoagentcommandcenter']],
+    answer: { kind: 'choose', mark: '›', accept: ['trustandcontinue'], decline: ['backtoagentcommandcenter'] },
+  },
   {
     id: 'claude-bypass-permissions',
     label: "Claude's Bypass Permissions warning",
@@ -295,9 +304,10 @@ export function chooseNextKey(text: string, answer: ProviderScreenAnswer & { kin
 }
 
 function chooseNextKeyCompact(compact: string, answer: ProviderScreenAnswer & { kind: 'choose' }): string | null {
-  const at = compact.lastIndexOf(SELECTION_MARK);
+  const mark = answer.mark ?? SELECTION_MARK;
+  const at = compact.lastIndexOf(mark);
   if (at < 0) return null; // marker missing: wait for the next repaint
-  const selected = compact.slice(at + SELECTION_MARK.length).replace(OPTION_PREFIX, '');
+  const selected = compact.slice(at + mark.length).replace(OPTION_PREFIX, '');
   if (answer.accept.some((option) => selected.startsWith(option))) return SCREEN_KEY_CONFIRM;
   if (!answer.decline.some((option) => selected.startsWith(option))) return null; // not on an option we can name
   if (answer.accept.some((option) => compact.includes(option, at))) return SCREEN_KEY_DOWN;
@@ -311,17 +321,17 @@ function continueKeyCompact(compact: string, anchor: string): string | null {
 }
 
 /** Whether the LAST `❯` on the screen sits on one of these options. */
-function selectionOn(compact: string, options: readonly string[]): boolean {
-  const at = compact.lastIndexOf(SELECTION_MARK);
+function selectionOn(compact: string, options: readonly string[], mark = SELECTION_MARK): boolean {
+  const at = compact.lastIndexOf(mark);
   if (at < 0) return false;
-  const selected = compact.slice(at + SELECTION_MARK.length).replace(OPTION_PREFIX, '');
+  const selected = compact.slice(at + mark.length).replace(OPTION_PREFIX, '');
   return options.some((option) => selected.startsWith(option));
 }
 
 /** Whether the frame shows this row's own widget, by the row's own options or prompt. Never a reason to type. */
 function screenLive(compact: string, screen: ProviderScreenPattern): boolean {
   const answer = screen.answer;
-  if (answer.kind === 'choose') return selectionOn(compact, [...answer.accept, ...answer.decline]);
+  if (answer.kind === 'choose') return selectionOn(compact, [...answer.accept, ...answer.decline], answer.mark);
   if (answer.kind === 'continue') return continueKeyCompact(compact, answer.anchor) !== null;
   return answer.live.kind === 'selection'
     ? selectionOn(compact, answer.live.options)
