@@ -412,10 +412,9 @@ export class DockerContainedResources implements DockerContainedResourceControll
     }
     const ids = [...values];
     if (ids.length > 64 || new Set(ids).size !== ids.length) refuse('DOCKER_RESOURCE_MEMBERS_UNKNOWN');
-    const args: string[] = [];
-    for (const id of ids.sort()) {
-      cid.parse(id);
-      if (id === worker) continue;
+    // Each laptop is read by itself, all at once: one laptop costs four Engine calls, and reading a dozen of them
+    // one after another took longer than a whole probe may. What is returned keeps the order of the IDs.
+    const read = async (id: string): Promise<{ binding: Record<string, unknown>; member?: string }> => {
       let raw: Record<string, unknown>;
       try {
         raw = await this.#inspect(id, command);
@@ -425,22 +424,29 @@ export class DockerContainedResources implements DockerContainedResourceControll
         // stopped, as its rebuild will record. It runs nothing, exactly like one that is stopped, and it is kept
         // in the bindings so that the set of laptops read is still compared whole.
         if (await this.#listedById(id, command)) throw error;
-        bindings?.push({ Id: id, absent: true });
-        continue;
+        return { binding: { Id: id, absent: true } };
       }
       const config = z.object({ Labels: z.record(z.string(), z.string()) }).parse(raw.Config);
       const host = z.record(z.string(), z.unknown()).parse(raw.HostConfig);
       if (config.Labels['reverie.boxed.instance'] !== this.configuration.deployment || host.PidMode === 'host')
         refuse('DOCKER_RESOURCE_MEMBER_BINDING_CHANGED');
       const init = await this.#init(id, command);
-      bindings?.push({
-        Id: raw.Id,
-        Image: raw.Image,
-        Config: raw.Config,
-        HostConfig: raw.HostConfig,
-        State: raw.State,
-      });
-      if (init) args.push('--member', `${id}:${init.pid}:${init.startTicks}`);
+      return {
+        binding: { Id: raw.Id, Image: raw.Image, Config: raw.Config, HostConfig: raw.HostConfig, State: raw.State },
+        ...(init ? { member: `${id}:${init.pid}:${init.startTicks}` } : {}),
+      };
+    };
+    for (const id of ids) cid.parse(id);
+    const rows = await Promise.all(
+      ids
+        .sort()
+        .filter((id) => id !== worker)
+        .map(read)
+    );
+    const args: string[] = [];
+    for (const row of rows) {
+      bindings?.push(row.binding);
+      if (row.member) args.push('--member', row.member);
     }
     return args;
   }
