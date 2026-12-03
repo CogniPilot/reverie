@@ -256,8 +256,9 @@ describe('pool observations under an owner-approved group ceiling', () => {
     f.approve([twentyFour]);
     const capped = await f.controller.observePool(f.physical.row());
     expect(capped).toMatchObject({ containerId: original!.containerId, policyDigest: original!.policyDigest });
-    // The physical digest is a fact about the kernel, so it follows the ceiling.
-    expect(capped!.physicalDigest).not.toBe(original!.physicalDigest);
+    // Every employee record is compared whole with this pool. An approved ceiling leaves it the same pool, or
+    // setting one would refuse every limit check, laptop start and plan move (seen on the live office).
+    expect(capped!.physicalDigest).toBe(original!.physicalDigest);
     await f.controller.preparePool(f.physical.row(), f.physical.current);
     const receipt = await f.controller.capturePoolObservation(policy.pool, f.physical.current);
     expect(receipt.snapshot(f.physical.current).poolPolicy).toEqual(policy.pool);
@@ -863,5 +864,23 @@ describe('every pool check of the box accepts the approved ceiling', () => {
     expect(f.service.acceptedCpuMax()).toEqual([twentyFour]);
     const runtime = await fs.readFile(new URL('../src/docker-employee-runtime.ts', import.meta.url), 'utf8');
     expect(runtime).toContain('approvedPoolCpuMax:()=>a.cpuCeiling.acceptedCpuMax()');
+  });
+});
+
+describe('the pool an employee record is bound to', () => {
+  it('is the same pool with an approved ceiling as with none, and no pool at all with any other quota', async () => {
+    const f = await controllerFixture();
+    const bound = await f.controller.observePool(f.physical.row());
+    expect(bound?.physicalDigest).toMatch(/^[a-f0-9]{64}$/);
+    // The owner sets a ceiling: every record made before it still names this pool.
+    f.approve([twentyFour]);
+    f.kernel({ pool: twentyFour });
+    expect(await f.controller.observePool(f.physical.row())).toEqual(bound);
+    // And lifts it again.
+    f.kernel({ pool: unlimited });
+    expect(await f.controller.observePool(f.physical.row())).toEqual(bound);
+    // A quota nobody approved is still an unconfirmed pool.
+    f.kernel({ pool: '1600000 100000' });
+    expect(await f.controller.observePool(f.physical.row())).toBeNull();
   });
 });

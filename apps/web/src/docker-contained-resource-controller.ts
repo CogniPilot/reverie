@@ -2271,6 +2271,13 @@ export class DockerContainedResources implements DockerContainedResourceControll
     const seen = await this.#probe(anchor);
     if (!this.#matches(seen, row.policy.pool, null)) return null;
     await this.#poolAck(row, seen);
+    // The owner's group CPU ceiling is approved and changed apart from every employee's policy, so it is no part
+    // of the pool an employee's record is bound to: with an approved ceiling the pool has the identity it has
+    // with none. Every laptop was recorded against that identity, and setting or lifting a ceiling must leave
+    // their records, starts and plan moves as they are. Any other quota never reaches here (`#matches`).
+    const resources = this.#approvedPoolCpuMax().includes(seen.resources.cpuMax)
+      ? { ...seen.resources, cpuMax: dockerPoolCpuMax(null) }
+      : seen.resources;
     return {
       containerId: anchor.id,
       cgroupParent: this.#slice,
@@ -2279,7 +2286,7 @@ export class DockerContainedResources implements DockerContainedResourceControll
         boxId: seen.boxId,
         parent: seen.parent,
         anchor: seen.anchor,
-        resources: seen.resources,
+        resources,
       }),
     };
   }
