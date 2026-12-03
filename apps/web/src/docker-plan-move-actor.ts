@@ -103,6 +103,8 @@ export interface DockerPlanMoveComposition {
   readonly provider: DockerEmployeeSessionProvider;
   readonly configuration: Readonly<z.infer<typeof DockerRuntimeConfiguration>>;
   readonly boxId: string;
+  /** Group CPU ceilings the owner approved, as the office's own pool checks accept them. */
+  readonly approvedPoolCpuMax?: () => readonly string[];
   readonly authentication: DockerWorkerIdentityAuthentication;
   readonly current: () => void;
   readonly revisions: DockerResourceRevisionStore;
@@ -757,6 +759,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
           poolRestoreHelperImageId: this.#d.configuration.poolRestoreHelperImageId,
           leafWriterHelperImageId: this.#d.configuration.leafWriterHelperImageId,
           previousLeafWriterHelperImageIds: this.#d.configuration.previousLeafWriterHelperImageIds,
+          approvedPoolCpuMax: this.#d.approvedPoolCpuMax,
           target: {
             imageId: state.seed.target.workerImage.imageId,
             clientManifestDigest: state.seed.target.workerImage.clientManifestDigest,

@@ -2815,6 +2815,56 @@ describe('CPU / memory / GPU readout', () => {
     h.shell.stopStats();
   });
 
+  it('lets the owner set how much CPU the employees may use from the CPU meter, and marks it on the bar', async () => {
+    const h = await createHarness({ sessions, rooms: rs() });
+    await settle(120);
+    // Without the owner's reading the meter is the plain readout.
+    expect(h.document.querySelector('.ca-stats [data-stat="cpu"]')).toBeNull();
+    h.shell.stopStats();
+    const ceiling: {
+      pool: number;
+      enforced: number | null;
+      approved: { revision: string; cpuCores: number | null } | null;
+      puts?: Array<{ revision: string; expectedRevision: string | null; scope: string; cpuCores: number | null }>;
+      refuse?: string;
+    } = { pool: 32, enforced: null, approved: null };
+    h.server.cpuCeiling = ceiling;
+    h.shell.startStats();
+    await settle(120);
+    const chip = () => h.document.querySelector('.ca-stats [data-stat="cpu"]') as HTMLButtonElement;
+    expect(chip().tagName).toBe('BUTTON');
+    expect(chip().getAttribute('aria-label')).toBe('CPU load 12%. Employees may use all 32 CPUs (no limit)');
+    expect(chip().classList.contains('has-limit')).toBe(false);
+    chip().click();
+    const dialog = h.document.querySelector('.ca-cpu-dialog') as HTMLDialogElement;
+    const range = dialog.querySelector('input[type="range"]') as HTMLInputElement;
+    expect([range.min, range.max, range.value]).toEqual(['1', '32', '32']);
+    expect(dialog.querySelector('.ca-cpu-value')?.textContent).toBe('Employees may use all 32 CPUs (no limit)');
+    range.value = '24';
+    range.dispatchEvent(new h.window.Event('input'));
+    expect(dialog.querySelector('.ca-cpu-value')?.textContent).toBe('Employees may use 24 of 32 CPUs (75%)');
+    (dialog.querySelector('button.is-primary') as HTMLButtonElement).click();
+    await settle(120);
+    expect(ceiling.puts).toHaveLength(1);
+    expect(ceiling.puts![0]).toMatchObject({ expectedRevision: null, scope: 'all-employees', cpuCores: 24 });
+    expect(ceiling.puts![0]!.revision).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(dialog.querySelector('.ca-cpu-state')?.textContent).toBe('In force now: 24 of 32 CPUs (75%).');
+    expect(chip().getAttribute('aria-label')).toBe('CPU load 12%. Employees may use 24 of 32 CPUs (75%)');
+    expect(chip().classList.contains('has-limit')).toBe(true);
+    expect((chip().querySelector('.ca-stat-bar') as HTMLElement).style.getPropertyValue('--limit')).toBe('75%');
+    // All CPUs is "no limit", sent as null against the decision now on record; a refusal is said, not hidden.
+    ceiling.refuse = 'DOCKER_RESOURCE_PROBE_DEADLINE';
+    range.value = '32';
+    range.dispatchEvent(new h.window.Event('input'));
+    (dialog.querySelector('button.is-primary') as HTMLButtonElement).click();
+    await settle(120);
+    expect(ceiling.puts![1]).toMatchObject({ expectedRevision: ceiling.puts![0]!.revision, cpuCores: null });
+    expect(dialog.querySelector('.ca-form-error')?.textContent).toContain('DOCKER_RESOURCE_PROBE_DEADLINE');
+    expect(dialog.querySelector('.ca-cpu-state')?.textContent).toContain('saved and not in force yet');
+    expect(chip().classList.contains('has-limit')).toBe(true);
+    h.shell.stopStats();
+  });
+
   it('opens a GPU usage history from the GPU meter and redraws it as readings arrive', async () => {
     const h = await createHarness({ sessions, rooms: rs() });
     h.shell.stopStats();

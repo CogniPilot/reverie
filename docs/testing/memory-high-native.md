@@ -95,8 +95,9 @@ It accepts an empty or a populated pool and never stops or recreates a worker.
 Its ACK (`reverie-boxed-pool-cpu-max-ack-v1`) carries the pool observation and
 the observed members.
 
-No helper image carrying this command is selected yet and the console does not
-issue it. The component tests exercise owned regular files, not a kernel; an
-actual write must be qualified on its own selected image, like the commands
-above. The owner approval and status API is described under
+The console issues it only with the separately pinned `poolCpuHelperImageId`
+(`docker-pool-cpu-helper-image`), from a container of the role
+`pool-cpu-helper` that is removed as soon as it has run. The component tests
+exercise owned regular files, not a kernel; an actual write must be qualified
+on its own selected image, like the commands above. The owner approval and status API is described under
 [owner operations](../owner-operations.md#employee-group-cpu-ceiling).

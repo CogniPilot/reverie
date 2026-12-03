@@ -58,6 +58,8 @@ export interface DockerPlanWorkComposition {
   readonly poolRestoreHelperImageId?: string;
   readonly leafWriterHelperImageId?: string;
   readonly previousLeafWriterHelperImageIds?: readonly string[];
+  /** Group CPU ceilings the owner approved. Without them a pool that carries one reads as changed. */
+  readonly approvedPoolCpuMax?: () => readonly string[];
   readonly target: DockerEmployeeImageConfiguration;
   readonly canonical: CompanyDockerContinuationStore;
   readonly moves: PlanMoveStore;
@@ -116,6 +118,7 @@ export class DockerPlanMoveWork {
         poolRestoreHelperImageId: d.poolRestoreHelperImageId,
         leafWriterHelperImageId: d.leafWriterHelperImageId,
         previousLeafWriterHelperImageIds: d.previousLeafWriterHelperImageIds,
+        ...(d.approvedPoolCpuMax ? { approvedPoolCpuMax: d.approvedPoolCpuMax } : {}),
         selectedWorkerContainerIds: () =>
           dockerPlanWorkerContainerIds(
             () => d.canonical.resourceInventory(),

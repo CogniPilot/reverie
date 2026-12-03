@@ -1589,6 +1589,48 @@ function caRecordedGpuShape(history, width, height) {
   };
 }
 
+/**
+ * The employees' group CPU limit as the CPU readout shows it, from GET /api/company/docker-resources/cpu-ceiling:
+ * the CPUs in the employees' pool, what the owner chose and what the kernel enforces now (both in whole CPUs, the
+ * whole pool meaning no limit; `enforced` is null when the pool could not be read). Null without a usable status.
+ */
+function caCpuLimitView(status) {
+  const pool = Number(status?.proposed?.poolCpus ?? status?.effective?.poolCpus);
+  if (!Number.isInteger(pool) || pool < 1 || pool > 4096) return null;
+  const cores = (value) => {
+    if (value === null || value === undefined) return pool;
+    const n = Math.round(Number(value));
+    return Number.isFinite(n) ? Math.max(1, Math.min(pool, n)) : pool;
+  };
+  return {
+    pool,
+    chosen: cores(status.approved ? status.approved.cpuCores : null),
+    enforced: status.effective ? cores(status.effective.cpuCores) : null,
+    revision: typeof status.approved?.revision === 'string' ? status.approved.revision : null,
+    writable: status.writable === true,
+    state: typeof status.state === 'string' ? status.state : 'unobserved',
+    code: typeof status.code === 'string' ? status.code : '',
+  };
+}
+
+/** "24 of 32 CPUs (75%)", or "all 32 CPUs (no limit)". */
+function caCpuLimitText(cores, pool) {
+  return cores >= pool
+    ? `all ${pool} CPUs (no limit)`
+    : `${cores} of ${pool} CPUs (${Math.round((cores / pool) * 100)}%)`;
+}
+
+/** A version 4 UUID, also on a page served over plain HTTP (where randomUUID is absent). */
+function caUuid(win) {
+  const crypto = win.crypto;
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
+
 function caStatsView(stats) {
   const out = [];
   const num = (v) => (typeof v === 'number' ? v : typeof v === 'string' && v.trim() !== '' ? Number(v) : Number.NaN);
@@ -1597,7 +1639,19 @@ function caStatsView(stats) {
   const gb = (mb) => `${(Number(mb) / 1024).toFixed(1)} GB`;
   const s = stats || {};
   const cpu = pct(s.cpu);
-  if (cpu !== null) out.push({ key: 'cpu', label: 'CPU', value: cpu, title: `CPU load ${cpu}%`, level: level(cpu) });
+  // The owner alone can read the employees' CPU limit; with it the readout says what they may use and opens the control.
+  const limit = caCpuLimitView(s.cpuCeiling);
+  if (cpu !== null)
+    out.push({
+      key: 'cpu',
+      label: 'CPU',
+      value: cpu,
+      title: limit
+        ? `CPU load ${cpu}%. Employees may use ${caCpuLimitText(limit.enforced ?? limit.chosen, limit.pool)}`
+        : `CPU load ${cpu}%`,
+      level: level(cpu),
+      ...(limit ? { limit } : {}),
+    });
   const mem = pct(s.memory?.percent);
   if (mem !== null) {
     const detail = Number(s.memory?.totalMB) > 0 ? ` (${gb(s.memory.usedMB)} of ${gb(s.memory.totalMB)})` : '';
@@ -2022,7 +2076,17 @@ class ReverieChatApp {
     };
     this.stopStats();
     tick();
+    // Read once, and again after a change: each read has the office look at the employees' pool.
+    void this.loadCpuCeiling();
     this._statsTimer = w?.setInterval(tick, 5000);
+  }
+
+  /** The employees' CPU limit, for the owner (anyone else is refused and sees the plain readout). */
+  async loadCpuCeiling() {
+    const res = await this.app._chatApi('/api/company/docker-resources/cpu-ceiling');
+    this.stats = { ...(this.stats || {}), cpuCeiling: res.ok ? res.data : undefined };
+    this.renderStats();
+    return caCpuLimitView(this.stats.cpuCeiling);
   }
 
   stopStats() {
@@ -2038,7 +2102,7 @@ class ReverieChatApp {
       box.replaceChildren();
       box.hidden = !view.length;
       for (const item of view) {
-        const clickable = item.key === 'disk' || item.key === 'gpu';
+        const clickable = item.key === 'disk' || item.key === 'gpu' || (item.key === 'cpu' && !!item.limit);
         const chip = this.el(clickable ? 'button' : 'span', `ca-stat is-${item.level}`);
         chip.title = item.title;
         if (item.key === 'disk') {
@@ -2049,10 +2113,20 @@ class ReverieChatApp {
           chip.type = 'button';
           chip.dataset.stat = 'gpu';
           chip.addEventListener('click', () => this.openGpuHistory());
+        } else if (clickable) {
+          chip.type = 'button';
+          chip.dataset.stat = 'cpu';
+          chip.addEventListener('click', () => this.openCpuLimit());
         } else chip.setAttribute('role', 'img');
         chip.setAttribute('aria-label', item.title);
         const bar = this.el('span', 'ca-stat-bar');
         bar.style.setProperty('--v', `${item.value}%`);
+        const cap = item.limit ? (item.limit.enforced ?? item.limit.chosen) : 0;
+        if (item.limit && cap < item.limit.pool) {
+          // A mark on the bar where the employees' limit is.
+          chip.classList.add('has-limit');
+          bar.style.setProperty('--limit', `${Math.round((cap / item.limit.pool) * 100)}%`);
+        }
         chip.append(
           this.el('span', 'ca-stat-label', item.label),
           this.el('span', 'ca-stat-value', item.text ?? `${item.value}%`),
@@ -2061,6 +2135,108 @@ class ReverieChatApp {
         box.append(chip);
       }
     }
+  }
+
+  /** The owner's control for how much CPU all employees may use together: a slider from one CPU to all of them. */
+  openCpuLimit() {
+    const first = caCpuLimitView(this.stats?.cpuCeiling);
+    if (!first) return;
+    this.doc.querySelector('.ca-cpu-dialog')?.close();
+    const dialog = this.el('dialog', 'ca-dialog ca-cpu-dialog');
+    dialog.setAttribute('aria-label', 'CPU for employees');
+    const range = this.el('input', 'ca-cpu-range');
+    range.type = 'range';
+    range.min = '1';
+    range.step = '1';
+    range.setAttribute('aria-label', 'CPUs all employees may use together');
+    const value = this.el('output', 'ca-cpu-value');
+    const state = this.el('p', 'ca-dialog-note ca-cpu-state');
+    state.setAttribute('role', 'status');
+    const error = this.el('p', 'ca-form-error');
+    error.setAttribute('role', 'alert');
+    error.hidden = true;
+    let limit = first;
+    const label = () => {
+      value.textContent = `Employees may use ${caCpuLimitText(Number(range.value), limit.pool)}`;
+    };
+    const show = (next) => {
+      limit = next;
+      range.max = String(limit.pool);
+      range.value = String(limit.chosen);
+      label();
+      const now =
+        limit.enforced === null
+          ? 'The office could not read what is in force right now.'
+          : `In force now: ${caCpuLimitText(limit.enforced, limit.pool)}.`;
+      state.textContent = !limit.writable
+        ? `${now} This office cannot change the limit yet: the part that sets it is not installed. A choice you make is saved and takes effect once it is.`
+        : limit.enforced !== null && limit.enforced !== limit.chosen
+          ? `${now} Your choice of ${caCpuLimitText(limit.chosen, limit.pool)} is saved and not in force yet.`
+          : now;
+    };
+    range.addEventListener('input', label);
+    const apply = this.button('ca-btn is-primary', 'Apply the CPU limit', null, { text: 'Apply' });
+    apply.addEventListener('click', async () => {
+      const cores = Number(range.value);
+      apply.disabled = true;
+      error.hidden = true;
+      const res = await this.app._chatApi('/api/company/docker-resources/cpu-ceiling', {
+        method: 'PUT',
+        body: {
+          revision: caUuid(this.doc.defaultView),
+          expectedRevision: limit.revision,
+          scope: 'all-employees',
+          cpuCores: cores >= limit.pool ? null : cores,
+        },
+      });
+      const failure = res.ok
+        ? res.data?.state === 'pending'
+          ? `Saved, but the office could not put it in force yet (${res.data.code || 'no reason given'}). It keeps trying.`
+          : ''
+        : `Not saved: ${typeof res.error === 'object' ? res.error?.code || 'refused' : res.error}`;
+      // Read again either way: the next change must name the decision that is on record now.
+      const next = await this.loadCpuCeiling();
+      apply.disabled = false;
+      if (!dialog.isConnected) return;
+      if (next) show(next);
+      if (failure) {
+        error.textContent = failure;
+        error.hidden = false;
+      } else if (res.data?.state === 'applied')
+        this.toast(`Employees may now use ${caCpuLimitText(cores, limit.pool)}`, 'info');
+    });
+    const close = this.button('ca-btn', 'Close CPU limit', () => dialog.close(), { text: 'Close' });
+    const actions = this.el('div', 'ca-cpu-actions');
+    actions.append(apply, close);
+    dialog.append(
+      this.el('h2', '', 'CPU for employees'),
+      this.el(
+        'p',
+        'ca-dialog-note',
+        'How much of this machine’s CPU all employees may use together. Lower it while you work on this computer and set it back to all CPUs when you leave. It takes effect at once and no employee is restarted. It limits their total CPU time; it does not keep them off particular CPUs.'
+      ),
+      range,
+      value,
+      state,
+      error,
+      actions
+    );
+    show(first);
+    dialog.addEventListener('cancel', (event) => {
+      event.preventDefault();
+      dialog.close();
+    });
+    dialog.addEventListener('close', () => {
+      dialog.remove();
+      this.els.stats?.querySelector('[data-stat="cpu"]')?.focus();
+    });
+    this.doc.body.append(dialog);
+    dialog.showModal();
+    range.focus();
+    // What is in force may have changed since the page loaded.
+    void this.loadCpuCeiling().then((next) => {
+      if (next && dialog.isConnected && !apply.disabled) show(next);
+    });
   }
 
   openDiskDetails(filesystems) {

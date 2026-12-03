@@ -6,13 +6,16 @@ import { DockerEmployeeContinuationError } from './docker-employee-continuation.
 import type { DockerContinuationTaskRole } from './docker-continuation-task.js';
 import type { DockerEngineCommand } from './docker-engine-command.js';
 export type DockerResourceHelperConfiguration = Readonly<Record<string, unknown>>;
+/** The writer of the pool's cpu.max. It has its own role, so no census of the journaled pool and leaf writers ever
+ * lists it, and it is never recorded in a task journal: what it wrote is read back from the kernel. */
+export const DOCKER_POOL_CPU_HELPER_ROLE = 'pool-cpu-helper';
 const cid = z.string().regex(/^[a-f0-9]{64}$/);
 function refuse(code = 'DOCKER_RESOURCE_REVISION_CHANGED'): never {
   throw new DockerEmployeeContinuationError(code);
 }
 export function dockerResourceHelperConfiguration(
   boxId: string,
-  role: DockerContinuationTaskRole,
+  role: DockerContinuationTaskRole | typeof DOCKER_POOL_CPU_HELPER_ROLE,
   name: string,
   args: readonly string[],
   writable: { path: string; target: string } | undefined,
@@ -34,6 +37,7 @@ export function dockerResourceHelperConfiguration(
       'reverie.box.resource.name': name,
       ...(args[0] === 'configure-memory-high' ? { 'org.reverie.resource.memory-high-only': 'v1' } : {}),
       ...(args[0] === 'restore-pool' ? { 'org.reverie.resource.pool-restore': 'v1' } : {}),
+      ...(args[0] === 'configure-pool-cpu-max' ? { 'org.reverie.resource.pool-cpu-max': 'v1' } : {}),
     },
     HostConfig: {
       Privileged: false,
@@ -225,4 +229,46 @@ export async function requireDockerPoolRestoreHelperImage(
     raw.Config.Labels['org.reverie.resource.pool-restore'] !== 'v1'
   )
     refuse('DOCKER_RESOURCE_POOL_RESTORE_UNSUPPORTED');
+}
+
+/** Deny-only qualification of the separately operator-pinned image that writes the pool's cpu.max. */
+export async function requireDockerPoolCpuHelperImage(
+  command: Pick<DockerEngineCommand, 'run'>,
+  selected: string,
+  current: () => void
+): Promise<void> {
+  if (!/^sha256:[a-f0-9]{64}$/.test(selected)) refuse();
+  current();
+  let inspected: unknown;
+  try {
+    inspected = JSON.parse(await command.run(['image', 'inspect', selected]));
+  } catch {
+    // The Engine's own text is not kept. An image that cannot be read is not selected.
+    return refuse('DOCKER_POOL_CPU_HELPER_UNAVAILABLE');
+  }
+  current();
+  const raw = z
+    .array(
+      z.object({
+        Id: z.string(),
+        Config: z.object({
+          User: z.string(),
+          Entrypoint: z.array(z.string()),
+          Labels: z.record(z.string(), z.string()),
+        }),
+      })
+    )
+    .length(1)
+    .safeParse(inspected);
+  if (
+    !raw.success ||
+    raw.data[0]!.Id !== selected ||
+    raw.data[0]!.Config.User !== '0:0' ||
+    !isDeepStrictEqual(raw.data[0]!.Config.Entrypoint, ['/bin/reverie-docker-resources']) ||
+    !isDeepStrictEqual(raw.data[0]!.Config.Labels, {
+      'org.reverie.purpose': 'boxed-resource-helper-v1',
+      'org.reverie.resource.pool-cpu-max': 'v1',
+    })
+  )
+    refuse('DOCKER_POOL_CPU_HELPER_UNAVAILABLE');
 }

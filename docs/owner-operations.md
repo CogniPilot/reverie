@@ -2629,6 +2629,8 @@ acknowledgement, container or session.
 - `state`: `unapproved`, `pending` (approved, the kernel still shows none or an
   earlier approved value), `applied`, `drifted` (a value the owner never
   approved) or `unobserved`.
+- `writable`: whether this office can write a ceiling (see below). `allowedActions`
+  lists `apply` beside `approve` when an approved value is not the one in force.
 
 `PUT /api/company/docker-resources/cpu-ceiling` (signed-in, same-origin owner;
 no worker, parent-session or service-token header) records a decision:
@@ -2643,17 +2645,40 @@ the first decision. A stale value is refused with
 once. A value above the pool CPU set is refused. Decisions are appended to the
 private `docker-pool-cpu-ceiling.jsonl` beside the company store.
 
-Recording a decision changes nothing in the kernel. Pool checks accept "no
-quota" or a ceiling the owner approved (the current and the seven before it),
-so a pool carrying an approved ceiling stays acknowledged; any other pool quota
-is still an unapproved change. A worker's own cgroup never has a quota.
+Where the office can write (`writable: true`), the same request applies the
+saved decision at once and answers with `result` (`written` or `unchanged`),
+`approved`, `effective` and `state: "applied"`. The write is the fixed helper
+command `configure-pool-cpu-max`: it writes only the pool's `cpu.max`, after the
+usual identity checks and only while every other pool limit equals the approved
+policy; every laptop keeps running, and the office reads the kernel back before
+it answers. If the write is refused, the decision stays saved and the answer is
+`state: "pending"` with the refusal `code`.
+`POST /api/company/docker-resources/cpu-ceiling/apply` (same owner rules, empty
+body) applies the decision on record again. The office also puts an approved
+ceiling back by itself when the kernel no longer shows it, when it starts and
+about every five minutes after: a host restart recreates the pool cgroup
+without one.
 
-Current gaps: the office does not yet issue the write. The fixed helper has the
-command (`configure-pool-cpu-max`, which writes only `cpu.max` on a populated
-pool after the usual identity checks and keeps every laptop running), but no
-helper image carrying it is selected in the runtime manifest and no apply
-endpoint exists, so `state` stays `pending` after approval. There is no GUI
-control. A host restart recreates the pool cgroup without a ceiling.
+The write needs its own helper image: the runtime manifest's optional
+`poolCpuHelperImageId` (flake package `docker-pool-cpu-helper-image`, label
+`org.reverie.resource.pool-cpu-max=v1`). It is a separate pin and never
+replaces the anchor image. Without it `writable` is `false`, a decision is only
+recorded and `state` stays `pending`. The writer container has its own role
+(`pool-cpu-helper`), is in no task journal and is removed as soon as it has
+run; what holds is what the pool shows.
+
+Pool checks accept "no quota" or a ceiling the owner approved (the current and
+the seven before it), so a pool carrying an approved ceiling stays
+acknowledged; any other pool quota is still an unapproved change. A worker's
+own cgroup never has a quota.
+
+In the office page the owner sets it from the CPU meter of the machine load
+readout at the bottom of the sidebar: a slider from one CPU to all of them
+(all of them is "no ceiling"), with a mark on the meter where the ceiling is.
+
+The ceiling limits the CPU time all employees use together. It does not keep
+them off particular CPUs; that is the reservation below, which reaches a laptop
+only when it is next rebuilt or moved.
 
 ## CPUs reserved for the owner's system
 

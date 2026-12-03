@@ -97,6 +97,8 @@ export const DockerRuntimeConfiguration = z
     helperImageId: sha,
     memoryHighHelperImageId: sha.optional(),
     poolRestoreHelperImageId: sha.optional(),
+    /** The writer of the pool's cpu.max only: the owner's group CPU ceiling. */
+    poolCpuHelperImageId: sha.optional(),
     /** New `configure-high` leaf writers only. Never the anchor, storage or pool pin. */
     leafWriterHelperImageId: sha.optional(),
     /** The leaf writer pins of earlier releases: their writers are still read, never issued again. */
@@ -512,6 +514,7 @@ export class DockerEmployeeRuntime {
         helperImageId: configuration.helperImageId,
         memoryHighHelperImageId: configuration.memoryHighHelperImageId,
         poolRestoreHelperImageId: configuration.poolRestoreHelperImageId,
+        poolCpuHelperImageId: configuration.poolCpuHelperImageId,
         leafWriterHelperImageId: configuration.leafWriterHelperImageId,
         previousLeafWriterHelperImageIds: configuration.previousLeafWriterHelperImageIds,
         requireColdPoolIdle: () => coldPool.requireIdle(),
@@ -752,6 +755,7 @@ export class DockerEmployeeRuntime {
           configuration.helperImageId,
           configuration.memoryHighHelperImageId,
           configuration.poolRestoreHelperImageId,
+          configuration.poolCpuHelperImageId,
           configuration.leafWriterHelperImageId,
           configuration.recoveryHelperImageId,
           ...(configuration.previousLeafWriterHelperImageIds ?? []),
@@ -954,7 +958,7 @@ export class DockerEmployeeRuntime {
     const a=this.#attached;if(!a||!this.current())return;
     if(!(moves instanceof PlanMoveStore)||(this.#planMoves&&this.#planMoves!==moves))throw Error('Original private plan journal required');this.#planMoves=moves;
     const current=()=>{if(!this.current()||this.#attached!==a||a.company.store.publicationUnconfirmed)throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_RUNTIME_CHANGED');};
-    return new DockerPlanMoveActor({company:a.company,ctx:a.ctx,plans,moves,chat,store:a.store,engine:a.engine,provider:a.provider,configuration:this.selected.value,boxId:dockerContinuationDigest({instanceId:this.#key.instanceId,deployment:this.selected.value.deployment}),authentication:this.authentication,revisions:a.resourceRevisions.revisions,repairs:a.repairs,current,renewPublishedView:(row,session,admitted)=>this.#renewPublishedPlanView(row,session,admitted),
+    return new DockerPlanMoveActor({company:a.company,ctx:a.ctx,plans,moves,chat,store:a.store,engine:a.engine,provider:a.provider,configuration:this.selected.value,boxId:dockerContinuationDigest({instanceId:this.#key.instanceId,deployment:this.selected.value.deployment}),approvedPoolCpuMax:()=>a.cpuCeiling.acceptedCpuMax(),authentication:this.authentication,revisions:a.resourceRevisions.revisions,repairs:a.repairs,current,renewPublishedView:(row,session,admitted)=>this.#renewPublishedPlanView(row,session,admitted),
       requireReconciledSourcePool: (row, admitted) => a.pool.requirePlanSourcePool(row, admitted),
       recoveryHelper: a.recoveryHelper,
       recoverPublishedPlanView: async (row, authDigest, admitted) => {
@@ -1277,6 +1281,9 @@ export class DockerEmployeeRuntime {
     if (!a) return;
     const reports = new Map(this.restorationReports.map(report => [report.employeeId, report]));
     this.#tick++;
+    // An approved group CPU ceiling the kernel no longer shows (the host restarted) is put back: on the first
+    // pass and every thirtieth after it. A refusal changes nothing and is read again then.
+    if (this.#tick % 30 === 1) await a.cpuCeiling.reconcile().catch(() => undefined);
     let converged = true;
     const results = await this.#convergeResources().catch((error: unknown) => {
       if (!this.current()) throw error;
