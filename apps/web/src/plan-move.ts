@@ -490,6 +490,10 @@ export class PlanMoves {
         (record) =>
           ['completed', 'failed'].includes(record.phase) &&
           newest.get(record.employeeId) !== record &&
+          // A laptop rebuild finds the laptops an abandoned move left by this record, and an owed handoff is
+          // read from it; both stay until the rest of the office no longer reads them.
+          !record.dockerAbandonment &&
+          !(record.phase === 'failed' && record.dockerReplacement?.companyPublication) &&
           !this.intents.has(record.id) &&
           !this.aborts.has(record.id)
       )
