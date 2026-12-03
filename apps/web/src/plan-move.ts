@@ -183,6 +183,8 @@ export interface PlanMovePort {
   withDecisionAuthority?(proof: unknown): PlanMoveExecutor;
   load(): Promise<PlanMoveRecord[]>;
   save(records: PlanMoveRecord[]): Promise<void>;
+  /** Move these finished records from the journal to its history file. Absent: the journal is never trimmed. */
+  archiveSettled?(ids: readonly string[]): Promise<void>;
   snapshot(employeeId: string, owner?: string, purpose?: 'runtime-refresh'): Promise<PlanMoveSnapshot>;
   idle(sessionId: string, signal: AbortSignal): Promise<void>;
   create(input: PlanMoveInput, owner: string | undefined): Promise<string>;
@@ -251,7 +253,9 @@ export class PlanMoveError extends Error {
 
 /** A fresh, checked account snapshot differs from the immutable reservation. */
 export class PlanMoveAccountSnapshotChanged extends PlanMoveError {
-  constructor() { super('The selected account material changed after reservation', 409); }
+  constructor() {
+    super('The selected account material changed after reservation', 409);
+  }
 }
 
 /** Deny-only: an uncertain operation never authorizes rollback, cleanup or another launch. */
@@ -374,6 +378,10 @@ export function planMoveComposerWaitContinues(error: PlanMoveComposerNotReady, e
 }
 
 /** How often, and after how long, a move that only lost a read is continued before it is held. */
+/** Journal size at which the oldest finished moves go to the history file, and the size that leaves. The store
+ * refuses new moves at 100 records. */
+export const PLAN_MOVE_ARCHIVE_AT = 80;
+export const PLAN_MOVE_ARCHIVE_TO = 60;
 export const PLAN_MOVE_READ_RETRIES = 6;
 export const PLAN_MOVE_READ_RETRY_MS = 3_000;
 /** The move stopped at a read that timed out, came back empty or fell into a moment of change. */
@@ -464,6 +472,41 @@ export class PlanMoves {
    */
   stepsRunning(): boolean {
     return this.aborts.size > 0 || this.intents.size > 0 || this.preparing.size > 0;
+  }
+
+  /**
+   * Keep room in the journal: once it holds PLAN_MOVE_ARCHIVE_AT records, the oldest finished moves go to the
+   * history file until PLAN_MOVE_ARCHIVE_TO remain. Each employee's newest finished move stays, and so does
+   * any move a step is still touching. A failure here leaves the journal as it was; the capacity check decides.
+   */
+  private async archiveSettled(): Promise<void> {
+    if (!this.port.archiveSettled || this.records.size < PLAN_MOVE_ARCHIVE_AT) return;
+    const newest = new Map<string, PlanMoveRecord>();
+    for (const record of this.records.values())
+      if (['completed', 'failed'].includes(record.phase) && record.at >= (newest.get(record.employeeId)?.at ?? -1))
+        newest.set(record.employeeId, record);
+    const ids = [...this.records.values()]
+      .filter(
+        (record) =>
+          ['completed', 'failed'].includes(record.phase) &&
+          newest.get(record.employeeId) !== record &&
+          !this.intents.has(record.id) &&
+          !this.aborts.has(record.id)
+      )
+      .sort((a, b) => a.at - b.at)
+      .slice(0, this.records.size - PLAN_MOVE_ARCHIVE_TO)
+      .map((record) => record.id);
+    if (!ids.length) return;
+    try {
+      await this.port.archiveSettled(ids);
+    } catch {
+      return;
+    }
+    for (const id of ids) {
+      this.records.delete(id);
+      this.coldLegacy.delete(id);
+      this.sourceRetirements.delete(id);
+    }
   }
 
   private save(): Promise<void> {
@@ -943,6 +986,7 @@ export class PlanMoves {
       ) {
         throw new PlanMoveError('The employee is already on that plan');
       }
+      await this.archiveSettled();
       if (this.records.size >= 100) {
         const oldest = [...this.records.values()].find(
           (record) =>
@@ -1275,15 +1319,20 @@ export class PlanMoves {
     const actor = executor.dockerReplacement;
     const store = this.port.dockerJournal;
     const before = record.dockerReplacement;
-    if (!actor?.verifyRestoredSource || !store?.closeRestored || !before || record.phase !== 'recovery-required' ||
-        this.intents.has(id) || this.aborts.has(id))
+    if (
+      !actor?.verifyRestoredSource ||
+      !store?.closeRestored ||
+      !before ||
+      record.phase !== 'recovery-required' ||
+      this.intents.has(id) ||
+      this.aborts.has(id)
+    )
       throw new PlanMoveError('The held move is unavailable for restored-source settlement');
     this.intents.add(id);
     try {
       const proof = await actor.verifyRestoredSource(record);
       const current = () => {
-        if (this.records.get(id) !== record || !this.intents.has(id))
-          throw new PlanMoveError('The held move changed');
+        if (this.records.get(id) !== record || !this.intents.has(id)) throw new PlanMoveError('The held move changed');
         proof.current();
       };
       const saved = await store.closeRestored(id, before, proof.init, current);
@@ -1672,7 +1721,10 @@ export class PlanMoves {
       clearInterval(timer);
       void this.releaseStuckStep(record, abort, executor, reason);
     };
-    const timer: ReturnType<typeof setInterval> = setInterval(guardedCallback('plan move step watch', look), limits.checkMs);
+    const timer: ReturnType<typeof setInterval> = setInterval(
+      guardedCallback('plan move step watch', look),
+      limits.checkMs
+    );
     timer.unref?.();
     return {
       progress: () => {
@@ -1764,18 +1816,18 @@ export class PlanMoves {
     try {
       if (!this.port.dockerJournal) throw new PlanMoveError('The private Docker journal is unavailable', 503);
       const flight = {
-          signal: abort.signal,
-          released: () => watch.released(),
-          current: () => {
-            if (
-              watch.released() ||
-              this.records.get(record.id) !== record ||
-              (record.phase !== 'completed' && this.aborts.get(record.id) !== abort)
-            )
-              throw new PlanMoveError('The original Docker move flight changed');
-            watch.progress();
-          },
-        };
+        signal: abort.signal,
+        released: () => watch.released(),
+        current: () => {
+          if (
+            watch.released() ||
+            this.records.get(record.id) !== record ||
+            (record.phase !== 'completed' && this.aborts.get(record.id) !== abort)
+          )
+            throw new PlanMoveError('The original Docker move flight changed');
+          watch.progress();
+        },
+      };
       let retirement = await runDockerPlanMove(record, executor, this.port.dockerJournal, flight, mode);
       // A read that a busy machine lost says nothing about the move. It is continued here, as the owner's or the
       // supervisor's continue would do it, instead of being held for one of them.

@@ -547,3 +547,44 @@ describe('plan move journal that cannot be read', () => {
     await expect(h.moves.assertAvailable('casey')).rejects.toThrow();
   });
 });
+
+describe('a full move journal', () => {
+  it('moves its oldest finished moves to history so a new move still begins', async () => {
+    const directory = await mkdtemp(join(tmpdir(), 'plan-move-full-'));
+    try {
+      const store = new PlanMoveStore(join(directory, 'moves.json'));
+      const finished: PlanMoveRecord[] = Array.from({ length: 99 }, (_, index) => ({
+        id: 'old-' + index,
+        employeeId: index === 98 ? 'casey' : 'other-' + (index % 5),
+        name: 'Someone',
+        oldSession: 'old-session-' + index,
+        fromAccount: 'first',
+        toAccount: 'second',
+        phase: index % 3 ? 'completed' : 'failed',
+        at: index + 1,
+      }));
+      await store.save(finished);
+      const h = harness();
+      const moves = new PlanMoves({
+        ...h.port,
+        load: () => store.load(),
+        save: (records) => store.save(records),
+        archiveSettled: (ids) => store.archiveSettled(ids),
+      });
+      await moves.begin(input);
+      await flush();
+      const journal = await store.load();
+      expect(journal.some((row) => row.id === input.id)).toBe(true);
+      expect(journal.length).toBeLessThanOrEqual(61);
+      // Each employee's newest finished move stays in the journal.
+      for (const employee of ['casey', 'other-0', 'other-1', 'other-2', 'other-3', 'other-4'])
+        expect(journal.some((row) => row.employeeId === employee && row.id !== input.id)).toBe(true);
+      const { readFile } = await import('node:fs/promises');
+      const history = (await readFile(store.historyFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line).id);
+      expect(history.length + journal.length).toBe(100);
+      expect(history).toContain('old-0');
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  });
+});

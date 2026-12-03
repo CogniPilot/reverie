@@ -45,11 +45,7 @@ export const DockerPlanMoveOwnerAbandonment = z
         sourceHolder: containerId.optional(),
         /** Per-operation helpers of the candidate; never the shared pool's. */
         helpers: z
-          .array(
-            z
-              .object({ role: z.enum(['storage-holder', 'leaf-helper', 'identity-helper']), containerId })
-              .strict()
-          )
+          .array(z.object({ role: z.enum(['storage-holder', 'leaf-helper', 'identity-helper']), containerId }).strict())
           .max(8),
       })
       .strict(),
@@ -119,10 +115,13 @@ const RecordSchema = z
     at: z.number().finite().nonnegative(),
     sourceStopRequested: z.boolean().optional(),
     sourceCleanupVerified: z.boolean().optional(),
-    restoredSource: z.object({
-      pid: z.number().int().positive().max(2147483647),
-      startTicks: z.string().regex(/^[1-9][0-9]{0,19}$/),
-    }).strict().optional(),
+    restoredSource: z
+      .object({
+        pid: z.number().int().positive().max(2147483647),
+        startTicks: z.string().regex(/^[1-9][0-9]{0,19}$/),
+      })
+      .strict()
+      .optional(),
     recoveryAction: z.literal('adopt-existing').optional(),
     recoveredAt: z.number().finite().nonnegative().optional(),
     error: z.string().max(4000).optional(),
@@ -184,13 +183,20 @@ const RecordSchema = z
         record.newSession !== docker.seed.target.sessionId)
     )
       context.addIssue({ code: 'custom', message: 'Docker plan journal must bind its original request and target' });
-    if (record.restoredSource && (!docker || record.phase !== 'failed' ||
-        !canSettleRestoredPlanSource(docker, record.restoredSource)))
+    if (
+      record.restoredSource &&
+      (!docker || record.phase !== 'failed' || !canSettleRestoredPlanSource(docker, record.restoredSource))
+    )
       context.addIssue({ code: 'custom', message: 'Restored source settlement requires an untouched target' });
     if (record.dockerAbandonment && (!docker || record.phase !== 'failed' || record.restoredSource))
       context.addIssue({ code: 'custom', message: 'Abandonment closes only its original failed Docker journal' });
-    if (docker && record.phase === 'failed' && !record.restoredSource && !record.dockerAbandonment &&
-        (docker.sourceStop || docker.work || docker.paidDispatch))
+    if (
+      docker &&
+      record.phase === 'failed' &&
+      !record.restoredSource &&
+      !record.dockerAbandonment &&
+      (docker.sourceStop || docker.work || docker.paidDispatch)
+    )
       context.addIssue({ code: 'custom', message: 'Issued Docker plan work retains recovery' });
     if (
       docker &&
@@ -328,6 +334,8 @@ export function dockerPlanMoveNotIssuedOf(error: unknown): DockerPlanMoveNotIssu
 export class PlanMoveStore {
   private chain: Promise<void> = Promise.resolve();
   private readonly settlementBounds = new Map<string, number>();
+  /** Finished records this process moved to the history file. */
+  private readonly archived = new Set<string>();
 
   constructor(readonly file: string) {}
 
@@ -847,8 +855,10 @@ export class PlanMoveStore {
   }
 
   closeRestoredDockerMove(
-    id: string, before: Readonly<DockerPlanMoveJournalState>,
-    init: NonNullable<PlanMoveRecord['restoredSource']>, current: () => void
+    id: string,
+    before: Readonly<DockerPlanMoveJournalState>,
+    init: NonNullable<PlanMoveRecord['restoredSource']>,
+    current: () => void
   ): Promise<Readonly<PlanMoveRecord>> {
     const captured = DockerPlanMoveJournalState.parse(before);
     return this.dockerTransaction(id, captured, current, (record) => {
@@ -864,8 +874,10 @@ export class PlanMoveStore {
    * fresh positive Engine proof that every recorded container is absent. The
    * native journal is retained verbatim and becomes immutable history. */
   abandonAbsentDockerMove(
-    id: string, before: Readonly<DockerPlanMoveJournalState>,
-    abandonment: DockerPlanMoveAbandonment, current: () => void
+    id: string,
+    before: Readonly<DockerPlanMoveJournalState>,
+    abandonment: DockerPlanMoveAbandonment,
+    current: () => void
   ): Promise<Readonly<PlanMoveRecord>> {
     const captured = DockerPlanMoveJournalState.parse(before),
       checked = DockerPlanMoveAbsentAbandonment.parse(abandonment);
@@ -1016,8 +1028,56 @@ export class PlanMoveStore {
     return data;
   }
 
+  /** History file for finished moves that left the live journal. */
+  get historyFile(): string {
+    return this.file + '.history.jsonl';
+  }
+
+  /**
+   * Move finished records out of the live journal so it always has room for new moves. Each record is first
+   * appended to the private history file and synced, then removed from the journal; a crash between the two leaves
+   * a duplicate history line, never a lost record. Only `completed` and `failed` records move: they are immutable.
+   */
+  archiveSettled(ids: readonly string[]): Promise<void> {
+    const wanted = new Set(ids);
+    const write = this.chain.then(() =>
+      withCanonicalStateLock(
+        this.file,
+        async () => {
+          const disk = await this.readPrivateList(this.file, 8 * 1024 * 1024, JournalSchema);
+          const moving = disk.filter((row) => wanted.has(row.id));
+          if (moving.some((row) => !['completed', 'failed'].includes(row.phase)))
+            throw Error('Only finished plan moves leave the live journal');
+          if (!moving.length) return;
+          const history = await fs.open(
+            this.historyFile,
+            constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW,
+            0o600
+          );
+          try {
+            const info = await history.stat();
+            if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o777) !== 0o600)
+              throw Error('Plan move history file unavailable');
+            await history.write(moving.map((row) => JSON.stringify(row) + '\n').join(''));
+            await history.sync();
+          } finally {
+            await history.close();
+          }
+          for (const row of moving) this.archived.add(row.id);
+          await writeCompanyStateFile(this.file, this.encode(disk.filter((row) => !wanted.has(row.id))));
+        },
+        (handle) => this.inspectLock(handle)
+      )
+    );
+    this.chain = write.catch(() => {});
+    return write;
+  }
+
   save(records: PlanMoveRecord[]): Promise<void> {
-    const supplied = structuredClone(records);
+    // A caller's snapshot taken before archiving may still carry finished records that now live in history.
+    const supplied = structuredClone(records).filter(
+      (record) => !(this.archived.has(record.id) && ['completed', 'failed'].includes(record.phase))
+    );
     for (const record of supplied) this.nativeSettlement(record);
     JournalSchema.parse(supplied); // synchronous DATA rejection, not a capacity-outcome claim
     let candidate: { error: unknown; record: PlanMoveRecord } | undefined;

@@ -2740,6 +2740,7 @@ export class WebServer extends EventEmitter {
       ...unavailableMoveExecutor,
       load: () => planMoveStore.load(),
       save: (records) => planMoveStore.save(records),
+      archiveSettled: (ids) => planMoveStore.archiveSettled(ids),
       recoveryPending: (record) => planMoveStore.recoveryPending(record),
       recoveryConfirmed: (record) => planMoveStore.recoveryConfirmed(record),
       ...(dockerRuntime
