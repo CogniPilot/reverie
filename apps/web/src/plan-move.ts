@@ -392,7 +392,10 @@ export function planMoveLostRead(error: string | undefined): boolean {
       text
     ) ||
     // Another laptop of the office went away while its first process was read.
-    /^Command failed: \/bin\/docker [^\n]* exec [a-f0-9]{64} \/bin\/cat \/proc\/1\/stat\s*$/.test(text)
+    /^Command failed: \/bin\/docker [^\n]* exec [a-f0-9]{64} \/bin\/cat \/proc\/1\/stat\s*$/.test(text) ||
+    // The Engine gave no answer for another laptop's record while the machine was busy; it said nothing, so no
+    // refusal is being retried.
+    /^Command failed: \/bin\/docker [^\n]* container inspect [a-f0-9]{64}\s*$/.test(text)
   );
 }
 export class PlanMoves {

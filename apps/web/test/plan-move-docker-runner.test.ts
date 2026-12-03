@@ -537,3 +537,21 @@ describe('native plan coordinator with recording actor and actual protected jour
     expect(dockerPlanMoveFailureMessage('text')).toBe('Docker plan move failed');
   });
 });
+
+describe('what counts as a lost read', () => {
+  const id = '8e0fe66b0b7b7010380b3c325815b79800c886f0626574764774bef216290650';
+  const docker = '/bin/docker --host unix:///run/reverie-engine/docker.sock';
+  it('retries a read of another laptop that came back with nothing', async () => {
+    const { planMoveLostRead } = await import('../src/plan-move.js');
+    expect(planMoveLostRead(`Command failed: ${docker} container inspect ${id}\n`)).toBe(true);
+    expect(planMoveLostRead(`Command failed: ${docker} exec ${id} /bin/cat /proc/1/stat\n`)).toBe(true);
+    expect(planMoveLostRead('DOCKER_RESOURCE_PROBE_DEADLINE')).toBe(true);
+  });
+  it('holds a read the Engine refused with a reason, and anything else', async () => {
+    const { planMoveLostRead } = await import('../src/plan-move.js');
+    expect(planMoveLostRead(`Command failed: ${docker} container inspect ${id}\nError: No such container: ${id}`)).toBe(false);
+    expect(planMoveLostRead(`Command failed: ${docker} container rm ${id}\n`)).toBe(false);
+    expect(planMoveLostRead('BOXED_RESOURCE_FOREIGN_CHILD')).toBe(false);
+    expect(planMoveLostRead(undefined)).toBe(false);
+  });
+});
