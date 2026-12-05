@@ -135,6 +135,20 @@ describe('immutable Docker target recipe DATA', () => {
       )
     ).toThrow();
   });
+  it('lets only a forced move start without the old conversation, from the same template', () => {
+    const render = (forceBusy: boolean, nativeId: string | null) =>
+      dockerPlanMoveTargetRecipe(
+        source,
+        account,
+        { ...input, forceBusy },
+        { sessionId: targetId, owner: undefined, at: 2 },
+        {},
+        { kind: 'resolved', nativeId }
+      );
+    expect(() => render(false, null)).toThrow('The closed source conversation is unconfirmed');
+    expect(render(true, null).saved.resumeSessionId).toBeUndefined();
+    expect(render(true, null).templateDigest).toBe(render(false, native).templateDigest);
+  });
   it('checks a stopped Codex conversation before reserving a same-provider move', () => {
     const codex: PlanAccount = { ...account, provider: 'openai', profile: { ...account.profile, provider: 'openai' } };
     const render = (sourceState: 'running' | 'stopped', resumeSessionId?: string) => dockerPlanMoveTargetRecipe(

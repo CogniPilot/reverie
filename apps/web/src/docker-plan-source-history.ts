@@ -56,6 +56,22 @@ export function dockerPlanSourceConfigRelative(
   return parts;
 }
 
+/**
+ * The provider folder a laptop's agent uses, as a path in the laptop. The laptop's own environment names it, unless
+ * the agent was started with a sign-in seat: that folder is named only when the agent starts, and the laptop shows it
+ * as the mount of the account. Otherwise it is the provider's default folder.
+ */
+export function dockerPlanSourceConfigPath(
+  provider: 'anthropic' | 'openai',
+  env: string | undefined,
+  mounts: readonly Readonly<{ Type: string; Destination: string }>[],
+  accountId: string
+): string {
+  if (env !== undefined) return env;
+  const seats = mounts.filter((m) => m.Type === 'bind' && m.Destination.endsWith('/accounts/' + accountId));
+  return seats.length === 1 ? seats[0]!.Destination : HOME + (provider === 'anthropic' ? '/.claude' : '/.codex');
+}
+
 /** Removes the group and other write bits from every directory of the history below one provider folder of the
  * home, as the laptop user, through held handles. Nothing else is changed: no file, no owner, no link target, no
  * folder on the way to the history and not the home. The source read and the plan installer refuse a history
@@ -115,15 +131,27 @@ try {
   process.umask(0o077);
   const home = held(HOME, 'home');
   if ((home.stat.mode & 0o777n) !== 0o700n) refuse('home-mode');
-  let at = home;
-  for (const name of relative) {
-    at = held('/proc/self/fd/' + at.fd + '/' + name, 'config');
-    if ((at.stat.mode & 0o022n) !== 0n) refuse('config-mode');
-  }
-  const path = '/proc/self/fd/' + at.fd + '/' + argv[1];
-  let seen = null;
-  try { seen = fs.lstatSync(path, { bigint: true }); } catch (error) {
-    if (!error || error.code !== 'ENOENT') refuse('history-unreadable');
+  const enter = (names) => {
+    let at = home;
+    for (const name of names) {
+      at = held('/proc/self/fd/' + at.fd + '/' + name, 'config');
+      if ((at.stat.mode & 0o022n) !== 0n) refuse('config-mode');
+    }
+    const path = '/proc/self/fd/' + at.fd + '/' + argv[1];
+    let seen = null;
+    try { seen = fs.lstatSync(path, { bigint: true }); } catch (error) {
+      if (!error || error.code !== 'ENOENT') refuse('history-unreadable');
+    }
+    return { path, seen };
+  };
+  let { path, seen } = enter(relative);
+  // The history link an earlier plan move installed, followed once and only into this home (as the read does).
+  if (seen && seen.isSymbolicLink()) {
+    const target = fs.readlinkSync(path), parts = target.split('/');
+    if (!target.startsWith('/home/agent/') || parts.length < 5 || parts.pop() !== argv[1]) refuse('history-link');
+    const names = parts.slice(3);
+    if (names.length > 32 || !names.every(component)) refuse('history-link');
+    ({ path, seen } = enter(names));
   }
   if (seen && seen.isDirectory()) {
     const history = held(path, 'history');

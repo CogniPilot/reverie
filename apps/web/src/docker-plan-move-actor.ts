@@ -15,9 +15,10 @@ import { DockerEmployeeProviderView } from './docker-employee-engine.js';
 import { DockerEmployeeInspect } from './docker-employee-engine-data.js';
 import { ephemeralRetainedProjection } from './docker-ephemeral-data.js';
 import { DockerPlanMoveWork } from './docker-plan-move-work.js';
-import { DockerPlanSourceHolder } from './docker-plan-source-holder.js';
+import { DockerPlanSourceHolder, type DockerPlanSourceCandidate } from './docker-plan-source-holder.js';
 import {
   dockerPlanHistoryNarrowName,
+  dockerPlanSourceConfigPath,
   dockerPlanSourceConfigRelative,
   narrowDockerPlanSourceHistory,
 } from './docker-plan-source-history.js';
@@ -145,6 +146,15 @@ function publishedWork(input: unknown): WorkRecord {
 }
 /** Cached login metadata and file digests cannot identify a refreshed OAuth
  * principal. Ordinary moves use the freshly selected canonical account. */
+const NO_CONVERSATION = 'The stopped source native conversation is unconfirmed';
+/** The old conversation cannot be read or found. It says nothing against the home, the source or the authority. */
+function conversationUnreadable(error: unknown): boolean {
+  return (
+    (error instanceof PlanMoveError && error.message === NO_CONVERSATION) ||
+    (error instanceof DockerEmployeeContinuationError &&
+      /^DOCKER_PLAN_(?:SOURCE_READ|HISTORY_NARROW)_|^DOCKER_PLAN_SOURCE_CONVERSATION_CHANGED$/.test(error.code))
+  );
+}
 export class DockerPlanAccountPrincipalUnconfirmed extends PlanMoveError {
   readonly code = 'DOCKER_PLAN_ACCOUNT_PRINCIPAL_UNCONFIRMED';
   constructor() {
@@ -859,43 +869,72 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     contextSource?: string;
     candidateSnapshot?: DockerPlanAccountSnapshot;
   }> {
-    const seed = journal.read().seed,
-      sameProvider = accountReplacementProfile(source.mode)?.provider === seed.target.provider;
+    const { seed, material } = journal.read(),
+      sameProvider = accountReplacementProfile(source.mode)?.provider === seed.target.provider,
+      fresh = { context: { source: { kind: 'none' as const }, roles: [], conversation: null } };
     if (!sameProvider) {
       await holder.open(record, journal);
-      return { context: { source: { kind: 'none' as const }, roles: [], conversation: null } };
-    }
-    const nativeId = nativeThreadProfile(source.mode ?? 'claude')?.read(source);
-    if (!nativeId) throw new PlanMoveError('The stopped source native conversation is unconfirmed', 409);
-    const relative = await this.#configRelative(record, journal);
-    if (relative) await this.#narrowHistory(record, journal, relative);
-    if (seed.source.record.version === 3) {
-      await holder.open(record, journal);
-      const initial = await this.#d.engine.planReplacementOriginal(seed.source.record, () => journal.current());
-      journal.current();
-      return holder.context(record, journal, { kind: 'generation', row: seed.source.record, initial, nativeId });
+      return fresh;
     }
     const candidate = await this.#candidate(record, journal, source);
     try {
-      await holder.open(record, journal, candidate);
-      // A provider folder inside the home is read through the home, also when a bind (a sign-in seat) shows it to
-      // the laptop elsewhere. Only a folder outside the home is an external account intake.
-      const result = await holder.context(
-        record,
-        journal,
-        relative
-          ? { kind: 'legacy', provider: seed.target.provider, nativeId, relative }
-          : { kind: candidate ? 'account' : 'legacy', provider: seed.target.provider, nativeId }
-      );
-      journal.current();
-      const actual = this.#d.ctx.store.getSession(source.id);
-      if (!actual || nativeThreadProfile(actual.mode ?? 'claude')?.read(actual) !== nativeId)
-        throw new PlanMoveError('The stopped source conversation changed during its read', 409);
-      return { ...result, candidateSnapshot: candidate?.snapshot };
+      // A forced move that already started fresh stays fresh: its material is on record.
+      if (material?.context.source.kind === 'none') {
+        await holder.open(record, journal, candidate);
+        return { ...fresh, candidateSnapshot: candidate?.snapshot };
+      }
+      try {
+        const carried = await this.#carried(record, journal, source, holder, candidate);
+        return { ...carried, candidateSnapshot: candidate?.snapshot };
+      } catch (error) {
+        if (!seed.forceBusy || material || !conversationUnreadable(error)) throw error;
+        // The owner forced this move: it goes through without the old conversation, which stays where it is. The
+        // holder is opened (again) first, so the home and the stopped source are proven all the same.
+        journal.current();
+        await holder.open(record, journal, candidate);
+        console.warn(
+          `[plans] forced move ${record.id}: the conversation could not be carried over ` +
+            `(${(error as Error).message}); it starts fresh and the history is kept`
+        );
+        return { ...fresh, candidateSnapshot: candidate?.snapshot };
+      }
     } catch (error) {
       candidate?.snapshot.close();
       throw error;
     }
+  }
+  async #carried(
+    record: Readonly<PlanMoveRecord>,
+    journal: PlanMoveDockerJournal,
+    source: SessionState,
+    holder: DockerPlanSourceHolder,
+    candidate: DockerPlanSourceCandidate | undefined
+  ): Promise<{ context: DockerPlanSourceContext; contextSource?: string }> {
+    const seed = journal.read().seed,
+      nativeId = nativeThreadProfile(source.mode ?? 'claude')?.read(source);
+    if (!nativeId) throw new PlanMoveError(NO_CONVERSATION, 409);
+    const relative = await this.#configRelative(record, journal);
+    if (relative) await this.#narrowHistory(record, journal, relative);
+    await holder.open(record, journal, candidate);
+    if (seed.source.record.version === 3) {
+      const initial = await this.#d.engine.planReplacementOriginal(seed.source.record, () => journal.current());
+      journal.current();
+      return holder.context(record, journal, { kind: 'generation', row: seed.source.record, initial, nativeId });
+    }
+    // A provider folder inside the home is read through the home, also when a bind (a sign-in seat) shows it to
+    // the laptop elsewhere. Only a folder outside the home is an external account intake.
+    const result = await holder.context(
+      record,
+      journal,
+      relative
+        ? { kind: 'legacy', provider: seed.target.provider, nativeId, relative }
+        : { kind: candidate ? 'account' : 'legacy', provider: seed.target.provider, nativeId }
+    );
+    journal.current();
+    const actual = this.#d.ctx.store.getSession(source.id);
+    if (!actual || nativeThreadProfile(actual.mode ?? 'claude')?.read(actual) !== nativeId)
+      throw new PlanMoveError('The stopped source conversation changed during its read', 409);
+    return result;
   }
   /** The stopped source's provider folder as a path inside the employee's home, or undefined when it lies outside
    * the home (`dockerPlanSourceConfigRelative`). It is read from the laptop's own environment and mounts. */
@@ -908,7 +947,12 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     const raw = z.array(DockerEmployeeInspect).length(1).parse(JSON.parse(text))[0]!,
       entries = raw.Config.Env.filter((e) => e.startsWith(key + '='));
     if (entries.length > 1) throw new PlanMoveError('The source account projection is ambiguous', 409);
-    const path = entries[0]?.slice(key.length + 1) ?? '/home/agent/' + (provider === 'anthropic' ? '.claude' : '.codex');
+    const path = dockerPlanSourceConfigPath(
+      provider,
+      entries[0]?.slice(key.length + 1),
+      raw.Mounts,
+      record.fromAccount
+    );
     return dockerPlanSourceConfigRelative(path, raw.Mounts, seed.source.record.destination!.home.source);
   }
   /** Makes the stopped source's history readable under the read's custody (`DOCKER_PLAN_HISTORY_NARROW_PROGRAM`).
@@ -953,8 +997,12 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
       key = account.provider === 'anthropic' ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME',
       entries = raw.Config.Env.filter((e) => e.startsWith(key + '='));
     if (entries.length > 1) throw new PlanMoveError('The source account projection is ambiguous', 409);
-    const path =
-      entries[0]?.slice(key.length + 1) ?? '/home/agent/' + (account.provider === 'anthropic' ? '.claude' : '.codex');
+    const path = dockerPlanSourceConfigPath(
+      account.provider,
+      entries[0]?.slice(key.length + 1),
+      raw.Mounts,
+      account.id
+    );
     const external =
       raw.Mounts.some(
         (m) =>
@@ -1009,7 +1057,8 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     journal.current();
     if (target.templateDigest !== seed.target.templateDigest)
       throw new PlanMoveError('The selected target recipe changed', 409);
-    if (accountReplacementProfile(source.mode)?.provider === seed.target.provider) {
+    const startsFresh = seed.forceBusy && context.source.kind === 'none';
+    if (accountReplacementProfile(source.mode)?.provider === seed.target.provider && !startsFresh) {
       const actual = this.#d.ctx.store.getSession(source.id);
       if (!actual || nativeThreadProfile(actual.mode ?? 'claude')?.read(actual) !== context.conversation?.nativeId)
         throw new PlanMoveError('The stopped source conversation changed', 409);
@@ -1129,7 +1178,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
           initial.contextInputDigest !== dockerContinuationDigest(state.material.context)
         )
           throw new PlanMoveError('The installed original material changed', 409);
-        await this.#accountProbe(row, () => journal.current(), 'initial');
+        await this.#accountProbe(row, () => journal.current());
         journal.current();
         await transaction.engine.initialPlanReplacementInstallation(row, () => journal.current());
         journal.current();
@@ -1192,7 +1241,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
       if (row.phase !== 'identity-ready') throw new PlanMoveError('The original target install is unconfirmed', 409);
       await holder.close(record, journal);
       journal.current();
-      await this.#accountProbe(row, () => journal.current(), 'initial');
+      await this.#accountProbe(row, () => journal.current());
       journal.current();
       await transaction.engine.observePlanReplacementInstallation(row, payload, selected.contextSource, () =>
         journal.current()
@@ -1249,7 +1298,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     );
     journal.current();
   }
-  async #accountProbe(row: WorkRecord, current: () => void, readMode: 'initial' | 'live' = 'live'): Promise<void> {
+  async #accountProbe(row: WorkRecord, current: () => void): Promise<void> {
     current();
     if (!row.destination) throw new PlanMoveError('The selected account target is unavailable', 409);
     const provider = row.planReplacement.account.provider;
@@ -1261,7 +1310,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
           projectionDigest: row.planReplacement.account.projectionDigest,
           provider,
           containerId: row.destination.containerId,
-        }, readMode)
+        })
       );
     } catch {
       current();
