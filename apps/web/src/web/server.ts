@@ -135,7 +135,12 @@ import { officeEscalationPorts } from '../supervisor-escalation-office.js';
 import { SupervisorEscalationStore } from '../supervisor-escalation-store.js';
 import { registerSupervisorEscalationRoutes } from './routes/supervisor-escalation-routes.js';
 import { OfficeSignInCopy } from '../plan-signin-office-copy.js';
-import { PlanSignInReconciler, describePlanSignInNotice, type SignInHolderPort } from '../plan-signin-reconciler.js';
+import {
+  PlanSignInReconciler,
+  describePlanSignInNotice,
+  laptopSignInHolderId,
+  type SignInHolderPort,
+} from '../plan-signin-reconciler.js';
 import { ownerStopPending } from '../owner-stop-journal.js';
 import { HostResumeHandler, HostWorkerResumeStream } from '../host-worker-resume.js';
 import { spendRebootRestore, autoRestorePinnedIfEnabled } from './routes/reboot-restore-routes.js';
@@ -2282,6 +2287,15 @@ export class WebServer extends EventEmitter {
           ?.subscriptionProfile;
         if (profile) this.planFallback?.noteMoneyScreen(profile.id, seen);
       },
+      // A goal the provider dropped at a refused sign-in is given again once the reconciler has read a usable
+      // sign-in in that laptop.
+      signIn: (employee) => {
+        const profile = this.companyService.registeredEmployees().find((e) => e.id === employee.id)?.runtimeRecipe
+          ?.subscriptionProfile;
+        const report = profile ? this.planSignIn?.report(profile.id) : undefined;
+        const holder = report?.holders.find((value) => value.id === laptopSignInHolderId(employee.id));
+        return report && holder ? { usable: holder.state === 'usable', checkedAt: report.checkedAt } : undefined;
+      },
       audit: (entry) => this.chatroomService.auditEntry({ ...entry }),
     });
     this.assignmentGoals = assignmentGoals;
@@ -2782,7 +2796,18 @@ export class WebServer extends EventEmitter {
       // employee's recorded laptop, filed under the plan they are on; a move's candidate keeps the sign-in of the
       // plan it moves TO in a folder of its own, and the move verifies exactly the account material it reserved. A
       // copy placed there from here would be another plan's, or one the move's own check refuses.
-      this.planSignIn = new PlanSignInReconciler({
+      const officeSignIn = (accountId: string) =>
+        new OfficeSignInCopy(async () => {
+          const account = await this.planService.account(accountId);
+          return account?.provider === 'anthropic' ? account.realDir : undefined;
+        });
+      const movingPlan = async (owner: string | undefined) =>
+        new Set(
+          (await planMoves.list(owner))
+            .filter((row) => !['completed', 'failed'].includes(row.phase))
+            .map((row) => row.employeeId)
+        );
+      const planSignIn = new PlanSignInReconciler({
         now: Date.now,
         ready: () => this.companyWakeReady && dockerRuntime.current(),
         plans: async () => {
@@ -2791,30 +2816,17 @@ export class WebServer extends EventEmitter {
           for (const employee of this.companyService.registeredEmployees()) {
             const profile = employee.runtimeRecipe?.subscriptionProfile;
             if (!profile || profile.provider !== 'anthropic' || employee.bindingMigration) continue;
-            if (!moving.has(employee.owner))
-              moving.set(
-                employee.owner,
-                new Set(
-                  (await planMoves.list(employee.owner))
-                    .filter((row) => !['completed', 'failed'].includes(row.phase))
-                    .map((row) => row.employeeId)
-                )
-              );
+            if (!moving.has(employee.owner)) moving.set(employee.owner, await movingPlan(employee.owner));
             if (moving.get(employee.owner)!.has(employee.id)) continue;
             const holder = dockerRuntime.signInHolder(employee.id, employee.name, profile.id);
             if (holder) laptops.set(profile.id, [...(laptops.get(profile.id) ?? []), holder]);
           }
           return [...laptops].map(([accountId, holders]) => ({
             accountId,
-            holders: [
-              new OfficeSignInCopy(async () => {
-                const account = await this.planService.account(accountId);
-                return account?.provider === 'anthropic' ? account.realDir : undefined;
-              }),
-              ...holders,
-            ],
+            holders: [officeSignIn(accountId), ...holders],
           }));
         },
+        office: officeSignIn,
         log: (line) => console.log(line),
         // A plan that is signed in nowhere is told once in each owner's office room, with who runs on it, before
         // those employees stop at a sign-in screen. Only the account holder can sign a plan in.
@@ -2834,6 +2846,26 @@ export class WebServer extends EventEmitter {
             this.chatroomService.post(room.id, { kind: 'system', name: 'Plans' }, line, 'all', { deliver: false });
           }
         },
+      });
+      this.planSignIn = planSignIn;
+      // A laptop is a holder above once its agent runs. The copy a stopped laptop kept is days old by then and its
+      // agent's first request is refused ("Login expired"), so the laptop's set-up asks for one pass that includes
+      // its copy before it starts the agent. The same employees are left out as above.
+      dockerRuntime.bindLaunchSignIn(async (employeeId) => {
+        const employee = this.companyService.registeredEmployees().find((value) => value.id === employeeId);
+        const profile = employee?.runtimeRecipe?.subscriptionProfile;
+        if (!employee || !profile || profile.provider !== 'anthropic' || employee.bindingMigration) return;
+        if ((await movingPlan(employee.owner)).has(employee.id)) return;
+        const holder = dockerRuntime.signInHolder(employee.id, employee.name, profile.id, true);
+        if (!holder) return;
+        const report = await planSignIn.prepare(profile.id, holder);
+        // One line for each start, so that a start whose copy was not looked at can be told from one that was.
+        const state = report?.holders.find((value) => value.id === holder.id)?.state;
+        const placed = report?.transfers.some((value) => value.to === holder.id && value.outcome === 'written');
+        console.log(
+          `[signin-sync] ${profile.id}: before ${employee.name}'s agent starts, the laptop's copy ` +
+            (placed ? 'was replaced' : state === 'usable' ? 'is current' : state ? `is ${state}` : 'could not be read')
+        );
       });
     }
     if (dockerRuntime) {

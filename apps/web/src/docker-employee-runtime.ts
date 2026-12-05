@@ -287,6 +287,10 @@ const runtimeOrigin = Symbol('actual boxed runtime configuration');
  * until it returns, no second attach of that laptop is started.
  */
 export const VIEW_RESTORE_DEADLINE_MS = 3 * 60_000;
+/** The most a laptop's set-up waits for its copy of the plan sign-in to be made current before it starts the agent. */
+export const LAUNCH_SIGN_IN_WAIT_MS = 20_000;
+const SIGN_IN_PHASES: readonly string[] = ['provider-issued', 'ready'];
+const LAUNCHING_SIGN_IN_PHASES: readonly string[] = ['identity-ready', ...SIGN_IN_PHASES];
 /** Whether the office keeps a terminal attached to this employee's laptop. */
 function wantsView(
   employee: CompanyEmployee
@@ -301,6 +305,7 @@ export class DockerEmployeeRuntime {
   #planMoves?:PlanMoveStore;
   #absentPlanMoves?: DockerAbsentReprovisionPlanMoves;
   #seatPlans?: Pick<PlanService, 'account'>;
+  #launchSignIn?: (employeeId: string) => Promise<void>;
   #restorationReports: readonly DockerExistingViewRestoration[] = [];
   readonly #restorationFailures = new Map<string, unknown>();
   #restoring?: Promise<readonly DockerExistingViewRestoration[]>;
@@ -570,8 +575,13 @@ export class DockerEmployeeRuntime {
           throw Error('Canonical published plan replacement changed');
       }
     );
-    const provider = new DockerEmployeeSessionProvider(store, ctx, configuration.apiUrl, (row, workingDir, current) =>
-      engine.observeCodexWorkspace(row, workingDir, current)
+    const provider = new DockerEmployeeSessionProvider(
+      store,
+      ctx,
+      configuration.apiUrl,
+      (row, workingDir, current) => engine.observeCodexWorkspace(row, workingDir, current),
+      undefined,
+      (row) => this.#prepareLaunchSignIn(row.employeeId)
     );
     const service = new DockerEmployeeContinuation(
       store,
@@ -807,6 +817,29 @@ export class DockerEmployeeRuntime {
     if (this.#seatPlans && this.#seatPlans !== plans) throw Error('Original plan account service required');
     this.#seatPlans = plans;
   }
+  /** Server composition only: the step that makes one laptop's copy of its plan sign-in current before an agent
+   * is started in it. Until it is bound, an agent starts with the copy its laptop has. */
+  bindLaunchSignIn(prepare: (employeeId: string) => Promise<void>): void {
+    if (this.#launchSignIn && this.#launchSignIn !== prepare) throw Error('Original launch sign-in step required');
+    this.#launchSignIn = prepare;
+  }
+  /** Bounded: a laptop that does not answer delays its agent's start by LAUNCH_SIGN_IN_WAIT_MS at most. */
+  async #prepareLaunchSignIn(employeeId: string): Promise<void> {
+    const prepare = this.#launchSignIn;
+    if (!prepare) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        prepare(employeeId),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, LAUNCH_SIGN_IN_WAIT_MS);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   /** The office's signed-in copy of one plan account, captured exactly as a
    * plan move captures its target: held private files, re-verified on use.
    * An account that cannot be read that way is reported as not signed in. */
@@ -834,13 +867,21 @@ export class DockerEmployeeRuntime {
   }
   /** Server composition only: one employee's running laptop as a holder of its plan's sign-in. The laptop is the
    * recorded destination of a finished set-up; the holder stops answering once that record names another
-   * container or the runtime is no longer current. Nothing is read or written until the reconciler asks. */
-  signInHolder(employeeId: string, label: string, profileId: string): DockerLaptopSignInHolder | undefined {
+   * container or the runtime is no longer current. Nothing is read or written until the reconciler asks.
+   * `launching`: also the laptop of a set-up that has its identity and starts its agent next, for the one pass
+   * its launch asks for (`bindLaunchSignIn`). A plan replacement is never one: its move owns its sign-in. */
+  signInHolder(
+    employeeId: string,
+    label: string,
+    profileId: string,
+    launching = false
+  ): DockerLaptopSignInHolder | undefined {
     const a = this.#attached;
     if (!a || !this.current()) return undefined;
     const row = a.store.record(employeeId),
       containerId = row?.destination?.containerId;
-    if (!row || !containerId || !['provider-issued', 'ready'].includes(row.phase)) return undefined;
+    const phases = launching && row?.version !== 3 ? LAUNCHING_SIGN_IN_PHASES : SIGN_IN_PHASES;
+    if (!row || !containerId || !phases.includes(row.phase)) return undefined;
     return new DockerLaptopSignInHolder(
       a.command,
       { id: laptopSignInHolderId(employeeId), label, containerId, profileId },

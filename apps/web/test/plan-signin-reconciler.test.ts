@@ -268,6 +268,76 @@ describe('PlanSignInReconciler', () => {
   });
 });
 
+describe('a laptop whose agent is started next', () => {
+  // 2026-12-05: Vale's laptop kept the copy of three days before. The office had renewed the sign-in since, so
+  // the agent's own renewal was refused at its first request and the agent stopped at "Login expired".
+  function prepared(listed: Copy[], office?: Copy) {
+    const state = { now: START, ready: true, lines: [] as string[] };
+    const reconciler = new PlanSignInReconciler(
+      {
+        now: () => state.now,
+        ready: () => state.ready,
+        plans: async () => (listed.length ? [{ accountId: plan, holders: listed }] : []),
+        ...(office ? { office: () => office } : {}),
+        log: (line) => state.lines.push(line),
+      },
+      LIMITS
+    );
+    return { state, reconciler };
+  }
+
+  it('gets the sign-in the office holds now, on a plan no running laptop uses', async () => {
+    const live = file(START + 8 * HOUR, 5);
+    const office = new Copy('office', live),
+      vale = new Copy('laptop:vale', file(START - 70 * HOUR, 1));
+    const { state, reconciler } = prepared([], office);
+    expect(await reconciler.prepare(plan, vale)).toMatchObject({
+      usable: true,
+      transfers: [{ from: 'office', to: 'laptop:vale', reason: 'older-copy', outcome: 'written' }],
+    });
+    expect(vale.text).toBe(live);
+    expect(state.lines).toEqual([
+      `[signin-sync] ${plan}: vale now has the sign-in the office holds (it had an earlier copy; ${short(live)})`,
+    ]);
+  });
+
+  it('is read with every holder of its plan, and a copy its client emptied is replaced too', async () => {
+    const live = file(START + 8 * HOUR, 5);
+    const office = new Copy('office', file(START + HOUR, 4)),
+      ada = new Copy('laptop:ada', live),
+      vale = new Copy('laptop:vale', emptied);
+    const { reconciler } = prepared([office, ada], office);
+    await reconciler.prepare(plan, vale);
+    expect(vale.text).toBe(live);
+    expect(office.text).toBe(live);
+    expect(ada.writes).toBe(0);
+  });
+
+  it('keeps a usable copy of another sign-in, and the newer copy of the same one goes to the office', async () => {
+    const other = file(START - HOUR, 7, GRANT + 30 * HOUR);
+    const office = new Copy('office', file(START + HOUR, 4)),
+      vale = new Copy('laptop:vale', other);
+    const { reconciler } = prepared([], office);
+    await reconciler.prepare(plan, vale);
+    expect(vale.text).toBe(other);
+    const newer = file(START + 8 * HOUR, 5);
+    vale.text = newer;
+    await reconciler.prepare(plan, vale);
+    expect(office.text).toBe(newer);
+  });
+
+  it('does nothing while the office is not ready or has no copy to compare with', async () => {
+    const stale = file(START - 70 * HOUR, 1);
+    const vale = new Copy('laptop:vale', stale);
+    const none = prepared([]);
+    expect(await none.reconciler.prepare(plan, vale)).toBeUndefined();
+    const waiting = prepared([], new Copy('office', file(START + 8 * HOUR, 5)));
+    waiting.state.ready = false;
+    expect(await waiting.reconciler.prepare(plan, vale)).toBeUndefined();
+    expect(vale.text).toBe(stale);
+  });
+});
+
 describe('OfficeSignInCopy', () => {
   const roots: string[] = [];
   afterEach(() => {

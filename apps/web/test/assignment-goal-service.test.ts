@@ -9,6 +9,7 @@ import {
   GOAL_MIN_INTERVAL_MS,
   GOAL_OFFICE_SPACING_MS,
   GOAL_RETRY_BACKOFF_MS,
+  GOAL_SIGN_IN_RESETS,
   RULES_REMINDER_MIN_INTERVAL_MS,
   type AssignmentGoalAuditEntry,
   type AssignmentGoalDeps,
@@ -20,7 +21,15 @@ import type { Issue } from '../src/board-types.js';
 import type { ChatRoom } from '../src/chatroom-store.js';
 import type { ModelEmployee } from '../src/employee-model-service.js';
 import type { SessionContextReset } from '../src/session.js';
-import { HOUR, NO_GOAL, goalCleared, issue, room, withGoal } from './fixtures/assignment-goal-fixtures.js';
+import {
+  GOAL_LOST_TO_SIGN_IN,
+  HOUR,
+  NO_GOAL,
+  goalCleared,
+  issue,
+  room,
+  withGoal,
+} from './fixtures/assignment-goal-fixtures.js';
 import { DRAFT, IDLE, MENU, NOW, WORKING, frame } from './fixtures/claude-model-frames.js';
 
 class FakeSession implements GoalSession {
@@ -256,6 +265,71 @@ describe('setting the goal of an employee with open assignments', () => {
     h.session.screen = NO_GOAL;
     await h.service.tick();
     expect(typed(h.session)[2]).toContain('i-3 "Task i-3"');
+  });
+
+  describe('a goal the provider dropped at a refused sign-in', () => {
+    const later = GOAL_OFFICE_SPACING_MS;
+    it('is given again once a read made after the loss found a usable sign-in in the laptop', async () => {
+      let read: { usable: boolean; checkedAt: number } | undefined;
+      const h = harness({ rooms: [], deps: { signIn: () => read } });
+      await h.service.tick();
+      h.advance(later);
+      h.session.screen = GOAL_LOST_TO_SIGN_IN;
+      // No read of the laptop's sign-in yet, then one from before the loss, then one that found it emptied.
+      await h.service.tick();
+      read = { usable: true, checkedAt: NOW };
+      await h.service.tick();
+      read = { usable: false, checkedAt: NOW + later + 1 };
+      await h.service.tick();
+      expect(typed(h.session)).toEqual([GOAL_1]);
+      // The office put the sign-in back: the goal is given again, well within the usual time between two goals.
+      read = { usable: true, checkedAt: NOW + later + 2 };
+      await h.service.tick();
+      expect(later).toBeLessThan(GOAL_MIN_INTERVAL_MS);
+      expect(typed(h.session)).toEqual([GOAL_1, GOAL_1]);
+      expect(h.service.status('ada').state).toBe('set');
+    });
+
+    it('is still given again after the line scrolled away while the sign-in was put right', async () => {
+      let read: { usable: boolean; checkedAt: number } | undefined;
+      const h = harness({ rooms: [], deps: { signIn: () => read } });
+      await h.service.tick();
+      h.advance(later);
+      h.session.screen = GOAL_LOST_TO_SIGN_IN;
+      await h.service.tick();
+      h.session.screen = NO_GOAL;
+      await h.service.tick();
+      expect(typed(h.session)).toEqual([GOAL_1]);
+      read = { usable: true, checkedAt: NOW + later + 1 };
+      await h.service.tick();
+      expect(typed(h.session)).toEqual([GOAL_1, GOAL_1]);
+    });
+
+    it(`is given again ${GOAL_SIGN_IN_RESETS} times at most, then stays ended like any goal that went by itself`, async () => {
+      let at = NOW;
+      const h = harness({ rooms: [], deps: { signIn: () => ({ usable: true, checkedAt: at }) } });
+      await h.service.tick();
+      for (let round = 0; round < GOAL_SIGN_IN_RESETS + 2; round++) {
+        at = h.advance(later);
+        h.session.screen = GOAL_LOST_TO_SIGN_IN;
+        await h.service.tick();
+        await h.service.tick();
+      }
+      expect(typed(h.session)).toHaveLength(1 + GOAL_SIGN_IN_RESETS);
+      expect(h.service.status('ada').state).toBe('ended');
+    });
+
+    it('waits the usual time between two goals where nothing reads the sign-in', async () => {
+      const h = harness({ rooms: [] });
+      await h.service.tick();
+      h.advance(later);
+      h.session.screen = GOAL_LOST_TO_SIGN_IN;
+      await h.service.tick();
+      expect(typed(h.session)).toEqual([GOAL_1]);
+      h.advance(GOAL_MIN_INTERVAL_MS);
+      await h.service.tick();
+      expect(typed(h.session)).toEqual([GOAL_1, GOAL_1]);
+    });
   });
 
   it('does not type the same goal again after it ended by itself, until a new conversation removed it', async () => {
