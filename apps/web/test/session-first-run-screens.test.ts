@@ -1146,3 +1146,19 @@ describe('a parked pane after an office restart, and the usage-limit menu', () =
     expect(writes).toEqual([]);
   });
 });
+
+describe("Codex's folder trust question", () => {
+  const screen = (selected: string, other: string) =>
+    'Folder access\n/reverie_workspace/cases/expert-bev\nTrust this folder? Codex can read, edit, and run files here.\n' +
+    `› ${selected}\n  ${other}\nenter continue · esc back`;
+  it('is answered by confirming the trusted option, and steered back to it', () => {
+    expect(readProviderScreen(screen('1. Trust and continue', '2. Back to Agent Command Center'))).toMatchObject({
+      screen: { id: 'codex-workspace-trust' },
+      key: '\r',
+    });
+    expect(readProviderScreen(screen('2. Back to Agent Command Center', '1. Trust and continue'))?.key).not.toBe('\r');
+  });
+  it('is left alone when a conversation only quotes it above the composer', () => {
+    expect(readProviderScreen(screen('1. Trust and continue', '2. Back to Agent Command Center') + '\n› Ask Codex')).toBeNull();
+  });
+});

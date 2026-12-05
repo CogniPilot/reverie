@@ -117,3 +117,14 @@ export function dockerPoolMetadataDigest(state: CompanyState): string {
     observations: state.dockerPoolObservations ?? [],
   });
 }
+
+/** What the fixed `configure-pool-cpu-max` writer prints: the pool as it read it back, and the laptops it bound. */
+export const DockerPoolCpuMaxAcknowledgement = z
+  .object({
+    version: z.literal(1),
+    purpose: z.literal('reverie-boxed-pool-cpu-max-ack-v1'),
+    observation: DockerResourceObservation,
+    members: z.array(processIdentity).max(64),
+  })
+  .strict()
+  .refine((value) => value.observation.worker === null);

@@ -30,6 +30,7 @@ import { dockerPlanJournalFixture } from './helpers/docker-plan-move-fixture.js'
 // it grants no native proof, and unexpected native commands still fail.
 const taskPorts = vi.hoisted(() => new WeakMap<object, DockerContinuationTaskJournal & EphemeralJournal>());
 const resourcePins = vi.hoisted(() => new WeakMap<object, string | undefined>());
+const resourceCeilings = vi.hoisted(() => new WeakMap<object, (() => readonly string[]) | undefined>());
 vi.mock('../src/docker-contained-resource-controller.js', async (original) => {
   const actual = await original<typeof import('../src/docker-contained-resource-controller.js')>();
   return {
@@ -38,16 +39,19 @@ vi.mock('../src/docker-contained-resource-controller.js', async (original) => {
       constructor(...args: ConstructorParameters<typeof actual.DockerContainedResources>) {
         super(...args);
         resourcePins.set(this, args[2].poolRestoreHelperImageId);
+        resourceCeilings.set(this, args[2].approvedPoolCpuMax);
       }
     },
   };
 });
 
 it.each([
-  'poolRestoreHelperImageId',
-  'leafWriterHelperImageId',
-  'previousLeafWriterHelperImageIds',
-])('forwards the optional %s at the actual Actor work-construction boundary', (pin) => {
+  ['poolRestoreHelperImageId', 'this.#d.configuration.poolRestoreHelperImageId'],
+  ['leafWriterHelperImageId', 'this.#d.configuration.leafWriterHelperImageId'],
+  ['previousLeafWriterHelperImageIds', 'this.#d.configuration.previousLeafWriterHelperImageIds'],
+  // Without the owner's approved group CPU ceilings a move reads a pool that carries one as changed.
+  ['approvedPoolCpuMax', 'this.#d.approvedPoolCpuMax'],
+])('forwards the optional %s at the actual Actor work-construction boundary', (pin, expected) => {
   const file = new URL('../src/docker-plan-move-actor.ts', import.meta.url);
   const source = ts.createSourceFile(file.pathname, fs.readFileSync(file, 'utf8'), ts.ScriptTarget.Latest, true);
   const actor = source.statements.find(
@@ -73,7 +77,7 @@ it.each([
             ts.isPropertyAssignment(node) && node.name.getText(source) === pin
         )
       : undefined;
-  expect(field?.initializer.getText(source)).toBe('this.#d.configuration.' + pin);
+  expect(field?.initializer.getText(source)).toBe(expected);
 });
 vi.mock('../src/docker-employee-engine.js', async (original) => {
   const actual = await original<typeof import('../src/docker-employee-engine.js')>();
@@ -164,6 +168,7 @@ async function fixture(phase: DockerEmployeePlanReplacementWorkRecord['phase'] =
       boxId: '7'.repeat(64),
       helperImageId: 'sha256:' + '8'.repeat(64),
       poolRestoreHelperImageId: 'sha256:' + '9'.repeat(64),
+      approvedPoolCpuMax: () => ['2400000 100000'],
       target: { ...f.work.workerImage, sourceImageIds: [f.work.workerImage.imageId] },
       canonical: new CompanyDockerContinuationStore(company, () => undefined),
       moves,
@@ -174,6 +179,8 @@ async function fixture(phase: DockerEmployeePlanReplacementWorkRecord['phase'] =
   );
   cleanup.push(() => work.close());
   expect(resourcePins.get(work.resources)).toBe('sha256:' + '9'.repeat(64));
+  // The move's own pool checks accept the group CPU ceilings the owner approved.
+  expect(resourceCeilings.get(work.resources)?.()).toEqual(['2400000 100000']);
   const calls: string[] = [];
   let observe: DockerContainerObservation | null = {
     original: destination,

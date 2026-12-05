@@ -159,7 +159,7 @@ describe('native source fact origin after image qualification', () => {
     let clock = 1000;
     vi.spyOn(performance, 'now').mockImplementation(() => clock);
     const proof = await f.reader.capture(f.row, f.binding, () => {}, true);
-    clock += 5000;
+    clock += 20_000;
     expect(() => proof.require(f.row, f.binding)).not.toThrow();
     expect(warning).not.toHaveBeenCalled();
     clock++;
@@ -168,7 +168,7 @@ describe('native source fact origin after image qualification', () => {
     const [message, detail] = warning.mock.calls[0]!;
     expect(message).toBe('[docker-plan-source] proof expired');
     expect(Object.keys(detail).sort()).toEqual(['ageMs', 'stack']);
-    expect(detail.ageMs).toBe(5001);
+    expect(detail.ageMs).toBe(20_001);
     expect(Number.isFinite(detail.ageMs)).toBe(true);
     expect(detail.stack).toContain('DockerPlanSourceProof.require');
     expect(detail.stack.length).toBeLessThanOrEqual(4096);
@@ -194,7 +194,7 @@ describe('native source fact origin after image qualification', () => {
     let clock = 1000;
     vi.spyOn(performance, 'now').mockImplementation(() => clock);
     const proof = await f.reader.capture(f.row, f.binding, () => {}, true);
-    clock += 5001;
+    clock += 20_001;
     expect(() => proof.require(f.row, f.binding)).toThrow('DOCKER_PLAN_SOURCE_UNCONFIRMED');
     expect(() => proof.require(f.row, f.binding)).toThrow('DOCKER_PLAN_SOURCE_UNCONFIRMED');
     expect(warning).toHaveBeenCalledOnce();
@@ -225,11 +225,11 @@ describe('native source fact origin after image qualification', () => {
       // Image qualification may make preliminary native reads. Returned facts
       // still come from the subsequent fresh SourceReader first/last samples.
       await f.command.run(['container', 'inspect', f.binding.containerId]);
-      clock += 6000;
+      clock += 21_000;
     });
     const proof = await f.reader.capture(f.row, f.binding, () => {}, true);
     expect(proof.observation(f.row, f.binding).kind).toBe(running ? 'running' : 'stopped');
-    clock += 5000;
+    clock += 20_000;
     expect(() => proof.require(f.row, f.binding)).not.toThrow();
     clock++;
     expect(() => proof.require(f.row, f.binding)).toThrow('DOCKER_PLAN_SOURCE_UNCONFIRMED');
@@ -250,7 +250,7 @@ describe('native source fact origin after image qualification', () => {
         const reply = await read(args);
         if (first && args[0] === 'container' && args[1] === 'inspect') {
           first = false;
-          clock += 5001;
+          clock += 20_001;
         }
         return reply;
       });
@@ -269,12 +269,12 @@ describe('native source fact origin after image qualification', () => {
       const read = vi.mocked(f.command.run).getMockImplementation()!;
       vi.mocked(f.command.run).mockImplementation(async (args) => {
         const reply = await read(args);
-        if (args.includes('status')) clock += 5001;
+        if (args.includes('status')) clock += 20_001;
         return reply;
       });
     } else {
       f.view.mockImplementation(async () => {
-        clock += 5001;
+        clock += 20_001;
         throw Error('viewer absent');
       });
     }
@@ -290,7 +290,7 @@ describe('native source fact origin after image qualification', () => {
         admitted = true;
       vi.spyOn(performance, 'now').mockImplementation(() => clock);
       f.qualifyImage.mockImplementation(async () => {
-        clock += 6000;
+        clock += 21_000;
         if (change === 'image-failure') throw Error('image qualification refused');
         if (change === 'revoked') admitted = false;
         else f.row.sourceDigest = hex('0');

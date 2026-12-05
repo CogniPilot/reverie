@@ -1005,7 +1005,7 @@ describe('captured native plan actor before paid dispatch', () => {
     const targetImage = f.engine.replacementTargetImage.bind(f.engine);
     vi.spyOn(f.engine, 'replacementTargetImage').mockImplementation(async (source, current) => {
       const image = await targetImage(source, current);
-      clock += 6000; // Controlled slow immutable setup, not a real latency claim.
+      clock += 21_000; // Controlled slow immutable setup, not a real latency claim.
       current();
       return image;
     });
@@ -1037,7 +1037,7 @@ describe('captured native plan actor before paid dispatch', () => {
       }
       vi.spyOn(f.engine, 'replacementTargetImage').mockImplementation(async (source, current) => {
         const image = await targetImage(source, current);
-        clock += 6000;
+        clock += 21_000;
         if (change === 'runtime-current') f.keyLost();
         if (change === 'recipe' || change === 'binding')
           await f.companyStore.update((company) => {
@@ -1217,7 +1217,7 @@ describe('fresh source selection within its native proof lifetime', () => {
     f.run.mockClear();
     const snapshot = await f.actor.snapshot(f.record.employeeId, f.record.owner);
     expect(snapshot).toMatchObject({ backend: 'docker', sessionId: f.saved.id, sessionGeneration: 1 });
-    expect(clock - started).toBeLessThan(5000);
+    expect(clock - started).toBeLessThan(20_000);
     expect(f.run).toHaveBeenCalled();
     expect(f.nativeCreate).not.toHaveBeenCalled();
     expect(
@@ -1733,12 +1733,12 @@ describe('cold legacy disjoint native admission', { timeout: 60_000 }, () => {
     sourceObservationTime = 1000;
     vi.spyOn(performance, 'now').mockImplementation(() => sourceObservationTime);
   });
-  it('expires an actual disjoint native proof after five seconds and never revives it', async () => {
+  it('expires an actual disjoint native proof after its lifetime and never revives it', async () => {
     const { f, old, store } = await disjointFixture();
     const proof = await f.actor.admitDisjointGeneration!(f.input.employeeId, undefined, [old]);
     const requireCurrent = () => requireDockerPlanDisjointGeneration(proof, [old], f.input.employeeId, undefined);
     expect(requireCurrent).not.toThrow();
-    sourceObservationTime += 5000;
+    sourceObservationTime += 20_000;
     expect(requireCurrent).not.toThrow();
     sourceObservationTime++;
     expect(requireCurrent).toThrow('DOCKER_PLAN_SOURCE_UNCONFIRMED');

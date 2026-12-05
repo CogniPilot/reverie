@@ -24,7 +24,7 @@ enum Content {
     Symlink(Vec<u8>),
 }
 #[derive(Clone, Debug, Eq, PartialEq)]
-struct Entry {
+pub(super) struct Entry {
     relative: PathBuf,
     content: Content,
     mode: u32,
@@ -40,7 +40,13 @@ struct Entry {
     links: u64,
 }
 impl Entry {
+    pub(super) fn unchanged(&self, stamp: &native::Stamp) -> bool {
+        self.source == *stamp
+    }
     fn same_restored(&self, other: &Self) -> bool {
+        self.same_copy(other) && self.hardlink == other.hardlink
+    }
+    fn same_copy(&self, other: &Self) -> bool {
         self.relative == other.relative
             && self.content == other.content
             && self.mode == other.mode
@@ -50,13 +56,51 @@ impl Entry {
             && self.mtime == other.mtime
             && self.attrs == other.attrs
             && self.acl == other.acl
-            && self.hardlink == other.hardlink
     }
 }
 pub(super) struct Manifest {
     entries: Vec<Entry>,
     bytes: u64,
     attribute_bytes: usize,
+}
+/// Entries observed earlier, by path. An entry is taken over only while its
+/// whole stamp, change time included, is still the one it was read under.
+pub(super) type Known = BTreeMap<PathBuf, Entry>;
+/// A file written less than this before a live read is read again after the
+/// stop: a page that a writer has mapped can change without a new change time
+/// until it is written back.
+pub(super) const SETTLED_SECONDS: i64 = 900;
+/// One walk of the console.
+struct Scan<'a> {
+    output: &'a Arc<Directory>,
+    tools: &'a Tools,
+    end: Instant,
+    known: Option<&'a Known>,
+    /// The console still runs: an entry that changes or goes away meanwhile is
+    /// left out instead of refusing the walk. Holds the newest settled time.
+    live: Option<i64>,
+}
+impl Scan<'_> {
+    fn tolerates(&self, error: &SnapshotError) -> bool {
+        self.live.is_some()
+            && match error.code() {
+                "SNAPSHOT_SOURCE_CHANGED"
+                | "SNAPSHOT_DIRECTORY_CHANGED"
+                | "SNAPSHOT_UNSUPPORTED_FILE_TYPE"
+                | "SNAPSHOT_ATTRIBUTE_AMBIGUOUS"
+                | "SNAPSHOT_GETFATTR"
+                | "SNAPSHOT_GETFACL" => Instant::now() < self.end,
+                "SNAPSHOT_IO" => std::error::Error::source(error)
+                    .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+                    .is_some_and(|cause| cause.kind() == std::io::ErrorKind::NotFound),
+                _ => false,
+            }
+    }
+    fn known(&self, relative: &Path, stamp: &native::Stamp) -> Option<&Entry> {
+        self.known?
+            .get(relative)
+            .filter(|entry| entry.source == *stamp)
+    }
 }
 impl Manifest {
     pub(super) fn capture(
@@ -65,27 +109,131 @@ impl Manifest {
         tools: &Tools,
         end: Instant,
     ) -> Result<Self> {
+        Self::capture_reusing(root, output, tools, None, end)
+    }
+    /// As `capture`, but an entry whose stamp is unchanged keeps what `known`
+    /// read of it, so that only changed entries are read again.
+    pub(super) fn capture_reusing(
+        root: &Arc<Directory>,
+        output: &Arc<Directory>,
+        tools: &Tools,
+        known: Option<&Known>,
+        end: Instant,
+    ) -> Result<Self> {
+        let mut manifest = Self::scan(
+            root,
+            &Scan {
+                output,
+                tools,
+                end,
+                known,
+                live: None,
+            },
+        )?;
+        manifest.hardlinks()?;
+        root.check()?;
+        Ok(manifest)
+    }
+    /// What can be read of a console that still runs. It is never a complete
+    /// manifest: entries in motion are missing from it.
+    pub(super) fn capture_live(
+        root: &Arc<Directory>,
+        output: &Arc<Directory>,
+        tools: &Tools,
+        settled_seconds: i64,
+        end: Instant,
+    ) -> Result<Self> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| SnapshotError::refused("SNAPSHOT_CLOCK"))?
+            .as_secs();
+        let settled = i64::try_from(now)
+            .ok()
+            .and_then(|now| now.checked_sub(settled_seconds))
+            .ok_or_else(|| SnapshotError::refused("SNAPSHOT_CLOCK"))?;
+        Self::scan(
+            root,
+            &Scan {
+                output,
+                tools,
+                end,
+                known: None,
+                live: Some(settled),
+            },
+        )
+    }
+    fn scan(root: &Arc<Directory>, scan: &Scan<'_>) -> Result<Self> {
         root.check()?;
         let mut manifest = Self {
             entries: Vec::new(),
             bytes: 0,
             attribute_bytes: 0,
         };
-        manifest.walk(root, output, tools, Path::new("console"), end)?;
+        manifest.walk(root, Path::new("console"), scan)?;
         manifest.entries.sort_by(|a, b| a.relative.cmp(&b.relative));
-        manifest.hardlinks()?;
         root.check()?;
         Ok(manifest)
     }
-    fn walk(
-        &mut self,
-        root: &Arc<Directory>,
-        output: &Arc<Directory>,
-        tools: &Tools,
-        relative: &Path,
-        end: Instant,
-    ) -> Result<()> {
-        deadline(end)?;
+    /// The entries of this live manifest that the restored copy holds exactly.
+    pub(super) fn settled(&self, restored: &Self) -> Known {
+        let copies: BTreeMap<&Path, &Entry> = restored
+            .entries
+            .iter()
+            .map(|entry| (entry.relative.as_path(), entry))
+            .collect();
+        self.entries
+            .iter()
+            .filter(|entry| {
+                copies
+                    .get(entry.relative.as_path())
+                    .is_some_and(|copy| entry.same_copy(copy))
+            })
+            .map(|entry| (entry.relative.clone(), entry.clone()))
+            .collect()
+    }
+    pub(super) fn known(&self) -> Known {
+        self.entries
+            .iter()
+            .map(|entry| (entry.relative.clone(), entry.clone()))
+            .collect()
+    }
+    pub(super) fn paths(&self) -> impl Iterator<Item = &Path> {
+        self.entries.iter().map(|entry| entry.relative.as_path())
+    }
+    pub(super) fn is_directory(&self, path: &Path) -> bool {
+        self.entries
+            .binary_search_by(|entry| entry.relative.as_path().cmp(path))
+            .is_ok_and(|index| matches!(self.entries[index].content, Content::Directory))
+    }
+    /// Entries that were read for this manifest instead of taken from `known`.
+    pub(super) fn changed<'a>(&'a self, known: &'a Known) -> impl Iterator<Item = &'a Path> {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                known
+                    .get(&entry.relative)
+                    .is_none_or(|old| old.source != entry.source)
+            })
+            .map(|entry| entry.relative.as_path())
+    }
+    fn walk(&mut self, root: &Arc<Directory>, relative: &Path, scan: &Scan<'_>) -> Result<()> {
+        let entries = self.entries.len();
+        match self.visit(root, relative, scan) {
+            Err(error) if scan.tolerates(&error) => {
+                // What was already read below a directory in motion stands on
+                // its own stamps; only a file that moved is left out.
+                if self.entries.get(entries).is_some_and(|entry| {
+                    entry.relative == relative && !matches!(entry.content, Content::Directory)
+                }) {
+                    self.entries.truncate(entries);
+                }
+                Ok(())
+            }
+            result => result,
+        }
+    }
+    fn visit(&mut self, root: &Arc<Directory>, relative: &Path, scan: &Scan<'_>) -> Result<()> {
+        deadline(scan.end)?;
         require(
             relative.components().count() <= MAX_DEPTH,
             "SNAPSHOT_DEPTH_BOUND",
@@ -99,45 +247,72 @@ impl Manifest {
         let path = root.fd_path().join(name);
         let info = fs::symlink_metadata(&path)?;
         let before = native::Stamp::of(&info);
-        let (attrs, acl) = tools.attributes(root, output, name, info.file_type(), end)?;
-        self.attribute_bytes = self
-            .attribute_bytes
-            .checked_add(attrs.len())
-            .and_then(|n| n.checked_add(acl.len()))
-            .and_then(|n| n.checked_add(relative.as_os_str().as_bytes().len()))
-            .ok_or_else(|| SnapshotError::refused("SNAPSHOT_MANIFEST_BOUND"))?;
-        require(
-            self.attribute_bytes <= MAX_MANIFEST_BYTES,
-            "SNAPSHOT_MANIFEST_BOUND",
-        )?;
-        let content = self.content(root, name, &info, end)?;
-        let size = if info.is_file() { info.len() } else { 0 };
-        self.bytes = self
-            .bytes
-            .checked_add(size)
-            .ok_or_else(|| SnapshotError::refused("SNAPSHOT_SIZE_BOUND"))?;
-        self.entries.push(Entry {
-            relative: relative.to_path_buf(),
-            content,
-            mode: info.mode(),
-            uid: info.uid(),
-            gid: info.gid(),
-            size,
-            mtime: (info.mtime(), info.mtime_nsec()),
-            attrs,
-            acl,
-            hardlink: None,
-            source: before.clone(),
-            inode: (info.dev(), info.ino()),
-            links: info.nlink(),
-        });
+        let moving = scan
+            .live
+            .is_some_and(|settled| info.is_file() && info.ctime().max(info.mtime()) > settled);
+        if !moving {
+            let entry = self.entry(root, relative, &info, scan)?;
+            self.admit(entry)?;
+        }
         if info.is_dir() {
-            self.children(root, output, tools, relative, end)?;
+            self.children(root, relative, scan)?;
         }
         require(
             native::Stamp::of(&fs::symlink_metadata(&path)?) == before,
             "SNAPSHOT_SOURCE_CHANGED",
         )
+    }
+    fn admit(&mut self, entry: Entry) -> Result<()> {
+        self.attribute_bytes = self
+            .attribute_bytes
+            .checked_add(entry.attrs.len())
+            .and_then(|n| n.checked_add(entry.acl.len()))
+            .and_then(|n| n.checked_add(entry.relative.as_os_str().as_bytes().len()))
+            .ok_or_else(|| SnapshotError::refused("SNAPSHOT_MANIFEST_BOUND"))?;
+        require(
+            self.attribute_bytes <= MAX_MANIFEST_BYTES,
+            "SNAPSHOT_MANIFEST_BOUND",
+        )?;
+        self.bytes = self
+            .bytes
+            .checked_add(entry.size)
+            .ok_or_else(|| SnapshotError::refused("SNAPSHOT_SIZE_BOUND"))?;
+        self.entries.push(entry);
+        Ok(())
+    }
+    fn entry(
+        &self,
+        root: &Arc<Directory>,
+        relative: &Path,
+        info: &fs::Metadata,
+        scan: &Scan<'_>,
+    ) -> Result<Entry> {
+        let stamp = native::Stamp::of(info);
+        if let Some(known) = scan.known(relative, &stamp) {
+            return Ok(Entry {
+                hardlink: None,
+                ..known.clone()
+            });
+        }
+        let name = Path::new(relative.file_name().unwrap_or_default());
+        let (attrs, acl) =
+            scan.tools
+                .attributes(root, scan.output, name, info.file_type(), scan.end)?;
+        Ok(Entry {
+            relative: relative.to_path_buf(),
+            content: self.content(root, name, info, scan.end)?,
+            mode: info.mode(),
+            uid: info.uid(),
+            gid: info.gid(),
+            size: if info.is_file() { info.len() } else { 0 },
+            mtime: (info.mtime(), info.mtime_nsec()),
+            attrs,
+            acl,
+            hardlink: None,
+            source: stamp,
+            inode: (info.dev(), info.ino()),
+            links: info.nlink(),
+        })
     }
     fn content(
         &self,
@@ -177,14 +352,7 @@ impl Manifest {
         })();
         super::combine(result, native::close(file).map_err(Into::into))
     }
-    fn children(
-        &mut self,
-        root: &Arc<Directory>,
-        output: &Arc<Directory>,
-        tools: &Tools,
-        relative: &Path,
-        end: Instant,
-    ) -> Result<()> {
+    fn children(&mut self, root: &Arc<Directory>, relative: &Path, scan: &Scan<'_>) -> Result<()> {
         let child = Arc::new(
             root.child(Path::new(
                 relative
@@ -192,17 +360,17 @@ impl Manifest {
                     .ok_or_else(|| SnapshotError::refused("SNAPSHOT_ENTRY_NAME"))?,
             ))?,
         );
-        let mut names = fs::read_dir(child.fd_path())?
-            .map(|entry| entry.map(|entry| entry.file_name()))
-            .collect::<std::io::Result<Vec<_>>>()?;
-        names.sort();
-        require(
-            names.len() <= MAX_ENTRIES.saturating_sub(self.entries.len()),
-            "SNAPSHOT_ENTRY_BOUND",
-        )?;
         let result = (|| {
+            let mut names = fs::read_dir(child.fd_path())?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            names.sort();
+            require(
+                names.len() <= MAX_ENTRIES.saturating_sub(self.entries.len()),
+                "SNAPSHOT_ENTRY_BOUND",
+            )?;
             for name in names {
-                self.walk(&child, output, tools, &relative.join(name), end)?;
+                self.walk(&child, &relative.join(name), scan)?;
             }
             child.check()
         })();

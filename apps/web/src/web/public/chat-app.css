@@ -3199,6 +3199,45 @@ button.ca-org-node:focus-visible {
 .ca-stat.is-high .ca-stat-bar::after {
   background: var(--red, #e5484d);
 }
+/* Where the employees' CPU limit is, when they may not use all of it. */
+.ca-stat.has-limit .ca-stat-bar::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: calc(var(--limit, 100%) - 1px);
+  width: 2px;
+  background: var(--text);
+  z-index: 1;
+}
+.ca-cpu-dialog {
+  margin: auto;
+  width: min(460px, calc(100vw - 32px));
+  max-width: none;
+  box-sizing: border-box;
+}
+.ca-cpu-dialog h2 {
+  margin: 0 0 8px;
+  font-size: 20px;
+}
+.ca-cpu-range {
+  display: block;
+  width: 100%;
+  margin: 12px 0 6px;
+  accent-color: var(--accent);
+}
+.ca-cpu-value {
+  display: block;
+  margin: 0 0 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ca-cpu-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  margin-top: 12px;
+}
 .ca-stat.is-off .ca-stat-value {
   color: var(--text-dim);
 }

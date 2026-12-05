@@ -125,6 +125,9 @@ export interface DockerEngineCommand {
     proof: DockerSupersededHelperProof,
     requireCurrent: () => void
   ): Promise<void>;
+  /** Removes one writer of the pool's cpu.max that has run to its end or was never started, never by force and
+   * never with volumes. This port reads its name, image, labels and state again immediately before the removal. */
+  removePoolCpuHelper?(containerId: string, proof: DockerPoolCpuHelperProof, requireCurrent: () => void): Promise<void>;
   /** Removes the listed tags of one laptop image, never by force. It carries
    * exactly those tags and no container was created from it; the Engine itself
    * refuses the last one while any container still uses the image. */
@@ -180,6 +183,47 @@ export function dockerDeadPoolAnchorProven(
     state.Running === false &&
     state.Paused === false &&
     state.Restarting === false &&
+    state.Pid === 0
+  );
+}
+/** What names one writer of the pool's cpu.max: its fixed name, its pinned image and its box. */
+export interface DockerPoolCpuHelperProof {
+  readonly name: string;
+  readonly imageId: string;
+  readonly boxId: string;
+}
+const POOL_CPU_HELPER_NAME = /^\/reverie-boxed-pool-cpu-[a-f0-9]{64}$/;
+/** Whether an inspected container is exactly that writer, and is not running: it exited, or it was created and
+ * never started. A running, paused, restarting or dead container is not. */
+export function dockerPoolCpuHelperRemovable(
+  row: {
+    Id?: unknown;
+    Name?: unknown;
+    Image?: unknown;
+    State?: Record<string, unknown> | null;
+    Config?: { Labels?: Record<string, string> | null } | null;
+  } | null,
+  containerId: string,
+  proof: DockerPoolCpuHelperProof
+): boolean {
+  const labels = row?.Config?.Labels ?? {},
+    state = row?.State;
+  return (
+    POOL_CPU_HELPER_NAME.test(proof.name) &&
+    /^[a-f0-9]{64}$/.test(proof.boxId) &&
+    row?.Id === containerId &&
+    row.Name === proof.name &&
+    row.Image === proof.imageId &&
+    labels['org.reverie.purpose'] === 'boxed-resource-helper-v1' &&
+    labels['org.reverie.resource.pool-cpu-max'] === 'v1' &&
+    labels['reverie.box.resource.box'] === proof.boxId &&
+    labels['reverie.box.resource.role'] === 'pool-cpu-helper' &&
+    labels['reverie.box.resource.name'] === proof.name.slice(1) &&
+    (state?.Status === 'exited' || state?.Status === 'created') &&
+    state.Running === false &&
+    state.Paused === false &&
+    state.Restarting === false &&
+    state.Dead === false &&
     state.Pid === 0
   );
 }
@@ -576,6 +620,21 @@ export class PackagedDockerEngineCommand implements DockerEngineCommand {
     const row = Array.isArray(rows) && rows.length === 1 ? (rows[0] as Record<string, unknown> | null) : null;
     if (!dockerSupersededHelperProven(row, containerId, proof))
       throw new DockerEmployeeContinuationError('DOCKER_LEFTOVER_HELPER_NOT_REMOVABLE');
+    requireCurrent();
+    await this.run(['container', 'rm', containerId]);
+  }
+  async removePoolCpuHelper(
+    containerId: string,
+    proof: DockerPoolCpuHelperProof,
+    requireCurrent: () => void
+  ): Promise<void> {
+    if (!/^[a-f0-9]{64}$/.test(containerId) || !POOL_CPU_HELPER_NAME.test(proof.name))
+      throw Error('Fixed pool CPU helper required');
+    requireCurrent();
+    const rows = JSON.parse(await this.run(['container', 'inspect', containerId])) as unknown;
+    const row = Array.isArray(rows) && rows.length === 1 ? (rows[0] as Record<string, unknown> | null) : null;
+    if (!dockerPoolCpuHelperRemovable(row, containerId, proof))
+      throw new DockerEmployeeContinuationError('DOCKER_POOL_CPU_HELPER_NOT_REMOVABLE');
     requireCurrent();
     await this.run(['container', 'rm', containerId]);
   }

@@ -44,7 +44,9 @@ export class DockerEmployeeSessionProvider implements DockerContinuationProvider
     ) => Promise<DockerCodexWorkspace>,
     /** The office's own endpoint store; a port only so a test needs no data directory. */
     private readonly modelEndpoints: () => Promise<readonly CustomModelHost[]> = () =>
-      readCustomModelHosts(getDataDir())
+      readCustomModelHosts(getDataDir()),
+    /** Makes the laptop's copy of its plan sign-in current (plan-signin-reconciler.ts `prepare`). */
+    private readonly launchSignIn?: (row: DockerEmployeeContinuationRecord) => Promise<void>
   ) {
     const url = new URL(apiUrl);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
@@ -127,6 +129,17 @@ export class DockerEmployeeSessionProvider implements DockerContinuationProvider
     const model = await this.#localModel(row.employeeId, row.request.sessionId, facts.modelSocketMounted);
     current();
     return model.kind === 'refused' ? model.refusal : undefined;
+  }
+  /** A copy of the plan sign-in that waited in a stopped laptop is refused at the agent's first request. The
+   * office puts the current one there first. A plan replacement keeps the account material its move reserved. */
+  async beforeLaunch(row: DockerEmployeeContinuationRecord, current: () => void): Promise<void> {
+    current();
+    if (row.version === 3 || !this.launchSignIn) return;
+    try {
+      await this.launchSignIn(row);
+    } catch {
+      /* The agent is started with the copy it has; the reconciler's next read puts it right. */
+    }
   }
   launch(row: DockerEmployeeContinuationRecord, binding: DockerEmployeeBinding, current: () => void): Promise<void> {
     if (row.version === 3) throw Error('A plan replacement requires its original paid-dispatch actor');

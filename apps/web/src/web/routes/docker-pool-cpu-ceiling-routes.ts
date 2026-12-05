@@ -34,11 +34,21 @@ export function registerDockerPoolCpuCeilingRoutes(
     dockerOwnerResourceRun(prefix, reply, async () => {
       const grant = dockerOwnerResourceAuthority(auth, req, true);
       const body = approval.parse(req.body);
-      return service.approve(
+      const saved = await service.approve(
         { revision: body.revision, expectedRevision: body.expectedRevision, cpuCores: body.cpuCores },
         grant.owner,
         grant.require
       );
+      // The decision is saved either way. Where this office can write it, it is applied at once.
+      return service.applySaved(saved, grant.require);
+    })
+  );
+  app.post('/api/company/docker-resources/cpu-ceiling/apply', async (req, reply) =>
+    dockerOwnerResourceRun(prefix, reply, async () => {
+      z.object({})
+        .strict()
+        .parse(req.body ?? {});
+      return service.apply(dockerOwnerResourceAuthority(auth, req, true).require);
     })
   );
 }

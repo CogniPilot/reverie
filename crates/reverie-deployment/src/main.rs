@@ -71,7 +71,7 @@ enum Action {
     },
     /// Stop, verify backup/rehearsal, swap and check the Rust-front process tree.
     #[command(
-        long_about = "Stop the office, capture and verify its console data, rehearse the restore, then swap to the prepared console and check it. The rehearsal directory, the backup destination and the free space for both copies are checked before the office is stopped. If anything fails after the stop and before the new console has ever started, the original office is started again and the output reports both results."
+        long_about = "Stop the office, capture and verify its console data, rehearse the restore, then swap to the prepared console and check it. The rehearsal directory, the backup destination and the free space for both copies are checked before the office is stopped. If anything fails after the stop and before the new console has ever started, the original office is started again and the output reports both results. With --live-backup the archive, its extraction and their verification are done while the office runs; the office then stops only to read what changed since, apply it to the extracted copy, verify that copy against the stopped data, and swap."
     )]
     Apply {
         operation: String,
@@ -84,6 +84,9 @@ enum Action {
         /// Keep a verified gzip archive in the operation and stage the raw tar on the rehearsal disk.
         #[arg(long, requires = "rehearsal_root")]
         compress_backup: bool,
+        /// Take and verify the backup while the office runs; stop it only for what changed and the swap.
+        #[arg(long, requires = "rehearsal_root", conflicts_with = "compress_backup")]
+        live_backup: bool,
     },
     /// Report whether a verified update's backup would fit; change nothing.
     #[command(
@@ -382,10 +385,13 @@ fn run(args: Arguments) -> Result<serde_json::Value, reverie_deployment::Deploym
                 skip_backup,
                 rehearsal_root,
                 compress_backup,
+                live_backup,
             } => serde_json::to_value(if skip_backup {
                 service.apply_live_without_backup(&operation)?
             } else if let Some(root) = rehearsal_root {
-                if compress_backup {
+                if live_backup {
+                    service.apply_with_live_backup(&operation, &root)?
+                } else if compress_backup {
                     service.apply_with_compressed_backup(&operation, &root)?
                 } else {
                     service.apply_with_rehearsal_root(&operation, &root)?

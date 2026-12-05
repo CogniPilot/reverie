@@ -968,6 +968,23 @@ describe('a launch that cannot work, and one that died at once', () => {
     expect(preflight).toHaveBeenLastCalledWith(expect.anything(), { modelSocketMounted: true }, expect.any(Function));
     expect(f.provider.launch).toHaveBeenCalledOnce();
   });
+  it('lets the provider bring the sign-in up to date after the preflight and before the launch is issued', async () => {
+    const f = fixture();
+    const seen: string[] = [];
+    const beforeLaunch = vi.fn(async (row: { phase: string }) => {
+      seen.push(row.phase, String(f.journal.includes('provider-issued')));
+    });
+    Object.assign(f.provider, { beforeLaunch });
+    expect(await f.service.begin(eid, f.request, f.authority)).toMatchObject({ state: 'ready', phase: 'ready' });
+    expect(seen).toEqual(['identity-ready', 'false']);
+    expect(f.provider.launch).toHaveBeenCalledOnce();
+    // A launch that was refused first never reaches it.
+    const held = fixture();
+    const skipped = vi.fn(async () => undefined);
+    Object.assign(held.provider, { beforeLaunch: skipped, preflight: vi.fn(async () => refusal) });
+    expect(await held.service.begin(eid, held.request, held.authority)).toMatchObject({ state: 'held' });
+    expect(skipped).not.toHaveBeenCalled();
+  });
   it('a preflight that fails outright launches nothing and leaves the step where it was', async () => {
     const f = fixture();
     Object.assign(f.provider, {

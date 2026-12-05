@@ -339,7 +339,7 @@ async function disjointAdmissionFixture(cost = 50) {
       reserve: async (_input, _owner, requestDigest) => {
         // The initial proof must not survive recipe work: the coordinator owns
         // a separate genuine fresh capture after reserve and before locking.
-        clock += 6000;
+        clock += 21_000;
         return { ...f.state.seed, requestDigest };
       },
       current: (record, state) => requireDockerPlanMoveRequesterCurrent(f.proof(), record, state),
@@ -453,7 +453,7 @@ describe('bounded genuine disjoint journal admission', () => {
     try {
       await reached;
       if (change === 'grant') f.f.revokeKey();
-      else f.advance(5001);
+      else f.advance(20_001);
     } finally {
       release();
     }
@@ -473,7 +473,7 @@ describe('bounded genuine disjoint journal admission', () => {
         await write(...args);
         if (change === 'lost-ack') throw Error('synthetic lost reservation ACK');
         if (change === 'revoked-after-write') f.f.revokeKey();
-        else f.advance(5001);
+        else f.advance(20_001);
       });
       await expect(f.moves.begin(f.f.input, undefined, f.port)).rejects.toThrow();
       const retained = await new PlanMoveStore(f.store.file).dockerRecord(f.f.record.id);
@@ -502,7 +502,7 @@ describe('bounded genuine disjoint journal admission', () => {
       requireDockerPlanDisjointReservation(proof, { ...f.f.record, oldSession: f.old.oldSession }, [f.old])
     ).toThrow();
     expect(() => requireDockerPlanDisjointReservation(proof, { ...f.f.record, owner: 'foreign' }, [f.old])).toThrow();
-    f.advance(5001);
+    f.advance(20_001);
     // Unchanged history is still only DATA. It cannot refresh or admit an
     // expired private native proof at any Store publication boundary.
     expect(() => requireDockerPlanDisjointHistoryData(proof, [f.old], f.f.record.employeeId, undefined)).not.toThrow();

@@ -97,6 +97,8 @@ export const DockerRuntimeConfiguration = z
     helperImageId: sha,
     memoryHighHelperImageId: sha.optional(),
     poolRestoreHelperImageId: sha.optional(),
+    /** The writer of the pool's cpu.max only: the owner's group CPU ceiling. */
+    poolCpuHelperImageId: sha.optional(),
     /** New `configure-high` leaf writers only. Never the anchor, storage or pool pin. */
     leafWriterHelperImageId: sha.optional(),
     /** The leaf writer pins of earlier releases: their writers are still read, never issued again. */
@@ -285,6 +287,10 @@ const runtimeOrigin = Symbol('actual boxed runtime configuration');
  * until it returns, no second attach of that laptop is started.
  */
 export const VIEW_RESTORE_DEADLINE_MS = 3 * 60_000;
+/** The most a laptop's set-up waits for its copy of the plan sign-in to be made current before it starts the agent. */
+export const LAUNCH_SIGN_IN_WAIT_MS = 20_000;
+const SIGN_IN_PHASES: readonly string[] = ['provider-issued', 'ready'];
+const LAUNCHING_SIGN_IN_PHASES: readonly string[] = ['identity-ready', ...SIGN_IN_PHASES];
 /** Whether the office keeps a terminal attached to this employee's laptop. */
 function wantsView(
   employee: CompanyEmployee
@@ -299,6 +305,7 @@ export class DockerEmployeeRuntime {
   #planMoves?:PlanMoveStore;
   #absentPlanMoves?: DockerAbsentReprovisionPlanMoves;
   #seatPlans?: Pick<PlanService, 'account'>;
+  #launchSignIn?: (employeeId: string) => Promise<void>;
   #restorationReports: readonly DockerExistingViewRestoration[] = [];
   readonly #restorationFailures = new Map<string, unknown>();
   #restoring?: Promise<readonly DockerExistingViewRestoration[]>;
@@ -512,6 +519,7 @@ export class DockerEmployeeRuntime {
         helperImageId: configuration.helperImageId,
         memoryHighHelperImageId: configuration.memoryHighHelperImageId,
         poolRestoreHelperImageId: configuration.poolRestoreHelperImageId,
+        poolCpuHelperImageId: configuration.poolCpuHelperImageId,
         leafWriterHelperImageId: configuration.leafWriterHelperImageId,
         previousLeafWriterHelperImageIds: configuration.previousLeafWriterHelperImageIds,
         requireColdPoolIdle: () => coldPool.requireIdle(),
@@ -567,8 +575,13 @@ export class DockerEmployeeRuntime {
           throw Error('Canonical published plan replacement changed');
       }
     );
-    const provider = new DockerEmployeeSessionProvider(store, ctx, configuration.apiUrl, (row, workingDir, current) =>
-      engine.observeCodexWorkspace(row, workingDir, current)
+    const provider = new DockerEmployeeSessionProvider(
+      store,
+      ctx,
+      configuration.apiUrl,
+      (row, workingDir, current) => engine.observeCodexWorkspace(row, workingDir, current),
+      undefined,
+      (row) => this.#prepareLaunchSignIn(row.employeeId)
     );
     const service = new DockerEmployeeContinuation(
       store,
@@ -752,6 +765,7 @@ export class DockerEmployeeRuntime {
           configuration.helperImageId,
           configuration.memoryHighHelperImageId,
           configuration.poolRestoreHelperImageId,
+          configuration.poolCpuHelperImageId,
           configuration.leafWriterHelperImageId,
           configuration.recoveryHelperImageId,
           ...(configuration.previousLeafWriterHelperImageIds ?? []),
@@ -803,6 +817,29 @@ export class DockerEmployeeRuntime {
     if (this.#seatPlans && this.#seatPlans !== plans) throw Error('Original plan account service required');
     this.#seatPlans = plans;
   }
+  /** Server composition only: the step that makes one laptop's copy of its plan sign-in current before an agent
+   * is started in it. Until it is bound, an agent starts with the copy its laptop has. */
+  bindLaunchSignIn(prepare: (employeeId: string) => Promise<void>): void {
+    if (this.#launchSignIn && this.#launchSignIn !== prepare) throw Error('Original launch sign-in step required');
+    this.#launchSignIn = prepare;
+  }
+  /** Bounded: a laptop that does not answer delays its agent's start by LAUNCH_SIGN_IN_WAIT_MS at most. */
+  async #prepareLaunchSignIn(employeeId: string): Promise<void> {
+    const prepare = this.#launchSignIn;
+    if (!prepare) return;
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        prepare(employeeId),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, LAUNCH_SIGN_IN_WAIT_MS);
+          timer.unref();
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
   /** The office's signed-in copy of one plan account, captured exactly as a
    * plan move captures its target: held private files, re-verified on use.
    * An account that cannot be read that way is reported as not signed in. */
@@ -830,13 +867,21 @@ export class DockerEmployeeRuntime {
   }
   /** Server composition only: one employee's running laptop as a holder of its plan's sign-in. The laptop is the
    * recorded destination of a finished set-up; the holder stops answering once that record names another
-   * container or the runtime is no longer current. Nothing is read or written until the reconciler asks. */
-  signInHolder(employeeId: string, label: string, profileId: string): DockerLaptopSignInHolder | undefined {
+   * container or the runtime is no longer current. Nothing is read or written until the reconciler asks.
+   * `launching`: also the laptop of a set-up that has its identity and starts its agent next, for the one pass
+   * its launch asks for (`bindLaunchSignIn`). A plan replacement is never one: its move owns its sign-in. */
+  signInHolder(
+    employeeId: string,
+    label: string,
+    profileId: string,
+    launching = false
+  ): DockerLaptopSignInHolder | undefined {
     const a = this.#attached;
     if (!a || !this.current()) return undefined;
     const row = a.store.record(employeeId),
       containerId = row?.destination?.containerId;
-    if (!row || !containerId || !['provider-issued', 'ready'].includes(row.phase)) return undefined;
+    const phases = launching && row?.version !== 3 ? LAUNCHING_SIGN_IN_PHASES : SIGN_IN_PHASES;
+    if (!row || !containerId || !phases.includes(row.phase)) return undefined;
     return new DockerLaptopSignInHolder(
       a.command,
       { id: laptopSignInHolderId(employeeId), label, containerId, profileId },
@@ -954,7 +999,7 @@ export class DockerEmployeeRuntime {
     const a=this.#attached;if(!a||!this.current())return;
     if(!(moves instanceof PlanMoveStore)||(this.#planMoves&&this.#planMoves!==moves))throw Error('Original private plan journal required');this.#planMoves=moves;
     const current=()=>{if(!this.current()||this.#attached!==a||a.company.store.publicationUnconfirmed)throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_RUNTIME_CHANGED');};
-    return new DockerPlanMoveActor({company:a.company,ctx:a.ctx,plans,moves,chat,store:a.store,engine:a.engine,provider:a.provider,configuration:this.selected.value,boxId:dockerContinuationDigest({instanceId:this.#key.instanceId,deployment:this.selected.value.deployment}),authentication:this.authentication,revisions:a.resourceRevisions.revisions,repairs:a.repairs,current,renewPublishedView:(row,session,admitted)=>this.#renewPublishedPlanView(row,session,admitted),
+    return new DockerPlanMoveActor({company:a.company,ctx:a.ctx,plans,moves,chat,store:a.store,engine:a.engine,provider:a.provider,configuration:this.selected.value,boxId:dockerContinuationDigest({instanceId:this.#key.instanceId,deployment:this.selected.value.deployment}),approvedPoolCpuMax:()=>a.cpuCeiling.acceptedCpuMax(),authentication:this.authentication,revisions:a.resourceRevisions.revisions,repairs:a.repairs,current,renewPublishedView:(row,session,admitted)=>this.#renewPublishedPlanView(row,session,admitted),
       requireReconciledSourcePool: (row, admitted) => a.pool.requirePlanSourcePool(row, admitted),
       recoveryHelper: a.recoveryHelper,
       recoverPublishedPlanView: async (row, authDigest, admitted) => {
@@ -1277,6 +1322,9 @@ export class DockerEmployeeRuntime {
     if (!a) return;
     const reports = new Map(this.restorationReports.map(report => [report.employeeId, report]));
     this.#tick++;
+    // An approved group CPU ceiling the kernel no longer shows (the host restarted) is put back: on the first
+    // pass and every thirtieth after it. A refusal changes nothing and is read again then.
+    if (this.#tick % 30 === 1) await a.cpuCeiling.reconcile().catch(() => undefined);
     let converged = true;
     const results = await this.#convergeResources().catch((error: unknown) => {
       if (!this.current()) throw error;

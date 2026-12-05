@@ -7,13 +7,16 @@ import {
 /** Docker-only orchestration of the fixed Rust resource helper. Canonical task
  * cursors precede create/start; a failed reply never authorizes a second effect. */
 import { isDeepStrictEqual } from 'node:util';
+import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import {
   DockerResourceObservation as observation,
   type DockerResourceObservation as Observation,
   DockerPoolObservationRecord,
   DockerPoolRestoreAcknowledgement,
+  DockerPoolCpuMaxAcknowledgement,
 } from './docker-pool-observation-data.js';
+import { dockerPoolCpuMax } from './docker-pool-cpu-ceiling-data.js';
 import { DockerEmployeePoolPolicy, DockerEmployeeResourcePolicy } from './docker-employee-continuation-data.js';
 import { dockerContinuationDigest, DockerEmployeeContinuationError } from './docker-employee-continuation.js';
 import type {
@@ -51,6 +54,8 @@ import {
   requireDockerMemoryHighHelperImage,
   requireDockerPoolRestoreHelperImage,
   requireDockerLeafWriterHelperImage,
+  requireDockerPoolCpuHelperImage,
+  DOCKER_POOL_CPU_HELPER_ROLE,
 } from './docker-resource-helper-inspection.js';
 import { DockerOriginalResourceWriterReader } from './docker-resource-original-writer.js';
 import { parseDockerLeafWriterArguments } from './docker-resource-leaf-census.js';
@@ -129,6 +134,8 @@ export interface DockerContainedResourcesConfiguration {
   readonly memoryHighHelperImageId?: string;
   /** Separate immutable restore capability; never replaces the original anchor pin. */
   readonly poolRestoreHelperImageId?: string;
+  /** Separately pinned image of the writer of the pool's cpu.max. Without it no group CPU ceiling is written. */
+  readonly poolCpuHelperImageId?: string;
   /** Separately pinned image for NEW `configure-high` leaf writers only. It never
    * replaces the anchor, probe, storage or pool pin, and a writer that is already
    * journaled is read under the image it was issued with. */
@@ -338,6 +345,8 @@ export class DockerContainedResources implements DockerContainedResourceControll
         !/^sha256:[a-f0-9]{64}$/.test(configuration.memoryHighHelperImageId)) ||
       (configuration.poolRestoreHelperImageId !== undefined &&
         !/^sha256:[a-f0-9]{64}$/.test(configuration.poolRestoreHelperImageId)) ||
+      (configuration.poolCpuHelperImageId !== undefined &&
+        !/^sha256:[a-f0-9]{64}$/.test(configuration.poolCpuHelperImageId)) ||
       (configuration.leafWriterHelperImageId !== undefined &&
         !/^sha256:[a-f0-9]{64}$/.test(configuration.leafWriterHelperImageId)) ||
       !previousLeafWritersWellFormed(configuration.previousLeafWriterHelperImageIds) ||
@@ -412,10 +421,9 @@ export class DockerContainedResources implements DockerContainedResourceControll
     }
     const ids = [...values];
     if (ids.length > 64 || new Set(ids).size !== ids.length) refuse('DOCKER_RESOURCE_MEMBERS_UNKNOWN');
-    const args: string[] = [];
-    for (const id of ids.sort()) {
-      cid.parse(id);
-      if (id === worker) continue;
+    // Each laptop is read by itself, all at once: one laptop costs four Engine calls, and reading a dozen of them
+    // one after another took longer than a whole probe may. What is returned keeps the order of the IDs.
+    const read = async (id: string): Promise<{ binding: Record<string, unknown>; member?: string }> => {
       let raw: Record<string, unknown>;
       try {
         raw = await this.#inspect(id, command);
@@ -425,22 +433,29 @@ export class DockerContainedResources implements DockerContainedResourceControll
         // stopped, as its rebuild will record. It runs nothing, exactly like one that is stopped, and it is kept
         // in the bindings so that the set of laptops read is still compared whole.
         if (await this.#listedById(id, command)) throw error;
-        bindings?.push({ Id: id, absent: true });
-        continue;
+        return { binding: { Id: id, absent: true } };
       }
       const config = z.object({ Labels: z.record(z.string(), z.string()) }).parse(raw.Config);
       const host = z.record(z.string(), z.unknown()).parse(raw.HostConfig);
       if (config.Labels['reverie.boxed.instance'] !== this.configuration.deployment || host.PidMode === 'host')
         refuse('DOCKER_RESOURCE_MEMBER_BINDING_CHANGED');
       const init = await this.#init(id, command);
-      bindings?.push({
-        Id: raw.Id,
-        Image: raw.Image,
-        Config: raw.Config,
-        HostConfig: raw.HostConfig,
-        State: raw.State,
-      });
-      if (init) args.push('--member', `${id}:${init.pid}:${init.startTicks}`);
+      return {
+        binding: { Id: raw.Id, Image: raw.Image, Config: raw.Config, HostConfig: raw.HostConfig, State: raw.State },
+        ...(init ? { member: `${id}:${init.pid}:${init.startTicks}` } : {}),
+      };
+    };
+    for (const id of ids) cid.parse(id);
+    const rows = await Promise.all(
+      ids
+        .sort()
+        .filter((id) => id !== worker)
+        .map(read)
+    );
+    const args: string[] = [];
+    for (const row of rows) {
+      bindings?.push(row.binding);
+      if (row.member) args.push('--member', row.member);
     }
     return args;
   }
@@ -1343,7 +1358,9 @@ export class DockerContainedResources implements DockerContainedResourceControll
       ...members.flatMap((member) => ['--member', `${member.id}:${member.pid}:${member.startTicks}`]),
     ];
   }
-  async #poolCensus(role: 'anchor' | 'pool-helper' | 'leaf-helper'): Promise<string[]> {
+  async #poolCensus(
+    role: 'anchor' | 'pool-helper' | 'leaf-helper' | typeof DOCKER_POOL_CPU_HELPER_ROLE
+  ): Promise<string[]> {
     const raw = await this.command.run([
       'container',
       'ls',
@@ -1391,6 +1408,101 @@ export class DockerContainedResources implements DockerContainedResourceControll
     const seen = await this.#probe(init);
     current();
     return { cpuMax: seen.resources.cpuMax, cpus: cpus(seen.resources.cpusetCpusEffective).length };
+  }
+  /** Whether this office has what it takes to write a group CPU ceiling. Says nothing about the pool. */
+  canWritePoolCpuMax(): boolean {
+    return !!this.configuration.poolCpuHelperImageId && !!this.command.removePoolCpuHelper;
+  }
+  /** Removes every earlier writer of the pool's cpu.max. One that still runs is waited for first; one that was
+   * created and never started is removed unstarted, so no earlier value is ever written late. */
+  async #clearPoolCpuHelpers(current: () => void): Promise<void> {
+    for (const id of await this.#poolCensus(DOCKER_POOL_CPU_HELPER_ROLE)) {
+      current();
+      const raw = await this.#inspect(id);
+      const name = z
+        .string()
+        .regex(/^\/reverie-boxed-pool-cpu-[a-f0-9]{64}$/)
+        .parse(raw.Name);
+      if (z.object({ Running: z.boolean() }).parse(raw.State).Running)
+        await this.command.run(['container', 'wait', id]);
+      current();
+      await this.command.removePoolCpuHelper!(
+        id,
+        { name, imageId: z.string().parse(raw.Image), boxId: this.configuration.boxId },
+        current
+      );
+    }
+  }
+  /** Writes the owner-approved group CPU ceiling to the pool's cpu.max, in whole CPUs (null: no ceiling), with the
+   * fixed `configure-pool-cpu-max` writer, and reads the kernel back. Every laptop keeps running, and no other limit
+   * is touched: the writer itself refuses unless they all equal `policy`. The value is the caller's to have had
+   * approved. Nothing is journaled: the writer is removed again, and what holds is what the pool shows. */
+  async writePoolCpuMax(
+    input: DockerEmployeeResourcePolicy['pool'],
+    cpuCores: number | null,
+    current: () => void
+  ): Promise<'unchanged' | 'written'> {
+    const policy = DockerEmployeePoolPolicy.parse(input),
+      target = dockerPoolCpuMax(cpuCores),
+      selected = this.configuration.poolCpuHelperImageId,
+      boxId = this.configuration.boxId;
+    if (!selected || !this.command.removePoolCpuHelper) refuse('DOCKER_POOL_CPU_HELPER_REQUIRED');
+    if (cpuCores !== null && cpuCores > policy.allowedCpus.length) refuse('DOCKER_POOL_CPU_CEILING_EXCEEDS_POOL');
+    return this.#exclusiveWriter(async () => {
+      current();
+      const { init } = await this.#runningPoolAnchor(current);
+      await this.#clearPoolCpuHelpers(current);
+      const seen = await this.#probe(init);
+      current();
+      if (seen.resources.cpuMax === target) return 'unchanged';
+      // Any quota may be replaced by the approved one, but only on a pool whose other limits are the approved ones.
+      if (
+        !dockerOtherResourceLimitsMatch({ ...seen.resources, cpuMax: dockerPoolCpuMax(null) }, policy) ||
+        seen.resources.memoryHigh !== 'max'
+      )
+        refuse('DOCKER_POOL_POLICY_CHANGED');
+      await this.#poolWritersClosed();
+      current();
+      await requireDockerPoolCpuHelperImage(this.command, selected, current);
+      const members = await this.#members();
+      current();
+      const name = 'reverie-boxed-pool-cpu-' + createHash('sha256').update(randomUUID()).digest('hex');
+      const config = dockerResourceHelperConfiguration(
+        boxId,
+        DOCKER_POOL_CPU_HELPER_ROLE,
+        name,
+        [
+          'configure-pool-cpu-max',
+          ...this.#poolArguments(seen, policy).slice(1),
+          ...members,
+          '--cpu-max-cores',
+          cpuCores === null ? 'max' : String(cpuCores),
+        ],
+        { path: this.#parent, target: '/run/reverie-box-pool' },
+        selected
+      );
+      const id = cid.parse(await this.command.create(name, config, current));
+      try {
+        const raw = await this.#fixed(id, config);
+        current();
+        if ((raw.State as { Status?: unknown }).Status !== 'created') refuse('DOCKER_RESOURCE_HELPER_START_UNCONFIRMED');
+        await this.command.run(['container', 'start', id]);
+        if ((await this.command.run(['container', 'wait', id])).trim() !== '0')
+          refuse('DOCKER_POOL_CPU_CEILING_WRITE_FAILED');
+        const ack = DockerPoolCpuMaxAcknowledgement.parse(JSON.parse(await this.command.run(['container', 'logs', id])));
+        if (ack.observation.boxId !== boxId || ack.observation.resources.cpuMax !== target)
+          refuse('DOCKER_POOL_CPU_CEILING_READBACK');
+      } finally {
+        // Housekeeping: the next write clears whatever this could not remove.
+        await this.command
+          .removePoolCpuHelper!(id, { name: '/' + name, imageId: selected, boxId }, () => {})
+          .catch(() => undefined);
+      }
+      const after = await this.#probe(init);
+      current();
+      if (after.resources.cpuMax !== target) refuse('DOCKER_POOL_CPU_CEILING_READBACK');
+      return 'written';
+    });
   }
   /** Re-earn an ORIGINAL actual native ACK. No create/start/configure path. */
   async capturePoolObservation(
@@ -2159,6 +2271,13 @@ export class DockerContainedResources implements DockerContainedResourceControll
     const seen = await this.#probe(anchor);
     if (!this.#matches(seen, row.policy.pool, null)) return null;
     await this.#poolAck(row, seen);
+    // The owner's group CPU ceiling is approved and changed apart from every employee's policy, so it is no part
+    // of the pool an employee's record is bound to: with an approved ceiling the pool has the identity it has
+    // with none. Every laptop was recorded against that identity, and setting or lifting a ceiling must leave
+    // their records, starts and plan moves as they are. Any other quota never reaches here (`#matches`).
+    const resources = this.#approvedPoolCpuMax().includes(seen.resources.cpuMax)
+      ? { ...seen.resources, cpuMax: dockerPoolCpuMax(null) }
+      : seen.resources;
     return {
       containerId: anchor.id,
       cgroupParent: this.#slice,
@@ -2167,7 +2286,7 @@ export class DockerContainedResources implements DockerContainedResourceControll
         boxId: seen.boxId,
         parent: seen.parent,
         anchor: seen.anchor,
-        resources: seen.resources,
+        resources,
       }),
     };
   }

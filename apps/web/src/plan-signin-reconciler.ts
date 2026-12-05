@@ -13,6 +13,11 @@
  * - it reads about once a minute, and every few seconds only around the moment a shared sign-in is renewed or
  *   while a copy is still being put right.
  *
+ * A laptop is listed here once an agent runs in it. A copy that waited in a stopped laptop is by then days old:
+ * its renewal token was replaced by whichever holder renewed since, so the agent's first request is refused and
+ * the agent stops at "Login expired" before the next read here. `prepare` closes that gap: the laptop's set-up
+ * asks for one pass that includes the laptop's copy before it starts the agent.
+ *
  * It is also where a plan that is signed in NOWHERE is first known: every holder was read and none has a sign-in
  * that can be used. That is the one state no copy repairs, and it is known here before the employees on the plan
  * stop at a sign-in screen (a running client goes on until its next request). So it is told once, through the
@@ -54,6 +59,8 @@ export interface PlanSignInReconcilerPorts {
   ready(): boolean;
   /** Every plan with at least one laptop holder, and all of its holders. */
   plans(): Promise<readonly PlanSignInGroup[]>;
+  /** The office's own copy of one plan. Asked for a plan that no running laptop uses yet (`prepare`). */
+  office?(accountId: string): SignInHolderPort;
   log(line: string): void;
   /**
    * A plan was found signed in nowhere (`usable: false`), or is signed in again after that was said. Called once
@@ -188,6 +195,28 @@ export class PlanSignInReconciler {
       const group = (await this.ports.plans()).find((value) => value.accountId === accountId);
       if (!group) return undefined;
       const { report, fast } = await this.#pass(group);
+      if (fast) this.#nextAt = Math.min(this.#nextAt, this.ports.now() + this.limits.fastMs);
+      return report;
+    });
+  }
+
+  /**
+   * Read and repair one plan now, together with the copy of a laptop that no agent runs in yet. The laptop's set-up
+   * calls this before it starts the agent, so the agent starts with the sign-in the plan's other holders have now.
+   * The decision is the one of every pass: an unusable or earlier copy of the same sign-in is replaced, a usable
+   * copy of another sign-in is left alone. `undefined`: the office is not ready, or it has no copy to compare with.
+   */
+  prepare(accountId: string, laptop: SignInHolderPort): Promise<PlanSignInReport | undefined> {
+    return this.#serial(async () => {
+      if (this.#closed || !this.ports.ready()) return undefined;
+      const listed = (await this.ports.plans()).find((value) => value.accountId === accountId);
+      const others = listed
+        ? listed.holders.filter((holder) => holder.id !== laptop.id)
+        : this.ports.office
+          ? [this.ports.office(accountId)]
+          : [];
+      if (others.length === 0) return undefined;
+      const { report, fast } = await this.#pass({ accountId, holders: [...others, laptop] });
       if (fast) this.#nextAt = Math.min(this.#nextAt, this.ports.now() + this.limits.fastMs);
       return report;
     });

@@ -300,6 +300,33 @@ export function createServer(rooms, { features = { unread: true, dms: true, plac
       return ok({ removed: before - (state.company?.temporaryAgents?.length ?? 0) });
     }
     if (url.pathname === '/api/system/stats' && method === 'GET') return ok(structuredClone(state.sysStats || { cpu: 12, memory: { usedMB: 17704, totalMB: 64204, percent: 28 } }));
+    // The employees' group CPU limit: absent unless a test supplies one (anyone but the owner is refused).
+    if (url.pathname === '/api/company/docker-resources/cpu-ceiling') {
+      const c = state.cpuCeiling;
+      if (!c) return fail(403, { code: 'DOCKER_POOL_CPU_CEILING_REFUSED' });
+      const max = (cores) => (cores === null ? 'max 100000' : cores * 100000 + ' 100000');
+      if (method === 'GET')
+        return ok({
+          scope: 'all-employees',
+          approved: c.approved ? { ...c.approved, cpuMax: max(c.approved.cpuCores) } : null,
+          proposed: { cpuCores: 24, poolCpus: c.pool },
+          effective: { cpuMax: max(c.enforced), cpuCores: c.enforced, poolCpus: c.pool },
+          state: c.approved ? (c.approved.cpuCores === c.enforced ? 'applied' : 'pending') : 'unapproved',
+          enforcement: 'observed',
+          writable: c.writable !== false,
+          allowedActions: ['approve'],
+        });
+      if (method === 'PUT') {
+        const body = typeof opts.body === 'string' ? JSON.parse(opts.body) : opts.body;
+        (c.puts ||= []).push(body);
+        if (body.expectedRevision !== (c.approved?.revision ?? null)) return fail(409, { code: 'DOCKER_POOL_CPU_CEILING_CHANGED' });
+        c.approved = { revision: body.revision, cpuCores: body.cpuCores };
+        const approved = { ...c.approved, cpuMax: max(body.cpuCores) };
+        if (c.refuse) return ok({ approved, state: 'pending', enforcement: 'not-observed', code: c.refuse });
+        c.enforced = body.cpuCores;
+        return ok({ result: 'written', approved, effective: { cpuMax: approved.cpuMax, cpuCores: body.cpuCores, poolCpus: c.pool }, state: 'applied', enforcement: 'observed' });
+      }
+    }
     if (url.pathname === '/api/system/gpu' && method === 'GET') return ok(structuredClone(state.gpu || { available: false, utilization: null, memoryUsedMb: null, memoryTotalMb: null }));
     if (url.pathname === '/api/plans' && method === 'GET') return ok({ accounts: [], gpu: structuredClone(state.gpu || { available: false, utilization: null, memoryUsedMb: null, memoryTotalMb: null }) });
     if (url.pathname === '/api/company/settings' && method === 'PUT') {

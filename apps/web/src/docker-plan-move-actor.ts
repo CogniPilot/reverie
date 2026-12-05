@@ -66,7 +66,7 @@ import {
   requireDockerPlanMoveRequesterCurrent,
 } from './docker-plan-move-requester.js';
 import { requireDockerPlanDecisionScope } from './docker-plan-request-decision.js';
-import { DockerPlanSourceReader } from './docker-plan-source.js';
+import { DOCKER_PLAN_PROOF_MS, DockerPlanSourceReader } from './docker-plan-source.js';
 import { DockerPlanAccountSnapshot } from './docker-plan-account.js';
 import { dockerProviderRuntimeRecipeDigest } from './docker-employee-source-correlation.js';
 import type { DockerEmployeeEngine } from './docker-employee-engine.js';
@@ -103,6 +103,8 @@ export interface DockerPlanMoveComposition {
   readonly provider: DockerEmployeeSessionProvider;
   readonly configuration: Readonly<z.infer<typeof DockerRuntimeConfiguration>>;
   readonly boxId: string;
+  /** Group CPU ceilings the owner approved, as the office's own pool checks accept them. */
+  readonly approvedPoolCpuMax?: () => readonly string[];
   readonly authentication: DockerWorkerIdentityAuthentication;
   readonly current: () => void;
   readonly revisions: DockerResourceRevisionStore;
@@ -757,6 +759,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
           poolRestoreHelperImageId: this.#d.configuration.poolRestoreHelperImageId,
           leafWriterHelperImageId: this.#d.configuration.leafWriterHelperImageId,
           previousLeafWriterHelperImageIds: this.#d.configuration.previousLeafWriterHelperImageIds,
+          approvedPoolCpuMax: this.#d.approvedPoolCpuMax,
           target: {
             imageId: state.seed.target.workerImage.imageId,
             clientManifestDigest: state.seed.target.workerImage.clientManifestDigest,
@@ -1802,7 +1805,7 @@ class NativeContinuation {
       state.paidDispatch ||
       actor !== this.#actor ||
       age < 0 ||
-      age > 5000 ||
+      age > DOCKER_PLAN_PROOF_MS ||
       dockerContinuationDigest(state) !== this.#digest
     )
       throw new PlanMoveError('The original pre-paid inspection changed', 409);

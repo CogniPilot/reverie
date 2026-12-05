@@ -150,6 +150,27 @@ export function readGoalIndicator(screen: string | null | undefined): GoalIndica
   return { state: 'none' };
 }
 
+/**
+ * Claude's own line for a goal it dropped because the provider refused the sign-in. It ends "Run /goal again to
+ * continue.": the goal was never pursued. A pane wraps it between any two words.
+ */
+const LOST_TO_SIGN_IN = /Goal\s+cleared\s+after\s+an\s+unrecoverable\s+error\s+\(authentication\s+failed\)/g;
+/** The echo of a goal that was set, which follows every `/goal <condition>`. */
+const GOAL_SET_ECHO = /Goal\s+set:/g;
+
+/** Is the last goal event the pane shows a goal dropped at a refused sign-in? False when the pane could not be read. */
+export function readGoalLostToSignIn(screen: string | null | undefined): boolean {
+  if (screen === null || screen === undefined) return false;
+  const text = stripAnsi(screen);
+  const last = (pattern: RegExp) => {
+    let at = -1;
+    for (const match of text.matchAll(pattern)) at = match.index;
+    return at;
+  };
+  const lost = last(LOST_TO_SIGN_IN);
+  return lost >= 0 && lost > last(GOAL_SET_ECHO);
+}
+
 /** What the office remembers about the goal it set for one employee. */
 export interface AssignmentGoalRecord {
   /** The goal line the office typed. */
@@ -183,7 +204,14 @@ export interface ShownGoal {
 export type GoalPlan =
   | { readonly kind: 'none'; readonly why: string; readonly record?: AssignmentGoalRecord }
   /** `shown`: for a replacement, the office's goal on screen that it replaces. */
-  | { readonly kind: 'set'; readonly goal: AssignmentGoal; readonly replaces: boolean; readonly shown?: ShownGoal }
+  /** `again`: the same goal, given again because the provider dropped it at a refused sign-in. */
+  | {
+      readonly kind: 'set';
+      readonly goal: AssignmentGoal;
+      readonly replaces: boolean;
+      readonly shown?: ShownGoal;
+      readonly again?: 'sign-in';
+    }
   | { readonly kind: 'clear' }
   | { readonly kind: 'leave'; readonly why: string; readonly record?: AssignmentGoalRecord };
 
@@ -214,6 +242,11 @@ export interface GoalPlanInput {
    * coarse the elapsed time it shows later (`(1h)` can mean up to two hours).
    */
   readonly seenSetAt?: number;
+  /**
+   * The office's goal was dropped by the provider at a refused sign-in (`readGoalLostToSignIn`), and the caller
+   * allows giving it again now: the laptop holds a sign-in that works, and it was not given again too often.
+   */
+  readonly lostToSignIn?: boolean;
 }
 
 /** Is the goal on screen the one the office set? Only a goal it typed and has not seen replaced. */
@@ -228,7 +261,8 @@ function officeOwns(input: GoalPlanInput): boolean {
 /**
  * The next step for one employee's goal. The office sets the goal to all of the employee's open items; replaces it only
  * when that line changed; clears it when nothing is open; and never touches a goal it did not set. A goal of its own
- * that went away by itself is not typed again with the same text, unless the agent has started a new conversation since.
+ * that went away by itself is not typed again with the same text, unless the agent has started a new conversation since,
+ * or the provider dropped it at a refused sign-in: that goal was never pursued.
  */
 export function planAssignmentGoal(input: GoalPlanInput): GoalPlan {
   const { desired, record, indicator } = input;
@@ -248,12 +282,14 @@ export function planAssignmentGoal(input: GoalPlanInput): GoalPlan {
   const ended =
     record?.state === 'set' || (record?.state === 'typed' && !desired) ? { record: withState(record, 'ended') } : {};
   if (!desired) return { kind: 'none', why: 'no open assignments', ...ended };
-  if (state === 'ended' && sameAssignments(record!, desired) && input.newConversationAt <= record!.at)
+  if (state === 'ended' && sameAssignments(record!, desired) && input.newConversationAt <= record!.at) {
+    if (input.lostToSignIn) return { kind: 'set', goal: desired, replaces: false, again: 'sign-in' };
     return {
       kind: 'none',
       why: 'the same goal ended by itself; it is set again once the assignments change',
       ...ended,
     };
+  }
   return { kind: 'set', goal: desired, replaces: false };
 }
 

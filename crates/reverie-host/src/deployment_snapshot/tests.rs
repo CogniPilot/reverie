@@ -575,3 +575,180 @@ fn a_missing_or_relative_rehearsal_root_is_named_before_anything_stops() {
     assert_eq!(selected.path(), fs::canonicalize(&root).unwrap());
     selected.close().unwrap();
 }
+
+struct Live {
+    fixture: Fixture,
+    rehearsal: RehearsalRoot,
+}
+impl Live {
+    fn new() -> Self {
+        let fixture = Fixture::new();
+        fixture.separate();
+        let selected = fixture.0.join("rehearsal-root");
+        fs::create_dir(&selected).unwrap();
+        fs::set_permissions(&selected, fs::Permissions::from_mode(0o700)).unwrap();
+        let rehearsal = RehearsalRoot::open(
+            &selected,
+            &fixture.source(),
+            &fixture.0.join("output"),
+            fixture.end(),
+        )
+        .unwrap();
+        Self { fixture, rehearsal }
+    }
+    fn console(&self) -> PathBuf {
+        self.fixture.source().join("console")
+    }
+    /// Every entry of a fixture is new; a window of zero settles those written
+    /// before the capture.
+    fn capture(&self, settled_seconds: i64) -> LiveBase {
+        LiveBase::capture_settling(
+            &tools(),
+            (&self.fixture.source(), &self.fixture.destination()),
+            &self.rehearsal,
+            settled_seconds,
+            self.fixture.end(),
+        )
+        .unwrap()
+    }
+    fn copy(&self) -> PathBuf {
+        self.rehearsal.path().join("rehearsal/console")
+    }
+}
+
+#[test]
+fn a_live_base_finishes_with_what_changed_before_the_stop() {
+    let live = Live::new();
+    let console = live.console();
+    fs::create_dir_all(console.join("accounts/gone")).unwrap();
+    fs::write(console.join("accounts/kept"), b"kept").unwrap();
+    fs::write(console.join("accounts/edited"), b"before").unwrap();
+    fs::write(console.join("accounts/becomes-directory"), b"file").unwrap();
+    fs::write(console.join("accounts/gone/file"), b"gone").unwrap();
+    fs::write(console.join("linked"), b"one").unwrap();
+    fs::hard_link(console.join("linked"), console.join("alias")).unwrap();
+    symlink("kept", console.join("accounts/link")).unwrap();
+    let base = live.capture(0);
+
+    fs::write(console.join("accounts/edited"), b"after!").unwrap();
+    fs::set_permissions(
+        console.join("accounts/kept"),
+        fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    fs::remove_file(console.join("accounts/becomes-directory")).unwrap();
+    fs::create_dir(console.join("accounts/becomes-directory")).unwrap();
+    fs::write(console.join("accounts/becomes-directory/new"), b"new").unwrap();
+    fs::remove_dir_all(console.join("accounts/gone")).unwrap();
+    fs::remove_file(console.join("alias")).unwrap();
+    fs::write(console.join("linked"), b"two").unwrap();
+    let pending = base.pending(live.fixture.end()).unwrap();
+    assert_eq!(pending.bytes, 6 + 4 + 3 + 3, "only what changed");
+
+    let done = base.finish(live.fixture.end()).unwrap();
+    let read = |name: &str| fs::read(live.copy().join(name)).unwrap();
+    assert_eq!(read("accounts/edited"), b"after!");
+    assert_eq!(read("accounts/becomes-directory/new"), b"new");
+    assert_eq!(read("linked"), b"two");
+    assert!(!live.copy().join("accounts/gone").exists());
+    assert!(!live.copy().join("alias").exists());
+    let mode = fs::metadata(live.copy().join("accounts/kept")).unwrap();
+    assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+    assert!(done.base.is_file() && done.delta.is_file() && done.removed.is_file());
+    assert_eq!(done.base_sha256.len(), 64);
+    assert!(done.read_after_stop < done.entries);
+}
+
+#[test]
+fn settled_entries_are_not_read_again_and_an_edit_behind_an_old_time_is() {
+    let live = Live::new();
+    let console = live.console();
+    fs::write(console.join("a"), b"aaaa").unwrap();
+    let source = SnapshotSource::observe(&live.fixture.source()).unwrap();
+    let output = Arc::new(Directory::create(&live.fixture.destination()).unwrap());
+    let capture = |known: Option<&manifest::Known>| {
+        Manifest::capture_reusing(&source.root, &output, &tools().0, known, live.fixture.end())
+            .unwrap()
+    };
+    let first = capture(None);
+    let known = first.known();
+    assert_eq!(capture(Some(&known)).changed(&known).count(), 0);
+    // Same size and modification time: only the change time tells.
+    let kept = fs::metadata(console.join("a")).unwrap().modified().unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(console.join("a"), b"bbbb").unwrap();
+    File::options()
+        .write(true)
+        .open(console.join("a"))
+        .unwrap()
+        .set_times(FileTimes::new().set_modified(kept))
+        .unwrap();
+    let second = capture(Some(&known));
+    assert_eq!(
+        second.changed(&known).collect::<Vec<_>>(),
+        [Path::new("console/a")]
+    );
+    assert!(!first.same_restored(&second));
+    close_directory(output).unwrap();
+    close_directory(source.root).unwrap();
+}
+
+#[test]
+fn a_file_written_just_before_the_live_read_is_read_after_the_stop() {
+    let live = Live::new();
+    fs::write(live.console().join("recent"), b"recent").unwrap();
+    let base = live.capture(manifest::SETTLED_SECONDS);
+    assert_eq!(base.pending(live.fixture.end()).unwrap().bytes, 6);
+    let done = base.finish(live.fixture.end()).unwrap();
+    assert!(done.read_after_stop >= 1);
+    assert_eq!(fs::read(live.copy().join("recent")).unwrap(), b"recent");
+}
+
+#[test]
+fn a_source_that_changes_while_it_is_finished_is_refused() {
+    let live = Live::new();
+    fs::write(live.console().join("a"), b"aaaa").unwrap();
+    let base = live.capture(0);
+    // The copy no longer holds what the source does: an entry edited in it.
+    fs::write(live.copy().join("a"), b"zzzz").unwrap();
+    let error = base.finish(live.fixture.end()).unwrap_err();
+    assert_eq!(error.code(), "SNAPSHOT_RESTORE_MISMATCH");
+}
+
+#[test]
+fn the_archives_alone_restore_the_finished_copy() {
+    let live = Live::new();
+    let console = live.console();
+    fs::create_dir(console.join("dir")).unwrap();
+    fs::write(console.join("dir/kept"), b"kept").unwrap();
+    fs::write(console.join("dir/gone"), b"gone").unwrap();
+    fs::write(console.join("dir/edited"), b"before").unwrap();
+    let base = live.capture(0);
+    fs::remove_file(console.join("dir/gone")).unwrap();
+    fs::write(console.join("dir/edited"), b"after!").unwrap();
+    let done = base.finish(live.fixture.end()).unwrap();
+
+    let restored = live.fixture.0.join("restored");
+    fs::create_dir(&restored).unwrap();
+    let extract = |archive: &Path| {
+        let file = OsString::from(format!("--file={}", archive.display()));
+        let at = OsString::from(format!("--directory={}", restored.display()));
+        fixture_command("tar", &[OsStr::new("--extract"), &file, &at]);
+    };
+    extract(&done.base);
+    for path in fs::read(&done.removed).unwrap().split(|byte| *byte == 0) {
+        if !path.is_empty() {
+            fs::remove_file(restored.join(OsString::from_vec(path.to_vec()))).unwrap();
+        }
+    }
+    extract(&done.delta);
+    assert_eq!(
+        fs::read(restored.join("console/dir/kept")).unwrap(),
+        b"kept"
+    );
+    assert_eq!(
+        fs::read(restored.join("console/dir/edited")).unwrap(),
+        b"after!"
+    );
+    assert!(!restored.join("console/dir/gone").exists());
+}

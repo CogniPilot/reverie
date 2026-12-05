@@ -66,6 +66,15 @@ export function dockerPlanMoveTargetRecipe(
     saved.claudeMode = policy.claudeMode;
     saved.allowedTools = policy.allowedTools;
   }
+  // The same access on the new provider, not more: an employee whose owner-clamped Claude mode bypasses permissions
+  // runs Codex the same way, as the office runs every agent in its container (full-access-default.ts). Codex's own
+  // sandbox cannot start inside a laptop. An explicit setting is kept either way.
+  if (
+    accountReplacementProfile(mode)?.name === 'openai-account-v1' &&
+    saved.codexConfig?.dangerouslyBypassApprovals === undefined &&
+    policy.claudeMode === 'dangerously-skip-permissions'
+  )
+    saved.codexConfig = { ...saved.codexConfig, dangerouslyBypassApprovals: true };
   const privateState = Object.assign(saved, { __envOverrides: payload.envOverrides });
   const recipe = expertRuntimeRecipeData(privateState, {
     mode: mode,

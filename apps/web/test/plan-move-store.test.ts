@@ -131,3 +131,57 @@ describe('private bounded durable plan move journal', () => {
     await expect(store.load()).rejects.toThrow('Noncanonical');
   });
 });
+
+describe('finished plan moves leave the live journal for its history file', () => {
+  let directory: string;
+  let store: PlanMoveStore;
+  const row = (id: string, phase: PlanMoveRecord['phase'], at: number): PlanMoveRecord => ({
+    id,
+    employeeId: 'casey',
+    name: 'Casey',
+    oldSession: 'old',
+    fromAccount: 'first',
+    toAccount: 'second',
+    phase,
+    at,
+  });
+  beforeEach(async () => {
+    directory = await mkdtemp(join(tmpdir(), 'plan-move-history-'));
+    store = new PlanMoveStore(join(directory, 'moves.json'));
+  });
+  afterEach(async () => {
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  it('writes finished records to private history before removing them, and keeps the rest', async () => {
+    const rows = [row('a', 'completed', 1), row('b', 'failed', 2), row('c', 'completed', 3), row('d', 'waiting', 4)];
+    await store.save(rows);
+    await store.archiveSettled(['a', 'b']);
+    expect((await store.load()).map((r) => r.id)).toEqual(['c', 'd']);
+    const history = (await readFile(store.historyFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
+    expect(history).toEqual([rows[0], rows[1]]);
+    expect((await stat(store.historyFile)).mode & 0o777).toBe(0o600);
+    // A caller's snapshot from before still carries them; saving it neither fails nor brings them back.
+    await store.save(rows.map((r) => (r.id === 'd' ? { ...r, phase: 'starting' as const } : r)));
+    expect((await store.load()).map((r) => [r.id, r.phase])).toEqual([
+      ['c', 'completed'],
+      ['d', 'starting'],
+    ]);
+  });
+
+  it('refuses to move a record that is not finished, and changes nothing', async () => {
+    await store.save([row('a', 'completed', 1), row('d', 'recovery-required', 4)]);
+    await expect(store.archiveSettled(['a', 'd'])).rejects.toThrow('Only finished');
+    expect((await store.load()).map((r) => r.id)).toEqual(['a', 'd']);
+    await expect(readFile(store.historyFile)).rejects.toThrow();
+  });
+
+  it('appends on each call and ignores ids it does not hold', async () => {
+    await store.save([row('a', 'completed', 1), row('b', 'completed', 2)]);
+    await store.archiveSettled(['a', 'missing']);
+    await store.archiveSettled(['b']);
+    await store.archiveSettled(['nothing']);
+    expect(await store.load()).toEqual([]);
+    expect((await readFile(store.historyFile, 'utf8')).trim().split('\n')).toHaveLength(2);
+  });
+});

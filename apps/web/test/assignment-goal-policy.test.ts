@@ -11,12 +11,21 @@ import {
   openAssignments,
   planAssignmentGoal,
   readGoalIndicator,
+  readGoalLostToSignIn,
   rulesReminderLine,
   rulesRoom,
   type AssignmentGoalRecord,
   type GoalPlanInput,
 } from '../src/assignment-goal-policy.js';
-import { HOUR, NO_GOAL, issue, room, withGoal } from './fixtures/assignment-goal-fixtures.js';
+import {
+  GOAL_LOST_ROWS,
+  GOAL_LOST_TO_SIGN_IN,
+  HOUR,
+  NO_GOAL,
+  issue,
+  room,
+  withGoal,
+} from './fixtures/assignment-goal-fixtures.js';
 import { IDLE, NOW, WORKING, frame } from './fixtures/claude-model-frames.js';
 
 describe('the goal line', () => {
@@ -96,6 +105,32 @@ describe('the goal indicator', () => {
   });
 });
 
+describe('a goal the provider dropped at a refused sign-in', () => {
+  it('is read from the pane of 2026-12-05, which shows no goal', () => {
+    expect(readGoalIndicator(GOAL_LOST_TO_SIGN_IN)).toEqual({ state: 'none' });
+    expect(readGoalLostToSignIn(GOAL_LOST_TO_SIGN_IN)).toBe(true);
+  });
+
+  it('is read wherever the pane wrapped the line', () => {
+    const narrow = [
+      '● Goal cleared after an unrecoverable',
+      '  error (authentication',
+      '  failed): "Each of your open". Run /goal again to continue.',
+    ];
+    expect(readGoalLostToSignIn(frame(narrow))).toBe(true);
+  });
+
+  it('is over once a goal was set after it, and is not any other way a goal went', () => {
+    const again = [...GOAL_LOST_ROWS, '  ⎿  Goal set: Each of your open Reverie Board assignments is finished'];
+    expect(readGoalLostToSignIn(frame(again))).toBe(false);
+    expect(readGoalLostToSignIn(NO_GOAL)).toBe(false);
+    expect(readGoalLostToSignIn(frame(['● Goal cleared after an unrecoverable error (rate limited): "Each".']))).toBe(
+      false
+    );
+    expect(readGoalLostToSignIn(null)).toBe(false);
+  });
+});
+
 describe('which step the goal takes', () => {
   const goal = assignmentGoalText([issue('i-1', { status: 'doing' })])!;
   const other = assignmentGoalText([issue('i-1', { status: 'doing' }), issue('i-2')])!;
@@ -164,6 +199,19 @@ describe('which step the goal takes', () => {
       replaces: false,
     });
     expect(plan({ record: record('cleared') })).toEqual({ kind: 'set', goal, replaces: false });
+  });
+
+  it('gives the same goal again when the provider dropped it at a refused sign-in: it was never pursued', () => {
+    const again = { kind: 'set', goal, replaces: false, again: 'sign-in' };
+    expect(plan({ record: record('set'), lostToSignIn: true })).toEqual(again);
+    expect(plan({ record: record('ended'), lostToSignIn: true })).toEqual(again);
+    // New assignments are a new goal, set as any other.
+    expect(plan({ record: record('ended'), desired: other, lostToSignIn: true })).toEqual({
+      kind: 'set',
+      goal: other,
+      replaces: false,
+    });
+    expect(plan({ record: record('ended'), desired: null, lostToSignIn: true })).toMatchObject({ kind: 'none' });
   });
 
   it('keeps its earlier goal until a replacement it typed shows on screen', () => {

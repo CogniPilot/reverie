@@ -42,6 +42,7 @@ import {
   openAssignments,
   planAssignmentGoal,
   readGoalIndicator,
+  readGoalLostToSignIn,
   rulesReminderLine,
   rulesRoom,
   type AssignmentGoal,
@@ -76,6 +77,11 @@ export const GOAL_MIN_INTERVAL_MS = 5 * 60_000;
  * agents start one at a time, never all at once after a start or a Board change.
  */
 export const GOAL_OFFICE_SPACING_MS = 2 * 60_000;
+/**
+ * How often one goal is given again after the provider dropped it at a refused sign-in. Each time needs a read of
+ * the laptop's sign-in, made after the goal was lost, that found it usable; past this many the goal stays ended.
+ */
+export const GOAL_SIGN_IN_RESETS = 3;
 /** The least time between two rules reminders to one employee. */
 export const RULES_REMINDER_MIN_INTERVAL_MS = 30 * 60_000;
 
@@ -121,6 +127,12 @@ export interface AssignmentGoalDeps {
   billing(employee: ModelEmployee): GoalBilling | Promise<GoalBilling>;
   /** Record in the plan's money facts that a screen of this employee showed extra (paid) usage or a usage limit. */
   noteMoney?(employee: ModelEmployee, seen: 'extra-usage' | 'limit'): void;
+  /**
+   * The last read of the plan sign-in this employee's laptop holds: whether it can be used, and when it was read.
+   * Undefined when there is no such read. With this port, a goal lost to a refused sign-in is given again as soon
+   * as a later read found a usable sign-in; without it, after the usual time between two goals.
+   */
+  signIn?(employee: ModelEmployee): { readonly usable: boolean; readonly checkedAt: number } | undefined;
   /**
    * Why the office is still restoring this session after it started, or undefined when it is not: its terminal is still
    * being attached, or chat delivery has not put back what it owed from before the restart.
@@ -168,6 +180,11 @@ export class AssignmentGoalService {
   private readonly listening = new WeakSet<object>();
   /** Per employee: a line the office typed whose Enter was withheld, which may sit in the composer. */
   private readonly stranded = new Map<string, string>();
+  /**
+   * Per employee: the office's goal for these assignments (`key`) was dropped by the provider at a refused sign-in,
+   * seen at `at`. `pending` until it is given again; `tries` counts how often it was (GOAL_SIGN_IN_RESETS).
+   */
+  private readonly signInLost = new Map<string, { key: string; at: number; tries: number; pending: boolean }>();
   /** When the office last typed a goal for anyone (GOAL_OFFICE_SPACING_MS). */
   private officeGoalAt: number | undefined;
   private ticking = false;
@@ -362,6 +379,9 @@ export class AssignmentGoalService {
       now: this.now(),
       newConversationAt: this.newConversationAt.get(employee.id) ?? 0,
       ...(seenSetAt === undefined ? {} : { seenSetAt }),
+      ...(this.lostToSignIn(employee, screen, indicator.state === 'none' ? desired : null)
+        ? { lostToSignIn: true }
+        : {}),
     });
     // Mid-turn the screen is read too, so a goal someone set over the office's is seen while it is young; a pane
     // mid-turn may not show the indicator, so nothing else is taken from it, and nothing is typed.
@@ -425,9 +445,36 @@ export class AssignmentGoalService {
           this.waits.set(employee.id, `no goal is set while ${refused}`);
           return;
         }
-        return this.setGoal(employee, session, plan.goal, record, plan.shown, waitMs);
+        return this.setGoal(employee, session, plan.goal, record, plan.shown, waitMs, plan.again === 'sign-in');
       }
     }
+  }
+
+  /**
+   * May the goal for these assignments be given again because the provider dropped it at a refused sign-in? The
+   * loss is remembered from the look that showed it, since the line scrolls away while the sign-in is put right.
+   * `desired` is null while a goal is on screen or nothing is open, which ends what was remembered.
+   */
+  private lostToSignIn(employee: ModelEmployee, screen: string | null, desired: AssignmentGoal | null): boolean {
+    let lost = this.signInLost.get(employee.id);
+    if (!desired || (lost && lost.key !== desired.key)) {
+      // A goal on screen leaves the count of an earlier loss of the same goal in place.
+      if (!desired && lost && !lost.pending) return false;
+      this.signInLost.delete(employee.id);
+      if (!desired) return false;
+      lost = undefined;
+    }
+    if (!lost?.pending && readGoalLostToSignIn(screen)) {
+      lost = { key: desired.key, at: this.now(), tries: lost?.tries ?? 0, pending: true };
+      this.signInLost.set(employee.id, lost);
+      this.log(`${employee.name}: the provider dropped the goal at a refused sign-in`);
+    }
+    if (!lost?.pending || lost.tries >= GOAL_SIGN_IN_RESETS) return false;
+    if (!this.deps.signIn) return true;
+    const read = this.deps.signIn(employee);
+    if (read?.usable && read.checkedAt >= lost.at) return true;
+    this.waits.set(employee.id, 'the goal is given again once the laptop holds a sign-in that works');
+    return false;
   }
 
   /** The latest time the goal on screen can have been set, over the looks since it showed. */
@@ -512,11 +559,13 @@ export class AssignmentGoalService {
     goal: AssignmentGoal,
     previous: AssignmentGoalRecord | undefined,
     shown: ShownGoal | undefined,
-    waitMs: number
+    waitMs: number,
+    /** Given again after a refused sign-in, with a read that says the sign-in works now: the earlier one started no turn. */
+    again = false
   ): Promise<void> {
     const command = `/goal ${goal.text}`;
     const replaces = shown !== undefined;
-    if (!this.mayType(employee, command, true)) return;
+    if (!this.mayType(employee, command, !(again && this.deps.signIn))) return;
     // Claimed before the first await, so two employees looked at in the same tick cannot both take the turn.
     const release = this.claimOfficeTurn(employee);
     if (!release) return;
@@ -532,6 +581,12 @@ export class AssignmentGoalService {
     };
     await this.deps.store.set(employee.id, record);
     const typed = await this.type(employee, session, command);
+    const lost = again && typed ? this.signInLost.get(employee.id) : undefined;
+    if (lost) {
+      lost.tries += 1;
+      lost.pending = false;
+      this.log(`${employee.name}: goal given again after a refused sign-in (${lost.tries} of ${GOAL_SIGN_IN_RESETS})`);
+    }
     if (typed === 'unconfirmed') {
       // It may sit in the composer, or have been sent: the record and the turn stay the office's.
       this.lastGoalAt.set(employee.id, this.now());

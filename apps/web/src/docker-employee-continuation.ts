@@ -173,6 +173,9 @@ export interface DockerContinuationProvider {
     facts: { readonly modelSocketMounted: boolean | undefined },
     requireCurrent: () => void
   ): Promise<DockerProviderPreflightRefusal | undefined>;
+  /** The last step before the launch is recorded as issued: bring what the agent starts with up to date (the
+   * laptop's copy of its plan sign-in). Best effort: it refuses nothing, and a failure of it holds no launch. */
+  beforeLaunch?(row: DockerEmployeeContinuationRecord, requireCurrent: () => void): Promise<void>;
 }
 export interface DockerContinuationIdentity {
   issue(row: DockerEmployeeContinuationRecord, requireCurrent: () => void): string;
@@ -1037,6 +1040,8 @@ export class DockerEmployeeContinuation {
           );
           current();
           if (refusal) return this.#result(row, refusal.code, { message: refusal.message, repairable: true });
+          await this.provider.beforeLaunch?.(row, current);
+          current();
           const binding = this.#binding(row);
           await this.store.bind(row, binding, current);
           current();

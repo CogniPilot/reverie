@@ -3,6 +3,7 @@ use reverie_host::deployment_snapshot::{RehearsalRoot, SnapshotTools};
 use std::io::{Read, Write};
 mod data_check;
 mod live_accounts;
+mod live_backup;
 mod preflight;
 mod restore;
 mod retained_copy;
@@ -11,6 +12,8 @@ mod retained_copy;
 enum BackupFormat {
     Tar,
     Gzip,
+    /// Taken while the office runs; see `live_backup`.
+    Live,
 }
 
 /// Ordinary legacy budgets remain unchanged. The whole initial owner passes
@@ -42,6 +45,17 @@ impl OperationDeadline {
             Self::Ordinary => end,
             Self::Initial(original) => end.min(original),
         }
+    }
+    fn within(self, cap: Duration) -> Instant {
+        let end = Instant::now() + cap;
+        match self {
+            Self::Ordinary => end,
+            Self::Initial(original) => end.min(original),
+        }
+    }
+    /// The office runs meanwhile, so this bounds a hang, not an outage.
+    fn live(self) -> Instant {
+        self.within(Duration::from_secs(3 * 3600))
     }
     fn readiness(self) -> Instant {
         let end = Instant::now() + Duration::from_secs(60);
@@ -223,6 +237,17 @@ impl DeploymentService {
         )
     }
 
+    /// Archive, extract and verify the data while the office runs. The office
+    /// stops only to read what changed since and to swap.
+    pub fn apply_with_live_backup(&self, id: &str, root: &Path) -> Result<DeploymentStatus> {
+        self.apply_scoped(
+            id,
+            OperationDeadline::Ordinary,
+            false,
+            Some((root, BackupFormat::Live)),
+        )
+    }
+
     /// Apply the prepared live-writer plan under its existing exact mount and
     /// process pins, with explicit owner authorization to omit the data copy.
     pub fn apply_live_without_backup(&self, id: &str) -> Result<DeploymentStatus> {
@@ -340,6 +365,11 @@ impl DeploymentService {
         if let Some((root, _)) = rehearsal {
             // Retention later removes only what this journal names.
             operation.record_rehearsal_root(root.path(), root.identity())?;
+        }
+        if let Some((root, BackupFormat::Live)) = rehearsal {
+            let base = self.live_base(operation, &source_root, root, deadline)?;
+            self.finish_live(operation, &source, &candidate, pins, base, deadline)?;
+            return operation.status();
         }
         operation.attempt("stop-attempt")?;
         deadline.check()?;

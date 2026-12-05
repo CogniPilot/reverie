@@ -9,7 +9,7 @@ let
   required = [ "version" "purpose" "deployment" "workerImageId" "clientManifestDigest"
     "sourceImageIds" "helperImageId" "apiUrl" ];
   optional = [ "memoryHighHelperImageId" "poolRestoreHelperImageId" "recoveryHelperImageId"
-    "leafWriterHelperImageId" ];
+    "leafWriterHelperImageId" "poolCpuHelperImageId" ];
   # Leaf writer pins of earlier releases: their writers are read, never issued again.
   optionalLists = [ "previousLeafWriterHelperImageIds" ];
   matches = pattern: value: builtins.isString value && builtins.match pattern value != null;

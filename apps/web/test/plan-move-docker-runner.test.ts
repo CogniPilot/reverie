@@ -149,6 +149,22 @@ async function fixture(forceBusy = false) {
   };
 }
 describe('native plan coordinator with recording actor and actual protected journal', () => {
+  it('continues a move that only lost a read, without an owner, and never repeats what was done', async () => {
+    const f = await fixture(true);
+    vi.mocked(f.actor.prepare).mockRejectedValueOnce(new Error('DOCKER_PLAN_SOURCE_UNCONFIRMED'));
+    await f.moves.begin(f.input, f.owner);
+    expect(await f.settled()).toMatchObject({ phase: 'completed' });
+    expect(f.actor.prepare).toHaveBeenCalledTimes(2);
+    expect(f.actor.stopSource).toHaveBeenCalledTimes(1);
+    expect(f.actor.start).toHaveBeenCalledTimes(1);
+  });
+  it('holds a move that stopped with anything else at once', async () => {
+    const f = await fixture(true);
+    vi.mocked(f.actor.prepare).mockRejectedValueOnce(new Error('The selected account changed'));
+    await f.moves.begin(f.input, f.owner);
+    expect(await f.settled()).toMatchObject({ phase: 'recovery-required', error: 'The selected account changed' });
+    expect(f.actor.prepare).toHaveBeenCalledTimes(1);
+  });
   it('retires the source view only after checked completion, and retries failed cleanup without rewriting or replaying the move', async () => {
     const f = await fixture();
     let fail = true;
@@ -519,5 +535,23 @@ describe('native plan coordinator with recording actor and actual protected jour
     );
     expect(dockerPlanMoveFailureMessage(Error('lost final ACK'))).toBe('lost final ACK');
     expect(dockerPlanMoveFailureMessage('text')).toBe('Docker plan move failed');
+  });
+});
+
+describe('what counts as a lost read', () => {
+  const id = '8e0fe66b0b7b7010380b3c325815b79800c886f0626574764774bef216290650';
+  const docker = '/bin/docker --host unix:///run/reverie-engine/docker.sock';
+  it('retries a read of another laptop that came back with nothing', async () => {
+    const { planMoveLostRead } = await import('../src/plan-move.js');
+    expect(planMoveLostRead(`Command failed: ${docker} container inspect ${id}\n`)).toBe(true);
+    expect(planMoveLostRead(`Command failed: ${docker} exec ${id} /bin/cat /proc/1/stat\n`)).toBe(true);
+    expect(planMoveLostRead('DOCKER_RESOURCE_PROBE_DEADLINE')).toBe(true);
+  });
+  it('holds a read the Engine refused with a reason, and anything else', async () => {
+    const { planMoveLostRead } = await import('../src/plan-move.js');
+    expect(planMoveLostRead(`Command failed: ${docker} container inspect ${id}\nError: No such container: ${id}`)).toBe(false);
+    expect(planMoveLostRead(`Command failed: ${docker} container rm ${id}\n`)).toBe(false);
+    expect(planMoveLostRead('BOXED_RESOURCE_FOREIGN_CHILD')).toBe(false);
+    expect(planMoveLostRead(undefined)).toBe(false);
   });
 });
