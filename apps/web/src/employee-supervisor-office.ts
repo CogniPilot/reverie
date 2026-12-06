@@ -58,6 +58,7 @@ import {
   readParkedScreen,
   readSupervisedTerminal,
   readTerminalTurn,
+  readSignedOutPane,
   type SupervisedScreenTerminal,
   type SupervisedStartupScreen,
   type SupervisorBusy,
@@ -76,6 +77,8 @@ interface OfficeSession extends SupervisedScreenTerminal {
   startupScreenAsync?(): Promise<SupervisedStartupScreen | null>;
   /** Take the launch evidence of the office process before this one (`Session.carryParkedLaunch`). */
   carryParkedLaunch?(): boolean | undefined;
+  /** The pane as it shows now, without holding the event loop (`Session.readScreenStyledAsync`). */
+  readScreenStyledAsync?(): Promise<string | null>;
 }
 
 export interface OfficeSupervisorDeps {
@@ -213,10 +216,24 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     const cached = screens.get(employee.sessionId);
     return cached && !cached.value.startupScreen && now() - cached.at < SCREEN_READ_MS ? cached.value : undefined;
   };
+  // Whether an idle pane says its agent is not signed in, read off the event loop at most once a minute.
+  const signedOut = new Map<string, { at: number; value: boolean }>();
+  const readSignedOut = async (employee: SupervisedEmployee, session: OfficeSession | undefined) => {
+    if (!session?.readScreenStyledAsync || shownTurn(session).turn !== 'idle') {
+      signedOut.delete(employee.sessionId);
+      return;
+    }
+    const last = signedOut.get(employee.sessionId);
+    if (last && now() - last.at < SCREEN_READ_MS) return;
+    if (signedOut.size > 512) signedOut.clear();
+    const screen = await session.readScreenStyledAsync().catch(() => null);
+    signedOut.set(employee.sessionId, { at: now(), value: readSignedOutPane(screen) });
+  };
   const prepareGlance = async (employee: SupervisedEmployee): Promise<void> => {
     if (ahead.size > 512) ahead.clear();
     ahead.delete(employee.sessionId);
     const session = deps.session(employee.sessionId);
+    await readSignedOut(employee, session);
     if (!readable(session) || !session.startupScreenAsync || kept(employee)) return;
     try {
       ahead.set(employee.sessionId, { session, value: await session.startupScreenAsync() });
@@ -286,6 +303,9 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
         // What the pane shows of the agent's turn is read for every laptop: a rebuild is judged by it. A pane
         // that is not read reports nothing, which the policy takes for unknown. A held input is reported on top.
         ...(deps.laptops ? shownTurn(session) : {}),
+        ...(deps.laptops && shownTurn(session).turn === 'idle' && signedOut.get(employee.sessionId)?.value
+          ? { signedOut: true }
+          : {}),
         ...readSupervisedTerminal(session, !session && deps.inputHeldOnRecord?.(employee.sessionId) === true),
       },
       laptop: {

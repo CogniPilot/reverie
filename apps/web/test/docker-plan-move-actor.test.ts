@@ -1435,6 +1435,57 @@ describe('a forced move whose old conversation cannot be carried over', () => {
   });
 });
 
+describe('a forced move resumed after its target work was recorded', () => {
+  // 2026-12-06: Burt's forced move stopped after its target work was recorded, and every retry was refused with
+  // "The source history is prepared only while the source is stopped". The history was prepared before the work
+  // was recorded, and a resumed move does not prepare it again.
+  it('does not refuse to resume at the history step', async () => {
+    const f = await fixture(false),
+      home = { source: f.seed.source.record.destination!.home.source, user: '1000:100', dev: '11', ino: '12' };
+    vi.spyOn(f.engine, 'planReplacementHome').mockImplementation(async (_r, current) => {
+      current();
+      return home;
+    });
+    vi.spyOn(f.engine, 'planReplacementNetworkIds').mockResolvedValue(['e'.repeat(64)]);
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    syntheticSourceHolder(f, home);
+    await f.actor.stopSource(f.record, f.journal);
+    const first = await f.actor.start(f.record, f.journal).catch((error: Error) => error.message);
+    const recorded = f.journal.read();
+    expect(recorded.work, String(first)).toBeDefined();
+    // As a move whose conversation was carried: its resume goes through the history step again. The journal's own
+    // rules tie the material to the recorded work, so the carried material is shown through its read.
+    const read = f.journal.read.bind(f.journal);
+    f.journal.read = () => {
+      const state = read();
+      return {
+        ...state,
+        material: {
+          ...state.material!,
+          context: {
+            source: { kind: 'home', relative: ['.claude'], dev: '11', ino: '12' },
+            roles: ['claude-projects'],
+            conversation: {
+              nativeId: '0123abcd-0000-4000-8000-000000000001',
+              relative: ['projects', 'work', '0123abcd-0000-4000-8000-000000000001.jsonl'],
+              sha256: '0'.repeat(64),
+            },
+          },
+        },
+      } as typeof state;
+    };
+    const narrowed = () =>
+      f.run.mock.calls.filter((call) => (call[0] as string[]).some((arg) => arg.includes('narrow'))).length;
+    const before = narrowed();
+    const resumed = await f.actor.start(f.record, f.journal).then(
+      () => 'resumed',
+      (error: Error) => error.message
+    );
+    expect(resumed).not.toMatch(/prepared only while the source is stopped/);
+    expect(narrowed()).toBe(before);
+  });
+});
+
 describe('issued cursors remain data after actor reconstruction', () => {
   it('never dispatches an issued paid operation again when its canonical Company target is absent', async () => {
     const f = await fixture(false),
