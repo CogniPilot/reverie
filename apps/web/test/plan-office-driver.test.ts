@@ -24,6 +24,7 @@ import {
   type DockerContinuationStore,
 } from '../src/docker-employee-continuation.js';
 import { DockerEmployeeContinuationRecord } from '../src/docker-employee-continuation-data.js';
+import { dockerCpuReservationDefault, dockerCpuReservedPolicy } from '../src/docker-cpu-reservation-data.js';
 import {
   PlanOfficeDriverInput,
   planOfficeNames,
@@ -31,6 +32,7 @@ import {
   planOfficeProviderMode,
   removeEmptyPlanOfficeScratch,
   ciPlanPolicy,
+  requirePlanOfficeCpuReservation,
   requireSameOperation,
   requireOriginalPolicy,
   runPlanOfficeBaseline,
@@ -284,6 +286,50 @@ it('executes the exact read-only CPU metadata expression and validates canonical
   expect(parsePlanOfficeCpus('1-3,7')).toEqual([1, 2, 3, 7]);
   for (const invalid of ['', '1,,2', '3-1', '0-4096', '2,1', '1,1'])
     expect(() => parsePlanOfficeCpus(invalid)).toThrow();
+});
+it('approves the laptop CPU set the office enforces under its CPU reservation, never one it would change', () => {
+  // A hosted runner: four CPUs, the first core being CPUs 0 and 1.
+  const cpus = [0, 1, 2, 3],
+    topology = { online: cpus, firstCore: [0, 1] },
+    reserved = dockerCpuReservationDefault(topology),
+    inForce = { reservedCpus: reserved, everReserved: reserved };
+  expect(reserved).toEqual([0, 1]);
+  const status = {
+    boxId: 'b'.repeat(64),
+    scope: 'all-employees',
+    topology: { onlineCpus: cpus, firstCoreCpus: [0, 1] },
+    defaultReservedCpus: reserved,
+    approved: null,
+    reservedCpus: reserved,
+    source: 'default',
+    poolCpus: null,
+    employees: [],
+    allowedActions: ['approve'],
+  };
+  expect(requirePlanOfficeCpuReservation(status, cpus)).toEqual([0, 1]);
+  const policy = ciPlanPolicy(cpus, requirePlanOfficeCpuReservation(status, cpus));
+  expect(policy.allowedCpus).toEqual([2, 3]);
+  expect(policy.pool.allowedCpus).toEqual(cpus);
+  // The office gives a new laptop exactly this policy, so the digest the begin names is the one it will find.
+  expect(dockerCpuReservedPolicy(policy, inForce)).toEqual(policy);
+  // The whole pool CPU set is not that policy: the office takes the reserved CPUs out and the digest differs,
+  // which is DOCKER_CONTINUATION_POLICY_CHANGED for a begin that approved it.
+  const whole = ciPlanPolicy(cpus);
+  expect(whole.allowedCpus).toEqual(cpus);
+  expect(dockerContinuationDigest(dockerCpuReservedPolicy(whole, inForce))).not.toBe(dockerContinuationDigest(whole));
+  expect(dockerContinuationDigest(dockerCpuReservedPolicy(whole, inForce))).toBe(dockerContinuationDigest(policy));
+  // A one-core host reserves nothing and the laptop keeps the pool's CPUs.
+  expect(dockerCpuReservationDefault({ online: [0], firstCore: [0] })).toEqual([]);
+  expect(ciPlanPolicy([0], []).allowedCpus).toEqual([0]);
+  for (const changed of [
+    { ...status, source: 'owner' },
+    { ...status, approved: { revision: sid, reservedCpus: reserved } },
+    { ...status, scope: 'one-employee' },
+    { ...status, reservedCpus: [0] },
+    { ...status, reservedCpus: cpus, defaultReservedCpus: cpus },
+    { ...status, reservedCpus: undefined },
+  ])
+    expect(() => requirePlanOfficeCpuReservation(changed, cpus)).toThrow();
 });
 it('requires the exact owned unprivileged metadata config and bind projection before any START', () => {
   const expected = {

@@ -260,7 +260,32 @@ export function parsePlanOfficeCpus(text: string) {
     .refine((v) => v.every((n, i) => i === 0 || v[i - 1]! < n))
     .parse(cpus);
 }
-export function ciPlanPolicy(allowedCpus: unknown) {
+/** The CPUs the office keeps free of every laptop, as its owner reads them. A fresh office has no owner decision:
+ * it reserves its default (the host's first core while that leaves CPUs over), and must leave this laptop a CPU. */
+export function requirePlanOfficeCpuReservation(value: unknown, poolCpus: readonly number[]) {
+  const cpus = z.array(z.number().int().min(0).max(4095)).max(256);
+  const status = z
+    .object({
+      scope: z.literal('all-employees'),
+      source: z.literal('default'),
+      approved: z.null(),
+      reservedCpus: cpus,
+      defaultReservedCpus: cpus,
+    })
+    .passthrough()
+    .parse(value);
+  assert.deepEqual(status.reservedCpus, status.defaultReservedCpus);
+  assert.ok(
+    poolCpus.some((cpu) => !status.reservedCpus.includes(cpu)),
+    'The reservation must leave the laptop a CPU'
+  );
+  return status.reservedCpus;
+}
+/** The pool keeps every CPU. The laptop is approved for the set the office gives a new laptop under its CPU
+ * reservation: the office applies the reservation to every new set-up and refuses a request that names the digest
+ * of any other policy (DOCKER_CONTINUATION_POLICY_CHANGED), so the owner approves the set that will be enforced. */
+export function ciPlanPolicy(poolCpus: unknown, reservedCpus: readonly number[] = []) {
+  const allowedCpus = Array.isArray(poolCpus) ? poolCpus.filter((cpu) => !reservedCpus.includes(cpu)) : poolCpus;
   return DockerEmployeeResourcePolicy.parse({
     memoryMaxBytes: 512 * 1024 ** 2,
     memoryHighBytes: 384 * 1024 ** 2,
@@ -268,7 +293,7 @@ export function ciPlanPolicy(allowedCpus: unknown) {
     pidsMax: 256,
     cpuWeight: 100,
     allowedCpus,
-    pool: { memoryMaxBytes: 2 * 1024 ** 3, swapMaxBytes: 0, pidsMax: 1024, cpuWeight: 100, allowedCpus },
+    pool: { memoryMaxBytes: 2 * 1024 ** 3, swapMaxBytes: 0, pidsMax: 1024, cpuWeight: 100, allowedCpus: poolCpus },
   });
 }
 export function requireOriginalPolicy(
@@ -1160,7 +1185,14 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
       // Actual control namespace CPUs select fixture DATA; fresh product Rust probes still own enforcement.
       const cpuText = driver.docker(['exec', control, controlNode, '-e', PLAN_OFFICE_CPU_PROGRAM]).trim();
       const cpus = parsePlanOfficeCpus(cpuText);
-      const policy = ciPlanPolicy(cpus),
+      // Read-only owner view of the CPUs the office holds back; the policy approved below already leaves them out.
+      const reservedCpus = requirePlanOfficeCpuReservation(
+        await data(await owner.request('/api/company/docker-resources/cpu-reservation')),
+        cpus
+      );
+      driver.owned(control, 'control');
+      evidence.save('cpu-reservation-' + employee.employeeId, { cpus, reservedCpus, readOnly: true });
+      const policy = ciPlanPolicy(cpus, reservedCpus),
         operationId = randomUUID(),
         requestBody = {
           operationId,
