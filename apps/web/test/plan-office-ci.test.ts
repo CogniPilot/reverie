@@ -922,7 +922,7 @@ it('publishes the status and product code of a refused original begin and nothin
   expect(refused.observation).toBe('last-known-retained-data');
   expect(refused.operations).toEqual([
     {
-      kind: 'begin-refusal',
+      kind: 'begin-unconfirmed',
       id: operationId,
       employeeId,
       httpStatus: 409,
@@ -931,7 +931,7 @@ it('publishes the status and product code of a refused original begin and nothin
   ]);
   // A reply that never arrived has no status or code; the unanswered begin is still named.
   expect(project({ operationId, errorType: 'TimeoutError', noRetry: true }).operations).toEqual([
-    { kind: 'begin-refusal', id: operationId, employeeId },
+    { kind: 'begin-unconfirmed', id: operationId, employeeId },
   ]);
   for (const code of [
     token,
@@ -941,7 +941,7 @@ it('publishes the status and product code of a refused original begin and nothin
     'DOCKER_' + 'A_'.repeat(60),
   ])
     expect(project({ operationId, httpStatus: 409, response: { error: { code, message: token } } }).operations).toEqual(
-      [{ kind: 'begin-refusal', id: operationId, employeeId, httpStatus: 409 }]
+      [{ kind: 'begin-unconfirmed', id: operationId, employeeId, httpStatus: 409 }]
     );
 });
 it('rejects present foreign scope in original/status receipts rather than relabeling it with the owned filename', () => {

@@ -592,7 +592,7 @@ const diagnosticKinds = new Set([
   'canonical-continuation',
   'canonical-request',
   'canonical-move',
-  'begin-refusal',
+  'begin-unconfirmed',
   'owner-refusal',
 ]);
 function diagnosticSnapshot(value: unknown, keys: readonly string[]): Json {
@@ -786,14 +786,16 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
     const rows = read('data/' + file);
     if (Array.isArray(rows)) for (const row of rows.slice(-4)) add(row, kind);
   }
-  // The answer to the one request that begins the original laptop set-up, when it was not a success. Without it a
-  // refused begin reads as an unexplained assertion at the first observation, with nothing recorded to project.
+  // The one request that begins the original laptop set-up, when its reply was not a confirmed success. A refusal
+  // carries its HTTP status and code: without them a refused begin reads as an unexplained assertion at the first
+  // observation, with nothing recorded to project. A reply that did not arrive in the driver's wait carries neither;
+  // the set-up of a laptop usually outlasts that wait and is then only observed, so that entry alone is no failure.
   const begin = read('begin-unconfirmed-' + employeeId + '.json') as Json | undefined;
   if (begin && typeof begin === 'object' && !Array.isArray(begin)) {
     const response = begin.response,
       error = response && typeof response === 'object' ? (response as Json).error : undefined;
     result.push({
-      kind: 'begin-refusal',
+      kind: 'begin-unconfirmed',
       id: begin.operationId,
       employeeId,
       httpStatus: begin.httpStatus,
