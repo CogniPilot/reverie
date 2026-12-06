@@ -1287,6 +1287,24 @@
         "expect(h.document.querySelector('.ca-stale-note')).toBeNull()"
       ],
       "outcome": "A failed room list read keeps the last good list under a status note naming the time and the reason; Retry reads GET /api/chatrooms once more and the note goes once the read succeeds."
+    },
+    "cpu-limit.apply": {
+      "test": "test/chat-app-dom.test.ts",
+      "title": "lets the owner set how much CPU the employees may use from the CPU meter, and marks it on the bar",
+      "assertions": [
+        "expect([range.min, range.max, range.value]).toEqual(['1', '32', '32'])",
+        "expect(dialog.querySelector('.ca-cpu-value')?.textContent).toBe('Employees may use 24 of 32 CPUs (75%)')",
+        "expect(ceiling.puts![0]).toMatchObject({ expectedRevision: null, scope: 'all-employees', cpuCores: 24 })",
+        "expect(ceiling.puts![1]).toMatchObject({ expectedRevision: ceiling.puts![0]!.revision, cpuCores: null })",
+        "expect(dialog.querySelector('.ca-form-error')?.textContent).toContain('DOCKER_RESOURCE_PROBE_DEADLINE')"
+      ],
+      "outcome": "The slider names the CPUs chosen; Apply sends that choice against the decision on record, all CPUs as no limit, and a refusal is shown with its code."
+    },
+    "cpu-limit.close": {
+      "test": "test/chat-app-dom.test.ts",
+      "title": "lets the owner set how much CPU the employees may use from the CPU meter, and marks it on the bar",
+      "assertions": ["expect(dialog.open).toBe(false)", "expect(ceiling.puts).toHaveLength(2)"],
+      "outcome": "Close dismisses the dialog and sends nothing."
     }
   },
   "mappings": [
@@ -1783,6 +1801,21 @@
       "declaration": "src/web/public/chat-app.js::ReverieChatApp.roomsStaleNote::inline::button:Retry reading the rooms",
       "scenarios": ["chat.rooms.stale-retry"],
       "remaining": "Retry while a read is already running, and a read that fails again on Retry, are not separately qualified."
+    },
+    {
+      "declaration": "src/web/public/chat-app.js::ReverieChatApp.openCpuLimit::range::input:[binding label]",
+      "scenarios": ["cpu-limit.apply"],
+      "remaining": "Actual DOM module actions against the chat-app harness and its synthetic CPU limit API only. The office route and its kernel write are covered by test/docker-pool-cpu-ceiling.test.ts; real browser layout is not."
+    },
+    {
+      "declaration": "src/web/public/chat-app.js::ReverieChatApp.openCpuLimit::apply::button:Apply the CPU limit",
+      "scenarios": ["cpu-limit.apply"],
+      "remaining": "Actual DOM module actions against the chat-app harness and its synthetic CPU limit API only. The office route and its kernel write are covered by test/docker-pool-cpu-ceiling.test.ts; real browser layout is not."
+    },
+    {
+      "declaration": "src/web/public/chat-app.js::ReverieChatApp.openCpuLimit::close::button:Close CPU limit",
+      "scenarios": ["cpu-limit.close"],
+      "remaining": "Actual DOM module actions against the chat-app harness and its synthetic CPU limit API only. The office route and its kernel write are covered by test/docker-pool-cpu-ceiling.test.ts; real browser layout is not."
     }
   ],
   "gaps": [

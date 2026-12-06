@@ -551,6 +551,7 @@ describe('plan move journal that cannot be read', () => {
 describe('a full move journal', () => {
   it('moves its oldest finished moves to history so a new move still begins', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'plan-move-full-'));
+    let moves: PlanMoves | undefined;
     try {
       const store = new PlanMoveStore(join(directory, 'moves.json'));
       const finished: PlanMoveRecord[] = Array.from({ length: 99 }, (_, index) => ({
@@ -565,7 +566,7 @@ describe('a full move journal', () => {
       }));
       await store.save(finished);
       const h = harness();
-      const moves = new PlanMoves({
+      moves = new PlanMoves({
         ...h.port,
         load: () => store.load(),
         save: (records) => store.save(records),
@@ -584,7 +585,10 @@ describe('a full move journal', () => {
       expect(history.length + journal.length).toBe(100);
       expect(history).toContain('old-0');
     } finally {
-      await rm(directory, { recursive: true, force: true });
+      // The move begun above goes on writing its journal; the folder is removed once it has stopped (CI saw
+      // ENOTEMPTY when a write landed during the removal).
+      for (let wait = 0; moves?.stepsRunning() && wait < 100; wait++) await new Promise((done) => setTimeout(done, 20));
+      await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   });
 });
