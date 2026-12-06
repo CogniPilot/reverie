@@ -1,0 +1,131 @@
+name: plan-office-diag
+
+# TEMPORARY DIAGNOSTIC BRANCH. Never merge. Runs only the plan office acceptance on a hosted runner.
+on:
+  push:
+    branches: [ci/plan-move-acceptance-diag]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: plan-office-diag-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  plan-office:
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [ordinary-self, self-roundtrip, self-owner-force, self-agent-force, team-plan-move]
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - name: Free unused hosted-runner toolchains
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          docker image prune --all --force
+          df -h /
+
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31
+        with:
+          extra_nix_config: |
+            max-jobs = 2
+            cores = 2
+
+      - name: Restore the Nix store
+        id: nix-cache
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          save: false
+          primary-key: nix-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-${{ github.sha }}
+          restore-prefixes-first-match: |
+            nix-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-
+            nix-image-${{ runner.os }}-${{ runner.arch }}-
+            nix-voice-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-
+
+      - name: Allow isolated fixture namespaces on this ephemeral runner
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      # The acceptance captures its own Nix build log in a bounded buffer and expects the flake
+      # check to have built the shared inputs already. This diagnostic run skips that check, so
+      # build the same inputs here first, under a placeholder image namespace.
+      - name: Build the shared acceptance inputs
+        run: |
+          archived=$(nix flake archive --json --no-write-lock-file . | jq -r .path)
+          url=$(nix flake metadata --json --no-write-lock-file "$archived" | jq -r .url)
+          nix build --no-link --no-write-lock-file --expr "(let source = builtins.getFlake \"$url\"; pkgs = import source.inputs.nixpkgs { system = \"x86_64-linux\"; }; src = import (source.outPath + \"/nix/source-filter.nix\") { lib = pkgs.lib; src = source.outPath; }; in import (source.outPath + \"/nix/ci-plan-office-inputs.nix\") { inherit pkgs src; dependencyConsole = source.packages.x86_64-linux.console; imageNamespace = \"reverie-ci-plan-office-00000000000000000000000000000000\"; }).stage"
+
+      - name: Prove the selected plan move scenario in a fresh Docker office
+        timeout-minutes: 150
+        env:
+          REVERIE_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          PLAN_OFFICE_SCENARIO: ${{ matrix.scenario }}
+        run: nix develop --command node --experimental-strip-types apps/web/scripts/plan-office-ci.mts --ci --scenario "$PLAN_OFFICE_SCENARIO"
+
+      - name: Diagnostic dump of the disposable synthetic office
+        if: failure()
+        run: |
+          redact() { sed -E 's#[A-Za-z0-9+/=]{32,}#<redacted>#g; s#[A-Za-z0-9_-]{40,}#<redacted>#g'; }
+          for root in "$RUNNER_TEMP"/reverie-ci-plan-office-*/office-*; do
+            echo "::group::files $root"
+            ls -la "$root" | awk '{print $5, $6, $7, $8, $9}' | tail -n 400
+            ls -la "$root/data" || true
+            echo "::endgroup::"
+            for f in "$root"/begin-unconfirmed-*.json "$root"/owner-api-refused.json "$root"/continue-*-unknown-*.json; do
+              [ -f "$f" ] || continue
+              echo "::group::$(basename "$f")"; redact < "$f"; echo "::endgroup::"
+            done
+            for f in $(ls -t "$root"/original-*.json 2>/dev/null | head -n 3) $(ls -t "$root"/status-*.json 2>/dev/null | head -n 3); do
+              echo "::group::$(basename "$f")"; redact < "$f"; echo "::endgroup::"
+            done
+            echo "::group::company"
+            jq '{continuations: [.dockerEmployeeContinuations[]? | {version, phase, tasks, pool: (.pool != null), destination: (.destination != null), binding: (.binding != null)}], employees: [.employees[]? | {id, onVacation, desiredRunning, hasPolicy: (.dockerResourcePolicy != null)}], keys: keys}' "$root/data/company.json" | redact || true
+            echo "::endgroup::"
+            for f in plan-requests.json plan-moves.json; do
+              [ -f "$root/data/$f" ] || continue
+              echo "::group::$f"; redact < "$root/data/$f" | tail -c 20000; echo "::endgroup::"
+            done
+            for f in $(ls -t "$root"/continue-*.json "$root"/request-*.json "$root"/cpu-reservation-*.json 2>/dev/null | head -n 8); do
+              echo "::group::$(basename "$f")"; redact < "$f" | head -c 6000; echo "::endgroup::"
+            done
+            for f in $(ls -t "$root"/[0-9][0-9][0-9]-result.json 2>/dev/null | head -n 4); do
+              echo "::group::$(basename "$f")"; jq '{status, signal, error, stderr}' "$f" | redact | head -c 4000; echo "::endgroup::"
+            done
+            for fixture in "$root"/workers/*/home/.fixture; do
+              [ -d "$fixture" ] || continue
+              echo "::group::provider fixture $(basename "$(dirname "$(dirname "$fixture")")")"
+              ls -la "$fixture" | awk '{print $5, $6, $7, $8, $9}' | tail -n 120
+              for f in $(ls -tr "$fixture"/plan-diagnostic-*.json 2>/dev/null | tail -n 60); do
+                jq -c '{stage, state, exitCode, signal, namespacePid}' "$f" || true
+              done
+              echo "::endgroup::"
+            done
+          done
+          echo "::group::containers"
+          docker ps --all --no-trunc --format '{{.Names}} {{.Image}} {{.Status}}' | cut -c1-200
+          echo "::endgroup::"
+          for name in $(docker ps --all --format '{{.Names}}' | grep -E '^reverie-ci-plan-office-[a-f0-9]{32}-control$'); do
+            echo "::group::logs $name"
+            docker logs --tail 600 "$name" 2>&1 | redact | cut -c1-2000
+            echo "::endgroup::"
+          done
+          for name in $(docker ps --all --format '{{.Names}}' | grep -v -E -- '-control$' | head -n 12); do
+            echo "::group::logs $name"
+            docker logs --tail 60 "$name" 2>&1 | redact | cut -c1-1000
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: plan-office-acceptance-${{ matrix.scenario }}
+          path: acceptance/plan-office/
+          if-no-files-found: error
