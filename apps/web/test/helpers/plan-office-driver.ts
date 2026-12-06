@@ -782,6 +782,20 @@ export async function planOfficeTerminal(response: Response) {
     .passthrough()
     .parse(value).terminalBuffer;
 }
+/** A restarted office answers requests before it has put its laptop terminals back: it restores them in the
+ * background once it is reachable (server.ts, `restoreBoxedViews`). Until then it is either not ready to answer
+ * (503) or has no such session yet (404 with NOT_FOUND). Neither is a recovered terminal and neither is a refusal;
+ * the caller's bounded wait decides. Any other 404 is a refusal like every other status. */
+async function terminalNotRestoredYet(response: Response): Promise<boolean> {
+  if (response.status === 503) {
+    await response.body?.cancel();
+    return true;
+  }
+  if (response.status !== 404) return false;
+  const value = (await response.json()) as Json;
+  if (value.success !== false || value.errorCode !== 'NOT_FOUND') throw new OwnerApiRefusal(response.status, value);
+  return true;
+}
 export async function originalTerminalRecovered(
   request: (path: string) => Promise<Response>,
   sessionId: string,
@@ -789,18 +803,12 @@ export async function originalTerminalRecovered(
 ) {
   const route = '/api/sessions/' + sessionId;
   const response = await request(route);
-  if (response.status === 503) {
-    await response.body?.cancel();
-    return false;
-  }
+  if (await terminalNotRestoredYet(response)) return false;
   const session = await planOfficeSession(response, sessionId);
   if (session.dockerProviderViewCurrent !== true || session.providerInputHeld !== false ||
       session.viewerInputHeld !== false || session.isWorking !== false || session.status !== 'idle') return false;
   const terminal = await request(route + '/terminal');
-  if (terminal.status === 503) {
-    await terminal.body?.cancel();
-    return false;
-  }
+  if (await terminalNotRestoredYet(terminal)) return false;
   return (await planOfficeTerminal(terminal)).includes(barrier);
 }
 export async function planOfficeOriginalStatus(response: Response, operationId: string) {

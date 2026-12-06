@@ -80,6 +80,17 @@ it('requires a current usable view and the original turn on the authenticated te
   }
   expect(await originalTerminalRecovered(async () => new Response(null, { status: 503 }), sid, 'turn')).toBe(false);
   await expect(originalTerminalRecovered(async () => Response.json({}, { status: 403 }), sid, 'turn')).rejects.toThrow();
+  // A restarted office has no such session until it has put the laptop's terminal back; that is not a refusal.
+  const absent = () =>
+    Response.json({ success: false, error: 'Session ' + sid + ' not found', errorCode: 'NOT_FOUND' }, { status: 404 });
+  expect(await originalTerminalRecovered(async () => absent(), sid, 'turn')).toBe(false);
+  expect(
+    await originalTerminalRecovered(async (url) => (url === route ? ok(ready) : absent()), sid, 'original-turn')
+  ).toBe(false);
+  for (const other of [{}, { success: false, errorCode: 'FORBIDDEN' }, { success: true, errorCode: 'NOT_FOUND' }])
+    await expect(
+      originalTerminalRecovered(async () => Response.json(other, { status: 404 }), sid, 'turn')
+    ).rejects.toThrow();
 });
 const employee = {
   employeeId: eid,
