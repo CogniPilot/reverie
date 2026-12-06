@@ -16,6 +16,7 @@ import {
   ladderRestartAt,
   readSupervisedTerminal,
   readTerminalTurn,
+  readSignedOutPane,
   recordSupervisorAttempt,
   resumeSupervisorHistory,
   settleSupervisorAttempt,
@@ -3606,6 +3607,18 @@ describe('employee supervisor: a plan move whose new laptop is up is finished be
     expect(next.at).toBeLessThanOrEqual(START + 7 * MINUTE);
   });
 
+  // Stan, 2026-12-06: his new laptop was up, but the sign-in the move had put there had been renewed elsewhere.
+  // Every prompt ended "Login expired", the move was never closed, and the sign-in repair skips an open move.
+  it('abandons it on the usual times once the idle agent there is not signed in', () => {
+    const actions = steps(() => up('The target account status is unconfirmed', 'idle', { signedOut: true }), 60);
+    expect(actions.map(([, action]) => action)).toContain('abandon-move');
+    const first = actions.find(([, action]) => action === 'abandon-move')![0];
+    expect(first).toBeLessThanOrEqual(20);
+    // The same move with the agent signed in is never closed.
+    const kept = steps(() => up('The target account status is unconfirmed', 'idle'), 60);
+    expect(kept.map(([, action]) => action)).not.toContain('abandon-move');
+  });
+
   it('asks nobody to abandon it by hand while repairs are switched off', () => {
     const off: SupervisorFlags = { ...ON, autoRepair: false };
     const seen = up('DOCKER_RESOURCE_PROBE_PROCESS_EXITED', 'working');
@@ -3760,5 +3773,21 @@ describe('employee supervisor: an agent stopped at the usage-limit menu before i
       session: { startupScreen: { label: "the provider's usage-limit menu", kind: 'first-run', answering: false, proof: 'launch' }, turn: 'idle', idleSince: 0 },
     });
     expect(assessEmployee(plain, since(MINUTE, classifyEmployee(plain).fingerprint), ON, 10 * MINUTE).next.action).toBe('rebuild-laptop');
+  });
+});
+
+describe('employee supervisor: an agent that is not signed in', () => {
+  const pane = (above: string[]) =>
+    [...above, '─'.repeat(40) + ' Stan ─', '❯ Once fixed, resend your message', '─'.repeat(40), '  Opus 5.5  ctx:35%', '  ⏵⏵ bypass permissions on', ''].join('\n');
+  it('is read from the last rows of the pane: the footer, or the error of the turn that just failed', () => {
+    // Stan's pane on 2026-12-06, and Vale's on 2026-12-05.
+    expect(readSignedOutPane(pane(['● Login expired · Please run /login']))).toBe(true);
+    expect(readSignedOutPane(pane(['● Goal cleared after an unrecoverable error.', ' '.repeat(60) + 'Not logged in · Run /login']))).toBe(true);
+  });
+  it('is not read from history further up, from a pane at work, or from nothing', () => {
+    const later = ['● Login expired · Please run /login', ...Array.from({ length: 6 }, (_, n) => '● step ' + n)];
+    expect(readSignedOutPane(pane(later))).toBe(false);
+    expect(readSignedOutPane(pane(['● Done.']))).toBe(false);
+    expect(readSignedOutPane(null)).toBe(false);
   });
 });
