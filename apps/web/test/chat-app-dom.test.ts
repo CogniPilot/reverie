@@ -2862,6 +2862,10 @@ describe('CPU / memory / GPU readout', () => {
     expect(dialog.querySelector('.ca-form-error')?.textContent).toContain('DOCKER_RESOURCE_PROBE_DEADLINE');
     expect(dialog.querySelector('.ca-cpu-state')?.textContent).toContain('saved and not in force yet');
     expect(chip().classList.contains('has-limit')).toBe(true);
+    // Close leaves what is on record as it is and sends nothing.
+    (dialog.querySelector('button[aria-label="Close CPU limit"]') as HTMLButtonElement).click();
+    expect(dialog.open).toBe(false);
+    expect(ceiling.puts).toHaveLength(2);
     h.shell.stopStats();
   });
 
