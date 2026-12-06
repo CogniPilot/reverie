@@ -960,13 +960,18 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
   }
   /** Makes the stopped source's history readable under the read's custody (`DOCKER_PLAN_HISTORY_NARROW_PROGRAM`).
    * It runs only while the source is stopped and before any target work exists. It only takes write access away
-   * from others, so an attempt whose outcome was lost is settled by running it again. */
+   * from others, so an attempt whose outcome was lost is settled by running it again.
+   *
+   * A move resumed after its target work was recorded has done this already: the work is recorded only after the
+   * history was read, which needs it prepared. The source has stayed stopped since, so it is not run again. (It
+   * used to refuse here, and a resumed move was refused at every retry: Burt, 2026-12-06.) */
   async #narrowHistory(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal, relative: string[]) {
     const state = journal.read(),
       seed = state.seed,
       current = () => journal.current();
-    if (state.sourceStop?.phase !== 'closed' || state.work || state.paidDispatch)
+    if (state.sourceStop?.phase !== 'closed')
       throw new PlanMoveError('The source history is prepared only while the source is stopped', 409);
+    if (state.work || state.paidDispatch) return;
     const home = await this.#d.engine.planReplacementHome(
       seed.source.record,
       current,

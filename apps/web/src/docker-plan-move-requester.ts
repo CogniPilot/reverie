@@ -229,7 +229,10 @@ function captureRequester(
   };
   const started = performance.now();
   let revoked = false;
-  const refuse = (): never => {
+  // Which check refused is logged once, as a fixed phrase and the move's employee: the error the move records
+  // names none, and a forced move that stopped here could not be explained afterwards (Burt, 2026-12-06).
+  const refuse = (why = 'earlier refusal'): never => {
+    if (!revoked) console.warn(`[plans] plan move requester refused for ${employee.id.slice(0, 8)}: ${why}`);
     revoked = true;
     throw new PlanMoveError('The Docker plan requester or permission changed', 403);
   };
@@ -238,9 +241,9 @@ function captureRequester(
     try {
       runtimeCurrent();
       const age = performance.now() - started;
-      if (!Number.isFinite(age) || age < 0 || age > 30 * 60_000) return refuse();
+      if (!Number.isFinite(age) || age < 0 || age > 30 * 60_000) return refuse('older than thirty minutes');
       const current = find(employee.id);
-      if (!current || current.owner !== owner || current.bindingMigration) return refuse();
+      if (!current || current.owner !== owner || current.bindingMigration) return refuse('employee gone, owner changed or binding migrating');
       const source =
         JSON.stringify([current.sessionId, current.sessionGeneration, current.dockerBinding]) === sourceKey &&
         dockerProviderRuntimeRecipeDigest(current.runtimeRecipe) === sourceRecipe;
@@ -258,14 +261,22 @@ function captureRequester(
         current.dockerBinding.originalDigest === dockerContinuationDigest(state.work.destination) &&
         current.dockerBinding.policyDigest === dockerContinuationDigest(state.work.policy) &&
         dockerProviderRuntimeRecipeDigest(current.runtimeRecipe) === state.seed.target.templateDigest;
-      if (!source && !planned) return refuse();
-      if (target.choice?.returnToOffice && identity) return refuse();
+      if (!source && !planned)
+        return refuse(
+          current.dockerBinding?.sessionId !== sourceBinding.sessionId ||
+            current.sessionGeneration !== sourceBinding.sessionGeneration
+            ? 'session or generation changed'
+            : dockerProviderRuntimeRecipeDigest(current.runtimeRecipe) !== sourceRecipe
+              ? 'runtime recipe changed'
+              : 'laptop binding changed'
+        );
+      if (target.choice?.returnToOffice && identity) return refuse('an agent asked for a return to the office');
       if (target.purpose === 'choice') {
         const off = current.onVacation === true && current.desiredRunning === false;
         const inOffice = !current.onVacation && current.desiredRunning === true;
         if (target.choice?.returnToOffice) {
-          if (identity || !target.choice.forceBusy || (planned ? !inOffice : !off)) return refuse();
-        } else if (!inOffice && (identity || target.choice || !off)) return refuse();
+          if (identity || !target.choice.forceBusy || (planned ? !inOffice : !off)) return refuse('attendance changed');
+        } else if (!inOffice && (identity || target.choice || !off)) return refuse('employee left the office');
       }
       if (!identity) {
         // No request: the supervisor's own switch and target stand where the owner's sign-in stands, and the
@@ -275,7 +286,7 @@ function captureRequester(
             ? !authenticatedPlanMover(request, auth.authSessions, ownerAuth)
             : !supervisor!.current() || current.onVacation || current.desiredRunning !== true
         )
-          return refuse();
+          return refuse(request ? 'owner sign-in no longer valid' : 'supervisor switch off or employee not in office');
         return;
       }
       const delegate = find(identity.employeeId),
@@ -296,7 +307,7 @@ function captureRequester(
             company.escalationPlanMove?.(delegate.sessionId, employee.id, target.choice?.toAccount) === true)
         )
       )
-        return refuse();
+        return refuse('agent permission changed');
       requireDockerWorkerPlanRequestContinuation(issuer);
       if (self) {
         // A durable source STOP intent allows only this captured self transition.
@@ -305,10 +316,11 @@ function captureRequester(
       } else {
         DockerWorkerRequestIdentity.prototype.require.call(identity);
         if (JSON.stringify([delegate.sessionId, delegate.sessionGeneration, delegate.dockerBinding]) !== callerKey)
-          return refuse();
+          return refuse('calling agent rebound');
       }
-    } catch {
-      refuse();
+    } catch (error) {
+      if (error instanceof PlanMoveError && revoked) throw error;
+      refuse(`a check threw (${(error as { code?: unknown })?.code ?? (error as Error)?.name ?? 'unknown'})`);
     }
   };
   const source = () => common(original?.dockerReplacement);
@@ -331,7 +343,7 @@ function captureRequester(
           state.seed.forceBusy !== target.choice.forceBusy ||
           state.seed.returnToOffice !== target.choice.returnToOffice))
     )
-      return refuse();
+      return refuse('the move record no longer matches its request');
     common(state);
   };
   source();
