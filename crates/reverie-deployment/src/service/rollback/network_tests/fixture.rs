@@ -165,8 +165,15 @@ fn serve(
         let accepted = listener.lock().unwrap().accept();
         match accepted {
             Ok((stream, _)) => {
-                respond(stream, &facts, &calls);
+                let answer = receive(stream, &facts, &calls);
+                // The restart is complete before the client can read this answer, so its next
+                // request can only reach the restarted Engine. Restarting after the write let
+                // that request race the restart: sent to the old socket and closed unanswered
+                // with it, it was a lost response and not the restarted Engine's own answer.
                 restart_if_due(listener, &facts, &calls, &restart_after);
+                if let Some((stream, status, value)) = answer {
+                    send(stream, status, &value);
+                }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(1))
@@ -175,7 +182,8 @@ fn serve(
         }
     }
 }
-/// Restart the Engine once the request it waits for has been answered.
+/// Restart the Engine once the request it waits for has been received and its
+/// answer decided. Sending that answer is the last thing the old Engine does.
 fn restart_if_due(
     listener: &Mutex<UnixListener>,
     facts: &Facts,
@@ -192,7 +200,13 @@ fn restart_if_due(
         restart(listener, facts, &bridge);
     }
 }
-fn respond(mut stream: UnixStream, facts: &Facts, calls: &Mutex<Vec<String>>) {
+/// Read one request, record it and decide its answer. `None` closes the
+/// connection without one.
+fn receive(
+    mut stream: UnixStream,
+    facts: &Facts,
+    calls: &Mutex<Vec<String>>,
+) -> Option<(UnixStream, u16, Value)> {
     stream
         .set_read_timeout(Some(Duration::from_secs(1)))
         .unwrap();
@@ -215,11 +229,14 @@ fn respond(mut stream: UnixStream, facts: &Facts, calls: &Mutex<Vec<String>>) {
         .contains_key(&format!("LOSE {method} {path}"))
     {
         // The connection closes before any response: the outcome is unknown.
-        return;
+        return None;
     }
     let value = response(facts, method, path);
     let (status, value) = value.unwrap_or_else(|| (500, json!({"message":"controlled refusal"})));
-    let body = serde_json::to_vec(&value).unwrap();
+    Some((stream, status, value))
+}
+fn send(mut stream: UnixStream, status: u16, value: &Value) {
+    let body = serde_json::to_vec(value).unwrap();
     write!(
         stream,
         "HTTP/1.1 {status} Fixture\r\nContent-Length:{}\r\nConnection:close\r\n\r\n",
