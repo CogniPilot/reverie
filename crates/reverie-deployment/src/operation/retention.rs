@@ -2,6 +2,8 @@
 //! about the storage it wrote outside its own directory.
 use super::*;
 
+const PRUNED_BEFORE_BACKUP: &str = "superseded-backups-pruned";
+
 /// A rehearsal directory as it was pinned before the stop.
 pub(crate) struct RecordedRoot {
     pub(crate) path: PathBuf,
@@ -40,6 +42,20 @@ impl Operation {
             );
         }
         self.record("rehearsal-root", &data)
+    }
+    /// Journal, once, the bytes of superseded backups that this operation's
+    /// admission removed to make room for its own.
+    pub(crate) fn record_pruned_before_backup(&self, bytes: u64) -> Result<()> {
+        if self.record_present(PRUNED_BEFORE_BACKUP)? {
+            return Ok(());
+        }
+        self.record(PRUNED_BEFORE_BACKUP, &json!({"removedBytes":bytes}))
+    }
+    pub(crate) fn pruned_before_backup(&self) -> Result<Option<u64>> {
+        if !self.record_present(PRUNED_BEFORE_BACKUP)? {
+            return Ok(None);
+        }
+        Ok(self.read_record(PRUNED_BEFORE_BACKUP)?["removedBytes"].as_u64())
     }
     pub(crate) fn rehearsal_root(&self) -> Result<Option<RecordedRoot>> {
         if !self.record_present("rehearsal-root")? {

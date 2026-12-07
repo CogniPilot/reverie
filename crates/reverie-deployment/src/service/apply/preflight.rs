@@ -1,6 +1,8 @@
 //! Refuse while the office still runs what would otherwise fail after it has
 //! been stopped: the rehearsal directory, the backup destination and the
-//! free space for both copies. Nothing here creates, stops or changes anything.
+//! free space for both copies. The measurements create, stop and change
+//! nothing. Only apply's own admission, when space is short, first removes
+//! the backups that retention no longer keeps.
 use super::*;
 use reverie_host::deployment_snapshot::{ConsoleEstimate, admit_console, estimate_console};
 use std::os::unix::fs::MetadataExt;
@@ -11,11 +13,17 @@ const INSUFFICIENT: &str = "DEPLOYMENT_BACKUP_SPACE_INSUFFICIENT";
 /// The console keeps writing until it is stopped, and the estimate was taken
 /// before that. Each filesystem needs one sixteenth more plus this much.
 const MARGIN_BYTES: u64 = 256 << 20;
+/// The copies must not be what fills a disk that the office and its employees
+/// also write to. With both copies written, one thirty-second of the
+/// filesystem must still be free; no more than this much is ever asked for.
+const RESERVE_DIVISOR: u64 = 32;
+const RESERVE_LIMIT_BYTES: u64 = 64 << 30;
 
-/// Free space of one filesystem, identified by its device.
+/// Size and free space of one filesystem, identified by its device.
 #[derive(Clone, Copy)]
 struct Volume {
     device: u64,
+    size: u64,
     available: u64,
 }
 impl Volume {
@@ -24,10 +32,15 @@ impl Volume {
             .map_err(|_| DeploymentError::new("DEPLOYMENT_BACKUP_SPACE_UNOBSERVED"))?;
         Ok(Self {
             device: std::fs::metadata(path)?.dev(),
+            size: space.blocks().saturating_mul(space.fragment_size()),
             available: space
                 .blocks_available()
                 .saturating_mul(space.fragment_size()),
         })
+    }
+    /// What must stay free once the copies are written.
+    fn reserve(self) -> u64 {
+        (self.size / RESERVE_DIVISOR).min(RESERVE_LIMIT_BYTES)
     }
 }
 fn required(bytes: u64) -> u64 {
@@ -73,9 +86,11 @@ fn storage_report(
     let rows = filesystems
         .iter()
         .map(|(volume, holds, bytes)| {
-            json!({"holds":holds,"requiredBytes":required(*bytes),
+            let needed = required(*bytes).saturating_add(volume.reserve());
+            json!({"holds":holds,"requiredBytes":needed,
+                "reserveBytes":volume.reserve(),
                 "availableBytes":volume.available,
-                "sufficient":volume.available >= required(*bytes)})
+                "sufficient":volume.available >= needed})
         })
         .collect::<Vec<_>>();
     json!({
@@ -127,6 +142,32 @@ pub(super) fn backup_admitted(
     }
 }
 impl DeploymentService {
+    /// Apply's own admission. Space that is short is first recovered from the
+    /// backups that retention no longer keeps, then measured once more: an
+    /// update that did not end ready removed none of them. The bounded
+    /// initial rollout has no time for the removal and refuses at once.
+    pub(super) fn admit_backup(
+        &self,
+        operation: &Operation,
+        source_root: &Path,
+        rehearsal: Option<(&RehearsalRoot, BackupFormat)>,
+        deadline: OperationDeadline,
+    ) -> Result<Value> {
+        let admit = || {
+            backup_admitted(
+                &operation.directory,
+                source_root,
+                rehearsal,
+                deadline.snapshot(),
+            )
+        };
+        match admit() {
+            Err(short) if short.code() == INSUFFICIENT && deadline.prunes_backups() => {
+                self.admitted_after_pruning(operation, short, admit)
+            }
+            decided => decided,
+        }
+    }
     /// Report, at any time and without any effect, whether a verified
     /// update's backup would be admitted: the optional rehearsal directory,
     /// the backup destination and the free space for the archive and the

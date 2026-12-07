@@ -19,6 +19,7 @@ mod rollback;
 mod scratch;
 mod shared_writers;
 use apply::OperationDeadline;
+pub use retention::RETAINED_OPERATIONS;
 
 #[derive(Default)]
 struct PreviewGrants {

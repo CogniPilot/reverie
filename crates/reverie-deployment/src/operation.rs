@@ -335,6 +335,7 @@ impl Operation {
             automatic_restore: self.automatic_restore()?,
             external_start: self.external_start()?,
             readiness_failure: None,
+            backup_retention: None,
         })
     }
     fn receipt_valid(&self, file: &str) -> bool {

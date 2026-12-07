@@ -7,6 +7,9 @@
 //! following the journaled claim handovers back from the active operation,
 //! never by listing a directory or matching names. Journals, plans and
 //! containers are kept.
+//!
+//! Apply runs the same removal itself, so that updates cannot fill a disk:
+//! once an update has ended ready, and before it refuses a backup for space.
 use super::*;
 use crate::operation::RecordedRoot;
 use std::{
@@ -17,6 +20,10 @@ use std::{
 #[cfg(test)]
 mod tests;
 
+/// Operations holding storage that are kept, counting the active one: the
+/// update now serving and the one before it. The default of
+/// `prune-deployments --keep` and the count every automatic removal uses.
+pub const RETAINED_OPERATIONS: u16 = 2;
 const MAX_HISTORY: usize = 4096;
 const REMOVAL_UNCONFIRMED: &str = "DEPLOYMENT_PRUNE_REMOVAL_UNCONFIRMED";
 const NOT_A_DIRECTORY: &str = "DEPLOYMENT_PRUNE_ARTIFACT_NOT_DIRECTORY";
@@ -263,5 +270,57 @@ impl DeploymentService {
             "keptBytes":total(|row| row["disposition"] != "prunable"),
             "operations":rows,
         }))
+    }
+    /// What `prune-deployments --apply` does with its default count. The
+    /// caller's own result stands whatever happens here, so a removal that
+    /// could not run is reported, never raised.
+    fn prune_superseded(&self) -> Value {
+        self.prune_deployments(true, usize::from(RETAINED_OPERATIONS))
+            .unwrap_or_else(|error| json!({"success":false,"applied":true,"code":error.code()}))
+    }
+    /// For an update whose own backup was refused as `short` of space: remove
+    /// the superseded backups, journal on that update the bytes removed, and
+    /// let `admit` decide once more. A refusal that remains states those
+    /// bytes. When nothing could be removed the first refusal stands.
+    pub(super) fn admitted_after_pruning(
+        &self,
+        operation: &Operation,
+        short: DeploymentError,
+        admit: impl FnOnce() -> Result<Value>,
+    ) -> Result<Value> {
+        let removed = self.prune_superseded()["removedBytes"]
+            .as_u64()
+            .filter(|bytes| *bytes > 0);
+        let Some(removed) = removed else {
+            return Err(short);
+        };
+        operation.record_pruned_before_backup(removed)?;
+        admit().map_err(|error| match error.detail().cloned() {
+            Some(mut report) if error.code() == short.code() && report.is_object() => {
+                report["prunedBytes"] = json!(removed);
+                error.with_detail(report)
+            }
+            _ => error,
+        })
+    }
+    /// An update that ended ready is the active operation, and its own backup
+    /// is one more held. Remove the older ones now, as nothing else will, and
+    /// state in the status what was removed. The office is already serving
+    /// the update: a removal that fails is reported and never fails it.
+    pub(super) fn pruning_when_ready(
+        &self,
+        operation: &Operation,
+        applied: Result<DeploymentStatus>,
+    ) -> Result<DeploymentStatus> {
+        let mut status = applied?;
+        if status.stage != "HYBRID_READY" {
+            return Ok(status);
+        }
+        let mut report = self.prune_superseded();
+        if let Ok(Some(bytes)) = operation.pruned_before_backup() {
+            report["removedBeforeBackupBytes"] = json!(bytes);
+        }
+        status.backup_retention = Some(report);
+        Ok(status)
     }
 }

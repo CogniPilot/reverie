@@ -80,6 +80,10 @@ pub struct DeploymentStatus {
     /// Last terminal receipt and current observation error, when live readiness is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub readiness_failure: Option<ReadinessFailure>,
+    /// After an apply that ended ready: the `prune-deployments --apply` report
+    /// of the superseded backups it then removed and of those it kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup_retention: Option<Value>,
 }
 #[derive(Serialize, Deserialize)]
 pub struct ReadinessFailure {
