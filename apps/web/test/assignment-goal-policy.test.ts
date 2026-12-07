@@ -5,9 +5,15 @@
  */
 import { describe, expect, it } from 'vitest';
 import {
+  GOAL_RESUME_BACKOFF_MS,
+  GOAL_RESUME_FORGET_MS,
+  GOAL_RESUME_LINE,
+  GOAL_STALL_BACKGROUND_MS,
+  GOAL_STALL_MS,
   GOAL_STOP_CLAUSE,
   GOAL_TEXT_MAX,
   assignmentGoalText,
+  goalResumeDueAt,
   openAssignments,
   planAssignmentGoal,
   readGoalIndicator,
@@ -22,6 +28,7 @@ import {
   GOAL_LOST_TO_SIGN_IN,
   HOUR,
   NO_GOAL,
+  interrupted,
   issue,
   room,
   withGoal,
@@ -267,6 +274,50 @@ describe('which step the goal takes', () => {
       kind: 'none',
       record: { state: 'ended' },
     });
+  });
+});
+
+describe('a goal loop that stopped', () => {
+  const MINUTE = 60_000;
+  const idle = { idleSince: NOW, background: false };
+
+  it('still shows its goal on a pane left at an interrupted tool call', () => {
+    expect(readGoalIndicator(interrupted('3h'))).toEqual({ state: 'set', maxAgeMs: 4 * HOUR });
+  });
+
+  it('is due a resume line after ten minutes idle, and two and a half hours beside work left running', () => {
+    expect(goalResumeDueAt({ ...idle, now: NOW })).toBe(NOW + GOAL_STALL_MS);
+    expect(goalResumeDueAt({ ...idle, background: true, now: NOW })).toBe(NOW + GOAL_STALL_BACKGROUND_MS);
+    expect([GOAL_STALL_MS, GOAL_STALL_BACKGROUND_MS]).toEqual([10 * MINUTE, 150 * MINUTE]);
+    // Without a time since when the pane is idle, nothing is due.
+    expect(goalResumeDueAt({ ...idle, idleSince: 0, now: NOW })).toBeUndefined();
+  });
+
+  it('waits longer after each line, up to six hours, and counts from none after twelve hours without one', () => {
+    const after = (count: number, ago: number) =>
+      goalResumeDueAt({ idleSince: NOW - ago, background: false, now: NOW, resumed: { count, lastAt: NOW - ago } });
+    expect(GOAL_RESUME_BACKOFF_MS).toEqual([30 * MINUTE, HOUR, 2 * HOUR, 6 * HOUR]);
+    expect([1, 2, 3, 4, 9].map((count) => after(count, MINUTE)! - (NOW - MINUTE))).toEqual([
+      30 * MINUTE,
+      HOUR,
+      2 * HOUR,
+      6 * HOUR,
+      6 * HOUR,
+    ]);
+    // A loop that ran for hours after the last line and stopped again is resumed as soon as it has stalled.
+    expect(
+      goalResumeDueAt({ idleSince: NOW, background: false, now: NOW, resumed: { count: 2, lastAt: NOW - 3 * HOUR } })
+    ).toBe(NOW + GOAL_STALL_MS);
+    expect(after(4, GOAL_RESUME_FORGET_MS)).toBe(NOW - GOAL_RESUME_FORGET_MS + GOAL_STALL_MS);
+  });
+
+  it('is resumed with one line that names the Board and the office room and sets no goal', () => {
+    expect(GOAL_RESUME_LINE).toBe(
+      'Reverie: your goal is still set and you have open Board assignments (reverie board show --mine), but no turn ' +
+        'is running. Carry on with them. If you are blocked, or an item needs the owner, say so in the office room ' +
+        '(reverie agent chat say --room reverie).'
+    );
+    expect(GOAL_RESUME_LINE).not.toMatch(/[\r\n]|^\//);
   });
 });
 

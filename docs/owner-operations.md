@@ -2335,6 +2335,26 @@ Every 20 seconds the office compares that line with what it set before:
   their statuses changes, or the agent starts a new conversation (`/clear`
   removes any goal). A new wording of the line (an edited title, a change in
   how the office words goals) is not such a change.
+- A goal still showing while the agent sits idle at its prompt, with items
+  open: the loop has stopped, and Claude takes it up again only at the next
+  prompt. That happens when a turn is interrupted ("Interrupted · What should
+  Claude do instead?"), when a rebuilt laptop or a relaunch continues the
+  conversation (the goal comes back with its elapsed time started over, and no
+  turn starts), and when Claude ends a loop that made no progress. Once the
+  pane has been idle for ten minutes the office types one line: "Reverie: your
+  goal is still set and you have open Board assignments (reverie board show
+  --mine), but no turn is running. Carry on with them. If you are blocked, or
+  an item needs the owner, say so in the office room (reverie agent chat say
+  --room reverie)." It does so whoever set the goal, and sets, replaces and
+  clears nothing. Beside work the agent left running (a background shell, a
+  monitor) it waits two and a half hours, past Claude's own check-ins on such
+  work. If the loop stops again, the next line comes no sooner than 30
+  minutes after the last, then an hour, two hours, and six hours from then
+  on; twelve hours without a line start that count over. The money rule and
+  the one-at-a-time rule above hold for the line as for a goal. The audit
+  trail records `assignment_goal_resumed`. The count is kept in memory, and
+  after an office restart the ten minutes are counted from the office's first
+  look at the idle pane.
 
 Everything is typed the way `/model` is: only into a running agent that takes
 input, never mid-turn, with no dialog, menu or start-up screen showing and an

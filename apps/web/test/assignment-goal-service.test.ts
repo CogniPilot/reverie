@@ -16,7 +16,14 @@ import {
   type GoalSession,
 } from '../src/assignment-goal-service.js';
 import { AssignmentGoalStore } from '../src/assignment-goal-store.js';
-import { GOAL_STOP_CLAUSE, type GoalBilling } from '../src/assignment-goal-policy.js';
+import {
+  GOAL_RESUME_BACKOFF_MS,
+  GOAL_RESUME_LINE,
+  GOAL_STALL_BACKGROUND_MS,
+  GOAL_STALL_MS,
+  GOAL_STOP_CLAUSE,
+  type GoalBilling,
+} from '../src/assignment-goal-policy.js';
 import type { Issue } from '../src/board-types.js';
 import type { ChatRoom } from '../src/chatroom-store.js';
 import type { ModelEmployee } from '../src/employee-model-service.js';
@@ -26,6 +33,7 @@ import {
   HOUR,
   NO_GOAL,
   goalCleared,
+  interrupted,
   issue,
   room,
   withGoal,
@@ -40,6 +48,9 @@ class FakeSession implements GoalSession {
   providerInputHeld = false;
   terminalInputHeld = false;
   contextReset: SessionContextReset = { count: 0, at: 0, cause: 'none', conversationAt: 0 };
+  /** When the pane was last found idle; 0 while the office has not seen it end a turn or start. */
+  lastPromptTime = 0;
+  watching: string | null = null;
   screen: string = NO_GOAL;
   writes: Array<{ data: string; options?: { requireIdle?: boolean; requireEmptyComposer?: boolean } }> = [];
   /** Does this CLI know `/goal`? An older one shows nothing for it. */
@@ -383,6 +394,187 @@ describe('setting the goal of an employee with open assignments', () => {
     codex.session.mode = 'codex';
     await codex.service.tick();
     expect(codex.session.writes).toEqual([]);
+  });
+});
+
+describe('a goal loop that stopped', () => {
+  const MINUTE = 60_000;
+  const RESUME = GOAL_RESUME_LINE + '\r';
+  /** The office's goal is set and its loop runs; `after` later the pane is found idle with the goal still shown. */
+  async function stopped(after: number, age: string, options: Parameters<typeof harness>[0] = {}) {
+    const h = harness(options);
+    await h.service.tick();
+    const at = h.advance(after);
+    h.session.screen = interrupted(age);
+    h.session.lastPromptTime = at;
+    return { ...h, at };
+  }
+  const resumes = (h: { session: FakeSession }) => typed(h.session).filter((line) => line === RESUME);
+
+  it('types one resume line once the agent has sat idle for ten minutes at its prompt after an interrupt', async () => {
+    const h = await stopped(3 * HOUR, '3h');
+    await h.service.tick();
+    h.advance(GOAL_STALL_MS - MINUTE);
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1]);
+    h.advance(MINUTE);
+    await h.service.tick();
+    expect(h.session.writes[1]).toEqual({
+      data: RESUME,
+      options: expect.objectContaining({ requireIdle: true, requireEmptyComposer: true }),
+    });
+    // The goal is neither set again nor cleared, and stays the office's own.
+    expect(h.service.status('ada').state).toBe('set');
+    expect(h.audits.at(-1)).toMatchObject({
+      action: 'assignment_goal_resumed',
+      target: 'ada',
+      detail: { idleMinutes: 10, count: 1, background: false },
+    });
+    await h.service.tick();
+    expect(resumes(h)).toHaveLength(1);
+  });
+
+  it('does so for a goal it no longer counts as its own: one that a rebuilt laptop brought back', async () => {
+    // The conversation is continued by a new process eight hours on: the goal is shown again, twelve seconds old.
+    const h = await stopped(8 * HOUR, '12s');
+    await h.service.tick();
+    expect(h.service.status('ada').state).toBe('superseded');
+    h.advance(GOAL_STALL_MS);
+    h.session.screen = interrupted('10m');
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([GOAL_1, RESUME]);
+    expect(h.service.status('ada').state).toBe('superseded');
+  });
+
+  it('waits for the pane to allow it, and never types over a draft or into a turn', async () => {
+    const h = await stopped(3 * HOUR, '3h');
+    h.advance(GOAL_STALL_MS);
+    h.session.screen = frame([' '.repeat(99) + '◎ /goal active (3h)'], { composer: 'half a sentence' });
+    await h.service.tick();
+    expect(resumes(h)).toHaveLength(0);
+    expect(h.service.status('ada').waiting).toContain('the resume line for its stopped goal waits');
+    h.session.isWorking = true;
+    h.session.screen = WORKING;
+    await h.service.tick();
+    expect(resumes(h)).toHaveLength(0);
+    // The turn someone started ends: the pane has to be idle for ten minutes again.
+    h.session.isWorking = false;
+    h.session.screen = interrupted('3h');
+    h.session.lastPromptTime = h.advance(MINUTE);
+    await h.service.tick();
+    expect(resumes(h)).toHaveLength(0);
+    h.advance(GOAL_STALL_MS);
+    await h.service.tick();
+    expect(resumes(h)).toHaveLength(1);
+  });
+
+  it('gives work the agent left running the time of the provider’s own check-ins first', async () => {
+    const h = await stopped(3 * HOUR, '3h');
+    h.session.watching = '1 shell';
+    h.advance(GOAL_STALL_BACKGROUND_MS - MINUTE);
+    h.session.screen = interrupted('5h');
+    await h.service.tick();
+    expect(resumes(h)).toHaveLength(0);
+    h.advance(MINUTE);
+    await h.service.tick();
+    expect(resumes(h)).toHaveLength(1);
+    expect(h.audits.at(-1)).toMatchObject({ detail: { background: true } });
+  });
+
+  it('spaces the lines out when the loop stops again each time: 30 minutes, an hour, two, then six', async () => {
+    const h = await stopped(3 * HOUR, '3h');
+    h.advance(GOAL_STALL_MS);
+    await h.service.tick();
+    const waits: number[] = [];
+    for (let line = 2; line <= 6; line++) {
+      // Each line starts a short turn that ends a minute later with the goal still set.
+      h.session.lastPromptTime = h.advance(MINUTE);
+      let waited = MINUTE;
+      while (resumes(h).length < line && waited < 12 * HOUR) {
+        h.advance(MINUTE);
+        waited += MINUTE;
+        await h.service.tick();
+      }
+      waits.push(waited);
+    }
+    expect(waits).toEqual([...GOAL_RESUME_BACKOFF_MS, GOAL_RESUME_BACKOFF_MS.at(-1)]);
+    expect(h.audits.at(-1)).toMatchObject({ action: 'assignment_goal_resumed', detail: { count: 6 } });
+  });
+
+  it('counts from its own looks when the terminal has not found the pane idle itself, as after an office restart', async () => {
+    // The terminal was attached to an agent that was idle already: it has no time of its own for that.
+    const h = await stopped(3 * HOUR, '3h');
+    h.session.lastPromptTime = 0;
+    h.advance(6 * HOUR);
+    h.session.screen = interrupted('9h');
+    await h.service.tick();
+    expect(resumes(h)).toHaveLength(0);
+    // A look that finds a turn ends the run of idle looks.
+    h.advance(GOAL_STALL_MS - MINUTE);
+    h.session.isWorking = true;
+    await h.service.tick();
+    h.session.isWorking = false;
+    h.advance(MINUTE);
+    await h.service.tick();
+    expect(resumes(h)).toHaveLength(0);
+    h.advance(GOAL_STALL_MS - MINUTE);
+    await h.service.tick();
+    expect(resumes(h)).toHaveLength(0);
+    h.advance(MINUTE);
+    await h.service.tick();
+    expect(resumes(h)).toHaveLength(1);
+    expect(h.audits.at(-1)).toMatchObject({ detail: { idleMinutes: 10 } });
+  });
+
+  it('leaves an idle agent alone when nothing is open, when its goal ended, and when the owner switched goals off', async () => {
+    // A goal someone else set, and nothing of this employee's is open.
+    const hand = harness();
+    hand.issues[0] = { ...hand.issues[0], status: 'done' };
+    hand.session.screen = interrupted('3h');
+    hand.session.lastPromptTime = NOW;
+    hand.advance(HOUR);
+    await hand.service.tick();
+    expect(hand.session.writes).toEqual([]);
+    // The office's goal ended by itself: the agent said it is blocked. That is not a stopped loop.
+    const ended = await stopped(3 * HOUR, '3h');
+    ended.session.screen = NO_GOAL;
+    ended.advance(HOUR);
+    await ended.service.tick();
+    expect(typed(ended.session)).toEqual([GOAL_1]);
+    const off = await stopped(3 * HOUR, '3h', { settings: { assignmentGoals: false } });
+    off.advance(HOUR);
+    await off.service.tick();
+    expect(off.session.writes).toEqual([]);
+  });
+
+  it('types no resume line where the turns it starts could cost money', async () => {
+    const room: GoalBilling = { subscription: true, payPerUse: false, extraUsageAt: undefined, readable: true };
+    let facts: GoalBilling = { ...room, limitAt: NOW };
+    // A goal the office did not set stays; only the line that would start its turns is withheld.
+    const h = harness({ deps: { billing: () => facts } });
+    h.session.screen = interrupted('3h');
+    h.session.lastPromptTime = NOW;
+    h.advance(GOAL_STALL_MS);
+    await h.service.tick();
+    expect(h.session.writes).toEqual([]);
+    expect(h.service.status('ada').waiting).toContain('no resume line is typed while its plan reached a usage limit');
+    facts = room;
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([RESUME]);
+  });
+
+  it('starts one stopped loop at a time across the office', async () => {
+    const h = harness({ team: ['bo'] });
+    for (const session of h.sessions.values()) {
+      session.screen = interrupted('3h');
+      session.lastPromptTime = NOW;
+    }
+    h.advance(GOAL_STALL_MS);
+    await h.service.tick();
+    expect([...h.sessions.values()].map((session) => typed(session))).toEqual([[RESUME], []]);
+    h.advance(GOAL_OFFICE_SPACING_MS);
+    await h.service.tick();
+    expect([...h.sessions.values()].map((session) => typed(session))).toEqual([[RESUME], [RESUME]]);
   });
 });
 

@@ -332,6 +332,61 @@ function planOwnGoal(
   };
 }
 
+const MINUTE = 60_000;
+
+/**
+ * An agent that has sat idle at its prompt this long with a goal still shown has a loop that stopped. A loop that runs
+ * starts its next turn when one ends, and the provider's own retries after an error come within minutes. The loop
+ * stops with its goal still set when a turn is interrupted, when a new process continues the conversation (a rebuilt
+ * laptop, a relaunch: the goal comes back and no turn starts), and when the provider ends a loop that made no
+ * progress. In each case it goes on only at the next prompt (code.claude.com/docs/en/goal).
+ */
+export const GOAL_STALL_MS = 10 * MINUTE;
+/**
+ * The same, while the pane shows work the agent left running (a background shell, a monitor). The provider checks in
+ * on such work by itself 30 minutes, one hour and two hours apart, then no more until the next prompt; the office
+ * waits past the longest of those.
+ */
+export const GOAL_STALL_BACKGROUND_MS = 150 * MINUTE;
+/** The wait after the Nth resume line to one employee before the next one; the last value repeats. */
+export const GOAL_RESUME_BACKOFF_MS: readonly number[] = [30 * MINUTE, 60 * MINUTE, 120 * MINUTE, 360 * MINUTE];
+/** After this long without a resume line the count of them starts over. */
+export const GOAL_RESUME_FORGET_MS = 12 * 60 * MINUTE;
+/** The one line that starts the next turn of a stopped loop. It sets, replaces and clears no goal. */
+export const GOAL_RESUME_LINE =
+  `Reverie: your goal is still set and you have open Board assignments (${GOAL_LIST_COMMAND}), but no turn is ` +
+  'running. Carry on with them. If you are blocked, or an item needs the owner, say so in the office room ' +
+  '(reverie agent chat say --room reverie).';
+
+/** The resume lines the office typed for the goal on screen: how many, and when the last one. */
+export interface GoalResumeRecord {
+  readonly count: number;
+  readonly lastAt: number;
+}
+
+export interface GoalStallInput {
+  /** When the pane was last found idle: the end of its last turn, or its start. 0 when the office saw neither. */
+  readonly idleSince: number;
+  /** The idle pane shows work its agent left running. */
+  readonly background: boolean;
+  readonly now: number;
+  readonly resumed?: GoalResumeRecord;
+}
+
+/**
+ * When the resume line is due for an idle agent whose goal is still shown: once the pane has been idle for
+ * GOAL_STALL_MS (GOAL_STALL_BACKGROUND_MS beside work left running), and not sooner after the last such line than
+ * GOAL_RESUME_BACKOFF_MS allows. Undefined while the office does not know since when the pane is idle.
+ */
+export function goalResumeDueAt(input: GoalStallInput): number | undefined {
+  if (!(input.idleSince > 0)) return undefined;
+  const stalled = input.idleSince + (input.background ? GOAL_STALL_BACKGROUND_MS : GOAL_STALL_MS);
+  const sent = input.resumed;
+  if (!sent || sent.count < 1 || input.now - sent.lastAt >= GOAL_RESUME_FORGET_MS) return stalled;
+  const wait = GOAL_RESUME_BACKOFF_MS[Math.min(sent.count, GOAL_RESUME_BACKOFF_MS.length) - 1]!;
+  return Math.max(stalled, sent.lastAt + wait);
+}
+
 /** The room named `rules` of this owner, when it is live and has something in it; undefined otherwise. */
 export function rulesRoom(rooms: readonly ChatRoom[], owner: string | undefined): ChatRoom | undefined {
   return rooms.find(
