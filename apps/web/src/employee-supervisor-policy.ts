@@ -439,6 +439,8 @@ export interface SupervisorObservation {
     readonly idleSince?: number;
     /** The idle pane says its agent left work running: a monitor or a background shell. Reported with `turn: 'idle'`. */
     readonly background?: boolean;
+    /** The idle pane's footer says its agent is not signed in (`readSignedOutPane`). Reported with `turn: 'idle'`. */
+    readonly signedOut?: boolean;
   };
   readonly laptop: {
     readonly record: { readonly phase: string; readonly version: number; readonly operationId: string } | null;
@@ -620,6 +622,25 @@ export function readTerminalTurn(
     ...(idleSince > 0 ? { idleSince } : {}),
     ...(terminal.watching ? { background: true } : {}),
   };
+}
+
+/**
+ * What Claude shows on the last rows of its pane once its sign-in was refused: the footer above its composer, or
+ * the error line of the turn that just ended (Stan's pane on 2026-12-06 showed only the second).
+ */
+const SIGNED_OUT_FOOTER = /Not logged in · Run \/login|Login expired · Please run \/login/;
+const SIGNED_OUT_ROWS = 8;
+
+/**
+ * Does an idle pane say its agent is not signed in? Only the last rows count, where the client writes it after the
+ * turn that failed; words further up are history or a quote. False when the pane could not be read.
+ */
+export function readSignedOutPane(screen: string | null | undefined): boolean {
+  if (!screen) return false;
+  // eslint-disable-next-line no-control-regex
+  const rows = screen.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split('\n');
+  while (rows.length && !rows.at(-1)!.trim()) rows.pop();
+  return rows.slice(-SIGNED_OUT_ROWS).some((row) => SIGNED_OUT_FOOTER.test(row));
 }
 
 /** An office terminal that can also say which provider start-up screen its pane is parked on. */
@@ -1320,6 +1341,10 @@ function moveTargetUp(observed: SupervisorObservation): 'working' | 'idle' | 'un
     session = observed.session;
   if (!move?.docker || move.targetBound !== true || move.phase !== 'recovery-required') return undefined;
   if (session.providerHealth === 'dead' || session.runtimeHealth === 'dead' || session.startupScreen) return undefined;
+  // An agent that is not signed in is not up: no continue gets it past that, and the sign-in repair skips an
+  // employee whose move is open. Such a move is closed on the usual times, after which the repair reaches the
+  // laptop (Stan, 2026-12-06: held more than two hours at "Login expired").
+  if (session.signedOut) return undefined;
   if (session.available && (session.turn === 'working' || session.turn === 'idle')) return session.turn;
   return session.providerHealth === 'healthy' ? 'unread' : undefined;
 }
