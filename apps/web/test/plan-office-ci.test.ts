@@ -889,6 +889,61 @@ it('projects only bounded owned observations/canonical phases and preserves an a
     fs.rmSync(root, { recursive: true });
   }
 });
+it('publishes the status and product code of a refused original begin and nothing else of its reply', () => {
+  const token = 'PRIVATE_FAKE_PASSWORD_AND_HMAC_DO_NOT_PUBLISH';
+  const operationId = '22222222-2222-4222-8222-222222222222';
+  const project = (record: unknown) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-begin-'));
+    try {
+      fs.writeFileSync(path.join(root, 'begin-unconfirmed-' + employeeId + '.json'), JSON.stringify(record), {
+        mode: 0o600,
+      });
+      const report = planOfficeCiFailureDiagnostic(
+        { status: 1, signal: null },
+        readPlanOfficeCiFailureState(root, employeeId)
+      );
+      expect(JSON.stringify(report)).not.toContain(token);
+      return report;
+    } finally {
+      fs.rmSync(root, { recursive: true });
+    }
+  };
+  const refused = project({
+    operationId,
+    errorType: 'Error',
+    noRetry: true,
+    httpStatus: 409,
+    response: {
+      success: false,
+      error: { code: 'DOCKER_CONTINUATION_STOPPED_ORIGINAL_REQUIRED', message: token, allowedActions: [token] },
+      token,
+    },
+  });
+  expect(refused.observation).toBe('last-known-retained-data');
+  expect(refused.operations).toEqual([
+    {
+      kind: 'begin-unconfirmed',
+      id: operationId,
+      employeeId,
+      httpStatus: 409,
+      errorCode: 'DOCKER_CONTINUATION_STOPPED_ORIGINAL_REQUIRED',
+    },
+  ]);
+  // A reply that never arrived has no status or code; the unanswered begin is still named.
+  expect(project({ operationId, errorType: 'TimeoutError', noRetry: true }).operations).toEqual([
+    { kind: 'begin-unconfirmed', id: operationId, employeeId },
+  ]);
+  for (const code of [
+    token,
+    'DOCKER_',
+    'DOCKER_lowercase_CODE',
+    'DOCKER_CODE with a sentence',
+    'DOCKER_' + 'A_'.repeat(60),
+  ])
+    expect(project({ operationId, httpStatus: 409, response: { error: { code, message: token } } }).operations).toEqual(
+      [{ kind: 'begin-unconfirmed', id: operationId, employeeId, httpStatus: 409 }]
+    );
+});
 it('rejects present foreign scope in original/status receipts rather than relabeling it with the owned filename', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-diagnostic-scope-'));
   const foreign = '22222222-2222-4222-8222-222222222222';

@@ -7,6 +7,7 @@ import os from 'node:os';
 import { createHash } from 'node:crypto';
 import { buildSync, transformSync } from 'esbuild';
 import { readPlanOfficeStartupDiagnostic } from './helpers/plan-office-startup-diagnostic.js';
+import { renderClaudeLaunch } from '../src/utils/claude-launch.js';
 import {
   planOfficeAssetSources,
   requirePlanOfficeDependencyLock,
@@ -334,7 +335,7 @@ function evaluate(
     good +
     '";}; }'
 ) {
-  const code = `let pkgs={lib.optionalAttrs=condition: value: if condition then value else {};runCommand=name: attrs:  script: "/fake/"+name;buildEnv=attrs: "/fake/platform";closureInfo=attrs: "/fake/closure";writeText=name: text: if name == "reverie-helper-image-identity" then "/fake/identity-" + builtins.hashString "sha256" text else "/fake/config";dockerTools.buildLayeredImage=x: x;nodejs_22="/fake/node";esbuild="/fake/esbuild";bashInteractive="/fake/bash";coreutils="/fake/core";findutils="/fake/find";gnugrep="/fake/grep";gnused="/fake/sed";gawk="/fake/awk";util-linux="/fake/util";python3="/fake/python";docker-client="/fake/docker";tmux="/fake/tmux";which="/fake/which";procps="/fake/procps";}; f=import ${JSON.stringify(factory)} ({inherit pkgs;src="/owning/source";dependencyConsole="/deps-only";imageNamespace="${ns}";clientCapsule=${JSON.stringify(clientFixture)};clientManifestDigest="${fixtureManifestDigest}";initCapsule="/init";workerTools="/tools";resourceHelper="/helper";} // {${overrides}}); in ${expression}`;
+  const code = `let pkgs={lib.optionalAttrs=condition: value: if condition then value else {};runCommand=name: attrs:  script: "/fake/"+name;buildEnv=attrs: { outPath="/fake/platform"; inherit (attrs) paths; };closureInfo=attrs: "/fake/closure";writeText=name: text: if name == "reverie-helper-image-identity" then "/fake/identity-" + builtins.hashString "sha256" text else "/fake/config";dockerTools.buildLayeredImage=x: x;nodejs_22="/fake/node";esbuild="/fake/esbuild";bashInteractive="/fake/bash";coreutils="/fake/core";findutils="/fake/find";gnugrep="/fake/grep";gnused="/fake/sed";gawk="/fake/awk";util-linux="/fake/util";python3="/fake/python";docker-client="/fake/docker";tmux="/fake/tmux";which="/fake/which";procps="/fake/procps";}; f=import ${JSON.stringify(factory)} ({inherit pkgs;src="/owning/source";dependencyConsole="/deps-only";imageNamespace="${ns}";clientCapsule=${JSON.stringify(clientFixture)};clientManifestDigest="${fixtureManifestDigest}";initCapsule="/init";workerTools="/tools";resourceHelper="/helper";backendCli="/backend";} // {${overrides}}); in ${expression}`;
   const result = spawnSync('nix-instantiate', ['--store', 'dummy://', '--eval', '--strict', '--expr', code], {
     encoding: 'utf8',
     timeout: 10000,
@@ -399,6 +400,34 @@ it('preserves ordinary current-source control and fixed unprivileged worker imag
   expect(v.control.config.Env).toContain('REVERIE_DATA_DIR=/fixture/data');
   expect(v.control.config.Env).toContain('REVERIE_ALLOWED_HOSTS=reverie');
   expect(v.control.config.Env).not.toContainEqual(expect.stringMatching(/BROKER|WORKER_SOCKET/));
+});
+it('gives each laptop the native launch selector the office starts Claude through', () => {
+  // The office withholds the launch, exit 78, in a laptop that has no `reverie-backend` on its PATH.
+  const launch = renderClaudeLaunch([], 'claude --session-id ' + 'a'.repeat(8));
+  expect(launch).toContain('command -v reverie-backend >/dev/null 2>&1 || {');
+  expect(launch).toContain('launch withheld.');
+  expect(launch).toContain('exit 78; }\nexec reverie-backend --claude-launch ');
+  const platform = evaluate('', 'builtins.toJSON f.platform.paths');
+  expect(platform.status, platform.stderr).toBe(0);
+  expect(JSON.parse(JSON.parse(platform.stdout))).toEqual([
+    '/fake/bash',
+    '/fake/core',
+    '/fake/find',
+    '/fake/grep',
+    '/fake/sed',
+    '/fake/awk',
+    '/fake/util',
+    '/backend',
+  ]);
+  // The platform is the laptop images' only content and links its commands into /bin, which their PATH ends with.
+  const images = evaluate();
+  expect(images.status, images.stderr).toBe(0);
+  const v = JSON.parse(JSON.parse(images.stdout));
+  for (const role of ['source', 'worker']) {
+    expect(v[role].contents).toEqual(['/fake/platform']);
+    const searched = (v[role].config.Env as string[]).find((entry) => entry.startsWith('PATH='));
+    expect(searched?.slice(5).split(':')).toContain('/bin');
+  }
 });
 it.each(['source', 'worker', 'helper', 'control'] as const)(
   'separates %s immutable image inputs across successive office namespaces without weakening its program contract',

@@ -3,6 +3,7 @@
 , initCapsule ? import ./perf-guest-capsule.nix { inherit pkgs src; }
 , workerTools ? import ./worker-tools-capsule.nix { inherit pkgs src; }
 , resourceHelper ? import ./docker-resource-helper.nix { inherit pkgs src; }
+, backendCli ? import ./backend-cli.nix { inherit pkgs src; }
 }:
 let
   validNamespace = builtins.isString imageNamespace && builtins.match "reverie-ci-plan-office-[a-f0-9]{32}" imageNamespace != null;
@@ -32,7 +33,10 @@ let
     grep -Fq 'Use --contract <private reviewed fixture JSON>' "$TMPDIR/baseline-refusal.txt"
 
   '';
-  platform = pkgs.buildEnv { name = "reverie-ci-plan-worker-platform"; paths = [ pkgs.bashInteractive pkgs.coreutils pkgs.findutils pkgs.gnugrep pkgs.gnused pkgs.gawk pkgs.util-linux ]; };
+  # The office starts Claude in a laptop through `reverie-backend --claude-launch` (docs/claude-launch-selection.md)
+  # and withholds the launch, exit 78, where the laptop has no such command. The shipped laptop image has it on /bin;
+  # the platform puts the same native CLI there, and its closure into each laptop's private store.
+  platform = pkgs.buildEnv { name = "reverie-ci-plan-worker-platform"; paths = [ pkgs.bashInteractive pkgs.coreutils pkgs.findutils pkgs.gnugrep pkgs.gnused pkgs.gawk pkgs.util-linux backendCli ]; };
   platformClosure = pkgs.closureInfo { rootPaths = [ platform ]; };
   worker = name: pkgs.dockerTools.buildLayeredImage {
     inherit name;

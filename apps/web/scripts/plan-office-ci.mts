@@ -583,12 +583,16 @@ const diagnosticCodes = new Set([
   'DOCKER_CONTINUATION_TARGET_CHANGED',
   'DOCKER_CONTINUATION_POLICY_CHANGED',
 ]);
+/** The product's own Docker refusal codes are fixed upper-case names. A begin can be refused with any of several
+ * dozen of them; the shape admits those and nothing a credential, path or sentence could be. */
+const dockerRefusalCode = /^DOCKER_[A-Z][A-Z0-9]*(?:_[A-Z0-9]+){1,11}$/;
 const diagnosticKinds = new Set([
   'recovery-status',
   'request-status',
   'canonical-continuation',
   'canonical-request',
   'canonical-move',
+  'begin-unconfirmed',
   'owner-refusal',
 ]);
 function diagnosticSnapshot(value: unknown, keys: readonly string[]): Json {
@@ -653,7 +657,11 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
       if (typeof v[key] === 'string' && diagnosticPhases.has(v[key] as string)) result[key] = v[key];
     if (Number.isInteger(v.httpStatus) && Number(v.httpStatus) >= 100 && Number(v.httpStatus) <= 599)
       result.httpStatus = v.httpStatus;
-    if (typeof v.errorCode === 'string' && diagnosticCodes.has(v.errorCode)) result.errorCode = v.errorCode;
+    if (
+      typeof v.errorCode === 'string' &&
+      (diagnosticCodes.has(v.errorCode) || (v.errorCode.length <= 96 && dockerRefusalCode.test(v.errorCode)))
+    )
+      result.errorCode = v.errorCode;
     return Object.keys(result).length > 1 ? [result] : [];
   });
   const startup = instance ? projectPlanOfficeStartupDiagnostic(c.startup, instance) : undefined;
@@ -777,6 +785,22 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
   ]) {
     const rows = read('data/' + file);
     if (Array.isArray(rows)) for (const row of rows.slice(-4)) add(row, kind);
+  }
+  // The one request that begins the original laptop set-up, when its reply was not a confirmed success. A refusal
+  // carries its HTTP status and code: without them a refused begin reads as an unexplained assertion at the first
+  // observation, with nothing recorded to project. A reply that did not arrive in the driver's wait carries neither;
+  // the set-up of a laptop usually outlasts that wait and is then only observed, so that entry alone is no failure.
+  const begin = read('begin-unconfirmed-' + employeeId + '.json') as Json | undefined;
+  if (begin && typeof begin === 'object' && !Array.isArray(begin)) {
+    const response = begin.response,
+      error = response && typeof response === 'object' ? (response as Json).error : undefined;
+    result.push({
+      kind: 'begin-unconfirmed',
+      id: begin.operationId,
+      employeeId,
+      httpStatus: begin.httpStatus,
+      errorCode: error && typeof error === 'object' ? (error as Json).code : undefined,
+    });
   }
   const refusal = read('owner-api-refused.json') as Json | undefined;
   if (refusal)
