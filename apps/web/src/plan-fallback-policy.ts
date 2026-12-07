@@ -238,6 +238,12 @@ export interface FallbackTargetChoice {
 /** The words of a plan passed over because a move of this employee there failed within `failedTargetMs`. */
 export const MOVE_FAILED_RECENTLY = 'a move there failed recently';
 
+/**
+ * What `PlanFallback.requestPlanMove` answers while another move requested there has not closed. The office makes
+ * one such move at a time, and each ends by itself, so a caller waits behind it (supervisor-escalation.ts).
+ */
+export const MOVE_IN_FLIGHT = 'Another plan move the office requested is still in flight';
+
 /** The words of a plan passed over only because the office has no recent usage reading of it. */
 export const NO_USAGE_READING =
   'the office has no recent usage reading of it, so it is chosen only when no plan with one qualifies';

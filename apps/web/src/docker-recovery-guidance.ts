@@ -88,6 +88,16 @@ const GUIDANCE: Readonly<Record<string, DockerRecoveryGuidance>> = {
       'Try again when the engine responds.',
     allowedActions: ['retry'],
   },
+  // The name is older than the rule that no plan move is kept for the owner. An agent that was asked to look into
+  // a held move read it as "the owner has to review this" and told him so (Stan, 2026-12-06).
+  DOCKER_PLAN_REPLACEMENT_PRIVATE_OWNER_REQUIRED: {
+    message:
+      'This laptop was made by a plan move, so its record belongs to the plan-move service and the laptop set-up ' +
+      'request cannot be sent again for it. The code says only that: nothing is asked of the owner. While the move ' +
+      'is open the office continues it, and closes it by itself when it cannot be finished; a laptop that still ' +
+      'needs repair after that is rebuilt.',
+    allowedActions: ['observe'],
+  },
   DOCKER_REBUILD_PLAN_MOVE_HELD: {
     message:
       'A plan move for this employee is held for recovery. Abandon that move first (the preview names it in ' +

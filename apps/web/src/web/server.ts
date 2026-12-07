@@ -407,7 +407,7 @@ import {
   captureDockerPlanMoveFallbackRequester,
   requireDockerPlanMoveRequesterSource,
 } from '../docker-plan-move-requester.js';
-import { PlanFallback } from '../plan-fallback.js';
+import { fallbackHandles, PlanFallback } from '../plan-fallback.js';
 import { PlanFallbackStore } from '../plan-fallback-store.js';
 import { officePlanFallbackPorts, planFallbackGranted } from '../plan-fallback-office.js';
 import { registerPlanFallbackRoutes } from './routes/plan-fallback-routes.js';
@@ -1750,6 +1750,13 @@ export class WebServer extends EventEmitter {
       files: chatroomFiles,
       getSession: (id) => this.sessions.get(id),
       restoring: (id) => this.dockerEmployeeRuntime?.viewRestoringSession(id) === true,
+      // A seat that stalls while the plan fallback is moving its employee off a plan at its limit says so.
+      officeHandles: (id) => {
+        const employee = this.companyService?.registeredEmployees().find((e) => e.sessionId === id);
+        return employee
+          ? fallbackHandles(this.planFallback?.reports(employee.owner).find((r) => r.employeeId === employee.id))
+          : undefined;
+      },
       providerHealth: (id, owner) => {
         const employee = this.companyService?.employeeForSession(id, owner);
         return employee ? this.workerProviderHealth?.read(employee, { owner }) : undefined;

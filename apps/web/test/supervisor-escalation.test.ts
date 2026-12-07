@@ -29,12 +29,15 @@ import {
   escalationRefusal,
   escalationTrigger,
   nextStreak,
+  officeSettles,
   redact,
   type EscalationState,
   type FixerCandidate,
   type SupervisorEscalation,
 } from '../src/supervisor-escalation-policy.js';
 import { SupervisorEscalationStore } from '../src/supervisor-escalation-store.js';
+import { MOVE_IN_FLIGHT } from '../src/plan-fallback-policy.js';
+import { dockerRecoveryGuidance } from '../src/docker-recovery-guidance.js';
 import { registerSupervisorEscalationRoutes } from '../src/web/routes/supervisor-escalation-routes.js';
 import { DRAFT, IDLE, MENU, glyph } from './fixtures/claude-model-frames.js';
 
@@ -814,7 +817,7 @@ describe('what the agent may do', () => {
     await f.tick(30);
     const id = f.open()!.id;
     await f.escalations.choosePlan(id, f.agent, { accountId: 'plan-pro', reason: 'room' });
-    f.w.moveRefusal = Object.assign(new Error('Another plan move the office requested is still in flight'), {
+    f.w.moveRefusal = Object.assign(new Error('The employee changed or is working; nothing was moved'), {
       status: 409,
     });
     await expect(
@@ -825,10 +828,143 @@ describe('what the agent may do', () => {
     ).rejects.toMatchObject({
       code: 'ESCALATION_PLAN_MOVE_REFUSED',
       status: 409,
-      message: expect.stringContaining('still in flight'),
+      message: expect.stringContaining('nothing was moved'),
     });
     expect(f.open()?.planMove).toBeUndefined();
     expect(f.escalations.permitsPlanMove(f.fixer, STUCK, 'plan-pro')).toBe(false);
+  });
+});
+
+/**
+ * 2026-12-06: an agent asked about Stan's held plan move, and then about Burt, whose move was refused because
+ * Stan's was still in flight, reported both times that only the owner could settle it. The office settles both.
+ */
+describe('what the office settles itself is never handed to the owner', () => {
+  const actor = (name: string) => ({ name, executor: () => ({}) as never });
+  const heldMove = (): SupervisorReport =>
+    report(STUCK, {
+      condition: 'move-held-retryable',
+      code: 'move-wait',
+      sentence: "Burt's plan move stopped part-way: Burt's new session is up and working on a turn",
+    });
+
+  it('counts an open plan move and a queued one as the office’s own, and nothing else', () => {
+    const subject = { employeeName: 'Burt' };
+    expect(officeSettles(subject, heldMove())).toContain("the office's own to finish");
+    expect(
+      officeSettles(subject, report(STUCK, { condition: 'move-held-dead-end', code: 'move-sign-in' }))
+    ).toBeDefined();
+    expect(officeSettles(subject, { condition: 'move-in-progress' })).toBeDefined();
+    // The plan fallback's report of an employee left on a plan at its limit borrows the condition; there only the
+    // owner may be able to add room.
+    expect(officeSettles(subject, { condition: 'move-in-progress', code: 'PLAN_LIMIT_NO_MOVE' })).toBeUndefined();
+    expect(officeSettles(subject, report(STUCK, { condition: 'needs-sign-in' }))).toBeUndefined();
+    expect(officeSettles(subject, report(STUCK))).toBeUndefined();
+    expect(officeSettles(subject, undefined)).toBeUndefined();
+    expect(
+      officeSettles({ ...subject, planMove: { at: T0, accountId: 'plan-pro', queuedBehind: 'move-9' } }, report(STUCK))
+    ).toContain('waits behind another plan move');
+  });
+
+  it('refuses needs-owner for a held plan move: the owner is told nothing and no day of silence starts', async () => {
+    const f = office();
+    f.w.reports.set(STUCK, heldMove());
+    await f.tick(30);
+    const id = f.open()!.id;
+    expect(f.w.notices[0]!.text).toContain('DOCKER_PLAN_REPLACEMENT_PRIVATE_OWNER_REQUIRED');
+    expect(f.w.notices[0]!.text).toContain('never that the owner is needed');
+    await expect(
+      f.escalations.close(id, f.agent, 'needs-owner', 'James needs to review the existing move')
+    ).rejects.toMatchObject({
+      code: 'ESCALATION_OFFICE_SETTLES',
+      status: 409,
+      message: expect.stringContaining("Nothing here is the owner's"),
+    });
+    expect(f.w.owner).toEqual([]);
+    expect(f.open()?.id).toBe(id);
+    expect(f.w.stored.cooldowns ?? []).toEqual([]);
+    expect(f.open()!.steps.at(-1)).toMatchObject({ kind: 'needs-owner', outcome: 'refused' });
+    // The move ended and something else holds the employee: what only the owner can do may be said again.
+    f.w.reports.set(STUCK, report(STUCK, { condition: 'needs-sign-in', code: 'sign-in', since: f.w.now }));
+    await f.escalations.close(id, f.agent, 'needs-owner', 'the plan needs a new sign-in on the provider page');
+    expect(f.w.owner).toHaveLength(1);
+  });
+
+  it('still takes the owner’s own close and the agent’s "fixed" while a move is open', async () => {
+    const f = office();
+    f.w.reports.set(STUCK, heldMove());
+    await f.tick(30);
+    await f.escalations.close(f.open()!.id, f.agent, 'fixed', 'the move finished');
+    expect(f.w.stored.escalations[0]).toMatchObject({ outcome: 'fixed' });
+    const g = office();
+    g.w.reports.set(STUCK, heldMove());
+    await g.tick(30);
+    await g.escalations.close(g.open()!.id, { kind: 'owner' }, 'needs-owner', 'mine');
+    expect(g.w.stored.escalations[0]).toMatchObject({ outcome: 'needs-owner' });
+  });
+
+  it('queues a plan move behind another move in flight, and tells the agent when that one has ended', async () => {
+    const f = office();
+    await f.tick(30);
+    const id = f.open()!.id;
+    await f.escalations.choosePlan(id, f.agent, { accountId: 'plan-pro', reason: 'Pro has room' });
+    f.w.moveInFlight = 'move-of-someone-else';
+    const queued = await f.escalations.movePlan(id, f.agent, { accountId: 'plan-pro', reason: 'room' }, actor);
+    expect(queued).toMatchObject({ queued: true, phase: 'queued' });
+    expect(queued.detail).toContain('waits behind it');
+    expect(queued.detail).toContain('do not report needs-owner');
+    // Nothing was asked of the move service, and the wait is on the record, across an office restart too.
+    expect(f.w.moves).toEqual([]);
+    expect(f.open()?.planMove).toMatchObject({ accountId: 'plan-pro', queuedBehind: 'move-of-someone-else' });
+    expect(f.escalations.permitsPlanMove(f.fixer, STUCK, 'plan-pro')).toBe(false);
+    await expect(
+      f.escalations.close(id, f.agent, 'needs-owner', 'please review the outstanding move in the Plans view')
+    ).rejects.toMatchObject({ code: 'ESCALATION_OFFICE_SETTLES' });
+    expect(f.w.owner).toEqual([]);
+    const before = f.w.notices.length;
+    await f.tick(5);
+    expect(f.w.notices).toHaveLength(before);
+    const restarted = new SupervisorEscalations(f.ports);
+    f.w.moveInFlight = undefined;
+    f.w.now += MINUTE;
+    await restarted.tick();
+    expect(f.w.notices).toHaveLength(before + 1);
+    expect(f.w.notices.at(-1)).toMatchObject({ sessionId: 'session-' + FIXER });
+    expect(f.w.notices.at(-1)!.text).toContain(`/api/company/escalations/${id}/plan-move`);
+    expect(f.w.notices.at(-1)!.text).toContain('plan-pro');
+    expect(f.open()?.planMove).toBeUndefined();
+    // Told once; the agent's next request is an ordinary move.
+    f.w.now += MINUTE;
+    await restarted.tick();
+    expect(f.w.notices).toHaveLength(before + 1);
+    expect(await restarted.movePlan(id, f.agent, { accountId: 'plan-pro', reason: 'room' }, actor)).toEqual({
+      moveId: 'move-1',
+      phase: 'checking',
+    });
+    // Its own move in flight is not one to wait behind: the record that keeps its grant stays as it is.
+    await expect(
+      restarted.movePlan(id, f.agent, { accountId: 'plan-pro', reason: 'room' }, actor)
+    ).rejects.toMatchObject({ code: 'ESCALATION_MOVE_IN_FLIGHT' });
+    expect(f.open()?.planMove).toMatchObject({ moveId: 'move-1' });
+    expect(f.open()?.planMove?.queuedBehind).toBeUndefined();
+  });
+
+  it('queues too when another request takes the office’s one move during its own', async () => {
+    const f = office();
+    await f.tick(30);
+    const id = f.open()!.id;
+    await f.escalations.choosePlan(id, f.agent, { accountId: 'plan-pro', reason: 'room' });
+    f.w.moveRefusal = Object.assign(new Error(MOVE_IN_FLIGHT), { status: 409 });
+    expect(await f.escalations.movePlan(id, f.agent, { accountId: 'plan-pro', reason: 'room' }, actor)).toMatchObject({
+      queued: true,
+    });
+    expect(f.open()?.planMove).toMatchObject({ queuedBehind: '' });
+  });
+
+  it('explains the code a laptop route answers for a laptop that a plan move made', () => {
+    const guidance = dockerRecoveryGuidance('DOCKER_PLAN_REPLACEMENT_PRIVATE_OWNER_REQUIRED')!;
+    expect(guidance.message).toContain('nothing is asked of the owner');
+    expect(guidance.allowedActions).toEqual(['observe']);
   });
 });
 

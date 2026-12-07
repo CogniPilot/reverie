@@ -169,6 +169,13 @@ export interface ChatroomServiceDeps {
   /** Tell the owner outside chat (web push) that chat cannot start or has gone read-only. */
   alert?: (text: string) => Promise<unknown> | void;
   /**
+   * What the office is already doing by itself for the member with this session, as a sentence, where it is doing
+   * something: the plan fallback moving an employee off a plan at its usage limit. It is added to a stalled-seat
+   * notice, so that a dialog the office never answers (the provider's usage-limit prompt, one of whose options buys
+   * usage credits) does not read as one the owner has to clear.
+   */
+  officeHandles?: (sessionId: string) => string | undefined;
+  /**
    * The chat database (chat-db.ts). When set, rooms and messages live there: every change is committed
    * (and copied to the archive files) before the call that made it returns, and chatrooms.json is only
    * read once, to import it, when the database does not exist yet. Unset: chatrooms.json as before.
@@ -446,7 +453,10 @@ export class ChatroomService {
       // A stuck seat cannot read a notice queued to itself: tell each room's coordinator and the owner instead.
       onStalled: (sessionId, stall) => {
         const minutes = Math.max(1, Math.floor((this.now() - stall.since) / 60_000));
-        const text = `${this.nameOf(sessionId)} has had ${stall.waiting} message${stall.waiting === 1 ? '' : 's'} waiting for ${minutes} min: ${DELIVERY_WAIT_TEXT[stall.reason]}.`;
+        let handled: string | undefined;
+        try { handled = this.deps.officeHandles?.(sessionId); } catch { handled = undefined; }
+        const text = `${this.nameOf(sessionId)} has had ${stall.waiting} message${stall.waiting === 1 ? '' : 's'} waiting for ${minutes} min: ${DELIVERY_WAIT_TEXT[stall.reason]}.` +
+          (handled ? ` The office is settling this itself, and nothing is asked of you: ${handled}` : '');
         console.warn(`[chatroom] delivery to ${sessionId.slice(0, 8)} stalled ${minutes} min (${stall.reason})`);
         void this.audit({ action: 'delivery-stalled', sessionId, reason: stall.reason, minutes, rooms: stall.roomIds, messages: stall.waiting }).catch(() => undefined);
         for (const roomId of stall.roomIds) {

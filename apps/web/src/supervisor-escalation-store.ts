@@ -49,7 +49,10 @@ const Escalation = z
       })
       .strict(),
     healthySince: time.optional(),
-    planMove: z.object({ at: time, accountId: id, moveId: id.optional() }).strict().optional(),
+    planMove: z
+      .object({ at: time, accountId: id, moveId: id.optional(), queuedBehind: phrase(100).optional() })
+      .strict()
+      .optional(),
     planChoice: z
       .object({
         at: time,
