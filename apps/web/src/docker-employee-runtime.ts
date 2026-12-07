@@ -18,6 +18,7 @@ import { DockerPlanAccountSnapshot } from './docker-plan-account.js';
 import { DockerSupervisorLaptops, type DockerSupervisorLaptopDeps } from './docker-employee-supervisor-laptops.js';
 import { ownLaptop } from './docker-standing-defaults.js';
 import { DockerLaptopSignInHolder } from './docker-signin-holder.js';
+import type { SignInProvider } from './plan-signin-office-copy.js';
 import { laptopSignInHolderId } from './plan-signin-reconciler.js';
 import { clampEnvOverridesForOwner } from './session-env-clamp.js';
 import { DockerColdPoolJournal } from './docker-cold-pool-journal.js';
@@ -903,7 +904,8 @@ export class DockerEmployeeRuntime {
     employeeId: string,
     label: string,
     profileId: string,
-    launching = false
+    launching = false,
+    provider: SignInProvider = 'anthropic'
   ): DockerLaptopSignInHolder | undefined {
     const a = this.#attached;
     if (!a || !this.current()) return undefined;
@@ -913,7 +915,7 @@ export class DockerEmployeeRuntime {
     if (!row || !containerId || !phases.includes(row.phase)) return undefined;
     return new DockerLaptopSignInHolder(
       a.command,
-      { id: laptopSignInHolderId(employeeId), label, containerId, profileId },
+      { id: laptopSignInHolderId(employeeId), label, containerId, profileId, provider },
       () =>
         this.current() &&
         this.#attached === a &&

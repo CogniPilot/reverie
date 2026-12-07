@@ -214,3 +214,60 @@ describe('planSignInSync', () => {
     ).toBe(NOW + 3 * HOUR);
   });
 });
+
+describe('a Codex plan sign-in', () => {
+  const jwt = (claims: object, serial: number) =>
+    ['e30', Buffer.from(JSON.stringify(claims)).toString('base64url'), 'sig' + serial].join('.');
+  const codex = (expiresAt: number, serial: number) =>
+    JSON.stringify({
+      auth_mode: 'chatgpt',
+      tokens: {
+        access_token: jwt({ exp: Math.floor(expiresAt / 1000) }, serial),
+        refresh_token: 'r' + serial,
+        account_id: 'acct',
+      },
+    });
+
+  it('orders copies by the access token the office last renewed, and replaces the older laptop copy', () => {
+    // The office renewed today; the laptop kept the copy it was given days ago, whose refresh token that renewal revoked.
+    const office = signInView(codex(NOW + 240 * HOUR, 2));
+    const laptop = signInView(codex(NOW + 120 * HOUR, 1));
+    expect(office).toMatchObject({ state: 'usable', expiresAt: NOW + 240 * HOUR });
+    const plan = planSignInSync(
+      [
+        { id: 'office', office: true, view: office },
+        { id: 'laptop:otto', office: false, view: laptop },
+      ],
+      NOW
+    );
+    expect(plan.transfers).toEqual([{ from: 'office', to: 'laptop:otto', reason: 'older-copy' }]);
+  });
+
+  it('reads a copy without both tokens, or with an access token that names no expiry, as blank', () => {
+    expect(signInView(JSON.stringify({ tokens: { access_token: '', refresh_token: 'r' } })).state).toBe('blank');
+    expect(signInView(JSON.stringify({ tokens: { access_token: 'opaque', refresh_token: 'r' } })).state).toBe('blank');
+    expect(signInView(JSON.stringify({ OPENAI_API_KEY: 'k' })).state).toBe('signed-out');
+  });
+
+  it("is kept by the office in its plan folder's auth.json, which the office copy reads and repairs", async () => {
+    const fs = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const { OfficeSignInCopy } = await import('../src/plan-signin-office-copy.js');
+    const dir = fs.mkdtempSync(join(tmpdir(), 'reverie-codex-office-'));
+    try {
+      const old = codex(NOW, 1);
+      fs.writeFileSync(join(dir, 'auth.json'), old, { mode: 0o600 });
+      const copy = new OfficeSignInCopy(async () => dir, 'openai');
+      const seen = await copy.observe();
+      expect(seen).toEqual(signInView(old));
+      expect(await copy.read(seen!.digest!)).toBe(old);
+      const next = codex(NOW + HOUR, 2);
+      expect(await copy.write(next, seen!)).toBe('written');
+      expect(fs.readFileSync(join(dir, 'auth.json'), 'utf8')).toBe(next);
+      expect(fs.existsSync(join(dir, '.credentials.json'))).toBe(false);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
