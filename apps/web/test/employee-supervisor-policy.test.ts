@@ -3791,3 +3791,87 @@ describe('employee supervisor: an agent that is not signed in', () => {
     expect(readSignedOutPane(null)).toBe(false);
   });
 });
+
+describe('employee supervisor: an agent that exits again after the day of rebuilds is spent', () => {
+  // Vale on 2026-12-07. The agent ended at 08:38 UTC in a laptop that was itself ready; that laptop had been rebuilt
+  // for the same reason at 15:51 and at 20:29 the day before, and this office has no step that starts an agent again
+  // inside its laptop. The rebuild then waited for the first of the two to be a day old: seven hours and a quarter.
+  const HOUR = 60 * MINUTE;
+  const first = Date.UTC(2026, 11, 6, 15, 51),
+    second = Date.UTC(2026, 11, 6, 20, 29),
+    ended = Date.UTC(2026, 11, 7, 8, 38);
+  const exited = (laptop: Partial<SupervisorObservation['laptop']> = {}) =>
+    observed({
+      name: 'Vale',
+      session: { available: false, viewerHealth: 'disconnected', providerHealth: 'unknown' },
+      laptop: {
+        record: { phase: 'ready', version: 3, operationId: 'op-1' },
+        continuation: {
+          state: 'held',
+          phase: 'ready',
+          code: 'DOCKER_CONTINUATION_PROVIDER_UNCONFIRMED',
+          allowedActions: [],
+        },
+        ...laptop,
+      },
+    });
+  const fingerprint = 'code:DOCKER_CONTINUATION_PROVIDER_UNCONFIRMED';
+  const spent = (at: number) => since(at, fingerprint, { rebuilds: [first, second] });
+
+  it('is rebuilt three minutes after it ended, not when the first rebuild is a day old', () => {
+    const result = assessEmployee(exited(), spent(ended), ON, ended + MINUTE);
+    expect(result).toMatchObject({ condition: 'provider-exited', code: 'DOCKER_CONTINUATION_PROVIDER_UNCONFIRMED' });
+    expect(result.next).toEqual({ action: 'rebuild-laptop', at: ended + 3 * MINUTE, preconditions: ['no-agent-running'] });
+    // So is an agent the office itself saw exit in a laptop that reads ready.
+    const dead = observed({ session: { providerHealth: 'dead' } });
+    expect(classifyEmployee(dead)).toMatchObject({ condition: 'provider-exited', fingerprint: 'provider-dead' });
+    expect(assessEmployee(dead, since(ended, 'provider-dead', { rebuilds: [first, second] }), ON, ended + MINUTE).next).toMatchObject({
+      action: 'rebuild-laptop',
+      at: ended + 3 * MINUTE,
+    });
+  });
+
+  it('waits three hours after its last rebuild when it ends sooner than that, and says when', () => {
+    const soon = second + HOUR;
+    const result = assessEmployee(exited(), spent(soon), ON, soon + 10 * MINUTE);
+    expect(result.next).toEqual({
+      action: null,
+      at: second + SUPERVISOR_POLICY.parkedRebuildAfterMs,
+      waitingFor:
+        'the next rebuild of this laptop at 2026-12-06 23:29 UTC: the daily limit on rebuilds of one laptop (2) is ' +
+        'spent, and a laptop whose agent has exited is rebuilt again 3 hours after the last one',
+      preconditions: [],
+    });
+    expect(result.needsHuman).toBeUndefined();
+    expect(assessEmployee(exited(), spent(soon), ON, second + 3 * HOUR).next.action).toBe('rebuild-laptop');
+  });
+
+  it('keeps the limit per day once a read finds an agent in the laptop after all, or cannot say', () => {
+    for (const provider of ['running', 'unknown'] as const) {
+      const result = assessEmployee(exited({ provider }), spent(ended), ON, ended + HOUR);
+      expect(result.next, provider).toMatchObject({ action: null, at: first + 24 * HOUR });
+      expect(result.next.waitingFor, provider).toMatch(/^the daily limit on rebuilds of one laptop \(2\)/);
+    }
+  });
+
+  it('still gives work left running beside the exited agent its time', () => {
+    const beside = exited({ provider: 'exited', otherWork: true });
+    const history = { ...spent(ended), backgroundSince: ended };
+    expect(assessEmployee(beside, history, ON, ended + HOUR).next).toMatchObject({
+      action: null,
+      at: ended + SUPERVISOR_POLICY.backgroundGraceMs,
+      waitingFor: 'the work that still runs in the laptop, beside an agent that has exited, to finish',
+    });
+    expect(assessEmployee(exited({ provider: 'exited', otherWork: false }), history, ON, ended + HOUR).next.action).toBe(
+      'rebuild-laptop'
+    );
+  });
+
+  it('keeps the limit per day for a laptop that is held for anything else, whatever runs in it', () => {
+    const failed = held('DOCKER_RESOURCE_HELPER_FAILED');
+    const history = since(ended, classifyEmployee(failed).fingerprint, { rebuilds: [first, second] });
+    const result = assessEmployee({ ...failed, laptop: { ...failed.laptop, provider: 'exited' } }, history, ON, ended + HOUR);
+    expect(result.next).toMatchObject({ action: null, at: first + 24 * HOUR });
+    expect(result.next.waitingFor).toMatch(/^the daily limit on rebuilds of one laptop \(2\)/);
+  });
+});

@@ -324,7 +324,16 @@ next day the ladder goes on by itself. A laptop whose agent is parked on a
 provider start-up screen is the exception: once its two rebuilds of the day are
 spent, it may be rebuilt again three hours after its last rebuild
 (`parkedRebuildAfterMs`), so such an employee is never left a whole day without
-a step ([below](#provider-start-up-screens)). The rebuild of a laptop that was
+a step ([below](#provider-start-up-screens)). The same holds for a ready laptop
+whose agent has exited (`provider-exited`: "No running agent is confirmed in …'s
+laptop"). The office has no step that starts an agent again inside its laptop,
+so the rebuild is that employee's only way back, and it gives nothing up: no
+turn runs, the conversation is in the home directory the rebuild keeps, and the
+rebuild still waits for a read that finds no agent in the laptop and for work
+left running beside one. Once the two rebuilds of the day are spent, such a
+laptop is rebuilt again three hours after its last rebuild; `waitingFor` then
+reads "the next rebuild of this laptop at …". A read that finds an agent after
+all, or cannot say, puts the limit per day back. The rebuild of a laptop that was
 stopped from outside together with its storage holder, as after a host restart, is
 neither held back by this limit nor counted against it
 ([after a host restart](#after-a-host-restart)).
