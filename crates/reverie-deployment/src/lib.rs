@@ -27,7 +27,7 @@ pub use rollout::{
     InitialWebsiteRolloutClosed, InitialWebsiteRolloutError, InitialWebsiteRolloutFailure,
     recover_uninstalled_website_actor, rollout_initial_website, update_uninstalled_website,
 };
-pub use service::DeploymentService;
+pub use service::{DeploymentService, RETAINED_OPERATIONS};
 type Result<T> = std::result::Result<T, DeploymentError>;
 fn require(value: bool, code: &'static str) -> Result<()> {
     if value {

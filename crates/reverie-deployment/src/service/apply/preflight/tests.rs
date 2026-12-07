@@ -28,8 +28,16 @@ fn console(bytes: u64) -> ConsoleEstimate {
     assert_eq!(estimate.regular_bytes(), bytes);
     estimate
 }
+/// A filesystem that asks for no reserve, to state the copies alone.
 fn volume(device: u64, available: u64) -> Volume {
-    Volume { device, available }
+    sized(device, 0, available)
+}
+fn sized(device: u64, size: u64, available: u64) -> Volume {
+    Volume {
+        device,
+        size,
+        available,
+    }
 }
 
 #[test]
@@ -106,6 +114,84 @@ fn a_compressed_backup_stages_both_copies_on_the_rehearsal_disk() {
     let small = Some((volume(2, 40 * GIB), BackupFormat::Gzip));
     let report = storage_report(&estimate, volume(1, 400 * GIB), small);
     assert_eq!(report["sufficient"], false);
+}
+
+#[test]
+fn both_copies_must_leave_a_share_of_the_filesystem_free() {
+    let estimate = console(24 * GIB);
+    let both = estimate.archive_bytes() + estimate.rehearsal_bytes();
+    // Room for exactly both copies: the update itself would fill the disk.
+    let size = 1843 * GIB;
+    let reserve = size / 32;
+    let filled = storage_report(&estimate, sized(1, size, required(both)), None);
+    assert_eq!(filled["sufficient"], false);
+    let row = &filled["filesystems"][0];
+    assert_eq!(row["reserveBytes"], reserve);
+    assert_eq!(row["requiredBytes"], required(both) + reserve);
+    assert_eq!(row["availableBytes"], required(both));
+    let exact = storage_report(&estimate, sized(1, size, required(both) + reserve), None);
+    assert_eq!(exact["sufficient"], true);
+    let under = sized(1, size, required(both) + reserve - 1);
+    assert_eq!(storage_report(&estimate, under, None)["sufficient"], false);
+    // Each filesystem keeps its own share, whichever copy it holds.
+    let (archive, extracted) = (estimate.archive_bytes(), estimate.rehearsal_bytes());
+    let operation = sized(1, size, required(archive) + reserve);
+    let scratch = |available| Some((sized(2, 320 * GIB, available), BackupFormat::Live));
+    let report = storage_report(
+        &estimate,
+        operation,
+        scratch(required(extracted) + 10 * GIB),
+    );
+    assert_eq!(report["sufficient"], true);
+    assert_eq!(report["filesystems"][1]["reserveBytes"], 10 * GIB);
+    let report = storage_report(&estimate, operation, scratch(required(extracted) + 9 * GIB));
+    assert_eq!(report["filesystems"][0]["sufficient"], true);
+    assert_eq!(report["filesystems"][1]["sufficient"], false);
+    let tight = sized(1, size, required(archive) + reserve - 1);
+    let report = storage_report(&estimate, tight, scratch(300 * GIB));
+    assert_eq!(report["filesystems"][0]["sufficient"], false);
+    assert_eq!(report["filesystems"][1]["sufficient"], true);
+    // A very large disk is not asked for more than the limit.
+    let large = sized(1, 16384 * GIB, required(both) + 64 * GIB);
+    let report = storage_report(&estimate, large, None);
+    assert_eq!(report["filesystems"][0]["reserveBytes"], 64 * GIB);
+    assert_eq!(report["sufficient"], true);
+}
+
+#[test]
+fn a_backup_that_does_not_fit_refuses_apply_while_the_office_runs() {
+    namespace(
+        "a_backup_that_does_not_fit_refuses_apply_while_the_office_runs",
+        || {
+            let f = Fixture::live_accounts();
+            let source_root = Path::new("/tmp/deployment/data");
+            let space = Volume::observe(&f.operation.directory).unwrap();
+            // Two copies of a file half as large as what is free cannot fit.
+            fs::File::create(source_root.join("console/data"))
+                .unwrap()
+                .set_len(space.available / 2 + GIB)
+                .unwrap();
+            let error = f
+                .service
+                .admit_backup(&f.operation, source_root, None, OperationDeadline::Ordinary)
+                .unwrap_err();
+            assert_eq!(error.code(), INSUFFICIENT);
+            let report = error.detail().unwrap();
+            assert_eq!(report["sufficient"], false);
+            let row = &report["filesystems"][0];
+            assert_eq!(row["holds"], json!(["archive", "rehearsal"]));
+            assert_eq!(row["reserveBytes"], space.reserve());
+            assert!(
+                row["requiredBytes"].as_u64().unwrap() > row["availableBytes"].as_u64().unwrap()
+            );
+            // Nothing was superseded, so nothing was removed for space.
+            assert!(report.get("prunedBytes").is_none());
+            assert!(!f.operation.directory.join("snapshot").exists());
+            assert!(!f.operation.exists("stop-attempt"));
+            assert!(f.port.calls().is_empty());
+            f.close();
+        },
+    );
 }
 
 #[test]

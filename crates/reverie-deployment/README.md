@@ -124,10 +124,17 @@ anything:
   (`DEPLOYMENT_BACKUP_ESTIMATE_REFUSED`);
 - too little free space (`DEPLOYMENT_BACKUP_SPACE_INSUFFICIENT`). `detail`
   lists each filesystem, the copies it will hold, and the bytes required and
-  available. The requirement is the estimate plus one sixteenth plus 256 MiB.
+  available. The requirement is the estimate plus one sixteenth plus 256 MiB,
+  plus a reserve that must still be free once the copies are written
+  (`reserveBytes`): one thirty-second of the filesystem's size, at most
+  64 GiB. An update is refused before it can be what fills a disk.
   The archive and the rehearsal are added together when they share a
   filesystem. The size of a compressed archive is not known in advance and is
   not part of the requirement.
+  Before apply refuses for space, it removes the backups of older updates
+  that retention no longer keeps (see "Removing old backups") and measures
+  once more. A refusal that remains gives the bytes removed as
+  `detail.prunedBytes`. `check-storage` never removes anything.
 
 - data the new image cannot start on (`DEPLOYMENT_DATA_CHECK_REFUSED`: the
   check ran and the new version could not read the data), or a check that
@@ -364,9 +371,18 @@ process itself was killed.
 ## Removing old backups
 
 Each verified update keeps a full archive in its operation directory and a
-full extracted copy in the rehearsal location. `reverie-deployment --root ROOT
-prune-deployments` reports what earlier operations still hold, and with
-`--apply` removes it.
+full extracted copy in the rehearsal location. For a 24 GB console that is
+about 48 GB for every update.
+
+An apply that ends ready removes the copies of older updates itself. It keeps
+those of the update now serving and of the one before it, and lists what it
+removed and what it kept under `backup_retention` in its output. A removal
+that fails is reported there and does not fail the update. The bounded initial
+rollout leaves the removal to the next update.
+
+`reverie-deployment --root ROOT prune-deployments` reports what earlier
+operations still hold at any time, and with `--apply` removes it. Apply runs
+the same code with the default `--keep`, so the rules below hold for both.
 
 The command follows the journaled claim handovers back from the active
 operation. It does not list directories or match names. For each operation it

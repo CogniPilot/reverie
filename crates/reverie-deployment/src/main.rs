@@ -71,7 +71,7 @@ enum Action {
     },
     /// Stop, verify backup/rehearsal, swap and check the Rust-front process tree.
     #[command(
-        long_about = "Stop the office, capture and verify its console data, rehearse the restore, then swap to the prepared console and check it. The rehearsal directory, the backup destination and the free space for both copies are checked before the office is stopped. If anything fails after the stop and before the new console has ever started, the original office is started again and the output reports both results. With --live-backup the archive, its extraction and their verification are done while the office runs; the office then stops only to read what changed since, apply it to the extracted copy, verify that copy against the stopped data, and swap."
+        long_about = "Stop the office, capture and verify its console data, rehearse the restore, then swap to the prepared console and check it. The rehearsal directory, the backup destination and the free space for both copies are checked before the office is stopped. Both copies must leave one thirty-second of each filesystem free, at most 64 GiB; when space is short, the backups of older updates are removed first. Once the new console is ready, the backups of older updates are removed as prune-deployments --apply does, keeping those of this update and of the one before it, and the output lists them under backup_retention. If anything fails after the stop and before the new console has ever started, the original office is started again and the output reports both results. With --live-backup the archive, its extraction and their verification are done while the office runs; the office then stops only to read what changed since, apply it to the extracted copy, verify that copy against the stopped data, and swap."
     )]
     Apply {
         operation: String,
@@ -102,14 +102,14 @@ enum Action {
     },
     /// Report or remove the backups of closed, superseded updates.
     #[command(
-        long_about = "Report the backups and restore-rehearsal copies that earlier updates left behind. With --apply, remove those of operations that ended ready, restored or refused and whose claim a later operation took over. The active operation and the --keep most recent operations holding storage are always kept. Only directories this tool created and journaled are removed, never anything found by name; operation journals and containers are kept. A rehearsal copy made before this command existed was not journaled and is not removed."
+        long_about = "Report the backups and restore-rehearsal copies that earlier updates left behind. With --apply, remove those of operations that ended ready, restored or refused and whose claim a later operation took over. The active operation and the --keep most recent operations holding storage are always kept. An apply that ends ready does the same by itself with the default --keep. Only directories this tool created and journaled are removed, never anything found by name; operation journals and containers are kept. A rehearsal copy made before this command existed was not journaled and is not removed."
     )]
     PruneDeployments {
         /// Permanently remove the listed backups. Without this, report only.
         #[arg(long)]
         apply: bool,
         /// Operations holding storage to keep, counting the active one.
-        #[arg(long, default_value_t = 2)]
+        #[arg(long, default_value_t = reverie_deployment::RETAINED_OPERATIONS)]
         keep: u16,
     },
     /// Report or clear the contents of this office's employee /tmp mounts.
@@ -300,7 +300,7 @@ fn recovery_message(code: &str) -> &'static str {
             "Nothing was stopped. The rehearsal root must already exist as an empty directory that you own with mode 0700, given as an absolute path with no symbolic link in it, outside the console data and the operation directory. Any name is accepted. diagnostic.error.snapshot.code says which of these failed."
         }
         "DEPLOYMENT_BACKUP_SPACE_INSUFFICIENT" => {
-            "Nothing was stopped. detail.filesystems lists the bytes each filesystem needs for the archive and the restore rehearsal against the bytes free. Free space, for example with prune-deployments, or pass --rehearsal-root on another disk."
+            "Nothing was stopped. detail.filesystems lists the bytes each filesystem needs for the archive and the restore rehearsal, including the reserveBytes that must stay free afterwards, against the bytes free. Apply has already removed the backups of older updates that retention does not keep; detail.prunedBytes gives the bytes when there were any. Free space, or pass --rehearsal-root on another disk."
         }
         "DEPLOYMENT_DATA_CHECK_REFUSED" => {
             "Nothing was stopped. The check ran and the new image could not read the current data: detail.problems names each file and the reason the new version gave. Deploy an image that reads this data."
@@ -567,6 +567,7 @@ mod tests {
             automatic_restore: None,
             external_start: None,
             readiness_failure: None,
+            backup_retention: None,
         };
         let root = std::path::Path::new("/office root");
         for stage in [

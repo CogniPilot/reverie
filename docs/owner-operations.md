@@ -24,7 +24,8 @@ behaviour in full; in outline:
 
 - Preview states how many bytes the stop will copy and read back. Apply checks
   the rehearsal directory, the backup destination and the free space for the
-  archive and the restore rehearsal before it stops the office.
+  archive and the restore rehearsal before it stops the office. Both copies
+  must leave one thirty-second of each filesystem free, at most 64 GiB.
   `check-storage` runs the same checks at any time.
 - During the backup, only mounts on, above or inside the directories the backup
   uses are compared. Unrelated containers starting or exiting do not fail it.
@@ -43,9 +44,12 @@ behaviour in full; in outline:
   office's new process. A return to the original office accepts the socket
   and default bridge that Docker creates again when it restarts; nothing else
   is relaxed.
-- `prune-deployments` reports, and with `--apply` removes, the backups and
-  rehearsal copies of closed, superseded operations. It keeps the active
-  operation and the most recent two that hold storage.
+- An apply that ends ready removes the backups and rehearsal copies of
+  closed, superseded operations and reports them as `backup_retention`. It
+  keeps those of the active operation and of the one before it. When its own
+  backup would not fit, apply removes them before it refuses.
+  `prune-deployments` reports the same storage at any time, and with
+  `--apply` removes it.
 
 These are local owner commands over the shared application service. The
 standalone owner API does not yet expose them; a GUI or HTTP adapter must call

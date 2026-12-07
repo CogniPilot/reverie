@@ -110,7 +110,9 @@ struct History {
     root: PathBuf,
 }
 fn history() -> History {
-    let f = Fixture::new();
+    history_of(Fixture::new())
+}
+fn history_of(f: Fixture) -> History {
     let operations = ['1', '2', '3', '4'].map(|letter| older(&f, letter));
     handover(&operations[0], &f.operation);
     for pair in operations.windows(2) {
@@ -393,6 +395,202 @@ fn the_rehearsal_directory_is_journaled_once_and_must_not_change() {
                 "DEPLOYMENT_REHEARSAL_ROOT_CHANGED"
             );
             f.close();
+        },
+    );
+}
+
+/// The refusal of a backup that does not fit, as apply's admission raises it.
+fn short(report: Value) -> DeploymentError {
+    DeploymentError::new("DEPLOYMENT_BACKUP_SPACE_INSUFFICIENT").with_detail(report)
+}
+fn archived(operation: &Operation) -> bool {
+    operation.directory.join("snapshot/console.tar").is_file()
+}
+/// The Engine accepts the stop, both renames and the start of the update, and
+/// the new console then answers as ready.
+fn engine_completes_the_update(f: &Fixture) {
+    let (old, new) = ("a".repeat(64), "b".repeat(64));
+    let before = temporary_name(&f.operation, "before-front");
+    let mut down = f.source.clone();
+    down["State"]["Running"] = json!(false);
+    down["State"]["Status"] = json!("exited");
+    down["State"]["Pid"] = json!(0);
+    let mut set_aside = down.clone();
+    set_aside["Name"] = json!(format!("/{before}"));
+    let mut named = f.service.engine.container(&new).unwrap();
+    named["Name"] = json!("/fixture");
+    let mut up = named.clone();
+    up["State"]["Running"] = json!(true);
+    up["State"]["Status"] = json!("running");
+    up["State"]["Pid"] = json!(std::process::id());
+    let (old, new) = (old.as_str(), new.as_str());
+    let effect = |request: String, id, then| f.port.effect(request, vec![(id, then)]);
+    effect(format!("POST /containers/{old}/stop?t=30"), old, down);
+    effect(
+        format!("POST /containers/{old}/rename?name={before}"),
+        old,
+        set_aside,
+    );
+    effect(
+        format!("POST /containers/{new}/rename?name=fixture"),
+        new,
+        named,
+    );
+    effect(format!("POST /containers/{new}/start"), new, up);
+    f.port.set(
+        format!("/containers/{new}/top?ps_args=-eo%20pid,ppid,comm"),
+        json!({"Processes":[["1","0","reverie-front"],["2","1","node"]]}),
+    );
+    f.ready_source();
+    f.port.clear();
+}
+
+#[test]
+fn an_apply_that_ends_ready_removes_the_older_backups_and_reports_them() {
+    namespace(
+        "an_apply_that_ends_ready_removes_the_older_backups_and_reports_them",
+        || {
+            let h = history_of(Fixture::live_accounts());
+            engine_completes_the_update(&h.f);
+            let status =
+                h.f.service
+                    .apply_live_without_backup(&h.f.operation.plan.operation)
+                    .unwrap();
+            assert_eq!(status.stage, "HYBRID_READY");
+            let output = serde_json::to_value(&status).unwrap();
+            let report = &output["backup_retention"];
+            assert_eq!(
+                dispositions(report),
+                pairs(&[
+                    ("c", "active"),
+                    ("1", "kept-recent"),
+                    ("2", "prunable"),
+                    ("3", "prunable"),
+                    ("4", "not-closed"),
+                ])
+            );
+            assert_eq!(report["success"], true);
+            assert_eq!(report["keep"], RETAINED_OPERATIONS);
+            assert_eq!(report["removedBytes"], report["prunableBytes"]);
+            assert!(report["removedBytes"].as_u64().unwrap() >= 2 * 64 * 1024);
+            assert_eq!(report["operations"][2]["removed"], true);
+            assert!(report.get("removedBeforeBackupBytes").is_none());
+            // The update now serving and the one before it keep their backups.
+            assert!(archived(&h.f.operation) && archived(&h.operations[0]));
+            assert!(!h.operations[1].directory.join("snapshot").exists());
+            assert!(!h.operations[2].directory.join("snapshot").exists());
+            assert!(!h.copy.exists());
+            assert!(archived(&h.operations[3]));
+            h.f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn an_apply_that_did_not_end_ready_removes_nothing() {
+    namespace("an_apply_that_did_not_end_ready_removes_nothing", || {
+        let h = history();
+        let (service, operation) = (&h.f.service, &h.f.operation);
+        let refused = service
+            .pruning_when_ready(
+                operation,
+                Err(DeploymentError::new("DEPLOYMENT_SNAPSHOT_REFUSED")),
+            )
+            .err()
+            .unwrap();
+        assert_eq!(refused.code(), "DEPLOYMENT_SNAPSHOT_REFUSED");
+        let prepared = service
+            .pruning_when_ready(operation, operation.status())
+            .unwrap();
+        assert_eq!(prepared.stage, "PREPARED");
+        assert!(prepared.backup_retention.is_none());
+        assert!(h.operations.iter().all(archived));
+        assert!(h.copy.exists());
+        // A removal that cannot run is reported and leaves the update ready.
+        ready(operation);
+        fs::write(
+            service
+                .installation
+                .state
+                .join("console-deployment-active.json"),
+            b"not a claim",
+        )
+        .unwrap();
+        let status = service
+            .pruning_when_ready(operation, operation.status())
+            .unwrap();
+        assert_eq!(status.stage, "HYBRID_READY");
+        let report = status.backup_retention.unwrap();
+        assert_eq!(report["success"], false);
+        assert!(report["code"].is_string());
+        assert!(h.operations.iter().all(archived));
+        h.f.close();
+    });
+}
+
+#[test]
+fn space_that_is_short_is_first_recovered_from_superseded_backups() {
+    namespace(
+        "space_that_is_short_is_first_recovered_from_superseded_backups",
+        || {
+            let h = history();
+            let (service, operation) = (&h.f.service, &h.f.operation);
+            let report = json!({"sufficient":false});
+            let admitted = service
+                .admitted_after_pruning(operation, short(report.clone()), || {
+                    Ok(json!({"sufficient":true}))
+                })
+                .unwrap();
+            assert_eq!(admitted["sufficient"], true);
+            assert!(archived(operation) && archived(&h.operations[0]));
+            assert!(!h.operations[1].directory.join("snapshot").exists());
+            assert!(!h.operations[2].directory.join("snapshot").exists());
+            let removed = operation.pruned_before_backup().unwrap().unwrap();
+            assert!(removed >= 2 * 64 * 1024);
+            // Nothing is left to remove: the refusal stands and is not measured again.
+            let refused = service
+                .admitted_after_pruning(operation, short(report), || {
+                    panic!("measured again although nothing was removed")
+                })
+                .unwrap_err();
+            assert_eq!(refused.code(), "DEPLOYMENT_BACKUP_SPACE_INSUFFICIENT");
+            assert!(refused.detail().unwrap().get("prunedBytes").is_none());
+            // The update that then ends ready states what made room for it.
+            ready(operation);
+            let status = service
+                .pruning_when_ready(operation, operation.status())
+                .unwrap();
+            let report = status.backup_retention.unwrap();
+            assert_eq!(report["removedBeforeBackupBytes"], removed);
+            assert_eq!(report["removedBytes"], 0);
+            assert!(h.f.port.calls().is_empty());
+            h.f.close();
+        },
+    );
+}
+
+#[test]
+fn a_refusal_that_remains_after_the_removal_states_the_bytes_removed() {
+    namespace(
+        "a_refusal_that_remains_after_the_removal_states_the_bytes_removed",
+        || {
+            let h = history();
+            let (service, operation) = (&h.f.service, &h.f.operation);
+            let report = json!({"sufficient":false});
+            let refused = service
+                .admitted_after_pruning(operation, short(report.clone()), || {
+                    Err(short(report.clone()))
+                })
+                .unwrap_err();
+            assert_eq!(refused.code(), "DEPLOYMENT_BACKUP_SPACE_INSUFFICIENT");
+            let detail = refused.detail().unwrap();
+            assert_eq!(detail["sufficient"], false);
+            assert_eq!(
+                detail["prunedBytes"],
+                operation.pruned_before_backup().unwrap().unwrap()
+            );
+            assert!(!h.operations[1].directory.join("snapshot").exists());
+            h.f.close();
         },
     );
 }

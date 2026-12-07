@@ -70,6 +70,12 @@ impl OperationDeadline {
     fn restores_source(self) -> bool {
         matches!(self, Self::Ordinary)
     }
+    /// Removing superseded backups takes as long as they are large. The
+    /// bounded initial rollout has no allowance for it; the owner's next
+    /// update removes them.
+    fn prunes_backups(self) -> bool {
+        matches!(self, Self::Ordinary)
+    }
 }
 impl DeploymentService {
     /// Recover a stopped source after backup verification refused.
@@ -137,7 +143,7 @@ impl DeploymentService {
             operation.status()
         })();
         let result = self.restoring_source(&operation, &pins, stopped_before, result);
-        DeploymentError::finalized(result, pins.close())
+        self.pruning_when_ready(&operation, DeploymentError::finalized(result, pins.close()))
     }
 
     fn stop_for_retained_copy(
@@ -302,7 +308,7 @@ impl DeploymentService {
                 DeploymentError::snapshot("DEPLOYMENT_REHEARSAL_CLOSE_UNCONFIRMED", error)
             })
         });
-        DeploymentError::finalized(result, closed).map_err(|error| {
+        let applied = DeploymentError::finalized(result, closed).map_err(|error| {
             if !error.has_snapshot() {
                 return error;
             }
@@ -310,7 +316,12 @@ impl DeploymentService {
                 Ok(()) => operation.record_snapshot_refusal(error),
                 Err(close) => error.with_finalizer(close),
             }
-        })
+        });
+        if deadline.prunes_backups() {
+            self.pruning_when_ready(&operation, applied)
+        } else {
+            applied
+        }
     }
     fn apply_pinned(
         &self,
@@ -354,12 +365,7 @@ impl DeploymentService {
         pins.running_mounts(&source)?;
         self.refuse_shared_writers(&source)?;
         // Last refusals that leave the office running: destination and space.
-        preflight::backup_admitted(
-            &operation.directory,
-            &source_root,
-            rehearsal,
-            deadline.snapshot(),
-        )?;
+        self.admit_backup(operation, &source_root, rehearsal, deadline)?;
         self.check_candidate_data(operation)?;
         deadline.check()?;
         if let Some((root, _)) = rehearsal {
