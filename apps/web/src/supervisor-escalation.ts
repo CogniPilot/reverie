@@ -22,6 +22,7 @@
 import type { SupervisorActionResult, SupervisorAuditEntry, SupervisorReport } from './employee-supervisor.js';
 import type { PlanMoveActor } from './plan-fallback.js';
 import { limitPromptSurface, paneRefusesCommand } from './employee-model-policy.js';
+import { MOVE_IN_FLIGHT } from './plan-fallback-policy.js';
 import {
   agentDid,
   barredFixers,
@@ -37,9 +38,13 @@ import {
   escalationPermits,
   escalationRefusal,
   escalationTrigger,
+  moveQueuedNotice,
+  moveSlotFreeNotice,
   needsOwnerNotice,
   nextStreak,
   noEffectNotice,
+  notTheOwners,
+  officeSettles,
   redact,
   trackHealthy,
   ESCALATION_GRANT,
@@ -87,6 +92,14 @@ export interface EscalationInputResult {
   readonly detail?: string;
 }
 export type EscalationPlanRow = Omit<EscalationPlan, 'current'>;
+/** How a plan move the agent asked for was taken: begun (`moveId`), or `queued` behind another move of the office. */
+export interface EscalationPlanMoveResult {
+  readonly phase: string;
+  readonly moveId?: string;
+  readonly queued?: true;
+  /** For a queued move: what it waits for and what happens next, in words for the agent. */
+  readonly detail?: string;
+}
 
 export interface SupervisorEscalationPorts {
   now(): number;
@@ -225,9 +238,32 @@ export class SupervisorEscalations {
     this.#noteReports(employees, reports, now);
     for (const escalation of this.#open()) this.#follow(escalation, employees, reports, now);
     for (const escalation of this.#open()) if (escalation.briefedAt === undefined) this.#brief(escalation, reports);
+    for (const escalation of this.#open()) this.#releaseQueuedMove(escalation);
     this.#openNew(employees, reports, now);
     this.#prune(now);
     await this.#persist();
+  }
+
+  /**
+   * A plan move that waited behind another move of the office: once the office has no move in flight, the agent is
+   * told in its room, once, to ask for it again. The move itself stays the agent's own request, so that the move
+   * service captures the agent's laptop identity as for any move it asks for.
+   */
+  #releaseQueuedMove(escalation: SupervisorEscalation): void {
+    const queued = escalation.planMove;
+    if (queued?.queuedBehind === undefined || this.ports.moveInFlight() !== undefined) return;
+    const { planMove: _queued, ...without } = escalation;
+    this.#replace(this.#step(without, { kind: 'plan-move', outcome: 'slot-free', detail: queued.accountId }));
+    if (!escalation.roomId) return;
+    try {
+      this.ports.notice(
+        escalation.roomId,
+        escalation.fixer.sessionId,
+        moveSlotFreeNotice(escalation, queued.accountId)
+      );
+    } catch (error) {
+      this.ports.log(`[escalation] ${escalation.employeeName}: the agent could not be told: ${describe(error)}`);
+    }
   }
 
   async #readPlans(): Promise<void> {
@@ -823,22 +859,57 @@ export class SupervisorEscalations {
         409,
         'The plan move you started is still in flight; report back once it has ended'
       );
+    if (caller.kind === 'agent' && outcome === 'needs-owner') this.#refuseWhatTheOfficeSettles(escalation);
     this.#close(escalation, outcome, reason, caller.kind === 'owner' ? 'owner' : escalation.fixer.name);
     await this.#persist();
     return view(this.#find(id)!);
   }
 
   /**
+   * The agent may not hand the owner what the office settles by itself (`officeSettles`): an open plan move of the
+   * employee, or a plan move of the agent's own that waits behind another one. Judged by the employee's report now,
+   * and by the problem the escalation was opened for while no report is read. The refusal is recorded; the
+   * escalation stays open, no cooldown starts and the owner is told nothing.
+   */
+  #refuseWhatTheOfficeSettles(escalation: SupervisorEscalation): void {
+    const report = this.ports.reports(escalation.owner).find((row) => row.employeeId === escalation.employeeId);
+    const settles = officeSettles(escalation, report ?? escalation);
+    if (!settles) return;
+    this.#acted(escalation.id, 'needs-owner', { outcome: 'refused', detail: 'the office settles this itself' });
+    throw new EscalationError('ESCALATION_OFFICE_SETTLES', 409, notTheOwners(settles));
+  }
+
+  /**
+   * The plan fallback makes one move at a time, and another one is in flight: the agent's move waits behind it
+   * instead of being refused. The wait is recorded on the escalation, across an office restart too, and ends when
+   * the office has no move in flight (`#releaseQueuedMove`).
+   */
+  #queueMove(id: string, accountId: string, behind: string): EscalationPlanMoveResult {
+    const escalation = this.#find(id)!;
+    this.#replace({ ...escalation, planMove: { at: this.ports.now(), accountId, queuedBehind: behind } });
+    this.#acted(id, 'plan-move', {
+      outcome: 'queued',
+      detail: `${accountId}: behind ${behind || 'a move that is being requested'}`,
+    });
+    return {
+      phase: 'queued',
+      queued: true,
+      detail: moveQueuedNotice(escalation, escalation.planChoice?.label ?? accountId),
+    };
+  }
+
+  /**
    * Move the employee to the plan recorded as the escalation's choice, through the plan fallback's one entry for a
    * plan move. `actor` builds the move's executor from the agent's own request, so the move service captures the
-   * agent's laptop identity, and the grant is asked again at every later check of the move.
+   * agent's laptop identity, and the grant is asked again at every later check of the move. While another move the
+   * office requested is in flight, this one is queued behind it (`#queueMove`).
    */
   async movePlan(
     id: string,
     caller: EscalationCaller,
     input: { readonly accountId: string; readonly reason: string },
     actor: (name: string, current: () => boolean) => PlanMoveActor
-  ): Promise<{ readonly moveId: string; readonly phase: string }> {
+  ): Promise<EscalationPlanMoveResult> {
     if (caller.kind !== 'agent') throw new EscalationError('ESCALATION_AGENT_ONLY', 403, 'Only the agent asked moves');
     const escalation = this.#authorize(id, caller);
     this.#refuseWhileHealthy(escalation);
@@ -851,6 +922,15 @@ export class SupervisorEscalations {
     const binding = caller.binding,
       toAccount = input.accountId;
     const current = () => this.permits(binding, escalation.employeeId, 'movePlan', { toAccount });
+    // The move this escalation itself started is not one to wait behind, and its record is what keeps its grant.
+    if (this.#moving(escalation))
+      throw new EscalationError(
+        'ESCALATION_MOVE_IN_FLIGHT',
+        409,
+        'The plan move you started is still in flight; it is not asked for again'
+      );
+    const behind = this.ports.moveInFlight();
+    if (behind !== undefined) return this.#queueMove(id, toAccount, behind);
     this.#replace({ ...escalation, planMove: { at: this.ports.now(), accountId: toAccount } });
     this.#requesting.add(id);
     try {
@@ -865,6 +945,8 @@ export class SupervisorEscalations {
       this.#acted(id, 'plan-move', { outcome: 'done', detail: `${toAccount}: move ${record.id} ${record.phase}` });
       return { moveId: record.id, phase: record.phase };
     } catch (error) {
+      // Another request took the office's one move between the look above and this one.
+      if (describe(error) === MOVE_IN_FLIGHT) return this.#queueMove(id, toAccount, this.ports.moveInFlight() ?? '');
       const { planMove: _move, ...without } = this.#find(id)!;
       this.#replace(without);
       this.#acted(id, 'plan-move', { outcome: 'refused', detail: describe(error) });

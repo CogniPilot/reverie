@@ -162,7 +162,16 @@ export interface SupervisorEscalation {
   readonly healthySince?: number;
   readonly planChoice?: PlanChoice;
   /** The plan move the agent asked for through the escalation (the plan fallback's move id, once it was given). */
-  readonly planMove?: { readonly at: number; readonly accountId: string; readonly moveId?: string };
+  readonly planMove?: {
+    readonly at: number;
+    readonly accountId: string;
+    readonly moveId?: string;
+    /**
+     * The move waits: another move the office requested was in flight when the agent asked (its id, where known).
+     * The agent is told in its room once that move has ended, and asks again (`SupervisorEscalations`).
+     */
+    readonly queuedBehind?: string;
+  };
   /** The supervisor's own steps for this problem before the escalation opened, for the brief. */
   readonly before: readonly EscalationStep[];
   /** What happened on the escalation: the grant used, the agent's actions, its choice, the close. */
@@ -548,6 +557,90 @@ export function needsOwnerNotice(escalation: SupervisorEscalation, reason: strin
   );
 }
 
+// ─── What is never the owner's ────────────────────────────────────────────────
+
+/**
+ * The code the laptop set-up route answers for a laptop record that a plan move made, and the limits check while
+ * that move is open. Its name is older than the rule that no move is kept for the owner.
+ */
+const LAPTOP_LEFT_TO_MOVE = 'DOCKER_PLAN_REPLACEMENT_PRIVATE_OWNER_REQUIRED';
+
+/** What an agent asked about a plan move, held or in flight, is told about it. */
+const MOVE_HINT =
+  "A plan move is the office's own to finish. A held move is continued between the turns of the agent in its new " +
+  'laptop and, when it cannot be finished, closed by the office itself; the laptop repairs apply again after that. ' +
+  'No move is ever kept for the owner, and none needs his review. A laptop that a plan move made belongs to the ' +
+  `move while it is open: the laptop set-up route and the limits check answer ${LAPTOP_LEFT_TO_MOVE} for it, which ` +
+  'says only that, never that the owner is needed.';
+
+/**
+ * A plan move, in flight or held, is what the employee's report shows. The supervisor's own `move-in-progress`
+ * carries no code; the plan fallback's report of an employee left on a plan at its limit borrows the condition with
+ * a code of its own, and may be one where only the owner can add room, so it is not counted here.
+ */
+function moveOpen(report: Pick<SupervisorReport, 'condition' | 'code'> | undefined): boolean {
+  if (!report) return false;
+  return report.condition.startsWith('move-held') || (report.condition === 'move-in-progress' && !report.code);
+}
+
+/**
+ * What the office settles by itself for this escalation, as a sentence, or undefined when nothing here is known to
+ * be its own. While it is, the agent's report that only the owner can settle the problem is refused: the owner is
+ * never asked for something the office does (Stan and Burt, 2026-12-06).
+ *
+ * - A plan move the agent asked for that waits behind another move the office has in flight: that move ends by
+ *   itself, and the agent is told when it has.
+ * - An open plan move of the employee, in flight or held: the supervisor continues it and closes it itself.
+ */
+export function officeSettles(
+  escalation: Pick<SupervisorEscalation, 'employeeName' | 'planMove'>,
+  report: Pick<SupervisorReport, 'condition' | 'code'> | undefined
+): string | undefined {
+  if (escalation.planMove?.queuedBehind !== undefined)
+    return (
+      'The plan move you asked for waits behind another plan move the office has in flight. That move ends by ' +
+      'itself: the office continues it, and closes it when it cannot be finished. You are told in this room when ' +
+      `it has ended, and ${escalation.employeeName}'s move is asked for again then.`
+    );
+  if (moveOpen(report))
+    return (
+      `${escalation.employeeName} has a plan move open, and a plan move is the office's own to finish: it continues ` +
+      'a held move between the turns of the agent in its new laptop, and closes it by itself when it cannot be finished.'
+    );
+  return undefined;
+}
+
+/** The refusal of `needs-owner` for something the office settles by itself (`officeSettles`). */
+export function notTheOwners(settles: string): string {
+  return (
+    `${settles} Nothing here is the owner's, so he is not asked. Report "fixed" once the employee works again, or ` +
+    'leave the escalation open: it closes by itself, and the office keeps up its own steps meanwhile.'
+  );
+}
+
+/** What the agent is told when its plan move was queued behind another move of the office. */
+export function moveQueuedNotice(escalation: Pick<SupervisorEscalation, 'employeeName'>, label: string): string {
+  return (
+    'Another plan move the office requested is in flight, and the office makes one such move at a time, so ' +
+    `${escalation.employeeName}'s move to ${clean(label, 100)} waits behind it. That move ends by itself: the office ` +
+    'continues it, and closes it when it cannot be finished. You are told in this room when it has ended. Nothing ' +
+    "here is the owner's: do not report needs-owner for it."
+  );
+}
+
+/** What the agent is told once the move its own waited behind has ended. */
+export function moveSlotFreeNotice(
+  escalation: Pick<SupervisorEscalation, 'id' | 'employeeName'>,
+  accountId: string
+): string {
+  return (
+    `The plan move that ${escalation.employeeName}'s move waited behind has ended. Ask for it again now: POST ` +
+    `/api/company/escalations/${escalation.id}/plan-move {accountId: "${accountId}", reason} (reverie agent ` +
+    `escalation plan-move ${escalation.id} ${accountId} --reason "…"). If ${escalation.employeeName} works again by ` +
+    'then, the office moved them itself: report "fixed".'
+  );
+}
+
 // ─── An escalation that changed nothing ───────────────────────────────────────
 
 /** The agents not to ask about this employee now, about this problem or any: each was asked, and nothing changed. */
@@ -637,6 +730,7 @@ function briefSituation(input: EscalationBriefInput): string[] {
   if (report?.needsHuman) lines.push(`The office says a person is needed for: ${redact(report.needsHuman, 600)}`);
   if (report?.next) lines.push(`Its next step: ${report.next.action}, no earlier than ${when(report.next.at)}.`);
   if (e.condition === 'stuck-first-run-screen' || e.condition === 'needs-sign-in') lines.push(PARKED_HINT);
+  if (moveOpen(report ?? e)) lines.push(MOVE_HINT);
   if (input.harness) lines.push(`${e.employeeName}'s harness: ${input.harness}.`);
   return lines;
 }
@@ -687,10 +781,10 @@ function briefRules(e: SupervisorEscalation): string[] {
     `- Model: PUT /api/company/employees/${id}/model {model} (reverie agent model ${id} <model>). The office types /model only at an idle, empty composer.`,
     `- Input: POST /api/company/escalations/${e.id}/input {key: "compact" | "escape"} (reverie agent escalation input ${e.id} compact). Escape closes a menu or a limit prompt; it is refused while a turn runs.`,
     `- Rebuild the laptop: POST /api/company/escalations/${e.id}/rebuild (reverie agent escalation rebuild ${e.id}). The office does it between turns only, under its own limits (two a day, one an hour across the office); the home directory and the conversation are kept.`,
-    `- Plan: decide which plan is best for the owner. Read the plans above; if you do not know which is best, or what a plan costs or offers now, look the latest plans up on the providers' own pricing pages with your own web tools. Record your choice first: POST /api/company/escalations/${e.id}/plan-choice {accountId, reason, better?: {label, url, reason}} (reverie agent escalation plan-choice ${e.id} <account-id> --reason "…"). Only a signed-in subscription plan can be chosen: never one billed per use or with extra usage seen. If the best plan is one the office does not have, name it as "better" with a link to the provider's own page (${pricingDomains().join(', ')} only): the owner is told once, as a message from you, and you choose the best signed-in plan meanwhile. Then move the employee: POST /api/company/escalations/${e.id}/plan-move {accountId, reason} (reverie agent escalation plan-move ${e.id} <account-id> --reason "…"), only to the plan you recorded. The office moves them through its plan fallback, between turns, one move at a time, to a plan with room (below 80% of the five-hour window and 90% of the week).`,
+    `- Plan: decide which plan is best for the owner. Read the plans above; if you do not know which is best, or what a plan costs or offers now, look the latest plans up on the providers' own pricing pages with your own web tools. Record your choice first: POST /api/company/escalations/${e.id}/plan-choice {accountId, reason, better?: {label, url, reason}} (reverie agent escalation plan-choice ${e.id} <account-id> --reason "…"). Only a signed-in subscription plan can be chosen: never one billed per use or with extra usage seen. If the best plan is one the office does not have, name it as "better" with a link to the provider's own page (${pricingDomains().join(', ')} only): the owner is told once, as a message from you, and you choose the best signed-in plan meanwhile. Then move the employee: POST /api/company/escalations/${e.id}/plan-move {accountId, reason} (reverie agent escalation plan-move ${e.id} <account-id> --reason "…"), only to the plan you recorded. The office moves them through its plan fallback, between turns, one move at a time, to a plan with room (below 80% of the five-hour window and 90% of the week). While another move of the office is in flight yours is queued (the answer says "queued"): that move ends by itself, you are told here when it has, and you ask again then.`,
     `- Each step names its route. If your reverie client has no command for one, call the route itself with your laptop's own credential: reverie agent api <METHOD> <route> [--data '<json>'], for example reverie agent api POST /api/company/escalations/${e.id}/rebuild.`,
     "- Never: another employee, credentials, settings, resource limits, attendance, deleting a home, plan or history, /clear, signing a plan in, subscribing, buying or enabling usage credits. Those are refused or are the owner's.",
-    `Report back when done: POST /api/company/escalations/${e.id}/close {outcome: "fixed" | "needs-owner", reason} (reverie agent escalation close ${e.id} --outcome fixed --reason "…"). "needs-owner" with a one-line reason tells the owner once; the office then does not ask again about this for a day.`,
+    `Report back when done: POST /api/company/escalations/${e.id}/close {outcome: "fixed" | "needs-owner", reason} (reverie agent escalation close ${e.id} --outcome fixed --reason "…"). "needs-owner" with a one-line reason tells the owner once; the office then does not ask again about this for a day. It is only for what the office cannot do at all (a sign-in, a purchase, a decision that is his) and is refused for what the office settles itself: a plan move that is in flight, held or queued is never the owner's.`,
   ];
 }
 

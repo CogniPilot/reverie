@@ -44,6 +44,7 @@ import {
   refusalHolds,
   targetRefusal,
   MOVE_FAILED_RECENTLY,
+  MOVE_IN_FLIGHT,
   type FallbackPlan,
   type FallbackTargetChoice,
   type FallbackTurnGate,
@@ -212,6 +213,16 @@ export interface PlanFallbackReport {
   readonly since: number;
   /** What only the owner can do, while it is needed: sign which plan in. Information; the office keeps trying. */
   readonly needsOwner?: string;
+}
+
+/**
+ * What the plan fallback is doing by itself for one employee, as a sentence, while it needs nothing of the owner: a
+ * move that waits for its turn or is running. Undefined once the employee was moved (they work on the other plan,
+ * so whatever holds them now is something else) and while only the owner can add room or sign the plan in.
+ */
+export function fallbackHandles(report: PlanFallbackReport | undefined): string | undefined {
+  if (!report || report.needsOwner || report.state === 'moved') return undefined;
+  return report.sentence;
 }
 
 /** One plan for the owner's read and for an appointed caller choosing a target. */
@@ -400,8 +411,7 @@ export class PlanFallback {
     const now = this.ports.now(),
       kind = input.kind ?? 'choice';
     if (!this.ports.ready()) throw new PlanMoveError('The office is not ready to move anybody', 503);
-    if (this.#state.inFlight || this.#requesting)
-      throw new PlanMoveError('Another plan move the office requested is still in flight', 409);
+    if (this.#state.inFlight || this.#requesting) throw new PlanMoveError(MOVE_IN_FLIGHT, 409);
     const employee = this.#employee(input.employeeId);
     // The office's own requests stand on the owner's standing grant; an appointed caller brings its own.
     if (actor === this.ports.supervisor && !this.ports.granted(employee.owner, grantOf(kind)))

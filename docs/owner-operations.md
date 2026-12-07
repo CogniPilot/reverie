@@ -693,6 +693,22 @@ employee, whether the escalation's grant admitted it or a permission the owner
 gave the agent itself), in its last step and its audit entry. The
 owner, signed in, may read an escalation and close it too.
 
+What the office settles itself is never handed to the owner. An agent's
+`needs-owner` is refused with `ESCALATION_OFFICE_SETTLES` while the employee
+has a plan move open, in flight or held (the supervisor continues a held move
+and closes it by itself; no move is kept for the owner), and while a plan move
+the agent asked for waits behind another one. The refusal is recorded on the
+escalation, which stays open; no message goes to the owner and no day of
+silence starts. The brief of such an escalation says the same, and that
+`DOCKER_PLAN_REPLACEMENT_PRIVATE_OWNER_REQUIRED` from a laptop route or the
+limits check means only that the laptop belongs to its plan move.
+
+The plan fallback makes one move at a time. A `plan-move` asked for while
+another move of the office is in flight is not refused: it is queued
+(`"queued": true`, `phase` `queued`), recorded on the escalation, and the
+agent is told in its room, once, when the office has no move in flight any
+more; it then asks again, so the move is still the agent's own request.
+
 An open escalation and its grant survive an office restart
 (`supervisor-escalations.json` in the data directory). The grant is not
 renewed by the restart: it still names the one binding it was given to. A
