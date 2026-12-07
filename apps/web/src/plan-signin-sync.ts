@@ -28,7 +28,7 @@ import { createHash } from 'node:crypto';
 /**
  * - `absent`: there is no sign-in file.
  * - `invalid`: the file is not the provider's JSON object.
- * - `signed-out`: the file holds no Claude subscription sign-in at all.
+ * - `signed-out`: the file holds no Claude or Codex subscription sign-in at all.
  * - `blank`: the sign-in is there with its tokens emptied, which is what a client writes after a refused renewal.
  * - `usable`: both tokens are present.
  */
@@ -53,7 +53,27 @@ function time(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : undefined;
 }
 
-/** Reduce a sign-in file's text to its view. Total: any input has exactly one state. */
+/** When a Codex access token ends (ms): the `exp` claim of its JWT payload. The token is not verified; its claim
+ * only orders copies of one sign-in. */
+export function codexTokenExpiry(token: unknown): number | undefined {
+  if (typeof token !== 'string') return undefined;
+  const part = token.split('.')[1];
+  if (!part || !/^[A-Za-z0-9_-]+$/.test(part)) return undefined;
+  try {
+    const exp = (JSON.parse(Buffer.from(part, 'base64url').toString('utf8')) as { exp?: unknown }).exp;
+    return typeof exp === 'number' && Number.isSafeInteger(exp) && exp > 0 ? exp * 1000 : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Reduce a sign-in file's text to its view. Total: any input has exactly one state.
+ *
+ * Two shapes are read: Claude's `.credentials.json` (`claudeAiOauth`) and Codex's `auth.json` (`tokens`). A
+ * Codex client does not empty a refused copy; it keeps it and stops at start-up. A Codex copy records no refresh
+ * deadline, so copies of one Codex plan converge on the newest access token.
+ */
 export function signInView(text: string | undefined): SignInView {
   if (text === undefined) return { state: 'absent' };
   const digest = createHash('sha256').update(text).digest('hex');
@@ -64,6 +84,14 @@ export function signInView(text: string | undefined): SignInView {
     return { state: 'invalid', digest };
   }
   if (!value || typeof value !== 'object' || Array.isArray(value)) return { state: 'invalid', digest };
+  const codex = (value as { tokens?: unknown }).tokens;
+  if (codex && typeof codex === 'object' && !Array.isArray(codex)) {
+    const { access_token: access, refresh_token: refresh } = codex as Record<string, unknown>;
+    const expires = codexTokenExpiry(access);
+    return typeof access === 'string' && access !== '' && typeof refresh === 'string' && refresh !== '' && expires
+      ? { state: 'usable', digest, expiresAt: expires }
+      : { state: 'blank', digest };
+  }
   const login = (value as { claudeAiOauth?: unknown }).claudeAiOauth;
   if (!login || typeof login !== 'object' || Array.isArray(login)) return { state: 'signed-out', digest };
   const { accessToken, refreshToken, expiresAt, refreshTokenExpiresAt } = login as Record<string, unknown>;

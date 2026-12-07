@@ -134,7 +134,7 @@ import { SupervisorEscalations } from '../supervisor-escalation.js';
 import { officeEscalationPorts } from '../supervisor-escalation-office.js';
 import { SupervisorEscalationStore } from '../supervisor-escalation-store.js';
 import { registerSupervisorEscalationRoutes } from './routes/supervisor-escalation-routes.js';
-import { OfficeSignInCopy } from '../plan-signin-office-copy.js';
+import { OfficeSignInCopy, type SignInProvider } from '../plan-signin-office-copy.js';
 import {
   PlanSignInReconciler,
   describePlanSignInNotice,
@@ -2799,17 +2799,21 @@ export class WebServer extends EventEmitter {
     dockerRuntime?.bindPlanMoves(planMoves);
     dockerRuntime?.bindSeatAccounts(this.planService);
     if (dockerRuntime) {
-      // One Claude plan sign-in is held by the office and by every laptop that was given a copy of it, and each
+      // One Claude or Codex plan sign-in is held by the office and by every laptop that was given a copy of it, and each
       // copy is renewed by a different client. This keeps them the same sign-in (plan-signin-sync.ts says how).
       // An employee whose plan is being moved is left to the move, a held move included. The laptop holder is the
       // employee's recorded laptop, filed under the plan they are on; a move's candidate keeps the sign-in of the
       // plan it moves TO in a folder of its own, and the move verifies exactly the account material it reserved. A
       // copy placed there from here would be another plan's, or one the move's own check refuses.
-      const officeSignIn = (accountId: string) =>
+      // A Codex client keeps its copy too: it rotates the refresh token at each renewal exactly as Claude does, so a
+      // laptop's days-old copy is revoked by the time its agent starts and it stops at "refresh token was revoked".
+      const synced = (provider: string | undefined): provider is SignInProvider =>
+        provider === 'anthropic' || provider === 'openai';
+      const officeSignIn = (accountId: string, provider: SignInProvider) =>
         new OfficeSignInCopy(async () => {
           const account = await this.planService.account(accountId);
-          return account?.provider === 'anthropic' ? account.realDir : undefined;
-        });
+          return account?.provider === provider ? account.realDir : undefined;
+        }, provider);
       const movingPlan = async (owner: string | undefined) =>
         new Set(
           (await planMoves.list(owner))
@@ -2821,21 +2825,31 @@ export class WebServer extends EventEmitter {
         ready: () => this.companyWakeReady && dockerRuntime.current(),
         plans: async () => {
           const laptops = new Map<string, SignInHolderPort[]>();
+          const providers = new Map<string, SignInProvider>();
           const moving = new Map<string | undefined, Set<string>>();
           for (const employee of this.companyService.registeredEmployees()) {
             const profile = employee.runtimeRecipe?.subscriptionProfile;
-            if (!profile || profile.provider !== 'anthropic' || employee.bindingMigration) continue;
+            if (!profile || !synced(profile.provider) || employee.bindingMigration) continue;
             if (!moving.has(employee.owner)) moving.set(employee.owner, await movingPlan(employee.owner));
             if (moving.get(employee.owner)!.has(employee.id)) continue;
-            const holder = dockerRuntime.signInHolder(employee.id, employee.name, profile.id);
-            if (holder) laptops.set(profile.id, [...(laptops.get(profile.id) ?? []), holder]);
+            const holder = dockerRuntime.signInHolder(employee.id, employee.name, profile.id, false, profile.provider);
+            if (!holder) continue;
+            laptops.set(profile.id, [...(laptops.get(profile.id) ?? []), holder]);
+            providers.set(profile.id, profile.provider);
           }
           return [...laptops].map(([accountId, holders]) => ({
             accountId,
-            holders: [officeSignIn(accountId), ...holders],
+            holders: [officeSignIn(accountId, providers.get(accountId)!), ...holders],
           }));
         },
-        office: officeSignIn,
+        // Only a launch asks for the office's copy alone, and only for a plan an employee is on.
+        office: (accountId) => {
+          const provider = this.companyService
+            .registeredEmployees()
+            .map((employee) => employee.runtimeRecipe?.subscriptionProfile)
+            .find((profile) => profile?.id === accountId)?.provider;
+          return officeSignIn(accountId, synced(provider) ? provider : 'anthropic');
+        },
         log: (line) => console.log(line),
         // A plan that is signed in nowhere is told once in each owner's office room, with who runs on it, before
         // those employees stop at a sign-in screen. Only the account holder can sign a plan in.
@@ -2863,9 +2877,9 @@ export class WebServer extends EventEmitter {
       dockerRuntime.bindLaunchSignIn(async (employeeId) => {
         const employee = this.companyService.registeredEmployees().find((value) => value.id === employeeId);
         const profile = employee?.runtimeRecipe?.subscriptionProfile;
-        if (!employee || !profile || profile.provider !== 'anthropic' || employee.bindingMigration) return;
+        if (!employee || !profile || !synced(profile.provider) || employee.bindingMigration) return;
         if ((await movingPlan(employee.owner)).has(employee.id)) return;
-        const holder = dockerRuntime.signInHolder(employee.id, employee.name, profile.id, true);
+        const holder = dockerRuntime.signInHolder(employee.id, employee.name, profile.id, true, profile.provider);
         if (!holder) return;
         const report = await planSignIn.prepare(profile.id, holder);
         // One line for each start, so that a start whose copy was not looked at can be told from one that was.

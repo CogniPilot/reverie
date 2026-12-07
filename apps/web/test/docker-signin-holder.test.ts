@@ -52,11 +52,15 @@ function program(root: string): string {
 function run(
   root: string,
   args: string[],
-  options: { input?: string; configDir?: string } = {}
+  options: { input?: string; configDir?: string; provider?: 'anthropic' | 'openai' } = {}
 ): { status: number; output: string } {
-  const env = { PATH: process.env.PATH, ...(options.configDir ? { CLAUDE_CONFIG_DIR: options.configDir } : {}) };
+  const provider = options.provider ?? 'anthropic';
+  const key = provider === 'openai' ? 'CODEX_HOME' : 'CLAUDE_CONFIG_DIR';
+  const env = { PATH: process.env.PATH, ...(options.configDir ? { [key]: options.configDir } : {}) };
+  // The provider is the program's second argument; the cases below name the rest.
+  const argv = [args[0]!, provider, ...args.slice(1)];
   try {
-    const output = execFileSync(process.execPath, ['--input-type=commonjs', '-e', program(root), '--', ...args], {
+    const output = execFileSync(process.execPath, ['--input-type=commonjs', '-e', program(root), '--', ...argv], {
       encoding: 'utf8',
       input: options.input ?? '',
       env,
@@ -255,11 +259,11 @@ describe('the office side of a laptop holder', () => {
   it('builds one fixed exec per request and refuses any other', () => {
     const observe = dockerSignInHolderArguments(container, 'observe', profile);
     expect(observe.slice(0, 5)).toEqual(['exec', '--workdir', '/', container, '/opt/reverie-worker-client/bin/node']);
-    expect(observe.slice(-3)).toEqual(['--', 'observe', profile]);
+    expect(observe.slice(-4)).toEqual(['--', 'observe', 'anthropic', profile]);
     expect(observe).toContain(DOCKER_SIGNIN_HOLDER_PROGRAM);
     const write = dockerSignInHolderArguments(container, 'write', profile, 'absent');
     expect(write.slice(0, 2)).toEqual(['exec', '--interactive']);
-    expect(write.slice(-4)).toEqual(['--', 'write', profile, 'absent']);
+    expect(write.slice(-5)).toEqual(['--', 'write', 'anthropic', profile, 'absent']);
     for (const bad of [
       () => dockerSignInHolderArguments('short', 'observe', profile),
       () => dockerSignInHolderArguments(container, 'observe', '../x'),
@@ -303,7 +307,8 @@ describe('the office side of a laptop holder', () => {
       run: async (args: readonly string[], input?: string) => {
         calls.push([...args]);
         const at = args.indexOf('--');
-        const result = run(root, args.slice(at + 1) as string[], { input });
+        const [mode, provider, ...rest] = args.slice(at + 1) as string[];
+        const result = run(root, [mode!, ...rest], { input, provider: provider as 'anthropic' | 'openai' });
         if (result.status === 0) return result.output;
         throw Object.assign(Error('Command failed: SYNTHETIC_ACCESS_should_never_be_read'), {
           code: result.status,
@@ -333,5 +338,86 @@ describe('the office side of a laptop holder', () => {
     expect(await holder.observe()).toBeUndefined();
     expect(await holder.write(file(NOW + 9 * HOUR, 4), signInView(next))).toBe('refused');
     expect(calls).toHaveLength(count);
+  });
+});
+
+/** A Codex auth.json whose access token is a JWT ending at `expiresAt`; `serial` makes distinct bytes. */
+function codexFile(expiresAt: number, serial = 0, tokens = true): string {
+  const jwt = (claims: object) =>
+    ['e30', Buffer.from(JSON.stringify(claims)).toString('base64url'), 'sig' + serial].join('.');
+  return JSON.stringify({
+    auth_mode: 'chatgpt',
+    OPENAI_API_KEY: null,
+    tokens: {
+      id_token: jwt({ sub: 'x' }),
+      access_token: tokens ? jwt({ exp: Math.floor(expiresAt / 1000) }) : '',
+      refresh_token: tokens ? 'SYNTHETIC_REFRESH_' + serial : '',
+      account_id: 'acct',
+    },
+    last_refresh: new Date(expiresAt - 240 * HOUR).toISOString(),
+  });
+}
+function codexGeneration(root: string, text?: string): string {
+  const dir = join(root, '.reverie', 'plan-moves', move, 'generation-' + projection, 'codex');
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  if (text !== undefined) fs.writeFileSync(join(dir, 'auth.json'), text, { mode: 0o600 });
+  return dir;
+}
+
+describe('a Codex plan sign-in on a laptop', () => {
+  it('reads the generation folder CODEX_HOME names exactly as the office reads auth.json', () => {
+    const root = home();
+    const text = codexFile(NOW + 240 * HOUR, 1);
+    const dir = codexGeneration(root, text);
+    const seen = receipt(run(root, ['observe', profile], { configDir: dir, provider: 'openai' }));
+    expect(seen).toMatchObject({ holder: 'generation', state: 'usable', digest: digest(text) });
+    expect(seen.expiresAt).toBe(signInView(text).expiresAt);
+    expect(signInView(text)).toMatchObject({
+      state: 'usable',
+      expiresAt: Math.floor((NOW + 240 * HOUR) / 1000) * 1000,
+    });
+    expect(JSON.stringify(seen)).not.toContain('SYNTHETIC_REFRESH');
+  });
+
+  it('replaces a revoked older copy with the office copy and keeps the old file once', () => {
+    const root = home();
+    const old = codexFile(NOW, 1);
+    const dir = codexGeneration(root, old);
+    const next = codexFile(NOW + 120 * HOUR, 2);
+    const written = receipt(
+      run(root, ['write', profile, digest(old)], { configDir: dir, provider: 'openai', input: next })
+    );
+    expect(written).toMatchObject({ credential: 'replaced', state: 'usable', digest: digest(next) });
+    expect(fs.readFileSync(join(dir, 'auth.json'), 'utf8')).toBe(next);
+    expect(fs.readFileSync(join(dir, 'auth.json.reverie-previous'), 'utf8')).toBe(old);
+    expect(fs.statSync(join(dir, 'auth.json')).mode & 0o777).toBe(0o600);
+  });
+
+  it('never takes a Claude folder for a Codex plan, nor a Codex file without tokens as usable', () => {
+    const root = home();
+    const { configDir } = generation(root, file(NOW + HOUR));
+    expect(run(root, ['observe', profile], { configDir, provider: 'openai' })).toEqual({
+      status: 3,
+      output: 'REFUSED location\n',
+    });
+    const dir = codexGeneration(root, codexFile(NOW, 1, false));
+    expect(receipt(run(root, ['observe', profile], { configDir: dir, provider: 'openai' })).state).toBe('blank');
+    expect(
+      run(root, ['write', profile, digest(codexFile(NOW, 1, false))], {
+        configDir: dir,
+        provider: 'openai',
+        input: codexFile(NOW, 3, false),
+      })
+    ).toEqual({ status: 3, output: 'REFUSED input\n' });
+  });
+
+  it('builds the exec with the provider and refuses an unknown one', () => {
+    expect(dockerSignInHolderArguments(container, 'observe', profile, undefined, 'openai').slice(-4)).toEqual([
+      '--',
+      'observe',
+      'openai',
+      profile,
+    ]);
+    expect(() => dockerSignInHolderArguments(container, 'observe', profile, undefined, 'google' as 'openai')).toThrow();
   });
 });
