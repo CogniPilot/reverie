@@ -18,6 +18,12 @@ export interface CompanyWakeDeps {
   wake(entry: RebootRestoreEntry, allowed: () => boolean): Promise<boolean>;
   /** Exclusive explicit backend. Its refusal never invokes local/native restore. */
   dockerWake?(employee: CompanyEmployee, allowed: () => boolean): Promise<DockerWakeOutcome>;
+  /**
+   * The office's own terminal of this session was read just now and its pane has ended (`Session.terminalPaneEnded`).
+   * A laptop's terminal ends with the agent inside it while the office still holds it as attached, so a wake that
+   * "attached" to it reached no agent: it is reported as skipped (`terminal-ended`), never as awakened.
+   */
+  terminalEnded?(sessionId: string): Promise<boolean>;
   now?(): number;
   kickoff?(employee: CompanyEmployee, allowed: () => boolean): Promise<void>;
   /** How long one pass may run before later passes stop waiting for it (WAKE_PASS_DEADLINE_MS by default). */
@@ -127,6 +133,15 @@ export class CompanyWake {
     return this.fly((current, progress) =>
       this.run(employeeId, options.explicitStart === true, () => current() && asked(), progress)
     );
+  }
+
+  /** Did the terminal a wake attached to turn out to have ended? A read that fails says nothing, which is no. */
+  private async endedTerminal(sessionId: string): Promise<boolean> {
+    try {
+      return (await this.deps.terminalEnded?.(sessionId)) === true;
+    } catch {
+      return false;
+    }
   }
 
   private async run(
@@ -261,6 +276,10 @@ export class CompanyWake {
           : await this.deps.wake(entry!,allowed);
         if (!allowed()) {
           skip('start-unconfirmed');
+          continue;
+        }
+        if ((woke === true || woke === 'attached') && (await this.endedTerminal(employee.sessionId))) {
+          skip('terminal-ended');
           continue;
         }
         if (woke === true || woke === 'attached') {

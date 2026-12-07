@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from 'vitest';
 import { CompanyWake, companyWakeOrder } from '../src/company-wake.js';
 import { CompanyStateSchema, EmployeeSchema, CompanySettingsSchema } from '../src/company-types.js';
+import { Session } from '../src/session.js';
+import type { PaneLiveness } from '../src/signal-target.js';
 import type { SessionState } from '../src/types.js';
 
 function fixture() {
@@ -355,6 +357,57 @@ describe('exclusive Docker-bound wake',()=>{
   const f=fixture(),dockerWake=vi.fn(async()=>'attached' as const);f.deps.claim.mockImplementationOnce(async()=>{f.root.onVacation=true;return true;});
   await new CompanyWake({...f.deps,dockerWake}).wakeOne(f.root.id);expect(dockerWake).not.toHaveBeenCalled();expect(f.deps.wake).not.toHaveBeenCalled();
  });
+  // Vale on 2026-12-07: the agent had exited, the office terminal's pane had ended with it, and the laptop runtime
+  // still held that terminal as attached. Two wakes by a colleague answered "awakened" and changed nothing.
+  it('does not report an employee awakened whose terminal has ended, and sends no recovery prompt', async () => {
+    const f = fixture();
+    const dockerWake = vi.fn(async () => 'attached' as const);
+    const terminalEnded = vi.fn(async () => true);
+    const wake = new CompanyWake({ ...f.deps, dockerWake, terminalEnded });
+    expect(await wake.wakeOne(f.root.id)).toEqual({
+      awakened: [],
+      skipped: [{ employeeId: f.root.id, reason: 'terminal-ended' }],
+    });
+    expect(terminalEnded).toHaveBeenCalledWith(f.root.sessionId);
+    expect((await wake.tick()).awakened).toEqual([]);
+    expect(f.deps.kickoff).not.toHaveBeenCalled();
+    expect(f.deps.wake).not.toHaveBeenCalled();
+  });
+  it('reports an attach as awakened when the terminal is live, or when the read of it fails', async () => {
+    for (const terminalEnded of [async () => false, async () => Promise.reject(new Error('tmux did not answer'))]) {
+      const f = fixture();
+      const wake = new CompanyWake({ ...f.deps, dockerWake: async () => 'attached', terminalEnded });
+      expect(await wake.wakeOne(f.root.id)).toEqual({ awakened: [f.root.id], skipped: [] });
+    }
+  });
+  it('does not read the terminal of an employee the laptop runtime did not attach', async () => {
+    const f = fixture();
+    const terminalEnded = vi.fn(async () => true);
+    const report = await new CompanyWake({ ...f.deps, dockerWake: async () => 'unconfirmed', terminalEnded }).wakeOne(f.root.id);
+    expect(report.skipped).toEqual([{ employeeId: f.root.id, reason: 'wake-failed' }]);
+    expect(terminalEnded).not.toHaveBeenCalled();
+  });
+});
+
+describe('what the office terminal says of its own pane', () => {
+  type Options = NonNullable<ConstructorParameters<typeof Session>[0]>;
+  function terminal(read: () => Promise<PaneLiveness>) {
+    const mux = { isAvailable: () => true, readPaneLiveness: vi.fn(read) } as unknown as Options['mux'];
+    return new Session({
+      workingDir: '/tmp',
+      mode: 'claude',
+      mux,
+      muxSession: { muxName: 'reverie-test', sessionId: 'test', createdAt: Date.now() },
+    } as Options);
+  }
+
+  it('has ended only when the pane was read and its command is dead', async () => {
+    expect(await terminal(async () => ({ state: 'dead' })).terminalPaneEnded()).toBe(true);
+    // Anything else is no such reading: a live pane, a pane that could not be read, a read that failed.
+    for (const seen of [{ state: 'live', pid: 42 }, { state: 'unreadable' }, { state: 'ambiguous' }, { state: 'missing' }] as const)
+      expect(await terminal(async () => seen).terminalPaneEnded(), seen.state).toBe(false);
+    expect(await terminal(async () => Promise.reject(new Error('tmux did not answer'))).terminalPaneEnded()).toBe(false);
+  });
 });
 
 describe('crash wake pass deadline', () => {

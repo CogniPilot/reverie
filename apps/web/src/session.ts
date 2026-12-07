@@ -3985,6 +3985,25 @@ export class Session extends EventEmitter {
     }
   }
 
+  /**
+   * The office's own pane of this session was read just now and its command has ended, so this terminal shows no
+   * agent. For a laptop that is so once the agent inside has exited: the pane ends with it, while the office's
+   * terminal object keeps its pid and reports no exit (`paneExitApplies` leaves a laptop out). Only that positive
+   * reading counts. No pane to read, a read that failed or was unclear, and a start or attach in flight are false.
+   */
+  async terminalPaneEnded(): Promise<boolean> {
+    const mux = this._mux,
+      pane = this._muxSession;
+    if (!mux?.readPaneLiveness || !pane || this._isStopped || this._closing || this.paneLifecycleInFlight) return false;
+    try {
+      const seen = await mux.readPaneLiveness(pane.muxName);
+      if (this._mux !== mux || this._muxSession !== pane || this.paneLifecycleInFlight) return false;
+      return seen.state === 'dead';
+    } catch {
+      return false;
+    }
+  }
+
   async reconnectWorkerViewer(stillCurrent: () => boolean, revalidateMove?: () => Promise<boolean>, diagnostic = false): Promise<boolean> {
     const diagnosticEnd = performance.now() + 10_000;
     if (this._docker) return false; // Only the private boxed adapter consumes Engine-origin views.
