@@ -47,7 +47,7 @@ import { agentCredentialsInstall, agentCredentialsList } from './cli-agent-crede
 import { agentCredentialStatus } from './cli-agent-credential-status.js';
 import { agentContext, agentContextReceipt } from './cli-agent-context.js';
 import { readDockerWorkerIdentity } from './docker-worker-identity-client.js';
-import { DOCKER_WORKER_IDENTITY_HEADER } from './docker-worker-identity.js';
+import { DOCKER_WORKER_IDENTITY_HEADER, DOCKER_WORKER_IDENTITY_RECONNECTING } from './docker-worker-identity.js';
 import { AGENT_EXIT } from './agent-exit-codes.js';
 import https from 'node:https';
 import { readFileSync } from 'node:fs';
@@ -448,6 +448,50 @@ export const httpRequest: ApiRequest = (ctx, options) => {
     req.end();
   });
 };
+
+/** The longest a verb waits for an office that restarted and is still reconnecting to this laptop. */
+export const OFFICE_RECONNECT_WAIT_MS = 90_000;
+/** How long it waits between two tries. */
+export const OFFICE_RECONNECT_POLL_MS = 3_000;
+
+/** The office's answer to a laptop whose terminal it has not attached yet after its own start (docker-worker-identity.ts). */
+function officeReconnecting(res: ApiResponse): boolean {
+  return res.status === 503 && res.text.trim() === DOCKER_WORKER_IDENTITY_RECONNECTING;
+}
+
+/**
+ * A transport that waits out an office restart. The office attaches its terminals one laptop after the other when it
+ * starts, and until a laptop's turn it answers that laptop 503 before any route runs, so nothing was done and the
+ * same request is sent again: every `OFFICE_RECONNECT_POLL_MS`, for at most `OFFICE_RECONNECT_WAIT_MS`. Past that
+ * the 503 is returned and its own words say what happened. Only a laptop's own calls wait; any other answer, and a
+ * failed connection, pass through unchanged.
+ */
+export function waitForOfficeReconnect(
+  request: ApiRequest,
+  deps: {
+    sleep?: (ms: number) => Promise<void>;
+    now?: () => number;
+    /** Told once, before the first wait. */
+    notice?: (line: string) => void;
+  } = {}
+): ApiRequest {
+  const sleep = deps.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const now = deps.now ?? Date.now;
+  return async (ctx, options) => {
+    const started = now();
+    let res = await request(ctx, options);
+    for (let waited = false; ctx.workerIdentity !== undefined && officeReconnecting(res); waited = true) {
+      if (options.signal?.aborted || now() - started + OFFICE_RECONNECT_POLL_MS > OFFICE_RECONNECT_WAIT_MS) break;
+      if (!waited)
+        deps.notice?.(
+          `The office restarted and is reconnecting to this laptop; waiting for it (up to ${OFFICE_RECONNECT_WAIT_MS / 1000} s).`
+        );
+      await sleep(OFFICE_RECONNECT_POLL_MS);
+      res = await request(ctx, options);
+    }
+    return res;
+  };
+}
 
 /** A server field as one line of text: a nested `{ message }` keeps its words, anything else is bounded JSON, never `[object Object]`. */
 function envelopeText(value: unknown, fallback: string): string {
@@ -2463,12 +2507,21 @@ export async function agentPlansShow(deps: AgentDeps, options: { name: string })
 
 const DEFAULT_WAIT_MS = 60_000;
 
+/** What a verb's caller may ask of the live transport. */
+export interface AgentVerbOptions {
+  /** False for a hook, which must answer at once: it does not wait for an office that is reconnecting. */
+  waitForOffice?: boolean;
+}
+
 /** Build deps from the live environment; the guard's message is the only thing a non-session caller sees. */
-function liveDeps(json: boolean): AgentDeps | undefined {
+function liveDeps(json: boolean, options: AgentVerbOptions = {}): AgentDeps | undefined {
   try {
     return {
       ctx: resolveAgentContext(),
-      request: httpRequest,
+      request:
+        options.waitForOffice === false
+          ? httpRequest
+          : waitForOfficeReconnect(httpRequest, { notice: (line) => console.error(line) }),
       json,
       io: { out: (line) => console.log(line), err: (line) => console.error(line) },
     };
@@ -2482,8 +2535,12 @@ function liveDeps(json: boolean): AgentDeps | undefined {
 }
 
 /** Run a verb with the live transport and turn its exit code into the process exit. */
-export async function runAgentVerb(json: boolean, verb: (deps: AgentDeps) => Promise<number>): Promise<void> {
-  const deps = liveDeps(json);
+export async function runAgentVerb(
+  json: boolean,
+  verb: (deps: AgentDeps) => Promise<number>,
+  options: AgentVerbOptions = {}
+): Promise<void> {
+  const deps = liveDeps(json, options);
   if (!deps) {
     process.exitCode = EXIT.refused;
     return;
@@ -3165,7 +3222,9 @@ export function registerAgentCommands(program: Command): Command {
     .option('--json', 'Machine-readable snapshot')
     .option('--hook-event <event>', 'Context output for SessionStart, UserPromptSubmit or PostToolUse')
     .action((options: { json?: boolean; hookEvent?: string }) =>
-      run(Boolean(options.json), (deps) => agentChatSummary(deps, options.hookEvent))
+      run(Boolean(options.json), (deps) => agentChatSummary(deps, options.hookEvent), {
+        waitForOffice: options.hookEvent === undefined,
+      })
     );
 
   chat

@@ -16,7 +16,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { Command } from 'commander';
 import type { AgentDeps } from './cli-agent.js';
-import { resolveChatRoom } from './cli-agent.js';
+import { describeFailure, resolveChatRoom } from './cli-agent.js';
 import { AGENT_EXIT } from './agent-exit-codes.js';
 import {
   checkBranchName,
@@ -115,8 +115,13 @@ export function readPacket(
 async function teamNames(deps: AgentDeps): Promise<string[] | { error: string }> {
   const res = await deps.request(deps.ctx, { method: 'GET', path: '/api/company' });
   const employees = (res.json?.data as { employees?: Array<{ name?: unknown }> } | undefined)?.employees;
+  // With the office's own words when it refused the read, so a restart still reconnecting reads as one.
   if (!res.json?.success || !Array.isArray(employees))
-    return { error: 'the company roster could not be read for the name scan' };
+    return {
+      error:
+        'the company roster could not be read for the name scan' +
+        (res.json?.success ? '' : ` (${describeFailure(res)})`),
+    };
   return employees
     .map((e) => e?.name)
     .filter((name): name is string => typeof name === 'string' && name.trim().length > 1);

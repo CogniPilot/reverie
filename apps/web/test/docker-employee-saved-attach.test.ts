@@ -42,7 +42,12 @@ import {
 import { DockerEmployeeInspect, boxedOriginal } from '../src/docker-employee-engine-data.js';
 import { dockerContinuationDigest } from '../src/docker-employee-continuation.js';
 import { captureDockerEmployeeProviderLaunch } from '../src/docker-employee-provider-launch.js';
-import { registerDockerWorkerIdentity, dockerWorkerIdentityOf } from '../src/docker-worker-identity.js';
+import {
+  registerDockerWorkerIdentity,
+  dockerWorkerIdentityOf,
+  DOCKER_WORKER_IDENTITY_RECONNECTING,
+  DOCKER_WORKER_IDENTITY_RETRY_SECONDS,
+} from '../src/docker-worker-identity.js';
 import { DockerPlanLocalClient } from '../src/docker-plan-local-client.js';
 import { DockerViewerPane } from '../src/docker-viewer-pane.js';
 import { WorkerViewerReconnect, registerWorkerViewerReconnect } from '../src/worker-viewer-reconnect.js';
@@ -1750,6 +1755,59 @@ describe('in-place Docker existing-view renewal', () => {
     // It was told to stop at its next check: the late attach published no view.
     expect(f.session.dockerContinuationViewCurrent).toBe(false);
     expect(f.attach).not.toHaveBeenCalled();
+  });
+  it('tells a laptop to come back while an office that just started attaches its terminal, then accepts it', async () => {
+    const f = await runtimeFixture();
+    const selected = { ...f.employee.dockerBinding!, employeeId: eid, owner: undefined };
+    const token = f.runtime.authentication.issue(selected, () => true);
+    // A credential of this office that the record does not select: a laptop that was replaced.
+    const retired = f.runtime.authentication.issue(
+      { ...selected, credentialId: 'c0000000-0000-4000-8000-00000000000c' },
+      () => true
+    );
+    const app = Fastify();
+    cleanup.push(() => app.close());
+    registerDockerWorkerIdentity(app, f.runtime.authentication, '', { requireMachineProof: true });
+    const handled: Array<string | undefined> = [];
+    app.get('/api/company', (req) => {
+      handled.push(dockerWorkerIdentityOf(req)?.employeeId);
+      return { success: true };
+    });
+    const call = (credential = token) =>
+      app.inject({
+        method: 'GET',
+        url: '/api/company',
+        headers: { 'x-reverie-worker-identity': credential, 'x-reverie-parent-session': sid },
+      });
+    expect(await f.runtime.restoreExistingViews()).toMatchObject([{ sessionId: sid, state: 'attached' }]);
+    expect((await call()).statusCode).toBe(200);
+    // The office is replaced: the new process has the records and the key, and no terminal of the laptop yet.
+    f.sessions.delete(sid);
+    let attached!: () => void;
+    f.attach.mockImplementationOnce(async () => {
+      await new Promise<void>((resolve) => { attached = resolve; });
+      f.sessions.set(sid, f.session);
+    });
+    const restore = f.runtime.restoreExistingViews();
+    await vi.waitFor(() => expect(attached).toBeTypeOf('function'));
+    expect(f.runtime.viewRestoring(eid)).toBe(true);
+    const waiting = await call();
+    expect(waiting.statusCode).toBe(503);
+    expect(waiting.headers['retry-after']).toBe(String(DOCKER_WORKER_IDENTITY_RETRY_SECONDS));
+    expect(waiting.body).toBe(DOCKER_WORKER_IDENTITY_RECONNECTING);
+    // It is told to come back, never let in: no route ran, and nothing but the selected credential is told so.
+    expect(f.runtime.authentication.capture({ headers: { 'x-reverie-worker-identity': token } })).toBeUndefined();
+    expect(await call(retired)).toMatchObject({ statusCode: 403, body: 'Docker worker identity refused' });
+    expect(handled).toEqual([eid]);
+    attached();
+    expect(await restore).toMatchObject([{ sessionId: sid, state: 'attached' }]);
+    // Its turn is over and its terminal is attached: the same credential is accepted again, with nothing reissued.
+    expect(f.runtime.viewRestoring(eid)).toBe(false);
+    expect((await call()).statusCode).toBe(200);
+    expect(handled).toEqual([eid, eid]);
+    // With no restore running, a laptop whose terminal the office does not have is refused as before.
+    f.sessions.delete(sid);
+    expect(await call()).toMatchObject({ statusCode: 403, body: 'Docker worker identity refused' });
   });
   it('honors a vacation requested between a failed viewer observation and its retry', async () => {
     const f = await runtimeFixture();

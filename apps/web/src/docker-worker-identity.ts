@@ -10,6 +10,13 @@ const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 const CID = /^[0-9a-f]{64}$/;
 const FORBIDDEN_HEADERS = ['authorization', 'x-reverie-service-token', 'x-reverie-recovery-assertion'];
 const FORBIDDEN_COOKIES = ['reverie_owner', 'reverie_session'];
+/** What a laptop is answered, with 503, while the office that just started has not attached its terminal of that
+ * laptop yet. The worker client waits on exactly this text (cli-agent.ts), so it names the cause and what to do. */
+export const DOCKER_WORKER_IDENTITY_RECONNECTING =
+  'Docker worker identity not ready: the office restarted and is still reconnecting to this laptop. ' +
+  'Nothing is wrong with the sign-in; try again in a minute.';
+/** The `Retry-After` of that answer, in seconds. */
+export const DOCKER_WORKER_IDENTITY_RETRY_SECONDS = 5;
 
 export interface DockerWorkerIdentityBinding {
   readonly employeeId: string;
@@ -29,6 +36,10 @@ export interface DockerWorkerIdentityPorts {
   binding(employeeId: string): DockerWorkerIdentityBinding | undefined;
   /** Actual fixed instance-key custody/epoch observation, supplied by its owner. */
   keyCurrent(): boolean;
+  /** The selected binding on record of a laptop whose terminal the office is still attaching after its own start;
+   * undefined at any other time and for a caller the record does not select. It only says why `binding` has
+   * nothing yet, so the caller is told to try again: it is never an identity and admits no request. */
+  reconnecting?(employeeId: string): DockerWorkerIdentityBinding | undefined;
 }
 
 const issuedIdentity = Symbol('issued Docker worker identity');
@@ -185,14 +196,9 @@ export class DockerWorkerIdentityAuthentication {
   /** Possession authenticates this one current worker, never an employee grant. */
   capture(request: DockerWorkerIdentityRequest): DockerWorkerRequestIdentity | undefined {
     try {
-      const token = header(request, DOCKER_WORKER_IDENTITY_HEADER);
-      if (this.#closed || !token || token.length > 2048 || !unmixed(request) || !this.ports.keyCurrent())
-        return undefined;
-      const binding = this.decode(token);
-      if (!binding) return undefined;
-      const parent = header(request, 'x-reverie-parent-session');
-      const parentKeys = Object.keys(request.headers).filter((key) => key.toLowerCase() === 'x-reverie-parent-session');
-      if (parentKeys.length > 1 || (parentKeys.length === 1 && parent !== binding.sessionId)) return undefined;
+      const presented = this.presented(request);
+      if (!presented) return undefined;
+      const { token, binding, parent, parentKeys } = presented;
       let revoked = false,
         issuerRevoked = false;
       const issuerCurrent = () => {
@@ -229,9 +235,36 @@ export class DockerWorkerIdentityAuthentication {
     }
   }
 
+  /** Whether `capture` refused this request only because the office, just started, has not attached its terminal
+   * of the caller's laptop yet: the credential is this instance's own and the one the record selects. The caller is
+   * told to try again shortly; nothing is admitted on it. */
+  reconnecting(request: DockerWorkerIdentityRequest): boolean {
+    try {
+      const presented = this.presented(request),
+        selected = presented && this.ports.reconnecting?.(presented.binding.employeeId);
+      return !!presented && !!selected && sameBinding(presented.binding, selected);
+    } catch {
+      return false;
+    }
+  }
+
   close(): void {
     this.#closed = true;
     this.#key.fill(0);
+  }
+
+  /** The credential a request presents, verified as this instance's own and unmixed; whether it is the selected
+   * one is its callers' question. */
+  private presented(request: DockerWorkerIdentityRequest) {
+    const token = header(request, DOCKER_WORKER_IDENTITY_HEADER);
+    if (this.#closed || !token || token.length > 2048 || !unmixed(request) || !this.ports.keyCurrent())
+      return undefined;
+    const binding = this.decode(token);
+    if (!binding) return undefined;
+    const parent = header(request, 'x-reverie-parent-session');
+    const parentKeys = Object.keys(request.headers).filter((key) => key.toLowerCase() === 'x-reverie-parent-session');
+    if (parentKeys.length > 1 || (parentKeys.length === 1 && parent !== binding.sessionId)) return undefined;
+    return { token, binding, parent, parentKeys };
   }
 
   private sign(encoded: string): Buffer {
@@ -324,6 +357,15 @@ export function registerDockerWorkerIdentity(
     presentedRequests.add(request);
     const identity = !isMultiUserMode() ? authentication.capture(request) : undefined;
     if (!identity || identity.owner !== undefined) {
+      // An office that just started attaches its terminals one laptop after the other. Until this laptop's turn its
+      // own, still selected credential is not refused: it is told to come back, and its client waits.
+      if (!identity && !isMultiUserMode() && authentication.reconnecting(request)) {
+        reply
+          .code(503)
+          .header('Retry-After', String(DOCKER_WORKER_IDENTITY_RETRY_SECONDS))
+          .send(DOCKER_WORKER_IDENTITY_RECONNECTING);
+        return;
+      }
       reply.code(403).send('Docker worker identity refused');
       return;
     }

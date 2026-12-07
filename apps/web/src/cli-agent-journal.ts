@@ -5,7 +5,7 @@
  */
 import { MEMORY_BRIEF_MAX, MEMORY_BRIEF_UNREADABLE } from './memory-brief.js';
 import type { Command } from 'commander';
-import { resolveChatRoom, type AgentDeps } from './cli-agent.js';
+import { resolveChatRoom, type AgentDeps, type AgentVerbOptions } from './cli-agent.js';
 import { AGENT_EXIT } from './agent-exit-codes.js';
 import { agentJournalImportLegacy, type ImportLegacyOptions } from './cli-agent-journal-import.js';
 import { JOURNAL_INTERPRETATION, JOURNAL_OUTCOME_STATUSES, JOURNAL_PROJECT_SAVES_PER_DAY, normalizeJournalDue, type JournalEntryView, type JournalGate,
@@ -235,7 +235,7 @@ export async function agentJournalBrief(deps: AgentDeps, hookEvent?: string): Pr
 
 export function registerJournalCommands(
   agent: Command,
-  run: (json: boolean, verb: (deps: AgentDeps) => Promise<number>) => Promise<void>
+  run: (json: boolean, verb: (deps: AgentDeps) => Promise<number>, options?: AgentVerbOptions) => Promise<void>
 ): void {
   const journal = agent.command('journal')
     .description('Your own source-linked journal on the office server, kept across backend changes (entries are your account, not verified fact)');
@@ -286,7 +286,7 @@ export function registerJournalCommands(
   journal.command('brief').description('What a new session starts with: who you are, how to use this journal, and your top entries')
     .option('--hook-event <event>', 'Hook output for SessionStart')
     .option('--json', 'Machine-readable brief')
-    .action((options: { hookEvent?: string; json?: boolean }) => run(Boolean(options.json), deps => agentJournalBrief(deps, options.hookEvent)));
+    .action((options: { hookEvent?: string; json?: boolean }) => run(Boolean(options.json), deps => agentJournalBrief(deps, options.hookEvent), { waitForOffice: options.hookEvent === undefined }));
   journal.command('receipt <turn-id>').description('The saved payload and hash for a turn, and the gates of each recorded attempt')
     .option('--json', 'Machine-readable receipt')
     .action((turnId: string, options: { json?: boolean }) => run(Boolean(options.json), deps => agentJournalReceipt(deps, turnId)));
