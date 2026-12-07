@@ -71,6 +71,8 @@ const CA_WAKE_SKIPS = {
   'no-owned-session-record': 'there is no saved session to start',
   'not-previously-running': 'they were not running before',
   'wake-failed': 'their agent did not start. Check Runtime settings, or use Restart session',
+  'terminal-ended':
+    'their terminal has ended, as it does when their agent exits, and a wake only attaches to an agent that runs. The office repairs that by itself; their status says when',
   ineligible: 'their saved session cannot be started this way. Use Restart session',
   'no-persisted-record': 'there is no saved session to start',
   'not-running': 'they were not running before. Use Restart session to start them',

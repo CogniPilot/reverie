@@ -114,6 +114,17 @@ describe('agent wake-employee', () => {
     }
   );
 
+  it('says that the wake attached to no agent, and what happens next, when the terminal had ended', async () => {
+    const recovery = { awakened: [], skipped: [{ employeeId: EMPLOYEE, reason: 'terminal-ended' }] };
+    const f = fixture([ok(company), ok({ recovery })]);
+    expect(await agentWakeEmployee(f.deps, { employeeId: EMPLOYEE })).toBe(EXIT.refused);
+    expect(f.out).toEqual([
+      `Skipped employee ${EMPLOYEE}: terminal-ended. Its office terminal has ended, as it does when the agent in the ` +
+        'laptop exits, so the wake attached to no agent. The office repairs that under its own rules; ' +
+        'GET /api/company shows what it waits for.',
+    ]);
+  });
+
   it('does not turn an empty, already-live report into a successful awakening', async () => {
     const f = fixture([ok(company), ok({ recovery: { awakened: [], skipped: [] } })]);
     expect(await agentWakeEmployee(f.deps, { employeeId: EMPLOYEE })).toBe(EXIT.refused);

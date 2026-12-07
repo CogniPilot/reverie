@@ -20,6 +20,13 @@
  *    No goal is set or replaced where its turns could cost money (`goalBillingRefusal`): an API key or an endpoint of
  *    its own, a plan billed per use, extra usage seen on the plan within the plan fallback's week, or a usage limit or
  *    extra usage on screen now. Clearing the office's own goal is still allowed: it starts no turn.
+ * 3. Stopped goal loop. A goal that is still shown while its agent sits idle at the prompt goes on only at the next
+ *    prompt: a turn was interrupted, a rebuilt laptop or a relaunch continued the conversation (the goal comes back,
+ *    no turn starts), or the provider ended a loop that made no progress. Once the pane has been idle for GOAL_STALL_MS
+ *    (GOAL_STALL_BACKGROUND_MS beside work the agent left running), with assignments open and whoever set the goal,
+ *    the office types GOAL_RESUME_LINE. It sets, replaces and clears no goal. The next such line waits
+ *    GOAL_RESUME_BACKOFF_MS, so an agent whose loop stops again at once is not typed to over and over. The money rule
+ *    and the one-at-a-time rule of a goal hold for it too.
  *
  * Everything is typed through the model service's one safe path (`typeIntoIdlePane`): only while the agent runs and
  * takes input, is not mid-turn, shows no start-up screen, dialog or menu, and its composer reads empty. Otherwise the
@@ -36,9 +43,12 @@
  */
 import { guardedCallback } from './utils/guarded-callback.js';
 import {
+  GOAL_RESUME_FORGET_MS,
+  GOAL_RESUME_LINE,
   assignmentGoalText,
   goalBillingRefusal,
   goalMoneyScreen,
+  goalResumeDueAt,
   openAssignments,
   planAssignmentGoal,
   readGoalIndicator,
@@ -51,6 +61,7 @@ import {
   type GoalIndicator,
   type GoalBilling,
   type GoalPlan,
+  type GoalResumeRecord,
   type ShownGoal,
 } from './assignment-goal-policy.js';
 import type { AssignmentGoalStore } from './assignment-goal-store.js';
@@ -90,6 +101,10 @@ export interface GoalSession extends TypingSession {
   readonly id: string;
   readonly mode: string;
   readonly contextReset: SessionContextReset;
+  /** When the pane was last found idle (the end of its last turn, or its start); 0 or absent when never. */
+  readonly lastPromptTime?: number;
+  /** What the idle pane says its agent left running (a monitor, a background shell), or nothing. */
+  readonly watching?: string | null;
   readScreenAsync(): Promise<string | null>;
   /** Press Enter for the office's own line left unsent, only while the whole composer is that line and idle. */
   resubmitStranded?(text: string): boolean;
@@ -185,6 +200,10 @@ export class AssignmentGoalService {
    * seen at `at`. `pending` until it is given again; `tries` counts how often it was (GOAL_SIGN_IN_RESETS).
    */
   private readonly signInLost = new Map<string, { key: string; at: number; tries: number; pending: boolean }>();
+  /** Per employee: the resume lines typed for the goal on screen (GOAL_RESUME_BACKOFF_MS). Kept in memory only. */
+  private readonly resumed = new Map<string, GoalResumeRecord>();
+  /** Per employee: since when every look has found the pane of this session idle with a goal shown (`idleSince`). */
+  private readonly idleSeen = new Map<string, { sessionId: string; since: number }>();
   /** When the office last typed a goal for anyone (GOAL_OFFICE_SPACING_MS). */
   private officeGoalAt: number | undefined;
   private ticking = false;
@@ -358,7 +377,10 @@ export class AssignmentGoalService {
     waitMs: number,
     onExtraUsage: boolean
   ): Promise<void> {
-    if (session.pid === null) return;
+    if (session.pid === null) {
+      this.idleSeen.delete(employee.id);
+      return;
+    }
     // A Board that cannot be read is no change: an empty list would clear every goal, and set them all again on load.
     const issues = this.deps.issues();
     if (!issues) {
@@ -370,6 +392,9 @@ export class AssignmentGoalService {
     if (!indicator) return;
     this.noteMoney(employee, session, screen);
     const seenSetAt = this.noteSetAt(employee, indicator);
+    // The resume lines are counted for the goal on screen: with it gone, the next goal starts from none.
+    if (indicator.state !== 'set') this.resumed.delete(employee.id);
+    if (indicator.state !== 'set' || session.isWorking) this.idleSeen.delete(employee.id);
     const record = this.deps.store.get(employee.id);
     const desired = assignmentGoalText(openAssignments(issues, employee.id));
     const plan = planAssignmentGoal({
@@ -397,7 +422,77 @@ export class AssignmentGoalService {
       const refused = await this.moneyRefusal(employee, session, screen, onExtraUsage);
       if (refused) return this.clearGoal(employee, session, record!, waitMs, refused);
     }
-    return this.follow(employee, session, plan, record, screen, waitMs, onExtraUsage);
+    await this.follow(employee, session, plan, record, screen, waitMs, onExtraUsage);
+    // The goal on screen stays as it is. With assignments open and the agent idle, its loop may have stopped.
+    if ((plan.kind === 'none' || plan.kind === 'leave') && indicator.state === 'set' && desired)
+      await this.resumeStopped(employee, session, screen, onExtraUsage);
+  }
+
+  /**
+   * Since when the pane has been idle with its goal shown. The terminal says when it last found the pane idle
+   * (`lastPromptTime`). One that has not found it so yet, because it was attached to an agent that was idle already (as
+   * after an office restart), is counted from the first of this service's own looks, without a break and in the same
+   * session, that found it idle with a goal shown; a look that finds a turn or no goal ends that run.
+   */
+  private idleSince(employee: ModelEmployee, session: GoalSession): number {
+    const seen = this.idleSeen.get(employee.id);
+    const since = seen?.sessionId === session.id ? seen.since : this.now();
+    if (seen?.sessionId !== session.id) this.idleSeen.set(employee.id, { sessionId: session.id, since });
+    return session.lastPromptTime && session.lastPromptTime > 0 ? session.lastPromptTime : since;
+  }
+
+  /**
+   * Type the resume line when the goal loop has stopped (`goalResumeDueAt`): the agent has sat idle at its prompt with
+   * the goal still shown. Typed as a goal is: only into an idle, empty composer, never where its turns could cost
+   * money, and one start at a time across the office.
+   */
+  private async resumeStopped(
+    employee: ModelEmployee,
+    session: GoalSession,
+    screen: string | null,
+    onExtraUsage: boolean
+  ): Promise<void> {
+    const now = this.now();
+    const idleSince = this.idleSince(employee, session);
+    const background = !!session.watching;
+    const before = this.resumed.get(employee.id);
+    const due = goalResumeDueAt({ idleSince, background, now, ...(before ? { resumed: before } : {}) });
+    if (due === undefined || now < due) return;
+    const costs = await this.moneyRefusal(employee, session, screen, onExtraUsage);
+    if (costs) {
+      this.waits.set(employee.id, `no resume line is typed while ${costs}`);
+      return;
+    }
+    const release = this.claimOfficeTurn(employee);
+    if (!release) return;
+    // A line whose write may have reached the pane counts as typed: it is never typed a second time.
+    let unconfirmed = false;
+    const refused = await typeIntoIdlePane(
+      session,
+      this.deps.glyph(session.mode),
+      GOAL_RESUME_LINE,
+      () => (unconfirmed = true)
+    );
+    if (refused) {
+      release();
+      this.waits.set(employee.id, `the resume line for its stopped goal waits: ${refused}`);
+      return;
+    }
+    this.waits.delete(employee.id);
+    if (unconfirmed) this.strand(employee, GOAL_RESUME_LINE);
+    const count = before && now - before.lastAt < GOAL_RESUME_FORGET_MS ? before.count + 1 : 1;
+    this.resumed.set(employee.id, { count, lastAt: this.now() });
+    const idleMinutes = Math.round((now - idleSince) / 60_000);
+    this.log(
+      `${employee.name}: ${unconfirmed ? 'unconfirmed: ' : ''}idle for ${idleMinutes} min with its goal still set; ` +
+        `typed the resume line (${count})`
+    );
+    this.audit(employee, unconfirmed ? 'assignment_goal_resume_unconfirmed' : 'assignment_goal_resumed', {
+      idleMinutes,
+      background,
+      count,
+      line: GOAL_RESUME_LINE,
+    });
   }
 
   /** Why no goal may run for this employee now, from what its turns cost (`goalBillingRefusal`). */
@@ -599,6 +694,8 @@ export class AssignmentGoalService {
       return;
     }
     this.lastGoalAt.set(employee.id, this.now());
+    // A goal that was typed starts a turn itself, and the resume lines of the one before it no longer count.
+    this.resumed.delete(employee.id);
     // A replacement shows as the indicator with a fresh elapsed time, or as the turn a new goal starts at once.
     const started = this.now();
     let turnStarted = false;

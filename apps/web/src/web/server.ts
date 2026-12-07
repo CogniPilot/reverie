@@ -1982,7 +1982,9 @@ export class WebServer extends EventEmitter {
         const outcome = await dockerRuntime.attachExistingEmployee(employee, allowed);
         if (outcome === 'attached') void this.chatroomService.resumeDelivery(employee.sessionId).catch(() => undefined);
         return outcome;
-      } } : {}),
+      },
+      // A laptop's terminal ends with the agent inside it, and the office still holds it as attached.
+      terminalEnded: async (id: string) => (await this.sessions.get(id)?.terminalPaneEnded()) === true } : {}),
       ...(process.env.REVERIE_WORKER_SOCKET ? { nativeHealth: (id: string) => {
         const employee=this.companyService.registeredEmployees().find(e=>e.sessionId===id);
         return employee ? this.workerProviderHealth?.read(employee)?.state ?? 'unknown' as const : 'unknown' as const;

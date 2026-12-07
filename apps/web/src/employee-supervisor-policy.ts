@@ -91,7 +91,8 @@ export interface SupervisorPolicy {
   /**
    * A laptop whose agent is parked on a provider start-up screen may be rebuilt again this long after its last
    * rebuild, once the limit of rebuilds per day is spent. Such an agent never reached its composer, so the rebuild
-   * discards no conversation and no turn.
+   * discards no conversation and no turn. The same holds for a ready laptop whose agent has exited: no turn runs in
+   * it, and the conversation is saved in the home directory a rebuild keeps.
    */
   readonly parkedRebuildAfterMs: number;
   /** A laptop code the office does not recognize is treated as a hold once it has stood this long. */
@@ -178,6 +179,11 @@ const MINUTE = 60 * SECOND;
  *   such a laptop may be rebuilt again three hours after its last rebuild (`parkedRebuildAfterMs`). With the round
  *   of six hours that is at most about five rebuilds a day, every one of them still under every proof of a parked
  *   agent and the office-wide spacing of rebuilds of a laptop an agent may run in.
+ * - The same exception, with the same three hours, holds for a ready laptop whose agent has exited
+ *   (`exitedRebuildLimit`). The office has no step that starts an agent again inside its laptop, so the rebuild is
+ *   the only way back, and it is made only once a read shows no agent in the laptop and the work left beside one has
+ *   had its time. An agent that ended three times in a day was otherwise left out of the office until the first
+ *   rebuild was a day old, which on 2026-12-07 was more than seven hours.
  */
 export const SUPERVISOR_POLICY: SupervisorPolicy = {
   ladder: {
@@ -2378,7 +2384,30 @@ function parkedRebuildLimit(
   now: number,
   policy: SupervisorPolicy
 ): Gate | undefined {
-  const limit = rebuildLimit(observed, history, now, policy, REBUILD_RUNNING_BY_HAND);
+  return spacedRebuildLimit(
+    observed,
+    history,
+    now,
+    policy,
+    REBUILD_RUNNING_BY_HAND,
+    'whose agent is parked on a start-up screen'
+  );
+}
+
+/**
+ * The limits of a rebuild that discards neither a turn nor a conversation: the layout as for every rebuild, and a
+ * limit per day that only spaces such rebuilds out. Once it is spent, the next one may run `parkedRebuildAfterMs`
+ * after the last, or when the day's limit lifts, whichever comes first. `whose` names the laptop in the wait.
+ */
+function spacedRebuildLimit(
+  observed: SupervisorObservation,
+  history: SupervisorHistory,
+  now: number,
+  policy: SupervisorPolicy,
+  byHand: string,
+  whose: string
+): Gate | undefined {
+  const limit = rebuildLimit(observed, history, now, policy, byHand);
   if (limit?.kind !== 'wait' || limit.at === undefined) return limit;
   const last = Math.max(...history.rebuilds.filter((at) => now - at < DAY)),
     at = Math.min(limit.at, last + policy.parkedRebuildAfterMs);
@@ -2387,10 +2416,37 @@ function parkedRebuildLimit(
     kind: 'wait',
     waitingFor:
       `the next rebuild of this laptop at ${when(at)}: the daily limit on rebuilds of one laptop ` +
-      `(${policy.rebuildsPerDay}) is spent, and a laptop whose agent is parked on a start-up screen is rebuilt ` +
+      `(${policy.rebuildsPerDay}) is spent, and a laptop ${whose} is rebuilt ` +
       `again ${Math.round(policy.parkedRebuildAfterMs / (60 * MINUTE))} hours after the last one`,
     at,
   };
+}
+
+/**
+ * What holds this employee is that their agent is gone from a laptop that is itself ready: the laptop's own read
+ * confirms no running agent, or the office saw the agent exit. Read from the classification, as `unrecognizedCode`.
+ */
+function agentExited(base: Pick<SupervisorClassification, 'code' | 'fingerprint'> | undefined): boolean {
+  if (!base) return false;
+  if (base.fingerprint === 'provider-dead') return true;
+  return base.fingerprint.startsWith('code:') && supervisorCodeKind(base.fingerprint.slice(5)) === 'provider';
+}
+
+/**
+ * The limits of a rebuild of a ready laptop whose agent has exited. The office cannot start an agent again inside
+ * its laptop, so this rebuild is the employee's only way back, and it gives up nothing: no turn runs, the
+ * conversation is in the home directory the rebuild keeps, and `rebuildGate` still asks for a read that finds no
+ * agent and waits for work left beside one. The limit per day therefore only spaces these rebuilds out, as for an
+ * agent parked on a start-up screen, so that an agent which ends several times in a day is not left out of the
+ * office until the day is over.
+ */
+function exitedRebuildLimit(
+  observed: SupervisorObservation,
+  history: SupervisorHistory,
+  now: number,
+  policy: SupervisorPolicy
+): Gate | undefined {
+  return spacedRebuildLimit(observed, history, now, policy, REBUILD_BY_HAND, 'whose agent has exited');
 }
 
 /**
@@ -2415,7 +2471,14 @@ function rebuildGate(
   const outside =
     (holderStopped(observed) || gpuRefusedLaptop(observed)) &&
     (observed.laptop.provider ?? 'no-laptop') === 'no-laptop';
-  const limit = rebuildLimit(observed, history, now, policy, REBUILD_BY_HAND, !outside);
+  // An agent that has exited leaves a laptop whose rebuild gives nothing up (`exitedRebuildLimit`). A read that
+  // found an agent after all, or could not say, takes that away: such a laptop keeps the limit per day.
+  const seen = observed.laptop.provider,
+    exited = agentExited(base) && seen !== 'running' && seen !== 'unknown';
+  const limit =
+    exited && !outside
+      ? exitedRebuildLimit(observed, history, now, policy)
+      : rebuildLimit(observed, history, now, policy, REBUILD_BY_HAND, !outside);
   if (limit) return limit;
   const watched = watchedSince(history),
     settles = watched + policy.unrecognizedAfterMs;

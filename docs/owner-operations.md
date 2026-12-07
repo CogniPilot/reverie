@@ -324,7 +324,16 @@ next day the ladder goes on by itself. A laptop whose agent is parked on a
 provider start-up screen is the exception: once its two rebuilds of the day are
 spent, it may be rebuilt again three hours after its last rebuild
 (`parkedRebuildAfterMs`), so such an employee is never left a whole day without
-a step ([below](#provider-start-up-screens)). The rebuild of a laptop that was
+a step ([below](#provider-start-up-screens)). The same holds for a ready laptop
+whose agent has exited (`provider-exited`: "No running agent is confirmed in …'s
+laptop"). The office has no step that starts an agent again inside its laptop,
+so the rebuild is that employee's only way back, and it gives nothing up: no
+turn runs, the conversation is in the home directory the rebuild keeps, and the
+rebuild still waits for a read that finds no agent in the laptop and for work
+left running beside one. Once the two rebuilds of the day are spent, such a
+laptop is rebuilt again three hours after its last rebuild; `waitingFor` then
+reads "the next rebuild of this laptop at …". A read that finds an agent after
+all, or cannot say, puts the limit per day back. The rebuild of a laptop that was
 stopped from outside together with its storage holder, as after a host restart, is
 neither held back by this limit nor counted against it
 ([after a host restart](#after-a-host-restart)).
@@ -2326,6 +2335,26 @@ Every 20 seconds the office compares that line with what it set before:
   their statuses changes, or the agent starts a new conversation (`/clear`
   removes any goal). A new wording of the line (an edited title, a change in
   how the office words goals) is not such a change.
+- A goal still showing while the agent sits idle at its prompt, with items
+  open: the loop has stopped, and Claude takes it up again only at the next
+  prompt. That happens when a turn is interrupted ("Interrupted · What should
+  Claude do instead?"), when a rebuilt laptop or a relaunch continues the
+  conversation (the goal comes back with its elapsed time started over, and no
+  turn starts), and when Claude ends a loop that made no progress. Once the
+  pane has been idle for ten minutes the office types one line: "Reverie: your
+  goal is still set and you have open Board assignments (reverie board show
+  --mine), but no turn is running. Carry on with them. If you are blocked, or
+  an item needs the owner, say so in the office room (reverie agent chat say
+  --room reverie)." It does so whoever set the goal, and sets, replaces and
+  clears nothing. Beside work the agent left running (a background shell, a
+  monitor) it waits two and a half hours, past Claude's own check-ins on such
+  work. If the loop stops again, the next line comes no sooner than 30
+  minutes after the last, then an hour, two hours, and six hours from then
+  on; twelve hours without a line start that count over. The money rule and
+  the one-at-a-time rule above hold for the line as for a goal. The audit
+  trail records `assignment_goal_resumed`. The count is kept in memory, and
+  after an office restart the ten minutes are counted from the office's first
+  look at the idle pane.
 
 Everything is typed the way `/model` is: only into a running agent that takes
 input, never mid-turn, with no dialog, menu or start-up screen showing and an

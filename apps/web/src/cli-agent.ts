@@ -995,6 +995,13 @@ export async function agentWakeEmployee(deps: AgentDeps, options: { employeeId: 
   else if (recovery.awakened.length) deps.io.out(`Awakened employee ${id}.`);
   else if (recovery.skipped.some((skip) => skip.reason === 'start-unconfirmed'))
     deps.io.out(`Employee ${id} wake outcome is unconfirmed. Check its current state before trying again.`);
+  else if (recovery.skipped.some((skip) => skip.reason === 'terminal-ended'))
+    // A wake attaches the office terminal to an agent that runs. It starts no agent in a laptop whose agent exited.
+    deps.io.out(
+      `Skipped employee ${id}: terminal-ended. Its office terminal has ended, as it does when the agent in the ` +
+        'laptop exits, so the wake attached to no agent. The office repairs that under its own rules; ' +
+        'GET /api/company shows what it waits for.'
+    );
   else if (recovery.skipped.length)
     deps.io.out(`Skipped employee ${id}: ${quoteForPane(recovery.skipped[0].reason, 200)}`);
   else deps.io.out(`No employee awakened; the server returned no recovery outcome for ${id}.`);

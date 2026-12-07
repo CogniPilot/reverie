@@ -64,5 +64,23 @@ export const GOAL_LOST_ROWS = [
   ' '.repeat(92) + 'Not logged in · Run /login',
 ];
 export const GOAL_LOST_TO_SIGN_IN = frame(GOAL_LOST_ROWS, { composer: RESEND_PLACEHOLDER_FAINT });
+/**
+ * A goal loop that stopped: the rows of Vale's pane on 2026-12-07 (Claude Code 2.1.326). Its agent had ended in the
+ * middle of a tool call; the rebuilt laptop continued the conversation, which showed that call as interrupted, brought
+ * the goal back with its elapsed time started over, and started no turn. The pane stayed like this for four hours.
+ */
+export const interrupted = (age: string) =>
+  frame(
+    [
+      '● Four stale servers from hours ago are mine. Killing them by PID and retrying.',
+      '',
+      '  No result recorded for 1 call',
+      '  ⎿  $ kill 171039 188317 193032 254442; sleep 1; cat /sys/fs/cgroup/pids.current',
+      '  ⎿  Interrupted · What should Claude do instead?',
+      '',
+      ' '.repeat(99) + `◎ /goal active (${age})`,
+    ],
+    { model: 'Opus 5.5', footer: '  ⏵⏵ bypass permissions on (shift+tab to cycle)' }
+  );
 /** What `/goal clear` leaves: Claude's confirmation and no indicator. */
 export const goalCleared = (text: string) => frame(['● Done.', `  ⎿  Goal cleared: ${text.slice(0, 60)}`]);
