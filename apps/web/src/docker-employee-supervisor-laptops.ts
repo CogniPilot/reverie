@@ -249,6 +249,8 @@ const POOL_RUNNING_HOLDS = new Set(['DOCKER_POOL_POLICY_CHANGED', 'DOCKER_POOL_O
 
 /** Another operation holds the employee: nothing was tried and the attempt is not spent. */
 const BUSY = new Set(['DOCKER_CONTINUATION_BUSY', 'DOCKER_REPROVISION_BUSY']);
+/** A read of the laptops' processes lost one on every repeat. It says nothing about any laptop or its limits. */
+const LOST_READ = 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED';
 /** The shared pool is what stands in the way of a laptop's own limits. Its in-place repair comes first. */
 const POOL_FIRST = new Set(['DOCKER_CONTINUATION_POOL_UNCONFIRMED', 'DOCKER_RESOURCE_POOL_HELPER_UNACKNOWLEDGED']);
 
@@ -373,6 +375,8 @@ export class DockerSupervisorLaptops {
 
   /** What each employee's laptop had used of the CPU when it was last read, to say what it used since. */
   readonly #cpuSeen = new Map<string, { containerId: string; at: number; usedMs: number }>();
+  /** The employees whose last limits check lost its read of the laptops' processes (`keepLimits`). */
+  readonly #lostLimitsRead = new Set<string>();
 
   /**
    * The laptop layout a rebuild would use: the one the owner approved for this employee's most recent laptop
@@ -672,8 +676,22 @@ export class DockerSupervisorLaptops {
    * they were in place. `restored`: they were written again and read back. `not-running`: the laptop is stopped,
    * so there is nothing to keep. Undefined: the employee has no finished laptop. The laptop's own limits are tried
    * first; only when the shared pool stands in the way is the pool repaired, once, and the laptop tried again.
+   *
+   * The check reads the processes of every running laptop before it writes, and a laptop whose agent compiles ends
+   * processes while they are read. A check that lost its read that way (`LOST_READ`) found nothing out: the first
+   * one is answered as busy, so it is made again soon and the earlier finding stands, and only one that follows
+   * it directly is reported as the refusal it is.
    */
   async keepLimits(employee: SupervisedEmployee, guard: SupervisorGuard): Promise<SupervisorActionResult | undefined> {
+    const result = await this.#keepLimits(employee, guard);
+    if (result?.outcome !== 'refused' || result.detail !== LOST_READ) this.#lostLimitsRead.delete(employee.id);
+    else if (!this.#lostLimitsRead.has(employee.id)) {
+      this.#lostLimitsRead.add(employee.id);
+      return { outcome: 'busy', detail: LOST_READ };
+    }
+    return result;
+  }
+  async #keepLimits(employee: SupervisedEmployee, guard: SupervisorGuard): Promise<SupervisorActionResult | undefined> {
     const limits = this.deps.limits,
       row = limits?.finished(employee.id);
     if (!limits || !row) return undefined;

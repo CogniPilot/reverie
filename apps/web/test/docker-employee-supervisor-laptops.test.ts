@@ -428,6 +428,29 @@ describe('keeping the approved limits of a laptop whose employee is out of the o
       expect([never, w.made(never)]).toEqual([never, []]);
   });
 
+  it('asks again soon after a read that lost a process, and reports only one that loses it twice in a row', async () => {
+    // Beside a laptop whose agent compiles, every repeat of the read of the laptops' processes can lose one.
+    const lost = () => new DockerEmployeeContinuationError('DOCKER_RESOURCE_PROBE_PROCESS_EXITED');
+    const busy = { outcome: 'busy', detail: 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED' },
+      refused = { outcome: 'refused', detail: 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED' };
+    const w = published();
+    // Once: nothing was found out, so the supervisor keeps its earlier finding and asks again within a minute.
+    w.state.kept = [lost(), 'unchanged'];
+    expect(await w.laptops.keepLimits(AWAY, w.guard)).toEqual(busy);
+    expect(await w.laptops.keepLimits(AWAY, w.guard)).toEqual({ outcome: 'done', detail: 'unchanged' });
+    // Twice in a row, and for as long as it lasts: the refusal it is, which the supervisor writes down once.
+    w.state.kept = [lost(), lost(), lost(), 'restored'];
+    expect(await w.laptops.keepLimits(AWAY, w.guard)).toEqual(busy);
+    expect(await w.laptops.keepLimits(AWAY, w.guard)).toEqual(refused);
+    expect(await w.laptops.keepLimits(AWAY, w.guard)).toEqual(refused);
+    expect(await w.laptops.keepLimits(AWAY, w.guard)).toEqual({ outcome: 'done', detail: 'restored' });
+    // The check that got through in between started the count again. Nothing else was asked for any of it.
+    w.state.kept = [lost(), lost()];
+    expect(await w.laptops.keepLimits(AWAY, w.guard)).toEqual(busy);
+    expect(await w.laptops.keepLimits(AWAY, w.guard)).toEqual(refused);
+    expect(names(w).every((name) => name === 'limits')).toBe(true);
+  });
+
   it('presents the supervisor’s authority, which holds only while the switch, the runtime and the binding hold', async () => {
     const w = published();
     await w.laptops.keepLimits(AWAY, w.guard);

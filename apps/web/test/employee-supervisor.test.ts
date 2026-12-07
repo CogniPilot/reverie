@@ -1137,6 +1137,55 @@ describe('EmployeeSupervisor: keeping approved limits in place', () => {
     expect(w.report('a').limits).toBeUndefined();
   });
 
+  it('says what a failed check said of itself on its line and in its audit entry, never in the report', async () => {
+    // What a child process that failed leaves: no code of the office, an exit status, and the command and what it
+    // printed as the message. Before, all of it reached the console as `keep-limits -> failed Error`.
+    const members = Array.from({ length: 8 }, (_, index) => `--member ${String(index).repeat(64)}:${index + 1}:99`);
+    const failed = Object.assign(
+      Error(
+        `Command failed: /bin/docker --host unix:///run/reverie-engine/docker.sock exec ${'a'.repeat(64)} ` +
+          `/bin/reverie-docker-resources probe-pool ${members.join(' ')}\n` +
+          'BOXED_RESOURCE_PID_CGROUP; effectIssued=false\n'
+      ),
+      { code: 1, killed: false, signal: null }
+    );
+    let fault: unknown = failed;
+    const w = world([person('a', { onVacation: true })], {
+      keepLimits: async () => {
+        throw fault;
+      },
+    });
+    await w.run(1);
+    const at = 10 * MINUTE + 30_000;
+    expect(w.report('a').limits).toEqual({ at, outcome: 'failed', detail: 'Error', since: at });
+    expect(w.state.logs).toHaveLength(1);
+    const line = w.state.logs[0]!,
+      start = '[supervisor] A (a): keep-limits -> failed Error (';
+    expect(line.startsWith(start + 'Error, exit status 1: Command failed: /bin/docker --host ')).toBe(true);
+    // One bounded line that keeps what the command printed last.
+    expect(line.endsWith(members.slice(-3).join(' ') + ' BOXED_RESOURCE_PID_CGROUP; effectIssued=false)')).toBe(true);
+    expect(line.split(' … ')).toHaveLength(2);
+    expect(line).not.toMatch(/[\r\n]/);
+    expect(line.length).toBe(start.length + 600 + 1);
+    expect(w.state.audits).toHaveLength(1);
+    expect(w.state.audits[0]).toMatchObject({
+      action: 'supervisor_keep_limits',
+      detail: { id: 'a', outcome: 'failed', detail: 'Error' },
+    });
+    const said = (w.state.audits[0] as { detail: { error: string } }).detail.error;
+    expect(line.endsWith(`(${said})`)).toBe(true);
+    // The same kind of failure again is not said again; one the office ended at its time limit is, as itself.
+    await w.run(10);
+    expect(w.state.logs).toHaveLength(1);
+    fault = Object.assign(new TypeError('late'), { code: 'ETIMEDOUT', killed: true, signal: 'SIGTERM' });
+    await w.run(10);
+    expect(w.state.logs.slice(1)).toEqual([
+      '[supervisor] A (a): keep-limits -> failed ETIMEDOUT ' +
+        '(TypeError, code ETIMEDOUT, signal SIGTERM, ended by the office: late)',
+    ]);
+    expect(w.report('a').limits).toMatchObject({ outcome: 'failed', detail: 'ETIMEDOUT' });
+  });
+
   it('asks again soon when another operation held the employee, and keeps the earlier finding', async () => {
     let answer: SupervisorActionResult = { outcome: 'done', detail: 'unchanged' };
     const w = world([person('a', { onVacation: true })], { keepLimits: async () => answer });

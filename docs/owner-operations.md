@@ -835,6 +835,26 @@ spends no attempt of a repair step. `GET /api/company` shows the last check as
 and an audit entry `supervisor_keep_limits` are written when limits were put
 back, and once when a check starts to be refused.
 
+Neither the check nor the pool repair it may ask for writes the pool's
+`cpu.max`: the laptop's writer sets `memory.swap.max`, `memory.high` and
+`cpu.weight` of that laptop, and the pool's writer sets its memory, process,
+CPU-set and weight limits. The owner's CPU limit for all employees stays as it
+was set.
+
+Before it writes anything the check reads the processes of every running
+laptop. A laptop whose agent compiles ends processes all the time, and a read
+that loses one is repeated up to eight times. When every repeat lost one,
+nothing was found out and nothing was written: the last finding stands and the
+check is made again a minute later, without a line. Only when that one loses
+its read as well is the check written down as refused with
+`DOCKER_RESOURCE_PROBE_PROCESS_EXITED`, and made again every ten minutes like
+any other. A check that fails in a way the office has no code for is
+written as `failed` with the type of the error. Its console line then also
+carries, in brackets, what the error said of itself (its code, the exit status
+or signal of a command that failed, and its message, on one line of at most 600
+characters), and the audit entry carries the same text as `error`.
+`GET /api/company` shows the type or code only.
+
 Seven company settings switch it (`PUT /api/company/settings`, owner only):
 `supervisorEnabled` (observe, continue, wake, put a sign-in back, record the
 pool's observation), `supervisorAutoRepair` (abandon, rebuild, give standing

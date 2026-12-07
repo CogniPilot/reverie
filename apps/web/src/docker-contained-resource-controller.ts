@@ -661,7 +661,11 @@ export class DockerContainedResources implements DockerContainedResourceControll
         result = observation.parse(JSON.parse(await command.run(argv)));
         break;
       } catch (error) {
-        if (attempt === attempts - 1 || !dockerResourceProbeReadRace(error, argv)) throw error;
+        if (!dockerResourceProbeReadRace(error, argv)) throw error;
+        // Every repeat lost a process. The read is refused under its own code, as one that ran out of time is.
+        // The receipt of the race carries no code, so passed on as it is it reaches a report as a bare `Error`.
+        if (attempt === attempts - 1)
+          throw new DockerEmployeeContinuationError('DOCKER_RESOURCE_PROBE_PROCESS_EXITED', 409, { cause: error });
       }
       await probeRacePause(attempt, end);
     }
