@@ -90,6 +90,13 @@
           codexObserverNativeCheck = set.codexObserver.tests.native;
           workerIdmap = import ./nix/worker-idmap.nix { inherit pkgs; };
           policyArtifacts = import ./nix/policy-artifacts.nix { inherit pkgs; src = source; };
+          # What the office gives every laptop it creates (docs/worker-task-perf.md): Docker's pinned default
+          # filter, without the rootless namespace rule of workerDockerSeccomp, plus the one task-v2 rule.
+          laptopTaskPerfPolicy = import ./nix/worker-perf-profile.nix {
+            inherit pkgs; src = source;
+            baseProfile = set.workerDockerSeccomp.upstream;
+            policy = "task-v2";
+          };
           workerDocker = import ./nix/worker-docker-tools.nix { inherit pkgs; src = source; };
           chatModelicaLsp = import ./nix/chat-modelica-lsp.nix { inherit pkgs; };
           dockerImageWithChatLanguages = import ./nix/image.nix {
@@ -156,10 +163,12 @@
       # caller passes explicitly, such as baseImage, keeps the variant it was built with.
       lib.mkBoxedWebsiteImage = { system, runtimeConfiguration, runChecks ? true,
         baseImage ? (selectPackages system runChecks).dockerImage, baseConfig ? baseImage.reverieConfig,
-        privateAccessRuntime ? null, clientCapsule ? (selectPackages system runChecks).workerClientCapsule }:
+        privateAccessRuntime ? null, clientCapsule ? (selectPackages system runChecks).workerClientCapsule,
+        # Per-task perf in every new laptop (docs/worker-task-perf.md); null makes laptops with the engine default filter.
+        laptopTaskPerfPolicy ? (selectPackages system runChecks).laptopTaskPerfPolicy }:
         import ./nix/boxed-website-image.nix {
           pkgs = recipePkgsFor system runChecks;
-          inherit baseImage baseConfig runtimeConfiguration privateAccessRuntime clientCapsule;
+          inherit baseImage baseConfig runtimeConfiguration privateAccessRuntime clientCapsule laptopTaskPerfPolicy;
           gpuProjectionCompiler = (selectPackages system runChecks).containerRuntime;
         };
       lib.mkContainerGpuImage = { system, capability ? "", runChecks ? true,
@@ -284,6 +293,24 @@
                 grep -Ei 'python:.*\[ *off *\]' "$out"
                 test ! -e ${perf}/libexec/perf-core/scripts/python
               '';
+          # The profile of every new laptop is Docker's pinned default plus exactly the task-v2 rule: verified by
+          # the producer's own reader, never derived from the rootless profile (which opens namespace calls).
+          laptopTaskPerfPolicy = let
+            policy = packages.laptopTaskPerfPolicy;
+            base = packages.workerDockerSeccomp.upstream;
+          in pkgs.runCommand "reverie-laptop-task-perf-policy-check" {
+            nativeBuildInputs = [ packages.policyArtifacts pkgs.jq ];
+          } ''
+            manifest=${policy}/share/reverie/worker-perf-profile.json
+            profile=${policy}/share/reverie/task-perf-seccomp.json
+            test "$(reverie-policy-artifacts --verify-manifest "$manifest")" = "$profile"
+            jq -e '.purpose == "worker-task-perf-profile-v2" and .baseProfile == "${base}"' "$manifest"
+            jq -e '.defaultAction == "SCMP_ACT_ERRNO"
+              and ([.syscalls[] | select((.names | index("perf_event_open")) and .includes == null)] | length) == 1
+              and ([.syscalls[] | select((.names | index("unshare")) and .includes.caps != ["CAP_SYS_ADMIN"])] | length) == 0
+              and (.syscalls | length) == ($base[0].syscalls | length) + 1' --slurpfile base ${base} "$profile"
+            touch "$out"
+          '';
           codexObserverSource = packages.codexObserver.tests.source;
           codexObserverVendor = packages.codexObserver.tests.vendor;
           collectService = pkgs.runCommand "reverie-collect-service-evaluation" {

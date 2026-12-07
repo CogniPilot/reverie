@@ -11,6 +11,8 @@ import { EmployeeSchema } from '../src/company-types.js';
 import type { CompanyEmployee } from '../src/company-types.js';
 import { DockerEmployeeProviderHealthProof } from '../src/docker-employee-engine.js';
 import type { DockerWorkerGpu } from '../src/docker-worker-gpu.js';
+import { parseLaptopSeccomp, type DockerLaptopSeccomp } from '../src/docker-laptop-seccomp.js';
+import { laptopSeccompManifest, laptopSeccompProfile, laptopSeccompRules } from './helpers/laptop-seccomp-fixture.js';
 import { describe, it, expect, vi } from 'vitest';
 import {
   DockerEmployeeEngine,
@@ -52,6 +54,15 @@ const cid = 'a'.repeat(64),
   image = 'sha256:' + 'b'.repeat(64),
   target = 'sha256:' + 'c'.repeat(64),
   helper = 'sha256:' + 'f'.repeat(64);
+/** The profile of this office image, and the differing one of a later image. */
+const laptopSeccomp = parseLaptopSeccomp(laptopSeccompProfile(), laptopSeccompManifest(laptopSeccompProfile())),
+  laterProfile = laptopSeccompProfile([
+    laptopSeccompRules.base,
+    '{"action": "SCMP_ACT_ALLOW", "names": ["openat2"]}',
+    laptopSeccompRules.capability,
+    laptopSeccompRules.task,
+  ]),
+  laterLaptopSeccomp = parseLaptopSeccomp(laterProfile, laptopSeccompManifest(laterProfile));
 const eid = '10000000-0000-4000-8000-000000000001',
   sid = '20000000-0000-4000-8000-000000000002',
   oid = '30000000-0000-4000-8000-000000000003';
@@ -198,7 +209,13 @@ describe('fixed Docker provider runtime namespace', () => {
     f.engine.close();
   });
 });
-function fixture(boxId = '7'.repeat(64), ephemeral = false, mode = 'claude', workerGpu?: DockerWorkerGpu) {
+function fixture(
+  boxId = '7'.repeat(64),
+  ephemeral = false,
+  mode = 'claude',
+  workerGpu?: DockerWorkerGpu,
+  seccomp?: DockerLaptopSeccomp
+) {
   const policy = DockerEmployeeResourcePolicy.parse({
     memoryMaxBytes: 48 * 1024 ** 3,
     memoryHighBytes: 16 * 1024 ** 3,
@@ -351,6 +368,7 @@ function fixture(boxId = '7'.repeat(64), ephemeral = false, mode = 'claude', wor
       clientManifestDigest: '4'.repeat(64),
       sourceImageIds: [image],
       ...(workerGpu ? { workerGpu } : {}),
+      ...(seccomp ? { laptopSeccomp: seccomp } : {}),
     },
     journal,
     helper,
@@ -368,8 +386,13 @@ function fixture(boxId = '7'.repeat(64), ephemeral = false, mode = 'claude', wor
     created: () => created,
   };
 }
-async function dockerEncodedDestination(ephemeral = false, mode = 'claude', workerGpu?: DockerWorkerGpu) {
-  const f = fixture('7'.repeat(64), ephemeral, mode, workerGpu);
+async function dockerEncodedDestination(
+  ephemeral = false,
+  mode = 'claude',
+  workerGpu?: DockerWorkerGpu,
+  seccomp?: DockerLaptopSeccomp
+) {
+  const f = fixture('7'.repeat(64), ephemeral, mode, workerGpu, seccomp);
   f.source.Mounts.push({
     Type: 'bind',
     Source: '/synthetic/workspace',
@@ -434,6 +457,13 @@ async function dockerEncodedDestination(ephemeral = false, mode = 'claude', work
     return originalRun(args, options);
   });
   return { ...f, observed };
+}
+/** The engine starts the created laptop without a word; every other command keeps its fixture answer. */
+function answerStart(command: DockerEngineCommand) {
+  const run = vi.mocked(command.run).getMockImplementation()!;
+  vi.mocked(command.run).mockImplementation(async (args, input) =>
+    args[0] === 'container' && args[1] === 'start' ? '' : run(args, input)
+  );
 }
 async function providerViewFixture(ephemeral = false, mode = 'claude') {
   const f = await dockerEncodedDestination(ephemeral, mode);
@@ -1312,6 +1342,129 @@ describe('new boxed Docker destination', () => {
     await f.engine.createDestination(f.row, () => {});
     expect((f.created()!.HostConfig as Record<string, unknown>).SecurityOpt).toEqual([seccomp, 'no-new-privileges']);
     expect(f.source.HostConfig.SecurityOpt).toEqual([seccomp, 'no-new-privileges=false']);
+  });
+  it('creates every laptop with the office image perf profile, byte for byte, and nothing wider', async () => {
+    const f = await dockerEncodedDestination(false, 'claude', undefined, laptopSeccomp);
+    const created = f.created()!,
+      host = created.HostConfig as Record<string, unknown>;
+    expect(host.SecurityOpt).toEqual(['no-new-privileges', laptopSeccomp.securityOpt]);
+    expect(laptopSeccomp.securityOpt).toBe('seccomp=' + laptopSeccompProfile().toString());
+    expect(host.SecurityOpt).toContainEqual(expect.stringContaining('"value": 18446744073709551604,'));
+    expect(host).toMatchObject({ Privileged: false, CapDrop: ['ALL'] });
+    expect(host.CapAdd).toBeUndefined();
+    expect(created.Labels).toMatchObject({ 'reverie.boxed.perf': 'task-v2:' + laptopSeccomp.digest });
+    // The laptop as the engine reports it is the same laptop to this office, and to one that restarts.
+    await expect(f.engine.observeDestination(f.row)).resolves.toMatchObject({ state: 'stopped' });
+    f.row.destination = boxedOriginal(f.observed, subject, 'fixture', true);
+    await expect(f.engine.observeDestination(f.row)).resolves.toMatchObject({ original: f.row.destination });
+    answerStart(f.command);
+    await f.engine.start(f.row, () => {});
+    expect(f.command.run).toHaveBeenCalledWith(['container', 'start', dest]);
+  });
+  it('an office image without a profile creates laptops with the engine default filter, as before', async () => {
+    const f = await dockerEncodedDestination();
+    expect((f.created()!.HostConfig as Record<string, unknown>).SecurityOpt).toEqual(['no-new-privileges']);
+    expect(f.created()!.Labels).not.toHaveProperty('reverie.boxed.perf');
+  });
+  it.each([
+    ['none', undefined],
+    ['the same', laptopSeccomp],
+    ['a later', laterLaptopSeccomp],
+  ])('a laptop made with a profile stays the same laptop to an office that carries %s profile', async (_name, next) => {
+    const f = await dockerEncodedDestination(false, 'claude', undefined, laptopSeccomp);
+    f.row.destination = boxedOriginal(f.observed, subject, 'fixture', true);
+    const office = new DockerEmployeeEngine(
+      f.command,
+      'fixture',
+      f.resources,
+      {
+        imageId: target,
+        clientManifestDigest: '4'.repeat(64),
+        sourceImageIds: [image],
+        ...(next ? { laptopSeccomp: next } : {}),
+      },
+      f.journal,
+      helper,
+      '7'.repeat(64),
+      () => 'claude'
+    );
+    await expect(office.observeDestination(f.row)).resolves.toMatchObject({ original: f.row.destination });
+    answerStart(f.command);
+    await office.start(f.row, () => {});
+    expect(f.command.run).toHaveBeenCalledWith(['container', 'start', dest]);
+  });
+  it('a laptop made before the image carried a profile is not refused as changed by one that does', async () => {
+    const f = await dockerEncodedDestination();
+    f.row.destination = boxedOriginal(f.observed, subject, 'fixture', true);
+    const office = new DockerEmployeeEngine(
+      f.command,
+      'fixture',
+      f.resources,
+      { imageId: target, clientManifestDigest: '4'.repeat(64), sourceImageIds: [image], laptopSeccomp },
+      f.journal,
+      helper,
+      '7'.repeat(64),
+      () => 'claude'
+    );
+    await expect(office.observeDestination(f.row)).resolves.toMatchObject({ original: f.row.destination });
+    expect(f.observed.HostConfig.SecurityOpt).toEqual(['no-new-privileges']);
+  });
+  it('gives a continued laptop the current profile in place of what its source had', async () => {
+    for (const before of [
+      [laptopSeccomp.securityOpt, 'no-new-privileges'],
+      ['no-new-privileges', 'seccomp=unconfined'],
+      ['seccomp:unconfined', 'no-new-privileges=false'],
+      ['no-new-privileges'],
+    ]) {
+      const f = fixture('7'.repeat(64), false, 'claude', undefined, laterLaptopSeccomp);
+      f.source.HostConfig.SecurityOpt = [...before, 'label=disable'];
+      f.row.original = boxedOriginal(f.source, subject, 'fixture');
+      await f.engine.createDestination(f.row, () => {});
+      expect((f.created()!.HostConfig as Record<string, unknown>).SecurityOpt).toEqual([
+        'label=disable',
+        'no-new-privileges',
+        laterLaptopSeccomp.securityOpt,
+      ]);
+      expect(f.created()!.Labels).toMatchObject({ 'reverie.boxed.perf': 'task-v2:' + laterLaptopSeccomp.digest });
+    }
+  });
+  it('makes the next laptops without the profile once the engine refuses to start one for it', async () => {
+    const f = await dockerEncodedDestination(false, 'claude', undefined, laptopSeccomp);
+    f.row.destination = boxedOriginal(f.observed, subject, 'fixture', true);
+    const said = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const run = vi.mocked(f.command.run).getMockImplementation()!;
+    let answer = 'Error response from daemon: no space left on device';
+    vi.mocked(f.command.run).mockImplementation(async (args, input) => {
+      if (args[0] === 'container' && args[1] === 'start') throw new Error(answer);
+      return run(args, input);
+    });
+    // Another refusal says nothing about the profile, and the profile stays.
+    await expect(f.engine.start(f.row, () => {})).rejects.toThrow('no space left on device');
+    expect(said).not.toHaveBeenCalled();
+    answer =
+      'Error response from daemon: seccomp is not enabled in your kernel, cannot run a custom seccomp profile';
+    await expect(f.engine.start(f.row, () => {})).rejects.toThrow('seccomp is not enabled');
+    expect(said).toHaveBeenCalledOnce();
+    // The laptop the ladder builds next is not given the profile, nor the copy its source carries.
+    f.source.HostConfig.SecurityOpt = [laptopSeccomp.securityOpt, 'no-new-privileges'];
+    f.row.original = boxedOriginal(f.source, subject, 'fixture');
+    delete f.row.destination;
+    vi.mocked(f.command.run).mockImplementation(async (args, input) =>
+      args[0] === 'container' && args[1] === 'inspect' ? JSON.stringify([f.source]) : run(args, input)
+    );
+    await f.engine.createDestination(f.row, () => {});
+    expect((f.created()!.HostConfig as Record<string, unknown>).SecurityOpt).toEqual(['no-new-privileges']);
+    expect(f.created()!.Labels).not.toHaveProperty('reverie.boxed.perf');
+    said.mockRestore();
+  });
+  it('never carries a switched-off syscall filter into a new laptop, with or without a profile', async () => {
+    for (const unconfined of ['seccomp=unconfined', 'seccomp:unconfined']) {
+      const f = fixture();
+      f.source.HostConfig.SecurityOpt = [unconfined, 'no-new-privileges'];
+      f.row.original = boxedOriginal(f.source, subject, 'fixture');
+      await f.engine.createDestination(f.row, () => {});
+      expect((f.created()!.HostConfig as Record<string, unknown>).SecurityOpt).toEqual(['no-new-privileges']);
+    }
   });
   it.each([false, null])('known effective OOM-enabled form %j preserves the original complete descriptor', (value) => {
     const f = fixture();

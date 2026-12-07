@@ -71,6 +71,7 @@ import {
 import { DockerResourceRepairJournal } from './docker-resource-repair-journal.js';
 import { PackagedDockerEngineCommand } from './docker-engine-command.js';
 import { DockerWorkerReattachHelper } from './docker-worker-reattach-helper.js';
+import { readLaptopSeccomp } from './docker-laptop-seccomp.js';
 import type { DockerEmployeeBinding, DockerEmployeeContinuationRecord } from './docker-employee-continuation-data.js';
 import { DockerOwnerStopDiagnostic, DockerOwnerStopDiagnosticError } from './docker-owner-stop-status.js';
 import { registerDockerOwnerStopRoutes } from './web/routes/docker-owner-stop-routes.js';
@@ -561,6 +562,8 @@ export class DockerEmployeeRuntime {
             'reverie-boxed-anchor-' + boxId.slice(0, 32), configuration.helperImageId, boxId
           ),
       }, revisions);
+    // The image's own profile for every laptop made from now on. An image without one makes laptops as before.
+    const laptopSeccomp = readLaptopSeccomp();
     const engine = new DockerEmployeeEngine(
       command,
       configuration.deployment,
@@ -570,6 +573,7 @@ export class DockerEmployeeRuntime {
         clientManifestDigest: configuration.clientManifestDigest,
         sourceImageIds: configuration.sourceImageIds,
         ...(configuration.workerGpu ? { workerGpu: configuration.workerGpu } : {}),
+        ...(laptopSeccomp ? { laptopSeccomp } : {}),
       },
       store,
       configuration.helperImageId,

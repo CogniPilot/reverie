@@ -60,6 +60,12 @@ import {
   type DockerWorkerGpu,
 } from './docker-worker-gpu.js';
 import { DockerWorkerGpuAvailability, dockerGpuRefusal } from './docker-worker-gpu-availability.js';
+import {
+  isSeccompOption,
+  isSeccompUnconfined,
+  laptopSeccompLabel,
+  type DockerLaptopSeccomp,
+} from './docker-laptop-seccomp.js';
 import type { SessionDocker } from './types.js';
 import { DOCKER_PROVIDER_VIEW_ENV, DOCKER_PROVIDER_VIEW_PROGRAM, dockerProviderRuntimeArguments, dockerPlanProviderSelection } from './docker-employee-provider-view-native.js';
 export { PackagedDockerEngineCommand, type DockerEngineCommand } from './docker-engine-command.js';
@@ -82,6 +88,8 @@ export interface DockerContainedResourceController {
 }
 export interface DockerEmployeeImageConfiguration {
   readonly workerGpu?: DockerWorkerGpu;
+  /** The office image's seccomp profile for every new laptop: per-task `perf` (docker-laptop-seccomp.ts). */
+  readonly laptopSeccomp?: DockerLaptopSeccomp;
   readonly imageId: string;
   readonly clientManifestDigest: string;
   /** Accepted actual source base image IDs. No runtime request can add a base. */
@@ -389,6 +397,8 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
   readonly #planInstaller: DockerPlanInstaller;
   readonly #ephemeral: DockerEphemeralRestoration | undefined;
   readonly #reattached = new Map<string, { row: string; state: ReturnType<typeof containerReadState> }>();
+  /** The engine refused to start a laptop for its perf profile, in this office process (`#seccompRefusal`). */
+  #seccompRefused = false;
   constructor(
     private readonly command: DockerEngineCommand,
     private readonly deployment: string,
@@ -1185,9 +1195,20 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     const sourceSecurity = sourceHost.SecurityOpt ?? [];
     if (!Array.isArray(sourceSecurity) || sourceSecurity.some((value) => typeof value !== 'string'))
       refuse('DOCKER_CONTINUATION_SECURITY_OPTIONS_UNKNOWN');
+    // Every new laptop gets the office image's own profile, whatever its source had: a laptop made before the image
+    // carried one gains it here, and a later image's profile replaces an earlier one. The syscall filter is never
+    // switched off, with or without a profile. After the engine refused the profile (`#seccompRefusal`), a laptop
+    // gets the engine's default filter and nothing of its source's.
+    const carried = this.workerImage.laptopSeccomp,
+      seccomp = this.#seccompRefused ? undefined : carried;
     host.SecurityOpt = [
-      ...sourceSecurity.filter((value) => !/^no-new-privileges(?:[=:].*)?$/.test(value)),
+      ...sourceSecurity.filter(
+        (value) =>
+          !/^no-new-privileges(?:[=:].*)?$/.test(value) &&
+          !(carried ? isSeccompOption(value) : isSeccompUnconfined(value))
+      ),
       'no-new-privileges',
+      ...(seccomp ? [seccomp.securityOpt] : []),
     ];
     const gpu = withGpuProfile ? this.workerImage.workerGpu : undefined;
     // A laptop made without the deployment's GPU requests no CDI device of it at all, whatever its source did.
@@ -1268,6 +1289,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
         'org.reverie.worker-client.manifest': row.workerImage.clientManifestDigest,
         ...(gpu ? { [workerGpuLabel]: dockerContinuationDigest(gpu) } : {}),
         ...(withheld ? { [workerGpuWithheldLabel]: dockerContinuationDigest(withheld) } : {}),
+        ...(seccomp ? { [laptopSeccompLabel]: seccomp.policy + ':' + seccomp.digest } : {}),
       },
       ...(networks ? { NetworkingConfig: { EndpointsConfig: networks } } : {}),
       HostConfig: host,
@@ -1622,9 +1644,28 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       await this.command.run(['container', 'start', raw.Id]);
     } catch (error) {
       if (withGpu) this.#gpuRefusal(row, error);
+      this.#seccompRefusal(raw, error);
       throw error;
     }
     if (withGpu) this.gpu.attached();
+  }
+  /**
+   * The engine would not start a laptop that carries the perf profile, and its own words name seccomp (a daemon or
+   * kernel without seccomp, a profile it cannot load). No laptop is kept down for its profiler: from here on this
+   * office process makes laptops with the engine's default filter. The refused laptop stays held and is rebuilt by
+   * the ordinary ladder, without the profile. A new office process tries the profile again.
+   */
+  #seccompRefusal(raw: DockerEmployeeInspect, error: unknown): void {
+    if (
+      this.#seccompRefused ||
+      raw.Config.Labels?.[laptopSeccompLabel] === undefined ||
+      !/seccomp/i.test(error instanceof Error ? error.message : '')
+    )
+      return;
+    this.#seccompRefused = true;
+    console.warn(
+      '[docker] the container engine refused to start a laptop with its perf profile; until this office restarts, new laptops get the engine default filter'
+    );
   }
   async observeCodexWorkspace(
     row: DockerEmployeeContinuationRecord,

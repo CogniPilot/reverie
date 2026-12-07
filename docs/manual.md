@@ -455,10 +455,11 @@ echo 'kernel.perf_event_paranoid = 1' | sudo tee /etc/sysctl.d/90-reverie-perf.c
 
 This is optional host setup; Reverie does not change the host setting at startup.
 Container profiling also needs `perf` installed and a container syscall policy
-that permits `perf_event_open`. The host setting alone does not enable it in
-existing laptops. Their profiling policy must be selected before creation;
-changing that policy requires recreating the affected laptop. No per-run `sudo`
-is needed once the host and laptop permissions are configured.
+that permits `perf_event_open`. Every laptop the office creates has both: the
+laptop image carries `perf`, and the office image carries the per-task profile
+it gives each new laptop ([per-task perf policy](worker-task-perf.md)). A laptop
+created before the office image carried that profile gains it when it is next
+rebuilt; no laptop is restarted for it. No per-run `sudo` is needed.
 
 ## Office handbook
 
