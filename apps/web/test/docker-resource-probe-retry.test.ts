@@ -22,6 +22,7 @@ vi.mock('node:child_process', async (original) => {
   };
 });
 import { PackagedDockerEngineCommand, dockerResourceProbeReadRace } from '../src/docker-engine-command.js';
+import { DockerEmployeeContinuationError } from '../src/docker-employee-continuation.js';
 import { fixture, policy, helper, deployment } from './helpers/docker-resource-physical.js';
 import { DockerContainedResources, DOCKER_PROBE_RACE_PAUSES_MS } from '../src/docker-contained-resource-controller.js';
 const marker = 'BOXED_RESOURCE_IO: No such process (os error 3); effectIssued=false\n';
@@ -243,7 +244,15 @@ describe('bounded whole resource probe retries', () => {
           throw await actualRace(args, 30000, line);
         }
       });
-      await expect(f.controller.read(f.row())).rejects.toThrow('PROCESS_EXITED');
+      const refused = await f.controller.read(f.row()).catch((error: unknown) => error);
+      // A refusal with its own code, as a read that ran out of time is: whoever asked can say what happened. The
+      // receipt of the race has no code, and reached the limits check of the supervisor as a bare `Error`.
+      expect(refused).toBeInstanceOf(DockerEmployeeContinuationError);
+      expect(refused).toMatchObject({
+        code: 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED',
+        message: 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED',
+        status: 409,
+      });
       expect(faults).toBe(8);
       expect(() => f.controller.existingPolicy(f.row(), policy)).toThrow();
     }

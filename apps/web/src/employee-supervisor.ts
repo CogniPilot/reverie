@@ -1256,20 +1256,22 @@ export class EmployeeSupervisor {
     this.#limitsDue.set(employee.id, now + this.limits.limitsCheckMs);
     const guard = this.#identityGuard(employee);
     const flight = { employee, at: now, givenUp: false };
+    // What a check that failed said of itself. For the console and the audit trail only, never for the report.
+    let said: string | undefined;
     const work = (async (): Promise<SupervisorActionResult | undefined> => {
       try {
         guard();
         return await keep(employee, guard);
       } catch (error) {
-        return error instanceof SupervisorStopped
-          ? { outcome: 'busy', detail: error.message }
-          : { outcome: 'failed', detail: describe(error) };
+        if (error instanceof SupervisorStopped) return { outcome: 'busy', detail: error.message };
+        said = explain(error);
+        return { outcome: 'failed', detail: describe(error) };
       }
     })()
       .then((result) => {
         if (flight.givenUp) return void this.#limitsHung.delete(employee.id);
         this.#acting.delete(employee.id);
-        this.#limitsChecked(employee, result, now);
+        this.#limitsChecked(employee, result, now, said);
       })
       .finally(() => {
         if (this.#limitsFlight === flight) this.#limitsFlight = undefined;
@@ -1335,16 +1337,22 @@ export class EmployeeSupervisor {
   }
 
   /** Record one limits check. A line and an audit entry are written when limits were put back, and once when a
-   * check starts to be refused or to fail; a check that found everything in place says nothing. */
-  #limitsChecked(employee: SupervisedEmployee, result: SupervisorActionResult | undefined, at: number): void {
+   * check starts to be refused or to fail; a check that found everything in place says nothing. `said` is what a
+   * failure said of itself: it goes on that line and into that entry, and never into the report. */
+  #limitsChecked(
+    employee: SupervisedEmployee,
+    result: SupervisorActionResult | undefined,
+    at: number,
+    said?: string
+  ): void {
     const before = this.#limits.get(employee.id);
     if (!result) {
       this.#limits.delete(employee.id);
       return;
     }
     if (result.outcome === 'busy') {
-      // Another operation held the employee and nothing was tried: the earlier finding stands, and this is asked
-      // again soon.
+      // Another operation held the employee, or the check lost its read to a laptop at work, and nothing was
+      // tried: the earlier finding stands, and this is asked again soon.
       this.#limitsDue.set(employee.id, at + LIMITS_BUSY_RETRY_MS);
       return;
     }
@@ -1366,7 +1374,7 @@ export class EmployeeSupervisor {
     try {
       this.ports.log(
         `[supervisor] ${employee.name} (${employee.id}): keep-limits -> ${entry.outcome}` +
-          `${entry.detail ? ' ' + entry.detail : ''}`
+          `${entry.detail ? ' ' + entry.detail : ''}${said ? ' (' + said + ')' : ''}`
       );
       this.ports.audit({
         admin: 'office supervisor',
@@ -1377,6 +1385,7 @@ export class EmployeeSupervisor {
           sessionId: employee.sessionId,
           outcome: entry.outcome,
           ...(entry.detail ? { detail: entry.detail } : {}),
+          ...(said ? { error: said } : {}),
         },
       });
     } catch {
@@ -2234,4 +2243,35 @@ function describe(error: unknown): string {
   const code = typeof value.code === 'string' && /^[A-Z][A-Z0-9_]{1,96}$/.test(value.code) ? value.code : undefined;
   const name = typeof value.name === 'string' && /^[A-Za-z]{1,40}$/.test(value.name) ? value.name : 'Error';
   return code ?? name;
+}
+
+/** The longest text a failure gets on the console and in the audit trail, and how much of that is its start. */
+const EXPLANATION_LENGTH = 600;
+const EXPLANATION_START = 200;
+/** One line of at most `EXPLANATION_LENGTH` characters. A longer text keeps its start and its end: a command that
+ * failed names itself first and prints what went wrong last. */
+function clip(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  const line = text.replace(/[\s\u0000-\u001f\u007f-\u009f]+/g, ' ').trim();
+  if (line.length <= EXPLANATION_LENGTH) return line;
+  return line.slice(0, EXPLANATION_START) + ' … ' + line.slice(EXPLANATION_START + 3 - EXPLANATION_LENGTH);
+}
+/**
+ * What a failure said of itself, for the office's own console and audit trail, where the next reader has nothing
+ * else to go on: its type, its code, how a child process ended, and its message. Never part of a report:
+ * `describe` is, because a message may quote a command or a path.
+ */
+function explain(error: unknown): string {
+  if (!error || typeof error !== 'object') return typeof error === 'string' ? clip(error) : 'unknown failure';
+  const value = error as { name?: unknown; code?: unknown; signal?: unknown; killed?: unknown; message?: unknown };
+  const facts = [
+    typeof value.name === 'string' && value.name ? value.name : 'Error',
+    ...(typeof value.code === 'string' && value.code ? ['code ' + value.code] : []),
+    ...(typeof value.code === 'number' ? ['exit status ' + value.code] : []),
+    ...(typeof value.signal === 'string' && value.signal ? ['signal ' + value.signal] : []),
+    // A child process the office ended itself, at its time limit or its output limit.
+    ...(value.killed === true ? ['ended by the office'] : []),
+  ];
+  const message = typeof value.message === 'string' && value.message !== value.code ? value.message : '';
+  return clip(facts.join(', ') + (message ? ': ' + message : ''));
 }
