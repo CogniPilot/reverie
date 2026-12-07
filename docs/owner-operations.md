@@ -893,7 +893,15 @@ takes no step; the plan fallback and the crash wake leave it alone; the
 model service types no `/model`; and the assignment goal service types
 neither a rules reminder nor a goal, and waits further until
 chat delivery has put that employee's deliveries from before the restart back
-in its queue (the employee's `assignmentGoal.waiting` says which).
+in its queue (the employee's `assignmentGoal.waiting` says which). The
+employee's own calls to the office in that time are not refused as a bad
+sign-in: the office answers them 503 with `Retry-After` and
+`Docker worker identity not ready: the office restarted and is still
+reconnecting to this laptop`, before any route runs. The laptop's `reverie`
+says once that it waits, sends the same call again every three seconds for up
+to 90 seconds, and prints that answer if the terminal is still not attached
+then; a hook does not wait. A credential the record does not select is
+refused with 403 as at any other time.
 
 From the deadline on, an attach that hangs keeps nothing waiting: the
 supervisor sees a terminal that is not connected (`viewer-lost`) and repairs

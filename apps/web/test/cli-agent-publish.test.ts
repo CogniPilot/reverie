@@ -20,6 +20,8 @@ import {
   type Exec,
   type PublishDeps,
 } from '../src/cli-agent-publish.js';
+import { waitForOfficeReconnect } from '../src/cli-agent.js';
+import { DOCKER_WORKER_IDENTITY_RECONNECTING } from '../src/docker-worker-identity.js';
 
 const NAME = 'James Goppert';
 const EMAIL = '473772+jgoppert@users.noreply.github.com';
@@ -391,6 +393,36 @@ describe('agent seal', () => {
       expect(f.err.join('\n')).toContain(expected);
       expect(existsSync(join(dir, 'source.bundle')) || existsSync(join(dir, 'SHA256SUMS')), expected).toBe(false);
     }
+  });
+
+  it('waits for an office that restarted and is still reconnecting, and names that when the roster stays unread', async () => {
+    git(author, ['switch', '-q', '-c', 'seal-restart', 'origin/main']);
+    commit('restart.txt', 'one\n', signedMessage('feat: seal after a restart'));
+    const reconnecting = { status: 503, text: DOCKER_WORKER_IDENTITY_RECONNECTING };
+    // Refused for as long as the command runs: the check fails with the office's own words, and nothing is written.
+    const refused = fake();
+    refused.deps.request = (async () => reconnecting) as unknown as PublishDeps['request'];
+    const unread = draft('seal-restart');
+    expect(await agentSeal(refused.deps, sealOptions(unread, 'seal-restart'))).toBe(4);
+    expect(refused.err.join('\n')).toContain(
+      'names: the company roster could not be read for the name scan (HTTP 503 Docker worker identity not ready: ' +
+        'the office restarted and is still reconnecting to this laptop.'
+    );
+    expect(existsSync(join(unread, 'SHA256SUMS'))).toBe(false);
+    // A laptop's own transport waits the restart out: the same command seals.
+    const f = fake();
+    const answer = f.deps.request;
+    let refusals = 2;
+    const sleeps: number[] = [];
+    f.deps.ctx = { workerIdentity: 'laptop-credential' } as PublishDeps['ctx'];
+    f.deps.request = waitForOfficeReconnect(
+      (async (ctx: PublishDeps['ctx'], req: Parameters<PublishDeps['request']>[1]) =>
+        refusals-- > 0 ? reconnecting : answer(ctx, req)) as PublishDeps['request'],
+      { sleep: async (ms) => void sleeps.push(ms) }
+    );
+    expect(await agentSeal(f.deps, sealOptions(draft('seal-restart'), 'seal-restart'))).toBe(0);
+    expect(sleeps).toHaveLength(2);
+    expect(f.out.at(-1)).toContain('sealed seal-restart at');
   });
 
   it('never reseals a directory that already holds a sealed packet', async () => {

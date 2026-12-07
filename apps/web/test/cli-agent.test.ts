@@ -33,6 +33,9 @@ import {
   inputRefusal,
   isSelfSession,
   MIN_ID_PREFIX_LENGTH,
+  OFFICE_RECONNECT_POLL_MS,
+  OFFICE_RECONNECT_WAIT_MS,
+  waitForOfficeReconnect,
   parsePositiveInt,
   registerAgentCommands,
   resolveAgentContext,
@@ -44,6 +47,7 @@ import {
   type RequestOptions,
 } from '../src/cli-agent.js';
 import { readReverieEnvFile } from '../src/reverie-credentials.js';
+import { DOCKER_WORKER_IDENTITY_RECONNECTING } from '../src/docker-worker-identity.js';
 
 const SELF = '00000004-0004-4000-8000-000000000004';
 const OTHER = '00000024-002a-4000-8000-000000000038';
@@ -749,6 +753,75 @@ describe('option parsing', () => {
     const opaque = { status: 500, text: '', json: { success: false, error: { code: 7 } } } as unknown as ApiResponse;
     expect(describeFailure(opaque)).toBe('ERROR: {"code":7} (HTTP 500)');
     for (const response of [nested, framework, opaque]) expect(describeFailure(response)).not.toContain('[object Object]');
+  });
+});
+
+// ─────────────────────────────────────────────────────────────────────────────
+// An office that restarted and is still reconnecting to this laptop
+// ─────────────────────────────────────────────────────────────────────────────
+
+describe('waitForOfficeReconnect', () => {
+  const reconnecting: ApiResponse = { status: 503, text: DOCKER_WORKER_IDENTITY_RECONNECTING };
+  const ok: ApiResponse = { status: 200, json: { success: true, data: { posted: true } }, text: '' };
+  const laptop = ctx({ workerIdentity: 'laptop-credential' });
+  const post: RequestOptions = { method: 'POST', path: '/api/v1/chatrooms/r/messages', body: { text: 'hi' } };
+  /** A transport that answers from a queue (its last answer from then on) on a clock only `sleep` moves. */
+  function office(answers: ApiResponse[]) {
+    const sent: RequestOptions[] = [];
+    const sleeps: number[] = [];
+    const notices: string[] = [];
+    let clock = 0;
+    const request = waitForOfficeReconnect(
+      async (_ctx, options) => {
+        sent.push(options);
+        return answers[Math.min(sent.length, answers.length) - 1]!;
+      },
+      {
+        now: () => clock,
+        sleep: async (ms) => {
+          sleeps.push(ms);
+          clock += ms;
+        },
+        notice: (line) => notices.push(line),
+      }
+    );
+    return { request, sent, sleeps, notices };
+  }
+
+  it('sends the same request again until the office has attached the laptop, saying once that it waits', async () => {
+    const o = office([reconnecting, reconnecting, ok]);
+    expect(await o.request(laptop, post)).toBe(ok);
+    expect(o.sent).toEqual([post, post, post]);
+    expect(o.sleeps).toEqual([OFFICE_RECONNECT_POLL_MS, OFFICE_RECONNECT_POLL_MS]);
+    expect(o.notices).toEqual([
+      'The office restarted and is reconnecting to this laptop; waiting for it (up to 90 s).',
+    ]);
+  });
+
+  it('gives up after its bound and returns the answer that says what happened', async () => {
+    const o = office([reconnecting]);
+    const res = await o.request(laptop, post);
+    expect(res).toBe(reconnecting);
+    expect(o.sleeps.reduce((sum, ms) => sum + ms, 0)).toBe(OFFICE_RECONNECT_WAIT_MS);
+    expect(o.sent).toHaveLength(OFFICE_RECONNECT_WAIT_MS / OFFICE_RECONNECT_POLL_MS + 1);
+    expect(describeFailure(res)).toBe(
+      'HTTP 503 Docker worker identity not ready: the office restarted and is still reconnecting to this laptop. ' +
+        'Nothing is wrong with the sign-in; try again in a minute.'
+    );
+  });
+
+  it('waits for nothing else: a refused credential, another 503, or a caller that is not a laptop', async () => {
+    const refused: ApiResponse = { status: 403, text: 'Docker worker identity refused' };
+    const shuttingDown = apiError(503, 'ERROR', 'Service Unavailable');
+    for (const answer of [refused, shuttingDown, ok]) {
+      const o = office([answer, ok]);
+      expect(await o.request(laptop, post)).toBe(answer);
+      expect(o.sent).toHaveLength(1);
+      expect(o.notices).toEqual([]);
+    }
+    const human = office([reconnecting, ok]);
+    expect(await human.request(ctx({ auth: { username: 'joe', password: 'pw' } }), post)).toBe(reconnecting);
+    expect(human.sent).toHaveLength(1);
   });
 });
 
