@@ -121,10 +121,12 @@ function phoneAlertAllows(
   const direct = unique && textMentions(message.text, name);
   // Silent: only the owner's direct @mention or his @everyone. Vibrate: a direct @mention from anyone.
   if (owner) return direct || textMentions(message.text, 'everyone');
-  // A bot post addressed to this one member (an assignment check-in) is direct contact, like a mention.
+  // A bot or office post addressed to this one member (an assignment check-in, a plan move request it must approve)
+  // is direct contact, like a mention. Without the office's own posts here, an employee on the default Vibrate never
+  // received its plan move request, which then expired unseen.
   const addressed =
     !!sessionId &&
-    message.from.kind === 'bot' &&
+    (message.from.kind === 'bot' || message.from.kind === 'system') &&
     Array.isArray(message.to) &&
     message.to.length === 1 &&
     message.to[0] === sessionId;
@@ -2455,6 +2457,18 @@ export class ChatroomService {
     const message = this.post(roomId, { kind: 'system', name: 'system' }, text, present ? [sessionId] : 'all', { deliver: false });
     this.delivery.deliverMessage(room, message, [sessionId], this.nameOf, new Set([sessionId]), !present);
     return message;
+  }
+
+  /**
+   * Types an office post that is addressed to one member into that member's pane, as for a direct message. A post from the
+   * office itself has no recipients of its own (`messageRecipients`), so without this it is only seen when the member reads
+   * the room. Nothing happens for a member who is not in the room or a message that is gone.
+   */
+  deliverToMember(roomId: string, messageId: string, sessionId: string): void {
+    const room = this.store.get(roomId);
+    const message = room?.messages.find((item) => item.id === messageId && !item.deleted);
+    if (!room || !message || !room.members.some((m) => m.sessionId === sessionId)) return;
+    this.delivery.deliverMessage(room, message, [sessionId], this.nameOf, new Set([sessionId]));
   }
 
   /** Throws unless this bot may post in this room now: allowlisted, room there and open, under its hourly cap. */

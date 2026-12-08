@@ -140,6 +140,21 @@ describe('Silent: only an owner @mention or @everyone gets through', () => {
       } finally { await t.service.stop(); }
     });
 
+  it.each([[undefined, true], ['vibrate', true], ['silent', false]] as const)(
+    'an office post addressed to the member alone (a plan move request) is direct contact on %s: %s', async (mode, reaches) => {
+      const t = await setup(mode);
+      try {
+        const plans = { kind: 'system', name: 'Plans' } as const;
+        const addressed = t.service.post(t.room.id, plans, 'The owner requested plan move m1 for this expert.', ['a']);
+        t.service.deliverToMember(t.room.id, addressed.id, 'a');
+        const roomWide = t.service.post(t.room.id, plans, 'room-wide plans note held', 'all');
+        expect([addressed, roomWide].map(t.wakes)).toEqual([reaches, false]);
+        const out = await t.flush();
+        expect(out.includes('requested plan move m1')).toBe(reaches);
+        expect(out).not.toContain('held');
+      } finally { await t.service.stop(); }
+    });
+
   it('an explicit Ring is unchanged: owner force-wakes, others deliver without a force-wake', async () => {
     const t = await setup('ring');
     try {
