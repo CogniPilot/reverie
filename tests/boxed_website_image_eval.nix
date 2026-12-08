@@ -15,7 +15,9 @@ let
     Cmd = [ "reverie" "web" "--host" "0.0.0.0" "--port" "3000" ];
     Env = [ "KEPT=yes" ]; User = "1000:100"; Labels.kept = "yes";
   };
-  makeWithRuntime = privateAccessRuntime: runtimeConfiguration: selectedConfig: import ../nix/boxed-website-image.nix {
+  makeWithRuntime = privateAccessRuntime: makeWithPerf null privateAccessRuntime;
+  makeWithPerf = laptopTaskPerfPolicy: privateAccessRuntime: runtimeConfiguration: selectedConfig: import ../nix/boxed-website-image.nix {
+    inherit laptopTaskPerfPolicy;
     pkgs = {
       writeText = _: bytes: assert builtins.fromJSON bytes == runtimeConfiguration;
         "/nix/store/controlled-boxed-configuration";
@@ -61,6 +63,18 @@ let
       }
       && builtins.match ".*controlled-tailscale/bin/tailscaled usr/local/libexec/reverie-tailscale/.*"
         selected.extraCommands != null;
+    # The laptop perf profile and its manifest are copied as real root-owned files beside the configuration.
+    laptopPerfProfileAbsentUnlessGiven = builtins.match ".*laptop-seccomp.*" image.extraCommands == null;
+    laptopPerfProfileCopied = let
+      selected = makeWithPerf "/nix/store/controlled-laptop-perf" null cfg baseConfig;
+    in builtins.match ".*cp /nix/store/controlled-laptop-perf/share/reverie/task-perf-seccomp\\.json etc/reverie/laptop-seccomp\\.json.*"
+        selected.extraCommands != null
+      && builtins.match ".*cp /nix/store/controlled-laptop-perf/share/reverie/worker-perf-profile\\.json etc/reverie/laptop-seccomp-manifest\\.json.*"
+        selected.extraCommands != null
+      && builtins.match ".*chmod 0444 etc/reverie/laptop-seccomp\\.json etc/reverie/laptop-seccomp-manifest\\.json.*"
+        selected.extraCommands != null
+      && builtins.match ".*chown -R 0:0 etc/reverie\n.*" selected.fakeRootCommands != null
+      && selected.passthru.runtimeConfiguration == cfg && selected.config == image.config;
     approvedOptionalHelperPreserved = accepts (cfg // { memoryHighHelperImageId = "sha256:${id}"; }) baseConfig;
     approvedOptionalPoolRestorePreserved = let
       selected = cfg // { poolRestoreHelperImageId = "sha256:${builtins.concatStringsSep "" (builtins.genList (_: "b") 64)}"; };

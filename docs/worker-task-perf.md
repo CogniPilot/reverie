@@ -20,6 +20,72 @@ on every host. Confirm each seat's actual cgroup parent and effective CPU mask
 after activation. An inactive slice or a configured parent string does not prove
 attachment; Docker's empty `CpusetCpus` alone proves neither pinning nor its absence.
 
+## Docker office laptops: on by default
+
+Every laptop the Docker-contained office creates gets one fixed seccomp profile, so
+`perf stat`, `perf record` and `perf report` work on the agent's own processes with
+no per-employee set-up. Docker's own default filter refuses `perf_event_open` to a
+container without CAP_PERFMON, and no laptop has or is given that capability.
+
+**Where the profile comes from.** `laptopTaskPerfPolicy` is the same build-only
+producer and derivation as the outputs below (`nix/worker-perf-profile.nix`),
+applied to the pinned Docker default filter itself (`workerDockerSeccomp.upstream`)
+with the `task-v2` rule. It deliberately does not start from `workerDockerSeccomp`:
+that profile also opens the namespace calls (`unshare`, `mount`, `setns` and others)
+that rootless Docker needs, and a laptop of the Docker office never had them.
+`lib.mkBoxedWebsiteImage` copies the profile and the producer's manifest into the
+office image as `/etc/reverie/laptop-seccomp.json` and
+`/etc/reverie/laptop-seccomp-manifest.json`, root-owned and read-only. The flake
+check `laptopTaskPerfPolicy` runs the producer's own `--verify-manifest` on it and
+requires the pinned default plus exactly one rule.
+
+**How it is applied.** The office reads both files once when it starts
+(`apps/web/src/docker-laptop-seccomp.ts`), checks the profile against the manifest's
+SHA-256 and passes it byte for byte as the `seccomp=` entry of
+`HostConfig.SecurityOpt`. There is one create call for a laptop an agent runs in
+(`DockerEmployeeEngine`), and the first laptop, a rebuild, a continuation, a
+plan-move candidate and a reprovision all go through it. The laptop also carries
+the label `reverie.boxed.perf=task-v2:<sha256 of the profile>`. A profile the
+laptop's source had is replaced by the current image's.
+
+**What is not granted.** No capability is added (`CapDrop: ALL` as before), the
+laptop is not privileged, and `seccomp=unconfined` is never used: such an entry on
+a source is dropped. The one rule admits a call that names a task (`pid >= 0`) with
+the known flags, so `perf stat -a`, `perf stat -C 0` and `perf record -a` stay
+refused. `perf_event_paranoid`, task credentials, the PID namespace and LSM checks
+still apply to every call; at the declared default of 2 only user-space events of
+the caller's own processes are measurable. `task-v2` is used instead of `task-v1`
+because an ordinary `perf record` with inheritance opens one event per CPU for its
+task, which `task-v1` refuses. With `task-v1` only `--per-thread` works, and that
+does not follow the threads a program starts.
+
+`perf record` prints two lines such as `perf_event_open(..., PERF_FLAG_FD_CLOEXEC)
+failed with unexpected error 1` before it records. That is perf probing with a
+system-wide request, which is refused; the recording is not affected.
+
+**Laptops that already exist.** A running container cannot be given a new filter,
+and no laptop is restarted for this. An existing laptop gets the profile the next
+time it is created anew: a rebuild, a continuation, a plan move or a reprovision.
+To give one employee the profile now, rebuild that laptop with the existing owner
+workflow (`POST /api/company/employees/:id/docker-rebuild/preview`, then `/apply`,
+then continue it). `docker ps --filter label=reverie.boxed.perf` lists the laptops
+that have it, and `perf stat -e task-clock:u true` inside a laptop is the proof.
+
+**When the image has no profile.** An office image built without the two files
+(`laptopTaskPerfPolicy = null`, or an older image), or with files that fail the
+checks, creates laptops with the engine's default filter as before and says so
+once in the office log. A laptop is never kept down for its profiler: if the
+engine refuses to start a laptop and names seccomp as the reason (a daemon or
+kernel without seccomp), the office makes the next laptops without the profile
+until it restarts, and the refused laptop is rebuilt by the ordinary recovery
+ladder. Building the image with `laptopTaskPerfPolicy = null` is the
+whole-office switch. The Docker office has no per-employee perf setting; the
+per-employee map described below belongs to the native broker and is unchanged.
+
+With a profile, the laptop's filter is the pinned Moby default rather than the
+filter built into the installed engine. Move the pin in
+`nix/worker-docker-profile.nix` when the engine's default moves.
+
 ## Real container acceptance
 
 ```sh

@@ -12,7 +12,7 @@ Before self-refresh, brief the account, model, effort, approved artifact and han
 
 ## Profile your workload
 
-With PERF enabled, use your regular laptop account to profile your own workload and threads with bounded buffers. Replace `./your-program`:
+New laptops permit `perf` for your own workload and threads. Use bounded buffers; replace `./your-program`:
 
 ```bash
 perf record --inherit --all-user --no-buildid-cache --no-buildid \
@@ -21,7 +21,7 @@ perf record --inherit --all-user --no-buildid-cache --no-buildid \
 perf report --stdio --input profile.data
 ```
 
-Keep the executable and symbols for reports. Policy permits per-process user-space events.
+Keep the executable and symbols for reports. Per-process user-space events only; an older laptop gains permission when rebuilt.
 
 ## Board decision requests
 

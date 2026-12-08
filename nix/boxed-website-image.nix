@@ -1,7 +1,9 @@
 # Packaging data only. Runtime identity, authority and Engine observations are
 # independently checked by DockerEmployeeRuntime. No live instance is read.
 { pkgs, baseImage, baseConfig, runtimeConfiguration, clientCapsule, name ? "reverie-boxed"
-, privateAccessRuntime ? null, gpuProjectionCompiler ? null }:
+, privateAccessRuntime ? null, gpuProjectionCompiler ? null
+# The task perf policy every new laptop is created with (flake.nix, laptopTaskPerfPolicy).
+, laptopTaskPerfPolicy ? null }:
 let
   cfg = runtimeConfiguration;
   clientRoot = "${clientCapsule}/opt/reverie-worker-client";
@@ -67,6 +69,13 @@ let
     Entrypoint = newEntrypoint;
     Labels = (baseConfig.Labels or {}) // { "org.reverie.tailscale" = "1"; };
   });
+  # Real root-owned files beside the configuration: the office hands the profile to the engine byte for byte and
+  # checks it against the producer's manifest first (apps/web/src/docker-laptop-seccomp.ts).
+  laptopSeccomp = if laptopTaskPerfPolicy == null then "" else ''
+    cp ${laptopTaskPerfPolicy}/share/reverie/task-perf-seccomp.json etc/reverie/laptop-seccomp.json
+    cp ${laptopTaskPerfPolicy}/share/reverie/worker-perf-profile.json etc/reverie/laptop-seccomp-manifest.json
+    chmod 0444 etc/reverie/laptop-seccomp.json etc/reverie/laptop-seccomp-manifest.json
+  '';
   gpu = cfg.workerGpu or null;
   baseConfiguration = pkgs.writeText "reverie-boxed-runtime.json"
     (builtins.toJSON (builtins.removeAttrs cfg [ "workerGpu" ]));
@@ -108,10 +117,11 @@ pkgs.dockerTools.buildLayeredImage {
     chmod -R a-w opt/reverie-worker-client
     cp ${configuration} etc/reverie/boxed-runtime.json
     chmod 0444 etc/reverie/boxed-runtime.json
+    ${laptopSeccomp}
     ${if privateAccessRuntime == null then "" else tailscale.install}
   '';
   fakeRootCommands = ''
-    chown 0:0 etc/reverie etc/reverie/boxed-runtime.json
+    chown -R 0:0 etc/reverie
     chown -R 0:0 opt/reverie-worker-client
     chown 0:0 opt
     chmod 0755 opt

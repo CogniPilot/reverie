@@ -51,6 +51,7 @@
     "humanTerminalToolkit",
     "imageCheck",
     "kokoro",
+    "laptopTaskPerfPolicy",
     "laptopTools",
     "launchGuard",
     "leaseCli",

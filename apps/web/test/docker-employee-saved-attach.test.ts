@@ -11,6 +11,7 @@ import {
   type RecordedDockerViewerClient,
 } from './helpers/recorded-docker-viewer.js';
 import { openDockerEmployeeRuntime } from '../src/docker-employee-runtime.js';
+import { laptopSeccompManifest, laptopSeccompProfile } from './helpers/laptop-seccomp-fixture.js';
 import { CompanyStore } from '../src/company-store.js';
 import { CompanyService } from '../src/company-service.js';
 import type { CompanyServiceDeps } from '../src/company-service.js';
@@ -1096,7 +1097,11 @@ describe('in-place Docker existing-view renewal', () => {
     expect(f.session.dockerContinuationViewCurrent).toBe(false);
     return { ...f, old, before };
   }
-  async function runtimeFixture(livePermissions: { claudeMode?: ClaudeMode; allowedTools?: string } = {}) {
+  async function runtimeFixture(
+    livePermissions: { claudeMode?: ClaudeMode; allowedTools?: string } = {},
+    /** Further files of the office image, by their fixed path, each mapped to a fixture file. */
+    imageFiles: Record<string, string> = {}
+  ) {
     const f = await running(livePermissions);
     const companyFile = new CompanyStore(join(dirname(f.path), 'company.json'));
     await companyFile.init();
@@ -1160,7 +1165,11 @@ describe('in-place Docker existing-view renewal', () => {
     const open = vi.isMockFunction(fs.openSync) ? vi.mocked(fs.openSync).getMockImplementation()! : fs.openSync,
       lstat = vi.isMockFunction(fs.lstatSync) ? vi.mocked(fs.lstatSync).getMockImplementation()! : fs.lstatSync;
     vi.spyOn(fs, 'openSync').mockImplementation(((name: fs.PathLike, flags: number, mode?: number) =>
-      open(name === '/etc/reverie/boxed-runtime.json' ? configPath : name, flags, mode)) as typeof fs.openSync);
+      open(
+        name === '/etc/reverie/boxed-runtime.json' ? configPath : (imageFiles[String(name)] ?? name),
+        flags,
+        mode
+      )) as typeof fs.openSync);
     vi.spyOn(fs, 'lstatSync').mockImplementation(((name: fs.PathLike, options?: unknown) =>
       lstat(name === '/etc/reverie/boxed-runtime.json' ? configPath : name, options as never)) as typeof fs.lstatSync);
     vi.stubEnv('REVERIE_RUNTIME_BACKEND', 'boxed-docker-v1');
@@ -1203,6 +1212,38 @@ describe('in-place Docker existing-view renewal', () => {
       return wire;
     };
   }
+  it('composes the office with the laptop perf profile at the fixed paths of its image', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'boxed-laptop-seccomp-'));
+    cleanup.push(async () => rmSync(directory, { recursive: true, force: true }));
+    const profile = laptopSeccompProfile(),
+      manifest = laptopSeccompManifest(profile);
+    fs.writeFileSync(join(directory, 'profile.json'), profile, { mode: 0o444 });
+    fs.writeFileSync(join(directory, 'manifest.json'), manifest, { mode: 0o444 });
+    const said = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await runtimeFixture(
+      {},
+      {
+        '/etc/reverie/laptop-seccomp.json': join(directory, 'profile.json'),
+        '/etc/reverie/laptop-seccomp-manifest.json': join(directory, 'manifest.json'),
+      }
+    );
+    expect(said).toHaveBeenCalledWith(
+      `[docker] new laptops are created with the perf profile task-v2 (sha256 ${JSON.parse(manifest.toString()).profileSHA256})`
+    );
+  });
+  it('composes the office of an image without a laptop perf profile, which makes laptops as before', async () => {
+    const said = vi.spyOn(console, 'log').mockImplementation(() => {});
+    await runtimeFixture(
+      {},
+      {
+        '/etc/reverie/laptop-seccomp.json': '/nonexistent/laptop-seccomp.json',
+        '/etc/reverie/laptop-seccomp-manifest.json': '/nonexistent/laptop-seccomp-manifest.json',
+      }
+    );
+    expect(said).toHaveBeenCalledWith(
+      '[docker] this office image carries no laptop perf profile; new laptops get the engine default filter'
+    );
+  });
   it('reports a stopped bound destination without opening a provider or launching one', async () => {
     const f = await runtimeFixture();
     f.sessions.delete(sid);

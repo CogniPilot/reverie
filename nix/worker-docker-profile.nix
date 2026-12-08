@@ -7,6 +7,8 @@ let
   };
 in pkgs.runCommand "reverie-worker-docker-seccomp.json" {
   nativeBuildInputs = [ producer ];
+  # The pinned Docker default itself, for a profile that must not carry the namespace rule added below.
+  passthru = { inherit upstream; };
 } ''
   reverie-policy-artifacts --base-profile ${upstream} --docker-profile-output "$out"
 ''
