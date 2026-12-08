@@ -1,4 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { ChatroomService } from '../src/chatroom-service.js';
+import { wakePayload } from './helpers/wake-payload.js';
 import { deliverPlanRequest, planRequestWorkerRouting, type PlanRequestMessages } from '../src/plan-request-prompt.js';
 import type { PlanRequestView } from '../src/plan-request.js';
 
@@ -214,4 +219,36 @@ it('preserves an already-read notice when approval or cancellation consumes the 
     m.lastSeen.mockReturnValue({ messageId: 'notice', at: 100 }); allowed = false;
   })).rejects.toThrow('no longer authorized');
   expect(m.deleteMessage).not.toHaveBeenCalled();
+});
+
+describe('a plan move request reaches the expert', () => {
+  it("is typed into the expert's pane on the default phone mode (Vibrate), not only posted to its room", async () => {
+    const writes: string[] = [];
+    const session = {
+      id: 'source', name: 'Alpha', mode: 'claude', status: 'idle', isWorking: true, pid: 42,
+      writeViaMux: async (text: string) => { writes.push(wakePayload(service, 'source', text)); return true; },
+    };
+    const service = new ChatroomService({
+      file: join(mkdtempSync(join(tmpdir(), 'plan-request-')), 'rooms.json'),
+      employeeOf: (id) => (id === 'source' ? 'employee-source' : undefined),
+      getSession: (id) => (id === 'source' ? session : undefined),
+      broadcast: () => {},
+      now: () => 1_000_000,
+    });
+    await service.init();
+    try {
+      expect(service.alertMode('source').mode).toBe('vibrate');
+      let rounds = 0;
+      await expect(
+        deliverPlanRequest(record, service, () => rounds < 2, async () => {
+          rounds++;
+          session.isWorking = false;
+          await service.delivery.flushAll();
+        })
+      ).rejects.toThrow('no longer authorized');
+      expect(writes.join("")).toContain("The owner requested plan move request for this expert");
+    } finally {
+      await service.stop();
+    }
+  });
 });

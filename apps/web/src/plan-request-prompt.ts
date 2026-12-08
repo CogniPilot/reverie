@@ -4,7 +4,8 @@ import type { ChatroomService } from './chatroom-service.js';
 import type { PlanRequestView } from './plan-request.js';
 import type { CompanyEmployee } from './company-types.js';
 
-export type PlanRequestMessages = Pick<ChatroomService, 'openDm' | 'post' | 'lastSeen' | 'deleteMessage'> & { displayTimeZone?(owner?: string): string };
+export type PlanRequestMessages = Pick<ChatroomService, 'openDm' | 'post' | 'lastSeen' | 'deleteMessage'> &
+  Partial<Pick<ChatroomService, 'deliverToMember'>> & { displayTimeZone?(owner?: string): string };
 
 /** Instruction compatibility DATA only, never decision authorization. */
 export function planRequestWorkerRouting(
@@ -45,6 +46,8 @@ export async function deliverPlanRequest(
   const message = messages.post(room.id, { kind: 'system', name: 'Plans' },
     text + ` This request expires at ${displayTime(record.expiresAt, messages.displayTimeZone?.(record.owner))}. Use ${command} list to inspect your pending requests.`,
     [record.sessionId]);
+  // The request is typed into the expert's pane like a direct message: posting alone only shows it in the room.
+  messages.deliverToMember?.(room.id, message.id, record.sessionId);
   const received = () => {
     const seen = messages.lastSeen(record.sessionId, room.id);
     return !!seen && (seen.messageId === message.id || seen.at > message.at);
