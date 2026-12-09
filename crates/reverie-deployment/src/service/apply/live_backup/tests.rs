@@ -81,6 +81,60 @@ fn a_bounded_delta_can_restore_the_source_during_the_reserved_window() {
 }
 
 #[test]
+fn a_timed_out_observation_after_a_confirmed_stop_allows_exactly_one_restore() {
+    crate::test_namespace::run(
+        "service::apply::live_backup::tests::a_timed_out_observation_after_a_confirmed_stop_allows_exactly_one_restore",
+        || {
+            let f = Fixture::new();
+            let source = "a".repeat(64);
+            let mut stopped = f.source.clone();
+            stopped["State"]["Running"] = json!(false);
+            stopped["State"]["Status"] = json!("exited");
+            stopped["State"]["Pid"] = json!(0);
+            let mut running = f.source.clone();
+            running["State"]["Running"] = json!(true);
+            running["State"]["Status"] = json!("running");
+            running["State"]["Pid"] = json!(std::process::id());
+            running["State"]["StartedAt"] = json!("source restored");
+            let stop = format!("POST /containers/{source}/stop?t=30");
+            let start = format!("POST /containers/{source}/start");
+            f.port.effect(stop.clone(), vec![(&source, stopped)]);
+            f.port.effect(start.clone(), vec![(&source, running)]);
+            f.ready_source();
+            let pins = f.service.pins(&f.operation).unwrap();
+            let now = Instant::now();
+            let error = f
+                .service
+                .apply_bounded_live(
+                    &f.operation,
+                    &pins,
+                    CutoverWindow {
+                        forward_end: now + Duration::from_millis(500),
+                        recovery_end: now + Duration::from_secs(5),
+                    },
+                    |deadline| {
+                        f.operation.attempt("stop-attempt")?;
+                        deadline.check()?;
+                        f.service.engine.stop(&source)?;
+                        f.port
+                            .withhold_once(&format!("GET /containers/{source}/json"));
+                        f.service.source_current(&f.operation, false).map(|_| ())
+                    },
+                )
+                .unwrap_err();
+            pins.close().unwrap();
+            assert_eq!(error.code(), "DEPLOYMENT_ENGINE_OBSERVATION_UNCONFIRMED");
+            assert!(
+                matches!(error.source_restore(), Some(SourceRestore::Restored)),
+                "{error:?}"
+            );
+            assert_eq!(f.port.posts(), [stop, start]);
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
 fn exhausted_cutover_budget_does_not_issue_an_engine_effect() {
     crate::test_namespace::run(
         "service::apply::live_backup::tests::exhausted_cutover_budget_does_not_issue_an_engine_effect",

@@ -95,6 +95,13 @@ impl Port {
             .unwrap()
             .insert(format!("LOSE {request}"), VecDeque::new());
     }
+    /// Hold one reply until the client drops the connection at its deadline.
+    pub(in crate::service) fn withhold_once(&self, request: &str) {
+        self.facts
+            .lock()
+            .unwrap()
+            .insert(format!("WITHHOLD {request}"), VecDeque::new());
+    }
     /// Answer a read with these replies in turn, the last one from then on.
     pub(in crate::service) fn statuses(&self, path: &str, values: Vec<(u16, Value)>) {
         self.facts
@@ -223,6 +230,16 @@ fn receive(
     let method = words.next().unwrap_or("missing");
     let path = words.next().unwrap_or("missing");
     calls.lock().unwrap().push(format!("{method} {path}"));
+    if facts
+        .lock()
+        .unwrap()
+        .remove(&format!("WITHHOLD {method} {path}"))
+        .is_some()
+    {
+        let mut byte = [0];
+        assert_eq!(stream.read(&mut byte).unwrap(), 0);
+        return None;
+    }
     if facts
         .lock()
         .unwrap()

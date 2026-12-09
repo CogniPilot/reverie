@@ -138,7 +138,12 @@ impl Engine {
             *locked(&self.lost.connected) = None;
         }
         let result = self.dispatch(method, path, body, timeout, expected_uid, reply);
-        if mutation && result.as_ref().is_err_and(DeploymentError::outcome_unknown) {
+        if result.as_ref().is_err_and(DeploymentError::outcome_unknown) {
+            if !mutation {
+                return Err(DeploymentError::new(
+                    "DEPLOYMENT_ENGINE_OBSERVATION_UNCONFIRMED",
+                ));
+            }
             let through = locked(&self.lost.connected).take();
             locked(&self.lost.lost).push(through);
         }
