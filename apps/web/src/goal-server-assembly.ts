@@ -82,6 +82,7 @@ export function createGoalServerAssembly(
     provisioning
       ? {
           employee,
+          ...(employee instanceof BoxedGoalAuthentication && { authenticateBeforeCustody: true as const }),
           registerEmployeeBoundary: (app) => {
             if (employee instanceof GoalBrokerAuthentication) registerGoalBrokerBoundary(app, employee);
             else if (employee instanceof BoxedGoalAuthentication) employee.register(app);

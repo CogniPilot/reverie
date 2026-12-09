@@ -123,6 +123,10 @@ let
       Env = [ "KEPT=yes" "REVERIE_RUNTIME_BACKEND=boxed-docker-v1" ];
     })).config == image.config;
     unknownKeyRefused = !(accepts (cfg // { hostBroker = true; }) baseConfig);
+    goalMountHelperPinValidated = let
+      selected = cfg // { goalMountHelperImageId = cfg.helperImageId; };
+    in (make selected baseConfig).passthru.runtimeConfiguration == selected
+      && !(accepts (cfg // { goalMountHelperImageId = "latest"; }) baseConfig);
     supportedUrlsAccepted = builtins.all (apiUrl: accepts (cfg // { inherit apiUrl; }) baseConfig) [
       "http://reverie:3000" "https://office.example.test/api/" "http://127.0.0.1:65535"
       "https://Office.Example.Test./api/v1" "http://a" "http://192.168.1.255:0/"

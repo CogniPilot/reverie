@@ -10,7 +10,7 @@ let
   clientManifestDigest = builtins.hashFile "sha256" "${clientRoot}/manifest.json";
   required = [ "version" "purpose" "deployment" "workerImageId" "clientManifestDigest"
     "sourceImageIds" "helperImageId" "apiUrl" ];
-  optional = [ "memoryHighHelperImageId" "poolRestoreHelperImageId" "recoveryHelperImageId"
+  optional = [ "goalMountHelperImageId" "memoryHighHelperImageId" "poolRestoreHelperImageId" "recoveryHelperImageId"
     "leafWriterHelperImageId" "poolCpuHelperImageId" ];
   # Leaf writer pins of earlier releases: their writers are read, never issued again.
   optionalLists = [ "previousLeafWriterHelperImageIds" ];

@@ -12,6 +12,8 @@ export interface GoalServerPorts {
   /** Purpose-authenticated employee adapter, e.g. the separately reviewed broker assertion boundary.
    * Its existing assertPrivateCustody port also gates owner requests. Unavailable ports must throw/refuse. */
   readonly employee: GoalAuthentication;
+  /** The boxed adapter authenticates already verified request identities without reading private Goal state. */
+  readonly authenticateBeforeCustody?: true;
   /** Install the matching private request provenance boundary before routes are prepared.
    * It must permit proof-free owner-cookie requests to reach the independent owner adapter. */
   registerEmployeeBoundary(app: FastifyInstance): void;
@@ -77,7 +79,7 @@ export function createGoalServerBoundary(
       try {
         const request = requestOf(context),
           adapter = branch(request);
-        authentication.assertPrivateCustody(canonicalFile);
+        if (!ports?.authenticateBeforeCustody) authentication.assertPrivateCustody(canonicalFile);
         const principal = await adapter.authenticate(request);
         if (!principal || (adapter === employee && principal.kind !== 'employee')) refuse();
         authentication.assertPrivateCustody(canonicalFile);

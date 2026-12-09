@@ -70,6 +70,7 @@ import {
 } from './docker-contained-resource-controller.js';
 import { DockerResourceRepairJournal } from './docker-resource-repair-journal.js';
 import { PackagedDockerEngineCommand } from './docker-engine-command.js';
+import { boxedGoalCustody } from './goal-boxed-custody.js';
 import { DockerWorkerReattachHelper } from './docker-worker-reattach-helper.js';
 import { readLaptopSeccomp } from './docker-laptop-seccomp.js';
 import type { DockerEmployeeBinding, DockerEmployeeContinuationRecord } from './docker-employee-continuation-data.js';
@@ -97,6 +98,7 @@ export const DockerRuntimeConfiguration = z
     clientManifestDigest: digest,
     sourceImageIds: z.array(sha).min(1).max(32),
     helperImageId: sha,
+    goalMountHelperImageId: sha.optional(),
     memoryHighHelperImageId: sha.optional(),
     poolRestoreHelperImageId: sha.optional(),
     /** The writer of the pool's cpu.max only: the owner's group CPU ceiling. */
@@ -362,6 +364,16 @@ export class DockerEmployeeRuntime {
   }
   current(): boolean {
     return this.selected.current() && this.#key.current();
+  }
+  goalProvisioning(canonicalFile: string) {
+    const { deployment, helperImageId, goalMountHelperImageId } = this.selected.value;
+    if (!goalMountHelperImageId) return undefined;
+    return boxedGoalCustody({
+      deployment,
+      helperImageId,
+      boxId: dockerContinuationDigest({ instanceId: this.#key.instanceId, deployment }),
+      observerImageId: goalMountHelperImageId,
+    }, canonicalFile, () => this.current());
   }
   /** The digest of the client capsule the office's own image carries and its new laptops are built with. */
   clientManifestDigest(): string {

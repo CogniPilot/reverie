@@ -54,13 +54,12 @@ canonical Goal permissions again before commit. A different credential, session
 generation or company binding invalidates the request. Owner-only actions still
 require the owner session.
 
-This assembly requires a separate boxed custody provider for the canonical
-company store. The normal boxed launcher supplies no such provider yet. It
-rejects the native worker socket required by the legacy custody provider, so
-the private-config launcher cannot enable boxed Goals. The source test supplies
-synthetic custody and exercises the real boxed identity hook, canonical store
-and Goal routes together. Production enablement needs a boxed custody proof and
-an installed acceptance check.
+The boxed launcher enables its custody provider when the immutable image
+configuration selects `goalMountHelperImageId` from the
+`docker-goal-mount-helper-image` package. Boxed request authentication uses the
+existing employee proof and owner session before starting a storage check.
+The route and canonical commit still require current custody. The legacy
+private-config launcher uses its own custody provider.
 
 The packaged Docker resource helper's `observe-goal-mounts` command implements
 the kernel side of that proof. The existing helper profile uses a read-only
@@ -68,17 +67,19 @@ host procfs mount and the host PID and cgroup namespaces. A private cgroup
 namespace can present paths with parent components for other containers, which
 the parser refuses. The check compares live mount tables with the backing
 coordinates of the office's fixed `/instances/default/console` directory and
-rejects aliases, including read-only aliases. It retains the office directory
-and canonical file descriptors, verifies private ownership and the lock file,
-and rechecks process birth and mount namespace identities before returning. It
-reads no Goal content.
+rejects aliases, including read-only aliases. It links each observed PID to the
+full container identity in its systemd Docker cgroup and rejects a laptop
+sharing the office or host PID namespace or exposing a second procfs. It retains
+the office directories and canonical file descriptors and rechecks births and
+namespace identities. It reads no Goal content.
 
-The helper verifies only the live process list it receives. Production still
-needs a fresh, complete Docker inventory, qualification of trusted control-plane
-containers that have host process access, and verification of worker isolation
-from other paths to host processes, such as host procfs aliases. The inventory
-must remain current at the canonical transaction boundary. A successful
-standalone observation does not enable the Goal API.
+The launcher brackets each observation with complete running-container
+inventories from the packaged Docker endpoint. It requires the same full IDs,
+PIDs, Engine start times and security settings in both reads. It accepts a
+host-PID container only with the current box anchor's exact immutable image,
+role and configuration. The installed environment still needs to qualify
+these checks under live Engine activity and verify an authorized employee
+request through the shipped image.
 
 ## What the evidence exercises
 

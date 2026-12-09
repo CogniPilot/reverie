@@ -52,6 +52,12 @@
             src = source;
           };
           docker-memory-high-helper = import ./nix/docker-resource-helper.nix { inherit pkgs; src = source; };
+          docker-goal-mount-helper-image = import ./nix/docker-resource-helper-image.nix {
+            inherit pkgs;
+            helper = set.docker-memory-high-helper;
+            goalMounts = true;
+            name = "reverie-boxed-goal-mount-helper";
+          };
           docker-memory-high-helper-image = import ./nix/docker-memory-high-helper-image.nix { inherit pkgs; src = source; };
           docker-pool-cpu-helper-image = import ./nix/docker-pool-cpu-helper-image.nix { inherit pkgs; src = source; };
           docker-pool-restore-helper-image = import ./nix/docker-pool-restore-helper-image.nix { inherit pkgs; src = source; };

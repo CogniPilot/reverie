@@ -187,7 +187,8 @@ describe('actual canonical Goal server assembly lifecycle', () => {
       credentialId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
     };
     let current = true,
-      custody = true;
+      custody = true,
+      custodyChecks = 0;
     const workers = new DockerWorkerIdentityAuthentication(
       'ffffffff-ffff-4fff-8fff-ffffffffffff',
       Buffer.alloc(32, 82),
@@ -200,6 +201,7 @@ describe('actual canonical Goal server assembly lifecycle', () => {
       kind: 'boxed-goal-provisioning' as const,
       custody: {
         assertPrivateCustody: (file) => {
+          custodyChecks++;
           config.custody.assertPrivateCustody(file);
           if (!custody) throw Error('synthetic custody lost');
         },
@@ -259,11 +261,13 @@ describe('actual canonical Goal server assembly lifecycle', () => {
         },
       });
 
+    const beforeUnauthenticated = custodyChecks;
     expect((await create('parent-only', { 'x-reverie-parent-session': manager.sessionId })).statusCode).toBe(403);
     expect((await create('legacy-proof', { ...headers, 'x-reverie-goal-assertion': 'synthetic' })).statusCode).toBe(
       403
     );
     expect((await create('mixed-owner', { ...headers, cookie: 'reverie_owner=' + token })).statusCode).toBe(403);
+    expect(custodyChecks).toBe(beforeUnauthenticated);
     custody = false;
     expect((await create('missing-custody')).statusCode).toBe(403);
     custody = true;
