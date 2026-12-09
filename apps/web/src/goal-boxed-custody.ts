@@ -83,9 +83,9 @@ type Listed = z.infer<typeof listed>;
 
 // Read only the Engine fields the proof consumes. Other containers can hold
 // environment credentials; these projections keep them out of the census.
-const projection = (modelName: string) =>
-  '{' +
-  [
+function projection(modelName: string): string {
+  const selectedModel = `eq .Name ${JSON.stringify(modelName)}`;
+  const fields = [
     ['id', '.Id'],
     ['name', '.Name'],
     ['image', '.Image'],
@@ -114,14 +114,16 @@ const projection = (modelName: string) =>
     ['mounts', '.Mounts'],
     ['user', '.Config.User'],
     ['entrypoint', '.Config.Entrypoint'],
-    ['modelDefinition', `index .Config.Labels "${OFFICE_MODEL_DEFINITION_LABEL}"`],
   ]
     .map(([key, field]) => `${JSON.stringify(key)}:{{json ${field}}}`)
-    .join(',') +
-  `,"modelRuntime":{{if eq .Name ${JSON.stringify(modelName)}}}` +
-  '{"command":{{json .Config.Cmd}},"environment":{{json .Config.Env}},"tmpfs":{{json .HostConfig.Tmpfs}}}' +
-  '{{else}}null{{end}}' +
-  '}';
+    .join(',');
+  const definition = `{{if and (${selectedModel}) .Config.Labels}}` +
+    `{{json (index .Config.Labels ${JSON.stringify(OFFICE_MODEL_DEFINITION_LABEL)})}}{{else}}null{{end}}`;
+  const runtime = `{{if ${selectedModel}}}` +
+    '{"command":{{json .Config.Cmd}},"environment":{{json .Config.Env}},"tmpfs":{{json .HostConfig.Tmpfs}}}' +
+    '{{else}}null{{end}}';
+  return `{${fields},"modelDefinition":${definition},"modelRuntime":${runtime}}`;
+}
 
 function refuse(): never {
   throw new GoalAccessError('Boxed Goal storage custody is unavailable');

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { dockerResourceHelperConfiguration } from '../src/docker-resource-helper-inspection.js';
 import { observeBoxedGoalMounts } from '../src/goal-boxed-custody.js';
 import type { BoxedGoalActorEpoch } from '../src/goal-boxed-auth.js';
-import { officeModelDefinition, type OfficeModelSettings } from '../src/office-model-container.js';
+import { OFFICE_MODEL_DEFINITION_LABEL, officeModelDefinition, type OfficeModelSettings } from '../src/office-model-container.js';
 
 const officeId = '1'.repeat(64);
 const laptopId = '2'.repeat(64);
@@ -135,6 +135,10 @@ function fixture({
         );
       case 'container inspect':
         if (args[2] === '--format') {
+          expect(args[3]).toContain(
+            `"modelDefinition":{{if and (eq .Name "/${deployment}-model") .Config.Labels}}` +
+              `{{json (index .Config.Labels ${JSON.stringify(OFFICE_MODEL_DEFINITION_LABEL)})}}{{else}}null{{end}}`
+          );
           expect(args.slice(4)).toEqual(
             projected()
               .map(({ id }) => id)
