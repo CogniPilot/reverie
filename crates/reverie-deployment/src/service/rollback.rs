@@ -13,6 +13,7 @@ impl DeploymentService {
     /// restored without any Docker effect (`external_start`).
     pub fn rollback(&self, id: &str) -> Result<DeploymentStatus> {
         let operation = self.effect_operation(id)?;
+        operation.require_settled_forward()?;
         self.recovery_rollback(&operation)
     }
     /// After the one rollback attempt, no effect is ever repeated. A later

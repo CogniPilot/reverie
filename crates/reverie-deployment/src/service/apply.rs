@@ -103,6 +103,7 @@ impl DeploymentService {
         stop_running_source: bool,
     ) -> Result<DeploymentStatus> {
         let operation = self.effect_operation(id)?;
+        operation.require_settled_forward()?;
         self.claimed(&operation)?;
         operation.prepared()?;
         self.source_current(&operation, stop_running_source)?;
@@ -296,6 +297,7 @@ impl DeploymentService {
     ) -> Result<DeploymentStatus> {
         deadline.check()?;
         let operation = self.effect_operation(id)?;
+        operation.require_settled_forward()?;
         let rehearsal = rehearsal_path
             .map(|(path, format)| {
                 require(
@@ -493,11 +495,12 @@ impl DeploymentService {
         deadline.check()?;
         self.engine.rename(candidate, &operation.plan.container)?;
         operation.record("new-renamed", &json!({"id":candidate}))?;
-        operation.attempt("start-attempt")?;
         self.verify_effect_pins(operation, pins)?;
         operation
             .plan
             .candidate_matches(&self.engine.container(candidate)?, &self.engine)?;
+        deadline.check()?;
+        operation.attempt("start-attempt")?;
         deadline.check()?;
         self.engine.start(candidate)?;
         operation.record("started", &json!({"id":candidate}))?;
@@ -559,7 +562,9 @@ impl DeploymentService {
                 deadline.check()?;
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_millis(250));
+            std::thread::sleep(
+                Duration::from_millis(250).min(end.saturating_duration_since(Instant::now())),
+            );
         }
         Err(DeploymentError::new("DEPLOYMENT_READINESS_UNCONFIRMED"))
     }

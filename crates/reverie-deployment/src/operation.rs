@@ -290,6 +290,62 @@ impl Operation {
             "DEPLOYMENT_CANDIDATE_UNVALIDATED",
         )
     }
+    /// A fresh process cannot infer that an unacknowledged Engine request has
+    /// settled from container state. A request may still take effect later.
+    pub(super) fn unsettled_forward_effect(&self) -> Result<Option<&'static str>> {
+        if !self.record_present("bounded-cutover")? {
+            return Ok(None);
+        }
+        require(
+            self.read_record("bounded-cutover")?["version"] == 1,
+            "DEPLOYMENT_RECEIPT_UNCONFIRMED",
+        )?;
+        for (attempt, acknowledgment, candidate) in [
+            ("stop-attempt", "stop-acknowledged", false),
+            ("old-rename-attempt", "old-renamed", false),
+            ("new-rename-attempt", "new-renamed", true),
+            ("start-attempt", "started", true),
+        ] {
+            if !self.record_present(attempt)? {
+                continue;
+            }
+            self.read_record(attempt)?;
+            if !self.record_present(acknowledgment)? {
+                return Ok(Some(attempt));
+            }
+            let expected = if candidate {
+                self.candidate()?
+            } else {
+                model::string(&self.plan.source, "Id")?.to_owned()
+            };
+            require(
+                self.read_record(acknowledgment)?["id"] == expected,
+                "DEPLOYMENT_RECEIPT_UNCONFIRMED",
+            )?;
+        }
+        Ok(None)
+    }
+    pub(super) fn require_settled_forward(&self) -> Result<()> {
+        if let Some(effect) = self.unsettled_forward_effect()? {
+            return Err(DeploymentError::new("DEPLOYMENT_FORWARD_EFFECT_UNSETTLED")
+                .with_detail(json!({"effect":effect})));
+        }
+        Ok(())
+    }
+    pub(super) fn may_prune_snapshot(&self) -> Result<bool> {
+        if !self.record_present("bounded-delta-work")? {
+            return Ok(true);
+        }
+        self.read_record("bounded-delta-work")?;
+        if !self.record_present("bounded-delta-settled")? {
+            return Ok(false);
+        }
+        require(
+            self.read_record("bounded-delta-settled")?["closed"] == true,
+            "DEPLOYMENT_RECEIPT_UNCONFIRMED",
+        )?;
+        Ok(true)
+    }
     pub(super) fn status(&self) -> Result<DeploymentStatus> {
         let mut stage = "PREVIEW";
         for (file, value) in [
@@ -314,6 +370,13 @@ impl Operation {
             }
             let valid = self.receipt_valid(file);
             stage = if valid { value } else { "RECEIPT_UNCONFIRMED" };
+        }
+        if matches!(
+            stage,
+            "STOP_UNCONFIRMED" | "SNAPSHOT_VERIFIED" | "SWAP_UNCONFIRMED" | "START_UNCONFIRMED"
+        ) && self.unsettled_forward_effect()?.is_some()
+        {
+            stage = "FORWARD_EFFECT_UNSETTLED";
         }
         Ok(DeploymentStatus {
             operation: self.plan.operation.clone(),

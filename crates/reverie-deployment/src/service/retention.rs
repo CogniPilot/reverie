@@ -147,6 +147,10 @@ fn remove(path: &Path) -> Result<()> {
 /// The intent is journaled before the first removal and the completion after
 /// the last. Removing what is already condemned may be repeated.
 fn prune(operation: &Operation, found: &[Artifact]) -> Result<()> {
+    require(
+        operation.may_prune_snapshot()?,
+        "DEPLOYMENT_DELTA_WORK_UNSETTLED",
+    )?;
     if !operation.record_present("artifacts-prune-attempt")? {
         let paths = found
             .iter()
@@ -183,6 +187,7 @@ fn row(
     let disposition = match successor {
         None => "active",
         Some(_) if walk.holding <= policy.keep => "kept-recent",
+        Some(_) if !operation.may_prune_snapshot().unwrap_or(false) => "delta-unsettled",
         Some(successor) => match operation.closed_and_superseded_by(successor) {
             Ok(true) => "prunable",
             Ok(false) => "not-closed",

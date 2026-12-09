@@ -209,13 +209,24 @@ fn failure_report(
 ) -> serde_json::Value {
     let mut report = serde_json::json!({"success":false,"code":error.code(),"finalizationCode":error.finalization_code(),"diagnostic":error.diagnostic(),
         "detail":error.detail(),"recovery":recovery_message(error.code())});
+    if error
+        .detail()
+        .is_some_and(|detail| detail["stage"] == "FORWARD_EFFECT_UNSETTLED")
+    {
+        report["recovery"] = recovery_message("DEPLOYMENT_FORWARD_EFFECT_UNSETTLED").into();
+    }
     if let Some(command) = predecessor_command(error.code(), error.detail(), root) {
         report["rollbackCommand"] = command.into();
     }
     if let Some(restore) = error.source_restore() {
         report["sourceRestore"] = restore.report();
         report["recovery"] = restore_message(error.code(), restore).into();
-        if !matches!(restore, SourceRestore::Restored) {
+        if restore
+            .cause()
+            .is_some_and(|cause| cause.code() == "DEPLOYMENT_AUTOMATIC_RESTORE_OUTCOME_UNKNOWN")
+        {
+            report["recovery"] = recovery_message("DEPLOYMENT_FORWARD_EFFECT_UNSETTLED").into();
+        } else if !matches!(restore, SourceRestore::Restored) {
             report["sourceRestore"]["command"] = serde_json::json!(rollback);
         }
     }
@@ -228,7 +239,11 @@ fn predecessor_command(
     detail: Option<&serde_json::Value>,
     root: &std::path::Path,
 ) -> Option<Vec<String>> {
-    let operation = detail?["operation"].as_str()?;
+    let detail = detail?;
+    if detail["stage"] == "FORWARD_EFFECT_UNSETTLED" {
+        return None;
+    }
+    let operation = detail["operation"].as_str()?;
     (code == "DEPLOYMENT_PREDECESSOR_NOT_TERMINAL"
         && operation.len() == 32
         && operation
@@ -276,6 +291,10 @@ fn status_report(
     root: &std::path::Path,
     status: reverie_deployment::DeploymentStatus,
 ) -> Result<serde_json::Value, reverie_deployment::DeploymentError> {
+    if status.stage == "FORWARD_EFFECT_UNSETTLED" {
+        return Ok(serde_json::json!({"success":true,"data":status,
+            "recovery":recovery_message("DEPLOYMENT_FORWARD_EFFECT_UNSETTLED")}));
+    }
     let recovery = status_recovery(&status.stage);
     let command = recovery.map(|_| rollback_arguments(root, &status.operation));
     let mut report = serde_json::json!({"success":true,"data":status});
@@ -287,6 +306,9 @@ fn status_report(
 }
 fn recovery_message(code: &str) -> &'static str {
     match code {
+        "DEPLOYMENT_FORWARD_EFFECT_UNSETTLED" => {
+            "A Docker request may still take effect. Inspect the deployment status and Docker before issuing another mutation."
+        }
         "DEPLOYMENT_NO_ACTIVE_OPERATION" => {
             "No operation holds the registered claim. For a preview, supply its operation ID to status."
         }

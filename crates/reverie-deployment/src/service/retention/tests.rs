@@ -224,6 +224,37 @@ fn apply_removes_only_the_journaled_storage_of_closed_superseded_operations() {
 }
 
 #[test]
+fn retention_keeps_delta_outputs_until_the_worker_has_acknowledged_close() {
+    namespace(
+        "retention_keeps_delta_outputs_until_the_worker_has_acknowledged_close",
+        || {
+            let h = history();
+            let prior = &h.operations[1];
+            let archive = prior.directory.join("snapshot/console.tar");
+            prior.attempt("bounded-delta-work").unwrap();
+            let report = h.f.service.prune_deployments(true, 2).unwrap();
+            assert!(
+                report["operations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|row| row["operation"] == prior.plan.operation
+                        && row["disposition"] == "delta-unsettled")
+            );
+            assert!(archive.is_file());
+            assert!(!prior.exists("artifacts-prune-attempt"));
+            prior
+                .record("bounded-delta-settled", &json!({"closed":true}))
+                .unwrap();
+            h.f.service.prune_deployments(true, 2).unwrap();
+            assert!(!archive.exists());
+            assert!(h.f.port.calls().is_empty());
+            h.f.close();
+        },
+    );
+}
+
+#[test]
 fn the_active_operation_is_kept_whatever_the_count() {
     namespace("the_active_operation_is_kept_whatever_the_count", || {
         let h = history();

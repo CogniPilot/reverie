@@ -174,7 +174,12 @@ impl DeploymentService {
             model::uses_front(&operation.plan.source["Config"])?,
         )?;
         require(
-            apply::status_responds_scoped(self.installation.port, OperationDeadline::Ordinary),
+            apply::status_responds_scoped(
+                self.installation.port,
+                self.engine
+                    .deadline()
+                    .map_or(OperationDeadline::Ordinary, OperationDeadline::Initial),
+            ),
             "DEPLOYMENT_READINESS_UNCONFIRMED",
         )?;
         self.verify_effect_pins(operation, pins)?;

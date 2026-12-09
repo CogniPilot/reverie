@@ -2,6 +2,7 @@
 //! the office is stopped only to read what changed since and to swap.
 use super::*;
 use reverie_host::deployment_snapshot::{LiveBase, LiveSnapshot, Pending, SCOPE_NOTE};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 #[cfg(test)]
 mod tests;
 
@@ -30,6 +31,60 @@ impl Cutover {
 struct CutoverWindow {
     forward_end: Instant,
     recovery_end: Instant,
+}
+
+/// The worker owns only the backup handles. It cannot issue Docker or journal
+/// effects. The controller can restore service without waiting for blocked I/O.
+struct StoppedDelta {
+    begin: Sender<Instant>,
+    completed: Receiver<Result<LiveSnapshot>>,
+}
+impl StoppedDelta {
+    fn prepare(base: LiveBase) -> Result<Self> {
+        Self::spawn(move |end| match end {
+            Some(end) => base.finish(end).map_err(refused),
+            None => {
+                base.close().map_err(refused)?;
+                Err(DeploymentError::new(
+                    "DEPLOYMENT_CUTOVER_DELTA_NOT_REQUESTED",
+                ))
+            }
+        })
+    }
+
+    fn spawn(
+        work: impl FnOnce(Option<Instant>) -> Result<LiveSnapshot> + Send + 'static,
+    ) -> Result<Self> {
+        let (begin, requested) = mpsc::channel();
+        let (finished, completed) = mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name("reverie-stopped-delta".into())
+            .spawn(move || {
+                let result = work(requested.recv().ok());
+                let _ = finished.send(result);
+            })?;
+        Ok(Self { begin, completed })
+    }
+
+    fn finish(self, end: Instant) -> Result<LiveSnapshot> {
+        const EXPIRED: &str = "DEPLOYMENT_CUTOVER_DELTA_DEADLINE";
+        const UNCONFIRMED: &str = "DEPLOYMENT_CUTOVER_DELTA_UNCONFIRMED";
+        require(Instant::now() < end, EXPIRED)?;
+        self.begin
+            .send(end)
+            .map_err(|_| DeploymentError::new(UNCONFIRMED))?;
+        let result = self
+            .completed
+            .recv_timeout(end.saturating_duration_since(Instant::now()))
+            .map_err(|error| {
+                DeploymentError::new(match error {
+                    RecvTimeoutError::Timeout => EXPIRED,
+                    RecvTimeoutError::Disconnected => UNCONFIRMED,
+                })
+            })?;
+        require(Instant::now() < end, EXPIRED)?;
+        result
+    }
 }
 impl CutoverWindow {
     fn from_budget(start: Instant, seconds: NonZeroU32) -> Self {
@@ -94,26 +149,19 @@ impl DeploymentService {
                 self.apply_live_delta(operation, source, candidate, pins, base, deadline)
             }
             Cutover::Budget(seconds) => {
-                let mut base = Some(base);
-                let result = self.apply_bounded_live(
+                operation.attempt("bounded-delta-work")?;
+                let delta = StoppedDelta::prepare(base)?;
+                self.apply_bounded_live(
                     operation,
                     pins,
                     CutoverWindow::from_budget(Instant::now(), seconds),
-                    |deadline| {
-                        self.apply_live_delta(
-                            operation,
-                            source,
-                            candidate,
-                            pins,
-                            base.take().expect("one live snapshot"),
-                            deadline,
-                        )
+                    move |deadline| {
+                        self.stop_for_live(operation, source, pins, deadline)?;
+                        let snapshot = delta.finish(deadline.within(STOPPED))?;
+                        operation.record("bounded-delta-settled", &json!({"closed":true}))?;
+                        self.finish_live_swap(operation, candidate, pins, &snapshot, deadline)
                     },
-                );
-                if let Some(base) = base {
-                    return DeploymentError::finalized(result, base.close().map_err(refused));
-                }
-                result
+                )
             }
         }
     }
@@ -125,6 +173,7 @@ impl DeploymentService {
         apply: impl FnOnce(OperationDeadline) -> Result<()>,
     ) -> Result<()> {
         let stopped_before = operation.exists("stop-attempt");
+        operation.record("bounded-cutover", &json!({"version":1}))?;
         let result = self.engine.within_cutover(window.forward_end, || {
             apply(OperationDeadline::Initial(window.forward_end))
         });
@@ -147,8 +196,19 @@ impl DeploymentService {
         }
         let end = deadline.within(STOPPED);
         let snapshot = base.finish(end).map_err(refused)?;
+        self.finish_live_swap(operation, candidate, pins, &snapshot, deadline)
+    }
+    fn finish_live_swap(
+        &self,
+        operation: &Operation,
+        candidate: &str,
+        pins: &crate::pins::Pins,
+        snapshot: &LiveSnapshot,
+        deadline: OperationDeadline,
+    ) -> Result<()> {
         self.source_current(operation, false)?;
-        operation.record("snapshot", &receipt(&snapshot))?;
+        deadline.check()?;
+        operation.record("snapshot", &receipt(snapshot))?;
         self.swap_scoped(operation, candidate, pins, deadline)
     }
     fn check_live_stop(
@@ -177,7 +237,9 @@ impl DeploymentService {
         deadline.check()?;
         operation.attempt("stop-attempt")?;
         deadline.check()?;
-        self.engine.stop(model::string(source, "Id")?)?;
+        let source_id = model::string(source, "Id")?;
+        self.engine.stop(source_id)?;
+        operation.record("stop-acknowledged", &json!({"id":source_id}))?;
         self.source_current(operation, false)?;
         self.verify_effect_pins(operation, pins)
     }

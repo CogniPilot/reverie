@@ -186,11 +186,19 @@ stop, stopped-data delta, container swap and candidate readiness. The final
 twenty seconds are reserved for recovery of the original office. Both
 phases use the original clock for Engine calls and readiness checks.
 
+The stopped delta runs on a separate worker that holds backup handles only.
+If the forward deadline expires while it is blocked, recovery can proceed
+while the updater retains the unfinished backup and rehearsal files. Pruning
+requires an acknowledged close from the worker.
+
 The existing recovery rules apply. Automatic source recovery requires a
 settled Engine response and proof that the candidate has never run.
 When the deadline expires with an uncertain effect or after the candidate
 has started, the operation retains the evidence and reports that recovery
-is unconfirmed. Inspect the operation status before issuing another command.
+is unconfirmed. The budget can expire with the office still unavailable.
+A fresh invocation refuses rollback or retained activation while a bounded
+cutover has an unacknowledged Docker mutation. Inspect the operation status
+and Docker before attempting another effect.
 
 ## Mounts during the backup
 

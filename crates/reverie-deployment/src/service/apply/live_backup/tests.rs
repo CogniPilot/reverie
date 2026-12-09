@@ -168,3 +168,129 @@ fn exhausted_cutover_budget_does_not_issue_an_engine_effect() {
         },
     );
 }
+
+#[test]
+fn blocked_delta_does_not_use_the_source_recovery_window() {
+    crate::test_namespace::run(
+        "service::apply::live_backup::tests::blocked_delta_does_not_use_the_source_recovery_window",
+        || {
+            let f = Fixture::new();
+            let source = "a".repeat(64);
+            let mut running = f.source.clone();
+            running["State"]["Running"] = json!(true);
+            running["State"]["Status"] = json!("running");
+            running["State"]["Pid"] = json!(std::process::id());
+            running["State"]["StartedAt"] = json!("original restored");
+            let start = format!("POST /containers/{source}/start");
+            f.port.effect(start.clone(), vec![(&source, running)]);
+            f.ready_source();
+            let pins = f.service.pins(&f.operation).unwrap();
+            let (release, blocked) = mpsc::channel();
+            let (started, entered) = mpsc::channel();
+            let delta = StoppedDelta::spawn(move |end| {
+                assert!(end.is_some());
+                started.send(()).unwrap();
+                blocked.recv().unwrap();
+                Err(DeploymentError::new("TEST_LATE_RESULT"))
+            })
+            .unwrap();
+            let now = Instant::now();
+            let operation = &f.operation;
+            let result = f.service.apply_bounded_live(
+                operation,
+                &pins,
+                CutoverWindow {
+                    forward_end: now + Duration::from_millis(500),
+                    recovery_end: now + Duration::from_secs(5),
+                },
+                move |deadline| {
+                    operation.attempt("stop-attempt")?;
+                    delta.finish(deadline.within(STOPPED)).map(|_| ())
+                },
+            );
+            entered.recv_timeout(Duration::from_secs(1)).unwrap();
+            release.send(()).unwrap();
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), "DEPLOYMENT_CUTOVER_DELTA_DEADLINE");
+            assert!(
+                matches!(error.source_restore(), Some(SourceRestore::Restored)),
+                "{error:?}"
+            );
+            assert!(!f.operation.exists("snapshot"));
+            assert_eq!(f.port.posts(), [start]);
+            pins.close().unwrap();
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn a_new_process_refuses_rollback_after_unacknowledged_rename_or_start() {
+    crate::test_namespace::run(
+        "service::apply::live_backup::tests::a_new_process_refuses_rollback_after_unacknowledged_rename_or_start",
+        || {
+            let mut f = Fixture::new();
+            let source = "a".repeat(64);
+            let candidate = f.operation.candidate().unwrap();
+            f.operation
+                .record("bounded-cutover", &json!({"version":1}))
+                .unwrap();
+            f.operation.attempt("stop-attempt").unwrap();
+            f.operation
+                .record("stop-acknowledged", &json!({"id":source}))
+                .unwrap();
+            f.service.close().unwrap();
+            for (attempt, ack, target) in [
+                ("old-rename-attempt", "old-renamed", &source),
+                ("new-rename-attempt", "new-renamed", &candidate),
+                ("start-attempt", "started", &candidate),
+            ] {
+                f.operation.attempt(attempt).unwrap();
+                let mut fresh = DeploymentService::capture(Path::new("/tmp/deployment")).unwrap();
+                let error = fresh.rollback(&f.operation.plan.operation).err().unwrap();
+                assert_eq!(error.code(), "DEPLOYMENT_FORWARD_EFFECT_UNSETTLED");
+                assert_eq!(error.detail().unwrap()["effect"], attempt);
+                assert!(!f.operation.exists("rollback-attempt"));
+                assert!(f.port.posts().is_empty());
+                fresh.close().unwrap();
+                f.operation.record(ack, &json!({"id":target})).unwrap();
+            }
+            assert_eq!(f.operation.unsettled_forward_effect().unwrap(), None);
+            f.close();
+        },
+    );
+}
+
+#[test]
+fn a_new_process_fences_both_rollback_and_retained_activation_after_an_unacknowledged_stop() {
+    crate::test_namespace::run(
+        "service::apply::live_backup::tests::a_new_process_fences_both_rollback_and_retained_activation_after_an_unacknowledged_stop",
+        || {
+            let mut f = Fixture::new();
+            f.operation
+                .record("bounded-cutover", &json!({"version":1}))
+                .unwrap();
+            f.operation.attempt("stop-attempt").unwrap();
+            f.service.close().unwrap();
+            let mut fresh = DeploymentService::capture(Path::new("/tmp/deployment")).unwrap();
+            let id = &f.operation.plan.operation;
+            for result in [
+                fresh.rollback(id),
+                fresh.activate_retained(id),
+                fresh.apply(id),
+            ] {
+                let error = result.err().unwrap();
+                assert_eq!(error.code(), "DEPLOYMENT_FORWARD_EFFECT_UNSETTLED");
+                assert_eq!(error.detail().unwrap()["effect"], "stop-attempt");
+            }
+            assert_eq!(
+                f.operation.status().unwrap().stage,
+                "FORWARD_EFFECT_UNSETTLED"
+            );
+            assert!(f.port.posts().is_empty());
+            assert!(!f.operation.exists("rollback-attempt"));
+            fresh.close().unwrap();
+            f.close();
+        },
+    );
+}
