@@ -290,6 +290,22 @@ impl Operation {
             "DEPLOYMENT_CANDIDATE_UNVALIDATED",
         )
     }
+    pub(super) fn boot_rehearsed(&self) -> Result<bool> {
+        if !self.record_present("boot-rehearsal")? {
+            return Ok(false);
+        }
+        require(
+            self.read_record("boot-rehearsal")? == self.boot_rehearsal_receipt(),
+            "DEPLOYMENT_RECEIPT_UNCONFIRMED",
+        )?;
+        Ok(true)
+    }
+    pub(super) fn record_boot_rehearsal(&self) -> Result<()> {
+        self.record("boot-rehearsal", &self.boot_rehearsal_receipt())
+    }
+    fn boot_rehearsal_receipt(&self) -> Value {
+        json!({"version":1,"image":self.plan.body["Image"],"httpReady":true,"removed":true})
+    }
     /// A fresh process cannot infer that an unacknowledged Engine request has
     /// settled from container state. A request may still take effect later.
     pub(super) fn unsettled_forward_effect(&self) -> Result<Option<&'static str>> {

@@ -4,6 +4,7 @@ use std::{
     io::{Read, Write},
     num::NonZeroU32,
 };
+mod boot_check;
 mod data_check;
 mod live_accounts;
 mod live_backup;
@@ -395,6 +396,9 @@ impl DeploymentService {
         // Last refusals that leave the office running: destination and space.
         self.admit_backup(operation, &source_root, rehearsal, deadline)?;
         self.check_candidate_data(operation)?;
+        if matches!(rehearsal, Some((_, BackupFormat::Live(Some(_))))) {
+            self.check_candidate_boot(operation)?;
+        }
         deadline.check()?;
         if let Some((root, _)) = rehearsal {
             // Retention later removes only what this journal names.

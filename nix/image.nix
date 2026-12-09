@@ -269,6 +269,8 @@ pkgs.dockerTools.buildLayeredImage rec {
     } // pkgs.lib.optionalAttrs (!worker) {
       # `reverie-start --check-data`: the deployment runs it before it stops the office.
       "org.reverie.website.data-check" = "1";
+      # The owner updater uses this probe in an isolated boot rehearsal.
+      "org.reverie.website.boot-check" = "1";
     } // pkgs.lib.optionalAttrs resourceReplacement {
       "org.reverie.website.runtime" = "resource";
     } // pkgs.lib.optionalAttrs (browserRuntime != null) {

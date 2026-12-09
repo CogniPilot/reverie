@@ -186,6 +186,14 @@ stop, stopped-data delta, container swap and candidate readiness. The final
 twenty seconds are reserved for recovery of the original office. Both
 phases use the original clock for Engine calls and readiness checks.
 
+Before the stop, images that offer `boot-check` also run the real website
+with temporary data, a private loopback listener and no host mounts or network
+grants. The updater checks the HTTP routes and the Rust-front process tree,
+removes the rehearsal container, and records the tested image. A failed boot
+rehearsal leaves the original office serving. Live-data compatibility still
+uses the data check and backup. The rehearsal cannot prove the outcome of a
+later boot with live mounts.
+
 The stopped delta runs on a separate worker that holds backup handles only.
 If the forward deadline expires while it is blocked, recovery can proceed
 while the updater retains the unfinished backup and rehearsal files. Pruning

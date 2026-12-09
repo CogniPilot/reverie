@@ -1,5 +1,6 @@
 //! Initialize the mounted office data before replacing this process with the console.
 mod backup;
+mod boot_check;
 #[cfg(target_os = "linux")]
 mod engine_peer;
 mod instance;
@@ -160,6 +161,9 @@ fn exit_code(error: &io::Error) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    if env::args_os().nth(1).as_deref() == Some(OsStr::new(boot_check::MODE)) {
+        return boot_check::probe();
+    }
     #[cfg(target_os = "linux")]
     match env::args_os().nth(1).as_deref().and_then(OsStr::to_str) {
         Some(engine_peer::MODE) => return engine_peer::observe(),
