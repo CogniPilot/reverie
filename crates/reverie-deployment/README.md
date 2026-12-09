@@ -211,8 +211,25 @@ If the forward deadline expires while it is blocked, recovery can proceed
 while the updater retains the unfinished backup and rehearsal files. Pruning
 requires an acknowledged close from the worker.
 
-The existing recovery rules apply. Automatic source recovery requires a
-settled Engine response and proof that the candidate has never run.
+The updater usually restores only before the candidate's first start. A
+release producer can qualify one exact previous image through
+`mkBoxedWebsiteImage { compatibleRollbackSource = "sha256:…"; }`. The
+immutable candidate label then names that previous image. Qualification
+requires evidence that the previous release can resume after completed or
+interrupted writes and startup effects from the candidate, using the same
+deployment profile, mounts and worker integrations. A boot rehearsal alone
+does not qualify the pair.
+
+With that declaration, a verified live backup, a completed isolated boot
+rehearsal and a settled start, the bounded updater can stop a candidate that
+fails before readiness and restore the original within the reserved recovery
+window. This path excludes model GPU relocation and requires Docker restart
+policy `no` or `unless-stopped`. It confirms one short stop and the same
+stopped process epoch before starting the original. An already-stopped reply
+is sufficient only with policy `no`. A missing stop acknowledgment blocks
+further effects, including from a fresh invocation. Both profiles assume
+the deployment service controls lifecycle mutations through the handover.
+Manual rollback remains an owner action with its ordinary bounds.
 When the deadline expires with an uncertain effect or after the candidate
 has started, the operation retains the evidence and reports that recovery
 is unconfirmed. The budget can expire with the office still unavailable.
@@ -254,10 +271,10 @@ the original failure in `code` and `diagnostic` and adds `sourceRestore`:
   confirmed. The office may be stopped. `sourceRestore.command` is the same
   rollback command; see below for what it does after an attempt.
 
-The restore is issued only while the new console has provably never run, which
-the Engine reports as the `created` state. Once it has started, it may have
-written data the old console cannot read, so returning to the old code stays
-the owner's decision (`DEPLOYMENT_AUTOMATIC_RESTORE_CANDIDATE_STARTED`). A lost
+For a release without a qualified pair, automatic restore requires the Engine
+to show the new console still in the `created` state. Once it has started,
+returning to the old code stays the owner's decision
+(`DEPLOYMENT_AUTOMATIC_RESTORE_CANDIDATE_STARTED`). A lost
 Engine response also stops the restore, because the container may still be
 changing (`DEPLOYMENT_AUTOMATIC_RESTORE_OUTCOME_UNKNOWN`). In both cases the
 output and `status` name the rollback command.

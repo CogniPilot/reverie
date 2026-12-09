@@ -31,9 +31,10 @@ behaviour in full; in outline:
   uses are compared. Unrelated containers starting or exiting do not fail it.
 - If apply fails after the stop and before the new console has ever started,
   it starts the original console again and reports both the failure and the
-  restore. It does not do this after a lost Engine response or once the new
-  console has run; the output then names the one `rollback` command. A Docker
-  restart while the office is stopped is reported as
+  restore. A bounded update of a producer-qualified image pair can also
+  restore after an acknowledged start and confirmed stop of the candidate.
+  The deployment guide describes that profile and how an unsettled Engine
+  effect holds further mutations. A Docker restart while the office is stopped is reported as
   `DEPLOYMENT_ENGINE_RESTARTED` and the original office is started again
   across it.
 - `rollback` never repeats an effect. After its one attempt it only records

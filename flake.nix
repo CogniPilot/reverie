@@ -170,11 +170,13 @@
       lib.mkBoxedWebsiteImage = { system, runtimeConfiguration, runChecks ? true,
         baseImage ? (selectPackages system runChecks).dockerImage, baseConfig ? baseImage.reverieConfig,
         privateAccessRuntime ? null, clientCapsule ? (selectPackages system runChecks).workerClientCapsule,
+        # The release producer may qualify return to one exact original website image.
+        compatibleRollbackSource ? null,
         # Per-task perf in every new laptop (docs/worker-task-perf.md); null makes laptops with the engine default filter.
         laptopTaskPerfPolicy ? (selectPackages system runChecks).laptopTaskPerfPolicy }:
         import ./nix/boxed-website-image.nix {
           pkgs = recipePkgsFor system runChecks;
-          inherit baseImage baseConfig runtimeConfiguration privateAccessRuntime clientCapsule laptopTaskPerfPolicy;
+          inherit baseImage baseConfig runtimeConfiguration privateAccessRuntime clientCapsule laptopTaskPerfPolicy compatibleRollbackSource;
           gpuProjectionCompiler = (selectPackages system runChecks).containerRuntime;
         };
       lib.mkContainerGpuImage = { system, capability ? "", runChecks ? true,

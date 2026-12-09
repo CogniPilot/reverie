@@ -5,10 +5,9 @@
 //! readiness check before the restored receipt. Nothing here restores data,
 //! deletes a container or retries a request.
 //!
-//! The restore is issued only while the candidate has provably never run:
-//! the Engine still reports it in its initial `created` state. Once the new
-//! console may have written data, returning to the old code is the owner's
-//! decision, because the old console may not read what the new one wrote.
+//! A restore normally requires that the candidate has never run. A bounded
+//! deployment of an exact producer-qualified release pair may first stop a
+//! failed start whose effects the original release can recover.
 //! A lost Engine response also stops here: the container may still be
 //! changing, and a second request could race the first.
 use super::*;
@@ -17,6 +16,11 @@ use crate::error::SourceRestore;
 const CANDIDATE_STARTED: &str = "DEPLOYMENT_AUTOMATIC_RESTORE_CANDIDATE_STARTED";
 const OUTCOME_UNKNOWN: &str = "DEPLOYMENT_AUTOMATIC_RESTORE_OUTCOME_UNKNOWN";
 const ENGINE_RESTARTED: &str = "DEPLOYMENT_ENGINE_RESTARTED";
+
+enum ReturnToSource {
+    UnstartedCandidate,
+    StopCompatibleTrial(String),
+}
 
 impl DeploymentService {
     /// Wrap one apply. `stopped_before` is whether the stop was already
@@ -54,7 +58,7 @@ impl DeploymentService {
             }),
         );
         let restore = match (admitted, journaled) {
-            (Ok(()), Ok(())) => match self.recovery_rollback(operation) {
+            (Ok(selection), Ok(())) => match self.restore_selected(operation, pins, selection) {
                 Ok(_) => SourceRestore::Restored,
                 Err(error) if operation.exists("rollback-attempt") => {
                     SourceRestore::Unproven(error)
@@ -62,12 +66,27 @@ impl DeploymentService {
                 Err(error) => SourceRestore::NotAttempted(error),
             },
             (Err(refusal), Ok(())) => SourceRestore::NotAttempted(refusal),
-            (Ok(()), Err(write)) => SourceRestore::NotAttempted(write),
+            (Ok(_), Err(write)) => SourceRestore::NotAttempted(write),
             (Err(refusal), Err(write)) => {
                 SourceRestore::NotAttempted(refusal.with_finalizer(write))
             }
         };
         failure.with_source_restore(restore)
+    }
+    fn restore_selected(
+        &self,
+        operation: &Operation,
+        pins: &crate::pins::Pins,
+        selection: ReturnToSource,
+    ) -> Result<DeploymentStatus> {
+        if let ReturnToSource::StopCompatibleTrial(candidate) = selection {
+            self.stop_failed_compatible_trial(operation, pins, &candidate)
+                .map_err(|failure| match operation.require_settled_forward() {
+                    Ok(()) => failure,
+                    Err(unsettled) => unsettled.with_finalizer(failure),
+                })?;
+        }
+        self.recovery_rollback(operation)
     }
     /// A failure that came with a restart of the Engine is reported as
     /// `DEPLOYMENT_ENGINE_RESTARTED`, with its own failure kept beneath it. The
@@ -81,6 +100,11 @@ impl DeploymentService {
         pins: &crate::pins::Pins,
         failure: DeploymentError,
     ) -> DeploymentError {
+        // This recovery requires continuity of the old effects. The bounded
+        // short stop rechecks the existing pins without waiting for restart.
+        if operation.exists("compatible-trial") && operation.exists("started") {
+            return failure;
+        }
         let socket = pins.engine_socket_replaced();
         if !socket && failure.outcome_unknown() {
             // Nothing shows a restart: a lost response still stops here.
@@ -124,7 +148,11 @@ impl DeploymentService {
         }
         Ok(operation.record_present("stop-attempt")? && self.engine.lost_only_to_replaced_socket())
     }
-    fn restore_admitted(&self, operation: &Operation, failure: &DeploymentError) -> Result<()> {
+    fn restore_admitted(
+        &self,
+        operation: &Operation,
+        failure: &DeploymentError,
+    ) -> Result<ReturnToSource> {
         require(
             !failure.outcome_unknown() || self.lost_response_settled(operation, failure)?,
             OUTCOME_UNKNOWN,
@@ -133,12 +161,29 @@ impl DeploymentService {
             !operation.record_present("rollback-attempt")?,
             "DEPLOYMENT_ROLLBACK_ALREADY_ATTEMPTED",
         )?;
-        require(!operation.record_present("started")?, CANDIDATE_STARTED)?;
-        let candidate = self.engine.container(&operation.candidate()?)?;
+        let id = operation.candidate()?;
+        if operation.candidate_start_confirmed()? {
+            require(
+                operation.compatible_trial()?
+                    && operation.boot_rehearsed()?
+                    && operation.record_present("bounded-cutover")?
+                    && operation.verified_snapshot()
+                    && !operation.record_present("ready")?,
+                CANDIDATE_STARTED,
+            )?;
+            operation.require_settled_forward()?;
+            require(
+                !operation.record_present("compatible-trial-stop-attempt")?,
+                CANDIDATE_STARTED,
+            )?;
+            return Ok(ReturnToSource::StopCompatibleTrial(id));
+        }
+        let candidate = self.engine.container(&id)?;
         require(
             candidate["State"]["Running"] == false && candidate["State"]["Status"] == "created",
             CANDIDATE_STARTED,
-        )
+        )?;
+        Ok(ReturnToSource::UnstartedCandidate)
     }
 }
 #[cfg(test)]

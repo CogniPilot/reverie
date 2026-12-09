@@ -36,6 +36,9 @@ impl DeploymentService {
         let candidate = operation.candidate()?;
         let current = self.engine.container(&candidate)?;
         operation.plan.candidate_matches(&current, &self.engine)?;
+        if let Some(epoch) = operation.compatible_trial_stopped(&candidate)? {
+            super::apply::compatible_trial::require_trial_stopped(&current, &epoch)?;
+        }
         require(
             source["Name"] == format!("/{}", operation.plan.container)
                 && source["State"]["Running"] == true
@@ -73,10 +76,18 @@ impl DeploymentService {
         }
         self.original_source_selection(operation, &source)?;
         let candidate = operation.candidate()?;
+        let trial_epoch = operation.compatible_trial_stopped(&candidate)?;
         let Some(current) = self.engine.container_or_absent(&candidate)? else {
+            require(
+                trial_epoch.is_none(),
+                "DEPLOYMENT_CANDIDATE_STOP_UNCONFIRMED",
+            )?;
             return self.rollback_missing_candidate(operation, pins, &candidate);
         };
         operation.plan.candidate_matches(&current, &self.engine)?;
+        if let Some(epoch) = &trial_epoch {
+            super::apply::compatible_trial::require_trial_stopped(&current, epoch)?;
+        }
         let original_name = format!("/{}", operation.plan.container);
         let backup_name = format!("/{}", temporary_name(operation, "before-front"));
         let candidate_name = format!("/{}", temporary_name(operation, "candidate"));
@@ -96,6 +107,9 @@ impl DeploymentService {
             self.engine.stop(&candidate)?;
         }
         let stopped = self.engine.container(&candidate)?;
+        if let Some(epoch) = &trial_epoch {
+            super::apply::compatible_trial::require_trial_stopped(&stopped, epoch)?;
+        }
         require(
             stopped["State"]["Running"] == false && stopped["State"]["Pid"] == 0,
             "DEPLOYMENT_CANDIDATE_STOP_UNCONFIRMED",
@@ -128,6 +142,7 @@ impl DeploymentService {
             self.engine.rename(source_id, &operation.plan.container)?;
         }
         self.stop_model_container(operation);
+        self.recheck_stopped_trial(operation, &candidate, trial_epoch.as_deref())?;
         if source["State"]["Running"] == false {
             self.engine.start(source_id)?;
         }
@@ -198,6 +213,8 @@ impl DeploymentService {
         restored: &Value,
         pins: &crate::pins::Pins,
     ) -> Result<DeploymentStatus> {
+        let trial = operation.compatible_trial_stopped(candidate)?;
+        self.recheck_stopped_trial(operation, candidate, trial.as_deref())?;
         self.restored_source_selection(operation, restored)?;
         require(
             restored["Name"] == format!("/{}", operation.plan.container)
@@ -212,5 +229,19 @@ impl DeploymentService {
             "retainedCandidate":candidate,"brokerChanged":false}),
         )?;
         operation.status()
+    }
+
+    fn recheck_stopped_trial(
+        &self,
+        operation: &Operation,
+        candidate: &str,
+        epoch: Option<&str>,
+    ) -> Result<()> {
+        if let Some(epoch) = epoch {
+            let current = self.engine.container(candidate)?;
+            operation.plan.candidate_matches(&current, &self.engine)?;
+            super::apply::compatible_trial::require_trial_stopped(&current, epoch)?;
+        }
+        Ok(())
     }
 }

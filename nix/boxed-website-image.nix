@@ -3,7 +3,7 @@
 { pkgs, baseImage, baseConfig, runtimeConfiguration, clientCapsule, name ? "reverie-boxed"
 , privateAccessRuntime ? null, gpuProjectionCompiler ? null
 # The task perf policy every new laptop is created with (flake.nix, laptopTaskPerfPolicy).
-, laptopTaskPerfPolicy ? null }:
+, laptopTaskPerfPolicy ? null, compatibleRollbackSource ? null }:
 let
   cfg = runtimeConfiguration;
   clientRoot = "${clientCapsule}/opt/reverie-worker-client";
@@ -65,9 +65,14 @@ let
     && builtins.substring 0 (builtins.stringLength prefix) value == prefix) env;
   config = baseConfig // {
     Env = env ++ (if backend == [] then [ "${prefix}boxed-docker-v1" ] else []);
-  } // (if privateAccessRuntime == null then {} else {
+  } // (if !(baseConfig ? Labels) && privateAccessRuntime == null && compatibleRollbackSource == null then {} else {
+    Labels = (builtins.removeAttrs (baseConfig.Labels or {}) [ "org.reverie.website.compatible-rollback" ])
+      // (if privateAccessRuntime == null then {} else { "org.reverie.tailscale" = "1"; })
+      // (if compatibleRollbackSource == null then {} else {
+        "org.reverie.website.compatible-rollback" = "v1:${compatibleRollbackSource}";
+      });
+  }) // (if privateAccessRuntime == null then {} else {
     Entrypoint = newEntrypoint;
-    Labels = (baseConfig.Labels or {}) // { "org.reverie.tailscale" = "1"; };
   });
   # Real root-owned files beside the configuration: the office hands the profile to the engine byte for byte and
   # checks it against the producer's manifest first (apps/web/src/docker-laptop-seccomp.ts).
@@ -86,6 +91,8 @@ let
     '';
 in
 assert valid;
+assert compatibleRollbackSource == null || (imageId compatibleRollbackSource
+  && ((baseConfig.Labels or {})."org.reverie.website.boot-check" or null) == "1");
 assert gpu == null || (gpuProjectionCompiler != null
   && builtins.attrNames gpu == [ "device" "driverStorePaths" ]
   && builtins.isString gpu.device && builtins.isList gpu.driverStorePaths);

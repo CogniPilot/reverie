@@ -303,6 +303,33 @@ impl Operation {
     pub(super) fn record_boot_rehearsal(&self) -> Result<()> {
         self.record("boot-rehearsal", &self.boot_rehearsal_receipt())
     }
+    pub(super) fn compatible_trial_receipt(&self) -> Value {
+        json!({"protocol":"reverie-website-compatible-rollback-v1",
+            "original":self.plan.source["Image"],"candidate":self.plan.body["Image"]})
+    }
+    pub(super) fn compatible_trial(&self) -> Result<bool> {
+        self.boot_effect_recorded("compatible-trial", &self.compatible_trial_receipt())
+    }
+    pub(super) fn candidate_start_confirmed(&self) -> Result<bool> {
+        self.boot_effect_recorded("started", &json!({"id":self.candidate()?}))
+    }
+    pub(super) fn compatible_trial_stopped(&self, id: &str) -> Result<Option<String>> {
+        if !self.record_present("compatible-trial-stopped")? {
+            return Ok(None);
+        }
+        let attempt = self.read_record("compatible-trial-stop-attempt")?;
+        let epoch = model::string(&attempt, "startedAt")?;
+        require(
+            attempt == json!({"id":id,"startedAt":epoch})
+                && !epoch.is_empty()
+                && self.read_record("compatible-trial-stopped")? == attempt,
+            "DEPLOYMENT_RECEIPT_UNCONFIRMED",
+        )?;
+        Ok(Some(epoch.to_owned()))
+    }
+    pub(super) fn verified_snapshot(&self) -> bool {
+        self.receipt_valid("snapshot")
+    }
     fn boot_rehearsal_receipt(&self) -> Value {
         json!({"version":1,"image":self.plan.body["Image"],"httpReady":true,"removed":true})
     }
@@ -359,6 +386,11 @@ impl Operation {
             ("old-rename-attempt", "old-renamed", false),
             ("new-rename-attempt", "new-renamed", true),
             ("start-attempt", "started", true),
+            (
+                "compatible-trial-stop-attempt",
+                "compatible-trial-stopped",
+                true,
+            ),
         ] {
             if !self.record_present(attempt)? {
                 continue;
@@ -376,6 +408,9 @@ impl Operation {
                 self.read_record(acknowledgment)?["id"] == expected,
                 "DEPLOYMENT_RECEIPT_UNCONFIRMED",
             )?;
+            if acknowledgment == "compatible-trial-stopped" {
+                self.compatible_trial_stopped(&expected)?;
+            }
         }
         Ok(None)
     }

@@ -16,8 +16,9 @@ let
     Env = [ "KEPT=yes" ]; User = "1000:100"; Labels.kept = "yes";
   };
   makeWithRuntime = privateAccessRuntime: makeWithPerf null privateAccessRuntime;
-  makeWithPerf = laptopTaskPerfPolicy: privateAccessRuntime: runtimeConfiguration: selectedConfig: import ../nix/boxed-website-image.nix {
-    inherit laptopTaskPerfPolicy;
+  makeWithPerf = laptopTaskPerfPolicy: makeWithCompatibility laptopTaskPerfPolicy null;
+  makeWithCompatibility = laptopTaskPerfPolicy: compatibleRollbackSource: privateAccessRuntime: runtimeConfiguration: selectedConfig: import ../nix/boxed-website-image.nix {
+    inherit laptopTaskPerfPolicy compatibleRollbackSource;
     pkgs = {
       writeText = _: bytes: assert builtins.fromJSON bytes == runtimeConfiguration;
         "/nix/store/controlled-boxed-configuration";
@@ -46,6 +47,17 @@ let
       Env = [ "KEPT=yes" "REVERIE_RUNTIME_BACKEND=boxed-docker-v1" ];
     };
     configAvailableForGpuComposition = image.passthru.reverieConfig == image.config;
+    rollbackCompatibilityIsExplicitAndRequiresBootCheck = let
+      label = "org.reverie.website.compatible-rollback";
+      source = "sha256:${id}";
+      bootConfig = baseConfig // { Labels = baseConfig.Labels // {
+        "org.reverie.website.boot-check" = "1";
+      }; };
+      qualified = makeWithCompatibility null source null;
+      inherited = bootConfig // { Labels = bootConfig.Labels // { ${label} = "v1:${source}"; }; };
+    in (qualified cfg bootConfig).config.Labels.${label} == "v1:${source}"
+      && !((make cfg inherited).config.Labels ? ${label})
+      && !(builtins.tryEval (builtins.deepSeq (qualified cfg baseConfig) true)).success;
     privateAccessIsOptIn = image.contents == [] && !(image.config.Labels ? "org.reverie.tailscale")
       && builtins.match ".*tailscaled.*" image.extraCommands == null;
     privateAccessComposition = let

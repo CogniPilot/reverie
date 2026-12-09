@@ -20,6 +20,9 @@ mod tests;
 #[derive(Clone, Copy)]
 enum ReplyPolicy {
     Json,
+    StopCompatibleTrial {
+        accept_stopped: bool,
+    },
     /// A log stream: its standard output, as text.
     Stream,
     AbsentContainer,
@@ -297,7 +300,14 @@ impl Engine {
             )?;
             return Ok(Value::Null);
         }
-        require(success, "DEPLOYMENT_ENGINE_REFUSED")?;
+        let accepted = match reply {
+            ReplyPolicy::StopCompatibleTrial { accept_stopped } => {
+                status == hyper::StatusCode::NO_CONTENT
+                    || accept_stopped && status == hyper::StatusCode::NOT_MODIFIED
+            }
+            _ => success,
+        };
+        require(accepted, "DEPLOYMENT_ENGINE_REFUSED")?;
         if matches!(reply, ReplyPolicy::Stream) {
             return Ok(Value::String(standard_output(&bytes)));
         }
@@ -384,6 +394,21 @@ impl Engine {
     pub(super) fn stop(&self, id: &str) -> Result<()> {
         self.json("POST", &format!("/containers/{id}/stop?t=30"), None)
             .map(|_| ())
+    }
+    /// A release explicitly qualified for the original office can be stopped
+    /// during its reserved recovery window. An already stopped reply is only
+    /// sufficient for a container that has no Engine restart policy.
+    pub(super) fn stop_compatible_trial(&self, id: &str, accept_stopped: bool) -> Result<()> {
+        model::cid(id)?;
+        self.request_with_policy(
+            "POST",
+            &format!("/containers/{id}/stop?t=1"),
+            None,
+            Duration::from_secs(5),
+            0,
+            ReplyPolicy::StopCompatibleTrial { accept_stopped },
+        )
+        .map(|_| ())
     }
     pub(super) fn start(&self, id: &str) -> Result<()> {
         self.json("POST", &format!("/containers/{id}/start"), None)

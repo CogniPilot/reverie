@@ -221,10 +221,13 @@ fn failure_report(
     if let Some(restore) = error.source_restore() {
         report["sourceRestore"] = restore.report();
         report["recovery"] = restore_message(error.code(), restore).into();
-        if restore
-            .cause()
-            .is_some_and(|cause| cause.code() == "DEPLOYMENT_AUTOMATIC_RESTORE_OUTCOME_UNKNOWN")
-        {
+        if restore.cause().is_some_and(|cause| {
+            matches!(
+                cause.code(),
+                "DEPLOYMENT_AUTOMATIC_RESTORE_OUTCOME_UNKNOWN"
+                    | "DEPLOYMENT_FORWARD_EFFECT_UNSETTLED"
+            )
+        }) {
             report["recovery"] = recovery_message("DEPLOYMENT_FORWARD_EFFECT_UNSETTLED").into();
         } else if !matches!(restore, SourceRestore::Restored) {
             report["sourceRestore"]["command"] = serde_json::json!(rollback);

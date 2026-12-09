@@ -76,6 +76,137 @@ fn restore_code(error: &DeploymentError) -> Option<&'static str> {
         .map(DeploymentError::code)
 }
 
+fn started_compatible_trial(f: &Fixture) -> Value {
+    let (source, new) = (source_id(), candidate_id());
+    let trial = running(named(candidate(f), "fixture"));
+    let before = temporary_name(&f.operation, "before-front");
+    observe(f, &source, named(f.source.clone(), &before));
+    observe(f, &new, trial.clone());
+    f.operation.record_boot_rehearsal().unwrap();
+    f.operation
+        .record("compatible-trial", &f.operation.compatible_trial_receipt())
+        .unwrap();
+    f.operation
+        .record("bounded-cutover", &json!({"version":1}))
+        .unwrap();
+    f.operation
+        .record("snapshot", &json!({"sha256":"c".repeat(64)}))
+        .unwrap();
+    for (attempt, acknowledged, id) in [
+        ("stop-attempt", "stop-acknowledged", &source),
+        ("old-rename-attempt", "old-renamed", &source),
+        ("new-rename-attempt", "new-renamed", &new),
+        ("start-attempt", "started", &new),
+    ] {
+        f.operation.attempt(attempt).unwrap();
+        f.operation.record(acknowledged, &json!({"id":id})).unwrap();
+    }
+    trial
+}
+fn short_stop(id: &str) -> String {
+    format!("POST /containers/{id}/stop?t=1")
+}
+
+#[test]
+fn a_confirmed_compatible_start_can_stop_once_and_restore_the_original() {
+    namespace(
+        "a_confirmed_compatible_start_can_stop_once_and_restore_the_original",
+        || {
+            let f = Fixture::new();
+            let (source, new) = (source_id(), candidate_id());
+            let trial = stopped(started_compatible_trial(&f));
+            let request = short_stop(&new);
+            f.port.effect(request.clone(), vec![(&new, trial.clone())]);
+            f.port.statuses(&request, vec![(204, Value::Null)]);
+            let failed = temporary_name(&f.operation, "failed-front");
+            f.port
+                .effect(rename(&new, &failed), vec![(&new, named(trial, &failed))]);
+            f.port.effect(
+                rename(&source, "fixture"),
+                vec![(&source, f.source.clone())],
+            );
+            f.port
+                .effect(start(&source), vec![(&source, running(f.source.clone()))]);
+            f.ready_source();
+            let failure = DeploymentError::new("DEPLOYMENT_WEBSITE_EXITED");
+            let error = restore(&f, failure);
+            assert!(matches!(
+                error.source_restore(),
+                Some(SourceRestore::Restored)
+            ));
+            assert_eq!(
+                f.port.posts(),
+                vec![
+                    request,
+                    rename(&new, &failed),
+                    rename(&source, "fixture"),
+                    start(&source)
+                ]
+            );
+            assert_eq!(status(&f).stage, "RESTORED");
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn an_unacknowledged_compatible_stop_prevents_fresh_rollback_effects() {
+    namespace(
+        "an_unacknowledged_compatible_stop_prevents_fresh_rollback_effects",
+        || {
+            let f = Fixture::new();
+            started_compatible_trial(&f);
+            let request = short_stop(&candidate_id());
+            f.port.lose(&request);
+            let error = restore(&f, DeploymentError::new("DEPLOYMENT_WEBSITE_EXITED"));
+            assert_eq!(
+                restore_code(&error),
+                Some("DEPLOYMENT_FORWARD_EFFECT_UNSETTLED")
+            );
+            assert_eq!(status(&f).stage, "FORWARD_EFFECT_UNSETTLED");
+            assert!(matches!(
+                error.source_restore(),
+                Some(SourceRestore::NotAttempted(_))
+            ));
+            let refused = f
+                .service
+                .rollback(&f.operation.plan.operation)
+                .err()
+                .unwrap();
+            assert_eq!(refused.code(), "DEPLOYMENT_FORWARD_EFFECT_UNSETTLED");
+            assert_eq!(f.port.posts(), vec![request]);
+            f.close();
+        },
+    );
+}
+
+#[test]
+fn a_new_candidate_epoch_after_the_compatible_stop_refuses_source_start() {
+    namespace(
+        "a_new_candidate_epoch_after_the_compatible_stop_refuses_source_start",
+        || {
+            let f = Fixture::new();
+            let trial = stopped(started_compatible_trial(&f));
+            let new = candidate_id();
+            let receipt = json!({"id":new,"startedAt":trial["State"]["StartedAt"]});
+            for phase in ["compatible-trial-stop-attempt", "compatible-trial-stopped"] {
+                f.operation.record(phase, &receipt).unwrap();
+            }
+            let mut changed = trial;
+            changed["State"]["StartedAt"] = json!("different epoch");
+            observe(&f, &new, changed);
+            let error = f
+                .service
+                .rollback(&f.operation.plan.operation)
+                .err()
+                .unwrap();
+            assert_eq!(error.code(), "DEPLOYMENT_CANDIDATE_STOP_UNCONFIRMED");
+            assert!(f.port.posts().is_empty());
+            f.close();
+        },
+    );
+}
+
 #[test]
 fn a_refused_rehearsal_after_the_stop_starts_the_original_console_again() {
     namespace(

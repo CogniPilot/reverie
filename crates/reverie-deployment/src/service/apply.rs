@@ -5,6 +5,7 @@ use std::{
     num::NonZeroU32,
 };
 mod boot_check;
+pub(super) mod compatible_trial;
 mod data_check;
 mod live_accounts;
 mod live_backup;
@@ -406,6 +407,7 @@ impl DeploymentService {
         self.check_candidate_data(operation)?;
         if matches!(rehearsal, Some((_, BackupFormat::Live(Some(_))))) {
             self.check_candidate_boot(operation)?;
+            self.select_compatible_trial(operation)?;
         }
         deadline.check()?;
         if let Some((root, _)) = rehearsal {
