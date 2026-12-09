@@ -2,7 +2,7 @@ use clap::{Parser, Subcommand};
 use reverie_deployment::{
     DeploymentPreviewMode, DeploymentProfile, DeploymentService, SourceRestore,
 };
-use std::{path::PathBuf, process::ExitCode};
+use std::{num::NonZeroU32, path::PathBuf, process::ExitCode};
 
 #[derive(Parser)]
 #[command(
@@ -87,6 +87,9 @@ enum Action {
         /// Take and verify the backup while the office runs; stop it only for what changed and the swap.
         #[arg(long, requires = "rehearsal_root", conflicts_with = "compress_backup")]
         live_backup: bool,
+        /// One budget from the stop attempt through readiness. Reserve its final third for safe source recovery.
+        #[arg(long, requires = "live_backup")]
+        cutover_budget_seconds: Option<NonZeroU32>,
     },
     /// Report whether a verified update's backup would fit; change nothing.
     #[command(
@@ -386,10 +389,13 @@ fn run(args: Arguments) -> Result<serde_json::Value, reverie_deployment::Deploym
                 rehearsal_root,
                 compress_backup,
                 live_backup,
+                cutover_budget_seconds,
             } => serde_json::to_value(if skip_backup {
                 service.apply_live_without_backup(&operation)?
             } else if let Some(root) = rehearsal_root {
-                if live_backup {
+                if let Some(seconds) = cutover_budget_seconds {
+                    service.apply_with_live_cutover_budget(&operation, &root, seconds)?
+                } else if live_backup {
                     service.apply_with_live_backup(&operation, &root)?
                 } else if compress_backup {
                     service.apply_with_compressed_backup(&operation, &root)?
@@ -489,6 +495,32 @@ mod tests {
                 expected_current_container: None,
                 ..
             })
+        ));
+    }
+    #[test]
+    fn a_positive_cutover_budget_requires_the_live_backup_workflow() {
+        let base = [
+            "reverie-deployment",
+            "--root",
+            "/fixture",
+            "apply",
+            "operation",
+        ];
+        let budget = ["--cutover-budget-seconds", "60"];
+        assert!(Arguments::try_parse_from(base.into_iter().chain(budget)).is_err());
+        let live = ["--live-backup", "--rehearsal-root", "/fixture/rehearsal"];
+        assert!(
+            Arguments::try_parse_from(
+                base.into_iter()
+                    .chain(live)
+                    .chain(["--cutover-budget-seconds", "0"])
+            )
+            .is_err()
+        );
+        let args = Arguments::try_parse_from(base.into_iter().chain(live).chain(budget)).unwrap();
+        assert!(matches!(
+            args.action,
+            Command::Online(Action::Apply { cutover_budget_seconds: Some(seconds), .. }) if seconds.get() == 60
         ));
     }
     #[test]

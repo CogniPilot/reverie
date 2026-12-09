@@ -1,6 +1,9 @@
 use super::*;
 use reverie_host::deployment_snapshot::{RehearsalRoot, SnapshotTools};
-use std::io::{Read, Write};
+use std::{
+    io::{Read, Write},
+    num::NonZeroU32,
+};
 mod data_check;
 mod live_accounts;
 mod live_backup;
@@ -13,7 +16,7 @@ enum BackupFormat {
     Tar,
     Gzip,
     /// Taken while the office runs; see `live_backup`.
-    Live,
+    Live(Option<NonZeroU32>),
 }
 
 /// Ordinary legacy budgets remain unchanged. The whole initial owner passes
@@ -52,6 +55,12 @@ impl OperationDeadline {
             Self::Ordinary => end,
             Self::Initial(original) => end.min(original),
         }
+    }
+    fn capped_by(self, end: Instant) -> Self {
+        Self::Initial(match self {
+            Self::Ordinary => end,
+            Self::Initial(original) => original.min(end),
+        })
     }
     /// The office runs meanwhile, so this bounds a hang, not an outage.
     fn live(self) -> Instant {
@@ -250,7 +259,23 @@ impl DeploymentService {
             id,
             OperationDeadline::Ordinary,
             false,
-            Some((root, BackupFormat::Live)),
+            Some((root, BackupFormat::Live(None))),
+        )
+    }
+
+    /// Keep one cutover budget across the stopped delta, candidate readiness,
+    /// and any source restore that the existing recovery contract admits.
+    pub fn apply_with_live_cutover_budget(
+        &self,
+        id: &str,
+        root: &Path,
+        seconds: NonZeroU32,
+    ) -> Result<DeploymentStatus> {
+        self.apply_scoped(
+            id,
+            OperationDeadline::Ordinary,
+            false,
+            Some((root, BackupFormat::Live(Some(seconds)))),
         )
     }
 
@@ -296,7 +321,8 @@ impl DeploymentService {
                 skip_live_backup,
                 rehearsal.as_ref().map(|(root, format)| (root, *format)),
             );
-            let applied = if deadline.restores_source() {
+            let owns_recovery = matches!(rehearsal_path, Some((_, BackupFormat::Live(Some(_)))));
+            let applied = if deadline.restores_source() && !owns_recovery {
                 self.restoring_source(&operation, &pins, stopped_before, applied)
             } else {
                 applied
@@ -372,9 +398,13 @@ impl DeploymentService {
             // Retention later removes only what this journal names.
             operation.record_rehearsal_root(root.path(), root.identity())?;
         }
-        if let Some((root, BackupFormat::Live)) = rehearsal {
+        if let Some((root, BackupFormat::Live(seconds))) = rehearsal {
             let base = self.live_base(operation, &source_root, root, deadline)?;
-            self.finish_live(operation, &source, &candidate, pins, base, deadline)?;
+            let cutover = seconds.map_or(
+                live_backup::Cutover::Ordinary(deadline),
+                live_backup::Cutover::Budget,
+            );
+            self.finish_live(operation, &source, &candidate, pins, base, cutover)?;
             return operation.status();
         }
         operation.attempt("stop-attempt")?;
@@ -512,6 +542,10 @@ impl DeploymentService {
         self.await_ready_scoped(id, front, OperationDeadline::Ordinary)
     }
     fn await_ready_scoped(&self, id: &str, front: bool, deadline: OperationDeadline) -> Result<()> {
+        let deadline = self
+            .engine
+            .deadline()
+            .map_or(deadline, |end| deadline.capped_by(end));
         let end = deadline.readiness();
         while Instant::now() < end {
             let current = self.engine.container(id)?;

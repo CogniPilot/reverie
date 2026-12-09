@@ -177,6 +177,21 @@ An image archive can be staged on scratch. Importing it still requires space
 in Docker's image storage for new layers. When Docker and the operation directory
 share a filesystem, leave room for the image import and the backup together.
 
+### A cutover budget with live backup
+
+`apply --live-backup --rehearsal-root DIR --cutover-budget-seconds 60`
+performs the main backup and its rehearsal while the office runs. The
+cutover clock starts just before the stop attempt. Forty seconds cover the
+stop, stopped-data delta, container swap and candidate readiness. The final
+twenty seconds are reserved for recovery of the original office. Both
+phases use the original clock for Engine calls and readiness checks.
+
+The existing recovery rules apply. Automatic source recovery requires a
+settled Engine response and proof that the candidate has never run.
+When the deadline expires with an uncertain effect or after the candidate
+has started, the operation retains the evidence and reports that recovery
+is unconfirmed. Inspect the operation status before issuing another command.
+
 ## Mounts during the backup
 
 The backup proves that its destination is not a view of the console, and that

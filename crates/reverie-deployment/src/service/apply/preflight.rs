@@ -61,7 +61,7 @@ fn storage_report(
             (operation, "archive", archive),
             (operation, "rehearsal", extracted),
         ],
-        Some((selected, BackupFormat::Tar | BackupFormat::Live)) => [
+        Some((selected, BackupFormat::Tar | BackupFormat::Live(_))) => [
             (operation, "archive", archive),
             (selected, "rehearsal", extracted),
         ],

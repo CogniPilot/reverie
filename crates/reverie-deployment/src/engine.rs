@@ -9,6 +9,7 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     sync::{Mutex, PoisonError},
+    thread::{self, ThreadId},
     time::{Duration, Instant},
 };
 use tokio::{net::UnixStream, runtime::Runtime};
@@ -29,7 +30,20 @@ pub(super) struct Engine {
     socket: PathBuf,
     runtime: Runtime,
     initial_website_end: Option<Instant>,
+    cutover: Mutex<Option<CutoverScope>>,
     lost: LostMutations,
+}
+
+#[derive(Clone, Copy)]
+struct CutoverScope {
+    owner: ThreadId,
+    end: Instant,
+}
+struct CutoverDeadline<'a>(&'a Mutex<Option<CutoverScope>>);
+impl Drop for CutoverDeadline<'_> {
+    fn drop(&mut self) {
+        *locked(self.0) = None;
+    }
 }
 
 /// Which socket file each request that changes something went through when
@@ -60,6 +74,7 @@ impl Engine {
             socket: socket.to_owned(),
             runtime,
             initial_website_end: None,
+            cutover: Mutex::new(None),
             lost: LostMutations::default(),
         })
     }
@@ -73,6 +88,31 @@ impl Engine {
                 .map_or(end, |original| original.min(end)),
         );
         Ok(())
+    }
+    pub(super) fn deadline(&self) -> Option<Instant> {
+        let cutover = locked(&self.cutover)
+            .filter(|scope| scope.owner == thread::current().id())
+            .map(|scope| scope.end);
+        match (self.initial_website_end, cutover) {
+            (Some(initial), Some(cutover)) => Some(initial.min(cutover)),
+            (initial, cutover) => initial.or(cutover),
+        }
+    }
+    pub(super) fn within_cutover<T>(
+        &self,
+        end: Instant,
+        action: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        {
+            let mut selected = locked(&self.cutover);
+            require(selected.is_none(), "DEPLOYMENT_CUTOVER_ALREADY_ACTIVE")?;
+            *selected = Some(CutoverScope {
+                owner: thread::current().id(),
+                end,
+            });
+        }
+        let _deadline = CutoverDeadline(&self.cutover);
+        action()
     }
     fn json_with_policy(
         &self,
@@ -127,7 +167,7 @@ impl Engine {
         expected_uid: u32,
         reply: ReplyPolicy,
     ) -> Result<Value> {
-        if self.initial_website_end.is_none() {
+        let Some(deadline) = self.deadline() else {
             return self.runtime.block_on(async {
                 tokio::time::timeout(
                     timeout,
@@ -136,11 +176,8 @@ impl Engine {
                 .await
                 .map_err(|_| DeploymentError::new("DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN"))?
             });
-        }
-        let end = Instant::now() + timeout;
-        let end = self
-            .initial_website_end
-            .map_or(end, |original| end.min(original));
+        };
+        let end = deadline.min(Instant::now() + timeout);
         require(Instant::now() < end, "DEPLOYMENT_OPERATION_DEADLINE")?;
         self.runtime.block_on(async {
             let result = tokio::time::timeout_at(

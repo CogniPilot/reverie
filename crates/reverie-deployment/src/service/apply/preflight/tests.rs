@@ -136,7 +136,7 @@ fn both_copies_must_leave_a_share_of_the_filesystem_free() {
     // Each filesystem keeps its own share, whichever copy it holds.
     let (archive, extracted) = (estimate.archive_bytes(), estimate.rehearsal_bytes());
     let operation = sized(1, size, required(archive) + reserve);
-    let scratch = |available| Some((sized(2, 320 * GIB, available), BackupFormat::Live));
+    let scratch = |available| Some((sized(2, 320 * GIB, available), BackupFormat::Live(None)));
     let report = storage_report(
         &estimate,
         operation,

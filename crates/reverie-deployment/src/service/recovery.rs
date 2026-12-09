@@ -75,6 +75,7 @@ impl DeploymentService {
     /// Wait, within `bound`, until the Engine answers a read again.
     pub(super) fn await_engine(&self, bound: Duration) -> Result<()> {
         let end = Instant::now() + bound;
+        let end = self.engine.deadline().map_or(end, |limit| end.min(limit));
         loop {
             let left = end.saturating_duration_since(Instant::now());
             if self.engine.answers(left.min(Duration::from_secs(10))) {

@@ -10,6 +10,31 @@ use std::{
 };
 
 static NEXT: AtomicU64 = AtomicU64::new(0);
+
+#[test]
+fn an_expired_cutover_budget_refuses_before_connect_and_preserves_the_initial_bound() {
+    let fixture = Fixture::new();
+    let mut engine = fixture.engine();
+    let initial = Instant::now() + Duration::from_secs(5);
+    engine.restrict_initial_website(initial).unwrap();
+    let expired = Instant::now();
+    let error = engine
+        .within_cutover(expired, || {
+            let outside = thread::scope(|scope| scope.spawn(|| engine.deadline()).join().unwrap());
+            assert_eq!(outside, Some(initial));
+            engine.stop(&"a".repeat(64))
+        })
+        .unwrap_err();
+    assert_eq!(error.code(), "DEPLOYMENT_OPERATION_DEADLINE");
+    assert!(!error.outcome_unknown());
+    assert_eq!(engine.deadline(), Some(initial));
+    fixture.listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        fixture.listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
 #[test]
 fn optional_container_observation_keeps_refusal_and_incomplete_responses_unknown() {
     for (status, body, length, accepted) in [
