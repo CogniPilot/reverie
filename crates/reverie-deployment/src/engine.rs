@@ -21,6 +21,7 @@ mod tests;
 enum ReplyPolicy {
     Json,
     StopCompatibleTrial,
+    PromoteTrialRestart,
     /// A log stream: its standard output, as text.
     Stream,
     AbsentContainer,
@@ -298,6 +299,9 @@ impl Engine {
             )?;
             return Ok(Value::Null);
         }
+        if matches!(reply, ReplyPolicy::PromoteTrialRestart) {
+            return trial_restart_response(path, status, &bytes);
+        }
         let accepted = match reply {
             ReplyPolicy::StopCompatibleTrial => {
                 status == hyper::StatusCode::NO_CONTENT || status == hyper::StatusCode::NOT_MODIFIED
@@ -395,8 +399,18 @@ impl Engine {
     pub(super) fn disable_trial_restart(&self, id: &str) -> Result<()> {
         self.set_trial_restart(id, "no")
     }
-    pub(super) fn promote_trial_restart(&self, id: &str) -> Result<()> {
-        self.set_trial_restart(id, "unless-stopped")
+    pub(super) fn promote_trial_restart(&self, id: &str) -> Result<bool> {
+        model::cid(id)?;
+        self.request_with_policy(
+            "POST",
+            &format!("/containers/{id}/update"),
+            Some(&serde_json::json!({"RestartPolicy":{"Name":"unless-stopped","MaximumRetryCount":0}})),
+            Duration::from_secs(3),
+            0,
+            ReplyPolicy::PromoteTrialRestart,
+        )?
+        .as_bool()
+        .ok_or_else(|| DeploymentError::new("DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN"))
     }
     fn set_trial_restart(&self, id: &str, policy: &str) -> Result<()> {
         model::cid(id)?;
@@ -475,6 +489,24 @@ impl Engine {
 
 /// Docker's log stream of a container without a terminal: frames of an eight-byte header (the stream, three zero
 /// bytes, a big-endian length) and that many bytes. Standard output (stream 1) is kept.
+fn trial_restart_response(path: &str, status: hyper::StatusCode, body: &[u8]) -> Result<Value> {
+    if status == hyper::StatusCode::OK {
+        return Ok(Value::Bool(true));
+    }
+    let id = path
+        .strip_prefix("/containers/")
+        .and_then(|path| path.strip_suffix("/update"))
+        .ok_or_else(|| DeploymentError::new("DEPLOYMENT_ENGINE_REQUEST"))?;
+    require(
+        status == hyper::StatusCode::INTERNAL_SERVER_ERROR
+            && serde_json::from_slice::<Value>(body).is_ok_and(|value| value == serde_json::json!({
+                "message":format!("Cannot update container {id}: cannot update a stopped container")
+            })),
+        "DEPLOYMENT_ENGINE_REFUSED",
+    )?;
+    Ok(Value::Bool(false))
+}
+
 fn standard_output(mut bytes: &[u8]) -> String {
     let mut output = Vec::new();
     while let Some((header, rest)) = bytes.split_first_chunk::<8>() {

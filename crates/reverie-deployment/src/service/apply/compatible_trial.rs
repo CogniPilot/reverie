@@ -1,7 +1,7 @@
 //! Admission for a release whose producer qualified rollback to this exact image.
 use super::*;
 
-const COMPATIBILITY: &str = "org.reverie.website.compatible-rollback";
+pub(in crate::service) const COMPATIBILITY: &str = "org.reverie.website.compatible-rollback";
 const REFUSED: &str = "DEPLOYMENT_COMPATIBLE_TRIAL_REFUSED";
 
 impl DeploymentService {
@@ -73,19 +73,34 @@ impl DeploymentService {
         }
         require(operation.compatible_trial()?, REFUSED)?;
         self.verify_effect_pins(operation, pins)?;
-        let receipt = json!({"id":id});
-        operation.record("trial-restart-promote-attempt", &receipt)?;
-        self.engine.promote_trial_restart(id)?;
-        let current = self.trial_selection(operation, id)?;
-        operation.plan.candidate_matches(&current, &self.engine)?;
+        let epoch = model::string(&ready["State"], "StartedAt")?;
         require(
-            current["State"]["Running"] == true
-                && current["State"]["Pid"] == ready["State"]["Pid"]
-                && current["State"]["StartedAt"] == ready["State"]["StartedAt"],
+            !epoch.is_empty(),
             "DEPLOYMENT_READY_CANDIDATE_EPOCH_CHANGED",
         )?;
+        let receipt = json!({"id":id,"startedAt":epoch});
+        operation.record("trial-readiness-observed", &receipt)?;
+        operation.record("trial-restart-promote-attempt", &receipt)?;
+        let changed = self.engine.promote_trial_restart(id)?;
+        let current = self.trial_selection(operation, id)?;
+        if changed {
+            operation.plan.candidate_matches(&current, &self.engine)?;
+            require(
+                current["State"]["Running"] == true
+                    && current["State"]["Pid"] == ready["State"]["Pid"]
+                    && current["State"]["StartedAt"] == epoch,
+                "DEPLOYMENT_READY_CANDIDATE_EPOCH_CHANGED",
+            )?;
+        } else {
+            operation.candidate_matches_without_restart(&current, &self.engine)?;
+            require_trial_stopped(&current, epoch)?;
+        }
         self.verify_effect_pins(operation, pins)?;
-        operation.record("trial-restart-promoted", &receipt)
+        operation.record(
+            "trial-restart-promotion-settled",
+            &json!({"id":id,"startedAt":epoch,"changed":changed}),
+        )?;
+        require(changed, "DEPLOYMENT_WEBSITE_EXITED")
     }
 
     pub(super) fn stop_failed_compatible_trial(

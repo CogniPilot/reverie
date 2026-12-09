@@ -4,6 +4,7 @@ const NOT_TERMINAL: &str = "DEPLOYMENT_PREDECESSOR_NOT_TERMINAL";
 
 impl Operation {
     pub(crate) fn stale_ready(&self, own_pending: bool) -> Result<()> {
+        self.require_settled_forward()?;
         self.prepared()?;
         for name in [
             "rollback-attempt",
@@ -57,6 +58,7 @@ impl Operation {
         current_topology: Option<&crate::networks::Topology>,
         engine: &Engine,
     ) -> Result<()> {
+        self.require_settled_forward()?;
         if terminal == "INVALID_CREATE_REFUSED" {
             return self.assert_invalid_create_refused(current);
         }

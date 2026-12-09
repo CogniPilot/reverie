@@ -76,6 +76,11 @@ impl DeploymentService {
     /// worker. This is not a preview OP, writer exclusion or deployment grant.
     pub(crate) fn check_initial_website_selection(&self, image: &str) -> Result<()> {
         model::image_id(image)?;
+        require(
+            self.engine.image(image)?["Config"]["Labels"][apply::compatible_trial::COMPATIBILITY]
+                .is_null(),
+            "DEPLOYMENT_BOUNDED_TRIAL_REQUIRED",
+        )?;
         let source = self.profile_source(model::DeploymentProfile::ProtectedWebsite)?;
         self.profile_body(&source, image, model::DeploymentProfile::ProtectedWebsite)?;
         let pins = crate::pins::Pins::capture(&source)?;
@@ -338,13 +343,13 @@ impl DeploymentService {
             !operation.exists("create-attempt"),
             "DEPLOYMENT_CREATE_ALREADY_ATTEMPTED",
         )?;
+        let trial_body = self.compatible_trial_body(operation)?;
         let before = self.source_current(operation, true)?;
         let claim = self.claim(operation, &before)?;
         let current = self.source_current(operation, true)?;
         claim.finish(operation, &current)?;
         pins.running_mounts(&current)?;
         self.verify_effect_pins(operation, pins)?;
-        let trial_body = self.compatible_trial_body(operation)?;
         operation.attempt("create-attempt")?;
         deadline.check()?;
         let name = temporary_name(operation, "candidate");

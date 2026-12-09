@@ -198,6 +198,10 @@ impl DeploymentService {
         deadline.check()?;
         let operation = self.effect_operation(id)?;
         operation.require_boot_closed()?;
+        require(
+            !operation.trial_created_without_restart()?,
+            "DEPLOYMENT_BOUNDED_TRIAL_REQUIRED",
+        )?;
         operation.require_forward_open()?;
         let pins = self.pins(&operation)?;
         let result = (|| {
@@ -554,13 +558,14 @@ impl DeploymentService {
         pins.running_mounts(&running)?;
         self.verify_effect_pins(operation, pins)?;
         deadline.check()?;
+        self.promote_ready_trial_restart(operation, candidate, pins, &running)?;
+        deadline.check()?;
         operation.record(
             "ready",
             &json!({"containerId":candidate,"mode":"hybrid-rust-front", "brokerChanged":false,
             "employeeReadiness":"PENDING_ONE_SEAT_TRIAL","rollbackContainerId":old,
             "backupVerified":!operation.exists("unverified-backup-accepted")}),
-        )?;
-        self.promote_ready_trial_restart(operation, candidate, pins, &running)
+        )
     }
     pub(crate) fn await_ready(&self, id: &str, front: bool) -> Result<()> {
         self.await_ready_scoped(id, front, OperationDeadline::Ordinary)

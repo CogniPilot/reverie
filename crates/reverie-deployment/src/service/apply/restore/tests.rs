@@ -184,14 +184,6 @@ fn a_ready_trial_reinstates_the_original_restart_policy_once() {
             let mut trial = desired.clone();
             trial["HostConfig"]["RestartPolicy"] = Operation::restart_disabled();
             observe(&f, &new, trial.clone());
-            f.operation
-                .record(
-                    "ready",
-                    &json!({
-                        "containerId":new, "mode":"hybrid-rust-front", "brokerChanged":false,
-                    }),
-                )
-                .unwrap();
             let request = disable_restart(&new);
             f.port
                 .effect(request.clone(), vec![(&new, desired.clone())]);
@@ -201,10 +193,94 @@ fn a_ready_trial_reinstates_the_original_restart_policy_once() {
                 .unwrap();
             pins.close().unwrap();
             assert!(f.operation.trial_restart_promoted(&new).unwrap());
+            assert!(!f.operation.exists("ready"));
             f.operation
                 .candidate_matches(&desired, &f.service.engine)
                 .unwrap();
             assert_eq!(f.port.posts(), vec![request]);
+            f.close();
+        },
+    );
+}
+
+#[test]
+fn a_completed_stopped_promotion_refusal_allows_bounded_recovery() {
+    namespace(
+        "a_completed_stopped_promotion_refusal_allows_bounded_recovery",
+        || {
+            let f = Fixture::unless_stopped();
+            let (source, candidate) = (source_id(), candidate_id());
+            prepare_without_restart(&f);
+            let mut trial = started_compatible_trial(&f);
+            trial["HostConfig"]["RestartPolicy"] = Operation::restart_disabled();
+            observe(&f, &candidate, trial.clone());
+            let exited = stopped(trial.clone());
+            let update = disable_restart(&candidate);
+            f.port
+                .effect(update.clone(), vec![(&candidate, exited.clone())]);
+            f.port.statuses(&update, vec![(500, json!({
+                "message":format!("Cannot update container {candidate}: cannot update a stopped container")
+            }))]);
+            let pins = f.service.pins(&f.operation).unwrap();
+            let failed_promotion = f
+                .service
+                .promote_ready_trial_restart(&f.operation, &candidate, &pins, &trial)
+                .unwrap_err();
+            pins.close().unwrap();
+            assert_eq!(failed_promotion.code(), "DEPLOYMENT_WEBSITE_EXITED");
+            assert!(f.operation.require_settled_forward().is_ok());
+            assert!(!f.operation.exists("ready"));
+            let stop = short_stop(&candidate);
+            f.port.statuses(&stop, vec![(304, Value::Null)]);
+            let failed = temporary_name(&f.operation, "failed-front");
+            f.port.effect(
+                rename(&candidate, &failed),
+                vec![(&candidate, named(exited, &failed))],
+            );
+            f.port.effect(
+                rename(&source, "fixture"),
+                vec![(&source, f.source.clone())],
+            );
+            f.port
+                .effect(start(&source), vec![(&source, running(f.source.clone()))]);
+            f.ready_source();
+            let error = restore(&f, failed_promotion);
+            assert!(matches!(
+                error.source_restore(),
+                Some(SourceRestore::Restored)
+            ));
+            assert_eq!(
+                f.port.posts(),
+                vec![
+                    update,
+                    stop,
+                    rename(&candidate, &failed),
+                    rename(&source, "fixture"),
+                    start(&source)
+                ]
+            );
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn a_trial_cannot_start_through_the_combined_no_backup_apply() {
+    namespace(
+        "a_trial_cannot_start_through_the_combined_no_backup_apply",
+        || {
+            let f = Fixture::unless_stopped();
+            prepare_without_restart(&f);
+            let refused = f
+                .service
+                .apply_without_backup_before(
+                    &f.operation.plan.operation,
+                    Instant::now() + Duration::from_secs(10),
+                )
+                .err()
+                .unwrap();
+            assert_eq!(refused.code(), "DEPLOYMENT_BOUNDED_TRIAL_REQUIRED");
+            assert!(f.port.posts().is_empty());
             f.close();
         },
     );

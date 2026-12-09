@@ -350,17 +350,28 @@ impl Operation {
         )
     }
     pub(super) fn trial_restart_promoted(&self, id: &str) -> Result<bool> {
-        let selected = json!({"id":id});
-        if !self.boot_effect_recorded("trial-restart-promoted", &selected)? {
-            return Ok(false);
+        Ok(self.trial_restart_promotion_settled(id)? == Some(true))
+    }
+    fn trial_restart_promotion_settled(&self, id: &str) -> Result<Option<bool>> {
+        if !self.record_present("trial-restart-promotion-settled")? {
+            return Ok(None);
         }
+        let settled = self.read_record("trial-restart-promotion-settled")?;
+        let changed = settled["changed"]
+            .as_bool()
+            .ok_or_else(|| DeploymentError::new("DEPLOYMENT_RECEIPT_UNCONFIRMED"))?;
+        let attempt = self.read_record("trial-restart-promote-attempt")?;
+        let epoch = model::string(&attempt, "startedAt")?;
         require(
-            self.boot_effect_recorded("trial-restart-promote-attempt", &selected)?
+            !epoch.is_empty()
+                && attempt == json!({"id":id,"startedAt":epoch})
+                && settled == json!({"id":id,"startedAt":epoch,"changed":changed})
+                && self.boot_effect_recorded("trial-readiness-observed", &attempt)?
                 && self.trial_created_without_restart()?
                 && self.compatible_trial()?,
             "DEPLOYMENT_RECEIPT_UNCONFIRMED",
         )?;
-        Ok(true)
+        Ok(Some(changed))
     }
     pub(super) fn trial_restart_disabled(&self, id: &str) -> Result<bool> {
         let selected = json!({"id":id});
@@ -460,7 +471,7 @@ impl Operation {
             ),
             (
                 "trial-restart-promote-attempt",
-                "trial-restart-promoted",
+                "trial-restart-promotion-settled",
                 true,
             ),
         ] {
@@ -486,8 +497,8 @@ impl Operation {
             if acknowledgment == "trial-restart-disabled" {
                 self.trial_restart_disabled(&expected)?;
             }
-            if acknowledgment == "trial-restart-promoted" {
-                self.trial_restart_promoted(&expected)?;
+            if acknowledgment == "trial-restart-promotion-settled" {
+                self.trial_restart_promotion_settled(&expected)?;
             }
         }
         Ok(None)
