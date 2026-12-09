@@ -10,6 +10,8 @@ mod error;
 #[cfg(target_os = "linux")]
 mod files;
 #[cfg(target_os = "linux")]
+mod goal_mounts;
+#[cfg(target_os = "linux")]
 mod operations;
 #[cfg(target_os = "linux")]
 mod scope;
@@ -53,6 +55,7 @@ fn main() -> std::process::ExitCode {
         } => storage::verify_reference(&mut files, &home, &nix, filesystem_id),
         Command::ObserveStorageReference => storage::observe_reference(&mut files),
         Command::VerifyWorkerCredential => credential::verify(std::io::stdin().lock()),
+        Command::ObserveGoalMounts => goal_mounts::observe(&mut files, std::io::stdin().lock()),
     };
     let result = error::finalized(result, files.close_all());
     match result {

@@ -62,6 +62,24 @@ synthetic custody and exercises the real boxed identity hook, canonical store
 and Goal routes together. Production enablement needs a boxed custody proof and
 an installed acceptance check.
 
+The packaged Docker resource helper's `observe-goal-mounts` command implements
+the kernel side of that proof. The existing helper profile uses a read-only
+host procfs mount and the host PID and cgroup namespaces. A private cgroup
+namespace can present paths with parent components for other containers, which
+the parser refuses. The check compares live mount tables with the backing
+coordinates of the office's fixed `/instances/default/console` directory and
+rejects aliases, including read-only aliases. It retains the office directory
+and canonical file descriptors, verifies private ownership and the lock file,
+and rechecks process birth and mount namespace identities before returning. It
+reads no Goal content.
+
+The helper verifies only the live process list it receives. Production still
+needs a fresh, complete Docker inventory, qualification of trusted control-plane
+containers that have host process access, and verification of worker isolation
+from other paths to host processes, such as host procfs aliases. The inventory
+must remain current at the canonical transaction boundary. A successful
+standalone observation does not enable the Goal API.
+
 ## What the evidence exercises
 
 | Controls                                              | Actual scope and limits                                                                                                                                                                                                                                                                                                   |

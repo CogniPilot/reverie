@@ -3,7 +3,7 @@
 let
   workspace = import ./rust-workspace-source.nix {
     inherit pkgs src;
-    members = [ "reverie-docker-resources" ];
+    members = [ "reverie-docker-resources" "reverie-contracts" "reverie-core" ];
   };
 in pkgs.pkgsStatic.rustPlatform.buildRustPackage {
   pname = "reverie-docker-resources";

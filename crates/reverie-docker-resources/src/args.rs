@@ -44,6 +44,8 @@ pub(crate) enum Command {
     ObserveStorageReference,
     /// Check an existing worker credential digest from one bounded private stdin record.
     VerifyWorkerCredential,
+    /// Compare the fixed office Goal namespace with the mount namespaces of selected live processes.
+    ObserveGoalMounts,
 }
 #[derive(Args, Clone)]
 pub(crate) struct Common {
