@@ -1278,7 +1278,7 @@ export class WebServer extends EventEmitter {
     // Inactive until the host bootstraps an account (`reverie owner bootstrap`); then `log` or
     // `enforce` per the account's policy. Runs after the Basic-auth layer above.
     const canonicalCompanyFile = dataPath('company.json');
-    const goalBoundary = createGoalServerAssembly(ownerAuth, canonicalCompanyFile, this.goalPorts);
+    const goalBoundary = createGoalServerAssembly(ownerAuth, canonicalCompanyFile, this.goalPorts, dockerRuntime ? 'boxed' : 'broker');
     goalBoundary.register(this.app);
     registerOwnerPolicy(this.app, {
       goalRequest: goalBoundary.authorizeRequest,

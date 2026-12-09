@@ -8,8 +8,15 @@ import cookie from '@fastify/cookie';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CompanyStore } from '../src/company-store.js';
 import { CompanyService, type CompanyServiceDeps } from '../src/company-service.js';
+import { EmployeeSchema } from '../src/company-types.js';
+import {
+  DOCKER_WORKER_IDENTITY_HEADER,
+  DockerWorkerIdentityAuthentication,
+  registerDockerWorkerIdentity,
+} from '../src/docker-worker-identity.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
+import { registerOwnerPolicy } from '../src/owner-auth/policy.js';
 import {
   createGoalServerAssembly,
   type GoalServerInput,
@@ -148,6 +155,134 @@ describe('actual canonical Goal server assembly lifecycle', () => {
     assembly.attach(service, sessions, retirement);
     registerGoalServiceRoutes(app, service.goals);
     expect((await request(app)).statusCode).toBe(403);
+  });
+
+  it('authorizes Goal creation through the boxed worker hook with current grants and private custody', async () => {
+    const manager = EmployeeSchema.parse({
+      id: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',
+      sessionId: 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',
+      name: 'Synthetic manager',
+      icon: 'G',
+      position: 'Coordinator',
+      expertise: ['fixture'],
+      createdAt: 1,
+      permissions: { manageGoals: true },
+    });
+    const target = EmployeeSchema.parse({
+      ...manager,
+      id: 'cccccccc-cccc-4ccc-8ccc-cccccccccccc',
+      sessionId: 'dddddddd-dddd-4ddd-8ddd-dddddddddddd',
+      name: 'Synthetic teammate',
+      permissions: { manageGoals: false },
+    });
+    await store.update((state) => {
+      state.employees.push(manager, target);
+    });
+    const binding = {
+      employeeId: manager.id,
+      sessionId: manager.sessionId,
+      sessionGeneration: manager.sessionGeneration,
+      owner: undefined,
+      containerId: 'e'.repeat(64),
+      credentialId: 'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',
+    };
+    let current = true,
+      custody = true;
+    const workers = new DockerWorkerIdentityAuthentication(
+      'ffffffff-ffff-4fff-8fff-ffffffffffff',
+      Buffer.alloc(32, 82),
+      {
+        binding: (id) => (id === manager.id && current ? binding : undefined),
+        keyCurrent: () => true,
+      }
+    );
+    const boxed = {
+      kind: 'boxed-goal-provisioning' as const,
+      custody: {
+        assertPrivateCustody: (file) => {
+          config.custody.assertPrivateCustody(file);
+          if (!custody) throw Error('synthetic custody lost');
+        },
+      },
+    } satisfies GoalServerInput;
+    expect(() => createGoalServerAssembly(owner, store.file, boxed)).toThrow(
+      'requires the boxed employee identity hook'
+    );
+    const assembly = createGoalServerAssembly(owner, store.file, boxed, 'boxed');
+    const app = Fastify();
+    apps.push(app);
+    await app.register(cookie);
+    registerDockerWorkerIdentity(app, workers, '', { requireMachineProof: true });
+    assembly.register(app);
+    registerOwnerPolicy(app, {
+      service: owner,
+      goalRequest: assembly.authorizeRequest,
+      ctx: { sessions: new Map() },
+      isCapabilityRequest: () => false,
+      relations: {
+        known: () => false,
+        related: () => false,
+        upward: () => false,
+        keeper: () => false,
+        admin: () => false,
+      },
+    });
+    const service = company(assembly.authentication);
+    assembly.attach(
+      service,
+      {
+        getSession: (id) =>
+          id === manager.sessionId
+            ? ({ id, isRunning: () => true } as ReturnType<SessionManager['getSession']>)
+            : undefined,
+      },
+      retirement
+    );
+    registerGoalServiceRoutes(app, service.goals);
+
+    const headers = {
+      [DOCKER_WORKER_IDENTITY_HEADER]: workers.issue(binding, () => true),
+      'x-reverie-parent-session': manager.sessionId,
+    };
+    const create = (attempt: string, requestHeaders: Record<string, string> = headers) =>
+      app.inject({
+        method: 'POST',
+        url: '/api/goals',
+        headers: requestHeaders,
+        payload: {
+          createId: attempt,
+          employeeId: target.id,
+          sessionId: target.sessionId,
+          sessionGeneration: target.sessionGeneration,
+          objective: 'Synthetic objective',
+          nextAction: 'Check the fixture',
+        },
+      });
+
+    expect((await create('parent-only', { 'x-reverie-parent-session': manager.sessionId })).statusCode).toBe(403);
+    expect((await create('legacy-proof', { ...headers, 'x-reverie-goal-assertion': 'synthetic' })).statusCode).toBe(
+      403
+    );
+    expect((await create('mixed-owner', { ...headers, cookie: 'reverie_owner=' + token })).statusCode).toBe(403);
+    custody = false;
+    expect((await create('missing-custody')).statusCode).toBe(403);
+    custody = true;
+    await store.update((state) => {
+      state.employees[0]!.permissions.manageGoals = false;
+    });
+    expect((await create('missing-grant')).statusCode).toBe(403);
+    await store.update((state) => {
+      state.employees[0]!.permissions.manageGoals = true;
+    });
+    expect((await create('issued')).statusCode).toBe(200);
+    expect((await create('issued')).statusCode).toBe(200);
+    expect(store.snapshot().goals).toMatchObject([{ employeeId: target.id, sessionId: target.sessionId }]);
+    expect((await app.inject({ method: 'GET', url: '/api/goals', headers })).statusCode).toBe(200);
+    expect((await app.inject({ method: 'POST', url: '/api/goal-grants', headers, payload: {} })).statusCode).toBe(403);
+    current = false;
+    expect((await create('stale-laptop')).statusCode).toBe(403);
+    expect(store.snapshot().goals).toHaveLength(1);
+    workers.close();
   });
   it('rejects mixed canonical provisioning and low-level injection rather than choosing a bypass', () => {
     expect(() =>

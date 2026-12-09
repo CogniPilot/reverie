@@ -46,6 +46,22 @@ store and registry. Its purpose-scoped reader remains separate from active Goal
 authorization; it does not replace current binding/action checks or manufacture
 FROZEN evidence, recovery or process telemetry.
 
+## Boxed worker identity
+
+The boxed assembly can accept an employee identity verified by the existing
+Docker worker request hook. It checks that same request identity and the current
+canonical Goal permissions again before commit. A different credential, session
+generation or company binding invalidates the request. Owner-only actions still
+require the owner session.
+
+This assembly requires a separate boxed custody provider for the canonical
+company store. The normal boxed launcher supplies no such provider yet. It
+rejects the native worker socket required by the legacy custody provider, so
+the private-config launcher cannot enable boxed Goals. The source test supplies
+synthetic custody and exercises the real boxed identity hook, canonical store
+and Goal routes together. Production enablement needs a boxed custody proof and
+an installed acceptance check.
+
 ## What the evidence exercises
 
 | Controls                                              | Actual scope and limits                                                                                                                                                                                                                                                                                                   |

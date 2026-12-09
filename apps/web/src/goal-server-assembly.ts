@@ -3,9 +3,10 @@ import type { CompanyService } from './company-service.js';
 import type { SessionManager } from './session-manager.js';
 import type { ChatroomService } from './chatroom-service.js';
 import type { OwnerAuthService } from './owner-auth/service.js';
-import { GoalAccessError, type GoalAuthentication } from './goal-access.js';
+import { GoalAccessError, goalAssertionPresented, type GoalAuthentication } from './goal-access.js';
 import { GoalCanonicalAuthority } from './goal-canonical-authority.js';
 import { GoalBrokerAuthentication, registerGoalBrokerBoundary, type GoalBrokerPorts } from './goal-broker-auth.js';
+import { BoxedGoalAuthentication } from './goal-boxed-auth.js';
 import { GoalNonceStore, type GoalNonceStoreOptions } from './goal-nonce-store.js';
 import { createGoalServerBoundary, type GoalServerPorts } from './goal-server-integration.js';
 import { CanonicalHealthMetadataReader } from './health-canonical-reader.js';
@@ -27,14 +28,21 @@ export interface GoalServerProvisioning {
   readonly close?: () => void;
 }
 
-/** Existing low-level trusted embedding/test injection is retained; the new production assembly uses provisioning.
- * Neither form is read from caller input. The ordinary launcher uses the explicit private bootstrap only. */
-export type GoalServerInput = GoalServerProvisioning | GoalServerPorts;
+/** Server-owned boxed custody. The worker credential and the canonical storage proof have different owners. */
+export interface BoxedGoalServerProvisioning {
+  readonly kind: 'boxed-goal-provisioning';
+  readonly custody: Pick<GoalAuthentication, 'assertPrivateCustody'>;
+  readonly close?: () => void;
+}
+
+/** Existing trusted embedding and explicit bootstrap inputs. Neither form is read from a request. */
+export type GoalServerInput = GoalServerProvisioning | BoxedGoalServerProvisioning | GoalServerPorts;
 
 export function createGoalServerAssembly(
   owner: Pick<OwnerAuthService, 'session'>,
   canonicalFile: string,
-  input?: GoalServerInput
+  input?: GoalServerInput,
+  employeeTransport: 'broker' | 'boxed' = 'broker'
 ) {
   if (input && 'employee' in input) {
     if ('kind' in input) throw new GoalAccessError('Ambiguous Goal integration configuration');
@@ -45,11 +53,14 @@ export function createGoalServerAssembly(
       attach: () => {},
     };
   }
-  if (input && input.kind !== 'canonical-goal-provisioning')
+  if (input && input.kind !== 'canonical-goal-provisioning' && input.kind !== 'boxed-goal-provisioning')
     throw new GoalAccessError('Unsupported Goal integration configuration');
   const provisioning = input;
-  if (provisioning && provisioning.mode !== 'owner-only' && provisioning.mode !== 'owner-and-employee')
+  const broker = provisioning?.kind === 'canonical-goal-provisioning' ? provisioning : undefined;
+  if (broker && broker.mode !== 'owner-only' && broker.mode !== 'owner-and-employee')
     throw new GoalAccessError('Unsupported Goal integration mode');
+  if (provisioning?.kind === 'boxed-goal-provisioning' && employeeTransport !== 'boxed')
+    throw new GoalAccessError('Boxed Goal provisioning requires the boxed employee identity hook');
   let authority: GoalCanonicalAuthority | undefined,
     attached = false;
   let metadata: CanonicalHealthMetadataReader | undefined;
@@ -61,31 +72,10 @@ export function createGoalServerAssembly(
   const metadataReader: CanonicalHealthBindingReader = {
     metadataBinding: (sessionId) => metadata?.metadataBinding(sessionId),
   };
-  // Owner-only never constructs the employee verifier or touches issuer/nonce ports.
-  // Custody remains the SAME mandatory private canonical/namespace projection.
   const employee: GoalAuthentication =
-    provisioning?.mode === 'owner-only'
-      ? {
-          authenticate: async () => {
-            throw new GoalAccessError('Employee Goal authentication disabled');
-          },
-          assertCurrent: () => {
-            throw new GoalAccessError('Employee Goal authentication disabled');
-          },
-          assertPrivateCustody: (file) => provisioning.custody.assertPrivateCustody(file),
-        }
-      : new GoalBrokerAuthentication(
-          provisioning?.mode === 'owner-and-employee'
-            ? {
-                canonicalFile,
-                issuer: provisioning.issuer,
-                binding: (sessionId) => authority?.binding(sessionId),
-                assertPrivateCustody: (file) => provisioning.custody.assertPrivateCustody(file),
-                nonces: new GoalNonceStore(provisioning.nonce),
-                now: provisioning.now,
-              }
-            : undefined
-        );
+    provisioning?.kind === 'boxed-goal-provisioning'
+      ? new BoxedGoalAuthentication(provisioning.custody)
+      : brokerEmployeeAuthentication(broker, canonicalFile, (sessionId) => authority?.binding(sessionId));
   const boundary = createGoalServerBoundary(
     owner,
     canonicalFile,
@@ -94,9 +84,10 @@ export function createGoalServerAssembly(
           employee,
           registerEmployeeBoundary: (app) => {
             if (employee instanceof GoalBrokerAuthentication) registerGoalBrokerBoundary(app, employee);
+            else if (employee instanceof BoxedGoalAuthentication) employee.register(app);
             else
               app.addHook('onRequest', async (request, reply) => {
-                if (Object.keys(request.headers).some((name) => name.startsWith('x-reverie-goal-')))
+                if (goalAssertionPresented(request.headers))
                   await reply
                     .code(403)
                     .send({ success: false, errorCode: 'GOAL_FORBIDDEN', error: 'Goal request refused' });
@@ -139,4 +130,31 @@ export function createGoalServerAssembly(
       }
     },
   };
+}
+
+function brokerEmployeeAuthentication(
+  provisioning: GoalServerProvisioning | undefined,
+  canonicalFile: string,
+  binding: GoalBrokerPorts['binding']
+): GoalAuthentication {
+  if (provisioning?.mode === 'owner-only') {
+    const refuse = () => {
+      throw new GoalAccessError('Employee Goal authentication disabled');
+    };
+    return {
+      authenticate: async () => refuse(),
+      assertCurrent: refuse,
+      assertPrivateCustody: (file) => provisioning.custody.assertPrivateCustody(file),
+    };
+  }
+  return new GoalBrokerAuthentication(
+    provisioning && {
+      canonicalFile,
+      issuer: provisioning.issuer,
+      binding,
+      assertPrivateCustody: (file) => provisioning.custody.assertPrivateCustody(file),
+      nonces: new GoalNonceStore(provisioning.nonce),
+      now: provisioning.now,
+    }
+  );
 }

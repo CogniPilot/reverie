@@ -12,6 +12,10 @@ export class GoalAccessError extends Error {
   readonly status = 403;
 }
 
+export function goalAssertionPresented(headers: Readonly<Record<string, unknown>>): boolean {
+  return Object.keys(headers).some((name) => name.toLowerCase().startsWith('x-reverie-goal-'));
+}
+
 /** Server composition owns this port. Never deserialize it, its principal or its grants from an agent request. */
 export interface GoalAuthentication {
   authenticate(context: unknown): Promise<GoalPrincipal | undefined>;

@@ -1,8 +1,9 @@
 /** Trusted server composition only. No configuration/keys/custody are derived from requests or environment. */
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { OwnerAuthService } from './owner-auth/service.js';
+import { dockerWorkerIdentityPresented } from './docker-worker-identity.js';
 import { OWNER_COOKIE, SERVICE_HEADER } from './owner-auth/policy.js';
-import { GoalAccessError, INACCESSIBLE_GOAL_AUTH, type GoalAuthentication, type GoalPrincipal } from './goal-access.js';
+import { GoalAccessError, INACCESSIBLE_GOAL_AUTH, goalAssertionPresented, type GoalAuthentication, type GoalPrincipal } from './goal-access.js';
 import { ownerGoalAuthentication } from './goal-owner-auth.js';
 import { EMPLOYEE_GOAL_ACTIONS, goalRouteAction, type GoalAction } from './goal-route-policy.js';
 
@@ -57,7 +58,8 @@ export function createGoalServerBoundary(
       if (
         request.headers.authorization !== undefined ||
         request.headers['x-reverie-parent-session'] !== undefined ||
-        Object.keys(request.headers).some((name) => name.startsWith('x-reverie-goal-'))
+        dockerWorkerIdentityPresented(request) ||
+        goalAssertionPresented(request.headers)
       )
         refuse();
       return owner;
