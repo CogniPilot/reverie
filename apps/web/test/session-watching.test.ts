@@ -427,6 +427,13 @@ describe('the row Codex draws', () => {
     expect(watchingLabel(CODEX_162_WITH_TERMINAL, CODEX_WATCHING, 3)).toBeNull();
   });
 
+  it('reads the background terminal row above the Codex 0.174.0 composer borders', () => {
+    const border = '─'.repeat(100);
+    const framed = CODEX_162_WITH_TERMINAL.replace(/^(›.*)$/m, `${border}\n$1\n${border}`);
+    expect(watchingLabel(framed, CODEX_WATCHING, 5)).toBeNull();
+    expect(watchingLabel(framed, CODEX_WATCHING, CODEX_TAIL)).toBe('1 background terminal');
+  });
+
   it('refuses a mention that is not the whole row', () => {
     // The pattern matches Codex's row end to end, so prose about background terminals —
     // including prose quoting part of the row — is not enough.

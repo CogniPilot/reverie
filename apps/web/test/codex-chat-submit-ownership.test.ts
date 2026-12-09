@@ -44,6 +44,16 @@ describe('complete Codex composer ownership', () => {
     expect(promptStillInComposer(draft, PROMPT, '›')).toBeUndefined();
     expect(promptStillInComposer(MIXED.replace(TAIL.slice(35), `\n${TAIL.slice(35)}`), PROMPT, '›')).toBe(true);
   });
+  it('recognizes the paired gray borders drawn by Codex 0.174.0', () => {
+    const ruler = '─'.repeat(100);
+    const border = `\x1b[38;2;128;128;128m${ruler}`;
+    const frame = (draft: string) => `${border}\n\x1b[1m\x1b[39m›\x1b[0m ${draft}\n${border}\n${FOOTER}`;
+    expect(composerIsEmpty(frame('\x1b[2mAsk Codex to do anything\x1b[0m'), '›')).toBe(true);
+    expect(promptStillInComposer(frame('example prompt'), 'example prompt', '›')).toBe(true);
+    expect(composerBody(frame(`example prompt\n${ruler}`), '›')).toBe(`example prompt\n${ruler}`);
+    expect(composerBody(`${ruler}\n›\n${ruler}\n${FOOTER}`, '›')).toBe(ruler);
+    expect(composerBody(`›\n${border}\n${FOOTER}`, '›')).toBe(ruler);
+  });
   it('does not confuse indented literal prompt glyphs or model-looking text with an empty composer', () => {
     for (const draft of ['› retained first line\n  ›\nGPT-6.1-Sol high', '›\n  GPT-example existing draft\nmore user text',
       '› retained first line\n›\nGPT-6.1-Sol high · /owned/fixture',

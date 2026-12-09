@@ -85,6 +85,10 @@ const FINAL_LOOK_MS = 2_000;
 // eslint-disable-next-line no-control-regex
 const CODEX_DIM_PLACEHOLDER = /^((?:\x1b\[[0-9;]*m)*›(?:\x1b\[[0-9;]*m)* ?)\x1b\[2m[^\x1b\n]*\x1b\[(?:0|22)?m/gmu;
 
+// Codex 0.174.0 paints matching gray borders when the composer has no background color.
+// eslint-disable-next-line no-control-regex
+const CODEX_COMPOSER_BORDER = /^\x1b\[(?:38;2;128;128;128|38;5;244)m─{2,}$/u;
+
 /** Claude Code 2.1.308's welcome composer draws its example with an inverse
  * cursor on the initial T and faint words. A plain or partly styled draft stays
  * visible to the empty-composer guard. */
@@ -180,7 +184,7 @@ export function composerBody(screen: string, glyph: string): string | undefined 
   // Codex draft rows may contain blanks, rulers, box drawing and literal glyphs. Only
   // its actual model/path footer bounds the composer; absent/ambiguous chrome refuses.
   if (glyph === '›' && footers.length !== 1) return undefined;
-  const end = glyph === '›' ? footers[0] : lines.length;
+  let end = glyph === '›' ? footers[0] : lines.length;
   let last = -1;
   let previous = -1;
   for (let i = 0; i < end; i++) {
@@ -201,6 +205,11 @@ export function composerBody(screen: string, glyph: string): string | undefined 
   if (glyph === '›' && previous >= 0 && !lines.slice(previous + 1, last).some(line => /^[•●✻■⚠]/u.test(line))) {
     const styles = glyphStyles(screen, glyph);
     if (styles.get(previous) !== '1,2' || styles.get(last) !== '1') return undefined;
+  }
+  if (glyph === '›' && last > 0 && end > last + 1) {
+    const styledRows = marked.split('\n');
+    const bottom = styledRows[end - 1];
+    if (bottom === styledRows[last - 1] && CODEX_COMPOSER_BORDER.test(bottom)) end--;
   }
   const body = [lines[last].trimStart().slice(glyph.length).trimStart()];
   let ruled = false;
