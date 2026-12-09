@@ -12,6 +12,8 @@ pub(crate) struct Arguments {
 #[derive(Subcommand)]
 pub(crate) enum Command {
     Anchor,
+    /// Keep the boxed Goal observer available for a bounded series of checks.
+    HoldGoalObserver,
     ProbePool(Common),
     ConfigurePool(PoolWrite),
     /// Restore the declared pool policy with every current worker explicitly bound.

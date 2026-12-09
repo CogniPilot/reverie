@@ -56,7 +56,7 @@
             inherit pkgs;
             helper = set.docker-memory-high-helper;
             goalMounts = true;
-            name = "reverie-boxed-goal-mount-helper";
+            name = "reverie-boxed-goal-mount-helper-v3";
           };
           docker-memory-high-helper-image = import ./nix/docker-memory-high-helper-image.nix { inherit pkgs; src = source; };
           docker-pool-cpu-helper-image = import ./nix/docker-pool-cpu-helper-image.nix { inherit pkgs; src = source; };

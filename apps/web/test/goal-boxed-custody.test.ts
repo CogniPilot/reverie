@@ -5,12 +5,14 @@ import { observeBoxedGoalMounts } from '../src/goal-boxed-custody.js';
 const officeId = '1'.repeat(64);
 const laptopId = '2'.repeat(64);
 const anchorId = '3'.repeat(64);
+const observerId = '6'.repeat(64);
 const helperImageId = 'sha256:' + 'a'.repeat(64);
 const observerImageId = 'sha256:' + 'b'.repeat(64);
 const ordinaryImageId = 'sha256:' + 'c'.repeat(64);
 const boxId = '4'.repeat(64);
 const deployment = 'test-office';
 const anchorName = 'reverie-boxed-anchor-' + boxId.slice(0, 32);
+const observerName = 'reverie-boxed-goal-observer-' + officeId;
 const started = '2026-12-08T07:04:27.894975155Z';
 const purpose = 'reverie-boxed-goal-mounts-v2';
 
@@ -35,6 +37,7 @@ function running(id: string, name: string, pid: number) {
 const office = running(officeId, deployment, 101);
 const laptop = running(laptopId, 'laptop', 102);
 const anchor = { ...running(anchorId, anchorName, 103), image: helperImageId, pidMode: 'host', added: [] };
+const observer = { ...running(observerId, observerName, 104), image: observerImageId, pidMode: 'host' };
 const desired = dockerResourceHelperConfiguration(boxId, 'anchor', anchorName, ['anchor'], undefined, helperImageId);
 const anchorInspect = {
   Id: anchorId,
@@ -48,17 +51,52 @@ const anchorInspect = {
   ],
   State: { Running: true, Pid: 103, StartedAt: started },
 };
+const observerInspect = {
+  Id: observerId,
+  Name: '/' + observerName,
+  Image: observerImageId,
+  Config: {
+    User: '1000:100',
+    Entrypoint: ['/bin/reverie-docker-resources'],
+    Cmd: ['hold-goal-observer'],
+    WorkingDir: '/',
+    Env: null,
+    Labels: { 'org.reverie.purpose': 'boxed-resource-helper-v1', 'org.reverie.resource.goal-mounts': 'v3' },
+  },
+  HostConfig: {
+    ...(desired.HostConfig as Record<string, unknown>),
+    Binds: ['/proc:/proc:ro'],
+    AutoRemove: true,
+    CgroupParent: '',
+    IpcMode: 'private',
+    UTSMode: '',
+    UsernsMode: '',
+    GroupAdd: null,
+    Tmpfs: null,
+    LogConfig: { Type: 'none', Config: {} },
+  },
+  Mounts: [{ Type: 'bind', Source: '/proc', Destination: '/proc', RW: false }],
+  State: { Running: true, Pid: 104, StartedAt: started },
+};
+const runningBox = [office, laptop, anchor, observer];
 
 function fixture({
-  before = [office, laptop, anchor],
+  before = runningBox,
   after = before,
   native = { version: 2, purpose },
   inspectedAnchor = anchorInspect,
-  label = 'v2',
+  inspectedObserver = observerInspect,
+  label = 'v3',
+  cold = false,
+  startedId = observerId,
 } = {}) {
   let listCalls = 0;
   const requests: string[] = [];
-  const projected = () => (listCalls === 1 ? before : after);
+  const projected = () => {
+    if (!cold) return listCalls === 1 ? before : after;
+    if (listCalls === 1) return before.filter((row) => row.id !== observerId);
+    return listCalls === 2 ? before : after;
+  };
   const run = vi.fn((args: readonly string[], input?: string): string => {
     switch (args.slice(0, 2).join(' ')) {
       case 'container ls':
@@ -83,26 +121,41 @@ function fixture({
               .join('\n') + '\n'
           );
         }
-        expect(args.slice(2)).toEqual([anchorId]);
-        return JSON.stringify([inspectedAnchor]);
+        expect(args.slice(2)).toHaveLength(1);
+        if (args[2] === anchorId) return JSON.stringify([inspectedAnchor]);
+        expect(args[2]).toBe(observerId);
+        return JSON.stringify([inspectedObserver]);
       case 'image inspect':
         expect(args.at(-1)).toBe(observerImageId);
         return observerImageId + ' ' + label + '\n';
       case 'container run':
-        expect(args.slice(-3)).toEqual(['/bin/reverie-docker-resources', observerImageId, 'observe-goal-mounts']);
+        expect(args.slice(-3)).toEqual(['/bin/reverie-docker-resources', observerImageId, 'hold-goal-observer']);
         expect(args).toEqual(
           expect.arrayContaining([
+            '--detach',
+            '--rm',
+            '--name',
+            observerName,
             '--pull=never',
             '--read-only',
             '--network=none',
             '--pid=host',
             '--cgroupns=host',
             '--cap-drop=ALL',
-            '--mount=type=bind,src=/proc,dst=/proc,readonly',
+            '--volume=/proc:/proc:ro',
             '--user',
             '1000:100',
           ])
         );
+        expect(input).toBeUndefined();
+        return startedId + '\n';
+      case 'container exec':
+        expect(args.slice(2)).toEqual([
+          '--interactive',
+          observerId,
+          '/bin/reverie-docker-resources',
+          'observe-goal-mounts',
+        ]);
         requests.push(input!);
         return JSON.stringify(native) + '\n';
       default:
@@ -135,12 +188,31 @@ describe('boxed Goal storage proof', () => {
       },
     ]);
     expect(f.run.mock.calls.filter(([args]) => args[1] === 'ls')).toHaveLength(2);
+    expect(f.run.mock.calls.some(([args]) => args[1] === 'run')).toBe(false);
+  });
+
+  it('starts a bounded observer only when absent and verifies that it was the only inventory change', () => {
+    const f = fixture({ cold: true });
+    f.check();
+    expect(f.run.mock.calls.filter(([args]) => args[1] === 'run')).toHaveLength(1);
+    expect(f.run.mock.calls.filter(([args]) => args[1] === 'ls')).toHaveLength(3);
+    expect(f.requests).toHaveLength(1);
+  });
+
+  it('refuses an observer that differs from the Engine-issued ID', () => {
+    const f = fixture({ cold: true, startedId: '7'.repeat(64) });
+    expect(() => f.check()).toThrow();
+    expect(f.requests).toHaveLength(0);
   });
 
   it.each([
-    ['a restarted laptop under the same ID', [office, { ...laptop, started: '2026-12-09T07:04:27.0Z' }, anchor]],
-    ['a new container', [office, laptop, anchor, running('5'.repeat(64), 'new', 105)]],
-    ['a missing container', [office, anchor]],
+    [
+      'a restarted laptop under the same ID',
+      [office, { ...laptop, started: '2026-12-09T07:04:27.0Z' }, anchor, observer],
+    ],
+    ['a new container', [...runningBox, running('5'.repeat(64), 'new', 105)]],
+    ['a missing container', [office, anchor, observer]],
+    ['an expired observer', [office, laptop, anchor]],
   ])('refuses %s after the helper has returned success', (_description, after) => {
     const f = fixture({ after });
     expect(() => f.check()).toThrow();
@@ -148,9 +220,9 @@ describe('boxed Goal storage proof', () => {
   });
 
   it.each([
-    { before: [office, { ...laptop, pidMode: 'host' }, anchor] },
-    { before: [office, { ...laptop, added: ['SYS_ADMIN'] }, anchor] },
-    { before: [office, { ...laptop, pid: office.pid }, anchor] },
+    { before: [office, { ...laptop, pidMode: 'host' }, anchor, observer] },
+    { before: [office, { ...laptop, added: ['SYS_ADMIN'] }, anchor, observer] },
+    { before: [office, { ...laptop, pid: office.pid }, anchor, observer] },
     {
       inspectedAnchor: {
         ...anchorInspect,
@@ -165,7 +237,8 @@ describe('boxed Goal storage proof', () => {
         ],
       },
     },
-    { label: 'v1' },
+    { cold: true, label: 'v2' },
+    { inspectedObserver: { ...observerInspect, HostConfig: { ...observerInspect.HostConfig, IpcMode: 'host' } } },
   ])('refuses unsupported Engine or helper state before issuing the probe %#', (options) => {
     const f = fixture(options);
     expect(() => f.check()).toThrow();

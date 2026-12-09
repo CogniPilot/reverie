@@ -14,11 +14,14 @@ const canonicalFile = '/instances/default/console/company.json';
 const endpoint = 'unix:///run/reverie-engine/docker.sock';
 const purpose = 'reverie-boxed-goal-mounts-v2';
 const helperPurpose = 'org.reverie.resource.goal-mounts';
+const helperVersion = 'v3';
 const executable = '/bin/reverie-docker-resources';
+const holdCommand = 'hold-goal-observer';
+const observerMemory = 64 * 1024 * 1024;
 const id = z.string().regex(/^[a-f0-9]{64}$/);
 const image = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const receipt = z.object({ version: z.literal(2), purpose: z.literal(purpose) }).strict();
-const maximum = 129; // the office and up to 128 observed non-office containers
+const maximum = 131; // the office, 128 workers, and the two fixed control-plane helpers
 const deadlineMs = 3500;
 
 const listed = z
@@ -113,64 +116,145 @@ function census(run: ObservationContext['run']): Listed[] {
   return inspected;
 }
 
-function qualifyAnchor(row: Listed, context: ObservationContext): void {
-  const { boxId, helperImageId } = context.configuration;
-  const name = 'reverie-boxed-anchor-' + boxId.slice(0, 32);
-  if (row.name !== '/' + name || row.image !== helperImageId) refuse();
+function inspectCurrent(row: Listed, context: ObservationContext): Record<string, unknown> {
   const inspected = z
     .array(z.record(z.string(), z.unknown()))
     .length(1)
     .parse(JSON.parse(context.run(['container', 'inspect', row.id])))[0]!;
   const state = z.object({ Running: z.literal(true), Pid: z.literal(row.pid), StartedAt: z.literal(row.started) });
   if (inspected.Id !== row.id || inspected.Name !== row.name || !state.safeParse(inspected.State).success) refuse();
+  return inspected;
+}
+
+function qualifyAnchor(row: Listed, context: ObservationContext): void {
+  const { boxId, helperImageId } = context.configuration;
+  const name = 'reverie-boxed-anchor-' + boxId.slice(0, 32);
+  if (row.name !== '/' + name || row.image !== helperImageId) refuse();
   requireDockerResourceHelperConfiguration(
-    inspected,
+    inspectCurrent(row, context),
     dockerResourceHelperConfiguration(boxId, 'anchor', name, ['anchor'], undefined, helperImageId)
   );
 }
 
-function observerArguments(context: ObservationContext): string[] {
+function observerName(context: ObservationContext): string {
+  return 'reverie-boxed-goal-observer-' + context.officeId;
+}
+
+function startObserver(context: ObservationContext): string {
   const { observerImageId } = context.configuration;
   const result = context
     .run(['image', 'inspect', '--format', `{{.Id}} {{index .Config.Labels "${helperPurpose}"}}`, observerImageId])
     .trimEnd();
-  if (result !== `${observerImageId} v2`) refuse();
-  return [
-    'container',
-    'run',
-    '--rm',
-    '--interactive',
-    '--pull=never',
-    '--network=none',
-    '--read-only',
-    '--pid=host',
-    '--cgroupns=host',
-    '--cap-drop=ALL',
-    '--security-opt=no-new-privileges:true',
-    '--security-opt=label=disable',
-    '--memory=64m',
-    '--memory-swap=64m',
-    '--pids-limit=32',
-    '--log-driver=none',
-    '--mount=type=bind,src=/proc,dst=/proc,readonly',
-    '--user',
-    context.user,
-    '--entrypoint',
-    executable,
-    observerImageId,
-    'observe-goal-mounts',
-  ];
+  if (result !== `${observerImageId} ${helperVersion}`) refuse();
+  return id.parse(
+    context
+      .run([
+        'container',
+        'run',
+        '--detach',
+        '--rm',
+        '--name',
+        observerName(context),
+        '--pull=never',
+        '--network=none',
+        '--read-only',
+        '--pid=host',
+        '--cgroupns=host',
+        '--cap-drop=ALL',
+        '--security-opt=no-new-privileges:true',
+        '--security-opt=label=disable',
+        '--memory=64m',
+        '--memory-swap=64m',
+        '--pids-limit=32',
+        '--log-driver=none',
+        '--volume=/proc:/proc:ro',
+        '--user',
+        context.user,
+        '--entrypoint',
+        executable,
+        observerImageId,
+        holdCommand,
+      ])
+      .trimEnd()
+  );
+}
+
+function qualifyObserver(row: Listed, context: ObservationContext): void {
+  const observerImageId = context.configuration.observerImageId;
+  if (row.image !== observerImageId || row.pidMode !== 'host') refuse();
+  const inspected = inspectCurrent(row, context);
+  requireDockerResourceHelperConfiguration(inspected, {
+    Image: observerImageId,
+    User: context.user,
+    Entrypoint: [executable],
+    Cmd: [holdCommand],
+    WorkingDir: '/',
+    Labels: {
+      'org.reverie.purpose': 'boxed-resource-helper-v1',
+      [helperPurpose]: helperVersion,
+    },
+    HostConfig: {
+      Privileged: false,
+      ReadonlyRootfs: true,
+      CapDrop: ['ALL'],
+      SecurityOpt: ['no-new-privileges:true', 'label=disable'],
+      NetworkMode: 'none',
+      PidMode: 'host',
+      CgroupnsMode: 'host',
+      Binds: ['/proc:/proc:ro'],
+      AutoRemove: true,
+      Memory: observerMemory,
+      MemorySwap: observerMemory,
+      PidsLimit: 32,
+      RestartPolicy: { Name: 'no', MaximumRetryCount: 0 },
+      CgroupParent: '',
+    },
+  });
+  const host = z.object({
+    IpcMode: z.literal('private'),
+    UTSMode: z.literal(''),
+    UsernsMode: z.literal(''),
+    GroupAdd: z.null(),
+    Tmpfs: z.null(),
+    LogConfig: z.object({ Type: z.literal('none'), Config: z.object({}).strict() }).strict(),
+  });
+  host.parse(inspected.HostConfig);
+}
+
+function prepareObserver(context: ObservationContext, initial: Listed[]) {
+  const name = '/' + observerName(context);
+  const existing = initial.find((row) => row.name === name);
+  if (existing) return { observer: existing, before: initial };
+  for (const row of initial.filter((row) => row.pidMode === 'host')) qualifyAnchor(row, context);
+  const started = startObserver(context);
+  const before = census(context.run);
+  const observer = before.find((row) => row.id === started && row.name === name);
+  if (
+    !observer ||
+    !isDeepStrictEqual(
+      before.filter((row) => row !== observer),
+      initial
+    )
+  )
+    refuse();
+  return { observer, before };
 }
 
 export function observeBoxedGoalMounts(context: ObservationContext): void {
-  const before = census(context.run);
-  const office = before.find((row) => row.id === context.officeId);
+  const initial = census(context.run);
+  const office = initial.find((row) => row.id === context.officeId);
   if (!office || office.name !== '/' + context.configuration.deployment || office.pidMode === 'host') refuse();
-  const workers = before.filter((row) => row !== office && row.pidMode !== 'host');
-  for (const row of before.filter((row) => row.pidMode === 'host')) qualifyAnchor(row, context);
+  const { observer, before } = prepareObserver(context, initial);
+  qualifyObserver(observer, context);
+  const workers = before.filter((row) => row.id !== office.id && row.pidMode !== 'host');
+  for (const row of before.filter((row) => row.pidMode === 'host' && row !== observer)) qualifyAnchor(row, context);
   const process = ({ id: containerId, pid }: Listed) => ({ containerId, pid });
   const input = JSON.stringify({ version: 2, purpose, office: process(office), workers: workers.map(process) });
-  receipt.parse(JSON.parse(context.run(observerArguments(context), input)));
+  receipt.parse(
+    JSON.parse(
+      context.run(['container', 'exec', '--interactive', observer.id, executable, 'observe-goal-mounts'], input)
+    )
+  );
   if (!isDeepStrictEqual(census(context.run), before)) refuse();
 }
 

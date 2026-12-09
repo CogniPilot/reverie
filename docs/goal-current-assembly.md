@@ -76,10 +76,12 @@ namespace identities. It reads no Goal content.
 The launcher brackets each observation with complete running-container
 inventories from the packaged Docker endpoint. It requires the same full IDs,
 PIDs, Engine start times and security settings in both reads. It accepts a
-host-PID container only with the current box anchor's exact immutable image,
-role and configuration. The installed environment still needs to qualify
-these checks under live Engine activity and verify an authorized employee
-request through the shipped image.
+host-PID container only with the exact configuration of the current box anchor
+or the office's pinned Goal observer. The observer starts on demand, expires
+after two minutes and is automatically removed. The office reuses its process
+for fresh observations during that lifetime, checking its container identity
+and configuration each time. The installed environment still needs to verify
+an authorized employee request through the shipped image.
 
 ## What the evidence exercises
 

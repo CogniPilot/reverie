@@ -33,6 +33,10 @@ fn main() -> std::process::ExitCode {
         Command::Anchor => loop {
             std::thread::park();
         },
+        Command::HoldGoalObserver => {
+            std::thread::sleep(std::time::Duration::from_secs(120));
+            return std::process::ExitCode::SUCCESS;
+        }
         Command::ProbePool(input) => operations::probe_pool(&mut files, &input),
         Command::ConfigurePool(input) => operations::configure_pool(&mut files, &input),
         Command::RestorePool(input) => operations::restore_pool(&mut files, &input),
