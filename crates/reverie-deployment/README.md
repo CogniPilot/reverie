@@ -194,6 +194,12 @@ rehearsal leaves the original office serving. Live-data compatibility still
 uses the data check and backup. The rehearsal cannot prove the outcome of a
 later boot with live mounts.
 
+The updater records the rehearsal name and configuration before Docker create.
+After an interruption it inspects that same rehearsal and checks its identity
+before cleanup. A create or removal with an unconfirmed outcome is never
+reissued. The operation can continue from an existing readiness receipt once
+Docker confirms the exact rehearsal container is absent.
+
 The stopped delta runs on a separate worker that holds backup handles only.
 If the forward deadline expires while it is blocked, recovery can proceed
 while the updater retains the unfinished backup and rehearsal files. Pruning

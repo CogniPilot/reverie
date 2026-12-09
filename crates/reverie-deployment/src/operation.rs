@@ -306,6 +306,23 @@ impl Operation {
     fn boot_rehearsal_receipt(&self) -> Value {
         json!({"version":1,"image":self.plan.body["Image"],"httpReady":true,"removed":true})
     }
+    pub(super) fn boot_effect_recorded(&self, phase: &str, expected: &Value) -> Result<bool> {
+        if !self.record_present(phase)? {
+            return Ok(false);
+        }
+        require(
+            self.read_record(phase)? == *expected,
+            "DEPLOYMENT_RECEIPT_UNCONFIRMED",
+        )?;
+        Ok(true)
+    }
+    pub(super) fn boot_check_id(&self) -> Result<Option<String>> {
+        if !self.record_present("boot-created")? {
+            return Ok(None);
+        }
+        let created = self.read_record("boot-created")?;
+        Ok(Some(model::cid(model::string(&created, "id")?)?.to_owned()))
+    }
     /// A fresh process cannot infer that an unacknowledged Engine request has
     /// settled from container state. A request may still take effect later.
     pub(super) fn unsettled_forward_effect(&self) -> Result<Option<&'static str>> {

@@ -11,6 +11,8 @@ const READY: Duration = Duration::from_secs(45);
 const CLEANUP: Duration = Duration::from_secs(10);
 const BOUNDARY: &str = "DEPLOYMENT_BOOT_CHECK_BOUNDARY_CHANGED";
 const UNREADY: &str = "DEPLOYMENT_BOOT_CHECK_UNREADY";
+const INTERRUPTED: &str = "DEPLOYMENT_BOOT_CHECK_INTERRUPTED";
+const UNSETTLED: &str = "DEPLOYMENT_BOOT_CHECK_EFFECT_UNSETTLED";
 
 impl DeploymentService {
     pub(super) fn check_candidate_boot(&self, operation: &Operation) -> Result<()> {
@@ -19,25 +21,97 @@ impl DeploymentService {
         if image["Config"]["Labels"][OFFERED] != "1" || operation.boot_rehearsed()? {
             return Ok(());
         }
-        let definition = body(candidate, &image)?;
-        let name = format!("reverie-boot-check-{}", new_id()?);
+        let name = format!("reverie-boot-check-{}", operation.plan.operation);
+        let mut definition = body(candidate, &image)?;
+        definition["Labels"]["org.reverie.deployment.operation"] = json!(operation.plan.operation);
+        self.boot_check_named(operation, &name, &definition)
+    }
+
+    fn boot_check_named(
+        &self,
+        operation: &Operation,
+        name: &str,
+        definition: &Value,
+    ) -> Result<()> {
+        let attempt = json!({"name":name,"definitionSHA256":crate::installation::digest(&serde_json::to_vec(definition)?)});
+        if operation.boot_effect_recorded("boot-create-attempt", &attempt)? {
+            return self.reconcile_boot_check(operation, name, definition);
+        }
+        operation.record("boot-create-attempt", &attempt)?;
         let end = Instant::now() + READY;
         let id = self
             .engine
-            .within_cutover(end, || self.engine.create_named(&name, &definition))?;
+            .within_cutover(end, || self.engine.create_named(name, definition))?;
+        independent_id(operation, &id)?;
         let rehearsal = self.engine.within_cutover(end, || {
             let created = self.engine.container(&id)?;
-            custody(&created, &definition, &id, &name)?;
+            custody(&created, definition, &id, name)?;
             require(created["State"]["Status"] == "created", BOUNDARY)?;
+            operation.record("boot-created", &json!({"id":id}))?;
             self.engine.start(&id)?;
-            self.await_boot_check(&id, &name, &definition, end)
+            self.await_boot_check(&id, name, definition, end)?;
+            operation.record("boot-ready", &json!({"id":id}))
         });
-        let removed = self.engine.within_cutover(Instant::now() + CLEANUP, || {
-            self.engine.remove(&id)?;
-            self.engine.require_absent_container(&id)
-        });
+        let removed = self.clean_boot_check(operation, &id, name, definition);
         DeploymentError::finalized(rehearsal, removed)?;
         operation.record_boot_rehearsal()
+    }
+
+    fn reconcile_boot_check(
+        &self,
+        operation: &Operation,
+        name: &str,
+        definition: &Value,
+    ) -> Result<()> {
+        let known = operation.boot_check_id()?;
+        let observed = self.engine.within_cutover(Instant::now() + CLEANUP, || {
+            self.engine.named_or_absent(name)
+        })?;
+        let id = match (known.as_deref(), &observed) {
+            (None, None) => return Err(DeploymentError::new(UNSETTLED)),
+            (Some(id), _) => id,
+            (None, Some(current)) => model::cid(model::string(current, "Id")?)?,
+        };
+        independent_id(operation, id)?;
+        if let Some(current) = &observed {
+            custody(current, definition, id, name)?;
+            if known.is_none() {
+                operation.record("boot-created", &json!({"id":id}))?;
+            }
+        }
+        self.clean_boot_check(operation, id, name, definition)?;
+        require(
+            operation.boot_effect_recorded("boot-ready", &json!({"id":id}))?,
+            INTERRUPTED,
+        )?;
+        operation.record_boot_rehearsal()
+    }
+
+    fn clean_boot_check(
+        &self,
+        operation: &Operation,
+        id: &str,
+        name: &str,
+        definition: &Value,
+    ) -> Result<()> {
+        self.engine.within_cutover(Instant::now() + CLEANUP, || {
+            let Some(current) = self.engine.container_or_absent(id)? else {
+                return Ok(());
+            };
+            custody(&current, definition, id, name)?;
+            match operation.boot_check_id()? {
+                Some(expected) => require(expected == id, BOUNDARY)?,
+                None => operation.record("boot-created", &json!({"id":id}))?,
+            }
+            let attempt = json!({"id":id});
+            require(
+                !operation.boot_effect_recorded("boot-remove-attempt", &attempt)?,
+                UNSETTLED,
+            )?;
+            operation.record("boot-remove-attempt", &attempt)?;
+            self.engine.remove(id)?;
+            self.engine.require_absent_container(id)
+        })
     }
 
     fn await_boot_check(
@@ -50,7 +124,15 @@ impl DeploymentService {
         while Instant::now() < end {
             let current = self.engine.container(id)?;
             if reports_ready(&current, definition, id, name)? {
-                return self.process_tree(id, true);
+                self.process_tree(id, true)?;
+                let after = self.engine.container(id)?;
+                require(
+                    reports_ready(&after, definition, id, name)?
+                        && current["State"]["Pid"] == after["State"]["Pid"]
+                        && current["State"]["StartedAt"] == after["State"]["StartedAt"],
+                    BOUNDARY,
+                )?;
+                return Ok(());
             }
             std::thread::sleep(
                 Duration::from_millis(100).min(end.saturating_duration_since(Instant::now())),
@@ -60,9 +142,27 @@ impl DeploymentService {
     }
 }
 
+fn independent_id(operation: &Operation, id: &str) -> Result<()> {
+    require(
+        id != model::string(&operation.plan.source, "Id")? && id != operation.candidate()?,
+        BOUNDARY,
+    )
+}
+
 fn reports_ready(actual: &Value, definition: &Value, id: &str, name: &str) -> Result<bool> {
     custody(actual, definition, id, name)?;
-    require(actual["State"]["Running"] == true, UNREADY)?;
+    let state = &actual["State"];
+    require(
+        state["Running"] == true
+            && state["Status"] == "running"
+            && state["Paused"] == false
+            && state["Restarting"] == false
+            && state["Pid"].as_u64().is_some_and(|pid| pid > 0)
+            && state["StartedAt"]
+                .as_str()
+                .is_some_and(|started| !started.is_empty()),
+        UNREADY,
+    )?;
     Ok(actual["State"]["Health"]["Status"] == "healthy")
 }
 
@@ -170,6 +270,14 @@ fn custody(actual: &Value, definition: &Value, id: &str, name: &str) -> Result<(
     for field in ["User", "Entrypoint", "Cmd", "NetworkDisabled"] {
         require(actual["Config"][field] == definition[field], BOUNDARY)?;
     }
+    require(
+        definition["Labels"].as_object().is_some_and(|labels| {
+            labels
+                .iter()
+                .all(|(key, value)| actual["Config"]["Labels"][key] == *value)
+        }),
+        BOUNDARY,
+    )?;
     for field in ["Test", "Interval", "Timeout", "Retries"] {
         require(
             actual["Config"]["Healthcheck"][field] == definition["Healthcheck"][field],

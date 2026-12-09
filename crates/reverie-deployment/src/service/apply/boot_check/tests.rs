@@ -1,8 +1,13 @@
 use super::*;
+use crate::service::rollback::network_tests::fixture::Fixture;
 
-const ID: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const ID: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
 const IMAGE: &str = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const NAME: &str = "reverie-boot-check-fixture";
+
+fn removed() -> (u16, Value) {
+    (404, json!({"message":"rehearsal container removed"}))
+}
 
 fn definition() -> Value {
     body(
@@ -17,7 +22,8 @@ fn definition() -> Value {
 
 fn observed(body: &Value) -> Value {
     let mut result = json!({"Id":ID,"Name":format!("/{NAME}"),"Image":IMAGE,"Config":body,
-        "HostConfig":body["HostConfig"],"Mounts":[],"State":{"Running":true,"Health":{"Status":"starting"}}});
+        "HostConfig":body["HostConfig"],"Mounts":[],"State":{"Running":true,"Status":"running",
+        "Paused":false,"Restarting":false,"Pid":400,"StartedAt":"boot epoch","Health":{"Status":"starting"}}});
     result["HostConfig"]["Privileged"] = false.into();
     result["HostConfig"]["PidMode"] = "".into();
     result
@@ -45,12 +51,184 @@ fn a_running_but_unready_or_exited_candidate_cannot_pass() {
     assert!(!reports_ready(&running, &definition, ID, NAME).unwrap());
     running["State"]["Health"]["Status"] = "healthy".into();
     assert!(reports_ready(&running, &definition, ID, NAME).unwrap());
+    running["State"]["Paused"] = true.into();
+    assert_eq!(
+        reports_ready(&running, &definition, ID, NAME)
+            .unwrap_err()
+            .code(),
+        UNREADY
+    );
+    running["State"]["Paused"] = false.into();
     running["State"]["Running"] = false.into();
     assert_eq!(
         reports_ready(&running, &definition, ID, NAME)
             .unwrap_err()
             .code(),
         UNREADY
+    );
+}
+
+const REMOVE: &str =
+    "DELETE /containers/cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc?force=1";
+
+fn with_engine(test: &str, scenario: fn()) {
+    crate::test_namespace::run(
+        &format!("service::apply::boot_check::tests::{test}"),
+        scenario,
+    );
+}
+
+fn run(f: &Fixture, definition: &Value) -> Result<()> {
+    f.service.boot_check_named(&f.operation, NAME, definition)
+}
+
+#[test]
+fn a_lost_create_is_observed_and_cleaned_without_another_create_or_start() {
+    with_engine(
+        "a_lost_create_is_observed_and_cleaned_without_another_create_or_start",
+        || {
+            let f = Fixture::new();
+            let definition = definition();
+            let create = format!("POST /containers/create?name={NAME}");
+            f.port.lose(&create);
+            assert!(run(&f, &definition).unwrap_err().outcome_unknown());
+
+            f.port.absent(NAME);
+            assert_eq!(run(&f, &definition).unwrap_err().code(), UNSETTLED);
+
+            let current = observed(&definition);
+            f.port
+                .set(format!("/containers/{NAME}/json"), current.clone());
+            f.port.replies(ID, vec![(200, current), removed()]);
+            f.port.set(REMOVE.to_owned(), Value::Null);
+            assert_eq!(run(&f, &definition).unwrap_err().code(), INTERRUPTED);
+            assert_eq!(f.port.posts(), [create]);
+            assert!(f.port.calls().contains(&REMOVE.to_owned()));
+            assert!(!f.operation.exists("stop-attempt"));
+            f.close();
+        },
+    );
+}
+
+fn configure_create(f: &Fixture, definition: &Value) -> Value {
+    f.port.set(
+        format!("POST /containers/create?name={NAME}"),
+        json!({"Id":ID}),
+    );
+    let mut sleeping = observed(definition);
+    sleeping["State"]["Running"] = false.into();
+    sleeping["State"]["Status"] = "created".into();
+    sleeping
+}
+
+#[test]
+fn a_lost_start_is_never_reissued_and_a_refused_custody_check_cannot_remove() {
+    with_engine(
+        "a_lost_start_is_never_reissued_and_a_refused_custody_check_cannot_remove",
+        || {
+            let f = Fixture::new();
+            let definition = definition();
+            let sleeping = configure_create(&f, &definition);
+            let start = format!("POST /containers/{ID}/start");
+            let mut unqualified = sleeping.clone();
+            unqualified["Mounts"] =
+                json!([{"Type":"bind","Destination":"/foreign","Source":"/foreign","RW":true}]);
+            f.port.set_sequence(
+                format!("/containers/{ID}/json"),
+                vec![sleeping.clone(), unqualified],
+            );
+            f.port.lose(&start);
+            assert!(run(&f, &definition).unwrap_err().outcome_unknown());
+            assert!(!f.port.calls().contains(&REMOVE.to_owned()));
+            f.port
+                .set(format!("/containers/{NAME}/json"), sleeping.clone());
+            f.port.replies(ID, vec![(200, sleeping), removed()]);
+            f.port.set(REMOVE.to_owned(), Value::Null);
+            assert_eq!(run(&f, &definition).unwrap_err().code(), INTERRUPTED);
+            assert_eq!(
+                f.port.posts().iter().filter(|call| **call == start).count(),
+                1
+            );
+            assert!(!f.operation.exists("stop-attempt"));
+            f.close();
+        },
+    );
+}
+
+#[test]
+fn a_lost_remove_can_be_settled_by_exact_absence_after_readiness() {
+    with_engine(
+        "a_lost_remove_can_be_settled_by_exact_absence_after_readiness",
+        || {
+            let f = Fixture::new();
+            let definition = definition();
+            let sleeping = configure_create(&f, &definition);
+            let mut healthy = observed(&definition);
+            healthy["State"]["Health"]["Status"] = "healthy".into();
+            f.port
+                .set_sequence(format!("/containers/{ID}/json"), vec![sleeping, healthy]);
+            f.port
+                .set(format!("POST /containers/{ID}/start"), Value::Null);
+            f.port.set(
+                format!("/containers/{ID}/top?ps_args=-eo%20pid,ppid,comm"),
+                json!({"Processes":[["1","0","reverie-front"],["2","1","node"]]}),
+            );
+            f.port.lose(REMOVE);
+            assert!(run(&f, &definition).unwrap_err().outcome_unknown());
+            assert!(f.operation.exists("boot-ready"));
+            assert!(!f.operation.boot_rehearsed().unwrap());
+            f.port.absent(NAME);
+            f.port.absent(ID);
+            run(&f, &definition).unwrap();
+            assert!(f.operation.boot_rehearsed().unwrap());
+            assert_eq!(
+                f.port
+                    .calls()
+                    .iter()
+                    .filter(|call| call.as_str() == REMOVE)
+                    .count(),
+                1
+            );
+            assert!(!f.operation.exists("stop-attempt"));
+            f.close();
+        },
+    );
+}
+
+#[test]
+fn a_new_process_epoch_after_the_front_check_refuses_readiness() {
+    with_engine(
+        "a_new_process_epoch_after_the_front_check_refuses_readiness",
+        || {
+            let f = Fixture::new();
+            let definition = definition();
+            let sleeping = configure_create(&f, &definition);
+            let mut ready = observed(&definition);
+            ready["State"]["Health"]["Status"] = "healthy".into();
+            let mut replaced = ready.clone();
+            replaced["State"]["StartedAt"] = "different epoch".into();
+            f.port.replies(
+                ID,
+                vec![
+                    (200, sleeping),
+                    (200, ready),
+                    (200, replaced.clone()),
+                    (200, replaced),
+                    removed(),
+                ],
+            );
+            f.port
+                .set(format!("POST /containers/{ID}/start"), Value::Null);
+            f.port.set(
+                format!("/containers/{ID}/top?ps_args=-eo%20pid,ppid,comm"),
+                json!({"Processes":[["1","0","reverie-front"],["2","1","node"]]}),
+            );
+            f.port.set(REMOVE.to_owned(), Value::Null);
+            assert_eq!(run(&f, &definition).unwrap_err().code(), BOUNDARY);
+            assert!(!f.operation.exists("boot-ready"));
+            assert!(!f.operation.exists("stop-attempt"));
+            f.close();
+        },
     );
 }
 

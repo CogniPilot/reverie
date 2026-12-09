@@ -13,10 +13,8 @@ fn responds(port: SocketAddr, path: &str, status: &[u8]) -> std::io::Result<bool
     let mut stream = TcpStream::connect_timeout(&port, TIMEOUT)?;
     stream.set_read_timeout(Some(TIMEOUT))?;
     stream.set_write_timeout(Some(TIMEOUT))?;
-    write!(
-        stream,
-        "GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
-    )?;
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(request.as_bytes())?;
     // One read of the bounded HTTP status line. A partial line can be retried
     // by the next healthcheck without holding the caller or consuming a body.
     let mut reader = BufReader::with_capacity(256, stream);
@@ -44,7 +42,7 @@ pub(super) fn probe() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{io::Read, net::TcpListener};
+    use std::net::TcpListener;
 
     fn answer(line: &'static [u8], wanted: &[u8]) -> bool {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -52,9 +50,14 @@ mod tests {
         let server = std::thread::spawn(move || {
             let (mut client, _) = listener.accept().unwrap();
             client.set_read_timeout(Some(TIMEOUT)).unwrap();
-            let mut request = [0; 4];
-            client.read_exact(&mut request).unwrap();
-            assert_eq!(&request, b"GET ");
+            let mut request = BufReader::new(&mut client);
+            let mut header = String::new();
+            request.read_line(&mut header).unwrap();
+            assert_eq!(header, "GET /api/status HTTP/1.1\r\n");
+            while header != "\r\n" {
+                header.clear();
+                assert_ne!(request.read_line(&mut header).unwrap(), 0);
+            }
             client.write_all(line).unwrap();
         });
         let reported = responds(addr, "/api/status", wanted);
