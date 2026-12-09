@@ -393,11 +393,17 @@ impl Engine {
             .map(|_| ())
     }
     pub(super) fn disable_trial_restart(&self, id: &str) -> Result<()> {
+        self.set_trial_restart(id, "no")
+    }
+    pub(super) fn promote_trial_restart(&self, id: &str) -> Result<()> {
+        self.set_trial_restart(id, "unless-stopped")
+    }
+    fn set_trial_restart(&self, id: &str, policy: &str) -> Result<()> {
         model::cid(id)?;
         self.json_with_policy(
             "POST",
             &format!("/containers/{id}/update"),
-            Some(&serde_json::json!({"RestartPolicy":{"Name":"no","MaximumRetryCount":0}})),
+            Some(&serde_json::json!({"RestartPolicy":{"Name":policy,"MaximumRetryCount":0}})),
             Duration::from_secs(3),
             0,
         )

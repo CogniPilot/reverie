@@ -34,7 +34,11 @@ impl DeploymentService {
         result: Result<T>,
     ) -> Result<T> {
         match result {
-            Err(failure) if !stopped_before && operation.exists("stop-attempt") => {
+            Err(failure)
+                if !stopped_before
+                    && operation.exists("stop-attempt")
+                    && !operation.exists("ready") =>
+            {
                 Err(self.restore_after_failure(operation, pins, failure))
             }
             other => other,

@@ -344,13 +344,14 @@ impl DeploymentService {
         claim.finish(operation, &current)?;
         pins.running_mounts(&current)?;
         self.verify_effect_pins(operation, pins)?;
+        let trial_body = self.compatible_trial_body(operation)?;
         operation.attempt("create-attempt")?;
         deadline.check()?;
         let name = temporary_name(operation, "candidate");
         let created = self.engine.json(
             "POST",
             &format!("/containers/create?name={name}"),
-            Some(&operation.plan.body),
+            Some(trial_body.as_ref().unwrap_or(&operation.plan.body)),
         )?;
         let candidate = model::cid(model::string(&created, "Id")?)?;
         operation.record("candidate", &json!({"id":candidate}))?;
@@ -360,7 +361,7 @@ impl DeploymentService {
             "DEPLOYMENT_CREATE_WARNING_REQUIRES_REVIEW",
         )?;
         let actual = self.engine.container(candidate)?;
-        operation.plan.candidate_matches(&actual, &self.engine)?;
+        operation.candidate_matches(&actual, &self.engine)?;
         require(
             actual["Name"] == format!("/{name}"),
             "DEPLOYMENT_CANDIDATE_NAME_CHANGED",
@@ -382,7 +383,7 @@ impl DeploymentService {
         let result = (|| {
             let candidate = operation.candidate()?;
             let actual = self.engine.container(&candidate)?;
-            operation.plan.candidate_matches(&actual, &self.engine)?;
+            operation.candidate_matches(&actual, &self.engine)?;
             require(
                 actual["Name"] == format!("/{}", temporary_name(&operation, "candidate"))
                     && actual["State"]["Running"] == false
@@ -452,7 +453,7 @@ impl DeploymentService {
         let (id, front) = operation.readiness_target(candidate)?;
         let current = self.engine.container(&id)?;
         if candidate {
-            operation.plan.candidate_matches(&current, &self.engine)?;
+            operation.candidate_matches(&current, &self.engine)?;
             self.source_current(operation, false)?;
         } else {
             self.restored_source_selection(operation, &current)?;

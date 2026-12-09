@@ -189,7 +189,7 @@ impl DeploymentService {
     /// The candidate has provably never run and still matches the plan.
     fn require_untouched_candidate(&self, operation: &Operation, candidate: &str) -> Result<()> {
         let current = self.engine.container(candidate)?;
-        operation.plan.candidate_matches(&current, &self.engine)?;
+        operation.candidate_matches(&current, &self.engine)?;
         require(
             current["Name"] == format!("/{}", temporary_name(operation, "candidate"))
                 && current["State"]["Status"] == "created"

@@ -1,4 +1,4 @@
-use super::apply::compatible_trial::{require_recovery_candidate, require_trial_stopped};
+use super::apply::compatible_trial::require_trial_stopped;
 use super::*;
 mod external_start;
 mod missing_candidate;
@@ -36,7 +36,7 @@ impl DeploymentService {
         self.restored_source_selection(operation, &source)?;
         let candidate = operation.candidate()?;
         let current = self.engine.container(&candidate)?;
-        require_recovery_candidate(operation, &current, &self.engine)?;
+        operation.candidate_matches(&current, &self.engine)?;
         if let Some(epoch) = operation.compatible_trial_stopped(&candidate)? {
             require_trial_stopped(&current, &epoch)?;
         }
@@ -85,7 +85,7 @@ impl DeploymentService {
             )?;
             return self.rollback_missing_candidate(operation, pins, &candidate);
         };
-        require_recovery_candidate(operation, &current, &self.engine)?;
+        operation.candidate_matches(&current, &self.engine)?;
         if let Some(epoch) = &trial_epoch {
             require_trial_stopped(&current, epoch)?;
         }
@@ -197,7 +197,7 @@ impl DeploymentService {
 
     fn untouched_candidate(&self, operation: &Operation, candidate: &str) -> Result<()> {
         let prepared = self.engine.container(candidate)?;
-        operation.plan.candidate_matches(&prepared, &self.engine)?;
+        operation.candidate_matches(&prepared, &self.engine)?;
         require(
             prepared["Id"] == candidate
                 && prepared["State"]["Status"] == "created"
@@ -240,7 +240,7 @@ impl DeploymentService {
     ) -> Result<()> {
         if let Some(epoch) = epoch {
             let current = self.engine.container(candidate)?;
-            require_recovery_candidate(operation, &current, &self.engine)?;
+            operation.candidate_matches(&current, &self.engine)?;
             require_trial_stopped(&current, epoch)?;
         }
         Ok(())

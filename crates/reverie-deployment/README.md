@@ -224,11 +224,12 @@ With that declaration, a verified live backup, a completed isolated boot
 rehearsal and a settled start, the bounded updater can stop a candidate that
 fails before readiness and restore the original within the reserved recovery
 window. This path excludes model GPU relocation and requires Docker restart
-policy `no` or `unless-stopped`. Recovery first disables `unless-stopped`
-on the failed candidate and verifies the exact policy change. It confirms
-one short stop and the same stopped process epoch before starting the
-original. An already-stopped reply is sufficient with the verified `no`
-policy. A missing acknowledgment for either effect blocks
+policy `no` or `unless-stopped`. The prepared trial starts with restart
+policy `no`. After actual readiness is recorded, the updater restores a
+planned `unless-stopped` policy with one journaled update. If the trial
+fails before readiness, recovery confirms one short stop and the same
+stopped process epoch before starting the original. A missing acknowledgment
+blocks
 further effects, including from a fresh invocation. Both profiles assume
 the deployment service controls lifecycle mutations through the handover.
 Manual rollback remains an owner action with its ordinary bounds.

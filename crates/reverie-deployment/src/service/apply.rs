@@ -107,6 +107,10 @@ impl DeploymentService {
         let operation = self.effect_operation(id)?;
         operation.require_settled_forward()?;
         operation.require_boot_closed()?;
+        require(
+            !operation.trial_created_without_restart()?,
+            "DEPLOYMENT_BOUNDED_TRIAL_REQUIRED",
+        )?;
         operation.require_forward_open()?;
         self.claimed(&operation)?;
         operation.prepared()?;
@@ -123,7 +127,7 @@ impl DeploymentService {
         let result = (|| {
             let candidate = operation.candidate()?;
             let actual = self.engine.container(&candidate)?;
-            operation.plan.candidate_matches(&actual, &self.engine)?;
+            operation.candidate_matches(&actual, &self.engine)?;
             require(
                 actual["Name"] == format!("/{}", temporary_name(&operation, "candidate"))
                     && actual["State"]["Running"] == false
@@ -212,7 +216,7 @@ impl DeploymentService {
             )?;
             let candidate = operation.candidate()?;
             let actual = self.engine.container(&candidate)?;
-            operation.plan.candidate_matches(&actual, &self.engine)?;
+            operation.candidate_matches(&actual, &self.engine)?;
             require(
                 actual["Name"] == format!("/{}", temporary_name(&operation, "candidate"))
                     && actual["State"]["Running"] == false
@@ -307,6 +311,10 @@ impl DeploymentService {
         operation.require_forward_open()?;
         if !matches!(rehearsal_path, Some((_, BackupFormat::Live(Some(_))))) {
             operation.require_boot_closed()?;
+            require(
+                !operation.trial_created_without_restart()?,
+                "DEPLOYMENT_BOUNDED_TRIAL_REQUIRED",
+            )?;
         }
         let rehearsal = rehearsal_path
             .map(|(path, format)| {
@@ -378,7 +386,7 @@ impl DeploymentService {
         )?;
         let candidate = operation.candidate()?;
         let current = self.engine.container(&candidate)?;
-        operation.plan.candidate_matches(&current, &self.engine)?;
+        operation.candidate_matches(&current, &self.engine)?;
         require(
             current["State"]["Running"] == false && current["State"]["Status"] == "created",
             "DEPLOYMENT_CANDIDATE_ALREADY_STARTED",
@@ -510,9 +518,7 @@ impl DeploymentService {
         self.engine.rename(candidate, &operation.plan.container)?;
         operation.record("new-renamed", &json!({"id":candidate}))?;
         self.verify_effect_pins(operation, pins)?;
-        operation
-            .plan
-            .candidate_matches(&self.engine.container(candidate)?, &self.engine)?;
+        operation.candidate_matches(&self.engine.container(candidate)?, &self.engine)?;
         deadline.check()?;
         operation.attempt("start-attempt")?;
         deadline.check()?;
@@ -539,7 +545,7 @@ impl DeploymentService {
             running["Id"] == candidate && running["State"]["Running"] == true,
             "DEPLOYMENT_CANDIDATE_CHANGED",
         )?;
-        operation.plan.candidate_matches(&running, &self.engine)?;
+        operation.candidate_matches(&running, &self.engine)?;
         model::port_binding(&running, self.installation.port)?;
         require(
             running["Name"] == format!("/{}", operation.plan.container),
@@ -553,7 +559,8 @@ impl DeploymentService {
             &json!({"containerId":candidate,"mode":"hybrid-rust-front", "brokerChanged":false,
             "employeeReadiness":"PENDING_ONE_SEAT_TRIAL","rollbackContainerId":old,
             "backupVerified":!operation.exists("unverified-backup-accepted")}),
-        )
+        )?;
+        self.promote_ready_trial_restart(operation, candidate, pins, &running)
     }
     pub(crate) fn await_ready(&self, id: &str, front: bool) -> Result<()> {
         self.await_ready_scoped(id, front, OperationDeadline::Ordinary)

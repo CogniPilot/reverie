@@ -1,7 +1,7 @@
 //! Actual service and transport over controlled Engine observations; no real
 //! Docker. Each case leaves the original console where a failed apply would.
 use super::*;
-use crate::service::rollback::network_tests::fixture::Fixture;
+use crate::service::rollback::network_tests::fixture::{Fixture, image};
 
 fn namespace(test: &str, scenario: fn()) {
     crate::test_namespace::run(&format!("service::apply::restore::tests::{test}"), scenario);
@@ -108,6 +108,106 @@ fn short_stop(id: &str) -> String {
 }
 fn disable_restart(id: &str) -> String {
     format!("POST /containers/{id}/update")
+}
+fn prepare_without_restart(f: &Fixture) {
+    let mut selected = image('f');
+    selected["Config"]["Labels"]["org.reverie.website.compatible-rollback"] =
+        json!(format!("v1:{}", image('e')["Id"].as_str().unwrap()));
+    let image_id = selected["Id"].as_str().unwrap();
+    f.port.set(format!("/images/{image_id}/json"), selected);
+    let body = f
+        .service
+        .compatible_trial_body(&f.operation)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        body["HostConfig"]["RestartPolicy"],
+        Operation::restart_disabled()
+    );
+    assert_eq!(
+        f.operation.plan.body["HostConfig"]["RestartPolicy"]["Name"],
+        "unless-stopped"
+    );
+}
+
+#[test]
+fn a_trial_created_without_restart_recovers_from_an_already_exited_candidate() {
+    namespace(
+        "a_trial_created_without_restart_recovers_from_an_already_exited_candidate",
+        || {
+            let f = Fixture::unless_stopped();
+            let (source, new) = (source_id(), candidate_id());
+            prepare_without_restart(&f);
+            let mut exited = stopped(started_compatible_trial(&f));
+            exited["HostConfig"]["RestartPolicy"] = Operation::restart_disabled();
+            observe(&f, &new, exited.clone());
+            let stop = short_stop(&new);
+            f.port.statuses(&stop, vec![(304, Value::Null)]);
+            let failed = temporary_name(&f.operation, "failed-front");
+            f.port
+                .effect(rename(&new, &failed), vec![(&new, named(exited, &failed))]);
+            f.port.effect(
+                rename(&source, "fixture"),
+                vec![(&source, f.source.clone())],
+            );
+            f.port
+                .effect(start(&source), vec![(&source, running(f.source.clone()))]);
+            f.ready_source();
+            let error = restore(&f, DeploymentError::new("DEPLOYMENT_WEBSITE_EXITED"));
+            assert!(matches!(
+                error.source_restore(),
+                Some(SourceRestore::Restored)
+            ));
+            assert_eq!(
+                f.port.posts(),
+                vec![
+                    stop,
+                    rename(&new, &failed),
+                    rename(&source, "fixture"),
+                    start(&source)
+                ]
+            );
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn a_ready_trial_reinstates_the_original_restart_policy_once() {
+    namespace(
+        "a_ready_trial_reinstates_the_original_restart_policy_once",
+        || {
+            let f = Fixture::unless_stopped();
+            let new = candidate_id();
+            prepare_without_restart(&f);
+            let desired = started_compatible_trial(&f);
+            let mut trial = desired.clone();
+            trial["HostConfig"]["RestartPolicy"] = Operation::restart_disabled();
+            observe(&f, &new, trial.clone());
+            f.operation
+                .record(
+                    "ready",
+                    &json!({
+                        "containerId":new, "mode":"hybrid-rust-front", "brokerChanged":false,
+                    }),
+                )
+                .unwrap();
+            let request = disable_restart(&new);
+            f.port
+                .effect(request.clone(), vec![(&new, desired.clone())]);
+            let pins = f.service.pins(&f.operation).unwrap();
+            f.service
+                .promote_ready_trial_restart(&f.operation, &new, &pins, &trial)
+                .unwrap();
+            pins.close().unwrap();
+            assert!(f.operation.trial_restart_promoted(&new).unwrap());
+            f.operation
+                .candidate_matches(&desired, &f.service.engine)
+                .unwrap();
+            assert_eq!(f.port.posts(), vec![request]);
+            f.close();
+        },
+    );
 }
 
 #[test]

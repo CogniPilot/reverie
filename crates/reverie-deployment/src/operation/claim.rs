@@ -84,7 +84,7 @@ impl Operation {
                     engine,
                 );
             }
-            self.plan.candidate_matches(current, engine)
+            self.candidate_matches(current, engine)
         } else {
             require(terminal == "RESTORED", NOT_TERMINAL)?;
             self.assert_restored_source(current, current_topology, engine)

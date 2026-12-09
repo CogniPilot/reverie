@@ -196,6 +196,36 @@ impl Plan {
     }
 }
 impl Operation {
+    pub(super) fn candidate_matches(&self, current: &Value, engine: &Engine) -> Result<()> {
+        let id = self.candidate()?;
+        require(current["Id"] == id, "DEPLOYMENT_CANDIDATE_CHANGED")?;
+        if self.trial_restart_disabled(&id)?
+            || self.trial_created_without_restart()? && !self.trial_restart_promoted(&id)?
+        {
+            self.candidate_matches_without_restart(current, engine)
+        } else {
+            self.plan.candidate_matches(current, engine)
+        }
+    }
+
+    pub(super) fn candidate_matches_without_restart(
+        &self,
+        current: &Value,
+        engine: &Engine,
+    ) -> Result<()> {
+        require(
+            current["HostConfig"]["RestartPolicy"] == Self::restart_disabled(),
+            "DEPLOYMENT_CANDIDATE_RESTART_POLICY_UNCONFIRMED",
+        )?;
+        let mut original_policy = current.clone();
+        original_policy["HostConfig"]["RestartPolicy"] =
+            self.plan.body["HostConfig"]["RestartPolicy"].clone();
+        self.plan.candidate_matches(&original_policy, engine)
+    }
+
+    pub(super) fn restart_disabled() -> Value {
+        json!({"Name":"no","MaximumRetryCount":0})
+    }
     pub(super) fn create(state: &Path, plan: Plan) -> Result<Self> {
         plan.require_effect()?;
         let parent = state.join("console-deployments");
@@ -313,6 +343,25 @@ impl Operation {
     pub(super) fn candidate_start_confirmed(&self) -> Result<bool> {
         self.boot_effect_recorded("started", &json!({"id":self.candidate()?}))
     }
+    pub(super) fn trial_created_without_restart(&self) -> Result<bool> {
+        self.boot_effect_recorded(
+            "trial-create-without-restart",
+            &self.compatible_trial_receipt(),
+        )
+    }
+    pub(super) fn trial_restart_promoted(&self, id: &str) -> Result<bool> {
+        let selected = json!({"id":id});
+        if !self.boot_effect_recorded("trial-restart-promoted", &selected)? {
+            return Ok(false);
+        }
+        require(
+            self.boot_effect_recorded("trial-restart-promote-attempt", &selected)?
+                && self.trial_created_without_restart()?
+                && self.compatible_trial()?,
+            "DEPLOYMENT_RECEIPT_UNCONFIRMED",
+        )?;
+        Ok(true)
+    }
     pub(super) fn trial_restart_disabled(&self, id: &str) -> Result<bool> {
         let selected = json!({"id":id});
         if !self.boot_effect_recorded("trial-restart-disabled", &selected)? {
@@ -409,6 +458,11 @@ impl Operation {
                 "compatible-trial-stopped",
                 true,
             ),
+            (
+                "trial-restart-promote-attempt",
+                "trial-restart-promoted",
+                true,
+            ),
         ] {
             if !self.record_present(attempt)? {
                 continue;
@@ -431,6 +485,9 @@ impl Operation {
             }
             if acknowledgment == "trial-restart-disabled" {
                 self.trial_restart_disabled(&expected)?;
+            }
+            if acknowledgment == "trial-restart-promoted" {
+                self.trial_restart_promoted(&expected)?;
             }
         }
         Ok(None)
@@ -493,7 +550,11 @@ impl Operation {
         }
         if matches!(
             stage,
-            "STOP_UNCONFIRMED" | "SNAPSHOT_VERIFIED" | "SWAP_UNCONFIRMED" | "START_UNCONFIRMED"
+            "STOP_UNCONFIRMED"
+                | "SNAPSHOT_VERIFIED"
+                | "SWAP_UNCONFIRMED"
+                | "START_UNCONFIRMED"
+                | "HYBRID_READY"
         ) && self.unsettled_forward_effect()?.is_some()
         {
             stage = "FORWARD_EFFECT_UNSETTLED";
