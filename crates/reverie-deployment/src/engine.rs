@@ -20,9 +20,7 @@ mod tests;
 #[derive(Clone, Copy)]
 enum ReplyPolicy {
     Json,
-    StopCompatibleTrial {
-        accept_stopped: bool,
-    },
+    StopCompatibleTrial,
     /// A log stream: its standard output, as text.
     Stream,
     AbsentContainer,
@@ -301,9 +299,8 @@ impl Engine {
             return Ok(Value::Null);
         }
         let accepted = match reply {
-            ReplyPolicy::StopCompatibleTrial { accept_stopped } => {
-                status == hyper::StatusCode::NO_CONTENT
-                    || accept_stopped && status == hyper::StatusCode::NOT_MODIFIED
+            ReplyPolicy::StopCompatibleTrial => {
+                status == hyper::StatusCode::NO_CONTENT || status == hyper::StatusCode::NOT_MODIFIED
             }
             _ => success,
         };
@@ -395,10 +392,21 @@ impl Engine {
         self.json("POST", &format!("/containers/{id}/stop?t=30"), None)
             .map(|_| ())
     }
+    pub(super) fn disable_trial_restart(&self, id: &str) -> Result<()> {
+        model::cid(id)?;
+        self.json_with_policy(
+            "POST",
+            &format!("/containers/{id}/update"),
+            Some(&serde_json::json!({"RestartPolicy":{"Name":"no","MaximumRetryCount":0}})),
+            Duration::from_secs(3),
+            0,
+        )
+        .map(|_| ())
+    }
     /// A release explicitly qualified for the original office can be stopped
     /// during its reserved recovery window. An already stopped reply is only
     /// sufficient for a container that has no Engine restart policy.
-    pub(super) fn stop_compatible_trial(&self, id: &str, accept_stopped: bool) -> Result<()> {
+    pub(super) fn stop_compatible_trial(&self, id: &str) -> Result<()> {
         model::cid(id)?;
         self.request_with_policy(
             "POST",
@@ -406,7 +414,7 @@ impl Engine {
             None,
             Duration::from_secs(5),
             0,
-            ReplyPolicy::StopCompatibleTrial { accept_stopped },
+            ReplyPolicy::StopCompatibleTrial,
         )
         .map(|_| ())
     }

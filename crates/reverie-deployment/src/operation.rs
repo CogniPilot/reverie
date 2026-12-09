@@ -313,6 +313,19 @@ impl Operation {
     pub(super) fn candidate_start_confirmed(&self) -> Result<bool> {
         self.boot_effect_recorded("started", &json!({"id":self.candidate()?}))
     }
+    pub(super) fn trial_restart_disabled(&self, id: &str) -> Result<bool> {
+        let selected = json!({"id":id});
+        if !self.boot_effect_recorded("trial-restart-disabled", &selected)? {
+            return Ok(false);
+        }
+        require(
+            self.boot_effect_recorded("trial-restart-disable-attempt", &selected)?
+                && self.compatible_trial()?
+                && self.plan.body["HostConfig"]["RestartPolicy"]["Name"] == "unless-stopped",
+            "DEPLOYMENT_RECEIPT_UNCONFIRMED",
+        )?;
+        Ok(true)
+    }
     pub(super) fn compatible_trial_stopped(&self, id: &str) -> Result<Option<String>> {
         if !self.record_present("compatible-trial-stopped")? {
             return Ok(None);
@@ -387,6 +400,11 @@ impl Operation {
             ("new-rename-attempt", "new-renamed", true),
             ("start-attempt", "started", true),
             (
+                "trial-restart-disable-attempt",
+                "trial-restart-disabled",
+                true,
+            ),
+            (
                 "compatible-trial-stop-attempt",
                 "compatible-trial-stopped",
                 true,
@@ -410,6 +428,9 @@ impl Operation {
             )?;
             if acknowledgment == "compatible-trial-stopped" {
                 self.compatible_trial_stopped(&expected)?;
+            }
+            if acknowledgment == "trial-restart-disabled" {
+                self.trial_restart_disabled(&expected)?;
             }
         }
         Ok(None)

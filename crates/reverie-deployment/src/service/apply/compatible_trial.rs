@@ -36,20 +36,43 @@ impl DeploymentService {
     ) -> Result<()> {
         self.verify_effect_pins(operation, pins)?;
         self.source_current(operation, false)?;
-        let current = self.require_compatible_selection(operation, id)?;
-        let policy = trial_restart_policy(&current).ok_or_else(|| DeploymentError::new(REFUSED))?;
+        let current = self.trial_selection(operation, id)?;
+        require_recovery_candidate(operation, &current, &self.engine)?;
+        let current = self.fence_trial_restart(operation, id, current)?;
         let epoch = model::string(&current["State"], "StartedAt")?;
         require(!epoch.is_empty(), REFUSED)?;
+        self.verify_effect_pins(operation, pins)?;
         let receipt = json!({"id":id,"startedAt":epoch});
         operation.record("compatible-trial-stop-attempt", &receipt)?;
-        self.engine.stop_compatible_trial(id, policy == "no")?;
-        let stopped = self.require_compatible_selection(operation, id)?;
+        self.engine.stop_compatible_trial(id)?;
+        let stopped = self.trial_selection(operation, id)?;
+        require_recovery_candidate(operation, &stopped, &self.engine)?;
         require_trial_stopped(&stopped, epoch)?;
         operation.record("compatible-trial-stopped", &receipt)?;
         self.verify_effect_pins(operation, pins)
     }
 
-    fn require_compatible_selection(&self, operation: &Operation, id: &str) -> Result<Value> {
+    fn fence_trial_restart(
+        &self,
+        operation: &Operation,
+        id: &str,
+        current: Value,
+    ) -> Result<Value> {
+        match trial_restart_policy(&current) {
+            Some("no") => return Ok(current),
+            Some("unless-stopped") => {}
+            _ => return Err(DeploymentError::new(REFUSED)),
+        }
+        let receipt = json!({"id":id});
+        operation.record("trial-restart-disable-attempt", &receipt)?;
+        self.engine.disable_trial_restart(id)?;
+        let observed = self.trial_selection(operation, id)?;
+        require_restart_disabled(operation, &observed, &self.engine)?;
+        operation.record("trial-restart-disabled", &receipt)?;
+        Ok(observed)
+    }
+
+    fn trial_selection(&self, operation: &Operation, id: &str) -> Result<Value> {
         let candidate = self.engine.container(id)?;
         require(
             candidate["Id"] == id
@@ -58,8 +81,32 @@ impl DeploymentService {
                 && candidate["State"]["Dead"] == false,
             REFUSED,
         )?;
-        operation.plan.candidate_matches(&candidate, &self.engine)?;
         Ok(candidate)
+    }
+}
+
+fn require_restart_disabled(operation: &Operation, current: &Value, engine: &Engine) -> Result<()> {
+    require(
+        current["HostConfig"]["RestartPolicy"] == json!({"Name":"no","MaximumRetryCount":0}),
+        "DEPLOYMENT_CANDIDATE_RESTART_POLICY_UNCONFIRMED",
+    )?;
+    let mut expected_policy = current.clone();
+    expected_policy["HostConfig"]["RestartPolicy"] =
+        operation.plan.body["HostConfig"]["RestartPolicy"].clone();
+    operation.plan.candidate_matches(&expected_policy, engine)
+}
+
+pub(in crate::service) fn require_recovery_candidate(
+    operation: &Operation,
+    current: &Value,
+    engine: &Engine,
+) -> Result<()> {
+    let id = operation.candidate()?;
+    require(current["Id"] == id, REFUSED)?;
+    if operation.trial_restart_disabled(&id)? {
+        require_restart_disabled(operation, current, engine)
+    } else {
+        operation.plan.candidate_matches(current, engine)
     }
 }
 
@@ -73,7 +120,7 @@ fn trial_restart_policy(container: &Value) -> Option<&str> {
 pub(in crate::service) fn require_trial_stopped(container: &Value, epoch: &str) -> Result<()> {
     let state = &container["State"];
     require(
-        trial_restart_policy(container).is_some()
+        trial_restart_policy(container) == Some("no")
             && state["Running"] == false
             && state["Pid"] == 0
             && state["StartedAt"] == epoch

@@ -1,3 +1,4 @@
+use super::apply::compatible_trial::{require_recovery_candidate, require_trial_stopped};
 use super::*;
 mod external_start;
 mod missing_candidate;
@@ -35,9 +36,9 @@ impl DeploymentService {
         self.restored_source_selection(operation, &source)?;
         let candidate = operation.candidate()?;
         let current = self.engine.container(&candidate)?;
-        operation.plan.candidate_matches(&current, &self.engine)?;
+        require_recovery_candidate(operation, &current, &self.engine)?;
         if let Some(epoch) = operation.compatible_trial_stopped(&candidate)? {
-            super::apply::compatible_trial::require_trial_stopped(&current, &epoch)?;
+            require_trial_stopped(&current, &epoch)?;
         }
         require(
             source["Name"] == format!("/{}", operation.plan.container)
@@ -84,9 +85,9 @@ impl DeploymentService {
             )?;
             return self.rollback_missing_candidate(operation, pins, &candidate);
         };
-        operation.plan.candidate_matches(&current, &self.engine)?;
+        require_recovery_candidate(operation, &current, &self.engine)?;
         if let Some(epoch) = &trial_epoch {
-            super::apply::compatible_trial::require_trial_stopped(&current, epoch)?;
+            require_trial_stopped(&current, epoch)?;
         }
         let original_name = format!("/{}", operation.plan.container);
         let backup_name = format!("/{}", temporary_name(operation, "before-front"));
@@ -108,7 +109,7 @@ impl DeploymentService {
         }
         let stopped = self.engine.container(&candidate)?;
         if let Some(epoch) = &trial_epoch {
-            super::apply::compatible_trial::require_trial_stopped(&stopped, epoch)?;
+            require_trial_stopped(&stopped, epoch)?;
         }
         require(
             stopped["State"]["Running"] == false && stopped["State"]["Pid"] == 0,
@@ -239,8 +240,8 @@ impl DeploymentService {
     ) -> Result<()> {
         if let Some(epoch) = epoch {
             let current = self.engine.container(candidate)?;
-            operation.plan.candidate_matches(&current, &self.engine)?;
-            super::apply::compatible_trial::require_trial_stopped(&current, epoch)?;
+            require_recovery_candidate(operation, &current, &self.engine)?;
+            require_trial_stopped(&current, epoch)?;
         }
         Ok(())
     }

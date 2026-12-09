@@ -106,6 +106,81 @@ fn started_compatible_trial(f: &Fixture) -> Value {
 fn short_stop(id: &str) -> String {
     format!("POST /containers/{id}/stop?t=1")
 }
+fn disable_restart(id: &str) -> String {
+    format!("POST /containers/{id}/update")
+}
+
+#[test]
+fn an_exited_compatible_trial_is_fenced_before_accepting_the_already_stopped_reply() {
+    namespace(
+        "an_exited_compatible_trial_is_fenced_before_accepting_the_already_stopped_reply",
+        || {
+            let f = Fixture::unless_stopped();
+            let (source, new) = (source_id(), candidate_id());
+            let mut exited = stopped(started_compatible_trial(&f));
+            observe(&f, &new, exited.clone());
+            exited["HostConfig"]["RestartPolicy"] = json!({"Name":"no","MaximumRetryCount":0});
+            let update = disable_restart(&new);
+            f.port.effect(update.clone(), vec![(&new, exited.clone())]);
+            let stop = short_stop(&new);
+            f.port.statuses(&stop, vec![(304, Value::Null)]);
+            let failed = temporary_name(&f.operation, "failed-front");
+            f.port
+                .effect(rename(&new, &failed), vec![(&new, named(exited, &failed))]);
+            f.port.effect(
+                rename(&source, "fixture"),
+                vec![(&source, f.source.clone())],
+            );
+            f.port
+                .effect(start(&source), vec![(&source, running(f.source.clone()))]);
+            f.ready_source();
+            let error = restore(&f, DeploymentError::new("DEPLOYMENT_WEBSITE_EXITED"));
+            assert!(matches!(
+                error.source_restore(),
+                Some(SourceRestore::Restored)
+            ));
+            assert!(f.operation.trial_restart_disabled(&new).unwrap());
+            assert_eq!(
+                f.port.posts(),
+                vec![
+                    update,
+                    stop,
+                    rename(&new, &failed),
+                    rename(&source, "fixture"),
+                    start(&source)
+                ]
+            );
+            f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn an_unacknowledged_compatible_restart_fence_prevents_fresh_rollback_effects() {
+    namespace(
+        "an_unacknowledged_compatible_restart_fence_prevents_fresh_rollback_effects",
+        || {
+            let f = Fixture::unless_stopped();
+            started_compatible_trial(&f);
+            let request = disable_restart(&candidate_id());
+            f.port.lose(&request);
+            let error = restore(&f, DeploymentError::new("DEPLOYMENT_WEBSITE_EXITED"));
+            assert_eq!(
+                restore_code(&error),
+                Some("DEPLOYMENT_FORWARD_EFFECT_UNSETTLED")
+            );
+            assert_eq!(status(&f).stage, "FORWARD_EFFECT_UNSETTLED");
+            let refused = f
+                .service
+                .rollback(&f.operation.plan.operation)
+                .err()
+                .unwrap();
+            assert_eq!(refused.code(), "DEPLOYMENT_FORWARD_EFFECT_UNSETTLED");
+            assert_eq!(f.port.posts(), vec![request]);
+            f.close();
+        },
+    );
+}
 
 #[test]
 fn a_confirmed_compatible_start_can_stop_once_and_restore_the_original() {

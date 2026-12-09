@@ -295,6 +295,7 @@ fn response(facts: &Facts, method: &str, path: &str) -> Option<(u16, Value)> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Variant {
     Plain,
+    UnlessStopped,
     BootRehearsal,
     LiveAccounts,
     Adopting,
@@ -311,6 +312,9 @@ pub(in crate::service) struct Fixture {
 impl Fixture {
     pub(in crate::service) fn new() -> Self {
         Self::selected(Variant::Plain)
+    }
+    pub(in crate::service) fn unless_stopped() -> Self {
+        Self::selected(Variant::UnlessStopped)
     }
     pub(in crate::service) fn boot_rehearsal() -> Self {
         Self::selected(Variant::BootRehearsal)
@@ -380,6 +384,10 @@ impl Fixture {
         installation::exclusive_json(&root.join("deployment.json"), &config).unwrap();
         let service = DeploymentService::capture(root).unwrap();
         let mut source = source(health.port());
+        if variant == Variant::UnlessStopped {
+            source["HostConfig"]["RestartPolicy"] =
+                json!({"Name":"unless-stopped","MaximumRetryCount":0});
+        }
         if variant == Variant::BootRehearsal {
             source["Config"]["User"] = json!("1000:100");
             source["State"]["Running"] = json!(true);
