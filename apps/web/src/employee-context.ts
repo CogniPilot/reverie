@@ -66,7 +66,7 @@ export function buildEmployeeContext(
         ? [[key, employee.permissions[key as keyof typeof employee.permissions]]] : []));
     const goalGuidance = `Canonical team Goal management: ${employee.permissions.manageGoals === true ? 'granted' : 'not granted'}. ` +
       'This flag covers same-owner canonical team Goal reads, creation and operational progress/pause/resume before REVIEW, subject to current bindings, exact CAS and required proofs. ' +
-      'It requires the separately authenticated Goal broker; the flag does not establish that the broker is installed or available. ' +
+      'The office checks verified employee identity and private company storage when it handles a Goal request. ' +
       'It grants no verification, terminal decisions, reopening, adoption, grants or unblocker attestations; existing own-Goal rights remain separate. ' +
       'This is not provider-native /goal or PAUSED control. Actions recheck current authority; this context grants none.';
     const modelGuidance = `Employee model management: ${employee.permissions.manageModels === true ? 'granted' : 'not granted'}. ` +

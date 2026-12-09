@@ -809,6 +809,7 @@ export class DockerEmployeeRuntime {
         sourceImageIds: configuration.sourceImageIds,
         helperImageIds: [
           configuration.helperImageId,
+          configuration.goalMountHelperImageId,
           configuration.memoryHighHelperImageId,
           configuration.poolRestoreHelperImageId,
           configuration.poolCpuHelperImageId,

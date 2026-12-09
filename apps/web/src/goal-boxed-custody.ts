@@ -215,7 +215,7 @@ function qualifyObserver(row: Listed, context: ObservationContext): void {
     UTSMode: z.literal(''),
     UsernsMode: z.literal(''),
     GroupAdd: z.null(),
-    Tmpfs: z.null(),
+    Tmpfs: z.null().optional(),
     LogConfig: z.object({ Type: z.literal('none'), Config: z.object({}).strict() }).strict(),
   });
   host.parse(inspected.HostConfig);

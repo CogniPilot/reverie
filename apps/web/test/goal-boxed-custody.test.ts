@@ -72,7 +72,6 @@ const observerInspect = {
     UTSMode: '',
     UsernsMode: '',
     GroupAdd: null,
-    Tmpfs: null,
     LogConfig: { Type: 'none', Config: {} },
   },
   Mounts: [{ Type: 'bind', Source: '/proc', Destination: '/proc', RW: false }],
@@ -239,6 +238,12 @@ describe('boxed Goal storage proof', () => {
     },
     { cold: true, label: 'v2' },
     { inspectedObserver: { ...observerInspect, HostConfig: { ...observerInspect.HostConfig, IpcMode: 'host' } } },
+    {
+      inspectedObserver: {
+        ...observerInspect,
+        HostConfig: { ...observerInspect.HostConfig, Tmpfs: { '/extra': 'rw' } },
+      },
+    },
   ])('refuses unsupported Engine or helper state before issuing the probe %#', (options) => {
     const f = fixture(options);
     expect(() => f.check()).toThrow();

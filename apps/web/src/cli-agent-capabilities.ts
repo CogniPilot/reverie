@@ -161,7 +161,7 @@ export async function agentCapabilities(deps: AgentDeps, references = githubCred
     deps.io.out('Forced plan/provider transfer requires the applicable explicit Move own plan or Manage plans grant, fresh native office proof, a stable operation ID and a truthful durable operator handoff. Unknown delivery/stop outcomes remain fenced; no owner identity or agent approval is synthesized.');
     deps.io.out(`Plan preconditions: ${capabilities.company.planPreconditions}`);
     deps.io.out(`Canonical team Goal management: ${capabilities.company.manageGoals === true ? 'allowed' : capabilities.company.manageGoals === false ? 'denied' : 'unknown (server does not report this grant)'}`);
-    deps.io.out(`Goal preconditions: ${capabilities.company.goalPreconditions ?? 'Requires the separately authenticated canonical Goal broker and current grants; not provider-native /goal or PAUSED control.'}`);
+    deps.io.out(`Goal preconditions: ${capabilities.company.goalPreconditions ?? 'Requires verified Goal identity, private company storage and current grants. Provider-native goals use their own controls.'}`);
     deps.io.out(`Set employee models: ${capabilities.company.manageModels === true ? 'allowed' : capabilities.company.manageModels === false ? 'denied' : 'unknown (server does not report this grant)'}; read or set with ${report.commands.employeeModel}`);
     deps.io.out(
       `Website restart: host grant must be checked. Redeploy: host operator required; restart does not install new code.`

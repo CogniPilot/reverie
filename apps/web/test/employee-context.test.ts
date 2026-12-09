@@ -22,7 +22,7 @@ describe('owner-selected core beliefs and honest managed input inspection', () =
     expect(guidance).toContain('same-owner');
     expect(guidance).toContain('exact CAS');
     expect(guidance).toContain('before REVIEW');
-    expect(guidance).toContain('separately authenticated Goal broker');
+    expect(guidance).toContain('verified employee identity and private company storage');
     expect(guidance).toContain('not provider-native /goal or PAUSED');
     expect(guidance).toContain('no verification, terminal decisions, reopening, adoption, grants or unblocker attestations');
     person.permissions.manageGoals = false;
