@@ -39,6 +39,8 @@ export interface GoalCanonicalAuthorityOptions {
   readonly owner: Pick<OwnerAuthService, 'session'>;
   /** Existing mandatory custody port. This class does not establish deployment isolation. */
   readonly custody: Pick<GoalAuthentication, 'assertPrivateCustody'>;
+  /** The installed route boundary proves storage custody at admission and at the request's final fence. */
+  readonly requestScopedCustody?: true;
   readonly now?: () => number;
 }
 
@@ -171,7 +173,7 @@ export class GoalCanonicalAuthority {
   assertAction(action: GoalAction, principal: GoalPrincipal, request: FastifyRequest): void {
     try {
       if (goalRouteAction(request) !== action) refuse();
-      const state = this.snapshot();
+      const state = this.source.requestScopedCustody ? this.source.company.store.snapshot() : this.snapshot();
       this.principal(state, principal, request);
       const params = (request.params ?? {}) as Record<string, unknown>;
       const body =
@@ -290,8 +292,10 @@ export class GoalCanonicalAuthority {
           refuse();
       }
       // Repeat current owner/runtime and custody after all scoped lookup work; the canonical facade repeats at commit.
-      synchronous(this.source.custody.assertPrivateCustody(this.source.company.store.file));
-      this.principal(state, principal, request);
+      if (!this.source.requestScopedCustody) {
+        synchronous(this.source.custody.assertPrivateCustody(this.source.company.store.file));
+        this.principal(state, principal, request);
+      }
     } catch {
       refuse();
     }

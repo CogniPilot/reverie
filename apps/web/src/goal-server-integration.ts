@@ -75,6 +75,7 @@ export function createGoalServerBoundary(
     synchronous(ports.assertAction(action, principal, request));
   };
   const authentication: GoalAuthentication = {
+    ...(ports?.authenticateBeforeCustody && { requestScopedCustody: true as const }),
     authenticate: async (context) => {
       try {
         const request = requestOf(context),
@@ -82,7 +83,7 @@ export function createGoalServerBoundary(
         if (!ports?.authenticateBeforeCustody) authentication.assertPrivateCustody(canonicalFile);
         const principal = await adapter.authenticate(request);
         if (!principal || (adapter === employee && principal.kind !== 'employee')) refuse();
-        authentication.assertPrivateCustody(canonicalFile);
+        if (!ports?.authenticateBeforeCustody || adapter === owner) authentication.assertPrivateCustody(canonicalFile);
         authorize(principal, request);
         return principal;
       } catch {
@@ -94,8 +95,12 @@ export function createGoalServerBoundary(
         const request = requestOf(context),
           adapter = branch(request);
         if ((adapter === owner) !== (principal.kind === 'owner')) refuse();
+        // The boxed adapter observes the actor and private storage together.
+        // Keep that observation after the actor-independent authority reads.
+        if (ports?.authenticateBeforeCustody) authorize(principal, request);
+        if (ports?.authenticateBeforeCustody && adapter === owner) authentication.assertPrivateCustody(canonicalFile);
         synchronous(adapter.assertCurrent(principal, request));
-        authorize(principal, request);
+        if (!ports?.authenticateBeforeCustody) authorize(principal, request);
       }),
     assertPrivateCustody: (file) =>
       checked(() => {
@@ -112,7 +117,7 @@ export function createGoalServerBoundary(
       if (goalRouteAction(request) !== action) refuse();
       const principal = await authentication.authenticate(request);
       if (!principal) refuse();
-      authentication.assertCurrent(principal, request);
+      if (!authentication.requestScopedCustody) authentication.assertCurrent(principal, request);
     },
   };
 }

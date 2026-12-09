@@ -6,7 +6,7 @@ import type { OwnerAuthService } from './owner-auth/service.js';
 import { GoalAccessError, goalAssertionPresented, type GoalAuthentication } from './goal-access.js';
 import { GoalCanonicalAuthority } from './goal-canonical-authority.js';
 import { GoalBrokerAuthentication, registerGoalBrokerBoundary, type GoalBrokerPorts } from './goal-broker-auth.js';
-import { BoxedGoalAuthentication } from './goal-boxed-auth.js';
+import { BoxedGoalAuthentication, type BoxedGoalCustody } from './goal-boxed-auth.js';
 import { GoalNonceStore, type GoalNonceStoreOptions } from './goal-nonce-store.js';
 import { createGoalServerBoundary, type GoalServerPorts } from './goal-server-integration.js';
 import { CanonicalHealthMetadataReader } from './health-canonical-reader.js';
@@ -31,7 +31,7 @@ export interface GoalServerProvisioning {
 /** Server-owned boxed custody. The worker credential and the canonical storage proof have different owners. */
 export interface BoxedGoalServerProvisioning {
   readonly kind: 'boxed-goal-provisioning';
-  readonly custody: Pick<GoalAuthentication, 'assertPrivateCustody'>;
+  readonly custody: BoxedGoalCustody;
   readonly close?: () => void;
 }
 
@@ -74,7 +74,7 @@ export function createGoalServerAssembly(
   };
   const employee: GoalAuthentication =
     provisioning?.kind === 'boxed-goal-provisioning'
-      ? new BoxedGoalAuthentication(provisioning.custody)
+      ? new BoxedGoalAuthentication(provisioning.custody, canonicalFile)
       : brokerEmployeeAuthentication(broker, canonicalFile, (sessionId) => authority?.binding(sessionId));
   const boundary = createGoalServerBoundary(
     owner,
@@ -121,7 +121,10 @@ export function createGoalServerAssembly(
             custody: provisioning.custody,
           });
         }
-        authority = new GoalCanonicalAuthority({ company, sessions, retirement, owner, custody: provisioning.custody });
+        authority = new GoalCanonicalAuthority({
+          company, sessions, retirement, owner, custody: provisioning.custody,
+          ...(employee instanceof BoxedGoalAuthentication && { requestScopedCustody: true as const }),
+        });
         metadata = new CanonicalHealthMetadataReader({
           store: company.store,
           sessions,

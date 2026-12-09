@@ -1,5 +1,5 @@
 //! Retain the actual office's directory and file handles across the mount census.
-use super::OFFICE_NAMESPACE;
+use super::{OFFICE_ENGINE, OFFICE_NAMESPACE};
 use crate::error::{Error, Result, need};
 use nix::{
     fcntl::{OFlag, openat},
@@ -13,7 +13,10 @@ use reverie_contracts::{
 use std::{
     fs::File,
     io::Read,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{FileTypeExt, MetadataExt},
+    },
 };
 
 const PRIVATE: &str = "BOXED_GOAL_CANONICAL_CUSTODY";
@@ -83,10 +86,11 @@ pub(super) struct Canonical {
     directory: File,
     company: File,
     lock: Option<File>,
+    engine: File,
 }
 
 impl Canonical {
-    pub(super) fn capture(process: &File, row: &MountRow) -> Result<Self> {
+    pub(super) fn capture(process: &File, row: &MountRow, engine: &MountRow) -> Result<Self> {
         // Only the kernel process-root link is followed. All fixed components below it are opened no-follow.
         let mut directory = open(process, "root", OFlag::O_PATH | OFlag::O_DIRECTORY)?;
         for part in OFFICE_NAMESPACE.trim_start_matches('/').split('/') {
@@ -105,21 +109,48 @@ impl Canonical {
         if let Some(lock) = &lock {
             require_mount(lock, row)?;
         }
+        let engine = capture_engine(process, engine)?;
         Ok(Self {
             directory,
             company,
             lock,
+            engine,
         })
     }
 
-    pub(super) fn current(&self, process: &File, row: &MountRow) -> Result<()> {
-        let fresh = Self::capture(process, row)?;
+    pub(super) fn current(&self, process: &File, row: &MountRow, engine: &MountRow) -> Result<()> {
+        let fresh = Self::capture(process, row, engine)?;
         need(
             identity(&self.directory)? == identity(&fresh.directory)?
                 && identity(&self.company)? == identity(&fresh.company)?
                 && self.lock.as_ref().map(identity).transpose()?
                     == fresh.lock.as_ref().map(identity).transpose()?,
             PRIVATE,
-        )
+        )?;
+        need(identity(&self.engine)? == identity(&fresh.engine)?, PRIVATE)
     }
+}
+
+fn capture_engine(process: &File, row: &MountRow) -> Result<File> {
+    let mut directory = open(process, "root", OFlag::O_PATH | OFlag::O_DIRECTORY)?;
+    let (parent, socket) = OFFICE_ENGINE.rsplit_once('/').expect("fixed Engine path");
+    for part in parent.trim_start_matches('/').split('/') {
+        directory = open(
+            &directory,
+            part,
+            OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW,
+        )?;
+        owned_directory(&directory, false)?;
+    }
+    let socket = open(&directory, socket, OFlag::O_PATH | OFlag::O_NOFOLLOW)?;
+    let metadata = socket.metadata()?;
+    need(
+        metadata.file_type().is_socket()
+            && metadata.uid() == 0
+            && metadata.nlink() == 1
+            && metadata.mode() & 0o007 == 0,
+        PRIVATE,
+    )?;
+    require_mount(&socket, row)?;
+    Ok(socket)
 }

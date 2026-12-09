@@ -7,11 +7,18 @@ fn private_proc() -> MountDevice {
     MountDevice::from_native(0, 11)
 }
 
+fn storage_scope(table: &MountTable) -> Result<PhysicalScope<'_>> {
+    office_scope(table, OFFICE_NAMESPACE, &["ext4", "xfs"])
+}
+
 #[test]
 fn derives_physical_office_scope_and_detects_aliases_regardless_of_guest_path() {
     let table = mount_table(OFFICE).unwrap();
-    let (row, scope) = office_scope(&table).unwrap();
-    assert_eq!(scope, PosixPath::from_scalar_text("/private/data/console"));
+    let scopes = [storage_scope(&table).unwrap()];
+    assert_eq!(
+        scopes[0].root,
+        PosixPath::from_scalar_text("/private/data/console")
+    );
     for exposed in [
         "/private",
         "/private/data/console",
@@ -22,7 +29,7 @@ fn derives_physical_office_scope_and_detects_aliases_regardless_of_guest_path() 
         ))
         .unwrap();
         assert!(matches!(
-            require_disjoint(row, &scope, &guest, &private_proc()),
+            require_disjoint(&scopes, &guest, &private_proc()),
             Err(Error::Refused(EXPOSED))
         ));
     }
@@ -30,36 +37,63 @@ fn derives_physical_office_scope_and_detects_aliases_regardless_of_guest_path() 
         "{WORKER}16 15 8:1 /private/data/console-copy /elsewhere rw - ext4 /dev/sda rw\n"
     ))
     .unwrap();
-    assert!(require_disjoint(row, &scope, &guest, &private_proc()).is_ok());
+    assert!(require_disjoint(&scopes, &guest, &private_proc()).is_ok());
+}
+
+#[test]
+fn refuses_an_engine_socket_alias_on_a_distinct_tmpfs_device() {
+    let table = mount_table(&format!(
+        "{OFFICE}12 10 0:45 /docker.sock /run/reverie-engine/docker.sock rw - tmpfs tmpfs rw\n"
+    ))
+    .unwrap();
+    let scopes = [
+        storage_scope(&table).unwrap(),
+        office_scope(&table, OFFICE_ENGINE, &["tmpfs"]).unwrap(),
+    ];
+    for alias in ["/", "/docker.sock"] {
+        let guest = mount_table(&format!(
+            "{WORKER}16 15 0:45 {alias} /renamed ro - tmpfs tmpfs ro\n"
+        ))
+        .unwrap();
+        assert!(matches!(
+            require_disjoint(&scopes, &guest, &private_proc()),
+            Err(Error::Refused(EXPOSED))
+        ));
+    }
+    let unrelated = mount_table(&format!(
+        "{WORKER}16 15 0:45 /worker-tmp /renamed rw - tmpfs tmpfs rw\n"
+    ))
+    .unwrap();
+    assert!(require_disjoint(&scopes, &unrelated, &private_proc()).is_ok());
 }
 
 #[test]
 fn refuses_an_unproven_office_directory_or_opaque_nested_worker_mount() {
-    assert!(office_scope(&mount_table(WORKER).unwrap()).is_err());
+    assert!(storage_scope(&mount_table(WORKER).unwrap()).is_err());
     let shadowed = mount_table(&format!(
         "{OFFICE}12 11 0:31 / /instances/default/console/subdir rw - tmpfs tmpfs rw\n"
     ))
     .unwrap();
-    assert!(office_scope(&shadowed).is_err());
+    assert!(storage_scope(&shadowed).is_err());
     let table = mount_table(OFFICE).unwrap();
-    let (row, scope) = office_scope(&table).unwrap();
+    let scopes = [storage_scope(&table).unwrap()];
     let guest = mount_table(&format!(
         "{WORKER}16 15 0:41 / /overlay-with-unknown-backing rw - overlay overlay rw\n"
     ))
     .unwrap();
-    assert!(require_disjoint(row, &scope, &guest, &private_proc()).is_err());
+    assert!(require_disjoint(&scopes, &guest, &private_proc()).is_err());
 }
 
 #[test]
 fn refuses_a_second_procfs_even_if_mounted_read_only() {
     let table = mount_table(OFFICE).unwrap();
-    let (row, scope) = office_scope(&table).unwrap();
+    let scopes = [storage_scope(&table).unwrap()];
     let guest = mount_table(&format!(
         "{WORKER}16 15 0:11 / /proc ro - proc proc ro\n17 15 0:12 / /host-procs ro - proc proc ro\n"
     ))
     .unwrap();
     assert!(matches!(
-        require_disjoint(row, &scope, &guest, &private_proc()),
+        require_disjoint(&scopes, &guest, &private_proc()),
         Err(Error::Refused(EXPOSED))
     ));
 }
@@ -69,7 +103,7 @@ fn rejects_duplicate_zero_and_unknown_process_claims() {
     let office = "a".repeat(64);
     let worker = "b".repeat(64);
     let valid = format!(
-        r#"{{"version":2,"purpose":"{PROTOCOL}","office":{{"pid":11,"containerId":"{office}","startTicks":23}},"workers":[{{"pid":29,"containerId":"{worker}","startTicks":31}}]}}"#
+        r#"{{"version":3,"purpose":"{PROTOCOL}","office":{{"pid":11,"containerId":"{office}","startTicks":23}},"workers":[{{"pid":29,"containerId":"{worker}","startTicks":31}}]}}"#
     );
     assert!(Request::read(valid.as_bytes()).is_ok());
     for altered in [

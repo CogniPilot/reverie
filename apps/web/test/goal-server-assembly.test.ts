@@ -189,6 +189,12 @@ describe('actual canonical Goal server assembly lifecycle', () => {
     let current = true,
       custody = true,
       custodyChecks = 0;
+    const recordedEpoch = { id: binding.containerId, pid: 22, started: 'first' };
+    let liveEpoch: typeof recordedEpoch | undefined = recordedEpoch;
+    const publicationChecks: string[] = [];
+    const probeDeadlines: number[] = [];
+    let recordingPublication = false;
+    let expireOwnerAtCustody = false;
     const workers = new DockerWorkerIdentityAuthentication(
       'ffffffff-ffff-4fff-8fff-ffffffffffff',
       Buffer.alloc(32, 82),
@@ -200,10 +206,20 @@ describe('actual canonical Goal server assembly lifecycle', () => {
     const boxed = {
       kind: 'boxed-goal-provisioning' as const,
       custody: {
+        observeActor: (file, id, deadline, expected) => {
+          probeDeadlines.push(deadline);
+          if (recordingPublication) publicationChecks.push('actor');
+          config.custody.assertPrivateCustody(file);
+          if (!custody || liveEpoch?.id !== id || (expected && expected !== liveEpoch))
+            throw Error('synthetic actor epoch lost');
+          return liveEpoch;
+        },
         assertPrivateCustody: (file) => {
+          if (recordingPublication) publicationChecks.push('custody');
           custodyChecks++;
           config.custody.assertPrivateCustody(file);
           if (!custody) throw Error('synthetic custody lost');
+          if (expireOwnerAtCustody) clock += 366 * 24 * 60 * 60 * 1000;
         },
       },
     } satisfies GoalServerInput;
@@ -278,7 +294,49 @@ describe('actual canonical Goal server assembly lifecycle', () => {
     await store.update((state) => {
       state.employees[0]!.permissions.manageGoals = true;
     });
-    expect((await create('issued')).statusCode).toBe(200);
+    const open = fs.open.bind(fs);
+    for (const changed of [undefined, { ...recordedEpoch, started: 'restarted' }]) {
+      liveEpoch = recordedEpoch;
+      const spy = vi.spyOn(fs, 'open').mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+        const handle = await open(...args);
+        if (String(args[0]).startsWith(`${store.file}.`) && args[1] === 'wx') {
+          const sync = handle.sync.bind(handle);
+          handle.sync = async () => {
+            await sync();
+            liveEpoch = changed;
+          };
+        }
+        return handle;
+      });
+      try {
+        expect((await create('actor-changed-before-publish')).statusCode).toBe(403);
+        expect(store.snapshot().goals).toHaveLength(0);
+      } finally {
+        spy.mockRestore();
+      }
+    }
+    liveEpoch = recordedEpoch;
+    const observePublication = vi.spyOn(fs, 'open').mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+      const handle = await open(...args);
+      if (String(args[0]).startsWith(`${store.file}.`) && args[1] === 'wx') {
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await sync();
+          recordingPublication = true;
+        };
+      }
+      return handle;
+    });
+    try {
+      probeDeadlines.length = 0;
+      expect((await create('issued')).statusCode).toBe(200);
+      expect(publicationChecks.at(-1)).toBe('actor');
+      expect(probeDeadlines).toHaveLength(4);
+      expect(new Set(probeDeadlines).size).toBe(1);
+    } finally {
+      observePublication.mockRestore();
+      recordingPublication = false;
+    }
     expect((await create('issued')).statusCode).toBe(200);
     expect(store.snapshot().goals).toMatchObject([{ employeeId: target.id, sessionId: target.sessionId }]);
     expect((await app.inject({ method: 'GET', url: '/api/goals', headers })).statusCode).toBe(200);
@@ -286,6 +344,25 @@ describe('actual canonical Goal server assembly lifecycle', () => {
     current = false;
     expect((await create('stale-laptop')).statusCode).toBe(403);
     expect(store.snapshot().goals).toHaveLength(1);
+    const expireAtPublish = vi.spyOn(fs, 'open').mockImplementation(async (...args: Parameters<typeof fs.open>) => {
+      const handle = await open(...args);
+      if (String(args[0]).startsWith(`${store.file}.`) && args[1] === 'wx') {
+        const sync = handle.sync.bind(handle);
+        handle.sync = async () => {
+          await sync();
+          expireOwnerAtCustody = true;
+        };
+      }
+      return handle;
+    });
+    try {
+      expect((await create('owner-expires-during-custody', { cookie: 'reverie_owner=' + token, host: 'localhost', origin: 'http://localhost' })).statusCode).toBe(403);
+      expect(expireOwnerAtCustody).toBe(true);
+      expect(owner.session(token)).toBeUndefined();
+      expect(store.snapshot().goals).toHaveLength(1);
+    } finally {
+      expireAtPublish.mockRestore();
+    }
     workers.close();
   });
   it('rejects mixed canonical provisioning and low-level injection rather than choosing a bypass', () => {

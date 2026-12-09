@@ -18,6 +18,8 @@ export function goalAssertionPresented(headers: Readonly<Record<string, unknown>
 
 /** Server composition owns this port. Never deserialize it, its principal or its grants from an agent request. */
 export interface GoalAuthentication {
+  /** This composition checks custody within authenticate and assertCurrent at every request fence. */
+  readonly requestScopedCustody?: true;
   authenticate(context: unknown): Promise<GoalPrincipal | undefined>;
   /** Synchronous current credential/revocation check, repeated after store awaits and before atomic commit. */
   assertCurrent(principal: GoalPrincipal, context: unknown): void;

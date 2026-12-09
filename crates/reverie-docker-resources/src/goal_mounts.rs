@@ -21,10 +21,11 @@ const MOUNT_TABLE: &str = "BOXED_GOAL_MOUNT_TABLE";
 const OFFICE_SCOPE: &str = "BOXED_GOAL_OFFICE_MOUNT";
 const WORKER_SCOPE: &str = "BOXED_GOAL_WORKER_MOUNT";
 const EXPOSED: &str = "BOXED_GOAL_MOUNT_EXPOSED";
-const PROTOCOL: &str = "reverie-boxed-goal-mounts-v2";
+const PROTOCOL: &str = "reverie-boxed-goal-mounts-v3";
 const MAX_PROCESS_COUNT: usize = 128;
 const MAX_REQUEST: usize = 16_384;
 const OFFICE_NAMESPACE: &str = "/instances/default/console";
+const OFFICE_ENGINE: &str = "/run/reverie-engine/docker.sock";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -51,7 +52,7 @@ impl Request {
             .read_to_end(&mut bytes)?;
         need(bytes.len() <= MAX_REQUEST, REQUEST)?;
         let request: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Refused(REQUEST))?;
-        need(request.version == 2 && request.purpose == PROTOCOL, REQUEST)?;
+        need(request.version == 3 && request.purpose == PROTOCOL, REQUEST)?;
         need(request.workers.len() <= MAX_PROCESS_COUNT, REQUEST)?;
         let mut pids = BTreeSet::new();
         let mut containers = BTreeSet::new();
@@ -171,8 +172,17 @@ impl LiveMounts {
     }
 }
 
-fn office_scope(table: &MountTable) -> Result<(&MountRow, PosixPath)> {
-    let directory = PosixPath::from_scalar_text(OFFICE_NAMESPACE);
+struct PhysicalScope<'a> {
+    row: &'a MountRow,
+    root: PosixPath,
+}
+
+fn office_scope<'a>(
+    table: &'a MountTable,
+    path: &str,
+    filesystems: &[&str],
+) -> Result<PhysicalScope<'a>> {
+    let directory = PosixPath::from_scalar_text(path);
     let mut candidates: Vec<_> = table
         .rows()
         .iter()
@@ -192,7 +202,7 @@ fn office_scope(table: &MountTable) -> Result<(&MountRow, PosixPath)> {
     // This profile depends on a regular filesystem's stable device/root coordinates.
     // In particular, an overlayfs mount may hide backing paths behind a new device number.
     need(
-        ["ext4", "xfs"].iter().any(|kind| row.filesystem_is(kind)),
+        filesystems.iter().any(|kind| row.filesystem_is(kind)),
         OFFICE_SCOPE,
     )?;
     let suffix = directory
@@ -202,12 +212,11 @@ fn office_scope(table: &MountTable) -> Result<(&MountRow, PosixPath)> {
         .root()
         .ok_or(Error::Refused(OFFICE_SCOPE))?
         .join(&suffix);
-    Ok((row, root))
+    Ok(PhysicalScope { row, root })
 }
 
 fn require_disjoint(
-    office: &MountRow,
-    root: &PosixPath,
+    office: &[PhysicalScope<'_>],
     worker: &MountTable,
     private_proc: &MountDevice,
 ) -> Result<()> {
@@ -228,11 +237,13 @@ fn require_disjoint(
             !row.filesystem_is("proc") || row.device() == private_proc,
             EXPOSED,
         )?;
-        if row.device() != office.device() {
-            continue;
+        for scope in office
+            .iter()
+            .filter(|scope| scope.row.device() == row.device())
+        {
+            let candidate = row.root().ok_or(Error::Refused(WORKER_SCOPE))?;
+            need(!candidate.overlaps(&scope.root), EXPOSED)?;
         }
-        let candidate = row.root().ok_or(Error::Refused(WORKER_SCOPE))?;
-        need(!candidate.overlaps(root), EXPOSED)?;
     }
     Ok(())
 }
@@ -243,8 +254,11 @@ pub(crate) fn observe(files: &mut Files, input: impl Read) -> Result<String> {
     let office = LiveMounts::capture(files, proc, &request.office)?;
     let host_pids = fs::read_link("/proc/self/ns/pid")?;
     need(office.pid_namespace != host_pids, OFFICE_SCOPE)?;
-    let (row, scope) = office_scope(&office.table)?;
-    let canonical = canonical::Canonical::capture(files.get(office.process), row)?;
+    let storage = office_scope(&office.table, OFFICE_NAMESPACE, &["ext4", "xfs"])?;
+    let engine = office_scope(&office.table, OFFICE_ENGINE, &["ext4", "xfs", "tmpfs"])?;
+    let scopes = [storage, engine];
+    let canonical =
+        canonical::Canonical::capture(files.get(office.process), scopes[0].row, scopes[1].row)?;
     let mut workers = Vec::with_capacity(request.workers.len());
     for expected in &request.workers {
         let worker = LiveMounts::capture(files, proc, expected)?;
@@ -254,13 +268,13 @@ pub(crate) fn observe(files: &mut Files, input: impl Read) -> Result<String> {
                 && worker.pid_namespace != host_pids,
             EXPOSED,
         )?;
-        require_disjoint(row, &scope, &worker.table, worker.private_proc(files)?)?;
+        require_disjoint(&scopes, &worker.table, worker.private_proc(files)?)?;
         workers.push(worker);
     }
     for (worker, expected) in workers.iter().zip(&request.workers) {
         worker.current(files, expected)?;
     }
     office.current(files, &request.office)?;
-    canonical.current(files.get(office.process), row)?;
-    Ok(format!(r#"{{"version":2,"purpose":"{PROTOCOL}"}}"#))
+    canonical.current(files.get(office.process), scopes[0].row, scopes[1].row)?;
+    Ok(format!(r#"{{"version":3,"purpose":"{PROTOCOL}"}}"#))
 }

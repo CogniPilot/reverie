@@ -73,6 +73,7 @@ import { PackagedDockerEngineCommand } from './docker-engine-command.js';
 import { boxedGoalCustody } from './goal-boxed-custody.js';
 import { DockerWorkerReattachHelper } from './docker-worker-reattach-helper.js';
 import { readLaptopSeccomp } from './docker-laptop-seccomp.js';
+import { officeModelSettings } from './office-model-container.js';
 import type { DockerEmployeeBinding, DockerEmployeeContinuationRecord } from './docker-employee-continuation-data.js';
 import { DockerOwnerStopDiagnostic, DockerOwnerStopDiagnosticError } from './docker-owner-stop-status.js';
 import { registerDockerOwnerStopRoutes } from './web/routes/docker-owner-stop-routes.js';
@@ -366,13 +367,17 @@ export class DockerEmployeeRuntime {
     return this.selected.current() && this.#key.current();
   }
   goalProvisioning(canonicalFile: string) {
-    const { deployment, helperImageId, goalMountHelperImageId } = this.selected.value;
+    const { deployment, helperImageId, goalMountHelperImageId, workerImageId, sourceImageIds, workerGpu } = this.selected.value;
     if (!goalMountHelperImageId) return undefined;
     return boxedGoalCustody({
       deployment,
       helperImageId,
       boxId: dockerContinuationDigest({ instanceId: this.#key.instanceId, deployment }),
       observerImageId: goalMountHelperImageId,
+      workerImages: [workerImageId, ...sourceImageIds],
+      gpu: workerGpu,
+      model: officeModelSettings(),
+      seccomp: readLaptopSeccomp()?.securityOpt,
     }, canonicalFile, () => this.current());
   }
   /** The digest of the client capsule the office's own image carries and its new laptops are built with. */

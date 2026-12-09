@@ -396,13 +396,15 @@ export class GoalLifecycle {
   ) {}
 
   private async authenticate(context: unknown): Promise<GoalPrincipal> {
-    this.auth.assertPrivateCustody(this.store.file);
+    if (!this.auth.requestScopedCustody) this.auth.assertPrivateCustody(this.store.file);
     const principal = await this.auth.authenticate(context);
     if (!principal) throw new GoalAccessError('Goal authenticated integration is unavailable or refused');
     if (!PrincipalSchema.safeParse(principal).success)
       throw new GoalAccessError('Authentication adapter returned an invalid principal');
-    this.auth.assertPrivateCustody(this.store.file);
-    this.auth.assertCurrent(principal, context);
+    if (!this.auth.requestScopedCustody) {
+      this.auth.assertPrivateCustody(this.store.file);
+      this.auth.assertCurrent(principal, context);
+    }
     return principal;
   }
   private async update<T>(
@@ -412,7 +414,7 @@ export class GoalLifecycle {
     const principal = await this.authenticate(context);
     const checks: Array<() => void> = [];
     const validate = () => {
-      this.auth.assertPrivateCustody(this.store.file);
+      if (!this.auth.requestScopedCustody) this.auth.assertPrivateCustody(this.store.file);
       this.auth.assertCurrent(principal, context);
       for (const check of checks) check();
     };

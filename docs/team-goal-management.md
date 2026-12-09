@@ -23,10 +23,12 @@ owner-issued VERIFY grant for another employee's exact current review gate.
 Management does not permit self-verification. A VERIFY-only employee retains the
 existing closed response and does not gain private Goal content.
 
-This permission does **not** activate the Goal broker or supply a missing
-authentication/custody adapter. The default remains unavailable without the
-separately configured, accepted host-to-server proof boundary. Shared credentials,
-parent-session headers, service tokens and a checkbox are not identity proofs.
+The office must provide an accepted Goal identity and storage-custody adapter
+before the permission can take effect. The boxed adapter requires a protected
+office, the pinned observer, the deployment's approved laptop and model
+profiles, and a host that keeps Docker authority and raw storage outside the
+worker grants. It checks the request's bound laptop process at the final
+publication fence. The separate Goal broker uses its own proof boundary.
 
 Provider-native goal loops, including a provider's `/goal` and its PAUSED state,
 are separate. This feature neither resumes those loops nor sends terminal input,

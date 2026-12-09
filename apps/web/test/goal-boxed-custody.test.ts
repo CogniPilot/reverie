@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from 'vitest';
 import { dockerResourceHelperConfiguration } from '../src/docker-resource-helper-inspection.js';
 import { observeBoxedGoalMounts } from '../src/goal-boxed-custody.js';
+import type { BoxedGoalActorEpoch } from '../src/goal-boxed-auth.js';
+import { officeModelDefinition, type OfficeModelSettings } from '../src/office-model-container.js';
 
 const officeId = '1'.repeat(64);
 const laptopId = '2'.repeat(64);
@@ -14,7 +16,7 @@ const deployment = 'test-office';
 const anchorName = 'reverie-boxed-anchor-' + boxId.slice(0, 32);
 const observerName = 'reverie-boxed-goal-observer-' + officeId;
 const started = '2026-12-08T07:04:27.894975155Z';
-const purpose = 'reverie-boxed-goal-mounts-v2';
+const purpose = 'reverie-boxed-goal-mounts-v3';
 
 function running(id: string, name: string, pid: number) {
   return {
@@ -31,6 +33,23 @@ function running(id: string, name: string, pid: number) {
     dead: false,
     privileged: false,
     added: null as string[] | null,
+    dropped: ['ALL'],
+    readOnly: true,
+    runtime: 'runc',
+    devices: null as unknown[] | null,
+    deviceRules: null as string[] | null,
+    devicesRequested: null as unknown[] | null,
+    volumesFrom: null,
+    ipcMode: 'private',
+    usernsMode: '',
+    cgroupnsMode: 'private',
+    networkMode: 'bridge',
+    security: ['no-new-privileges:true'],
+    mounts: [] as Array<{Type: string; Source: string; Destination: string; RW: boolean; Propagation: string}>,
+    user: '1000:100',
+    entrypoint: null as string[] | null,
+    modelDefinition: null as string | null,
+    modelRuntime: null as {command: string[]; environment: string[]; tmpfs: Record<string, string>} | null,
   };
 }
 
@@ -61,7 +80,7 @@ const observerInspect = {
     Cmd: ['hold-goal-observer'],
     WorkingDir: '/',
     Env: null,
-    Labels: { 'org.reverie.purpose': 'boxed-resource-helper-v1', 'org.reverie.resource.goal-mounts': 'v3' },
+    Labels: { 'org.reverie.purpose': 'boxed-resource-helper-v1', 'org.reverie.resource.goal-mounts': 'v4' },
   },
   HostConfig: {
     ...(desired.HostConfig as Record<string, unknown>),
@@ -82,12 +101,13 @@ const runningBox = [office, laptop, anchor, observer];
 function fixture({
   before = runningBox,
   after = before,
-  native = { version: 2, purpose },
+  native = { version: 3, purpose },
   inspectedAnchor = anchorInspect,
   inspectedObserver = observerInspect,
-  label = 'v3',
+  label = 'v4',
   cold = false,
   startedId = observerId,
+  model = undefined as OfficeModelSettings | undefined,
 } = {}) {
   let listCalls = 0;
   const requests: string[] = [];
@@ -125,6 +145,7 @@ function fixture({
         expect(args[2]).toBe(observerId);
         return JSON.stringify([inspectedObserver]);
       case 'image inspect':
+        if (args.at(-1) === ordinaryImageId) return '["PATH=/bin"]\n';
         expect(args.at(-1)).toBe(observerImageId);
         return observerImageId + ' ' + label + '\n';
       case 'container run':
@@ -164,23 +185,34 @@ function fixture({
   return {
     run,
     requests,
-    check: () =>
+    check: (actor?: { id: string; expected?: BoxedGoalActorEpoch }) =>
       observeBoxedGoalMounts({
         officeId,
+        actor,
         user: '1000:100',
-        configuration: { boxId, deployment, helperImageId, observerImageId },
+        configuration: { boxId, deployment, helperImageId, observerImageId, workerImages: [ordinaryImageId], model },
         run,
       }),
   };
 }
 
 describe('boxed Goal storage proof', () => {
+  it('requires the authenticated actor in the first Engine census and pins its process epoch', () => {
+    const expected = { id: laptopId, pid: laptop.pid, started };
+    expect(fixture().check({ id: laptopId })).toEqual(expected);
+    for (const before of [[office, anchor, observer], [office, { ...laptop, pid: 170 }, anchor, observer]]) {
+      const attempt = fixture({ before });
+      expect(() => attempt.check({ id: laptopId, expected })).toThrow();
+      expect(attempt.requests).toHaveLength(0);
+    }
+  });
+
   it('brackets the fixed native probe with exact inventories, permitting only the pinned control-plane anchor', () => {
     const f = fixture();
     f.check();
     expect(f.requests.map((value) => JSON.parse(value))).toEqual([
       {
-        version: 2,
+        version: 3,
         purpose,
         office: { containerId: officeId, pid: 101 },
         workers: [{ containerId: laptopId, pid: 102 }],
@@ -196,6 +228,41 @@ describe('boxed Goal storage proof', () => {
     expect(f.run.mock.calls.filter(([args]) => args[1] === 'run')).toHaveLength(1);
     expect(f.run.mock.calls.filter(([args]) => args[1] === 'ls')).toHaveLength(3);
     expect(f.requests).toHaveLength(1);
+  });
+
+  it('accepts the exact separately configured model container without selecting a laptop GPU', () => {
+    const model: OfficeModelSettings = {
+      gpu: 'nvidia.com/gpu=GPU-12345678-1234-1234-1234-123456789abc',
+      shared: '/cache/model',
+      key: '/auth/api-key',
+      control: '/cache/model/control.sock',
+      model: { REVERIE_LOCAL_MODEL: '/models/weights.gguf' },
+    };
+    const provisionedOffice = {
+      ...office,
+      entrypoint: ['/bin/tini', '-g', '-s', '--', '/nix/store/' + 'a'.repeat(32) + '-reverie-container-runtime-0.1.0/bin/reverie-container-runtime', '/usr/local/bin/reverie-start'],
+      mounts: ['/cache', '/auth', '/models'].map((path) => ({
+        Type: 'bind', Source: `/fixture${path}`, Destination: path, RW: path === '/cache', Propagation: 'rprivate',
+      })),
+    };
+    const definition = officeModelDefinition({ ...provisionedOffice, name: deployment }, model);
+    if (!('configuration' in definition)) throw Error(definition.refused);
+    const host = definition.configuration.HostConfig as { DeviceRequests: unknown[]; Mounts: Array<{Source: string; Target: string; ReadOnly: boolean}>; Tmpfs: Record<string, string> };
+    const server = {
+      ...running('7'.repeat(64), deployment + '-model', 107),
+      networkMode: 'none', devicesRequested: host.DeviceRequests, modelDefinition: definition.digest,
+      entrypoint: definition.configuration.Entrypoint as string[],
+      modelRuntime: { command: [], environment: ['PATH=/bin', ...(definition.configuration.Env as string[])], tmpfs: host.Tmpfs },
+      mounts: host.Mounts.map(({ Source, Target, ReadOnly }) => ({
+        Type: 'bind', Source, Destination: Target, RW: !ReadOnly, Propagation: 'rprivate',
+      })),
+    };
+    const box = [provisionedOffice, laptop, anchor, observer];
+    expect(fixture({ before: [...box, server], model }).check({ id: laptopId })?.id).toBe(laptopId);
+    expect(() => fixture({ before: [...box, { ...server, modelDefinition: null }], model }).check()).toThrow();
+    expect(() => fixture({ before: [...box, {
+      ...server, modelRuntime: { ...server.modelRuntime, environment: ['UNEXPECTED=1', ...server.modelRuntime.environment] },
+    }], model }).check()).toThrow();
   });
 
   it('refuses an observer that differs from the Engine-issued ID', () => {
@@ -236,7 +303,13 @@ describe('boxed Goal storage proof', () => {
         ],
       },
     },
-    { cold: true, label: 'v2' },
+    { cold: true, label: 'v3' },
+    { before: [office, { ...laptop, devices: [{ PathOnHost: '/dev/sda' }] }, anchor, observer] },
+    { before: [office, { ...laptop, deviceRules: ['b *:* rwm'] }, anchor, observer] },
+    { before: [office, { ...laptop, security: [...laptop.security, 'seccomp=unconfined'] }, anchor, observer] },
+    { before: [office, { ...laptop, networkMode: 'host' }, anchor, observer] },
+    { before: [office, { ...laptop, mounts: [{ Type: 'bind', Source: '/var/run/docker.sock', Destination: '/x', RW: false, Propagation: 'rprivate' }] }, anchor, observer] },
+    { before: [office, { ...laptop, mounts: [{ Type: 'bind', Source: '/other', Destination: '/x', RW: false, Propagation: 'rshared' }] }, anchor, observer] },
     { inspectedObserver: { ...observerInspect, HostConfig: { ...observerInspect.HostConfig, IpcMode: 'host' } } },
     {
       inspectedObserver: {
