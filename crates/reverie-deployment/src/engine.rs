@@ -193,7 +193,14 @@ impl Engine {
             )
             .await
             .map_err(|_| DeploymentError::new("DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN"))?;
-            require(Instant::now() < end, "DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN")?;
+            // A parsed promotion outcome is needed by recovery even if the
+            // clock crosses the deadline before this await resumes.
+            let settled_promotion =
+                matches!(reply, ReplyPolicy::PromoteTrialRestart) && result.is_ok();
+            require(
+                settled_promotion || Instant::now() < end,
+                "DEPLOYMENT_ENGINE_RESPONSE_UNKNOWN",
+            )?;
             result
         })
     }
