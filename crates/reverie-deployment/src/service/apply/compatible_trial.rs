@@ -81,7 +81,20 @@ impl DeploymentService {
         let receipt = json!({"id":id,"startedAt":epoch});
         operation.record("trial-readiness-observed", &receipt)?;
         operation.record("trial-restart-promote-attempt", &receipt)?;
-        let changed = self.engine.promote_trial_restart(id)?;
+        let response = self.engine.promote_trial_restart(id);
+        let outcome = match &response {
+            Ok(true) => "updated",
+            Ok(false) => "stopped",
+            Err(error) if error.code() == "DEPLOYMENT_OPERATION_DEADLINE" => "unsent",
+            Err(_) => return response.map(|_| ()),
+        };
+        // Record the authenticated reply or the pre-dispatch refusal before
+        // asking the Engine for a separate process observation.
+        operation.record(
+            "trial-restart-promotion-settled",
+            &json!({"id":id,"startedAt":epoch,"outcome":outcome}),
+        )?;
+        let changed = response?;
         let current = self.trial_selection(operation, id)?;
         if changed {
             operation.plan.candidate_matches(&current, &self.engine)?;
@@ -96,10 +109,6 @@ impl DeploymentService {
             require_trial_stopped(&current, epoch)?;
         }
         self.verify_effect_pins(operation, pins)?;
-        operation.record(
-            "trial-restart-promotion-settled",
-            &json!({"id":id,"startedAt":epoch,"changed":changed}),
-        )?;
         require(changed, "DEPLOYMENT_WEBSITE_EXITED")
     }
 

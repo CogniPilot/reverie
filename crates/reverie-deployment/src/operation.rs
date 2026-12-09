@@ -357,21 +357,20 @@ impl Operation {
             return Ok(None);
         }
         let settled = self.read_record("trial-restart-promotion-settled")?;
-        let changed = settled["changed"]
-            .as_bool()
-            .ok_or_else(|| DeploymentError::new("DEPLOYMENT_RECEIPT_UNCONFIRMED"))?;
+        let outcome = model::string(&settled, "outcome")?;
         let attempt = self.read_record("trial-restart-promote-attempt")?;
         let epoch = model::string(&attempt, "startedAt")?;
         require(
             !epoch.is_empty()
                 && attempt == json!({"id":id,"startedAt":epoch})
-                && settled == json!({"id":id,"startedAt":epoch,"changed":changed})
+                && matches!(outcome, "updated" | "stopped" | "unsent")
+                && settled == json!({"id":id,"startedAt":epoch,"outcome":outcome})
                 && self.boot_effect_recorded("trial-readiness-observed", &attempt)?
                 && self.trial_created_without_restart()?
                 && self.compatible_trial()?,
             "DEPLOYMENT_RECEIPT_UNCONFIRMED",
         )?;
-        Ok(Some(changed))
+        Ok(Some(outcome == "updated"))
     }
     pub(super) fn trial_restart_disabled(&self, id: &str) -> Result<bool> {
         let selected = json!({"id":id});

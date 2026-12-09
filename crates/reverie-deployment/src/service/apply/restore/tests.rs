@@ -265,6 +265,35 @@ fn a_completed_stopped_promotion_refusal_allows_bounded_recovery() {
 }
 
 #[test]
+fn a_confirmed_promotion_is_settled_even_if_the_candidate_exits_before_readback() {
+    namespace(
+        "a_confirmed_promotion_is_settled_even_if_the_candidate_exits_before_readback",
+        || {
+            let f = Fixture::unless_stopped();
+            let new = candidate_id();
+            prepare_without_restart(&f);
+            let desired = started_compatible_trial(&f);
+            let mut trial = desired.clone();
+            trial["HostConfig"]["RestartPolicy"] = Operation::restart_disabled();
+            observe(&f, &new, trial.clone());
+            f.port
+                .effect(disable_restart(&new), vec![(&new, stopped(desired))]);
+            let pins = f.service.pins(&f.operation).unwrap();
+            let failure = f
+                .service
+                .promote_ready_trial_restart(&f.operation, &new, &pins, &trial)
+                .unwrap_err();
+            pins.close().unwrap();
+            assert_eq!(failure.code(), "DEPLOYMENT_READY_CANDIDATE_EPOCH_CHANGED");
+            assert!(f.operation.trial_restart_promoted(&new).unwrap());
+            assert!(f.operation.require_settled_forward().is_ok());
+            assert!(!f.operation.exists("ready"));
+            f.close();
+        },
+    );
+}
+
+#[test]
 fn a_trial_cannot_start_through_the_combined_no_backup_apply() {
     namespace(
         "a_trial_cannot_start_through_the_combined_no_backup_apply",
