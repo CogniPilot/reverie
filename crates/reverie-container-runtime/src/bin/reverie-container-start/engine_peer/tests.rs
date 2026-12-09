@@ -8,6 +8,25 @@ use std::{
     path::PathBuf,
 };
 
+#[test]
+fn only_the_goal_scan_accepts_arguments_and_docker_cannot_select_another_host() {
+    let command =
+        |args: &[&str]| fixed_command(&args.iter().map(OsString::from).collect::<Vec<_>>());
+    assert!(command(&["container", "ls", "--no-trunc", "--quiet"]));
+    assert!(command(&[
+        "image", "inspect", "--format", "{{.Id}}", "sha256:a"
+    ]));
+    for args in [
+        &["container", "ls", "--host", "tcp://other"][..],
+        &["container", "ls", "--context=other"],
+        &["container", "ls", "--config=/tmp/other"],
+        &["container", "ls", "-Htcp://other"],
+        &["container", "rm", "other"],
+    ] {
+        assert!(!command(args));
+    }
+}
+
 struct SocketFixture {
     directory: PathBuf,
     path: PathBuf,

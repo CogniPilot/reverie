@@ -5,6 +5,7 @@ use nix::{
         socket::{getsockopt, sockopt::PeerCredentials},
         stat::Mode,
         statfs::{PROC_SUPER_MAGIC, statfs},
+        statvfs::{FsFlags, fstatvfs},
     },
 };
 use std::{
@@ -48,6 +49,17 @@ struct EngineSocket {
 }
 
 impl EngineSocket {
+    fn fixed() -> io::Result<Self> {
+        let socket = Self::authenticated(Path::new(ENDPOINT), 0)?;
+        if !fstatvfs(&socket.file)?.flags().contains(FsFlags::ST_RDONLY) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "writable socket bind",
+            ));
+        }
+        Ok(socket)
+    }
+
     fn authenticated(path: &Path, uid: u32) -> io::Result<Self> {
         let file = File::from(open(
             path,
@@ -101,6 +113,25 @@ impl EngineSocket {
     }
 }
 
+fn fixed_command(arguments: &[OsString]) -> bool {
+    let [group, name, rest @ ..] = arguments else {
+        return false;
+    };
+    matches!(
+        (group.to_str(), name.to_str()),
+        (Some("container"), Some("ls" | "inspect" | "exec" | "run"))
+            | (Some("image"), Some("inspect"))
+    ) && rest.iter().all(|argument| {
+        argument.to_str().is_some_and(|argument| {
+            if let Some(long) = argument.strip_prefix("--") {
+                let flag = long.split('=').next().unwrap_or_default();
+                return !matches!(flag, "host" | "context" | "config");
+            }
+            !argument.starts_with('-')
+        })
+    })
+}
+
 fn launch(arguments: impl IntoIterator<Item = OsString>) -> io::Result<()> {
     let mut arguments = arguments.into_iter();
     let parse = |entry: Option<OsString>| {
@@ -109,7 +140,14 @@ fn launch(arguments: impl IntoIterator<Item = OsString>) -> io::Result<()> {
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "socket stamp"))
     };
     let stamp = (parse(arguments.next())?, parse(arguments.next())?);
-    let socket = EngineSocket::authenticated(Path::new(ENDPOINT), 0)?;
+    let arguments: Vec<_> = arguments.collect();
+    if !fixed_command(&arguments) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Goal Engine command",
+        ));
+    }
+    let socket = EngineSocket::fixed()?;
     let endpoint = socket.cli_endpoint(stamp)?;
     Err(Command::new("/bin/docker")
         .env_clear()
@@ -136,7 +174,7 @@ pub(super) fn observe() -> ExitCode {
         let EngineSocket {
             stamp: (device, inode),
             ..
-        } = EngineSocket::authenticated(Path::new(ENDPOINT), 0)?;
+        } = EngineSocket::fixed()?;
         writeln!(
             io::stdout().lock(),
             r#"{{"device":"{device}","inode":"{inode}"}}"#
