@@ -83,7 +83,8 @@ describe('current agent capability command', () => {
     f.set(current);
     expect(await agentCapabilities(f.deps, refs)).toBe(0);
     expect(f.output.join('\n')).toContain('Canonical team Goal management: unknown (server does not report this grant)');
-    expect(f.output.join('\n')).toContain('not provider-native /goal');
+    expect(f.output.join('\n')).toContain('Requires verified Goal identity, private company storage and current grants.');
+    expect(f.output.join('\n')).toContain('Provider-native goals use their own controls.');
     expect(f.calls.every(call => call.method === 'GET' && call.body === undefined)).toBe(true);
   });
   it('reports the model grant, its revocation and an older server that does not report it', async () => {
