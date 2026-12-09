@@ -27,8 +27,12 @@ The office must provide an accepted Goal identity and storage-custody adapter
 before the permission can take effect. The boxed adapter requires a protected
 office, the pinned observer, the deployment's approved laptop and model
 profiles, and a host that keeps Docker authority and raw storage outside the
-worker grants. It checks the request's bound laptop process at the final
-publication fence. The separate Goal broker uses its own proof boundary.
+worker grants. The office authenticates the root peer at its fixed Docker
+socket at both ends of the scan. Each Docker command uses that same authenticated
+socket inode through a retained descriptor. The native observer checks the bind
+and looks for mount aliases to that socket and the Goal store. The office checks
+the request's bound laptop process at the final publication fence. The separate
+Goal broker uses its own proof boundary.
 
 Provider-native goal loops, including a provider's `/goal` and its PAUSED state,
 are separate. This feature neither resumes those loops nor sends terminal input,

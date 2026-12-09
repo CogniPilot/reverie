@@ -1,5 +1,7 @@
 //! Initialize the mounted office data before replacing this process with the console.
 mod backup;
+#[cfg(target_os = "linux")]
+mod engine_peer;
 mod instance;
 mod voice;
 
@@ -158,6 +160,12 @@ fn exit_code(error: &io::Error) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "linux")]
+    match env::args_os().nth(1).as_deref().and_then(OsStr::to_str) {
+        Some(engine_peer::MODE) => return engine_peer::observe(),
+        Some(engine_peer::USE_MODE) => return engine_peer::use_engine(env::args_os().skip(2)),
+        _ => (),
+    }
     if env::args_os().nth(1).as_deref() == Some(OsStr::new(voice::MODE)) {
         return voice::supervise(env::args_os().skip(2));
     }

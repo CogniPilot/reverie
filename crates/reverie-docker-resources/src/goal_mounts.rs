@@ -21,7 +21,8 @@ const MOUNT_TABLE: &str = "BOXED_GOAL_MOUNT_TABLE";
 const OFFICE_SCOPE: &str = "BOXED_GOAL_OFFICE_MOUNT";
 const WORKER_SCOPE: &str = "BOXED_GOAL_WORKER_MOUNT";
 const EXPOSED: &str = "BOXED_GOAL_MOUNT_EXPOSED";
-const PROTOCOL: &str = "reverie-boxed-goal-mounts-v3";
+const PROTOCOL: &str = "reverie-boxed-goal-mounts-v4";
+const VERSION: u8 = 4;
 const MAX_PROCESS_COUNT: usize = 128;
 const MAX_REQUEST: usize = 16_384;
 const OFFICE_NAMESPACE: &str = "/instances/default/console";
@@ -52,7 +53,10 @@ impl Request {
             .read_to_end(&mut bytes)?;
         need(bytes.len() <= MAX_REQUEST, REQUEST)?;
         let request: Self = serde_json::from_slice(&bytes).map_err(|_| Error::Refused(REQUEST))?;
-        need(request.version == 3 && request.purpose == PROTOCOL, REQUEST)?;
+        need(
+            request.version == VERSION && request.purpose == PROTOCOL,
+            REQUEST,
+        )?;
         need(request.workers.len() <= MAX_PROCESS_COUNT, REQUEST)?;
         let mut pids = BTreeSet::new();
         let mut containers = BTreeSet::new();
@@ -256,6 +260,10 @@ pub(crate) fn observe(files: &mut Files, input: impl Read) -> Result<String> {
     need(office.pid_namespace != host_pids, OFFICE_SCOPE)?;
     let storage = office_scope(&office.table, OFFICE_NAMESPACE, &["ext4", "xfs"])?;
     let engine = office_scope(&office.table, OFFICE_ENGINE, &["ext4", "xfs", "tmpfs"])?;
+    need(
+        engine.row.point() == &PosixPath::from_scalar_text(OFFICE_ENGINE),
+        OFFICE_SCOPE,
+    )?;
     let scopes = [storage, engine];
     let canonical =
         canonical::Canonical::capture(files.get(office.process), scopes[0].row, scopes[1].row)?;
@@ -275,6 +283,9 @@ pub(crate) fn observe(files: &mut Files, input: impl Read) -> Result<String> {
         worker.current(files, expected)?;
     }
     office.current(files, &request.office)?;
-    canonical.current(files.get(office.process), scopes[0].row, scopes[1].row)?;
-    Ok(format!(r#"{{"version":3,"purpose":"{PROTOCOL}"}}"#))
+    let (device, inode) =
+        canonical.current(files.get(office.process), scopes[0].row, scopes[1].row)?;
+    Ok(format!(
+        r#"{{"version":{VERSION},"purpose":"{PROTOCOL}","engine":{{"device":"{device}","inode":"{inode}"}}}}"#
+    ))
 }

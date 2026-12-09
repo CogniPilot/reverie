@@ -18,7 +18,7 @@ base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
 getrandom.workspace = true
-nix = { workspace = true, features = ["fs", "signal", "process", "user"] }
+nix = { workspace = true, features = ["fs", "signal", "process", "socket", "user"] }
 reverie-core = { path = "../reverie-core" }
 reverie-local-model = { path = "../reverie-local-model" }
 rusqlite.workspace = true

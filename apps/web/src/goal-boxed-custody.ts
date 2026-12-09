@@ -14,16 +14,21 @@ import { ownContainerId } from './office-self-restart.js';
 import { OFFICE_MODEL_DEFINITION_LABEL, officeModelDefinition, type OfficeModelSettings } from './office-model-container.js';
 
 const canonicalFile = '/instances/default/console/company.json';
-const endpoint = 'unix:///run/reverie-engine/docker.sock';
-const purpose = 'reverie-boxed-goal-mounts-v3';
+const engineSocket = '/run/reverie-engine/docker.sock';
+const purpose = 'reverie-boxed-goal-mounts-v4';
+const version = 4;
 const helperPurpose = 'org.reverie.resource.goal-mounts';
-const helperVersion = 'v4';
+const helperVersion = 'v5';
 const executable = '/bin/reverie-docker-resources';
 const holdCommand = 'hold-goal-observer';
 const observerMemory = 64 * 1024 * 1024;
+const officeLauncher = '/usr/local/bin/reverie-start';
 const id = z.string().regex(/^[a-f0-9]{64}$/);
 const image = z.string().regex(/^sha256:[a-f0-9]{64}$/);
-const receipt = z.object({ version: z.literal(3), purpose: z.literal(purpose) }).strict();
+const socketNumber = z.string().regex(/^(0|[1-9][0-9]{0,19})$/);
+const engineStamp = z.object({ device: socketNumber, inode: socketNumber }).strict();
+type EngineStamp = z.infer<typeof engineStamp>;
+const receipt = z.object({ version: z.literal(version), purpose: z.literal(purpose), engine: engineStamp }).strict();
 const maximum = 131; // the office, 128 workers, and the two fixed control-plane helpers
 const deadlineMs = 3500;
 const noEntries = z.array(z.unknown()).length(0).nullable();
@@ -122,8 +127,8 @@ function refuse(): never {
   throw new GoalAccessError('Boxed Goal storage custody is unavailable');
 }
 
-function packagedCommand(args: readonly string[], timeout: number, input?: string): string {
-  return execFileSync('/bin/docker', ['--host', endpoint, ...args], {
+function packagedCommand(program: string, args: readonly string[], timeout: number, input?: string): string {
+  return execFileSync(program, args, {
     timeout,
     input,
     killSignal: 'SIGKILL',
@@ -151,6 +156,18 @@ interface ObservationContext {
   readonly configuration: BoxedGoalCustodyConfiguration;
   readonly actor?: { readonly id: string; readonly expected?: BoxedGoalActorEpoch };
   run(args: readonly string[], input?: string): string;
+}
+
+type ObservationHost = Omit<ObservationContext, 'run'> & {
+  enginePeer(): string;
+  engineCommand(stamp: EngineStamp, args: readonly string[], input?: string): string;
+};
+
+function requireOfficeEngine(office: Listed): void {
+  const selected = office.mounts.filter((row) => row.Destination === engineSocket);
+  const [bound] = selected;
+  if (!bound || selected.length !== 1 || bound.Type !== 'bind' || bound.RW || bound.Propagation !== 'rprivate' ||
+      (bound.Source !== '/run/docker.sock' && bound.Source !== '/var/run/docker.sock')) refuse();
 }
 
 function census({ run, configuration }: ObservationContext): Listed[] {
@@ -375,10 +392,13 @@ function requireOrdinaryProfile(row: Listed, office: Listed, context: Observatio
   }
 }
 
-export function observeBoxedGoalMounts(context: ObservationContext): BoxedGoalActorEpoch | undefined {
+export function observeBoxedGoalMounts({ enginePeer, engineCommand, ...scope }: ObservationHost): BoxedGoalActorEpoch | undefined {
+  const engine = engineStamp.parse(JSON.parse(enginePeer()));
+  const context: ObservationContext = { ...scope, run: (args, input) => engineCommand(engine, args, input) };
   const initial = census(context);
   const office = initial.find((row) => row.id === context.officeId);
   if (!office || office.name !== '/' + context.configuration.deployment || office.pidMode === 'host') refuse();
+  requireOfficeEngine(office);
   let actorEpoch: BoxedGoalActorEpoch | undefined;
   if (context.actor) {
     const actor = initial.find((row) => row.id === context.actor?.id);
@@ -392,13 +412,14 @@ export function observeBoxedGoalMounts(context: ObservationContext): BoxedGoalAc
   for (const row of before.filter((row) => row.pidMode === 'host' && row !== observer)) qualifyAnchor(row, context);
   for (const row of workers) requireOrdinaryProfile(row, office, context);
   const process = ({ id: containerId, pid }: Listed) => ({ containerId, pid });
-  const input = JSON.stringify({ version: 3, purpose, office: process(office), workers: workers.map(process) });
-  receipt.parse(
+  const input = JSON.stringify({ version, purpose, office: process(office), workers: workers.map(process) });
+  const mounted = receipt.parse(
     JSON.parse(
       context.run(['container', 'exec', '--interactive', observer.id, executable, 'observe-goal-mounts'], input)
     )
   );
-  if (!isDeepStrictEqual(census(context), before)) refuse();
+  if (!isDeepStrictEqual(mounted.engine, engine) || !isDeepStrictEqual(census(context), before) ||
+      !isDeepStrictEqual(engineStamp.parse(JSON.parse(enginePeer())), engine)) refuse();
   return actorEpoch;
 }
 
@@ -418,15 +439,19 @@ export function boxedGoalCustody(
       const uid = process.getuid?.(), gid = process.getgid?.();
       if (!officeId || uid === undefined || uid === 0 || gid === undefined || gid === 0) refuse();
       const end = Math.min(performance.now() + deadlineMs, deadline ?? Infinity);
+      const remaining = () => {
+        const timeout = Math.floor(end - performance.now());
+        if (timeout < 1) refuse();
+        return timeout;
+      };
       const epoch = observeBoxedGoalMounts({
         configuration,
         officeId,
         actor,
         user: `${uid}:${gid}`,
-        run(args, input) {
-          const remaining = Math.floor(end - performance.now());
-          if (remaining < 1) refuse();
-          return packagedCommand(args, remaining, input);
+        enginePeer: () => packagedCommand(officeLauncher, ['--observe-engine-peer'], remaining()),
+        engineCommand({ device, inode }, args, input) {
+          return packagedCommand(officeLauncher, ['--use-goal-engine', device, inode, ...args], remaining(), input);
         },
       });
       if (performance.now() > end || !current()) refuse();

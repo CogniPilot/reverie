@@ -29,6 +29,6 @@ pkgs.dockerTools.buildLayeredImage {
       // pkgs.lib.optionalAttrs memoryHighOnly { "org.reverie.resource.memory-high-only" = "v1"; }
       // pkgs.lib.optionalAttrs poolRestore { "org.reverie.resource.pool-restore" = "v1"; }
       // pkgs.lib.optionalAttrs poolCpuMax { "org.reverie.resource.pool-cpu-max" = "v1"; }
-      // pkgs.lib.optionalAttrs goalMounts { "org.reverie.resource.goal-mounts" = "v4"; };
+      // pkgs.lib.optionalAttrs goalMounts { "org.reverie.resource.goal-mounts" = "v5"; };
   };
 }

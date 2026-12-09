@@ -103,7 +103,7 @@ fn rejects_duplicate_zero_and_unknown_process_claims() {
     let office = "a".repeat(64);
     let worker = "b".repeat(64);
     let valid = format!(
-        r#"{{"version":3,"purpose":"{PROTOCOL}","office":{{"pid":11,"containerId":"{office}","startTicks":23}},"workers":[{{"pid":29,"containerId":"{worker}","startTicks":31}}]}}"#
+        r#"{{"version":{VERSION},"purpose":"{PROTOCOL}","office":{{"pid":11,"containerId":"{office}","startTicks":23}},"workers":[{{"pid":29,"containerId":"{worker}","startTicks":31}}]}}"#
     );
     assert!(Request::read(valid.as_bytes()).is_ok());
     for altered in [

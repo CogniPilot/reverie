@@ -16,7 +16,8 @@ const deployment = 'test-office';
 const anchorName = 'reverie-boxed-anchor-' + boxId.slice(0, 32);
 const observerName = 'reverie-boxed-goal-observer-' + officeId;
 const started = '2026-12-08T07:04:27.894975155Z';
-const purpose = 'reverie-boxed-goal-mounts-v3';
+const purpose = 'reverie-boxed-goal-mounts-v4';
+const engine = { device: '45', inode: '18446744073709551615' };
 
 function running(id: string, name: string, pid: number) {
   return {
@@ -53,7 +54,10 @@ function running(id: string, name: string, pid: number) {
   };
 }
 
-const office = running(officeId, deployment, 101);
+const office = {
+  ...running(officeId, deployment, 101),
+  mounts: [{ Type: 'bind', Source: '/var/run/docker.sock', Destination: '/run/reverie-engine/docker.sock', RW: false, Propagation: 'rprivate' }],
+};
 const laptop = running(laptopId, 'laptop', 102);
 const anchor = { ...running(anchorId, anchorName, 103), image: helperImageId, pidMode: 'host', added: [] };
 const observer = { ...running(observerId, observerName, 104), image: observerImageId, pidMode: 'host' };
@@ -80,7 +84,7 @@ const observerInspect = {
     Cmd: ['hold-goal-observer'],
     WorkingDir: '/',
     Env: null,
-    Labels: { 'org.reverie.purpose': 'boxed-resource-helper-v1', 'org.reverie.resource.goal-mounts': 'v4' },
+    Labels: { 'org.reverie.purpose': 'boxed-resource-helper-v1', 'org.reverie.resource.goal-mounts': 'v5' },
   },
   HostConfig: {
     ...(desired.HostConfig as Record<string, unknown>),
@@ -101,16 +105,19 @@ const runningBox = [office, laptop, anchor, observer];
 function fixture({
   before = runningBox,
   after = before,
-  native = { version: 3, purpose },
+  native = { version: 4, purpose, engine },
+  peerBefore = engine,
+  peerAfter = peerBefore,
   inspectedAnchor = anchorInspect,
   inspectedObserver = observerInspect,
-  label = 'v4',
+  label = 'v5',
   cold = false,
   startedId = observerId,
   model = undefined as OfficeModelSettings | undefined,
 } = {}) {
   let listCalls = 0;
   const requests: string[] = [];
+  const enginePeer = vi.fn().mockReturnValueOnce(JSON.stringify(peerBefore)).mockReturnValue(JSON.stringify(peerAfter));
   const projected = () => {
     if (!cold) return listCalls === 1 ? before : after;
     if (listCalls === 1) return before.filter((row) => row.id !== observerId);
@@ -184,6 +191,7 @@ function fixture({
   });
   return {
     run,
+    enginePeer,
     requests,
     check: (actor?: { id: string; expected?: BoxedGoalActorEpoch }) =>
       observeBoxedGoalMounts({
@@ -191,7 +199,11 @@ function fixture({
         actor,
         user: '1000:100',
         configuration: { boxId, deployment, helperImageId, observerImageId, workerImages: [ordinaryImageId], model },
-        run,
+        enginePeer,
+        engineCommand(stamp, args, input) {
+          expect(stamp).toEqual(peerBefore);
+          return run(args, input);
+        },
       }),
   };
 }
@@ -212,13 +224,16 @@ describe('boxed Goal storage proof', () => {
     f.check();
     expect(f.requests.map((value) => JSON.parse(value))).toEqual([
       {
-        version: 3,
+        version: 4,
         purpose,
         office: { containerId: officeId, pid: 101 },
         workers: [{ containerId: laptopId, pid: 102 }],
       },
     ]);
     expect(f.run.mock.calls.filter(([args]) => args[1] === 'ls')).toHaveLength(2);
+    expect(f.enginePeer).toHaveBeenCalledTimes(2);
+    expect(f.enginePeer.mock.invocationCallOrder[0]).toBeLessThan(f.run.mock.invocationCallOrder[0]!);
+    expect(f.enginePeer.mock.invocationCallOrder[1]).toBeGreaterThan(f.run.mock.invocationCallOrder.at(-1)!);
     expect(f.run.mock.calls.some(([args]) => args[1] === 'run')).toBe(false);
   });
 
@@ -241,9 +256,9 @@ describe('boxed Goal storage proof', () => {
     const provisionedOffice = {
       ...office,
       entrypoint: ['/bin/tini', '-g', '-s', '--', '/nix/store/' + 'a'.repeat(32) + '-reverie-container-runtime-0.1.0/bin/reverie-container-runtime', '/usr/local/bin/reverie-start'],
-      mounts: ['/cache', '/auth', '/models'].map((path) => ({
+      mounts: [...office.mounts, ...['/cache', '/auth', '/models'].map((path) => ({
         Type: 'bind', Source: `/fixture${path}`, Destination: path, RW: path === '/cache', Propagation: 'rprivate',
-      })),
+      }))],
     };
     const definition = officeModelDefinition({ ...provisionedOffice, name: deployment }, model);
     if (!('configuration' in definition)) throw Error(definition.refused);
@@ -303,7 +318,9 @@ describe('boxed Goal storage proof', () => {
         ],
       },
     },
-    { cold: true, label: 'v3' },
+    { cold: true, label: 'v4' },
+    { before: [{ ...office, mounts: [{ ...office.mounts[0]!, RW: true }] }, laptop, anchor, observer] },
+    { before: [{ ...office, mounts: [{ ...office.mounts[0]!, Source: '/elsewhere/docker.sock' }] }, laptop, anchor, observer] },
     { before: [office, { ...laptop, devices: [{ PathOnHost: '/dev/sda' }] }, anchor, observer] },
     { before: [office, { ...laptop, deviceRules: ['b *:* rwm'] }, anchor, observer] },
     { before: [office, { ...laptop, security: [...laptop.security, 'seccomp=unconfined'] }, anchor, observer] },
@@ -324,6 +341,17 @@ describe('boxed Goal storage proof', () => {
   });
 
   it('refuses an incompatible observer receipt', () => {
-    expect(() => fixture({ native: { version: 1, purpose } }).check()).toThrow();
+    expect(() => fixture({ native: { version: 1, purpose, engine } }).check()).toThrow();
+  });
+
+  it('refuses an unauthenticated Engine before Docker calls and refuses an endpoint change during the scan', () => {
+    const unavailable = fixture();
+    unavailable.enginePeer.mockReset().mockImplementation(() => { throw Error('unavailable'); });
+    expect(() => unavailable.check()).toThrow();
+    expect(unavailable.run).not.toHaveBeenCalled();
+
+    const differentSocket = { ...engine, inode: '18446744073709551614' };
+    expect(() => fixture({ peerAfter: differentSocket }).check()).toThrow();
+    expect(() => fixture({ native: { version: 4, purpose, engine: differentSocket } }).check()).toThrow();
   });
 });

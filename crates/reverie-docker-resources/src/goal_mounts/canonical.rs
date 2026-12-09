@@ -4,6 +4,7 @@ use crate::error::{Error, Result, need};
 use nix::{
     fcntl::{OFlag, openat},
     sys::stat::{self, Mode},
+    sys::statvfs::{FsFlags, fstatvfs},
     unistd::geteuid,
 };
 use reverie_contracts::{
@@ -118,7 +119,12 @@ impl Canonical {
         })
     }
 
-    pub(super) fn current(&self, process: &File, row: &MountRow, engine: &MountRow) -> Result<()> {
+    pub(super) fn current(
+        &self,
+        process: &File,
+        row: &MountRow,
+        engine: &MountRow,
+    ) -> Result<(u64, u64)> {
         let fresh = Self::capture(process, row, engine)?;
         need(
             identity(&self.directory)? == identity(&fresh.directory)?
@@ -127,7 +133,9 @@ impl Canonical {
                     == fresh.lock.as_ref().map(identity).transpose()?,
             PRIVATE,
         )?;
-        need(identity(&self.engine)? == identity(&fresh.engine)?, PRIVATE)
+        need(identity(&self.engine)? == identity(&fresh.engine)?, PRIVATE)?;
+        let stamp = self.engine.metadata()?;
+        Ok((stamp.dev(), stamp.ino()))
     }
 }
 
@@ -144,11 +152,13 @@ fn capture_engine(process: &File, row: &MountRow) -> Result<File> {
     }
     let socket = open(&directory, socket, OFlag::O_PATH | OFlag::O_NOFOLLOW)?;
     let metadata = socket.metadata()?;
+    let mount_flags = fstatvfs(&socket).map_err(std::io::Error::from)?.flags();
     need(
         metadata.file_type().is_socket()
             && metadata.uid() == 0
             && metadata.nlink() == 1
-            && metadata.mode() & 0o007 == 0,
+            && matches!(metadata.mode() & 0o7777, 0o600 | 0o660)
+            && mount_flags.contains(FsFlags::ST_RDONLY),
         PRIVATE,
     )?;
     require_mount(&socket, row)?;
