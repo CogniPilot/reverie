@@ -386,6 +386,15 @@ impl Operation {
         }
         Ok(())
     }
+    pub(super) fn require_forward_open(&self) -> Result<()> {
+        for phase in ["prestop-rollback", "rollback-attempt", "restored"] {
+            require(
+                !self.record_present(phase)?,
+                "DEPLOYMENT_SWAP_ALREADY_ATTEMPTED",
+            )?;
+        }
+        Ok(())
+    }
     pub(super) fn may_prune_snapshot(&self) -> Result<bool> {
         if !self.record_present("bounded-delta-work")? {
             return Ok(true);
@@ -415,6 +424,7 @@ impl Operation {
             ("start-attempt", "START_UNCONFIRMED"),
             ("ready", "HYBRID_READY"),
             ("rollback-attempt", "ROLLBACK_UNCONFIRMED"),
+            ("prestop-rollback", "PRESTOP_ROLLBACK_UNCONFIRMED"),
             ("restored", "RESTORED"),
             ("successor-attempt", "CLAIM_HANDOVER_UNCONFIRMED"),
             ("superseded", "SUPERSEDED"),

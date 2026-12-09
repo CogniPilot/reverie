@@ -135,10 +135,60 @@ fn a_lost_create_is_observed_and_cleaned_without_another_create_or_start() {
             assert_eq!(status.stage, "RESTORED");
             assert!(f.operation.boot_check_closed().unwrap());
             assert!(!f.operation.boot_rehearsed().unwrap());
+            let operation = &f.operation.plan.operation;
+            for result in [
+                f.service.apply(operation),
+                f.service.apply_without_backup_before(
+                    operation,
+                    Instant::now() + Duration::from_secs(5),
+                ),
+                f.service.activate_retained(operation),
+            ] {
+                assert_eq!(
+                    result.map(|_| ()).unwrap_err().code(),
+                    "DEPLOYMENT_SWAP_ALREADY_ATTEMPTED"
+                );
+            }
             assert_eq!(f.port.posts(), [create]);
             assert!(f.port.calls().contains(&REMOVE.to_owned()));
             assert!(!f.operation.exists("stop-attempt"));
             f.close_adoption();
+        },
+    );
+}
+
+#[test]
+fn interrupted_prestop_rollback_rechecks_the_untouched_candidate() {
+    with_engine(
+        "interrupted_prestop_rollback_rechecks_the_untouched_candidate",
+        || {
+            let f = Fixture::boot_rehearsal();
+            let operation = &f.operation;
+            operation.record("boot-created", &json!({"id":ID})).unwrap();
+            operation.record("boot-closed", &json!({"id":ID})).unwrap();
+            let candidate = operation.candidate().unwrap();
+            let original = f.service.engine.container(&candidate).unwrap();
+            let mut started = original.clone();
+            started["State"]["Status"] = "exited".into();
+            operation
+                .record(
+                    "prestop-rollback",
+                    &json!({"source":f.source["Id"],"candidate":candidate}),
+                )
+                .unwrap();
+            operation.attempt("rollback-attempt").unwrap();
+            f.port.set(format!("/containers/{candidate}/json"), started);
+            assert_eq!(
+                f.service
+                    .rollback(&operation.plan.operation)
+                    .map(|_| ())
+                    .unwrap_err()
+                    .code(),
+                "DEPLOYMENT_CANDIDATE_NOT_SLEEPING"
+            );
+            assert!(!operation.exists("restored"));
+            assert!(f.port.posts().is_empty());
+            f.close();
         },
     );
 }

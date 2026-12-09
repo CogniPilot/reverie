@@ -57,6 +57,9 @@ impl DeploymentService {
     ) -> Result<DeploymentStatus> {
         self.claimed(operation)?;
         let source_front = model::uses_front(&operation.plan.source["Config"])?;
+        if operation.record_present("prestop-rollback")? {
+            return self.close_before_stop(operation, pins, source_front);
+        }
         if operation.record_present("rollback-attempt")? {
             return self.confirm_restored(operation, pins);
         }
@@ -138,11 +141,17 @@ impl DeploymentService {
         pins: &crate::pins::Pins,
         source_front: bool,
     ) -> Result<DeploymentStatus> {
+        require(
+            operation.boot_check_closed()?,
+            "DEPLOYMENT_RECEIPT_UNCONFIRMED",
+        )?;
         for later in [
+            "stop-attempt",
             "old-rename-attempt",
             "new-rename-attempt",
             "start-attempt",
             "ready",
+            "restored",
         ] {
             require(
                 !operation.record_present(later)?,
@@ -151,22 +160,34 @@ impl DeploymentService {
         }
         let source = self.source_current(operation, true)?;
         let candidate = operation.candidate()?;
-        let prepared = self.engine.container(&candidate)?;
-        operation.plan.candidate_matches(&prepared, &self.engine)?;
-        require(
-            prepared["State"]["Status"] == "created"
-                && prepared["State"]["Running"] == false
-                && prepared["Name"] == format!("/{}", temporary_name(operation, "candidate")),
-            "DEPLOYMENT_CANDIDATE_NOT_SLEEPING",
-        )?;
+        self.untouched_candidate(operation, &candidate)?;
         self.await_ready(model::string(&source, "Id")?, source_front)?;
         self.verify_effect_pins(operation, pins)?;
-        operation.attempt("rollback-attempt")?;
+        let selection = json!({"source":source["Id"],"candidate":candidate});
+        if !operation.boot_effect_recorded("prestop-rollback", &selection)? {
+            operation.record("prestop-rollback", &selection)?;
+        }
+        self.untouched_candidate(operation, &candidate)?;
+        if !operation.record_present("rollback-attempt")? {
+            operation.attempt("rollback-attempt")?;
+        }
         self.publish_restored(
             operation,
             &candidate,
             &self.source_current(operation, true)?,
             pins,
+        )
+    }
+
+    fn untouched_candidate(&self, operation: &Operation, candidate: &str) -> Result<()> {
+        let prepared = self.engine.container(candidate)?;
+        operation.plan.candidate_matches(&prepared, &self.engine)?;
+        require(
+            prepared["Id"] == candidate
+                && prepared["State"]["Status"] == "created"
+                && prepared["State"]["Running"] == false
+                && prepared["Name"] == format!("/{}", temporary_name(operation, "candidate")),
+            "DEPLOYMENT_CANDIDATE_NOT_SLEEPING",
         )
     }
 

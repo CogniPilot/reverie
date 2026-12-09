@@ -106,6 +106,7 @@ impl DeploymentService {
         let operation = self.effect_operation(id)?;
         operation.require_settled_forward()?;
         operation.require_boot_closed()?;
+        operation.require_forward_open()?;
         self.claimed(&operation)?;
         operation.prepared()?;
         self.source_current(&operation, stop_running_source)?;
@@ -192,6 +193,7 @@ impl DeploymentService {
         deadline.check()?;
         let operation = self.effect_operation(id)?;
         operation.require_boot_closed()?;
+        operation.require_forward_open()?;
         let pins = self.pins(&operation)?;
         let result = (|| {
             self.claimed(&operation)?;
@@ -301,6 +303,7 @@ impl DeploymentService {
         deadline.check()?;
         let operation = self.effect_operation(id)?;
         operation.require_settled_forward()?;
+        operation.require_forward_open()?;
         if !matches!(rehearsal_path, Some((_, BackupFormat::Live(Some(_))))) {
             operation.require_boot_closed()?;
         }

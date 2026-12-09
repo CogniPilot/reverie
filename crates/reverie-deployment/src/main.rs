@@ -284,6 +284,9 @@ fn status_recovery(stage: &str) -> Option<&'static str> {
         "ROLLBACK_UNCONFIRMED" => Some(
             "A return to the original console was attempted and is not proven. The rollback command repeats no effect: it records the restore once the original console is observed running and ready.",
         ),
+        "PRESTOP_ROLLBACK_UNCONFIRMED" => Some(
+            "The rollback command can repeat the checks on the original office and its prepared candidate before closing the operation. This observation does not restart either office.",
+        ),
         _ => None,
     }
 }
