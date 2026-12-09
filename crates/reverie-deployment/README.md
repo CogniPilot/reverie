@@ -200,6 +200,12 @@ before cleanup. A create or removal with an unconfirmed outcome is never
 reissued. The operation can continue from an existing readiness receipt once
 Docker confirms the exact rehearsal container is absent.
 
+If the rehearsal is unsettled, status reports `BOOT_REHEARSAL_UNSETTLED` and
+the claim stays with that operation. Rollback can reconcile its isolated
+container even if backup preflight is unavailable. Once the rehearsal is
+closed, rollback can verify the original office is still serving and close
+the operation without stopping or starting either office.
+
 The stopped delta runs on a separate worker that holds backup handles only.
 If the forward deadline expires while it is blocked, recovery can proceed
 while the updater retains the unfinished backup and rehearsal files. Pruning

@@ -15,13 +15,12 @@ fn definition() -> Value {
         "Env":["REVERIE_DATA=/private","REVERIE_PASSWORD=owner-fixture"],
         "HostConfig":{"Binds":["/private:/instances/default"],"NetworkMode":"host",
         "PortBindings":{"3000/tcp":[{"HostPort":"3000"}]}}}),
-        &json!({}),
     )
     .unwrap()
 }
 
 fn observed(body: &Value) -> Value {
-    let mut result = json!({"Id":ID,"Name":format!("/{NAME}"),"Image":IMAGE,"Config":body,
+    let mut result = json!({"Id":ID,"Name":format!("/{NAME}"),"Image":body["Image"],"Config":body,
         "HostConfig":body["HostConfig"],"Mounts":[],"State":{"Running":true,"Status":"running",
         "Paused":false,"Restarting":false,"Pid":400,"StartedAt":"boot epoch","Health":{"Status":"starting"}}});
     result["HostConfig"]["Privileged"] = false.into();
@@ -87,25 +86,59 @@ fn a_lost_create_is_observed_and_cleaned_without_another_create_or_start() {
     with_engine(
         "a_lost_create_is_observed_and_cleaned_without_another_create_or_start",
         || {
-            let f = Fixture::new();
-            let definition = definition();
-            let create = format!("POST /containers/create?name={NAME}");
+            let f = Fixture::boot_rehearsal();
+            let (name, definition) = boot_definition(&f.operation).unwrap();
+            let boot = || f.service.boot_check_named(&f.operation, &name, &definition);
+            let create = format!("POST /containers/create?name={name}");
             f.port.lose(&create);
-            assert!(run(&f, &definition).unwrap_err().outcome_unknown());
+            assert!(boot().unwrap_err().outcome_unknown());
 
-            f.port.absent(NAME);
-            assert_eq!(run(&f, &definition).unwrap_err().code(), UNSETTLED);
+            f.port.absent(&name);
+            assert_eq!(boot().unwrap_err().code(), UNSETTLED);
+            assert_eq!(
+                f.service.status(&f.operation.plan.operation).unwrap().stage,
+                "BOOT_REHEARSAL_UNSETTLED"
+            );
+            assert_eq!(
+                f.service
+                    .apply(&f.operation.plan.operation)
+                    .map(|_| ())
+                    .unwrap_err()
+                    .code(),
+                UNSETTLED
+            );
+            assert_eq!(
+                f.service
+                    .activate_retained(&f.operation.plan.operation)
+                    .map(|_| ())
+                    .unwrap_err()
+                    .code(),
+                UNSETTLED
+            );
+            assert_eq!(
+                f.service
+                    .rollback(&f.operation.plan.operation)
+                    .map(|_| ())
+                    .unwrap_err()
+                    .code(),
+                UNSETTLED
+            );
 
-            let current = observed(&definition);
+            let mut current = observed(&definition);
+            current["Name"] = json!(format!("/{name}"));
             f.port
-                .set(format!("/containers/{NAME}/json"), current.clone());
+                .set(format!("/containers/{name}/json"), current.clone());
             f.port.replies(ID, vec![(200, current), removed()]);
             f.port.set(REMOVE.to_owned(), Value::Null);
-            assert_eq!(run(&f, &definition).unwrap_err().code(), INTERRUPTED);
+            f.ready_source();
+            let status = f.service.rollback(&f.operation.plan.operation).unwrap();
+            assert_eq!(status.stage, "RESTORED");
+            assert!(f.operation.boot_check_closed().unwrap());
+            assert!(!f.operation.boot_rehearsed().unwrap());
             assert_eq!(f.port.posts(), [create]);
             assert!(f.port.calls().contains(&REMOVE.to_owned()));
             assert!(!f.operation.exists("stop-attempt"));
-            f.close();
+            f.close_adoption();
         },
     );
 }

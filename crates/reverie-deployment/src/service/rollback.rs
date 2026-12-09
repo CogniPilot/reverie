@@ -14,6 +14,7 @@ impl DeploymentService {
     pub fn rollback(&self, id: &str) -> Result<DeploymentStatus> {
         let operation = self.effect_operation(id)?;
         operation.require_settled_forward()?;
+        self.settle_boot_for_rollback(&operation)?;
         self.recovery_rollback(&operation)
     }
     /// After the one rollback attempt, no effect is ever repeated. A later
@@ -58,6 +59,9 @@ impl DeploymentService {
         let source_front = model::uses_front(&operation.plan.source["Config"])?;
         if operation.record_present("rollback-attempt")? {
             return self.confirm_restored(operation, pins);
+        }
+        if operation.boot_check_closed()? && !operation.record_present("stop-attempt")? {
+            return self.close_before_stop(operation, pins, source_front);
         }
         let source_id = model::string(&operation.plan.source, "Id")?;
         let source = self.engine.container(source_id)?;
@@ -128,6 +132,44 @@ impl DeploymentService {
         let restored = self.engine.container(source_id)?;
         self.publish_restored(operation, &candidate, &restored, pins)
     }
+    fn close_before_stop(
+        &self,
+        operation: &Operation,
+        pins: &crate::pins::Pins,
+        source_front: bool,
+    ) -> Result<DeploymentStatus> {
+        for later in [
+            "old-rename-attempt",
+            "new-rename-attempt",
+            "start-attempt",
+            "ready",
+        ] {
+            require(
+                !operation.record_present(later)?,
+                "DEPLOYMENT_SWAP_ALREADY_ATTEMPTED",
+            )?;
+        }
+        let source = self.source_current(operation, true)?;
+        let candidate = operation.candidate()?;
+        let prepared = self.engine.container(&candidate)?;
+        operation.plan.candidate_matches(&prepared, &self.engine)?;
+        require(
+            prepared["State"]["Status"] == "created"
+                && prepared["State"]["Running"] == false
+                && prepared["Name"] == format!("/{}", temporary_name(operation, "candidate")),
+            "DEPLOYMENT_CANDIDATE_NOT_SLEEPING",
+        )?;
+        self.await_ready(model::string(&source, "Id")?, source_front)?;
+        self.verify_effect_pins(operation, pins)?;
+        operation.attempt("rollback-attempt")?;
+        self.publish_restored(
+            operation,
+            &candidate,
+            &self.source_current(operation, true)?,
+            pins,
+        )
+    }
+
     fn publish_restored(
         &self,
         operation: &Operation,

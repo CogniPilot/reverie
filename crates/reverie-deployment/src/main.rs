@@ -291,9 +291,15 @@ fn status_report(
     root: &std::path::Path,
     status: reverie_deployment::DeploymentStatus,
 ) -> Result<serde_json::Value, reverie_deployment::DeploymentError> {
-    if status.stage == "FORWARD_EFFECT_UNSETTLED" {
-        return Ok(serde_json::json!({"success":true,"data":status,
-            "recovery":recovery_message("DEPLOYMENT_FORWARD_EFFECT_UNSETTLED")}));
+    let manual_observation = match status.stage.as_str() {
+        "FORWARD_EFFECT_UNSETTLED" => Some("DEPLOYMENT_FORWARD_EFFECT_UNSETTLED"),
+        "BOOT_REHEARSAL_UNSETTLED" => Some("DEPLOYMENT_BOOT_CHECK_EFFECT_UNSETTLED"),
+        _ => None,
+    };
+    if let Some(code) = manual_observation {
+        return Ok(
+            serde_json::json!({"success":true,"data":status,"recovery":recovery_message(code)}),
+        );
     }
     let recovery = status_recovery(&status.stage);
     let command = recovery.map(|_| rollback_arguments(root, &status.operation));
@@ -306,6 +312,12 @@ fn status_report(
 }
 fn recovery_message(code: &str) -> &'static str {
     match code {
+        "DEPLOYMENT_BOOT_CHECK_EFFECT_UNSETTLED" => {
+            "A boot rehearsal effect has not settled. Run rollback or repeat the bounded apply for this operation to observe and reconcile the existing rehearsal. Neither command creates another rehearsal."
+        }
+        "DEPLOYMENT_BOOT_CHECK_INTERRUPTED" => {
+            "The rehearsal container is gone and the original office stayed running. Use rollback to close this operation before starting a new preview."
+        }
         "DEPLOYMENT_FORWARD_EFFECT_UNSETTLED" => {
             "A Docker request may still take effect. Inspect the deployment status and Docker before issuing another mutation."
         }

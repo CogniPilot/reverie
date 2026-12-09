@@ -105,6 +105,7 @@ impl DeploymentService {
     ) -> Result<DeploymentStatus> {
         let operation = self.effect_operation(id)?;
         operation.require_settled_forward()?;
+        operation.require_boot_closed()?;
         self.claimed(&operation)?;
         operation.prepared()?;
         self.source_current(&operation, stop_running_source)?;
@@ -190,6 +191,7 @@ impl DeploymentService {
         let deadline = OperationDeadline::Initial(end);
         deadline.check()?;
         let operation = self.effect_operation(id)?;
+        operation.require_boot_closed()?;
         let pins = self.pins(&operation)?;
         let result = (|| {
             self.claimed(&operation)?;
@@ -299,6 +301,9 @@ impl DeploymentService {
         deadline.check()?;
         let operation = self.effect_operation(id)?;
         operation.require_settled_forward()?;
+        if !matches!(rehearsal_path, Some((_, BackupFormat::Live(Some(_))))) {
+            operation.require_boot_closed()?;
+        }
         let rehearsal = rehearsal_path
             .map(|(path, format)| {
                 require(

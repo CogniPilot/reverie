@@ -323,6 +323,27 @@ impl Operation {
         let created = self.read_record("boot-created")?;
         Ok(Some(model::cid(model::string(&created, "id")?)?.to_owned()))
     }
+    pub(super) fn boot_check_closed(&self) -> Result<bool> {
+        if !self.record_present("boot-closed")? {
+            return Ok(false);
+        }
+        let id = self
+            .boot_check_id()?
+            .ok_or_else(|| DeploymentError::new("DEPLOYMENT_RECEIPT_UNCONFIRMED"))?;
+        self.boot_effect_recorded("boot-closed", &json!({"id":id}))
+    }
+    pub(super) fn boot_check_unsettled(&self) -> Result<bool> {
+        Ok(self.record_present("boot-create-attempt")? && !self.boot_check_closed()?)
+    }
+    pub(super) fn require_boot_closed(&self) -> Result<()> {
+        if self.boot_check_unsettled()? {
+            return Err(
+                DeploymentError::new("DEPLOYMENT_BOOT_CHECK_EFFECT_UNSETTLED")
+                    .with_detail(json!({"operation":self.plan.operation})),
+            );
+        }
+        Ok(())
+    }
     /// A fresh process cannot infer that an unacknowledged Engine request has
     /// settled from container state. A request may still take effect later.
     pub(super) fn unsettled_forward_effect(&self) -> Result<Option<&'static str>> {
@@ -410,6 +431,9 @@ impl Operation {
         ) && self.unsettled_forward_effect()?.is_some()
         {
             stage = "FORWARD_EFFECT_UNSETTLED";
+        }
+        if self.boot_check_unsettled()? {
+            stage = "BOOT_REHEARSAL_UNSETTLED";
         }
         Ok(DeploymentStatus {
             operation: self.plan.operation.clone(),

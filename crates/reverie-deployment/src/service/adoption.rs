@@ -103,6 +103,7 @@ impl DeploymentService {
         self.installation.current()?;
         selection.validate(source)?;
         let previous = self.operation(&selection.preview.previous_operation)?;
+        previous.require_boot_closed()?;
         selection.assert_previous(&previous, pending)?;
         self.engine
             .require_absent_container(&selection.preview.absent_source_selection)?;

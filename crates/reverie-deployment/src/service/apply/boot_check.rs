@@ -19,12 +19,30 @@ impl DeploymentService {
         let candidate = &operation.plan.body;
         let image = self.engine.image(model::string(candidate, "Image")?)?;
         if image["Config"]["Labels"][OFFERED] != "1" || operation.boot_rehearsed()? {
+            return operation.require_boot_closed();
+        }
+        require(empty(&image["Config"]["Volumes"]), BOUNDARY)?;
+        let (name, definition) = boot_definition(operation)?;
+        self.boot_check_named(operation, &name, &definition)
+    }
+
+    /// Rollback can settle the isolated rehearsal even when live data or backup
+    /// preflight is currently unavailable. It never starts a shadow container.
+    pub(in crate::service) fn settle_boot_for_rollback(&self, operation: &Operation) -> Result<()> {
+        if !operation.boot_check_unsettled()? {
             return Ok(());
         }
-        let name = format!("reverie-boot-check-{}", operation.plan.operation);
-        let mut definition = body(candidate, &image)?;
-        definition["Labels"]["org.reverie.deployment.operation"] = json!(operation.plan.operation);
-        self.boot_check_named(operation, &name, &definition)
+        self.claimed(operation)?;
+        let (name, definition) = boot_definition(operation)?;
+        require(
+            operation
+                .boot_effect_recorded("boot-create-attempt", &boot_attempt(&name, &definition)?)?,
+            UNSETTLED,
+        )?;
+        match self.reconcile_boot_check(operation, &name, &definition) {
+            Err(error) if error.code() == INTERRUPTED => operation.require_boot_closed(),
+            result => result,
+        }
     }
 
     fn boot_check_named(
@@ -33,7 +51,7 @@ impl DeploymentService {
         name: &str,
         definition: &Value,
     ) -> Result<()> {
-        let attempt = json!({"name":name,"definitionSHA256":crate::installation::digest(&serde_json::to_vec(definition)?)});
+        let attempt = boot_attempt(name, definition)?;
         if operation.boot_effect_recorded("boot-create-attempt", &attempt)? {
             return self.reconcile_boot_check(operation, name, definition);
         }
@@ -94,9 +112,13 @@ impl DeploymentService {
         name: &str,
         definition: &Value,
     ) -> Result<()> {
+        if operation.boot_check_closed()? {
+            return Ok(());
+        }
         self.engine.within_cutover(Instant::now() + CLEANUP, || {
             let Some(current) = self.engine.container_or_absent(id)? else {
-                return Ok(());
+                require(operation.boot_check_id()?.as_deref() == Some(id), UNSETTLED)?;
+                return operation.record("boot-closed", &json!({"id":id}));
             };
             custody(&current, definition, id, name)?;
             match operation.boot_check_id()? {
@@ -110,7 +132,8 @@ impl DeploymentService {
             )?;
             operation.record("boot-remove-attempt", &attempt)?;
             self.engine.remove(id)?;
-            self.engine.require_absent_container(id)
+            self.engine.require_absent_container(id)?;
+            operation.record("boot-closed", &attempt)
         })
     }
 
@@ -140,6 +163,18 @@ impl DeploymentService {
         }
         Err(DeploymentError::new(UNREADY))
     }
+}
+
+fn boot_definition(operation: &Operation) -> Result<(String, Value)> {
+    let name = format!("reverie-boot-check-{}", operation.plan.operation);
+    let mut definition = body(&operation.plan.body)?;
+    definition["Labels"]["org.reverie.deployment.operation"] = json!(operation.plan.operation);
+    Ok((name, definition))
+}
+
+fn boot_attempt(name: &str, definition: &Value) -> Result<Value> {
+    let digest = crate::installation::digest(&serde_json::to_vec(definition)?);
+    Ok(json!({"name":name,"definitionSHA256":digest}))
 }
 
 fn independent_id(operation: &Operation, id: &str) -> Result<()> {
@@ -172,7 +207,7 @@ fn empty(value: &Value) -> bool {
         || value.as_object().is_some_and(serde_json::Map::is_empty)
 }
 
-fn body(candidate: &Value, image: &Value) -> Result<Value> {
+fn body(candidate: &Value) -> Result<Value> {
     let user = model::string(candidate, "User")?;
     let (uid, gid) = user
         .split_once(':')
@@ -184,7 +219,6 @@ fn body(candidate: &Value, image: &Value) -> Result<Value> {
         }),
         BOUNDARY,
     )?;
-    require(empty(&image["Config"]["Volumes"]), BOUNDARY)?;
     let tmpfs = [
         ("/instances/default", "256m"),
         ("/home/agent", "64m"),

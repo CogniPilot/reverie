@@ -111,6 +111,7 @@ impl DeploymentService {
             "DEPLOYMENT_CLAIM_HANDOVER_ALREADY_ATTEMPTED",
         )?;
         let previous = self.operation(&active.selected()?)?;
+        previous.require_boot_closed()?;
         let terminal = if let Some(selection) = &operation.plan.claim_adoption {
             require(
                 active.selected()? == selection.preview.previous_operation,
