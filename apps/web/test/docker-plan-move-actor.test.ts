@@ -2133,6 +2133,60 @@ describe('prepaid installed original across website pair changes', () => {
       expect(f.nativeCreate).not.toHaveBeenCalled();
     }
   );
+  it('stops the empty candidate of a move that is being abandoned, with no requester and only while current', async () => {
+    const f = await fixture(true, false, true);
+    await issuedCheckpoint(f, undefined, 'published', true);
+    const work = f.journal.read().work!,
+      candidate = work.destination!.containerId;
+    const record = { ...f.record, dockerReplacement: f.journal.read() };
+    const original = f.run.getMockImplementation()!;
+    const state = { Running: true, Paused: false, Restarting: false };
+    const issued: string[] = [];
+    f.run.mockImplementation(async (args: readonly string[], input?: string) => {
+      if (args[0] === 'container' && args[1] === 'ls' && args.includes('id=' + candidate)) return candidate + '\n';
+      if (args[0] === 'container' && args[1] === 'inspect' && args[2] === candidate)
+        return JSON.stringify([
+          {
+            Id: candidate,
+            State: state,
+            Config: {
+              Labels: {
+                'reverie.boxed.employee': f.record.employeeId,
+                'reverie.boxed.instance': f.configuration.deployment,
+                'reverie.boxed.box': '7'.repeat(64),
+              },
+            },
+          },
+        ]);
+      if (args[0] === 'container' && args[1] === 'stop') {
+        issued.push(args.join(' '));
+        state.Running = false;
+        return '';
+      }
+      return original(args, input);
+    });
+    const read = vi.spyOn(f.engine, 'observeDestination').mockResolvedValue({
+      state: 'running',
+      provider: { kind: 'absent' },
+    } as never);
+    // The actor the abandonment uses holds no requester: it reads one labelled container and stops it.
+    const actor = f.actorWithConfiguration(f.configuration);
+    let allowed = false;
+    await expect(
+      actor.releaseAbandonedCandidate!(record, () => {
+        if (!allowed) throw Error('The office supervisor may no longer abandon this move');
+      })
+    ).rejects.toThrow('may no longer abandon');
+    expect(issued).toEqual([]);
+    allowed = true;
+    await expect(actor.releaseAbandonedCandidate!(record, () => {})).resolves.toBe('stopped');
+    expect(issued).toEqual(['container stop --time 20 ' + candidate]);
+    expect(read).toHaveBeenCalledWith(work);
+    await expect(actor.releaseAbandonedCandidate!(record, () => {})).resolves.toBe('already-stopped');
+    await expect(actor.releaseAbandonedCandidate!(f.record, () => {})).resolves.toBe('none');
+    expect(issued).toHaveLength(1);
+    expect(f.nativeCreate).not.toHaveBeenCalled();
+  });
   it('validates current local/default pair and reads the immutable old target without changing any cursor', async () => {
     const f = await fixture(true, false, true);
     await issuedCheckpoint(f, undefined, 'published', true);

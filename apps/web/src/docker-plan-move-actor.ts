@@ -1,4 +1,5 @@
 import { captureDockerPlanSourceRetirement } from './docker-plan-source-retirement.js';
+import { releaseAbandonedPlanCandidate, type DockerPlanCandidateRelease } from './docker-plan-candidate-release.js';
 import { captureDockerPlanDisjointGeneration } from './docker-plan-disjoint-generation.js';
 import { dockerPlanAccountStatusArguments, DockerPlanAccountStatus } from './docker-plan-account-status.js';
 /** The one PlanMoves native actor. Request DATA cannot construct its captured
@@ -1702,6 +1703,34 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
       }
     }
     return new NativeContinuation(this, journal.read(), () => journal.current(), false);
+  }
+  /**
+   * Before a held move is abandoned: the candidate laptop it created is stopped when nothing runs in it
+   * (docker-plan-candidate-release.ts), so that closing the move never leaves a container in the shared pool that
+   * no record names. It needs no requester and launches, installs and reads nothing of a plan: one labelled
+   * container of this move's own journal is read and, when it is empty, stopped. Never the employee's recorded
+   * laptop, never one in which an agent runs, never by force.
+   */
+  async releaseAbandonedCandidate(
+    record: Readonly<PlanMoveRecord>,
+    current: () => void
+  ): Promise<DockerPlanCandidateRelease> {
+    const admitted = () => {
+      current();
+      this.#d.current();
+    };
+    admitted();
+    return releaseAbandonedPlanCandidate(
+      {
+        command: this.#command,
+        engine: this.#d.engine,
+        deployment: this.#d.configuration.deployment,
+        boxId: this.#d.boxId,
+        recorded: (employeeId) => this.#d.store.record(employeeId)?.destination?.containerId,
+      },
+      record,
+      admitted
+    );
   }
   /** Core calls only after its checked completed ACK. Failure affects local
    * cleanup status only; no business cursor/provider input is replayed. */

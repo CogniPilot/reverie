@@ -241,6 +241,16 @@ export type PlanMoveBlocker =
   | { id: string; action: 'inspect-existing' }
   | { action: 'inspect-journal'; scope: 'other-owner' | 'unrecorded' };
 
+/**
+ * The refusal of an abandonment whose candidate laptop the container engine could not show or stop just now. Nothing
+ * was tried on the journal. The office supervisor reads "still waiting" as a step that was not taken
+ * (employee-supervisor-office.ts, `MOVE_BUSY`): it asks again at its next look, and the attempt is not counted
+ * against the move.
+ */
+export const PLAN_MOVE_CANDIDATE_UNCONFIRMED =
+  'The laptop this move started could not be read or stopped just now, so nothing was closed. The move is still ' +
+  'waiting for that and stays held; abandoning it is tried again.';
+
 export class PlanMoveError extends Error {
   constructor(
     message: string,
@@ -1095,9 +1105,16 @@ export class PlanMoves {
   /** The signed-in owner gives up one move that is held for recovery. It is
    * closed as terminally failed, the employee's move lock is released and the
    * containers the move's own journal named are recorded for the owner's laptop
-   * rebuild. Journal DATA only: nothing is started, stopped or removed, and no
-   * other employee's record is read or written. A move that is still working
-   * (or only waiting for idle, which `cancel` covers) is refused.
+   * rebuild. Nothing is started or removed, and no other employee's record is
+   * read or written. One container may be stopped first: the candidate laptop
+   * this move created, and only when a read made now shows that nothing runs in
+   * it (`releaseAbandonedCandidate`). A held move accounts for its candidate in
+   * the shared resource pool and a closed one does not, so a candidate left
+   * running would make the pool refuse every laptop of the office. A candidate
+   * in which an agent runs, or which cannot be read, is left as it is; a stop
+   * the Engine does not confirm leaves the move held, to be abandoned again.
+   * A move that is still working (or only waiting for idle, which `cancel`
+   * covers) is refused.
    *
    * The office supervisor calls the same method on the owner's standing rule
    * (company setting `supervisorAutoRepair`), with its own guard as
@@ -1159,10 +1176,12 @@ export class PlanMoves {
         )
           throw new PlanMoveError('The original move journal changed; refresh and retry', 409);
         // An earlier attempt whose acknowledgement was lost is settled by the durable record.
-        saved =
-          disk.phase === 'failed' && disk.dockerAbandonment?.reason === 'owner-abandoned'
-            ? disk
-            : await store.abandonOwner(id, disk.dockerReplacement, Date.now(), current, note);
+        const closed = disk.phase === 'failed' && disk.dockerAbandonment?.reason === 'owner-abandoned';
+        // First, while the held move still accounts for it in the shared pool: the laptop this move created is
+        // stopped when nothing runs in it. Closed with that laptop running, the move would leave a container in
+        // the pool that no record names, and the pool then refuses every laptop of the office.
+        if (!closed) await this.releaseAbandonedCandidate(disk, current);
+        saved = closed ? disk : await store.abandonOwner(id, disk.dockerReplacement, Date.now(), current, note);
       } catch (error) {
         if (error instanceof PlanMoveError) throw error;
         throw new PlanMoveError(
@@ -1183,6 +1202,18 @@ export class PlanMoves {
     } finally {
       this.intents.delete(id);
     }
+  }
+  /** See `abandonHeldDockerMove`. An office whose laptop actor cannot do this closes the move as before. */
+  private async releaseAbandonedCandidate(disk: Readonly<PlanMoveRecord>, current: () => void): Promise<void> {
+    const actor = this.port.dockerReplacement;
+    if (!actor?.releaseAbandonedCandidate) return;
+    try {
+      await actor.releaseAbandonedCandidate(disk, current);
+    } catch (error) {
+      if (error instanceof PlanMoveError) throw error;
+      throw new PlanMoveError(PLAN_MOVE_CANDIDATE_UNCONFIRMED, 409);
+    }
+    current();
   }
   /** Containers recorded by the owner-abandoned moves of one employee. DATA
    * only: the rebuild still proves each one by its Engine labels. */
