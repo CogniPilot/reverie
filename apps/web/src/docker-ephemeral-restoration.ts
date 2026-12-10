@@ -39,7 +39,9 @@ export class DockerEphemeralRestoration {
     private readonly command: DockerEngineCommand,
     private readonly journal: EphemeralJournal,
     private readonly boxId: string,
-    private readonly nativeImageId: string,
+    /** The image laptops are made from today: fixed, or read at each use where the office may change it
+     * (docker-laptop-image-selection.ts). */
+    nativeImage: string | (() => string),
     private readonly source: (row: DockerEmployeeContinuationRecord) => Promise<DockerEmployeeInspect>,
     private readonly target: (row: DockerEmployeeContinuationRecord) => Promise<DockerEmployeeInspect | null>,
     private readonly forbidden: (
@@ -48,7 +50,12 @@ export class DockerEphemeralRestoration {
     private readonly readSource: (row: DockerEmployeeContinuationRecord) => Promise<DockerEmployeeInspect> = source,
     private readonly reattachTarget: (row: DockerEmployeeContinuationRecord, current: () => void) => Promise<DockerEmployeeInspect | null> = target
   ) {
-    if (!/^sha256:[a-f0-9]{64}$/.test(nativeImageId)) throw Error('Protected native image required');
+    this.#nativeImage = typeof nativeImage === 'function' ? nativeImage : () => nativeImage;
+    if (!/^sha256:[a-f0-9]{64}$/.test(this.nativeImageId)) throw Error('Protected native image required');
+  }
+  readonly #nativeImage: () => string;
+  private get nativeImageId(): string {
+    return this.#nativeImage();
   }
   #configuration(row: DockerEmployeeContinuationRecord, attempt: EphemeralAttempt): Record<string, unknown> {
     if (attempt.imageId !== this.nativeImageId || row.workerImage.imageId !== this.nativeImageId)

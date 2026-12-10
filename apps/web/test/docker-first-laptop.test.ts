@@ -223,6 +223,23 @@ describe('a newly hired employee is given a first laptop by the office', () => {
     expect(f.journal.entry(hireSid)!.plan).toBeUndefined();
   });
 
+  it('makes nothing for a hire while no laptop image can host an agent, and makes the laptop once one can', async () => {
+    let usable = false;
+    const f = await fixture({
+      usableImage: async () => {
+        if (!usable) throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_WORKER_TOOLS_MISSING');
+      },
+    });
+    await f.laptop.request(hireSid, undefined);
+    expect(await refusal(f.laptop.ensure(hireId, f.authority))).toBe('DOCKER_CONTINUATION_WORKER_TOOLS_MISSING');
+    // No home, no office network, no source: the hire waits with nothing half made.
+    expect(f.engine.commands).toEqual([]);
+    expect(f.journal.entry(hireSid)!.plan).toBeUndefined();
+    expect(f.laptop.pending(hireId)).toBe(true);
+    usable = true;
+    await expect(f.laptop.ensure(hireId, f.authority)).resolves.toMatchObject({ sourceContainerId: expect.any(String) });
+  });
+
   it('respects the standing defaults switch', async () => {
     const f = await fixture({ standingDefaults: false });
     await f.laptop.request(hireSid, undefined);

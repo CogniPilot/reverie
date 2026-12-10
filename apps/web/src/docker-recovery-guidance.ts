@@ -335,15 +335,26 @@ const GUIDANCE: Readonly<Record<string, DockerRecoveryGuidance>> = {
       'image loaded or its setting corrected; then continue.',
     allowedActions: ['retry'],
   },
-  // Read from the laptop itself (`DOCKER_PROVIDER_VIEW_NO_TOOLS`), of the image this office makes laptops from.
+  // The office has no laptop image in which an agent can run (docker-laptop-image-selection.ts): the one it is
+  // configured with was built without the worker tools, and no earlier one that worked is left on the host. Read
+  // from the laptop itself (`DOCKER_PROVIDER_VIEW_NO_TOOLS`) or from the image before a laptop is made. Where an
+  // earlier image is left, the office makes laptops from that one and this code is never reached.
   DOCKER_CONTINUATION_WORKER_TOOLS_MISSING: {
     message:
-      'This laptop was made from a laptop image that was built without the worker tools (tmux, under ' +
-      '/opt/reverie-worker-tools), so no agent can be started in it or read from it. It is the image this office ' +
-      'makes every new laptop from: a rebuild or a plan move would make the same laptop again, for this employee ' +
-      'and for any other. Nothing was changed. The office needs a release whose laptop image carries the worker ' +
-      'tools; a laptop of the image it replaces is then rebuilt like any laptop of an image no longer in use.',
+      'The office has no laptop image in which an agent can run. The image it is configured with was built ' +
+      'without the worker tools (tmux, under /opt/reverie-worker-tools), and no earlier laptop image that worked ' +
+      'is left on this host to fall back to. A new laptop would start and could never be used, so none is made: ' +
+      'nobody is rebuilt or moved, and every laptop that runs is left as it is. Nothing was changed. The office ' +
+      'looks again every minute and carries on by itself once a laptop image with the worker tools is on the ' +
+      'host; an office release whose laptop image carries them provides one.',
     allowedActions: ['observe'],
+  },
+  // The Engine could not show the laptop image when a laptop was about to be made. Nothing was decided or changed.
+  DOCKER_CONTINUATION_WORKER_IMAGE_UNCONFIRMED: {
+    message:
+      'The office could not read its laptop image from the container engine just now, so it made no laptop from ' +
+      'it. Nothing was changed, and the read is made again at the next step.',
+    allowedActions: ['retry'],
   },
 };
 /** Reading a laptop's storage holder: a small container that only holds the

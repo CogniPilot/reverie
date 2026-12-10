@@ -3,7 +3,7 @@ import * as planProtocol from '../src/docker-plan-protocol.js';
 import * as multiuser from '../src/config/multiuser.js';
 import { dockerPlanJournalFixture } from './helpers/docker-plan-move-fixture.js';
 import { dockerPlanRetirementFixture } from './helpers/docker-plan-retirement-fixture.js';
-import { dockerPlanSourceRecordCurrent } from '../src/docker-plan-move-actor.js';
+import { dockerPlanSourceRecordCurrent, PLAN_MOVE_EARLIER_LAPTOP_IMAGE } from '../src/docker-plan-move-actor.js';
 /** Real captured HTTP/HMAC requester, canonical CompanyStore/PlanMoveStore and
  * private native SourceReader over controlled Docker replies. This is NOT an
  * actual Docker/provider or complete move acceptance claim. */
@@ -499,7 +499,8 @@ async function fixture(
     configuration,
     resources,
     actorWithConfiguration: (selected: DockerPlanMoveComposition['configuration'], selectedEngine = engine,
-      requireReconciledSourcePool?: DockerPlanMoveComposition['requireReconciledSourcePool']) =>
+      requireReconciledSourcePool?: DockerPlanMoveComposition['requireReconciledSourcePool'],
+      laptopImage?: DockerPlanMoveComposition['laptopImage']) =>
       new DockerPlanMoveActor({
         company,
         ctx,
@@ -511,6 +512,7 @@ async function fixture(
         requireReconciledSourcePool,
         provider,
         configuration: selected,
+        ...(laptopImage ? { laptopImage } : {}),
         boxId: '7'.repeat(64),
         authentication: auth,
         revisions,
@@ -2133,6 +2135,37 @@ describe('prepaid installed original across website pair changes', () => {
       expect(f.nativeCreate).not.toHaveBeenCalled();
     }
   );
+  it('refuses a move in its preflight while laptops are made from an earlier image with another worker client', async () => {
+    // The office fell back to the last laptop image that worked because its own cannot host an agent. A candidate
+    // made from that image would carry a worker client this office was not built with, and the move would fail
+    // after the employee's laptop was stopped. It is refused before anything is stopped or created.
+    const f = await fixture(true, false, true);
+    const row = f.journal.read().seed.source.record;
+    vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation((_digest, current) => current());
+    vi.spyOn(f.engine, 'observePool').mockResolvedValue({ ...row.pool!, physicalDigest: 'e'.repeat(64) });
+    const earlier = {
+      imageId: 'sha256:' + '2'.repeat(64),
+      sourceImageId: f.journal.read().seed.target.workerImage.sourceImageId,
+      clientManifestDigest: '3'.repeat(64),
+    };
+    const target = vi.spyOn(f.engine, 'replacementTargetImage').mockResolvedValue(earlier);
+    const before = f.journal.read();
+    const actor = f.actorWithConfiguration(f.configuration, f.engine, async (_candidate, current) => current(), () => ({
+      imageId: earlier.imageId,
+      clientManifestDigest: earlier.clientManifestDigest,
+    }));
+    await expect(actor.prepare(f.record, f.journal)).rejects.toThrow(PLAN_MOVE_EARLIER_LAPTOP_IMAGE);
+    expect(PLAN_MOVE_EARLIER_LAPTOP_IMAGE).toContain('Nothing was stopped or changed');
+    expect(target).toHaveBeenCalledOnce();
+    expect(f.journal.read()).toEqual(before);
+    expect(f.nativeCreate).not.toHaveBeenCalled();
+    expect(f.run.mock.calls.some(([a]) => a[0] === 'container' && ['start', 'stop'].includes(a[1]!))).toBe(false);
+    // The same office with a laptop image of its own client goes on to the next check of the preflight.
+    target.mockRejectedValue(Error('target preparation reached'));
+    await expect(
+      f.actorWithConfiguration(f.configuration, f.engine, async (_candidate, current) => current()).prepare(f.record, f.journal)
+    ).rejects.toThrow('target preparation reached');
+  });
   it('validates current local/default pair and reads the immutable old target without changing any cursor', async () => {
     const f = await fixture(true, false, true);
     await issuedCheckpoint(f, undefined, 'published', true);

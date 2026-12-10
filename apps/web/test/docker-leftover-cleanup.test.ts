@@ -341,6 +341,8 @@ function office() {
     moves: new Map<string, { id: string }[]>(),
     journal: true,
     runtime: true,
+    /** The laptop images the office has seen an agent run in. */
+    knownGood: [] as string[],
   };
   const service = new DockerLeftoverCleanup(
     engine,
@@ -350,6 +352,7 @@ function office() {
       workerImageId: current,
       sourceImageIds: [old, bound, current, image('gone')],
       helperImageIds: [helperImage, leafImage],
+      knownGoodImageIds: () => world.knownGood,
     },
     {
       records: () => world.records,
@@ -448,6 +451,16 @@ describe('which leftovers are superseded', () => {
         { imageId: current, reason: 'worker-image' },
       ].sort((left, right) => (left.imageId < right.imageId ? -1 : 1)),
     });
+  });
+  it('never offers a laptop image the office has seen an agent run in: it is what the office falls back to', async () => {
+    // Every laptop of the old image has been rebuilt, so nothing on record needs it. It stays, because the next
+    // release's laptop image may turn out to be unusable and this is the image the office then makes laptops from.
+    const f = office();
+    f.world.knownGood = [old];
+    const report = await f.service.report(allowed);
+    expect(report.images.remove).toEqual([]);
+    expect(report.images.kept.find((entry) => entry.imageId === old)).toMatchObject({ reason: 'known-good-image' });
+    expect(report.reclaimableImageBytes).toBe(0);
   });
   it('keeps an image a remaining container was created from, even an unrecorded one', async () => {
     const f = office();

@@ -3711,3 +3711,139 @@ describe('a started laptop whose image was built without the worker tools', () =
     });
   });
 });
+
+describe('an office that selects the image it makes laptops from', () => {
+  const earlier = 'sha256:' + '9'.repeat(64);
+  /** An engine whose laptop image is read at each use, as the office's own selection answers it. */
+  function selecting(f: Awaited<ReturnType<typeof providerViewFixture>>, usable: () => Promise<unknown> = async () => {}) {
+    const state = {
+      image: { imageId: target, clientManifestDigest: '4'.repeat(64) },
+      /** The image the selection falls back to once a laptop refutes the first; none while it has no other. */
+      fallback: undefined as { imageId: string; clientManifestDigest: string } | undefined,
+      confirmed: [] as { imageId: string; clientManifestDigest: string }[],
+      refuted: [] as string[],
+      asked: 0,
+    };
+    const engine = new DockerEmployeeEngine(
+      f.command,
+      'fixture',
+      f.resources,
+      {
+        get imageId() {
+          return state.image.imageId;
+        },
+        get clientManifestDigest() {
+          return state.image.clientManifestDigest;
+        },
+        sourceImageIds: [image, target],
+        usable: () => {
+          state.asked++;
+          return usable();
+        },
+        confirmed: (value) => void state.confirmed.push({ ...value }),
+        withoutTools: (imageId) => {
+          state.refuted.push(imageId);
+          // What the selection does with that answer: laptops are made from the last image that worked, if any.
+          if (state.fallback) state.image = state.fallback;
+        },
+      },
+      f.journal,
+      helper,
+      '7'.repeat(64),
+      () => 'claude'
+    );
+    return { engine, state };
+  }
+  const noTools = (f: Awaited<ReturnType<typeof providerViewFixture>>) => {
+    const original = vi.mocked(f.command.run).getMockImplementation()!;
+    vi.mocked(f.command.run).mockImplementation(async (args, input) =>
+      args[0] === 'exec' && args.includes(DOCKER_PROVIDER_VIEW_PROGRAM) && args.includes('presence')
+        ? DOCKER_PROVIDER_VIEW_NO_TOOLS
+        : original(args, input)
+    );
+  };
+
+  it('records the image of a laptop that answers its presence read as one in which an agent can run', async () => {
+    const h = await healthFixture();
+    const { engine, state } = selecting(h as unknown as Awaited<ReturnType<typeof providerViewFixture>>);
+    await engine.captureProviderHealth(h.row, h.binding, () => {});
+    // The read is made twice around an inspect; each answer is one confirmation of the same image.
+    expect(state.confirmed.length).toBeGreaterThan(0);
+    expect(new Set(state.confirmed.map((value) => JSON.stringify(value)))).toEqual(
+      new Set([JSON.stringify({ imageId: target, clientManifestDigest: '4'.repeat(64) })])
+    );
+    expect(state.refuted).toEqual([]);
+  });
+
+  it('turns a laptop without tmux into one of an image no longer in use, so the next step rebuilds it', async () => {
+    // Ada, 2026-12-10: the laptop runs and has no tmux. Held under the office's own image before; with an earlier
+    // image to make laptops from, the same read now names a laptop the office rebuilds by itself.
+    const f = await providerViewFixture();
+    f.row.phase = 'start-issued';
+    noTools(f);
+    const { engine, state } = selecting(f);
+    // While the office has no other image to make laptops from, it is held under the office's own image.
+    await expect(engine.observeDestination(f.row)).rejects.toMatchObject({
+      code: 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING',
+    });
+    expect(state.refuted).toEqual([target]);
+    expect(state.confirmed).toEqual([]);
+    // The selection is told what the laptop answered, and settles on the image that worked.
+    state.fallback = { imageId: earlier, clientManifestDigest: '5'.repeat(64) };
+    await expect(engine.observeDestination(f.row)).rejects.toMatchObject({
+      code: 'DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED',
+    });
+    expect(state.refuted).toEqual([target, target]);
+    expect(state.confirmed).toEqual([]);
+  });
+
+  it('answers, for a decision to discard a laptop, whether the laptop itself says it has no tmux', async () => {
+    const f = await providerViewFixture();
+    // A laptop with an agent, or any other answer, does not say so.
+    await expect(f.engine.laptopWithoutTools(f.row)).resolves.toBe(false);
+    await expect(f.engine.laptopWithoutTools({ ...f.row, destination: undefined })).resolves.toBe(false);
+    noTools(f);
+    await expect(f.engine.laptopWithoutTools(f.row)).resolves.toBe(true);
+    // The same read keeps refusing where a launch would be admitted: it is never "no agent runs here".
+    await expect(f.engine.observeDestination(f.row)).rejects.toMatchObject({
+      code: 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING',
+    });
+  });
+
+  it('makes no laptop and no plan move candidate before its image is shown usable', async () => {
+    const f = await providerViewFixture();
+    const { engine, state } = selecting(f, async () => {
+      throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_WORKER_TOOLS_MISSING');
+    });
+    vi.mocked(f.command.run).mockClear();
+    vi.mocked(f.command.create).mockClear();
+    await expect(engine.image(f.row.original)).rejects.toMatchObject({
+      code: 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING',
+    });
+    await expect(engine.replacementTargetImage(f.row.destination!, () => {})).rejects.toMatchObject({
+      code: 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING',
+    });
+    expect(state.asked).toBe(2);
+    // Refused before the Engine is asked anything: no image is read and nothing is created.
+    expect(f.command.run).not.toHaveBeenCalled();
+    expect(f.command.create).not.toHaveBeenCalled();
+  });
+
+  it('asks first and then names the image the selection settled on', async () => {
+    const f = await providerViewFixture();
+    const picked = selecting(f);
+    // The selection settles on the earlier image while it is asked, as when the configured one has no tools.
+    const { engine, state } = selecting(f, async () => {
+      state.image = { imageId: earlier, clientManifestDigest: '4'.repeat(64) };
+    });
+    await expect(engine.replacementTargetImage(f.row.destination!, () => {})).resolves.toEqual({
+      imageId: earlier,
+      sourceImageId: target,
+      clientManifestDigest: '4'.repeat(64),
+    });
+    expect(state.asked).toBe(1);
+    // An engine without a selection behind it is unchanged: the configured image, asked of nobody.
+    await expect(f.engine.image(f.row.original)).resolves.toEqual(f.row.workerImage);
+    expect(picked.state.asked).toBe(0);
+  });
+});
