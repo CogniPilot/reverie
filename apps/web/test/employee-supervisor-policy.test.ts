@@ -953,6 +953,40 @@ describe('employee supervisor: limits a reload of the service manager reset', ()
   });
 });
 
+describe('employee supervisor: a laptop made from an office image without the worker tools', () => {
+  const CODE = 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING';
+  /** As observed: the laptop was started and runs, its set-up stands at `start-issued` and offers only a read. */
+  const made = () => {
+    const base = held(CODE, { phase: 'start-issued', allowedActions: ['observe'] });
+    return {
+      ...base,
+      laptop: { ...base.laptop, record: { phase: 'start-issued', version: 2, operationId: 'op-1' }, poolAlive: true },
+    };
+  };
+
+  it('says what is wrong with the office image and whose step it is, instead of a read that failed', () => {
+    const result = assessEmployee(made(), since(0, 'code:' + CODE), ON, MINUTE);
+    expect(result).toMatchObject({ condition: 'needs-owner', code: CODE, next: { action: null } });
+    expect(result.sentence).toBe(
+      "Stan's laptop was made from a laptop image without the worker tools, so no agent can run in it. Every laptop this office makes now would be the same."
+    );
+    expect(result.needsHuman).toMatch(/^Rebuild or move nobody until this is fixed/);
+    expect(dockerRecoveryGuidance(CODE)).toMatchObject({ allowedActions: ['observe'] });
+  });
+
+  it('never rebuilds for it, however long it lasts: the next laptop would be the same', () => {
+    for (const hours of [0.1, 1, 6, 24, 72]) {
+      const now = hours * 60 * MINUTE,
+        result = assessEmployee(made(), since(0, 'code:' + CODE, { transitSince: 0 }), ON, now);
+      expect([hours, result.condition, result.next.action]).toEqual([hours, 'needs-owner', null]);
+    }
+  });
+
+  it('holds a plan move that met it as a cause outside the move, which is then closed like any other', () => {
+    expect(classifyMoveError(CODE)).toBe('owner');
+  });
+});
+
 describe('employee supervisor: a set-up made for an image the office no longer uses', () => {
   const CODE = 'DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED';
   const FINGERPRINT = 'code:' + CODE;

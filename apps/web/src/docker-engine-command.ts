@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { request, type ClientRequest } from 'node:http';
-import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
+import { DockerEmployeeContinuationError, noteDockerCommandSaid } from './docker-employee-continuation.js';
 import type { DockerTaskFailure } from './docker-continuation-task.js';
 import type { DockerSupersededHelperProof } from './docker-leftover-cleanup-data.js';
 import { classifyDockerResourceHelperFailure } from './docker-resource-helper-failure.js';
@@ -361,8 +361,12 @@ export class PackagedDockerEngineCommand implements DockerEngineCommand {
             probeArgs(args)
           )
             reject(new ResourceProbeReadRace(probeOrigin, args));
-          else if (error) reject(error);
-          else resolve(stdout);
+          else if (error) {
+            // What the command itself said goes with its rejection, for the office log only. A command that was
+            // handed private input on stdin is left out: whatever it printed may repeat that input.
+            if (input === undefined && typeof stderr === 'string') noteDockerCommandSaid(error, stderr);
+            reject(error);
+          } else resolve(stdout);
         }
       );
       if (input !== undefined) {

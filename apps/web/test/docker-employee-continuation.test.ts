@@ -1307,3 +1307,36 @@ describe('a laptop set-up whose GPU the container engine refuses', () => {
     expect(await f.service.observe(eid, oid, f.authority)).toMatchObject({ state: 'ready', gpuWithheld: true });
   });
 });
+
+describe('a laptop that started from an office image without the worker tools', () => {
+  const CODE = 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING';
+  /** The start succeeds and the laptop runs; every read of it then meets the missing tools. */
+  const started = () => {
+    const f = fixture();
+    const read = f.engine.observeDestination.getMockImplementation()!;
+    f.engine.observeDestination.mockImplementation(async () => {
+      const seen = await read();
+      if (seen?.state === 'running') throw new DockerEmployeeContinuationError(CODE);
+      return seen;
+    });
+    const failures: unknown[] = [];
+    const service = new DockerEmployeeContinuation(f.store, f.engine, f.provider, f.identity, (failure) =>
+      failures.push(failure)
+    );
+    return { ...f, service, failures };
+  };
+
+  it('is held under that name with what to do, at the step and on every read after it', async () => {
+    const f = started();
+    const first = await f.service.begin(eid, f.request, f.authority);
+    expect(first).toMatchObject({ state: 'held', phase: 'start-issued', code: CODE, allowedActions: ['observe'] });
+    expect(first.message).toContain('built without the worker tools');
+    // Before, the step said only that an effect was unconfirmed and every later read "could not read the laptop".
+    const again = await f.service.observe(eid, oid, f.authority);
+    expect(again).toMatchObject({ state: 'held', phase: 'start-issued', code: CODE, allowedActions: ['observe'] });
+    expect(again.message).toBe(first.message);
+    expect(f.engine.start).toHaveBeenCalledOnce();
+    expect(f.record()?.phase).toBe('start-issued');
+    expect(f.failures).toHaveLength(1);
+  });
+});
