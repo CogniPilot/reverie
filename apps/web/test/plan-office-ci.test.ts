@@ -63,12 +63,20 @@ it.each(['source', 'worker', 'helper', 'control'])(
             throw Object.assign(Error('Original load outcome unconfirmed'), { code: 'ETIMEDOUT' });
           return 'Loaded original image';
         }
+        if (label === 'worker-tools-' + role) return 'tmux 3.5a\n';
         return JSON.stringify([
-          { Id: sha, Os: 'linux', Architecture: 'amd64', RepoTags: [namespace + '-' + role + ':latest'] },
+          {
+            Id: sha,
+            Os: 'linux',
+            Architecture: 'amd64',
+            RepoTags: [namespace + '-' + role + ':latest'],
+            Config: { Labels: { 'org.reverie.worker-tools.manifest': 'e'.repeat(64) } },
+          },
         ]);
       }
     );
     expect(id).toBe(sha);
+    const laptop = ['source', 'worker'].includes(role);
     expect(calls).toEqual([
       {
         label: 'load-' + role,
@@ -76,9 +84,72 @@ it.each(['source', 'worker', 'helper', 'control'])(
         timeout: 600000,
       },
       { label: 'inspect-' + role, argv: ['image', 'inspect', namespace + '-' + role + ':latest'], timeout: undefined },
+      // Only an image laptops are made from is asked for its tmux, in a container that is removed again.
+      ...(laptop
+        ? [
+            {
+              label: 'worker-tools-' + role,
+              argv: [
+                'run',
+                '--rm',
+                '--network',
+                'none',
+                '--read-only',
+                '--cap-drop',
+                'ALL',
+                '--security-opt',
+                'no-new-privileges',
+                '--env',
+                'LANG=C.UTF-8',
+                '--env',
+                'LC_ALL=C.UTF-8',
+                '--env',
+                'LOCALE_ARCHIVE=/opt/reverie-worker-tools/share/locale/locale-archive',
+                '--entrypoint',
+                '/opt/reverie-worker-tools/bin/tmux',
+                sha,
+                '-V',
+              ],
+              timeout: undefined,
+            },
+          ]
+        : []),
     ]);
   }
 );
+it.each(['source', 'worker'])('refuses a loaded %s laptop image that carries no worker tools', (role) => {
+  const image = { Id: sha, Os: 'linux', Architecture: 'amd64', RepoTags: [namespace + '-' + role + ':latest'] };
+  const load = (Config: unknown, tmux: string) => {
+    const calls: string[] = [];
+    return {
+      calls,
+      run: () =>
+        loadPlanOfficeCiImage(role, '/nix/store/' + 'a'.repeat(32) + '-image.tar.gz', namespace, (label) => {
+          calls.push(label);
+          return label === 'load-' + role ? 'Loaded image' : label === 'inspect-' + role ? JSON.stringify([{ ...image, Config }]) : tmux;
+        }),
+    };
+  };
+  // The image of 2026-12-10: a laptop image with its client label and no worker-tools label. Nothing is run in it.
+  for (const Config of [
+    undefined,
+    { Labels: null },
+    { Labels: { 'org.reverie.worker-client.manifest': 'f'.repeat(64) } },
+    { Labels: { 'org.reverie.worker-tools.manifest': 'yes' } },
+  ]) {
+    const attempt = load(Config, 'tmux 3.5a\n');
+    expect(attempt.run).toThrow('built without the worker tools');
+    expect(attempt.calls).toEqual(['load-' + role, 'inspect-' + role]);
+  }
+  // The label alone is not enough: the capsule's tmux has to answer in that image.
+  const labelled = { Labels: { 'org.reverie.worker-tools.manifest': 'e'.repeat(64) } };
+  for (const answer of ['', 'exec: no such file or directory\n']) {
+    const attempt = load(labelled, answer);
+    expect(attempt.run).toThrow('did not answer');
+    expect(attempt.calls).toEqual(['load-' + role, 'inspect-' + role, 'worker-tools-' + role]);
+  }
+  expect(load(labelled, 'tmux 3.5a\n').run()).toBe(sha);
+});
 it('retains an unknown image import without retry or post-load identity inspection', () => {
   const calls: string[] = [],
     failure = Object.assign(Error('Original load outcome unconfirmed'), { code: 'ETIMEDOUT' });
@@ -979,7 +1050,13 @@ it('rejects present foreign scope in original/status receipts rather than relabe
 it('selects only fresh namespaced actual Engine IDs and fixed immutable current-source inputs', () => {
   for (const invalid of ['production', '', '../office', 'A'.repeat(32), 'a'.repeat(31)])
     expect(() => planOfficeCiNamespace(invalid)).toThrow();
-  const image = { Id: sha, Os: 'linux', Architecture: 'amd64', RepoTags: [namespace + '-source:latest'] };
+  const image = {
+    Id: sha,
+    Os: 'linux',
+    Architecture: 'amd64',
+    RepoTags: [namespace + '-source:latest'],
+    Config: { Labels: { 'org.reverie.worker-tools.manifest': 'e'.repeat(64) } },
+  };
   expect(planOfficeCiImage(image, namespace, 'source')).toBe(sha);
   for (const change of [
     { Id: 'source:latest' },
