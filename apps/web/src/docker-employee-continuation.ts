@@ -235,11 +235,42 @@ export interface DockerContinuationFailure {
   readonly causes: readonly {
     readonly errorType: string;
     readonly errno?: string;
+    /** What the failed Engine command itself wrote, as one bounded line (`noteDockerCommandSaid`). */
+    readonly said?: string;
     readonly locations: readonly { readonly module: string; readonly line: number; readonly column: number }[];
   }[];
 }
-/** Diagnostic DATA only: never include messages, commands, environment, paths or
- * credentials. Parse the stack tail because command failures can have huge messages. */
+const DOCKER_COMMAND_SAID_MAX = 240;
+const commandSaid = new WeakMap<object, string>();
+/**
+ * The one line of a failed Engine command's own error output that says why it failed, for the office log. The Engine
+ * and a fixed program run inside a laptop both end their output with a line such as `Error: ENOENT: no such file or
+ * directory, lstat '/opt/…'` or `Error response from daemon: …`; the newest such line is kept, else the last line.
+ * It is cut to `DOCKER_COMMAND_SAID_MAX` printable ASCII characters, so nothing a laptop prints can add a line to
+ * the log or grow it. Never the command line: that carries the whole program and its arguments.
+ */
+export function dockerCommandSaidLine(stderr: string): string | undefined {
+  const lines = stderr
+    .slice(-16384)
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[^\x20-\x7e]+/g, ' ').trim())
+    .filter((line) => line !== '');
+  const telling = lines.filter((value) => /^[A-Za-z]*[Ee]rror\b[^:]{0,40}: \S/.test(value));
+  const line = telling.at(-1) ?? lines.at(-1);
+  return line === undefined
+    ? undefined
+    : line.length > DOCKER_COMMAND_SAID_MAX
+      ? line.slice(0, DOCKER_COMMAND_SAID_MAX - 3) + '...'
+      : line;
+}
+/** Kept beside the rejection of a failed Engine command by the port that ran it; the error itself is unchanged. */
+export function noteDockerCommandSaid(error: object, stderr: string): void {
+  const line = dockerCommandSaidLine(stderr);
+  if (line !== undefined) commandSaid.set(error, line);
+}
+/** Diagnostic DATA only: never include messages, commands, environment or credentials. Parse the stack tail because
+ * command failures can have huge messages. The one text is `said`: without it a failed read of a laptop is
+ * `{"errorType":"Error","locations":[]}` and nothing on record says what failed. */
 export function dockerContinuationFailureCauses(cause: unknown): DockerContinuationFailure['causes'] {
   const names = new Set([
     'Error',
@@ -299,7 +330,15 @@ export function dockerContinuationFailureCauses(cause: unknown): DockerContinuat
         if (match && modules.has(match[1]!) && locations.length < 6)
           locations.push(Object.freeze({ module: match[1]!, line: Number(match[2]), column: Number(match[3]) }));
       }
-      result.push(Object.freeze({ errorType, ...(errno ? { errno } : {}), locations: Object.freeze(locations) }));
+      const said = commandSaid.get(next);
+      result.push(
+        Object.freeze({
+          errorType,
+          ...(errno ? { errno } : {}),
+          ...(said ? { said } : {}),
+          locations: Object.freeze(locations),
+        })
+      );
       next = value.cause;
     } catch {
       result.push(Object.freeze({ errorType: 'UninspectableError', locations: Object.freeze([]) }));
@@ -485,7 +524,10 @@ export class DockerEmployeeContinuation {
           ? { message: detail.message }
           : repair
             ? { message: REPAIR_SENTENCE[repair] }
-            : {}),
+            : code === 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING'
+              ? // Nothing is offered for it: no step on this laptop helps. The sentence says what does.
+                { message: dockerRecoveryGuidance(code)!.message }
+              : {}),
       ...(exit ? { providerExit: exit } : {}),
     };
   }

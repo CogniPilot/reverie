@@ -67,7 +67,7 @@ import {
   type DockerLaptopSeccomp,
 } from './docker-laptop-seccomp.js';
 import type { SessionDocker } from './types.js';
-import { DOCKER_PROVIDER_VIEW_ENV, DOCKER_PROVIDER_VIEW_PROGRAM, dockerProviderRuntimeArguments, dockerPlanProviderSelection } from './docker-employee-provider-view-native.js';
+import { DOCKER_PROVIDER_VIEW_ENV, DOCKER_PROVIDER_VIEW_NO_TOOLS, DOCKER_PROVIDER_VIEW_PROGRAM, dockerProviderRuntimeArguments, dockerPlanProviderSelection } from './docker-employee-provider-view-native.js';
 export { PackagedDockerEngineCommand, type DockerEngineCommand } from './docker-engine-command.js';
 export interface DockerContainedResourceController {
   validate(original: DockerEmployeeOriginal, policy: DockerEmployeeResourcePolicy): Promise<void>;
@@ -1840,6 +1840,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
         hooks.kind,
       ]);
       requireCurrent();
+      if (text === DOCKER_PROVIDER_VIEW_NO_TOOLS) this.#withoutTools(b.imageId);
       // The retained pane of an exited provider hosts no provider process.
       if (text === 'ABSENT\n' || exitedProvider(text)) return null;
       if (Buffer.byteLength(text) > 1024) refuse('DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
@@ -2190,6 +2191,19 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     await this.#credentials.provision(row, token, current);
   }
 
+  /**
+   * The laptop itself answered that its image carries no worker tools (`DOCKER_PROVIDER_VIEW_NO_TOOLS`). No agent can
+   * run in it and no read of it will ever succeed, so this is named instead of being left as a read that failed.
+   * A laptop of the image this office makes laptops from today says the office's own image is at fault: a rebuild
+   * would make the same laptop again. One of an earlier image is a laptop of an image this office no longer uses.
+   */
+  #withoutTools(imageId: string): never {
+    return refuse(
+      imageId === this.workerImage.imageId
+        ? 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING'
+        : 'DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED'
+    );
+  }
   async #provider(
     original: DockerEmployeeOriginal,
     row: DockerEmployeeContinuationRecord
@@ -2211,6 +2225,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       hooks.kind,
     ]);
     if (!isDeepStrictEqual(this.providerHooks(row), hooks)) refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
+    if (output === DOCKER_PROVIDER_VIEW_NO_TOOLS) this.#withoutTools(original.imageId);
     if (output === 'ABSENT\n') return { kind: 'absent' };
     const exit = exitedProvider(output);
     if (exit) return { kind: 'exited', exit };

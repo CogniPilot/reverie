@@ -335,6 +335,16 @@ const GUIDANCE: Readonly<Record<string, DockerRecoveryGuidance>> = {
       'image loaded or its setting corrected; then continue.',
     allowedActions: ['retry'],
   },
+  // Read from the laptop itself (`DOCKER_PROVIDER_VIEW_NO_TOOLS`), of the image this office makes laptops from.
+  DOCKER_CONTINUATION_WORKER_TOOLS_MISSING: {
+    message:
+      'This laptop was made from a laptop image that was built without the worker tools (tmux, under ' +
+      '/opt/reverie-worker-tools), so no agent can be started in it or read from it. It is the image this office ' +
+      'makes every new laptop from: a rebuild or a plan move would make the same laptop again, for this employee ' +
+      'and for any other. Nothing was changed. The office needs a release whose laptop image carries the worker ' +
+      'tools; a laptop of the image it replaces is then rebuilt like any laptop of an image no longer in use.',
+    allowedActions: ['observe'],
+  },
 };
 /** Reading a laptop's storage holder: a small container that only holds the
  * employee's home and Nix directories open. The read changes nothing and was

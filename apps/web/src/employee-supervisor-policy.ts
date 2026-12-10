@@ -984,6 +984,12 @@ const CODES: Readonly<Record<string, readonly [SupervisorCodeKind, string]>> = {
     'retry-owner',
     'The office is configured with a limits helper image that the container engine does not have.',
   ],
+  // The laptop itself says so (`DOCKER_PROVIDER_VIEW_NO_TOOLS`). It is the image every new laptop of this office is
+  // made from, so a rebuild makes the same laptop again and none is issued for it.
+  DOCKER_CONTINUATION_WORKER_TOOLS_MISSING: [
+    'retry-owner',
+    "{name}'s laptop was made from a laptop image without the worker tools, so no agent can run in it. Every laptop this office makes now would be the same.",
+  ],
 
   DOCKER_CONTINUATION_PROVIDER_UNCONFIRMED: ['provider', "No running agent is confirmed in {name}'s laptop."],
   DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED: [
@@ -1111,6 +1117,10 @@ const OWNER_STEPS: Readonly<Record<string, string>> = {
   DOCKER_CONTINUATION_POOL_UNCONFIRMED: REPAIR_POOL_BY_HAND,
   DOCKER_RESOURCE_LEAF_WRITER_IMAGE_UNAVAILABLE:
     'Load the configured helper image or correct the office setting, then continue the laptop.',
+  DOCKER_CONTINUATION_WORKER_TOOLS_MISSING:
+    'Rebuild or move nobody until this is fixed: every new laptop would be unusable. Install an office release ' +
+    'whose laptop image carries the worker tools (tmux under /opt/reverie-worker-tools). The office then rebuilds ' +
+    'this laptop as one of an image it no longer uses.',
 };
 
 export function supervisorCodeKind(code: string): SupervisorCodeKind | undefined {
