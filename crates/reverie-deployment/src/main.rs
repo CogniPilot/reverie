@@ -308,6 +308,12 @@ fn recovery_message(code: &str) -> &'static str {
         "DEPLOYMENT_DATA_CHECK_FAILED" => {
             "Nothing was stopped. The data check itself could not run to its end, so it found nothing wrong with the data: detail.cause says why (a check that was killed, or an image that cannot run its check) and detail.exitCode gives its exit code. Try the update again once that cause is gone; if the image cannot run its check, build it again."
         }
+        "DEPLOYMENT_WORKER_TOOLS_MISSING" => {
+            "Nothing was stopped and nothing was recorded. The new office image makes every laptop from the laptop image detail.workerImageId, and no agent can be started in a laptop of that image: detail.cause says why. Build the laptop image again with the worker-tools capsule (scripts/build-boxed-worker-image.mts requires --tools and --tools-digest), build the office image for it, and preview that one. The running office is unchanged."
+        }
+        "DEPLOYMENT_WORKER_TOOLS_UNCONFIRMED" => {
+            "Nothing was stopped and nothing was recorded. The new office image's laptop image could not be read, so this says nothing about it either way: detail.cause says why. The running office is unchanged; build the office image again."
+        }
         "DEPLOYMENT_BACKUP_ESTIMATE_REFUSED" | "DEPLOYMENT_SNAPSHOT_OCCUPIED" => {
             "Nothing was stopped. The backup could not be planned; diagnostic.error names the check that refused."
         }
