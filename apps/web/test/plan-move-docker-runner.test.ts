@@ -10,6 +10,7 @@ import type { PlanMoveDockerActor, PlanMoveDockerJournal } from '../src/plan-mov
 import { dockerPlanJournalFixture } from './helpers/docker-plan-move-fixture.js';
 import { DockerEmployeeContinuationError } from '../src/docker-employee-continuation.js';
 import { dockerPlanMoveFailureMessage } from '../src/plan-move-docker-runner.js';
+import { planMoveErrorCode } from '../src/plan-move-error-code.js';
 import { dockerPlanMaximumStates } from '../src/docker-plan-move-capacity.js';
 import { dockerPlanMoveHandoffDigest } from '../src/docker-plan-move-data.js';
 const roots: string[] = [];
@@ -521,6 +522,36 @@ describe('native plan coordinator with recording actor and actual protected jour
     expect(held.error).toContain('continue the move to try again, or abandon it.');
     expect(held.error).toContain('(DOCKER_RESOURCE_HELPER_RETRY_EXHAUSTED)');
     expect(f.actor.finalize).not.toHaveBeenCalled();
+  });
+  it("keeps a coded refusal's code beside its text, and no code for a refusal that has none", async () => {
+    const coded = await fixture();
+    vi.mocked(coded.actor.start).mockRejectedValueOnce(
+      new DockerEmployeeContinuationError('DOCKER_RESOURCE_HELPER_RETRY_EXHAUSTED')
+    );
+    await coded.moves.begin(coded.input, coded.owner);
+    const sentence = await coded.settled();
+    // The text is the owner's sentence; the code beside it is the refusal's own.
+    expect(sentence).toMatchObject({ phase: 'recovery-required', errorCode: 'DOCKER_RESOURCE_HELPER_RETRY_EXHAUSTED' });
+    expect(sentence.error).toContain('failed three times in a row');
+    const plain = await fixture(true);
+    vi.mocked(plain.actor.prepare).mockRejectedValueOnce(new Error('DOCKER_LOOKS_LIKE_A_CODE but is a sentence'));
+    await plain.moves.begin(plain.input, plain.owner);
+    const held = await plain.settled();
+    expect(held).toMatchObject({ phase: 'recovery-required', error: 'DOCKER_LOOKS_LIKE_A_CODE but is a sentence' });
+    expect(held).not.toHaveProperty('errorCode');
+  });
+  it("takes a code only from the office's own coded refusals, through their causes, never from a message", () => {
+    const coded = new DockerEmployeeContinuationError('DOCKER_PLAN_SOURCE_HOLDER_BUSY');
+    expect(planMoveErrorCode(coded)).toBe('DOCKER_PLAN_SOURCE_HOLDER_BUSY');
+    expect(planMoveErrorCode(new Error('step failed', { cause: new Error('wrapped', { cause: coded }) }))).toBe(
+      'DOCKER_PLAN_SOURCE_HOLDER_BUSY'
+    );
+    // A message is never a code, even one shaped like a code.
+    expect(planMoveErrorCode(new Error('DOCKER_PLAN_SOURCE_HOLDER_BUSY'))).toBeUndefined();
+    expect(planMoveErrorCode(Object.assign(new Error('x'), { code: 'DOCKER_PLAN_SOURCE_HOLDER_BUSY' }))).toBeUndefined();
+    // An own refusal whose code is not code-shaped is not kept.
+    expect(planMoveErrorCode(new DockerEmployeeContinuationError('DOCKER_ token=secret'))).toBeUndefined();
+    expect(planMoveErrorCode('DOCKER_PLAN_SOURCE_HOLDER_BUSY')).toBeUndefined();
   });
   it('words only the resource holds; every other failure keeps its own text', () => {
     const refused = dockerPlanMoveFailureMessage(new DockerEmployeeContinuationError('DOCKER_RESOURCE_HELPER_REFUSED'));

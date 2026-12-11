@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { DockerEmployeeContinuationError, dockerContinuationDigest } from './docker-employee-continuation.js';
 import { dockerRecoveryGuidance } from './docker-recovery-guidance.js';
+import { planMoveErrorCode } from './plan-move-error-code.js';
 import { DockerPlanMoveJournalState } from './docker-plan-move-data.js';
 import type { PlanMoveDockerJournal, PlanMoveDockerJournalStore } from './plan-move-docker.js';
 import {
@@ -315,9 +316,13 @@ export async function runDockerPlanMove(
       !cursor.paidDispatch &&
       !cursor.companyPublication &&
       !cursor.handoff;
-    const message = dockerPlanMoveFailureMessage(timedOut && cut ? timedOut : error).slice(0, 4000);
+    const failure = timedOut && cut ? timedOut : error,
+      message = dockerPlanMoveFailureMessage(failure).slice(0, 4000),
+      errorCode = planMoveErrorCode(failure);
     record.phase = 'recovery-required';
     record.error = message;
+    if (errorCode === undefined) delete record.errorCode;
+    else record.errorCode = errorCode;
     try {
       // Denial-only settlement does not revive a revoked requester or authorize
       // further effects. Exact-before CAS still excludes another actor's cursor.
@@ -325,7 +330,11 @@ export async function runDockerPlanMove(
         await store.phase(
           record.id,
           cursor,
-          { phase: failedBeforeEffects ? 'failed' : 'recovery-required', error: message },
+          {
+            phase: failedBeforeEffects ? 'failed' : 'recovery-required',
+            error: message,
+            ...(errorCode ? { errorCode } : {}),
+          },
           () => flight.current()
         )
       );

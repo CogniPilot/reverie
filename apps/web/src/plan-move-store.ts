@@ -1,4 +1,5 @@
 import { dockerPlanMaximumRecord } from './docker-plan-move-capacity.js';
+import { DOCKER_REFUSAL_CODE_MAX, dockerRefusalCode } from './plan-move-error-code.js';
 import { requireDockerPlanDisjointReservation } from './docker-plan-disjoint-generation.js';
 import type { DockerEmployeePlanReplacementWorkRecord } from './docker-employee-continuation-data.js';
 import { DockerPlanMoveJournalState, assertDockerPlanMoveTransition } from './docker-plan-move-data.js';
@@ -125,6 +126,7 @@ const RecordSchema = z
     recoveryAction: z.literal('adopt-existing').optional(),
     recoveredAt: z.number().finite().nonnegative().optional(),
     error: z.string().max(4000).optional(),
+    errorCode: z.string().max(DOCKER_REFUSAL_CODE_MAX).regex(dockerRefusalCode).optional(),
     requestDigest: z
       .string()
       .regex(/^[a-f0-9]{64}$/)
@@ -827,7 +829,7 @@ export class PlanMoveStore {
   dockerPhase(
     id: string,
     before: Readonly<DockerPlanMoveJournalState>,
-    status: { phase: PlanMoveRecord['phase']; error?: string },
+    status: { phase: PlanMoveRecord['phase']; error?: string; errorCode?: string },
     current: () => void
   ): Promise<Readonly<PlanMoveRecord>> {
     const captured = DockerPlanMoveJournalState.parse(before);
@@ -844,6 +846,7 @@ export class PlanMoveStore {
           'recovery-required',
         ]),
         error: z.string().max(4000).optional(),
+        errorCode: z.string().max(DOCKER_REFUSAL_CODE_MAX).regex(dockerRefusalCode).optional(),
       })
       .strict()
       .parse(status);
@@ -851,6 +854,8 @@ export class PlanMoveStore {
       record.phase = checked.phase;
       if (checked.error === undefined) delete record.error;
       else record.error = checked.error;
+      if (checked.errorCode === undefined) delete record.errorCode;
+      else record.errorCode = checked.errorCode;
     });
   }
 
