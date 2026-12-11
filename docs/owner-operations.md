@@ -3529,6 +3529,20 @@ replacing the source makes one from the current image. The image rule itself
 is unchanged, and a laptop that is not that unused source keeps
 `DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED`.
 
+A laptop image must carry the worker tools (tmux under
+`/opt/reverie-worker-tools`): the office starts and reads every agent through
+them. A laptop made from an image that was built without them starts and can
+host nothing. Its own read says so, and the laptop is held with
+`DOCKER_CONTINUATION_WORKER_TOOLS_MISSING` when its image is the one the
+office makes laptops from now. The supervisor then issues no rebuild for it,
+because the next laptop would be the same, and asks for an office release
+whose laptop image carries the tools. With that release running, the laptop is
+one of an image no longer in use (`DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED`)
+and is rebuilt as such. When a read or a step of a laptop fails without a
+code, the line `[docker-employee-continuation] recovery held` in the office
+log carries in `said` the last error line that the failed Engine command
+printed.
+
 Effects: a new journal entry naming the previous operation is recorded first.
 Then the old source is removed by ID, without force, and only while the Engine
 still reports it never started. Then the new source is created as above. A lost

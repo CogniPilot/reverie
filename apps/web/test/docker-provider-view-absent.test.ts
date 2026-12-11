@@ -1,6 +1,10 @@
 import { runInNewContext } from 'node:vm';
 import { describe, expect, it } from 'vitest';
-import { DOCKER_PROVIDER_VIEW_PROGRAM, dockerProviderTmuxMayRun } from '../src/docker-employee-provider-view-native.js';
+import {
+  DOCKER_PROVIDER_VIEW_NO_TOOLS,
+  DOCKER_PROVIDER_VIEW_PROGRAM,
+  dockerProviderTmuxMayRun,
+} from '../src/docker-employee-provider-view-native.js';
 
 /** A /proc as the probe inside a laptop reads it: each process with its owner and its short name. */
 function proc(rows: Record<string, { uid: number; comm?: string; gone?: boolean; denied?: boolean }>) {
@@ -125,5 +129,88 @@ describe('saying that no agent runs in a laptop whose tmux socket file is missin
     const alive = presence({ 1: 'reverie-worker-', 61: 'tmux: server', 70: 'claude', [SELF]: 'node' });
     expect(() => alive.run()).toThrow('Existing Docker provider view unavailable');
     expect(DOCKER_PROVIDER_VIEW_PROGRAM).toContain(dockerProviderTmuxMayRun.toString());
+  });
+});
+
+describe('a laptop whose image was built without the worker tools', () => {
+  const SID = '22222222-2222-4222-8222-222222222222',
+    OPERATION = '33333333-3333-4333-8333-333333333333';
+  const TOOLS = '/opt/reverie-worker-tools/bin';
+  /** The probe itself over a laptop's own files: `absent` names what the image never had, `stats` what differs. */
+  function probe(
+    mode: 'presence' | 'observe' | 'work',
+    absent: readonly string[],
+    stats: Record<string, { uid: number; mode: number; code?: string }> = {}
+  ) {
+    let stdout = '';
+    const stopped = new Error('exit'),
+      spawned: string[][] = [];
+    const files = {
+      lstatSync(path: string) {
+        if (absent.includes(path))
+          throw Object.assign(new Error('ENOENT: no such file or directory, lstat ' + path), { code: 'ENOENT' });
+        const given = stats[path];
+        if (given?.code) throw Object.assign(new Error(given.code), { code: given.code });
+        if (path === TOOLS + '/tmux')
+          return { uid: given?.uid ?? 0, mode: given?.mode ?? 0o100555, isFile: () => true, isDirectory: () => false };
+        return { uid: given?.uid ?? 0, mode: given?.mode ?? 0o40755, isDirectory: () => true, isFile: () => false };
+      },
+      statfsSync: () => ({ type: 0x9fa0 }),
+      statSync: () => ({ uid: USER }),
+      readdirSync: () => ['1'],
+      readFileSync: () => 'NoNewPrivs: 1\nCapInh: 0\nCapPrm: 0\nCapEff: 0\nCapAmb: 0\n',
+    };
+    try {
+      runInNewContext(
+        DOCKER_PROVIDER_VIEW_PROGRAM,
+        {
+          require: (name: string) =>
+            name === 'node:fs'
+              ? files
+              : { spawnSync: (_program: string, argv: string[]) => (spawned.push(argv), { status: 0, stdout: '' }) },
+          process: {
+            argv: ['node', mode, SID, OPERATION, 'none'],
+            pid: SELF,
+            getuid: () => USER,
+            env: {},
+            stdout: { write: (text: string) => void (stdout += text) },
+            exit: () => {
+              throw stopped;
+            },
+          },
+        },
+        { timeout: 1000 }
+      );
+    } catch (error) {
+      if (error !== stopped) throw error;
+    }
+    return { stdout, spawned };
+  }
+
+  it('is named by the presence read instead of failing it, and no tmux that is not there is asked anything', () => {
+    // As found in a laptop made from such an image: the folder holds the resource helper and nothing else.
+    for (const absent of [[TOOLS, TOOLS + '/tmux'], [TOOLS + '/tmux']]) {
+      const read = probe('presence', absent);
+      expect([absent, read.stdout]).toEqual([absent, DOCKER_PROVIDER_VIEW_NO_TOOLS]);
+      expect(read.spawned).toEqual([]);
+    }
+    expect(DOCKER_PROVIDER_VIEW_NO_TOOLS).not.toBe('ABSENT\n');
+  });
+
+  it('is said only of what root alone could have left out', () => {
+    const refused = 'Existing Docker provider view unavailable';
+    // The folder above belongs to someone else, or others may write to it: what it lacks proves nothing.
+    expect(() => probe('presence', [TOOLS], { '/opt/reverie-worker-tools': { uid: USER, mode: 0o40755 } })).toThrow(refused);
+    expect(() => probe('presence', [TOOLS], { '/opt/reverie-worker-tools': { uid: 0, mode: 0o40777 } })).toThrow(refused);
+    // Tools that are there and are not root's own are refused as before, never called missing.
+    expect(() => probe('presence', [], { [TOOLS]: { uid: USER, mode: 0o40755 } })).toThrow(refused);
+    expect(() => probe('presence', [], { [TOOLS + '/tmux']: { uid: 0, mode: 0o100755 } })).toThrow(refused);
+    // A folder that cannot be read is unknown, not missing.
+    expect(() => probe('presence', [], { [TOOLS]: { uid: 0, mode: 0o40755, code: 'EACCES' } })).toThrow('EACCES');
+  });
+
+  it('still fails every other read of such a laptop', () => {
+    for (const mode of ['observe', 'work'] as const)
+      expect(() => probe(mode, [TOOLS, TOOLS + '/tmux'])).toThrow('ENOENT');
   });
 });

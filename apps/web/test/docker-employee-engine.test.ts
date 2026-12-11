@@ -21,6 +21,7 @@ import {
   type DockerContainedResourceController,
 } from '../src/docker-employee-engine.js';
 import {
+  DOCKER_PROVIDER_VIEW_NO_TOOLS,
   DOCKER_PROVIDER_VIEW_PROGRAM,
   dockerProviderRuntimeArguments,
   dockerProviderSocketLabel,
@@ -3658,6 +3659,55 @@ describe('a laptop whose GPU the container engine cannot attach', () => {
     );
     await expect(f.engine.createDestination(f.row, () => {})).rejects.toMatchObject({
       code: 'DOCKER_CONTINUATION_CREATE_BIND_SOURCE_MISSING',
+    });
+  });
+});
+
+describe('a started laptop whose image was built without the worker tools', () => {
+  /** The laptop runs, and its own presence read answers that it has no tmux. */
+  async function started() {
+    const f = await providerViewFixture();
+    f.row.phase = 'start-issued';
+    const original = vi.mocked(f.command.run).getMockImplementation()!;
+    vi.mocked(f.command.run).mockImplementation(async (args, input) =>
+      args[0] === 'exec' && args.includes(DOCKER_PROVIDER_VIEW_PROGRAM) && args.includes('presence')
+        ? DOCKER_PROVIDER_VIEW_NO_TOOLS
+        : original(args, input)
+    );
+    return f;
+  }
+  it('is held under its own name when that is the image this office makes laptops from', async () => {
+    const f = await started();
+    await expect(f.engine.observeDestination(f.row)).rejects.toMatchObject({
+      code: 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING',
+    });
+  });
+  it('is a laptop of an image no longer in use once the office makes laptops from another image', async () => {
+    const f = await started();
+    const office = new DockerEmployeeEngine(
+      f.command,
+      'fixture',
+      f.resources,
+      { imageId: 'sha256:' + '9'.repeat(64), clientManifestDigest: '4'.repeat(64), sourceImageIds: [image, target] },
+      f.journal,
+      helper,
+      '7'.repeat(64),
+      () => 'claude'
+    );
+    await expect(office.observeDestination(f.row)).rejects.toMatchObject({
+      code: 'DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED',
+    });
+  });
+  it('is never read as a laptop in which no agent runs', async () => {
+    const f = await healthFixture();
+    const original = vi.mocked(f.command.run).getMockImplementation()!;
+    vi.mocked(f.command.run).mockImplementation(async (args, input) =>
+      args.includes(DOCKER_PROVIDER_VIEW_PROGRAM) && args.includes('presence')
+        ? DOCKER_PROVIDER_VIEW_NO_TOOLS
+        : original(args, input)
+    );
+    await expect(f.engine.captureProviderHealth(f.row, f.binding, () => {})).rejects.toMatchObject({
+      code: 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING',
     });
   });
 });
