@@ -7,7 +7,13 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PlanMoveStore, dockerPlanMoveContainers } from '../src/plan-move-store.js';
-import { PlanMoveError, PlanMoves, type PlanMovePort, type PlanMoveRecord } from '../src/plan-move.js';
+import {
+  PLAN_MOVE_CANDIDATE_UNCONFIRMED,
+  PlanMoveError,
+  PlanMoves,
+  type PlanMovePort,
+  type PlanMoveRecord,
+} from '../src/plan-move.js';
 import { DockerPlanMoveJournalState } from '../src/docker-plan-move-data.js';
 import { dockerPlanMaximumStates } from '../src/docker-plan-move-capacity.js';
 import { dockerContinuationDigest } from '../src/docker-employee-continuation.js';
@@ -241,6 +247,102 @@ describe('owner abandonment of a held move', () => {
     expect(await plain.get(fx.record.id, owner)).toMatchObject({ allowedActions: ['continue-original'] });
     await moves.abandonHeldDockerMove(fx.record.id, employee, owner);
     expect(await moves.get(fx.record.id, owner)).toMatchObject({ phase: 'failed' });
+  });
+  it('stops the laptop the move created before it closes the move, and never after', async () => {
+    // 2026-12-10: an abandoned move left its candidate laptop running in the shared pool. No record named it any
+    // more, and the pool refused every laptop of the office with BOXED_RESOURCE_FOREIGN_CHILD.
+    const { fx, store, port } = await journal(true);
+    const owner = fx.record.owner,
+      employee = fx.record.employeeId;
+    const order: string[] = [];
+    const released: unknown[] = [];
+    const moves = new PlanMoves({
+      ...port,
+      dockerJournal: {
+        ...port.dockerJournal!,
+        abandonOwner: async (...args: Parameters<PlanMoveStore['abandonOwnerDockerMove']>) => {
+          order.push('journal');
+          return store.abandonOwnerDockerMove(...args);
+        },
+      },
+      dockerReplacement: {
+        releaseAbandonedCandidate: async (record: PlanMoveRecord, current: () => void) => {
+          current();
+          // The move is still held while its candidate is stopped: the pool still accounts for it.
+          expect((await store.dockerRecord(record.id)).phase).not.toBe('failed');
+          order.push('stop');
+          released.push(record.dockerReplacement?.work?.destination?.containerId);
+          return 'stopped' as const;
+        },
+      },
+    } as never);
+    const closed = await moves.abandonHeldDockerMove(fx.record.id, employee, owner);
+    expect(order).toEqual(['stop', 'journal']);
+    expect(released).toEqual([closed.dockerAbandonment!.containers.target]);
+    expect(released[0]).toMatch(/^[a-f0-9]{64}$/);
+    // A replay of the finished abandonment stops nothing again.
+    await moves.abandonHeldDockerMove(fx.record.id, employee, owner);
+    expect(order).toEqual(['stop', 'journal']);
+  });
+  it('leaves the move held when the laptop it created cannot be read or stopped, and closes it at the next ask', async () => {
+    const { fx, port } = await journal(true);
+    const owner = fx.record.owner,
+      employee = fx.record.employeeId;
+    let engine: 'down' | 'up' = 'down';
+    const moves = new PlanMoves({
+      ...port,
+      dockerReplacement: {
+        releaseAbandonedCandidate: async () => {
+          if (engine === 'down') throw Error('Cannot connect to the Docker daemon at a private path');
+          return 'stopped' as const;
+        },
+      },
+    } as never);
+    const refused = await moves.abandonHeldDockerMove(fx.record.id, employee, owner).catch((error) => error);
+    expect(refused).toBeInstanceOf(PlanMoveError);
+    expect(refused).toMatchObject({ status: 409, message: PLAN_MOVE_CANDIDATE_UNCONFIRMED });
+    expect(refused.message).not.toContain('private path');
+    // Nothing was closed: the move still locks its employee and still accounts for its candidate.
+    expect(await moves.get(fx.record.id, owner)).toMatchObject({ phase: 'recovery-required' });
+    await expect(moves.assertAvailable(employee, owner)).rejects.toBeInstanceOf(PlanMoveError);
+    engine = 'up';
+    await expect(moves.abandonHeldDockerMove(fx.record.id, employee, owner)).resolves.toMatchObject({
+      phase: 'failed',
+      dockerAbandonment: { reason: 'owner-abandoned' },
+    });
+  });
+  it('still closes a move whose candidate holds an agent or cannot be shown empty, and one that created none', async () => {
+    for (const answer of ['occupied', 'none', 'absent', 'already-stopped'] as const) {
+      await rm(directory, { recursive: true, force: true });
+      directory = await mkdtemp(join(tmpdir(), 'plan-owner-abandon-'));
+      const { fx, port } = await journal(answer !== 'none');
+      const moves = new PlanMoves({
+        ...port,
+        dockerReplacement: { releaseAbandonedCandidate: async () => answer },
+      } as never);
+      await expect(
+        moves.abandonHeldDockerMove(fx.record.id, fx.record.employeeId, fx.record.owner)
+      ).resolves.toMatchObject({ phase: 'failed' });
+    }
+  });
+  it('asks the caller’s guard again after the stop, before the journal is written', async () => {
+    const { fx, port } = await journal(true);
+    let stopped = false;
+    const moves = new PlanMoves({
+      ...port,
+      dockerReplacement: {
+        releaseAbandonedCandidate: async () => {
+          stopped = true;
+          return 'stopped' as const;
+        },
+      },
+    } as never);
+    await expect(
+      moves.abandonHeldDockerMove(fx.record.id, fx.record.employeeId, fx.record.owner, () => {
+        if (stopped) throw new PlanMoveError('The owner sign-in changed while abandoning the move', 403);
+      })
+    ).rejects.toMatchObject({ status: 403 });
+    expect(await moves.get(fx.record.id, fx.record.owner)).toMatchObject({ phase: 'recovery-required' });
   });
   it('keeps the move held when the journal does not confirm, and settles a lost acknowledgement', async () => {
     const { fx, store, port } = await journal();
