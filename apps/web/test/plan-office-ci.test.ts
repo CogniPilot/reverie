@@ -892,12 +892,15 @@ it("publishes a held move's coded refusal, and 'uncoded' for a held move whose r
     { kind: 'canonical-request', id, employeeId, phase: 'recovery-required', movePhase: 'starting', error: 'free text ' + token },
     { kind: 'canonical-move', id, employeeId, phase: 'failed', errorCode: 'token=' + token },
     { kind: 'canonical-move', id, employeeId, phase: 'executing' },
+    // Only a canonical move or request is labelled: a status observation at a failed phase keeps no code.
+    { kind: 'request-status', id, employeeId, phase: 'failed', error: 'free text ' + token },
   ]);
   expect(report.operations).toEqual([
     { kind: 'canonical-move', id, employeeId, phase: 'recovery-required', errorCode: 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED' },
     { kind: 'canonical-request', id, employeeId, phase: 'recovery-required', movePhase: 'starting', errorCode: 'uncoded' },
     { kind: 'canonical-move', id, employeeId, phase: 'failed', errorCode: 'uncoded' },
     { kind: 'canonical-move', id, employeeId, phase: 'executing' },
+    { kind: 'request-status', id, employeeId, phase: 'failed' },
   ]);
   expect(JSON.stringify(report)).not.toContain('free text');
   expect(JSON.stringify(report)).not.toContain('token=');
