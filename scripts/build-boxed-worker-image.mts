@@ -120,23 +120,27 @@ export function qualifiedImage(value: unknown): Image {
   );
   return x as unknown as Image;
 }
+/** The label by which a laptop image says which worker-tools capsule it was
+ * built with. The office and the deployment tool make no laptop from an image
+ * without it: such an image has no tmux, so no agent can be started in it. */
+export const WORKER_TOOLS_LABEL = "org.reverie.worker-tools.manifest";
 export function verifyOverlay(
   base: Image,
   target: Image,
   manifest: string,
-  toolsManifest?: string,
+  toolsManifest: string,
 ): void {
+  assert(
+    typeof toolsManifest === "string" && digest.test(toolsManifest),
+    "A laptop image is never built without the worker tools",
+  );
   const expected = {
     ...base.Config,
-    Env: toolsManifest
-      ? toolsEnvironment(base.Config.Env)
-      : workerEnvironment(base.Config.Env),
+    Env: toolsEnvironment(base.Config.Env),
     Labels: {
       ...(base.Config.Labels as ObjectData | undefined),
       "org.reverie.worker-client.manifest": manifest,
-      ...(toolsManifest
-        ? { "org.reverie.worker-tools.manifest": toolsManifest }
-        : {}),
+      [WORKER_TOOLS_LABEL]: toolsManifest,
     },
   };
   assert(
@@ -291,11 +295,14 @@ export async function build(argv: string[]): Promise<void> {
     options.delete(key);
     return value;
   };
-  const tools = options.get("--tools"),
-    toolsDigest = options.get("--tools-digest");
-  options.delete("--tools");
-  options.delete("--tools-digest");
-  assert((tools === undefined) === (toolsDigest === undefined));
+  // Both are required. A laptop image without the worker-tools capsule has no
+  // tmux: the office cannot start or read an agent in any laptop made from it.
+  assert(
+    options.has("--tools") && options.has("--tools-digest"),
+    "A laptop image is never built without the worker tools: --tools <capsule directory> and --tools-digest <manifest sha256> are required",
+  );
+  const tools = take("--tools"),
+    toolsDigest = take("--tools-digest");
   const docker = take("--docker"),
     baseId = take("--source-image"),
     capsule = take("--capsule"),
@@ -316,11 +323,9 @@ export async function build(argv: string[]): Promise<void> {
     fs.lstatSync(capsule).isDirectory() &&
       !fs.lstatSync(capsule).isSymbolicLink(),
   );
-  if (tools) {
-    assert(path.isAbsolute(tools));
-    const info = fs.lstatSync(tools);
-    assert(info.isDirectory() && !info.isSymbolicLink());
-  }
+  assert(path.isAbsolute(tools));
+  const toolsDirectory = fs.lstatSync(tools);
+  assert(toolsDirectory.isDirectory() && !toolsDirectory.isSymbolicLink());
   const rawManifest = fixedFile(capsule, "manifest.json", 4 * 1024 ** 2),
     members = capsuleMembers(rawManifest, manifest);
   const payloads = members.map((member) => {
@@ -330,17 +335,15 @@ export async function build(argv: string[]): Promise<void> {
     assert((stat.mode & 0o7777) === member.mode);
     return { member, bytes };
   });
-  const toolManifest = tools
-    ? fixedFile(tools, "manifest.json", 4 * 1024 ** 2)
-    : undefined;
-  const toolMembers = toolManifest
-    ? workerToolsMembers(toolManifest, toolsDigest!)
-    : [];
+  // The capsule's manifest must hash to the digest that becomes the image
+  // label, and it must list an executable bin/tmux (workerToolsMembers).
+  const toolManifest = fixedFile(tools, "manifest.json", 4 * 1024 ** 2);
+  const toolMembers = workerToolsMembers(toolManifest, toolsDigest);
   const toolPayloads = toolMembers.map((member) => {
-    const bytes = fixedFile(tools!, member.path, 256 * 1024 ** 2);
+    const bytes = fixedFile(tools, member.path, 256 * 1024 ** 2);
     assert(bytes.length === member.bytes && sha(bytes) === member.sha256);
     assert(
-      (fs.lstatSync(path.join(tools!, member.path)).mode & 0o7777) ===
+      (fs.lstatSync(path.join(tools, member.path)).mode & 0o7777) ===
         member.mode,
     );
     return { member, bytes };
@@ -372,34 +375,27 @@ export async function build(argv: string[]): Promise<void> {
     helperBytes,
     0o555,
   );
-  if (toolManifest) {
+  copyFile(
+    context,
+    "opt/reverie-worker-tools/manifest.json",
+    toolManifest,
+    0o444,
+  );
+  for (const { member, bytes } of toolPayloads)
     copyFile(
       context,
-      "opt/reverie-worker-tools/manifest.json",
-      toolManifest,
-      0o444,
+      "opt/reverie-worker-tools/" + member.path,
+      bytes,
+      member.mode,
     );
-    for (const { member, bytes } of toolPayloads)
-      copyFile(
-        context,
-        "opt/reverie-worker-tools/" + member.path,
-        bytes,
-        member.mode,
-      );
-    sealCapsuleDirectories(
-      path.join(context, "opt/reverie-worker-tools"),
-      toolMembers,
-    );
-  }
+  sealCapsuleDirectories(
+    path.join(context, "opt/reverie-worker-tools"),
+    toolMembers,
+  );
   const entry = payloads.find((x) => x.member.path === "bin/reverie");
   assert(entry && entry.member.mode === 0o555);
   const dockerfile = fileURLToPath(
-    new URL(
-      tools
-        ? "../docker/Dockerfile.worker-tools"
-        : "../docker/Dockerfile.boxed-worker",
-      import.meta.url,
-    ),
+    new URL("../docker/Dockerfile.worker-tools", import.meta.url),
   );
   copyFile(context, "Dockerfile", fs.readFileSync(dockerfile), 0o444);
   sealCapsuleDirectories(
@@ -490,9 +486,7 @@ export async function build(argv: string[]): Promise<void> {
   });
   await command(["image", "tag", baseId, alias]);
   assert((await image(alias)).Id === baseId);
-  const toolArgs = toolsDigest
-    ? ["--build-arg", "REVERIE_TOOLS_MANIFEST=" + toolsDigest]
-    : [];
+  const toolArgs = ["--build-arg", "REVERIE_TOOLS_MANIFEST=" + toolsDigest];
   await command([
     "buildx",
     "build",

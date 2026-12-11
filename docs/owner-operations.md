@@ -2472,6 +2472,21 @@ to its end (killed, or an image that cannot run it) is refused as
 about the data, and the update can be tried again once the cause is gone. See
 the deployment [README](../crates/reverie-deployment/README.md#checks-before-the-stop).
 
+**An update whose laptop image has no worker tools.** The office starts and
+reads an agent in a laptop through tmux, which comes with the worker-tools
+capsule of the laptop image. An office image whose runtime configuration names
+a laptop image without that capsule would make an unusable laptop for every
+employee it rebuilds or moves. The deployment refuses such an office image at
+preview, at prepare and once more before apply stops anything, with
+`DEPLOYMENT_WORKER_TOOLS_MISSING`, the laptop image's ID and the reason; the
+office keeps running and no operation is recorded. It reads the candidate's
+runtime configuration, requires the laptop image's
+`org.reverie.worker-tools.manifest` label and runs the capsule's `tmux -V` in a
+throwaway container of the laptop image. The image builder
+(`scripts/build-boxed-worker-image.mts`) no longer builds a laptop image
+without the capsule. See the deployment
+[README](../crates/reverie-deployment/README.md#the-laptop-image-of-the-new-office).
+
 **An update interrupted by a Docker restart.** A host change that restarts
 Docker while an update has the office stopped (a NixOS switch, say) stops
 every container, binds the Docker socket again and recreates Docker's default

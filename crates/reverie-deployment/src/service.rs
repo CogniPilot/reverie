@@ -18,6 +18,7 @@ mod retention;
 mod rollback;
 mod scratch;
 mod shared_writers;
+mod worker_tools;
 use apply::OperationDeadline;
 pub use retention::RETAINED_OPERATIONS;
 
@@ -167,7 +168,8 @@ impl DeploymentService {
             engine,
         })
     }
-    /// Freeze a release preview without changing a container or company data.
+    /// Freeze a release preview without changing a container or company data. A boxed office's laptop
+    /// image is read first, through two throwaway containers that are removed again (`worker_tools`).
     pub fn preview(&self, image: &str) -> Result<DeploymentPreview> {
         self.preview_with_profile(image, model::DeploymentProfile::Ordinary)
     }
@@ -257,6 +259,8 @@ impl DeploymentService {
         grants: PreviewGrants,
     ) -> Result<DeploymentPreview> {
         model::preserve_private_access(&source, &mut body, &mut refreshed_environment_keys)?;
+        // Before anything is recorded: an office whose laptop image cannot host an agent is not previewed.
+        self.check_worker_tools(&body)?;
         let PreviewGrants {
             networks: network_topology,
             writers: live_account_writers,
@@ -338,6 +342,9 @@ impl DeploymentService {
             !operation.exists("create-attempt"),
             "DEPLOYMENT_CREATE_ALREADY_ATTEMPTED",
         )?;
+        // Before the claim and the create: a plan recorded by an earlier tool, or whose laptop image has
+        // gone since its preview, is refused with nothing held for it.
+        self.check_worker_tools(&operation.plan.body)?;
         let before = self.source_current(operation, true)?;
         let claim = self.claim(operation, &before)?;
         let current = self.source_current(operation, true)?;

@@ -23,6 +23,8 @@ enum ReplyPolicy {
     Stream,
     AbsentContainer,
     ContainerOrAbsent,
+    /// One small text file out of a container's filesystem, or its authenticated 404.
+    FileOrAbsent,
 }
 
 pub(super) struct Engine {
@@ -235,9 +237,12 @@ impl Engine {
                 bytes.extend_from_slice(&data);
             }
         }
+        let may_be_absent = matches!(
+            reply,
+            ReplyPolicy::ContainerOrAbsent | ReplyPolicy::FileOrAbsent
+        );
         if matches!(reply, ReplyPolicy::AbsentContainer)
-            || matches!(reply, ReplyPolicy::ContainerOrAbsent)
-                && status == hyper::StatusCode::NOT_FOUND
+            || may_be_absent && status == hyper::StatusCode::NOT_FOUND
         {
             require(
                 status == hyper::StatusCode::NOT_FOUND,
@@ -258,6 +263,9 @@ impl Engine {
         require(success, "DEPLOYMENT_ENGINE_REFUSED")?;
         if matches!(reply, ReplyPolicy::Stream) {
             return Ok(Value::String(standard_output(&bytes)));
+        }
+        if matches!(reply, ReplyPolicy::FileOrAbsent) {
+            return archived_text(&bytes).map(Value::String);
         }
         if matches!(reply, ReplyPolicy::ContainerOrAbsent) {
             require(status == hyper::StatusCode::OK, "DEPLOYMENT_ENGINE_REFUSED")?;
@@ -390,6 +398,58 @@ impl Engine {
         self.json("DELETE", &format!("/containers/{id}?force=1"), None)
             .map(|_| ())
     }
+    /// The image the Engine holds under this ID, or `None` when it answers that it has none.
+    pub(super) fn image_or_absent(&self, id: &str) -> Result<Option<Value>> {
+        model::image_id(id)?;
+        let value = self.request_with_policy(
+            "GET",
+            &format!("/images/{id}/json"),
+            None,
+            Duration::from_secs(75),
+            0,
+            ReplyPolicy::ContainerOrAbsent,
+        )?;
+        Ok((!value.is_null()).then_some(value))
+    }
+    /// One small text file of a container's filesystem, read through the Engine without starting
+    /// anything in it; `None` when the container has no file there. `path` is a fixed absolute
+    /// path of plain characters, never a request's.
+    pub(super) fn text_file(&self, id: &str, path: &'static str) -> Result<Option<String>> {
+        model::cid(id)?;
+        require(
+            path.starts_with('/')
+                && path
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"/._-".contains(&b)),
+            "DEPLOYMENT_ENGINE_REQUEST",
+        )?;
+        let value = self.request_with_policy(
+            "GET",
+            &format!("/containers/{id}/archive?path={path}"),
+            None,
+            Duration::from_secs(75),
+            0,
+            ReplyPolicy::FileOrAbsent,
+        )?;
+        Ok(value.as_str().map(str::to_owned))
+    }
+}
+
+/// The text of the one regular file an Engine archive of a single path holds: at most 1 MiB of
+/// UTF-8. A directory, a link or anything larger is refused.
+fn archived_text(bytes: &[u8]) -> Result<String> {
+    use std::io::Read;
+    let invalid = || DeploymentError::new("DEPLOYMENT_ENGINE_METADATA_INVALID");
+    let mut archive = tar::Archive::new(bytes);
+    let mut entries = archive.entries().map_err(|_| invalid())?;
+    let mut entry = entries.next().ok_or_else(invalid)?.map_err(|_| invalid())?;
+    require(
+        entry.header().entry_type() == tar::EntryType::Regular && entry.size() <= 1 << 20,
+        "DEPLOYMENT_ENGINE_METADATA_INVALID",
+    )?;
+    let mut text = String::new();
+    entry.read_to_string(&mut text).map_err(|_| invalid())?;
+    Ok(text)
 }
 
 /// Docker's log stream of a container without a terminal: frames of an eight-byte header (the stream, three zero

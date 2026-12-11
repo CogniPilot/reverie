@@ -2,12 +2,16 @@
 { pkgs, src, dependencyConsole, imageNamespace, clientCapsule, clientManifestDigest
 , initCapsule ? import ./perf-guest-capsule.nix { inherit pkgs src; }
 , workerTools ? import ./worker-tools-capsule.nix { inherit pkgs src; }
+# The digest of the capsule manifest the laptop images carry. The office and the deployment tool make no laptop from
+# an image without this label (org.reverie.worker-tools.manifest): such an image has no tmux.
+, workerToolsManifestDigest ? builtins.hashFile "sha256" "${workerTools}/opt/reverie-worker-tools/manifest.json"
 , resourceHelper ? import ./docker-resource-helper.nix { inherit pkgs src; }
 , backendCli ? import ./backend-cli.nix { inherit pkgs src; }
 }:
 let
   validNamespace = builtins.isString imageNamespace && builtins.match "reverie-ci-plan-office-[a-f0-9]{32}" imageNamespace != null;
-  validDigest = builtins.isString clientManifestDigest && builtins.match "[a-f0-9]{64}" clientManifestDigest != null;
+  digest = value: builtins.isString value && builtins.match "[a-f0-9]{64}" value != null;
+  validDigest = digest clientManifestDigest && digest workerToolsManifestDigest;
   imageId = value: builtins.isString value && builtins.match "sha256:[a-f0-9]{64}" value != null;
   names = builtins.mapAttrs (_: role: imageNamespace + "-" + role) { source = "source"; worker = "worker"; helper = "helper"; control = "control"; };
   node = pkgs.nodejs_22;
@@ -52,6 +56,8 @@ let
       cp ${resourceHelper}/bin/reverie-docker-resources opt/reverie-worker-tools/reverie-docker-resources
       cp -r ${runtime}/opt/reverie-ci-plan-provider opt/reverie-ci-plan-provider
       test "$(sha256sum opt/reverie-worker-client/manifest.json | cut -d' ' -f1)" = '${clientManifestDigest}'
+      test "$(sha256sum opt/reverie-worker-tools/manifest.json | cut -d' ' -f1)" = '${workerToolsManifestDigest}'
+      test -f opt/reverie-worker-tools/bin/tmux && test -x opt/reverie-worker-tools/bin/tmux
       chmod -R a-w opt/reverie opt/reverie-worker-client opt/reverie-worker-tools opt/reverie-ci-plan-provider
     '';
     config = {
@@ -60,7 +66,7 @@ let
       Cmd = [];
       WorkingDir = "/tmp";
       Env = [ "HOME=/home/agent" "PATH=/opt/reverie-ci-plan-provider/bin:/opt/reverie-worker-client/bin:/opt/reverie-worker-tools/bin:/bin" "TERMINFO=/opt/reverie-worker-tools/share/terminfo" "TERMINFO_DIRS=/opt/reverie-worker-tools/share/terminfo" "LOCALE_ARCHIVE=/opt/reverie-worker-tools/share/locale/locale-archive" "LC_ALL=C.UTF-8" ];
-      Labels = { "org.reverie.worker-client.manifest" = clientManifestDigest; "org.reverie.fixture" = "ci-plan-office-v1"; "org.reverie.fixture.namespace" = imageNamespace; };
+      Labels = { "org.reverie.worker-client.manifest" = clientManifestDigest; "org.reverie.worker-tools.manifest" = workerToolsManifestDigest; "org.reverie.fixture" = "ci-plan-office-v1"; "org.reverie.fixture.namespace" = imageNamespace; };
     };
   };
   helperImage = import ./docker-resource-helper-image.nix { inherit pkgs; helper = resourceHelper; name = names.helper; };
@@ -102,5 +108,5 @@ in assert validNamespace && validDigest; {
   inherit runtime platform platformClosure helperImage mkControl;
   sourceImage = worker names.source;
   workerImage = worker names.worker;
-  metadata = { version = 1; purpose = "reverie-ci-plan-office-images-v1"; sourcePath = toString src; inherit imageNamespace clientManifestDigest; imageNames = names; controlPort = 3000; sourceUserOverrideRequired = true; controlUserOverrideRequired = true; };
+  metadata = { version = 1; purpose = "reverie-ci-plan-office-images-v1"; sourcePath = toString src; inherit imageNamespace clientManifestDigest workerToolsManifestDigest; imageNames = names; controlPort = 3000; sourceUserOverrideRequired = true; controlUserOverrideRequired = true; };
 }
