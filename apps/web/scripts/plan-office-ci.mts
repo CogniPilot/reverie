@@ -113,7 +113,49 @@ export function planOfficeCiImage(value: unknown, namespace: string, role: strin
   assert.ok(Array.isArray(image.RepoTags));
   assert.ok(image.RepoTags.includes(namespace + '-' + role + ':latest'));
   assert.ok(image.RepoTags.every((tag: unknown) => typeof tag === 'string' && tag.startsWith(namespace + '-')));
+  // A laptop image names the worker-tools capsule it was built with. One without the label has no tmux: no agent can
+  // be started in a laptop made from it, and the office and the deployment tool refuse it.
+  if (PLAN_OFFICE_CI_LAPTOP_IMAGE_ROLES.includes(role)) {
+    const labels = (image.Config as Json | null | undefined)?.Labels as Json | null | undefined;
+    assert.match(
+      String(labels?.[PLAN_OFFICE_CI_WORKER_TOOLS_LABEL]),
+      /^[a-f0-9]{64}$/,
+      'The ' + role + ' laptop image was built without the worker tools'
+    );
+  }
   return image.Id as string;
+}
+/** The images laptops are made from. Each must carry the worker-tools capsule. */
+export const PLAN_OFFICE_CI_LAPTOP_IMAGE_ROLES: readonly string[] = ['source', 'worker'];
+export const PLAN_OFFICE_CI_WORKER_TOOLS_LABEL = 'org.reverie.worker-tools.manifest';
+/**
+ * The capsule's tmux, run once in a throwaway container of the loaded laptop image: no network, a read-only root, no
+ * capabilities. The label says the capsule was built in; this shows its tmux starts in that image. The locale is the
+ * one the office gives tmux in a laptop: without a UTF-8 locale tmux exits before it answers.
+ */
+export function planOfficeCiWorkerToolsArgv(imageId: string): string[] {
+  assert.match(imageId, /^sha256:[a-f0-9]{64}$/);
+  return [
+    'run',
+    '--rm',
+    '--network',
+    'none',
+    '--read-only',
+    '--cap-drop',
+    'ALL',
+    '--security-opt',
+    'no-new-privileges',
+    '--env',
+    'LANG=C.UTF-8',
+    '--env',
+    'LC_ALL=C.UTF-8',
+    '--env',
+    'LOCALE_ARCHIVE=/opt/reverie-worker-tools/share/locale/locale-archive',
+    '--entrypoint',
+    '/opt/reverie-worker-tools/bin/tmux',
+    imageId,
+    '-V',
+  ];
 }
 /** Actual import/identity-read sequence. The caller first admits the original
  * absent tag, immutable archive and disposable disk reserve. No failed load is
@@ -133,7 +175,14 @@ export function loadPlanOfficeCiImage(
     docker('inspect-' + role, ['image', 'inspect', namespace + '-' + role + ':latest'])
   );
   assert.equal(rows.length, 1);
-  return planOfficeCiImage(rows[0], namespace, role);
+  const id = planOfficeCiImage(rows[0], namespace, role);
+  if (PLAN_OFFICE_CI_LAPTOP_IMAGE_ROLES.includes(role))
+    assert.match(
+      docker('worker-tools-' + role, planOfficeCiWorkerToolsArgv(id)),
+      /^tmux \S/,
+      'tmux of the ' + role + ' laptop image did not answer'
+    );
+  return id;
 }
 export function planOfficeCiContract(
   metadata: unknown,

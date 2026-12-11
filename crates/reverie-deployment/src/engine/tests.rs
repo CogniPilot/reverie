@@ -298,3 +298,85 @@ fn a_log_stream_keeps_standard_output_only_and_survives_a_cut_frame() {
     assert_eq!(standard_output(&stream), "{\"ok\":true}\nx");
     assert_eq!(standard_output(&[1, 0, 0]), "");
 }
+/// An Engine archive of one path: `entries` are (name, type, content).
+fn archive(entries: &[(&str, tar::EntryType, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (name, kind, content) in entries {
+        let mut header = tar::Header::new_ustar();
+        header.set_entry_type(*kind);
+        header.set_mode(0o444);
+        header.set_size(u64::try_from(content.len()).unwrap());
+        builder.append_data(&mut header, name, *content).unwrap();
+    }
+    builder.into_inner().unwrap()
+}
+#[test]
+fn an_archive_read_gives_the_text_of_its_one_regular_file_and_nothing_else() {
+    let text = br#"{"workerImageId":"sha256:aa"}"#;
+    assert_eq!(
+        archived_text(&archive(&[(
+            "boxed-runtime.json",
+            tar::EntryType::Regular,
+            text
+        )]))
+        .unwrap(),
+        String::from_utf8_lossy(text)
+    );
+    let large = vec![b'a'; (1 << 20) + 1];
+    for refused in [
+        Vec::new(),
+        b"not a tar archive".to_vec(),
+        archive(&[("reverie", tar::EntryType::Directory, b"")]),
+        archive(&[("boxed-runtime.json", tar::EntryType::Symlink, b"")]),
+        archive(&[("boxed-runtime.json", tar::EntryType::Regular, &[0xff, 0xfe])]),
+        archive(&[("boxed-runtime.json", tar::EntryType::Regular, &large)]),
+    ] {
+        assert_eq!(
+            archived_text(&refused).unwrap_err().code(),
+            "DEPLOYMENT_ENGINE_METADATA_INVALID"
+        );
+    }
+}
+#[test]
+fn a_file_read_takes_the_archive_or_the_authenticated_absence_and_no_other_reply() {
+    let found = archive(&[("boxed-runtime.json", tar::EntryType::Regular, b"{}")]);
+    for (status, body, expected) in [
+        ("200 OK", found.as_slice(), Some(Value::String("{}".into()))),
+        (
+            "404 Not Found",
+            br#"{"message":"Could not find the file"}"#.as_slice(),
+            Some(Value::Null),
+        ),
+        ("404 Not Found", b"gone".as_slice(), None),
+        ("500 Refused", br#"{"message":"failed"}"#.as_slice(), None),
+        ("200 OK", b"{}".as_slice(), None),
+    ] {
+        let fixture = Fixture::new();
+        let listener = fixture.listener.try_clone().unwrap();
+        thread::scope(|scope| {
+            let server = scope.spawn(move || {
+                let mut stream = accept(&listener);
+                assert!(read_head(&mut stream).starts_with(
+                    b"GET /containers/known/archive?path=/etc/reverie/boxed-runtime.json HTTP/1.1\r\n"
+                ));
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length:{}\r\nConnection:close\r\n\r\n",
+                    body.len()
+                )
+                .unwrap();
+                stream.write_all(body).unwrap();
+            });
+            let result = fixture.engine().request_with_policy(
+                "GET",
+                "/containers/known/archive?path=/etc/reverie/boxed-runtime.json",
+                None,
+                Duration::from_secs(2),
+                nix::unistd::getuid().as_raw(),
+                ReplyPolicy::FileOrAbsent,
+            );
+            assert_eq!(result.ok(), expected, "{status}");
+            server.join().unwrap();
+        });
+    }
+}

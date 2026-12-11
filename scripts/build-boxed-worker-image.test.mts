@@ -18,11 +18,20 @@ import {
   workerToolsMembers,
   capsuleReplacementArguments,
   build,
+  WORKER_TOOLS_LABEL,
 } from "./build-boxed-worker-image.mts";
 import { fileURLToPath } from "node:url";
 
-test("both fixed Dockerfiles replace the entire client tree before COPY and restore the inspected user", () => {
-  for (const name of ["Dockerfile.boxed-worker", "Dockerfile.worker-tools"]) {
+test("the one fixed Dockerfile replaces the entire client tree before COPY, restores the inspected user and labels the worker tools", () => {
+  // A second Dockerfile without the tools label once built a laptop image in
+  // which no agent could be started. There is one way to build a laptop image.
+  assert.deepEqual(
+    fs
+      .readdirSync(fileURLToPath(new URL("../docker/", import.meta.url)))
+      .filter((name) => /^Dockerfile\..*worker/.test(name)),
+    ["Dockerfile.worker-tools"],
+  );
+  for (const name of ["Dockerfile.worker-tools"]) {
     const lines = fs
       .readFileSync(
         fileURLToPath(new URL("../docker/" + name, import.meta.url)),
@@ -44,6 +53,11 @@ test("both fixed Dockerfiles replace the entire client tree before COPY and rest
       "/opt/reverie-worker-client",
     ]);
     assert.equal(lines.filter((line) => line.startsWith("USER ")).length, 2);
+    assert(
+      lines.includes(
+        "LABEL " + WORKER_TOOLS_LABEL + "=${REVERIE_TOOLS_MANIFEST}",
+      ),
+    );
   }
 });
 test("only the exact canonical inspected UID:GID enters the fixed restoration argument", () => {
@@ -92,7 +106,8 @@ test("capsule directories are sealed to the producer's required 0555 before COPY
 });
 const imageId = "sha256:" + "a".repeat(64),
   layer = "sha256:" + "b".repeat(64),
-  manifest = "c".repeat(64);
+  manifest = "c".repeat(64),
+  toolsManifest = "f".repeat(64);
 const base = () =>
   qualifiedImage({
     Id: imageId,
@@ -112,10 +127,16 @@ const target = () => ({
   Id: "sha256:" + "d".repeat(64),
   Config: {
     ...base().Config,
-    Env: ["PATH=/opt/reverie-worker-client/bin:/bin"],
+    Env: [
+      "PATH=/opt/reverie-worker-client/bin:/bin",
+      "TERMINFO=/opt/reverie-worker-tools/share/terminfo",
+      "TERMINFO_DIRS=/opt/reverie-worker-tools/share/terminfo",
+      "LOCALE_ARCHIVE=/opt/reverie-worker-tools/share/locale/locale-archive",
+    ],
     Labels: {
       original: "preserved",
       "org.reverie.worker-client.manifest": manifest,
+      "org.reverie.worker-tools.manifest": toolsManifest,
     },
   },
   RootFS: { Type: "layers", Layers: [layer, "sha256:" + "e".repeat(64)] },
@@ -150,12 +171,12 @@ const file = () => ({
   mode: 0o555,
 });
 test("qualified overlay preserves full source configuration and complete ordered RootFS prefix", () => {
-  assert.doesNotThrow(() => verifyOverlay(base(), target(), manifest));
+  assert.doesNotThrow(() => verifyOverlay(base(), target(), manifest, toolsManifest));
 });
 test("different source layer or reordered prefix refuses", () => {
   const value = target();
   value.RootFS.Layers.reverse();
-  assert.throws(() => verifyOverlay(base(), value, manifest));
+  assert.throws(() => verifyOverlay(base(), value, manifest, toolsManifest));
 });
 test("provider environment or identity changes refuse even with expected client label", () => {
   for (const delta of [
@@ -169,14 +190,37 @@ test("provider environment or identity changes refuse even with expected client 
         base(),
         { ...target(), Config: { ...target().Config, ...delta } },
         manifest,
+        toolsManifest,
       ),
     );
   }
 });
+test("an overlay without the worker tools is never qualified", () => {
+  // The laptop image of 2026-12-10: the client capsule and its label, and
+  // nothing of the worker tools. No agent could be started in its laptops.
+  const without = target();
+  without.Config.Env = ["PATH=/opt/reverie-worker-client/bin:/bin"];
+  delete (without.Config.Labels as Record<string, string>)[WORKER_TOOLS_LABEL];
+  assert.throws(() => verifyOverlay(base(), without, manifest, toolsManifest));
+  const unlabelled = target();
+  delete (unlabelled.Config.Labels as Record<string, string>)[
+    WORKER_TOOLS_LABEL
+  ];
+  assert.throws(() =>
+    verifyOverlay(base(), unlabelled, manifest, toolsManifest),
+  );
+  // Nothing qualifies an image without naming the capsule it must carry.
+  for (const absent of [undefined, "", "yes"])
+    assert.throws(
+      () =>
+        verifyOverlay(base(), target(), manifest, absent as unknown as string),
+      /never built without the worker tools/,
+    );
+});
 test("unexpected label changes refuse", () => {
   const value = target();
   value.Config.Labels.original = "changed";
-  assert.throws(() => verifyOverlay(base(), value, manifest));
+  assert.throws(() => verifyOverlay(base(), value, manifest, toolsManifest));
 });
 test("wrong architecture and malformed immutable IDs refuse", () => {
   assert.throws(() => qualifiedImage({ ...base(), Architecture: "arm64" }));
@@ -258,6 +302,55 @@ test("actual adapter refuses an unsupported source user before the first image m
     mode: member.mode,
   });
   fs.writeFileSync(helper, Buffer.from([0x7f, 0x45, 0x4c, 0x46]));
+  // A worker-tools capsule as its producer writes it: tmux, terminfo, locale.
+  const tools = path.join(root, "tools");
+  const toolFiles = [
+    { path: "bin/tmux", mode: 0o555 },
+    { path: "share/locale/locale-archive", mode: 0o444 },
+    { path: "share/terminfo/x/xterm", mode: 0o444 },
+  ].map((entry) => {
+    const content = Buffer.from("owned-test-" + entry.path);
+    fs.mkdirSync(path.dirname(path.join(tools, entry.path)), {
+      recursive: true,
+    });
+    fs.writeFileSync(path.join(tools, entry.path), content, {
+      mode: entry.mode,
+    });
+    fs.chmodSync(path.join(tools, entry.path), entry.mode);
+    return { ...entry, sha256: sha(content), bytes: content.length };
+  });
+  const toolsRaw = Buffer.from(
+    JSON.stringify({
+      version: 1,
+      purpose: "reverie-worker-tools-v1",
+      entry: "/opt/reverie-worker-tools/bin/tmux",
+      terminfo: "/opt/reverie-worker-tools/share/terminfo",
+      locale_archive: "/opt/reverie-worker-tools/share/locale/locale-archive",
+      files: toolFiles,
+    }),
+  );
+  fs.writeFileSync(path.join(tools, "manifest.json"), toolsRaw, {
+    mode: 0o444,
+  });
+  const argv = (withTools: boolean) => [
+    "--docker",
+    path.join(root, "docker"),
+    "--source-image",
+    imageId,
+    "--capsule",
+    capsule,
+    "--client-digest",
+    sha(raw),
+    "--helper",
+    helper,
+    "--context",
+    path.join(root, "context"),
+    "--evidence",
+    path.join(root, "evidence"),
+    "--tag",
+    "reverie-test:owned",
+    ...(withTools ? ["--tools", tools, "--tools-digest", sha(toolsRaw)] : []),
+  ];
   const calls: string[][] = [];
   const original = childProcess.spawn;
   try {
@@ -283,25 +376,20 @@ test("actual adapter refuses an unsupported source user before the first image m
       return child;
     }) as unknown as typeof childProcess.spawn;
     syncBuiltinESMExports();
+    // Without the worker tools nothing is built: refused before the context
+    // exists and before Docker is asked anything.
     await assert.rejects(
-      build([
-        "--docker",
-        path.join(root, "docker"),
-        "--source-image",
-        imageId,
-        "--capsule",
-        capsule,
-        "--client-digest",
-        sha(raw),
-        "--helper",
-        helper,
-        "--context",
-        path.join(root, "context"),
-        "--evidence",
-        path.join(root, "evidence"),
-        "--tag",
-        "reverie-test:owned",
-      ]),
+      build(argv(false)),
+      /never built without the worker tools: --tools/,
+    );
+    await assert.rejects(
+      build([...argv(false), "--tools", tools]),
+      /never built without the worker tools: --tools/,
+    );
+    assert.deepEqual(calls, []);
+    assert.equal(fs.existsSync(path.join(root, "context")), false);
+    await assert.rejects(
+      build(argv(true)),
       /canonical numeric source UID:GID/,
     );
     assert.deepEqual(calls, [["image", "inspect", imageId]]);

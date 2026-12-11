@@ -280,6 +280,7 @@ import { MAX_ROUTE_PARAM_LENGTH, ownerFor, patchOfficeSettings, resolveParentSes
 import { getLatestPlanUsage, setLatestCodexPlanUsage, setLatestAccountPlanUsage } from './plan-usage-latest.js';
 import { SubscriptionUsageReader } from '../subscription-usage.js';
 import { readSubscriptionProfiles } from '../subscription-profiles.js';
+import { refreshPlanUsage } from '../plan-usage-refresh.js';
 import { scanCodexSessionsHistory, codexThreadBySessionId } from '../codex-transcript.js';
 import { registerSubscriptionProfileRoutes } from './routes/subscription-profile-routes.js';
 import { RouteChannel } from '../rust-routes/channel.js';
@@ -5128,14 +5129,15 @@ export class WebServer extends EventEmitter {
     if (this.subscriptionRefreshInFlight) return;
     this.subscriptionRefreshInFlight = true;
     try {
-      const profiles = await readSubscriptionProfiles();
-      for (let i = 0; i < profiles.length; i += 3) {
-        const readings = await Promise.all(profiles.slice(i, i + 3).map((p) => this.subscriptionUsageReader.read(p)));
-        for (const reading of readings) setLatestAccountPlanUsage(reading);
-      }
-      // One usage sample per account every refresh, so the Plans burn rate has history
-      // even when nobody has the page open.
-      await this.planService?.rows().catch(() => {});
+      // One usage sample per account every refresh, so the Plans burn rate has history even when nobody has the page
+      // open; taken even when a reading fails or never returns (plan-usage-refresh.ts).
+      await refreshPlanUsage({
+        profiles: readSubscriptionProfiles,
+        read: (profile) => this.subscriptionUsageReader.read(profile),
+        keep: setLatestAccountPlanUsage,
+        sample: async () => this.planService?.rows(),
+        log: (line) => console.warn(line),
+      });
       this.cachedLightState = null;
       this.broadcast(SseEvent.SessionStatusTelemetry, getLatestPlanUsage());
     } catch {

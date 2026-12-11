@@ -1645,11 +1645,25 @@ exists; the journal refuses to hand such a move to a new actor. Abandoning
 takes no executor and no requester at all: it cannot issue, repeat or inspect a
 launch, and it keeps the launch record exactly as it was.
 
-**What abandoning changes.** It writes the move's journal and nothing else. The
-move is closed as `failed`; its sentence says that the office closed it on the
-owner's standing rule and what it had stopped with; the employee is no longer
-locked by it; the containers its journal named are recorded for the laptop
-rebuild. Nothing is started, stopped or removed by the abandonment itself.
+**What abandoning changes.** It stops at most one container and then writes
+the move's journal. The container is the candidate laptop the move created,
+and it is stopped only when a read made at that moment shows that nothing runs
+in it: no agent was launched there, the one that was has exited, or the laptop
+answers that its image has no tmux. A held move accounts for its candidate in
+the shared resource pool and a closed one does not. A candidate left running
+would be a container in the pool that no record names, and the pool's own
+check would then refuse every read and every limits step, for every employee
+(`BOXED_RESOURCE_FOREIGN_CHILD`), until that one laptop was rebuilt. So the
+candidate is stopped first, while the move still accounts for it. It is never
+removed here, never stopped by force, and never the employee's recorded
+laptop. A candidate in which an agent runs, or which cannot be read, is left
+as it is. When the Engine does not confirm the stop, nothing is closed: the
+move stays held and is abandoned again at the next look.
+
+The move is then closed as `failed`; its sentence says that the office closed
+it on the owner's standing rule and what it had stopped with; the employee is
+no longer locked by it; the containers its journal named are recorded for the
+laptop rebuild. Nothing is started or removed by the abandonment itself.
 
 **Where the employee is afterwards** depends on how far the move had come. A
 move switches the employee's record to the new plan and the new session
@@ -2471,6 +2485,21 @@ to its end (killed, or an image that cannot run it) is refused as
 `DEPLOYMENT_DATA_CHECK_FAILED` instead, with `detail.cause`: that says nothing
 about the data, and the update can be tried again once the cause is gone. See
 the deployment [README](../crates/reverie-deployment/README.md#checks-before-the-stop).
+
+**An update whose laptop image has no worker tools.** The office starts and
+reads an agent in a laptop through tmux, which comes with the worker-tools
+capsule of the laptop image. An office image whose runtime configuration names
+a laptop image without that capsule would make an unusable laptop for every
+employee it rebuilds or moves. The deployment refuses such an office image at
+preview, at prepare and once more before apply stops anything, with
+`DEPLOYMENT_WORKER_TOOLS_MISSING`, the laptop image's ID and the reason; the
+office keeps running and no operation is recorded. It reads the candidate's
+runtime configuration, requires the laptop image's
+`org.reverie.worker-tools.manifest` label and runs the capsule's `tmux -V` in a
+throwaway container of the laptop image. The image builder
+(`scripts/build-boxed-worker-image.mts`) no longer builds a laptop image
+without the capsule. See the deployment
+[README](../crates/reverie-deployment/README.md#the-laptop-image-of-the-new-office).
 
 **An update interrupted by a Docker restart.** A host change that restarts
 Docker while an update has the office stopped (a NixOS switch, say) stops

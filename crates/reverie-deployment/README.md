@@ -155,6 +155,33 @@ anything:
 [--compress-backup]` runs the same storage checks at any time, including before
 preview, and changes nothing.
 
+## The laptop image of the new office
+
+A boxed office (`REVERIE_RUNTIME_BACKEND=boxed-docker-v1`) makes every laptop
+from the one image its `/etc/reverie/boxed-runtime.json` names as
+`workerImageId`. It starts and reads an agent in a laptop through tmux, which
+the worker-tools capsule puts under `/opt/reverie-worker-tools`. A laptop image
+built without that capsule makes laptops in which no agent can be started, for
+every employee. Preview, prepare and apply therefore each refuse such an office
+image, before an operation is recorded, before the claim and before any stop:
+
+1. the candidate image's runtime configuration is read through the Engine out
+   of a container that is created from the image and never started;
+2. the laptop image it names must be on this host and carry the label
+   `org.reverie.worker-tools.manifest` (the digest of the capsule manifest),
+   which the image builder writes when it copied a verified capsule;
+3. `/opt/reverie-worker-tools/bin/tmux -V` is run in a throwaway container of
+   the laptop image (no network, read-only root, no capabilities) and must
+   answer.
+
+Both containers are removed afterwards. A laptop image that fails 2 or 3 is
+refused with `DEPLOYMENT_WORKER_TOOLS_MISSING`; `detail.workerImageId` names it
+and `detail.cause` says which step failed. A runtime configuration that names
+no laptop image is `DEPLOYMENT_WORKER_TOOLS_UNCONFIRMED`. The running office is
+not read or changed by the check. An office that is not boxed makes no laptops
+and is not checked. `scripts/build-boxed-worker-image.mts` no longer builds a
+laptop image without `--tools` and `--tools-digest`.
+
 The operation directory is
 `runtime/update-state/console-deployments/<operation>/` under the installation.
 Ordinary apply keeps the archive and extracted rehearsal there. To put the

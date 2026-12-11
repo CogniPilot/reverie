@@ -384,6 +384,12 @@ export function requirePlanOfficeImage(row: Json, input: Input, role: 'source' |
       assert.deepEqual(cfg.Entrypoint, ['/opt/reverie/perf/bin/reverie-worker-init']);
       assert.ok(cfg.Cmd == null || (Array.isArray(cfg.Cmd) && cfg.Cmd.length === 0));
       assert.equal((cfg.Labels as Json)['org.reverie.worker-client.manifest'], input.clientManifestDigest);
+      // A laptop image without the worker-tools capsule has no tmux: no agent can be started in its laptops.
+      assert.match(
+        String((cfg.Labels as Json)['org.reverie.worker-tools.manifest']),
+        /^[a-f0-9]{64}$/,
+        'The ' + role + ' laptop image was built without the worker tools'
+      );
     }
   }
   return cfg;
