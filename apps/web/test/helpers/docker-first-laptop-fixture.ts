@@ -360,6 +360,8 @@ export interface FirstLaptopOptions {
   readonly profile?: string;
   readonly engine?: FakeEngine;
   readonly directory?: string;
+  /** The office's check that the laptop image a new laptop is made from can host an agent. */
+  readonly usableImage?: () => Promise<unknown>;
 }
 
 export async function firstLaptopFixture(options: FirstLaptopOptions = {}) {
@@ -447,6 +449,7 @@ export async function firstLaptopFixture(options: FirstLaptopOptions = {}) {
         apiUrl: 'http://synthetic-office:3000',
         workerImageId: workerImage,
         sourceImageIds: [workerImage],
+        ...(options.usableImage ? { requireUsableWorkerImage: options.usableImage } : {}),
       },
       sessions: { saved: (id) => saved.get(id), live: () => undefined, overrides: async () => undefined },
       journal,

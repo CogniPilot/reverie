@@ -3532,16 +3532,51 @@ is unchanged, and a laptop that is not that unused source keeps
 A laptop image must carry the worker tools (tmux under
 `/opt/reverie-worker-tools`): the office starts and reads every agent through
 them. A laptop made from an image that was built without them starts and can
-host nothing. Its own read says so, and the laptop is held with
-`DOCKER_CONTINUATION_WORKER_TOOLS_MISSING` when its image is the one the
-office makes laptops from now. The supervisor then issues no rebuild for it,
-because the next laptop would be the same, and asks for an office release
-whose laptop image carries the tools. With that release running, the laptop is
-one of an image no longer in use (`DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED`)
-and is rebuilt as such. When a read or a step of a laptop fails without a
-code, the line `[docker-employee-continuation] recovery held` in the office
-log carries in `said` the last error line that the failed Engine command
-printed.
+host nothing. The office therefore decides which image it makes laptops from
+(`apps/web/src/docker-laptop-image-selection.ts`), at start and before every
+laptop it makes:
+
+- The image its runtime configuration names is used when it is usable: the
+  Engine has it, it carries the `org.reverie.worker-tools.manifest` label the
+  image builder writes with a verified capsule, and an agent can be started and
+  read in it. That last part is known from a laptop of the image that has
+  answered the office's presence read, or else from a probe: one throwaway
+  container of the image (no network, no mounts, read-only root, no
+  capabilities) in which the office runs that same presence read and
+  `tmux -V`. A probe that could not run leaves the label to decide.
+- When that image is not usable, the office makes laptops from the newest
+  laptop image it has used before that passes the same checks. It keeps a
+  private record of the images in which a laptop answered
+  (`docker-laptop-images.json` beside the company record) and also looks at the
+  images of the laptop records it holds. It logs the decision and says it once
+  in the owner's office room. Nothing needs doing: a laptop that was made from
+  the unusable image reads as one of an image no longer in use
+  (`DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED`) and is rebuilt like any such
+  laptop. The cleanup of superseded images never offers an image of that
+  record.
+- Only when no usable image is left does the office hold:
+  `DOCKER_CONTINUATION_WORKER_TOOLS_MISSING`, with the reason for the
+  configured image and for each earlier one it looked at. It makes no laptop,
+  rebuilds and moves nobody, leaves every laptop that runs as it is, looks
+  again every minute and carries on by itself once a usable image is on the
+  host.
+
+A laptop that answers that it has no tmux overrules the label and the probe:
+its image is not used again, across restarts.
+
+A rebuild and an absent-laptop reprovision ask for that decision first, before
+the seat is prepared, before the caller's last word and before any container
+is stopped or removed, so a laptop that works is never given up for one in
+which no agent can run. A plan move asks in its preflight, before the source
+laptop is stopped. While the office makes laptops from an earlier image whose
+worker client is not the one the office was built with, a plan move is refused
+in that preflight with a sentence that says so: the plan generation could not
+be installed in such a laptop, and the employee keeps the one they have.
+Rebuilds are not affected.
+
+When a read or a step of a laptop fails without a code, the line
+`[docker-employee-continuation] recovery held` in the office log carries in
+`said` the last error line that the failed Engine command printed.
 
 Effects: a new journal entry naming the previous operation is recorded first.
 Then the old source is removed by ID, without force, and only while the Engine

@@ -984,11 +984,18 @@ const CODES: Readonly<Record<string, readonly [SupervisorCodeKind, string]>> = {
     'retry-owner',
     'The office is configured with a limits helper image that the container engine does not have.',
   ],
-  // The laptop itself says so (`DOCKER_PROVIDER_VIEW_NO_TOOLS`). It is the image every new laptop of this office is
-  // made from, so a rebuild makes the same laptop again and none is issued for it.
+  // The office has no laptop image in which an agent can run: its own was built without the worker tools and no
+  // earlier one that worked is left (docker-laptop-image-selection.ts). A rebuild would make an unusable laptop, so
+  // none is issued; the step is asked again, and it goes through once a usable image is on the host. While an
+  // earlier image is left the office uses that one, and a laptop of the unusable image is one "of an image this
+  // office no longer uses", which is rebuilt.
   DOCKER_CONTINUATION_WORKER_TOOLS_MISSING: [
     'retry-owner',
-    "{name}'s laptop was made from a laptop image without the worker tools, so no agent can run in it. Every laptop this office makes now would be the same.",
+    'The office has no laptop image in which an agent can run, so it cannot make {name} a laptop: the image it is configured with was built without the worker tools, and no earlier laptop image that worked is left on this host.',
+  ],
+  DOCKER_CONTINUATION_WORKER_IMAGE_UNCONFIRMED: [
+    'retry',
+    'The office could not read its laptop image from the container engine just now.',
   ],
 
   DOCKER_CONTINUATION_PROVIDER_UNCONFIRMED: ['provider', "No running agent is confirmed in {name}'s laptop."],
@@ -1118,9 +1125,9 @@ const OWNER_STEPS: Readonly<Record<string, string>> = {
   DOCKER_RESOURCE_LEAF_WRITER_IMAGE_UNAVAILABLE:
     'Load the configured helper image or correct the office setting, then continue the laptop.',
   DOCKER_CONTINUATION_WORKER_TOOLS_MISSING:
-    'Rebuild or move nobody until this is fixed: every new laptop would be unusable. Install an office release ' +
-    'whose laptop image carries the worker tools (tmux under /opt/reverie-worker-tools). The office then rebuilds ' +
-    'this laptop as one of an image it no longer uses.',
+    'Nothing has to be done to any laptop: the office makes none until it has a usable laptop image, and it ' +
+    'looks again every minute. It needs an office release whose laptop image carries the worker tools (tmux ' +
+    'under /opt/reverie-worker-tools).',
 };
 
 export function supervisorCodeKind(code: string): SupervisorCodeKind | undefined {

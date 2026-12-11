@@ -90,10 +90,22 @@ export interface DockerEmployeeImageConfiguration {
   readonly workerGpu?: DockerWorkerGpu;
   /** The office image's seccomp profile for every new laptop: per-task `perf` (docker-laptop-seccomp.ts). */
   readonly laptopSeccomp?: DockerLaptopSeccomp;
+  /** The image new laptops are made from. An office that selects it (docker-laptop-image-selection.ts) answers with
+   * its decision of the moment here and in `clientManifestDigest`; every use reads it again. */
   readonly imageId: string;
   readonly clientManifestDigest: string;
   /** Accepted actual source base image IDs. No runtime request can add a base. */
   readonly sourceImageIds: readonly string[];
+  /**
+   * Shows that image usable, deciding it first where that is still open: asked before a laptop is made and before
+   * anything is given up for one. Refuses `DOCKER_CONTINUATION_WORKER_TOOLS_MISSING` while no laptop image in which
+   * an agent can run exists. An office without it makes laptops from the configured image as before.
+   */
+  readonly usable?: () => Promise<unknown>;
+  /** A laptop of this image answered the presence read. */
+  readonly confirmed?: (image: { readonly imageId: string; readonly clientManifestDigest: string }) => void;
+  /** A laptop of this image answered that it has no tmux. */
+  readonly withoutTools?: (imageId: string) => void;
 }
 /** Where a boxed laptop sees the office's shared local model socket. */
 export const BOXED_MODEL_SOCKET_DIRECTORY = '/run/reverie-model';
@@ -443,7 +455,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
         command,
         ephemeralJournal as EphemeralJournal,
         boxId,
-        workerImage.imageId,
+        () => workerImage.imageId,
         (row) => this.#source(row),
         (row) => this.#destination(row, () => {}, true),
         (row) => this.#storage.protectedDirectories(row),
@@ -601,10 +613,19 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       }
     }
   }
+  /** The image new laptops are made from at this moment, read once: a pair that cannot change during one check. */
+  #selectedImage(): Pick<DockerEmployeeWorkerImage, 'imageId' | 'clientManifestDigest'> {
+    return Object.freeze({
+      imageId: this.workerImage.imageId,
+      clientManifestDigest: this.workerImage.clientManifestDigest,
+    });
+  }
   async image(original: DockerEmployeeOriginal): Promise<DockerEmployeeWorkerImage> {
+    // Before a laptop is made: the image it is made from is shown to carry the worker tools, or another one is used.
+    await this.workerImage.usable?.();
     if (!this.workerImage.sourceImageIds.includes(original.imageId) && original.imageId !== this.workerImage.imageId)
       refuse('DOCKER_CONTINUATION_SOURCE_IMAGE_UNSUPPORTED');
-    return this.#imagePair(original, this.workerImage, true);
+    return this.#imagePair(original, this.#selectedImage(), true);
   }
   /** Resume an existing identity installation on the currently selected worker
    * image. The old source image was admitted when this destination was created.
@@ -621,7 +642,7 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       row.workerImage.clientManifestDigest !== this.workerImage.clientManifestDigest)
       refuse('DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED');
     const before = await this.#boundDestination(row, check, true);
-    const actual = await this.#imagePair(row.original, this.workerImage, true);
+    const actual = await this.#imagePair(row.original, this.#selectedImage(), true);
     check();
     if (!isDeepStrictEqual(actual, row.workerImage)) refuse('DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED');
     const after = await this.#boundDestination(row, check, true);
@@ -636,9 +657,12 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     current: () => void
   ): Promise<DockerEmployeeWorkerImage> {
     current();
+    // A plan move's candidate is a new laptop: its image is shown usable before the move stops anything.
+    await this.workerImage.usable?.();
+    current();
     if (!this.workerImage.sourceImageIds.includes(original.imageId) && original.imageId !== this.workerImage.imageId)
       refuse('DOCKER_CONTINUATION_SOURCE_IMAGE_UNSUPPORTED');
-    const result = await this.#imagePair(original, this.workerImage, false);
+    const result = await this.#imagePair(original, this.#selectedImage(), false);
     current();
     return result;
   }
@@ -985,6 +1009,34 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       agent: seen.agent,
       ...(used !== undefined && Number.isSafeInteger(used) ? { cpuUsedMs: used } : {}),
     };
+  }
+  /**
+   * Whether the running laptop this record names answers, itself, that its image carries no tmux
+   * (`DOCKER_PROVIDER_VIEW_NO_TOOLS`). No agent can be started in such a laptop, so none runs in it: for a decision
+   * to stop or discard it, it is as empty as one whose read finds no agent. Read-only. It is never a reason to
+   * start anything in it, which is why the reads that admit a launch refuse on that answer instead. False for a
+   * laptop that does not run or answers anything else; a read that fails throws.
+   */
+  async laptopWithoutTools(row: DockerEmployeeContinuationRecord): Promise<boolean> {
+    if (!row.destination) return false;
+    const raw = await this.#destination(row, () => {}, true);
+    if (!raw?.State.Running || raw.Id !== row.destination.containerId) return false;
+    const output = await this.command.run([
+      'exec',
+      ...DOCKER_PROVIDER_VIEW_ENV,
+      raw.Id,
+      '/opt/reverie-worker-client/bin/node',
+      '--input-type=commonjs',
+      '-e',
+      DOCKER_PROVIDER_VIEW_PROGRAM,
+      '--',
+      ...dockerProviderRuntimeArguments(row.version === 3 ? row.planReplacement.runtimeNamespace : undefined),
+      'presence',
+      row.request.sessionId,
+      row.request.operationId,
+      this.providerHooks(row).kind,
+    ]);
+    return output === DOCKER_PROVIDER_VIEW_NO_TOOLS;
   }
   /** Whether the Engine lists no container of exactly this ID, in any state. A census that fails says nothing. */
   async #positivelyAbsent(containerId: string): Promise<boolean> {
@@ -1842,10 +1894,14 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
       requireCurrent();
       if (text === DOCKER_PROVIDER_VIEW_NO_TOOLS) this.#withoutTools(b.imageId);
       // The retained pane of an exited provider hosts no provider process.
-      if (text === 'ABSENT\n' || exitedProvider(text)) return null;
+      if (text === 'ABSENT\n' || exitedProvider(text)) {
+        this.#toolsAnswered(b.imageId, checked.workerImage.clientManifestDigest);
+        return null;
+      }
       if (Buffer.byteLength(text) > 1024) refuse('DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
       const value = providerPane.parse(JSON.parse(text));
       if (value.hooks.kind !== hooks.kind) refuse('DOCKER_CONTINUATION_PROVIDER_HEALTH_CHANGED');
+      this.#toolsAnswered(b.imageId, checked.workerImage.clientManifestDigest);
       return value;
     };
     const first = await pane(),
@@ -2198,11 +2254,27 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
    * would make the same laptop again. One of an earlier image is a laptop of an image this office no longer uses.
    */
   #withoutTools(imageId: string): never {
+    // The laptop's own answer overrules whatever the image's label or a probe of it said. Where the office can make
+    // laptops from another image (docker-laptop-image-selection.ts) it does so from the next ask on, and this laptop
+    // is then one of an image no longer in use, which is rebuilt. Only while it has no other image is this held.
+    try {
+      this.workerImage.withoutTools?.(imageId);
+    } catch {
+      // Recording the answer is never part of the read.
+    }
     return refuse(
       imageId === this.workerImage.imageId
         ? 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING'
         : 'DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED'
     );
+  }
+  /** A presence read of a laptop of this image answered: recorded as an image in which an agent can run. */
+  #toolsAnswered(imageId: string, clientManifestDigest: string): void {
+    try {
+      this.workerImage.confirmed?.({ imageId, clientManifestDigest });
+    } catch {
+      // Recording the answer is never part of the read.
+    }
   }
   async #provider(
     original: DockerEmployeeOriginal,
@@ -2226,12 +2298,22 @@ export class DockerEmployeeEngine implements DockerContinuationEngine {
     ]);
     if (!isDeepStrictEqual(this.providerHooks(row), hooks)) refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
     if (output === DOCKER_PROVIDER_VIEW_NO_TOOLS) this.#withoutTools(original.imageId);
-    if (output === 'ABSENT\n') return { kind: 'absent' };
+    // Every other answer the read gives comes after it found the image's tmux: an agent can run in this image.
+    const answered = () =>
+      this.#toolsAnswered(original.imageId, row.workerImage.clientManifestDigest);
+    if (output === 'ABSENT\n') {
+      answered();
+      return { kind: 'absent' };
+    }
     const exit = exitedProvider(output);
-    if (exit) return { kind: 'exited', exit };
+    if (exit) {
+      answered();
+      return { kind: 'exited', exit };
+    }
     if (Buffer.byteLength(output) > 1024) refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
     if (providerPane.parse(JSON.parse(output)).hooks.kind !== hooks.kind)
       refuse('DOCKER_CONTINUATION_PROVIDER_VIEW_CHANGED');
+    answered();
     return {
       kind: 'running',
       operationId: row.request.operationId,

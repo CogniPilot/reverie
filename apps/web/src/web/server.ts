@@ -2799,6 +2799,14 @@ export class WebServer extends EventEmitter {
     });
     dockerRuntime?.bindPlanMoves(planMoves);
     dockerRuntime?.bindSeatAccounts(this.planService);
+    // What the office decided about its own laptop image, where that is not the configured one, told once in the
+    // owner's office room (docker-laptop-image-selection.ts). False while there is no room: it is tried again.
+    dockerRuntime?.bindOwnerNotice((text) => {
+      const room = fullAccessAlertRoom(this.chatroomService.rooms(), undefined);
+      if (!room || room.archivedAt) return false;
+      this.chatroomService.post(room.id, { kind: 'system', name: 'Laptops' }, text, 'all', { deliver: false });
+      return true;
+    });
     if (dockerRuntime) {
       // One Claude or Codex plan sign-in is held by the office and by every laptop that was given a copy of it, and each
       // copy is renewed by a different client. This keeps them the same sign-in (plan-signin-sync.ts says how).

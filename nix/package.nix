@@ -124,6 +124,7 @@ let
         test/docker-employee-continuation-http.test.ts \
         test/docker-absent-reprovision.test.ts \
         test/docker-first-laptop.test.ts test/docker-first-laptop-hire.test.ts \
+        test/docker-laptop-image-selection.test.ts test/docker-worker-tools-probe.test.ts \
         test/employee-disk-budget.test.ts test/employee-disk-budget-service.test.ts \
         test/employee-model-policy.test.ts test/employee-model-service.test.ts test/routes/employee-model-routes.test.ts \
         test/assignment-goal-policy.test.ts test/assignment-goal-service.test.ts \
@@ -489,7 +490,7 @@ let
         test/path-picker-sort.test.ts test/path-picker-ui.test.ts test/person-row-actions.test.ts test/phone-status-ui.test.ts \
         test/pi-cli-resolver.test.ts test/pi-mode.test.ts test/plan-move-auth.test.ts test/plan-move-processes.test.ts \
         test/plan-move-store.test.ts test/plan-move-docker-journal.test.ts test/plan-move-docker-runner.test.ts test/docker-plan-move-requester.test.ts test/docker-plan-move-capacity.test.ts test/plan-move.test.ts test/plan-request-refusal-reason.test.ts test/plan-usage-chip.test.ts \
-        test/plan-usage-collection-flip.test.ts test/plan-usage-latest.test.ts test/plan-usage-marks.test.ts test/plan-usage-refresh.test.ts test/plans-page-routes.test.ts \
+        test/plan-usage-collection-flip.test.ts test/plan-usage-latest.test.ts test/plan-usage-history-errors.test.ts test/plan-usage-marks.test.ts test/plan-usage-refresh.test.ts test/plans-page-routes.test.ts \
         test/plans-roles.test.ts test/plans-statusline-usage.test.ts
       npm test -- test/plans-usage-resets.test.ts test/preview-envelope.test.ts test/previews-ui.test.ts test/proc-walk-bounds.test.ts \
         test/plan-move-owner-abandon.test.ts test/docker-plan-candidate-release.test.ts test/plan-move-step-watch.test.ts test/plan-move-owed-handoff.test.ts test/employee-supervisor-policy.test.ts test/employee-supervisor.test.ts test/employee-supervisor-office.test.ts test/docker-employee-supervisor-laptops.test.ts test/docker-supervisor-abandoned-candidate.test.ts test/office-self-restart.test.ts test/docker-worker-gpu-availability.test.ts test/employee-supervisor-gpu.test.ts test/employee-supervisor-ladder-fixes.test.ts test/supervisor-escalation.test.ts test/cli-agent-api.test.ts test/worker-client-follow.test.ts test/worker-client-refresh.test.ts test/employee-supervisor-requested-rebuild.test.ts test/docker-provider-view-absent.test.ts test/employee-supervisor-pool.test.ts test/docker-supervisor-pool.test.ts test/docker-storage-identity-journal.test.ts test/docker-laptop-limit-upkeep.test.ts test/chatroom-delivery-unsent-wake.test.ts test/company-supervisor-route.test.ts test/process-exit-wait.test.ts test/prompt-cache-status.test.ts test/provider-hold-reconcile.test.ts test/provider-launch-publication.test.ts test/native-custom-model-preflight.test.ts test/pty-interactive.test.ts test/push-endpoint-validation.test.ts \

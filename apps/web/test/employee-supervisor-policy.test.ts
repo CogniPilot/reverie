@@ -953,7 +953,9 @@ describe('employee supervisor: limits a reload of the service manager reset', ()
   });
 });
 
-describe('employee supervisor: a laptop made from an office image without the worker tools', () => {
+describe('employee supervisor: an office that has no laptop image in which an agent can run', () => {
+  // Only this is held. While an earlier laptop image that worked is left, the office makes laptops from that one,
+  // and a laptop of the unusable image reads as one of an image no longer in use, which is rebuilt (below).
   const CODE = 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING';
   /** As observed: the laptop was started and runs, its set-up stands at `start-issued` and offers only a read. */
   const made = () => {
@@ -964,14 +966,30 @@ describe('employee supervisor: a laptop made from an office image without the wo
     };
   };
 
-  it('says what is wrong with the office image and whose step it is, instead of a read that failed', () => {
+  it('says exactly why the office holds, and that nothing has to be done to a laptop', () => {
     const result = assessEmployee(made(), since(0, 'code:' + CODE), ON, MINUTE);
     expect(result).toMatchObject({ condition: 'needs-owner', code: CODE, next: { action: null } });
     expect(result.sentence).toBe(
-      "Stan's laptop was made from a laptop image without the worker tools, so no agent can run in it. Every laptop this office makes now would be the same."
+      'The office has no laptop image in which an agent can run, so it cannot make Stan a laptop: the image it is configured with was built without the worker tools, and no earlier laptop image that worked is left on this host.'
     );
-    expect(result.needsHuman).toMatch(/^Rebuild or move nobody until this is fixed/);
-    expect(dockerRecoveryGuidance(CODE)).toMatchObject({ allowedActions: ['observe'] });
+    expect(result.needsHuman).toMatch(/^Nothing has to be done to any laptop: the office makes none until it has a usable laptop image/);
+    expect(result.needsHuman).toContain('office release whose laptop image carries the worker tools');
+    const guidance = dockerRecoveryGuidance(CODE)!;
+    expect(guidance.allowedActions).toEqual(['observe']);
+    expect(guidance.message).toContain('no earlier laptop image that worked is left on this host');
+    expect(guidance.message).toContain('carries on by itself');
+  });
+
+  it('rebuilds a laptop of the unusable image once the office makes laptops from another one', () => {
+    // What the engine answers for the same laptop when the office fell back to the last image that worked.
+    const CHANGED = 'DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED';
+    expect(supervisorCodeKind(CHANGED)).toBe('rebuild');
+    expect(supervisorCodeKind(CODE)).toBe('retry-owner');
+    // A read of the image that the container engine could not answer is asked again, never held for the owner.
+    expect(supervisorCodeKind('DOCKER_CONTINUATION_WORKER_IMAGE_UNCONFIRMED')).toBe('retry');
+    expect(dockerRecoveryGuidance('DOCKER_CONTINUATION_WORKER_IMAGE_UNCONFIRMED')).toMatchObject({
+      allowedActions: ['retry'],
+    });
   });
 
   it('never rebuilds for it, however long it lasts: the next laptop would be the same', () => {

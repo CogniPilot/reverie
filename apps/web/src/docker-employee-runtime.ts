@@ -78,6 +78,7 @@ import { registerDockerOwnerStopRoutes } from './web/routes/docker-owner-stop-ro
 import { DockerEmployeeSessionProvider } from './docker-employee-session-provider.js';
 import { DockerFirstLaptop } from './docker-first-laptop.js';
 import { DockerFirstLaptopJournal } from './docker-first-laptop-journal.js';
+import { DockerLaptopImageRecord, DockerLaptopImageSelection } from './docker-laptop-image-selection.js';
 import { readLegacyDockerPolicyProposal, parseBoxedConfigurationJson } from './docker-employee-policy-import.js';
 import { describeUnknownKey, parseKeepingUnknownKeys } from './unknown-keys.js';
 import { OfficeWorkerClient, registerWorkerClientRoutes } from './worker-client-office.js';
@@ -147,6 +148,7 @@ interface Attached {
   absent: DockerAbsentReprovision;
   firstLaptop: DockerFirstLaptop;
   command: PackagedDockerEngineCommand;
+  laptopImages: DockerLaptopImageSelection;
 }
 function config(): {
   value: z.infer<typeof DockerRuntimeConfiguration>;
@@ -308,6 +310,8 @@ export class DockerEmployeeRuntime {
   #absentPlanMoves?: DockerAbsentReprovisionPlanMoves;
   #seatPlans?: Pick<PlanService, 'account'>;
   #launchSignIn?: (employeeId: string) => Promise<void>;
+  /** Posts one message in the owner's office room; true once posted (bindOwnerNotice). */
+  #ownerNotice?: (text: string) => boolean;
   #restorationReports: readonly DockerExistingViewRestoration[] = [];
   readonly #restorationFailures = new Map<string, unknown>();
   #restoring?: Promise<readonly DockerExistingViewRestoration[]>;
@@ -564,14 +568,44 @@ export class DockerEmployeeRuntime {
       }, revisions);
     // The image's own profile for every laptop made from now on. An image without one makes laptops as before.
     const laptopSeccomp = readLaptopSeccomp();
+    // Which image laptops are made from: the configured one when an agent can run in it, else the last one that
+    // worked (docker-laptop-image-selection.ts). Everything below that makes a laptop reads it at each use.
+    const laptopImages = new DockerLaptopImageSelection({
+      command,
+      configured: { imageId: configuration.workerImageId, clientManifestDigest: configuration.clientManifestDigest },
+      record: new DockerLaptopImageRecord(join(dirname(company.store.file), 'docker-laptop-images.json')),
+      used: () =>
+        store
+          .resourceInventory()
+          .filter((row) => row.phase === 'provider-issued' || row.phase === 'ready')
+          .map((row) => ({
+            imageId: row.workerImage.imageId,
+            clientManifestDigest: row.workerImage.clientManifestDigest,
+          })),
+      runtimeCurrent: () => {
+        if (!this.current()) throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_RUNTIME_CHANGED');
+      },
+      tell: (text) => this.#ownerNotice?.(text) === true,
+    });
+    // The configured laptop image stays an accepted source while laptops are made from another one: a laptop or an
+    // unused source that was made from it is then read as one of an image no longer in use, which the office
+    // rebuilds, and not as a container of an image it has never heard of.
+    const laptopSources = Object.freeze([...new Set([...configuration.sourceImageIds, configuration.workerImageId])]);
     const engine = new DockerEmployeeEngine(
       command,
       configuration.deployment,
       resources,
       {
-        imageId: configuration.workerImageId,
-        clientManifestDigest: configuration.clientManifestDigest,
-        sourceImageIds: configuration.sourceImageIds,
+        get imageId() {
+          return laptopImages.effective().imageId;
+        },
+        get clientManifestDigest() {
+          return laptopImages.effective().clientManifestDigest;
+        },
+        sourceImageIds: laptopSources,
+        usable: () => laptopImages.require(),
+        confirmed: (image) => laptopImages.confirmed(image),
+        withoutTools: (imageId) => laptopImages.withoutTools(imageId),
         ...(configuration.workerGpu ? { workerGpu: configuration.workerGpu } : {}),
         ...(laptopSeccomp ? { laptopSeccomp } : {}),
       },
@@ -700,8 +734,11 @@ export class DockerEmployeeRuntime {
         deployment: configuration.deployment,
         boxId,
         apiUrl: configuration.apiUrl,
-        workerImageId: configuration.workerImageId,
+        get workerImageId() {
+          return laptopImages.effective().imageId;
+        },
         sourceImageIds: configuration.sourceImageIds,
+        requireUsableWorkerImage: () => laptopImages.require(),
       },
       {
         saved: (id) => ctx.store.getSession(id) ?? undefined,
@@ -760,8 +797,11 @@ export class DockerEmployeeRuntime {
         deployment: configuration.deployment,
         boxId,
         apiUrl: configuration.apiUrl,
-        workerImageId: configuration.workerImageId,
+        get workerImageId() {
+          return laptopImages.effective().imageId;
+        },
         sourceImageIds: configuration.sourceImageIds,
+        requireUsableWorkerImage: () => laptopImages.require(),
       },
       sessions: {
         saved: (id) => ctx.store.getSession(id) ?? undefined,
@@ -794,6 +834,12 @@ export class DockerEmployeeRuntime {
         deployment: configuration.deployment,
         boxId,
         workerImageId: configuration.workerImageId,
+        // The image laptops are made from while the configured one cannot be used, and every image that could be:
+        // never removed as a leftover.
+        knownGoodImageIds: () => [
+          laptopImages.effective().imageId,
+          ...laptopImages.knownGoodImageIds(),
+        ],
         sourceImageIds: configuration.sourceImageIds,
         helperImageIds: [
           configuration.helperImageId,
@@ -837,7 +883,19 @@ export class DockerEmployeeRuntime {
       absent,
       firstLaptop,
       command,
+      laptopImages,
     };
+    // At start, before anyone asks for a laptop: the office reads its own laptop image and, where no agent can run
+    // in it, settles on the last one that worked. Whatever this finds is logged; a failed read is made again at the
+    // first laptop that is asked for.
+    void laptopImages.resolve().catch(() => {
+      console.warn('[docker] the laptop image could not be read from the container engine at start; it is read again when a laptop is made');
+    });
+  }
+  /** Server composition only: one message in the owner's office room, true once it is posted. Until it is bound,
+   * what the office decides about its laptop image is logged only and told when the decision is next looked at. */
+  bindOwnerNotice(post: (text: string) => boolean): void {
+    this.#ownerNotice = post;
   }
   /** Server composition only: the in-memory owner of the private move journal.
    * Until it is bound, an absent-laptop reprovision is refused. */
@@ -1034,7 +1092,7 @@ export class DockerEmployeeRuntime {
     const a=this.#attached;if(!a||!this.current())return;
     if(!(moves instanceof PlanMoveStore)||(this.#planMoves&&this.#planMoves!==moves))throw Error('Original private plan journal required');this.#planMoves=moves;
     const current=()=>{if(!this.current()||this.#attached!==a||a.company.store.publicationUnconfirmed)throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_RUNTIME_CHANGED');};
-    return new DockerPlanMoveActor({company:a.company,ctx:a.ctx,plans,moves,chat,store:a.store,engine:a.engine,provider:a.provider,configuration:this.selected.value,boxId:dockerContinuationDigest({instanceId:this.#key.instanceId,deployment:this.selected.value.deployment}),approvedPoolCpuMax:()=>a.cpuCeiling.acceptedCpuMax(),authentication:this.authentication,revisions:a.resourceRevisions.revisions,repairs:a.repairs,current,renewPublishedView:(row,session,admitted)=>this.#renewPublishedPlanView(row,session,admitted),
+    return new DockerPlanMoveActor({company:a.company,ctx:a.ctx,plans,moves,chat,store:a.store,engine:a.engine,provider:a.provider,configuration:this.selected.value,laptopImage:()=>a.laptopImages.effective(),boxId:dockerContinuationDigest({instanceId:this.#key.instanceId,deployment:this.selected.value.deployment}),approvedPoolCpuMax:()=>a.cpuCeiling.acceptedCpuMax(),authentication:this.authentication,revisions:a.resourceRevisions.revisions,repairs:a.repairs,current,renewPublishedView:(row,session,admitted)=>this.#renewPublishedPlanView(row,session,admitted),
       requireReconciledSourcePool: (row, admitted) => a.pool.requirePlanSourcePool(row, admitted),
       recoveryHelper: a.recoveryHelper,
       recoverPublishedPlanView: async (row, authDigest, admitted) => {
@@ -1360,6 +1418,9 @@ export class DockerEmployeeRuntime {
     // An approved group CPU ceiling the kernel no longer shows (the host restarted) is put back: on the first
     // pass and every thirtieth after it. A refusal changes nothing and is read again then.
     if (this.#tick % 30 === 1) await a.cpuCeiling.reconcile().catch(() => undefined);
+    // A laptop image the office fell back from, or holds for, is looked at again on its own schedule: the hold ends
+    // by itself once a usable image is on the host. A decision that stands costs nothing here.
+    void a.laptopImages.resolve().catch(() => undefined);
     let converged = true;
     const results = await this.#convergeResources().catch((error: unknown) => {
       if (!this.current()) throw error;
