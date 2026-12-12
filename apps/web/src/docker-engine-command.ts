@@ -327,6 +327,10 @@ class ResourceProbeReadRace extends Error {
   }
 }
 Object.freeze(ResourceProbeReadRace.prototype);
+/** The race's code, for a record that keeps codes and never messages. */
+export function dockerResourceProbeRaceCode(error: unknown): 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED' | undefined {
+  return error instanceof ResourceProbeReadRace ? 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED' : undefined;
+}
 export function dockerResourceProbeReadRace(error: unknown, args: readonly string[]): boolean {
   if (!(error instanceof ResourceProbeReadRace) || !probeArgs(args)) return false;
   try {

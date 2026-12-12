@@ -112,6 +112,8 @@ export interface PlanMoveRecord {
   phase: PlanMovePhase;
   at: number;
   error?: string;
+  /** The code of the coded refusal that ended the move's last step, beside error's text. Absent when it had none. */
+  errorCode?: string;
   requestDigest?: string;
   sourceStopRequested?: boolean;
   sourceCleanupVerified?: boolean;
