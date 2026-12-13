@@ -168,7 +168,11 @@
       # (nix/build-policy.nix). It chooses the defaults below; an argument the
       # caller passes explicitly, such as baseImage, keeps the variant it was built with.
       lib.mkBoxedWebsiteImage = { system, runtimeConfiguration, runChecks ? true,
-        baseImage ? (selectPackages system runChecks).dockerImage, baseConfig ? baseImage.reverieConfig,
+        # An existing GPU selection should not silently yield the CPU-only office.
+        gpuCapability ? null,
+        baseImage ? (if (runtimeConfiguration.workerGpu or null) != null
+          then self.lib.mkContainerGpuImage { inherit system runChecks; capability = gpuCapability; }
+          else (selectPackages system runChecks).dockerImage), baseConfig ? baseImage.reverieConfig,
         privateAccessRuntime ? null, clientCapsule ? (selectPackages system runChecks).workerClientCapsule,
         # The release producer may qualify return to one exact original website image.
         compatibleRollbackSource ? null,
@@ -179,7 +183,7 @@
           inherit baseImage baseConfig runtimeConfiguration privateAccessRuntime clientCapsule laptopTaskPerfPolicy compatibleRollbackSource;
           gpuProjectionCompiler = (selectPackages system runChecks).containerRuntime;
         };
-      lib.mkContainerGpuImage = { system, capability ? "", runChecks ? true,
+      lib.mkContainerGpuImage = { system, capability ? null, runChecks ? true,
         baseImage ? (selectPackages system runChecks).dockerImage,
         baseConfig ? baseImage.reverieConfig }:
         import ./nix/container-gpu-image.nix {

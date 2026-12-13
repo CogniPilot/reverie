@@ -86,7 +86,7 @@ if printf '%s' "$metadata" | jq -e '.[0] |
   ((.HostConfig.DeviceRequests // []) | length) > 0 or
   ((.HostConfig.Devices // []) | length) > 0 or
   (.Config.Env // [] | any(startswith("REVERIE_GPU_PUBLISHER=")))' >/dev/null; then
-  echo 'Use the existing Docker deployment definition to update a GPU or device-passthrough container.' >&2
+  echo 'Keep the GPU profile. For a registered Docker office use reverie-deployment preview with the paired GPU image (docs/container-gpu.md). For Compose use the existing GPU deployment definition.' >&2
   exit 1
 fi
 h_participates=0

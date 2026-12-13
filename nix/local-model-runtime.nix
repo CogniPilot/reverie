@@ -6,8 +6,9 @@ let
     config = {
       allowUnfree = true;
       cudaSupport = capability != "";
+    } // (if capability == null then {} else {
       cudaCapabilities = if capability == "" then [] else [ capability ];
-    };
+    });
   };
 in pkgs.llama-cpp.override {
   cudaSupport = capability != "";

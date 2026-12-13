@@ -15,6 +15,21 @@ Docker socket or host service-control capability.
 
 ## Build and start
 
+Docker is the preferred setup engine. When the selected image includes the GPU
+publisher, `scripts/setup.sh` checks for a single NVIDIA CDI UUID and tests it
+in an isolated container before passing it to the office. Use `--no-gpu` to
+opt out. Missing or ambiguous devices leave the office on CPU. Use the Compose
+profile below to select a specific card. The published CPU image stays CPU-only.
+Use the [registered deployment client](../crates/reverie-deployment/README.md)
+for existing boxed installations so the model container, laptop networks and
+protected website profile survive the update.
+
+`mkBoxedWebsiteImage` selects the GPU overlay when the runtime configuration
+includes `workerGpu`. An explicit base image still takes precedence. GPU builds
+use the Nixpkgs CUDA architecture defaults unless you supply `gpuCapability`
+for a boxed image or `capability` for the overlay. This packaging choice
+does not grant a laptop access to a device.
+
 Build the image for the selected GPU compute capability, for example `8.6`:
 
 ```bash

@@ -12,7 +12,7 @@
 # Options: --port N (default 3000), --name NAME (default reverie; also the volumes NAME-data and NAME-home),
 #          --image REF (default ghcr.io/cognipilot/reverie), --with-claude-code (installs that CLI at start,
 #          under your own account and its license), --with-tailscale (private HTTPS),
-#          --engine docker|podman.
+#          --engine docker|podman (Docker preferred), --no-gpu to disable automatic single-card NVIDIA CDI access.
 # The server listens on 127.0.0.1 only. Expose it further only behind your own authenticated proxy or tunnel.
 set -euo pipefail
 
@@ -33,7 +33,7 @@ if [ "${1:-}" = --print-image-repository ]; then
 fi
 
 image=$(image_repository) version=latest port=3000 name=reverie engine= mode=install dry=0 clis=
-offline=0 archive=./reverie-image.tar tailscale=0
+offline=0 archive=./reverie-image.tar tailscale=0 gpu=auto
 while [ $# -gt 0 ]; do
   case "$1" in
     --version) version=${2#v}; shift ;;
@@ -47,6 +47,7 @@ while [ $# -gt 0 ]; do
       ;;
     --with-claude-code) clis="claude" ;;
     --with-tailscale) tailscale=1 ;;
+    --no-gpu) gpu=off ;;
     --rollback) mode=rollback ;;
     --password) mode=password ;;
     --owner) mode=owner ;;
@@ -64,8 +65,8 @@ if [ "$offline" = 1 ] && [ "$mode" != install ]; then
 fi
 
 if [ -z "$engine" ]; then
-  if command -v podman >/dev/null 2>&1; then engine=podman
-  elif command -v docker >/dev/null 2>&1; then engine=docker
+  if command -v docker >/dev/null 2>&1; then engine=docker
+  elif command -v podman >/dev/null 2>&1; then engine=podman
   else
     echo "Reverie needs Docker or Podman. Install one (https://podman.io or https://docs.docker.com/engine/install/)," >&2
     echo "then run this script again." >&2
@@ -102,8 +103,28 @@ pull() {
   fi
 }
 
+# Check before either rollout or rollback can stop the old office.
+if [ "$dry" = 0 ] && exists; then
+  mounts=$("$engine" container inspect --format '{{range .Mounts}}{{println .Destination}}{{end}}' "$name")
+  if grep -Fxq /run/reverie-control <<<"$mounts"; then
+    echo "Use reverie-deployment for a registered Docker office." >&2
+    exit 1
+  fi
+fi
+
 start() {  # start IMAGE_REF: replace the container, keep both volumes
-  local tailscale_options=()
+  local tailscale_options=() devices=() gpu_options=()
+  if [ "$engine" = docker ] && [ "$gpu" = auto ] && [ "$dry" = 0 ] && \
+      "$engine" image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$1" | grep -q '^REVERIE_GPU_PUBLISHER='; then
+    mapfile -t devices < <("$engine" info --format '{{range .DiscoveredDevices}}{{println .ID}}{{end}}' 2>/dev/null |
+      grep -E '^nvidia\.com/gpu=GPU-[a-fA-F0-9]{8}(-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12}$')
+    if [ "${#devices[@]}" = 1 ] && "$engine" run --rm --network none --read-only --cap-drop ALL \
+        --device "${devices[0]}" --entrypoint /bin/tini "$1" --version >/dev/null 2>&1; then
+      gpu_options=(--device "${devices[0]}")
+    else
+      echo "No single usable NVIDIA CDI device found. Starting without a GPU." >&2
+    fi
+  fi
   if [ "$tailscale" = 1 ]; then
     if [ "$dry" = 0 ] && [ "$("$engine" image inspect --format '{{index .Config.Labels "org.reverie.tailscale"}}' "$1")" != 1 ]; then
       echo "The selected image does not support --with-tailscale." >&2
@@ -121,6 +142,7 @@ start() {  # start IMAGE_REF: replace the container, keep both volumes
     --mount "type=volume,src=$volume,dst=/instances" \
     --mount "type=volume,src=$home_volume,dst=/home/agent" \
     --env "REVERIE_INSTALL_CLIS=$clis" \
+    "${gpu_options[@]}" \
     "${tailscale_options[@]}" \
     "$1"
 }
