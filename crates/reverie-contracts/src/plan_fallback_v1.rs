@@ -1,4 +1,5 @@
 //! Private inputs and results for automated plan destination policies.
+use crate::plan_rebalance_v1;
 use reverie_core::plan_fallback::{Candidate, Destination, Policy, Refusal, Selection};
 use serde::{Deserialize, Serialize};
 
@@ -11,6 +12,7 @@ pub struct Request {
     pub plans: Vec<ObservedPlan>,
     pub policy: ObservedPolicy,
     pub selection: Option<RequestedSelection>,
+    pub rebalance: Option<plan_rebalance_v1::Request>,
 }
 
 #[derive(Deserialize)]
@@ -91,6 +93,10 @@ impl<'a> From<&'a RequestedSelection> for Selection<'a> {
 pub struct Reply {
     pub refusals: Vec<Option<RefusalView>>,
     pub destination: Option<DestinationView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub projections: Option<Vec<Option<plan_rebalance_v1::View>>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub order: Option<Vec<usize>>,
 }
 
 #[derive(Serialize)]

@@ -22,6 +22,7 @@ pub mod plan_burn;
 pub mod plan_fallback;
 pub mod plan_pace;
 pub mod plan_quota;
+pub mod plan_rebalance;
 pub mod plan_sampling;
 pub mod posix_path;
 pub mod posix_text;

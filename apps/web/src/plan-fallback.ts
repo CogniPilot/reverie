@@ -30,7 +30,7 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { PlanMoveError, type PlanMoveExecutor, type PlanMoveRecord, type PlanMoves } from './plan-move.js';
-import { chooseFallbackTarget, targetRefusals } from './plan-fallback-decisions.js';
+import { chooseFallbackTarget, planClock, projectedFallbackPlans, targetRefusals } from './plan-fallback-decisions.js';
 import {
   PLAN_FALLBACK_POLICY,
   bottomRows,
@@ -61,13 +61,8 @@ import {
 import type { SupervisorReport } from './employee-supervisor.js';
 import {
   describeForecast,
-  fitRefusal,
-  forecastPlan,
   forecastReason,
   PLAN_FORECAST_POLICY,
-  shareOf,
-  spreadOf,
-  spreadOrder,
   type ForecastNoticeOutcome,
   type PlanForecast,
   type PlanForecastPolicy,
@@ -359,7 +354,10 @@ export class PlanFallback {
   async planView(): Promise<readonly PlanFallbackPlanView[]> {
     const now = this.ports.now();
     const plans = await this.#plans(this.ports.employees(), true);
-    const refusals = await targetRefusals({ plans, now, policy: this.policy });
+    const { refusals, projections } = await projectedFallbackPlans({
+      plans, now, policy: this.policy, forecastPolicy: this.forecastPolicy,
+      project: () => ({ on: 0, moved: 0 }),
+    });
     return plans.map((plan, index) => {
       const notTarget = this.#limitRefusal(plan) ?? refusals[index]?.why,
         mark = this.#active(plan.id),
@@ -370,7 +368,7 @@ export class PlanFallback {
         ...(notTarget ? { notTarget } : {}),
         ...(mark ? { unusableReason: mark.reason } : {}),
         ...(limit ? { limit } : {}),
-        forecast: forecastPlan(plan, now, this.forecastPolicy),
+        forecast: projections[index]!.forecast,
         ...(spread ? { spread: { need: spread.need, moved: this.#movedOff(plan.id, now) } } : {}),
       };
     });
@@ -608,9 +606,14 @@ export class PlanFallback {
     const limited = this.#limitRefusal(target);
     if (limited) return limited;
     if (kind !== 'away' && kind !== 'limit') {
-      const [strict] = await targetRefusals({ plans: [target], now, policy: this.policy });
-      return this.#limitRefusal(target) ?? strict?.why
-        ?? (kind === 'rebalance' ? this.#spreadRefusal(employee.plan!, target, now) : undefined);
+      const from = employee.plan!;
+      const spread = kind === 'rebalance' ? this.#spreads.get(from.id) : undefined;
+      const [strict] = await targetRefusals({
+        plans: [target], now, policy: this.policy,
+        refuse: () => kind === 'rebalance' && !spread ? 'their plan is not on course to run out' : undefined,
+        fit: spread && this.#spreadFit(from, spread, now),
+      });
+      return this.#limitRefusal(target) ?? strict?.why;
     }
     const choice = await chooseFallbackTarget({
       currentAccountId: employee.plan!.id,
@@ -634,16 +637,35 @@ export class PlanFallback {
     this.#spreads.clear();
     if (!this.#plansRead) return;
     const plans = await this.#plans(employees, false);
-    for (const plan of plans) {
+    const roster = new Map<string, FallbackEmployee[]>();
+    for (const employee of employees) {
+      if (!employee.plan || !employee.inOffice || !employee.docker) continue;
+      const group = roster.get(employee.plan.id);
+      if (group) group.push(employee);
+      else roster.set(employee.plan.id, [employee]);
+    }
+    if (!roster.size) return;
+    const { projections } = await projectedFallbackPlans({
+      plans, now, policy: this.policy, forecastPolicy: this.forecastPolicy,
+      project: (plan) => {
+        const on = roster.get(plan.id);
+        if (!on || this.#limits.of(plan.id) || this.#active(plan.id)) return;
+        return { on: on.length, moved: this.#movedOff(plan.id, now) };
+      },
+    });
+    for (const [index, plan] of plans.entries()) {
       if (this.#limits.of(plan.id) || this.#active(plan.id)) continue;
-      const on = employees.filter((row) => row.plan?.id === plan.id && row.inOffice && row.docker);
-      const forecast = forecastPlan(plan, now, this.forecastPolicy);
-      const spread = spreadOf(forecast, on.length, this.#movedOff(plan.id, now), now, this.forecastPolicy);
-      if (!spread || !on.length) continue;
-      const room = !!(await this.#spreadChoice(plan, plans, spread, now, undefined)).target;
+      const on = roster.get(plan.id);
+      const projection = projections[index];
+      if (!on || !projection?.spread) continue;
+      const spread = { ...projection.spread, forecast: projection.forecast };
+      const ready = spread.need > spread.moved && !this.#state.inFlight && !this.#requesting;
+      const choice = await this.#spreadChoice(plan, plans, spread, now, undefined, ready ? on : undefined);
+      const room = !!choice.target;
       this.#spreads.set(plan.id, { ...spread, room });
-      if (room && spread.need > spread.moved && !this.#state.inFlight && !this.#requesting)
-        await this.#spreadOne(plan, on, plans, spread, now);
+      if (room && choice.order && !this.#state.inFlight && !this.#requesting) {
+        await this.#spreadOne(plan, choice.order.map((index) => on[index]), plans, spread, now);
+      }
     }
   }
 
@@ -655,7 +677,7 @@ export class PlanFallback {
     spread: PlanSpread,
     now: number
   ): Promise<void> {
-    for (const employee of spreadOrder(on, (row) => this.ports.turn(row).idleSince)) {
+    for (const employee of on) {
       if (this.#held(employee, now, 'rebalance') || this.#chosenElsewhere(employee, now)) continue;
       const target = (await this.#spreadChoice(plan, plans, spread, now, employee)).target;
       if (!target) continue;
@@ -676,7 +698,8 @@ export class PlanFallback {
     plans: readonly FallbackPlan[],
     spread: PlanSpread,
     now: number,
-    employee: FallbackEmployee | undefined
+    employee: FallbackEmployee | undefined,
+    on?: readonly FallbackEmployee[],
   ) {
     return chooseFallbackTarget({
       currentAccountId: plan.id,
@@ -685,7 +708,8 @@ export class PlanFallback {
       ...(employee ? { failed: new Map(Object.entries(this.#state.failed[employee.id] ?? {})) } : {}),
       now,
       policy: this.policy,
-      refuse: (row) => this.#limitRefusal(row) ?? this.#fitRefusal(plan, row, spread, now),
+      refuse: (row) => this.#limitRefusal(row),
+      fit: this.#spreadFit(plan, spread, now, on),
     });
   }
 
@@ -693,17 +717,21 @@ export class PlanFallback {
    * Why a plan cannot take an employee moved ahead of a limit off `from`: another provider (a move made in advance
    * keeps the conversation), or it would come near its own limit with their share of the rate.
    */
-  #fitRefusal(
+  #spreadFit(
     from: Pick<FallbackPlan, 'provider'>,
-    target: FallbackPlan,
     spread: Pick<PlanSpread, 'share'>,
-    now: number
-  ): string | undefined {
-    if (target.provider !== from.provider) return 'another provider: a move ahead of a limit keeps the conversation';
-    // Those the office moved there lately are not in its rate yet: each counts with the same share.
-    const times = 1 + this.#arrivedAt(target.id, now);
-    const share = { weekly: spread.share.weekly * times, fiveHour: spread.share.fiveHour * times };
-    return fitRefusal(target, share, now, this.policy, this.forecastPolicy);
+    now: number,
+    on?: readonly FallbackEmployee[],
+  ) {
+    return {
+      policy: this.forecastPolicy,
+      employees: on?.map((employee) => ({
+        id: employee.id, coordinator: !!employee.coordinator, idleSince: this.ports.turn(employee).idleSince,
+      })),
+      incoming: (target: FallbackPlan) => ({
+        kind: 'departure' as const, provider: from.provider, share: spread.share, arrived: this.#arrivedAt(target.id, now),
+      }),
+    };
   }
 
   /** Employees the office moved to this plan within `settleMs`, for any reason, or on their way there. */
@@ -715,29 +743,25 @@ export class PlanFallback {
     return placed + (flight && flight.kind !== 'back' && flight.toAccount === accountId ? 1 : 0);
   }
 
-  #spreadRefusal(from: NonNullable<FallbackEmployee['plan']>, target: FallbackPlan, now: number): string | undefined {
-    const spread = this.#spreads.get(from.id);
-    return spread ? this.#fitRefusal(from, target, spread, now) : 'their plan is not on course to run out';
-  }
-
   /**
    * The way back of an employee moved ahead of a limit waits `settleMs` (their old plan's rate still counts them),
    * and until their own plan keeps room with their share of the rate of the plan they are on.
    */
-  #backAheadRefusal(
+  #backAheadFit(
     employee: FallbackEmployee,
     placement: PlanFallbackState['placements'][string],
-    original: FallbackPlan,
     plans: readonly FallbackPlan[],
     now: number
-  ): string | undefined {
-    if (placement.cause !== 'rebalance') return undefined;
+  ) {
+    if (placement.cause !== 'rebalance') return {};
     const settled = placement.movedAt + this.forecastPolicy.settleMs;
-    if (now < settled) return `the office lets the plans settle until ${iso(settled)}`;
+    if (now < settled) return { settling: `the office lets the plans settle until ${iso(settled)}` };
     const current = plans.find((row) => row.id === employee.plan?.id);
-    const on = this.ports.employees().filter((row) => row.plan?.id === current?.id).length;
-    const share = current ? shareOf(forecastPlan(current, now, this.forecastPolicy), on) : { weekly: 0, fiveHour: 0 };
-    return fitRefusal(original, share, now, this.policy, this.forecastPolicy);
+    const from = current ? {
+      clock: planClock(current), weekly: current.weekly, fiveHour: current.fiveHour,
+      occupants: this.ports.employees().filter((row) => row.plan?.id === current.id).length,
+    } : undefined;
+    return { fit: { policy: this.forecastPolicy, incoming: () => ({ kind: 'return' as const, from }) } };
   }
 
   /** Employees moved off this plan ahead of a limit within `settleMs`, or on their way: its rate still counts them. */
@@ -1202,15 +1226,18 @@ export class PlanFallback {
     now: number
   ): Promise<void> {
     const original = plans.find((row) => row.id === placement.originalAccountId);
+    const ahead = this.#backAheadFit(employee, placement, plans, now);
     const [strict] = original ? await targetRefusals({
       plans: [original],
       now,
       policy: this.policy,
       failed: new Map(Object.entries(this.#state.failed[employee.id] ?? {})),
+      refuse: (plan) => this.#limitRefusal(plan) ?? ahead.settling,
+      fit: ahead.fit,
     }) : [];
     const originalMark = this.#active(placement.originalAccountId);
     const refusal = original
-      ? (strict?.why ?? this.#limitRefusal(original) ?? this.#backAheadRefusal(employee, placement, original, plans, now))
+      ? (strict?.why ?? this.#limitRefusal(original))
       : 'it is no longer listed';
     const limit = placement.cause !== undefined;
     const report = (sentence: string, needsOwner?: string): void => {
