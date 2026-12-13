@@ -12,16 +12,17 @@ Before self-refresh, brief the account, model, effort, approved artifact and han
 
 ## Profile your workload
 
-New laptops permit `perf` for your own workload and threads. Use bounded buffers; replace `./your-program`:
+Run this in a private task directory. Replace `./your-program` with the command you want to measure. Inheritance includes the threads and child processes it starts.
 
 ```bash
-perf record --inherit --all-user --no-buildid-cache --no-buildid \
+perf record --inherit --all-user --user-callchains --call-graph dwarf,4096 \
+  --no-buildid-mmap --no-buildid-cache --no-buildid \
   --mmap-pages 64 --freq 99 --event task-clock:u --max-size 8M \
   --output profile.data -- ./your-program
 perf report --stdio --input profile.data
 ```
 
-Keep the executable and symbols for reports. Per-process user-space events only; an older laptop gains permission when rebuilt.
+Use `--user-callchains` for stacks. Plain `-g` can request kernel call chains and fail. The initial system-wide probes can print permission warnings even when recording succeeds. Check the exit status and verify that the report has samples from your workload. Keep the executable and symbols until the report is complete.
 
 ## Board decision requests
 
@@ -38,26 +39,6 @@ reverie board decision add "Publish the prepared snapshot?" --id snapshot-public
 `--recommend` names an option; omit if undecided. `--summary` and `--tradeoff` add context. Repair without duplicating: `reverie board decision update snapshot-publication --option "Approve unchanged snapshot" --option "Hold" --option "Reject" --recommend "Hold" --json`. Verify with `reverie board show --json`. Owner choices execute nothing. Ordinary experts can file triage issues. Recovery/plan grants do not authorize Board decisions.
 
 Keep recommendations, owner choices and execution grants separate.
-
-### Older laptop CLI
-
-A website update leaves laptop CLIs unchanged. For unknown commands/options, adapt this client using your own connection; never copy credentials:
-
-```bash
-node --input-type=module <<'JS'
-import { httpRequest, resolveAgentContext } from '/opt/reverie/console/dist/cli-agent.js';
-const response = await httpRequest(resolveAgentContext(), {
-  method: 'POST', path: '/api/board/decisions',
-  body: { id: 'snapshot-publication', text: 'Publish the prepared snapshot?', where: 'boardroom',
-    options: ['Approve unchanged snapshot', 'Hold', 'Reject'],
-    recommendation: { option: 'Hold', reason: 'Await final checks' } }
-});
-if (!response.json?.success) throw new Error(response.json?.error || `HTTP ${response.status}`);
-console.log(JSON.stringify(response.json.data));
-JS
-```
-
-Repair with `method: 'PATCH'` and `path: '/api/board/decisions/EXISTING_ID'`. The body accepts `options`, `recommendation`, `summary` and `tradeoff`. Verify with `reverie board show --json` or use the reviewed flake's CLI.
 
 ## Website restart versus redeploy
 

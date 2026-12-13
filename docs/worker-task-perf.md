@@ -81,6 +81,12 @@ task directory, then `perf report --stdio`. The recorded command should be the
 workload itself. Inspect the command column for its child processes. The initial
 probe warnings alone cannot tell you whether samples were captured.
 
+For user-space stacks add `--user-callchains --call-graph dwarf,4096` to the
+recording options. Plain `-g` can request kernel call chains and fail even when
+`perf stat` works. Check that the report shows a known function and its caller.
+The [agent handbook](../apps/web/src/web/public/handbook/operations.md#profile-your-workload)
+includes a bounded recording example.
+
 **When the image has no profile.** An office image built without the two files
 (`laptopTaskPerfPolicy = null`, or an older image), or with files that fail the
 checks, creates laptops with the engine's default filter as before and says so

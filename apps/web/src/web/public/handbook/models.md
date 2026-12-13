@@ -72,9 +72,6 @@ retain recovery holds.
 Refresh grants no installation, worker-image change or stopped/vacation wake.
 Hands, custom endpoints, OpenCode, remote and Docker-case sessions are unsupported.
 
-Check `reverie agent plan-move request --help`: website updates do not update
-laptop CLIs. Older clients can use their existing scoped office connection;
-operator examples are in the repository manual. Never borrow an owner cookie or
-another identity.
+Check `reverie agent plan-move request --help` on your laptop. Use your own office connection. Never borrow an owner cookie or another identity.
 
 See [Permissions](/handbook/permissions) and [Profiles](/handbook/profiles).
