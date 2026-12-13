@@ -19,7 +19,7 @@ import { promises as fs, statSync, lstatSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { PasswordHash } from '../types.js';
 import { OwnerAccountTransaction, type OwnerAccountAction } from './native-store.js';
-import { consumeOwnerFactor, type OwnerFactor } from './native-factor.js';
+import { consumeOwnerFactor, manageOwnerFactor, type FactorAction, type OwnerFactor } from './native-factor.js';
 
 const LOCK_WAIT_SECONDS = 10;
 
@@ -155,6 +155,10 @@ export class OwnerAuthStore {
     return this.enqueue(async () => consumeOwnerFactor(await this.nativeAccountPath(false), this.lockWaitSeconds, factor, {
       accountId, epoch, enabledAt, secret, code, nowMs,
     }));
+  }
+
+  manageFactor(expected: Pick<OwnerAccount, 'accountId' | 'epoch' | 'totp'>, action: FactorAction, nowMs: number) {
+    return this.enqueue(async () => manageOwnerFactor(await this.nativeAccountPath(false), this.lockWaitSeconds, expected, action, nowMs));
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {

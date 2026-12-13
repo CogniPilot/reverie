@@ -504,7 +504,10 @@ fn native_process_filesystem_reports_an_ended_thread_as_a_departure() {
         assert!(Instant::now() < end, "thread never released");
         std::thread::sleep(Duration::from_millis(1));
     };
-    assert!(matches!(named.errno(), Some(libc::ENOENT | libc::ESRCH)), "{named}");
+    assert!(
+        matches!(named.errno(), Some(libc::ENOENT | libc::ESRCH)),
+        "{named}"
+    );
     assert!(named.to_string().ends_with(&format!(" at /proc/{task}")));
     assert!(departed(&named));
     for name in ["stat", "cgroup"] {

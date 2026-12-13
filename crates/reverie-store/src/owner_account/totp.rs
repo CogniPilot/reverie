@@ -58,7 +58,7 @@ fn separator(c: char) -> bool {
         '\u{205f}' | '\u{3000}' | '\u{feff}')
 }
 
-pub fn new_secret() -> Result<String> {
+pub(super) fn new_secret() -> Result<String> {
     let mut bytes = Zeroizing::new([0u8; 20]);
     getrandom::getrandom(bytes.as_mut()).map_err(|_| invalid())?;
     Ok(encode_base32(bytes.as_ref()))
@@ -86,7 +86,7 @@ fn decimal_digits(mut code: u32) -> [u8; 6] {
 }
 
 /// Verify the previous, current and next steps without returning early on a match.
-pub fn match_step(secret: &str, code: &str, now_ms: u64) -> Option<u64> {
+pub(super) fn match_step(secret: &str, code: &str, now_ms: u64) -> Option<u64> {
     if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) {
         return None;
     }

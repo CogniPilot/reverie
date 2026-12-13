@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 getrandom.workspace = true
 hmac = "=0.12.1"
+indexmap.workspace = true
 libc.workspace = true
 reverie-core.workspace = true
 reverie-contracts.workspace = true

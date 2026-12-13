@@ -1,7 +1,7 @@
 //! Generate owner recovery codes and consume one against the installed SHA-256 records.
 use super::{factor::replace_token, invalid};
 use crate::error::Result;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
@@ -11,10 +11,9 @@ const ALPHABET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
 const SYMBOLS: usize = 12;
 const COUNT: usize = 10;
 
-#[derive(Serialize)]
-pub struct IssuedCode {
-    code: String,
-    hash: String,
+pub(super) struct IssuedCode {
+    pub(super) code: String,
+    pub(super) hash: String,
 }
 
 fn digest(text: &str) -> String {
@@ -50,7 +49,7 @@ fn generate() -> Result<String> {
     Ok(code)
 }
 
-pub fn issue() -> Result<Vec<IssuedCode>> {
+pub(super) fn issue() -> Result<Vec<IssuedCode>> {
     let mut issued = Vec::<IssuedCode>::with_capacity(COUNT);
     while issued.len() < COUNT {
         let code = generate()?;

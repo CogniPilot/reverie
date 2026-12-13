@@ -9,7 +9,6 @@ import fastifyCookie from '@fastify/cookie';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { generateRecoveryCodes, matchPendingTotp } from '../src/owner-auth/native-factor.js';
 import { base32Decode, hotp, totpStep } from './helpers/authenticator.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import {
@@ -35,26 +34,6 @@ import type { SessionPort } from '../src/web/ports/session-port.js';
 const USER = 'owner-test';
 const NEW_PASSWORD = 'synthetic-correct-horse-42';
 const AGENT = '0000002d-0035-4000-8000-000000000047';
-
-describe('TOTP primitives', () => {
-  it('verifies authenticator enrollment codes within one clock step', async () => {
-    const key = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
-    expect(base32Decode(key).toString()).toBe('12345678901234567890');
-    const now = 1_700_000_000_000;
-    const at = (delta: number) => hotp(base32Decode(key), totpStep(now) + delta);
-    expect(await matchPendingTotp(key, at(0), now)).toBe(totpStep(now));
-    expect(await matchPendingTotp(key, at(-1), now)).toBe(totpStep(now) - 1);
-    expect(await matchPendingTotp(key, at(1), now)).toBe(totpStep(now) + 1);
-    expect(await matchPendingTotp(key, at(2), now)).toBeUndefined();
-    expect(await matchPendingTotp(key, '12345', now)).toBeUndefined();
-  });
-
-  it('makes ten distinct recovery codes', async () => {
-    const codes = (await generateRecoveryCodes()).map(({ code }) => code);
-    expect(new Set(codes).size).toBe(10);
-    for (const code of codes) expect(code).toMatch(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/);
-  });
-});
 
 describe('backoff and lockout rules', () => {
   it('allows three free attempts, then doubles the wait, then locks for 15 min and escalates', () => {

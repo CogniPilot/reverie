@@ -2147,6 +2147,7 @@ version = "0.1.0"
 dependencies = [
  "getrandom",
  "hmac 0.12.1",
+ "indexmap",
  "libc",
  "reverie-contracts",
  "reverie-core",

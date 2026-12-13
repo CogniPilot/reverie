@@ -32,7 +32,7 @@ import {
   safeEqualText,
   sha256,
 } from './crypto.js';
-import { generateRecoveryCodes, matchPendingTotp, newTotpSecret } from './native-factor.js';
+import type { FactorAction } from './native-factor.js';
 import type { OwnerAccount, OwnerAuthStore, OwnerPolicy, Throttle } from './store.js';
 
 const MessageOwnerAccountSchema = z.object({
@@ -61,7 +61,6 @@ export const SESSION_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 export const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 export const DEVICE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const ONE_TIME_TTL_MS = 30 * 60 * 1000;
-export const PENDING_TOTP_TTL_MS = 10 * 60 * 1000;
 export const FREE_ATTEMPTS = 3;
 export const MAX_DELAY_MS = 5 * 60 * 1000;
 export const LOCKOUT_AFTER = 10;
@@ -812,71 +811,55 @@ export class OwnerAuthService {
     return `ses:${sha256(String(token)).slice(0, 16)}`;
   }
 
-  /**
-   * Begin enrolment. Replacing an existing authenticator needs a current code first, so a hijacked
-   * session cannot swap the owner's second factor. The offered secret expires after 10 minutes.
-   */
-  async startTotp(
-    token: string | undefined,
-    code: string | undefined,
-    ip: string
-  ): Promise<{ secret: string; url: string }> {
+  private async manageFactor(account: OwnerAccount, action: FactorAction, bucket: string, event: string, ip: string) {
+    const receipt = await this.deps.store.manageFactor(account, action, this.now());
+    switch (receipt.outcome) {
+      case 'bad_code':
+      case 'reused_code':
+        return this.fail(bucket, event, receipt.outcome, ip);
+      case 'changed':
+        throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
+      case 'needs_code':
+        throw new OwnerAuthError('Enter a code from your current authenticator to replace it', 400);
+      case 'not_enabled':
+        throw new OwnerAuthError('Two-factor is not enabled', 400);
+      case 'restart_enrollment':
+        throw new OwnerAuthError('Start two-factor setup again', 400);
+      default:
+        return receipt;
+    }
+  }
+
+  async startTotp(token: string | undefined, code: string | undefined, ip: string): Promise<{ secret: string; url: string }> {
     const bucket = this.sessionBucket(token);
     return this.attempt(bucket, false, async (account) => {
-      if (account.totp) {
-        if (!code) throw new OwnerAuthError('Enter a code from your current authenticator to replace it', 400);
-        await this.useTotpCode(account, code, bucket, 'totp_replace_failed', ip);
-      }
-      const secret = await newTotpSecret();
-      await this.deps.store.update((a) => {
-        requireCurrentAuthenticator(account, a);
-        a.totpPending = { secret, createdAt: this.now() };
-      });
+      const receipt = await this.manageFactor(account, { kind: 'begin', code: code || undefined }, bucket, 'totp_replace_failed', ip);
+      if (receipt.outcome !== 'begun') throw new Error('Unexpected authenticator enrollment response');
       await this.succeed(bucket);
-      return { secret, url: otpauthUrl(secret, account.username) };
+      return { secret: receipt.secret, url: otpauthUrl(receipt.secret, account.username) };
     });
   }
 
-  /** Confirm enrolment with the first code; returns the 10 recovery codes, shown once. */
   async confirmTotp(token: string | undefined, code: string, ip: string): Promise<string[]> {
     const bucket = this.sessionBucket(token);
     return this.attempt(bucket, false, async (account) => {
-      const pending = account.totpPending;
-      if (!pending || this.now() - pending.createdAt > PENDING_TOTP_TTL_MS) {
-        throw new OwnerAuthError('Start two-factor setup again', 400);
-      }
-      const step = await matchPendingTotp(pending.secret, String(code ?? '').trim(), this.now());
-      if (step === undefined) return this.fail(bucket, 'totp_enrol_failed', 'bad_code', ip);
-      const codes = await generateRecoveryCodes();
-      const replaced = !!account.totp;
-      await this.deps.store.update((a) => {
-        requireCurrentAuthenticator(account, a);
-        const now = this.now();
-        if (a.totpPending?.secret !== pending.secret || a.totpPending?.createdAt !== pending.createdAt ||
-          now - pending.createdAt > PENDING_TOTP_TTL_MS)
-          throw new OwnerAuthError('Start two-factor setup again', 400);
-        a.totp = { secret: pending.secret, enabledAt: now, lastStep: step };
-        delete a.totpPending;
-        a.recovery = codes.map(({ hash }) => ({ hash }));
-      });
+      const action = { kind: 'confirm', code, pending: account.totpPending } as const;
+      const receipt = await this.manageFactor(account, action, bucket, 'totp_enrol_failed', ip);
+      if (receipt.outcome !== 'confirmed') throw new Error('Unexpected authenticator confirmation response');
       await this.succeed(bucket);
-      await this.audit(replaced ? 'totp_replaced' : 'totp_enabled', { ip });
-      return codes.map(({ code }) => code);
+      await this.audit(receipt.replaced ? 'totp_replaced' : 'totp_enabled', { ip });
+      return receipt.codes;
     });
   }
 
   async newRecoveryCodes(token: string | undefined, code: string, ip: string): Promise<string[]> {
     const bucket = this.sessionBucket(token);
     return this.attempt(bucket, false, async (account) => {
-      await this.useTotpCode(account, code, bucket, 'recovery_regenerate_failed', ip);
-      const codes = await generateRecoveryCodes();
-      await this.deps.store.update((a) => {
-        requireCurrentAuthenticator(account, a);
-        a.recovery = codes.map(({ hash }) => ({ hash }));
-      });
+      const receipt = await this.manageFactor(account, { kind: 'rotate', code }, bucket, 'recovery_regenerate_failed', ip);
+      if (receipt.outcome !== 'rotated') throw new Error('Unexpected recovery code rotation response');
       await this.succeed(bucket);
       await this.audit('recovery_regenerated', { ip });
-      return codes.map(({ code }) => code);
+      return receipt.codes;
     });
   }
 
@@ -886,14 +869,8 @@ export class OwnerAuthService {
       if (!(await verifyPasswordHash(String(password ?? ''), account.password))) {
         return this.fail(bucket, 'totp_disable_failed', 'bad_password', ip);
       }
-      await this.useTotpCode(account, code, bucket, 'totp_disable_failed', ip);
-      await this.deps.store.update((a) => {
-        requireCurrentAuthenticator(account, a);
-        delete a.totp;
-        delete a.totpPending;
-        a.recovery = [];
-        a.devices = [];
-      });
+      const receipt = await this.manageFactor(account, { kind: 'disable', code }, bucket, 'totp_disable_failed', ip);
+      if (receipt.outcome !== 'disabled') throw new Error('Unexpected authenticator removal response');
       await this.succeed(bucket);
       await this.audit('totp_disabled', { ip });
     });

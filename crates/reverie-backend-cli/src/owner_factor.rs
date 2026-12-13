@@ -1,10 +1,9 @@
-//! Private credential input for owner second-factor operations.
+//! Private credential commands for the owner authenticator.
 use reverie_store::{
-    StoreFault,
-    owner_account::{factor, recovery, totp},
+    StoreError, StoreFault,
+    owner_account::{factor, manage_factor},
 };
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use serde::{Serialize, de::DeserializeOwned};
 use std::{
     ffi::OsString,
     io::{self, Read, Write},
@@ -16,14 +15,6 @@ use zeroize::Zeroizing;
 
 const MAX_INPUT: usize = 4096;
 type Result<T> = std::result::Result<T, ExitCode>;
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Verification {
-    secret: String,
-    code: String,
-    now_ms: u64,
-}
 
 fn read<T: DeserializeOwned>() -> Result<T> {
     let mut bytes = Zeroizing::new(Vec::new());
@@ -38,63 +29,41 @@ fn read<T: DeserializeOwned>() -> Result<T> {
     serde_json::from_slice(&bytes).map_err(|_| ExitCode::from(2))
 }
 
-fn consume(selected: factor::Factor, path: &OsString, wait: &OsString) -> Result<Value> {
+fn store_error(error: StoreError) -> ExitCode {
+    if error.code() == StoreFault::LockBusy.code() {
+        ExitCode::from(75)
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+fn send(value: impl Serialize) -> Result<()> {
+    let mut out = io::stdout().lock();
+    serde_json::to_writer(&mut out, &value).map_err(|_| ExitCode::FAILURE)?;
+    out.flush().map_err(|_| ExitCode::FAILURE)
+}
+
+fn command(args: &[OsString]) -> Result<()> {
+    let [mode, path, wait] = args else {
+        return Err(ExitCode::from(2));
+    };
+    let path = Path::new(path);
     let wait = wait
         .to_str()
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| ExitCode::from(2))?;
-    let input = read()?;
-    let outcome = factor::consume(
-        Path::new(path),
-        Duration::from_millis(wait),
-        selected,
-        &input,
-    )
-    .map_err(|error| {
-        if error.code() == StoreFault::LockBusy.code() {
-            ExitCode::from(75)
-        } else {
-            ExitCode::FAILURE
+    let wait = Duration::from_millis(wait);
+    let selected = match mode.to_str() {
+        Some("manage") => {
+            return send(manage_factor::manage(path, wait, &read()?).map_err(store_error)?);
         }
-    })?;
-    Ok(json!(outcome))
-}
-
-fn command(args: &[OsString]) -> Result<Value> {
-    match args {
-        [mode] if mode == "secret" => totp::new_secret()
-            .map(|secret| json!(secret))
-            .map_err(|_| ExitCode::FAILURE),
-        [mode] if mode == "pending" => {
-            let input: Verification = read()?;
-            Ok(json!(totp::match_step(
-                &input.secret,
-                &input.code,
-                input.now_ms
-            )))
-        }
-        [mode] if mode == "new-recovery" => {
-            serde_json::to_value(recovery::issue().map_err(|_| ExitCode::FAILURE)?)
-                .map_err(|_| ExitCode::FAILURE)
-        }
-        [mode, path, wait] if mode == "consume-totp" => consume(factor::Factor::Totp, path, wait),
-        [mode, path, wait] if mode == "consume-recovery" => {
-            consume(factor::Factor::Recovery, path, wait)
-        }
-        _ => Err(ExitCode::from(2)),
-    }
+        Some("consume-totp") => factor::Factor::Totp,
+        Some("consume-recovery") => factor::Factor::Recovery,
+        _ => return Err(ExitCode::from(2)),
+    };
+    send(factor::consume(path, wait, selected, &read()?).map_err(store_error)?)
 }
 
 pub(super) fn entry(args: &[OsString]) -> ExitCode {
-    match command(args) {
-        Ok(value) => {
-            let mut out = io::stdout().lock();
-            if serde_json::to_writer(&mut out, &value).is_ok() && out.flush().is_ok() {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
-        }
-        Err(code) => code,
-    }
+    command(args).map_or_else(|error| error, |()| ExitCode::SUCCESS)
 }

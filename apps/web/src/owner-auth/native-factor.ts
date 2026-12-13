@@ -1,24 +1,40 @@
 import { z } from 'zod';
 import { runNativeCredential } from './native-credential.js';
+import type { OwnerAccount } from './store.js';
 
 export type OwnerFactor = 'totp' | 'recovery';
+type FactorAccount = Pick<OwnerAccount, 'accountId' | 'epoch' | 'totp'>;
+type Pending = OwnerAccount['totpPending'];
 
-export async function newTotpSecret(): Promise<string> {
-  return z.string().regex(/^[A-Z2-7]{32}$/).parse(await runNativeCredential('--owner-factor', ['secret']));
-}
+export type FactorAction =
+  | { kind: 'begin'; code?: string }
+  | { kind: 'confirm'; code: string; pending?: Pending }
+  | { kind: 'rotate' | 'disable'; code: string };
 
-export async function matchPendingTotp(secret: string, code: string, nowMs: number): Promise<number | undefined> {
-  const result = await runNativeCredential('--owner-factor', ['pending'], { secret, code: Buffer.from(code, 'utf8').toString('utf8'), nowMs });
-  return z.number().int().nonnegative().nullable().parse(result) ?? undefined;
-}
+const recoveryCodes = z.array(z.string().regex(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/)).length(10);
+const refusal = z.enum(['changed', 'needs_code', 'bad_code', 'reused_code', 'not_enabled', 'restart_enrollment']);
+const managementReceipt = z.union([
+  z.strictObject({ outcome: z.literal('begun'), secret: z.string().regex(/^[A-Z2-7]{32}$/) }),
+  z.strictObject({ outcome: z.literal('confirmed'), codes: recoveryCodes, replaced: z.boolean() }),
+  z.strictObject({ outcome: z.literal('rotated'), codes: recoveryCodes }),
+  z.strictObject({ outcome: z.literal('disabled') }),
+  z.strictObject({ outcome: refusal }),
+]);
 
-const issuedCode = z.strictObject({
-  code: z.string().regex(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/),
-  hash: z.string().regex(/^[a-f0-9]{64}$/),
-});
-
-export async function generateRecoveryCodes() {
-  return z.array(issuedCode).length(10).parse(await runNativeCredential('--owner-factor', ['new-recovery']));
+export async function manageOwnerFactor(
+  accountPath: string, waitSeconds: number, expected: FactorAccount, action: FactorAction, nowMs: number,
+) {
+  const active = expected.totp && { secret: expected.totp.secret, enabledAt: expected.totp.enabledAt };
+  const result = await runNativeCredential(
+    '--owner-factor',
+    ['manage', accountPath, String(Math.round(waitSeconds * 1000))],
+    {
+      expected: { accountId: expected.accountId, epoch: expected.epoch, active },
+      action: { ...action, code: action.code === undefined ? undefined : Buffer.from(action.code.trim(), 'utf8').toString('utf8') },
+      nowMs,
+    },
+  );
+  return managementReceipt.parse(result);
 }
 
 export async function consumeOwnerFactor(

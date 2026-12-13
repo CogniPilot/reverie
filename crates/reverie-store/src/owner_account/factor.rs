@@ -41,10 +41,10 @@ struct Account<'a> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Authenticator<'a> {
-    enabled_at: f64,
+pub(super) struct Authenticator<'a> {
+    pub(super) enabled_at: f64,
     #[serde(borrow)]
-    secret: Cow<'a, str>,
+    pub(super) secret: Cow<'a, str>,
     #[serde(borrow)]
     last_step: Option<&'a RawValue>,
 }
@@ -63,21 +63,42 @@ pub(super) fn replace_token(input: &[u8], old: &RawValue, replacement: &str) -> 
     Ok([prefix, replacement.as_bytes(), suffix].concat())
 }
 
+impl Authenticator<'_> {
+    pub(super) fn step(&self, code: &str, now_ms: u64) -> Result<Step> {
+        let Some(step) = totp::match_step(&self.secret, code, now_ms) else {
+            return Ok(Step::BadCode);
+        };
+        let old_step = self.last_step.ok_or_else(invalid)?;
+        let last: i64 = serde_json::from_str(old_step.get()).map_err(|_| invalid())?;
+        if i128::from(step) <= i128::from(last) {
+            return Ok(Step::ReusedCode);
+        }
+        Ok(Step::Accepted(step))
+    }
+}
+
+pub(super) enum Step {
+    Accepted(u64),
+    BadCode,
+    ReusedCode,
+}
+
 fn advance_totp(
     input: &[u8],
     authenticator: Authenticator<'_>,
     attempt: &Attempt,
 ) -> Result<(Outcome, Option<Vec<u8>>)> {
-    let Some(step) = totp::match_step(&authenticator.secret, &attempt.code, attempt.now_ms) else {
-        return Ok((Outcome::BadCode, None));
-    };
-    let old_step = authenticator.last_step.ok_or_else(invalid)?;
-    let last: i64 = serde_json::from_str(old_step.get()).map_err(|_| invalid())?;
-    if i128::from(step) <= i128::from(last) {
-        return Ok((Outcome::ReusedCode, None));
+    match authenticator.step(&attempt.code, attempt.now_ms)? {
+        Step::BadCode => Ok((Outcome::BadCode, None)),
+        Step::ReusedCode => Ok((Outcome::ReusedCode, None)),
+        Step::Accepted(step) => {
+            let old_step = authenticator.last_step.ok_or_else(invalid)?;
+            Ok((
+                Outcome::Accepted,
+                Some(replace_token(input, old_step, &step.to_string())?),
+            ))
+        }
     }
-    let updated = replace_token(input, old_step, &step.to_string())?;
-    Ok((Outcome::Accepted, Some(updated)))
 }
 
 fn next(
