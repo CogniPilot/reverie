@@ -2449,13 +2449,29 @@ class ReverieChatApp {
 
   /** The instance's configured owner name (company settings), the default for how you are called. */
   async loadOwner() {
+    const read = (this._ownerRead = (this._ownerRead || 0) + 1);
     const res = await this.app._chatApi('/api/company');
+    if (read !== this._ownerRead) return;
     if (!res.ok) {
       this.discardBoardFrame();
       return;
     }
     const prior = new Map((this.company?.employees || []).map((e) => [e.sessionId, caProviderContext(e)]));
+    const previous = caEmployeeBySession(this.company);
     this.company = res.data;
+    // A plan move can publish a new session before the last event for the old
+    // one. Refresh membership from the server, never infer a match by name.
+    const current = caEmployeeBySession(this.company);
+    if ([...previous].some(([sid, id]) => current.get(sid) !== id)) {
+      const active = this.app.activeSessionId;
+      const employeeId = previous.get(active);
+      if (this.view === 'debug' && employeeId && current.get(active) !== employeeId &&
+          [...current.values()].includes(employeeId)) {
+        // Do not redirect keystrokes from an open terminal to another process.
+        this.toast('This employee moved to a new session. Open Debug from the updated roster.');
+      }
+      void this.refreshRooms({ keepRoom: true });
+    }
     // A delayed session/member event cannot keep native proof from an earlier
     // owner, recipe or generation after the canonical company binding changes.
     for (const [sid, binding] of prior) {
@@ -2469,6 +2485,7 @@ class ReverieChatApp {
     this.schedulePresence();
     globalThis.ReverieTime?.setTimeZone(res.data?.settings?.timeZone);
     await this.loadPhoneStatus();
+    if (read !== this._ownerRead) return;
     if (this.canManageOffice()) this.scheduleBoardWarm();
     else this.discardBoardFrame();
     this.ownerName = String(res.data?.settings?.ownerName || '').trim();
@@ -16347,7 +16364,10 @@ class ReverieChatApp {
    * than a message already seen over SSE, so a count is never lost to a race with a read.
    */
   async refreshRooms({ attempt = 0, reloadCurrent = false, keepRoom = false } = {}) {
+    const read = (this._roomListRead = (this._roomListRead || 0) + 1);
+    const open = this.room;
     const res = await this.app._chatApi('/api/chatrooms');
+    if (read !== this._roomListRead) return;
     if (!res.ok) {
       // Keep the list shown and say it is stale; it is read again when the stream is back or on Retry.
       this.app._chatRoomsStale = { error: res.error || '', at: this.app._chatRoomsReadAt || null };
@@ -16360,7 +16380,13 @@ class ReverieChatApp {
     this.app._chatFeatures = res.data.features || this.app._chatFeatures;
     this.app._chatOwnerNames = Array.isArray(res.data.ownerNames) ? res.data.ownerNames : this.app._chatOwnerNames;
     this.app._chatRetired = Array.isArray(res.data.retired) ? res.data.retired : this.app._chatRetired;
-    const stillThere = this.rooms.some((r) => r.id === this.roomId);
+    const stillThere = this.rooms.find((r) => r.id === this.roomId);
+    // A list refresh can be the only membership update after an event burst.
+    // Keep the open feed, draft and scroll position intact.
+    if (open && open === this.room && open.id === stillThere?.id && Array.isArray(stillThere.members)) {
+      open.members = stillThere.members;
+      open.coordinatorId = stillThere.coordinatorId;
+    }
     if ((!stillThere || reloadCurrent) && !keepRoom && !this.app._chatCreating) {
       await this.loadRooms();
     } else {
@@ -16603,6 +16629,7 @@ function caInstall(proto) {
     _onInit(data) {
       const result = original._onInit?.call(this, data);
       const shell = this._chatApp;
+      if (shell?.company) shell.refreshProfiles();
       const ids = new Set(
         [shell?.room, ...(shell?.viewRooms || [])].flatMap((room) =>
           (room?.members || []).map((member) => member.sessionId)
@@ -16614,6 +16641,7 @@ function caInstall(proto) {
     _onSessionCreated(data) {
       const result = original._onSessionCreated?.call(this, data);
       this._chatApp?.syncSessionPresence?.(data.id);
+      this._chatApp?.refreshProfiles?.();
       if (
         this._chatApp?.view === 'debug' &&
         this.activeSessionId !== data.id &&
@@ -16625,6 +16653,7 @@ function caInstall(proto) {
     _onSessionDeleted(data) {
       const result = original._onSessionDeleted?.call(this, data);
       this._chatApp?.syncSessionPresence?.(data.id, true);
+      this._chatApp?.refreshProfiles?.();
       return result;
     },
     _onSessionUpdated(data) {

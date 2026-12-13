@@ -327,6 +327,33 @@ describe('members and presence', () => {
     );
   const frame = () => settle(60);
 
+  it('refreshes a moved employee in the open room without losing a draft or routing terminal input', async () => {
+    const employee = { id: 'same-employee', sessionId: A, name: 'alpha', sessionGeneration: 3 };
+    const h = await createHarness({
+      sessions: [{ id: A, name: 'alpha', pid: 10, status: 'idle' }],
+      rooms: [room('r1', 'General', [member(A, 'alpha')], { coordinatorId: A })],
+      company: { employees: [employee], settings: {} },
+    });
+    const input = h.document.querySelector('.chatroom-input') as HTMLTextAreaElement;
+    input.value = 'unfinished draft';
+    h.shell.showDebug(A);
+    h.app.activeSessionId = A;
+    const prior = h.shell.room;
+    h.server.company = { employees: [{ ...employee, sessionId: B, sessionGeneration: 4 }], settings: {} };
+    h.server.rooms[0].members = [member(B, 'alpha', { alive: true })];
+    h.server.rooms[0].coordinatorId = B;
+    const restored = { id: B, name: 'alpha', pid: 20, status: 'idle' };
+    h.app.sessions.set(B, restored);
+    h.app._onSessionCreated(restored);
+    await vi.waitFor(() => expect(h.shell.room.members[0].sessionId).toBe(B));
+    expect(h.shell.room).toBe(prior);
+    expect(h.shell.room.coordinatorId).toBe(B);
+    expect(h.shell.company.employees[0].sessionId).toBe(B);
+    expect(input.value).toBe('unfinished draft');
+    expect(h.app.selected).toEqual([A]);
+    expect(h.app.toasts.some((t: { text: string }) => t.text.includes('new session'))).toBe(true);
+  });
+
   it('shows a restored expert online from session events without reloading the browser', async () => {
     const h = await createHarness({ sessions: [{ id: A, name: 'alpha', pid: 10, status: 'idle' }],
       rooms: [room('r1', 'General', [member(A, 'alpha'), member(B, 'bravo', { alive: false })])] });
@@ -343,6 +370,27 @@ describe('members and presence', () => {
     h.app._onSessionUpdated({ session: { id: B, pid: 21, status: 'idle', paneExit: null } });
     await frame();
     expect(dotOf(h, 'bravo')).toBe('chatroom-dot--idle');
+  });
+
+  it('ignores an older roster response that arrives after the replacement session', async () => {
+    const h = await createHarness({ sessions, rooms: [room('r1', 'General', [member(A, 'alpha')])] });
+    const request = h.app._chatApi.bind(h.app);
+    let release!: () => void;
+    const delayed = new Promise<void>((resolve) => { release = resolve; });
+    const old = structuredClone(h.server.rooms);
+    h.app._chatApi = async (path: string, options: unknown) => {
+      if (path !== '/api/chatrooms') return request(path, options);
+      h.app._chatApi = request;
+      await delayed;
+      return { ok: true, data: { rooms: old } };
+    };
+    const late = h.shell.refreshRooms({ keepRoom: true });
+    h.server.rooms[0].members = [member(B, 'alpha')];
+    await h.shell.refreshRooms({ keepRoom: true });
+    release();
+    await late;
+    expect(h.shell.room.members[0].sessionId).toBe(B);
+    expect(h.shell.rooms[0].members[0].sessionId).toBe(B);
   });
 
   it('follows the app through the REAL entry points: a hook arriving or clearing and a session update move the dot, the words and the label', async () => {
