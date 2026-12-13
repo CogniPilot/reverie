@@ -121,6 +121,20 @@ export function burnRate(
   return round1(Math.max(0, (num / den) * 3600 * 1000));
 }
 
+/** Keep the chronological plot within the same six-hour window as burnRate.
+ * Imported, out-of-order history keeps the original per-prefix semantics. */
+export function historyBurnRates(samples: UsageSample[], weekStart: number | null, reset: number | null): (number | null)[] {
+  const ordered = samples.every((s, i) => i === 0 || s.at >= samples[i - 1].at);
+  let first = 0;
+  return samples.map((sample, i) => {
+    if (ordered) {
+      const from = sample.at - BURN_WINDOW_MS;
+      while (first < i && samples[first].at < from) first++;
+    }
+    return burnRate(samples.slice(first, i + 1), sample.at, weekStart, reset);
+  });
+}
+
 export function recommend(input: {
   signedIn: boolean;
   fiveHour: number | null;

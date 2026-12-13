@@ -40,7 +40,7 @@ import {
 import { pollIsOpen, USER_RECIPIENT, type ChatRoom } from '../../chatroom-store.js';
 import { waitingForOwner } from '../../decision-alert.js';
 import { effectiveBoardPermissions, isBoardCoordinator, type BoardPermissionFlags } from '../../board-permissions.js';
-import { burnRate, type UsageSample } from '../../plan-pace.js';
+import { historyBurnRates, type UsageSample } from '../../plan-pace.js';
 import type { PlanRow } from '../../plan-accounts.js';
 import type { SessionPort } from '../ports/session-port.js';
 import type { EventPort } from '../ports/event-port.js';
@@ -522,8 +522,9 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       const weekStart = row.pace.weekStart;
       const reset = row.pace.weekReset;
       const samples = ((history as Record<string, UsageSample[]>)[row.id] ?? []).filter((s) => !s.misattributed && (weekStart === null || s.at >= weekStart));
+      const rates = historyBurnRates(samples, weekStart, reset);
       const points = samples.map((s, i) => {
-        const rate = burnRate(samples.slice(0, i + 1), s.at, weekStart, reset);
+        const rate = rates[i];
         const proj = rate === null || reset === null ? null : Math.round((s.weekly + (rate * (reset - s.at)) / HOUR) * 10) / 10;
         return { t: s.at, used: s.weekly, rate, proj };
       });
