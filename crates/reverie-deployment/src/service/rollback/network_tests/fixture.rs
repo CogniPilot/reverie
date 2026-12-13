@@ -253,6 +253,17 @@ fn receive(
     Some((stream, status, value))
 }
 fn send(mut stream: UnixStream, status: u16, value: &Value) {
+    // A stop that succeeds or finds an exited container ends at the header.
+    // Hyper can close immediately. Writing JSON null afterwards raced that close.
+    if matches!(status, 204 | 304) {
+        assert!(value.is_null());
+        write!(
+            stream,
+            "HTTP/1.1 {status} Fixture\r\nConnection:close\r\n\r\n"
+        )
+        .unwrap();
+        return;
+    }
     let body = serde_json::to_vec(value).unwrap();
     write!(
         stream,
@@ -262,6 +273,21 @@ fn send(mut stream: UnixStream, status: u16, value: &Value) {
     .unwrap();
     stream.write_all(&body).unwrap();
 }
+
+#[test]
+fn no_content_and_not_modified_end_exactly_at_the_header() {
+    for status in [204, 304] {
+        let (server, mut client) = UnixStream::pair().unwrap();
+        send(server, status, &Value::Null);
+        let mut reply = String::new();
+        client.read_to_string(&mut reply).unwrap();
+        assert_eq!(
+            reply,
+            format!("HTTP/1.1 {status} Fixture\r\nConnection:close\r\n\r\n")
+        );
+    }
+}
+
 fn response(facts: &Facts, method: &str, path: &str) -> Option<(u16, Value)> {
     let mut facts = facts.lock().unwrap();
     let key = format!("{method} {path}");
