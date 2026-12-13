@@ -1,6 +1,6 @@
 /** Constructive maximum DATA for this closed native journal protocol.
  * The witness is decoded by the same owning schemas. It grants no effect credit. */
-import { DOCKER_REFUSAL_CODE_MAX } from './plan-move-error-code.js';
+import { DOCKER_REFUSAL_CODE_MAX } from './docker-refusal-code.js';
 import {
   DockerPlanMoveJournalState,
   dockerPlanMoveHandoffDigest,

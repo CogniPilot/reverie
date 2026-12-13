@@ -71,17 +71,20 @@ function requireIntegrity(file: string, check: IntegrityRows): void {
  */
 const INTEGRITY_WORKER = `
 const { parentPort, workerData } = require('node:worker_threads');
-let db;
+let db, answer;
 try {
   const { DatabaseSync } = require('node:sqlite');
   db = new DatabaseSync(workerData.file, { readOnly: true });
   db.exec('PRAGMA busy_timeout = 5000');
-  parentPort.postMessage({ rows: db.prepare('PRAGMA integrity_check').all().map((row) => ({ ...row })) });
+  answer = { rows: db.prepare('PRAGMA integrity_check').all().map((row) => ({ ...row })) };
 } catch (error) {
-  parentPort.postMessage({ error: String((error && error.message) || error) });
+  answer = { error: String((error && error.message) || error) };
 } finally {
-  try { if (db) db.close(); } catch {}
+  // The parent can terminate the worker as soon as it receives our reply.
+  // Finish closing SQLite before the caller reopens or renames the backup.
+  if (db) db.close();
 }
+parentPort.postMessage(answer);
 `;
 
 /**
