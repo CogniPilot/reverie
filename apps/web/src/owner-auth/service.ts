@@ -27,15 +27,14 @@ import type { Socket } from 'node:net';
 import { hashPassword, verifyPasswordHash, normalizeUsername, isValidUsername } from '../user-store.js';
 import type { PasswordHash } from '../types.js';
 import {
-  matchTotp,
   newRecoveryCodes,
-  newTotpSecret,
   normalizeRecoveryCode,
   otpauthUrl,
   randomToken,
   safeEqualText,
   sha256,
 } from './crypto.js';
+import { matchPendingTotp, newTotpSecret } from './native-totp.js';
 import type { OwnerAccount, OwnerAuthStore, OwnerPolicy, Throttle } from './store.js';
 
 const MessageOwnerAccountSchema = z.object({
@@ -218,6 +217,12 @@ function registrationFingerprint(
       password.hash,
     ])
   );
+}
+
+function requireCurrentAuthenticator(expected: OwnerAccount, current: OwnerAccount): void {
+  if (expected.accountId !== current.accountId || expected.epoch !== current.epoch ||
+    expected.totp?.secret !== current.totp?.secret || expected.totp?.enabledAt !== current.totp?.enabledAt)
+    throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
 }
 
 export class OwnerAuthService {
@@ -616,14 +621,17 @@ export class OwnerAuthService {
       throw new OwnerAuthError('The sign-in expired; enter the password again', 401);
     }
     return this.attempt(pending.bucket, false, async (acc) => {
+      if (pending.epoch !== acc.epoch || pending.expiresAt < this.now())
+        throw new OwnerAuthError('The sign-in expired; enter the password again', 401);
       if (!acc.totp) throw new OwnerAuthError('Two-factor is not enabled', 400);
       let method: 'totp' | 'recovery';
       if (input.code !== undefined) {
-        await this.useTotpCode(String(input.code), pending.bucket, 'second_factor_failed', ip);
+        await this.useTotpCode(acc, String(input.code), pending.bucket, 'second_factor_failed', ip);
         method = 'totp';
       } else if (input.recoveryCode !== undefined) {
         const hash = sha256(normalizeRecoveryCode(String(input.recoveryCode)));
         const used = await this.deps.store.update((a) => {
+          requireCurrentAuthenticator(acc, a);
           let hit: { hash: string; usedAt?: number } | undefined;
           for (const entry of a.recovery) if (safeEqualText(entry.hash, hash) && !entry.usedAt && !hit) hit = entry;
           if (hit) hit.usedAt = this.now();
@@ -637,6 +645,7 @@ export class OwnerAuthService {
       this.challenges.delete(key);
       await this.succeed(pending.bucket);
       const fresh = this.requireAccount();
+      requireCurrentAuthenticator(acc, fresh);
       // A reset password (one-time) still has to be changed, even when two-step is on.
       const result: LoginResult = {
         next: fresh.mustChange ? 'change-password' : 'done',
@@ -781,11 +790,12 @@ export class OwnerAuthService {
       if (problem) throw new OwnerAuthError(problem, 400);
       if (account.totp && !session.restricted) {
         if (!input.code) throw new OwnerAuthError('Enter a code from your authenticator app', 400);
-        await this.useTotpCode(input.code, bucket, 'password_change_failed', ip);
+        await this.useTotpCode(account, input.code, bucket, 'password_change_failed', ip);
       }
       const hash = await hashPassword(text, OWNER_SCRYPT_PARAMS);
       const keepDevice = this.deviceId(input.deviceCookie);
       const updated = await this.deps.store.update((a) => {
+        requireCurrentAuthenticator(account, a);
         a.username = username;
         a.password = hash;
         a.mustChange = false;
@@ -823,10 +833,11 @@ export class OwnerAuthService {
     return this.attempt(bucket, false, async (account) => {
       if (account.totp) {
         if (!code) throw new OwnerAuthError('Enter a code from your current authenticator to replace it', 400);
-        await this.useTotpCode(code, bucket, 'totp_replace_failed', ip);
+        await this.useTotpCode(account, code, bucket, 'totp_replace_failed', ip);
       }
-      const secret = newTotpSecret();
+      const secret = await newTotpSecret();
       await this.deps.store.update((a) => {
+        requireCurrentAuthenticator(account, a);
         a.totpPending = { secret, createdAt: this.now() };
       });
       await this.succeed(bucket);
@@ -842,12 +853,17 @@ export class OwnerAuthService {
       if (!pending || this.now() - pending.createdAt > PENDING_TOTP_TTL_MS) {
         throw new OwnerAuthError('Start two-factor setup again', 400);
       }
-      const step = matchTotp(pending.secret, String(code ?? '').trim(), this.now());
+      const step = await matchPendingTotp(pending.secret, String(code ?? '').trim(), this.now());
       if (step === undefined) return this.fail(bucket, 'totp_enrol_failed', 'bad_code', ip);
       const codes = newRecoveryCodes();
       const replaced = !!account.totp;
       await this.deps.store.update((a) => {
-        a.totp = { secret: pending.secret, enabledAt: this.now(), lastStep: step };
+        requireCurrentAuthenticator(account, a);
+        const now = this.now();
+        if (a.totpPending?.secret !== pending.secret || a.totpPending?.createdAt !== pending.createdAt ||
+          now - pending.createdAt > PENDING_TOTP_TTL_MS)
+          throw new OwnerAuthError('Start two-factor setup again', 400);
+        a.totp = { secret: pending.secret, enabledAt: now, lastStep: step };
         delete a.totpPending;
         a.recovery = codes.map((c) => ({ hash: sha256(normalizeRecoveryCode(c)) }));
       });
@@ -859,10 +875,11 @@ export class OwnerAuthService {
 
   async newRecoveryCodes(token: string | undefined, code: string, ip: string): Promise<string[]> {
     const bucket = this.sessionBucket(token);
-    return this.attempt(bucket, false, async () => {
-      await this.useTotpCode(code, bucket, 'recovery_regenerate_failed', ip);
+    return this.attempt(bucket, false, async (account) => {
+      await this.useTotpCode(account, code, bucket, 'recovery_regenerate_failed', ip);
       const codes = newRecoveryCodes();
       await this.deps.store.update((a) => {
+        requireCurrentAuthenticator(account, a);
         a.recovery = codes.map((c) => ({ hash: sha256(normalizeRecoveryCode(c)) }));
       });
       await this.succeed(bucket);
@@ -877,8 +894,9 @@ export class OwnerAuthService {
       if (!(await verifyPasswordHash(String(password ?? ''), account.password))) {
         return this.fail(bucket, 'totp_disable_failed', 'bad_password', ip);
       }
-      await this.useTotpCode(code, bucket, 'totp_disable_failed', ip);
+      await this.useTotpCode(account, code, bucket, 'totp_disable_failed', ip);
       await this.deps.store.update((a) => {
+        requireCurrentAuthenticator(account, a);
         delete a.totp;
         delete a.totpPending;
         a.recovery = [];
@@ -890,17 +908,11 @@ export class OwnerAuthService {
   }
 
   /** Accept a current TOTP code exactly once: the step check and its recording are one write. */
-  private async useTotpCode(code: string, bucket: string, event: string, ip?: string): Promise<void> {
-    const account = this.requireAccount();
+  private async useTotpCode(account: OwnerAccount, code: string, bucket: string, event: string, ip?: string): Promise<void> {
     if (!account.totp) throw new OwnerAuthError('Two-factor is not enabled', 400);
-    const step = matchTotp(account.totp.secret, String(code ?? '').trim(), this.now());
-    if (step === undefined) return this.fail(bucket, event, 'bad_code', ip);
-    const accepted = await this.deps.store.update((a) => {
-      if (!a.totp || step <= a.totp.lastStep) return false;
-      a.totp.lastStep = step;
-      return true;
-    });
-    if (!accepted) return this.fail(bucket, event, 'reused_code', ip);
+    const outcome = await this.deps.store.consumeTotp(account, String(code ?? '').trim(), this.now());
+    if (outcome === 'bad_code' || outcome === 'reused_code') return this.fail(bucket, event, outcome, ip);
+    if (outcome === 'changed') throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
   }
 
   // ── remembered devices ──────────────────────────────────────────────────────

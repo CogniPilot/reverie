@@ -19,6 +19,7 @@ import { promises as fs, statSync, lstatSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { PasswordHash } from '../types.js';
 import { OwnerAccountTransaction, type OwnerAccountAction } from './native-store.js';
+import { consumeTotp } from './native-totp.js';
 
 const LOCK_WAIT_SECONDS = 10;
 
@@ -136,11 +137,24 @@ export class OwnerAuthStore {
     return `${this.file}.lock`;
   }
 
-  private async transaction(action: OwnerAccountAction, marker?: OwnerPolicy) {
+  private async nativeAccountPath(create: boolean): Promise<string> {
     const directory = dirname(this.file);
-    if (action !== 'repair-marker') await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-    const file = join(await fs.realpath(directory), basename(this.file));
+    if (create) await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    return join(await fs.realpath(directory), basename(this.file));
+  }
+
+  private async transaction(action: OwnerAccountAction, marker?: OwnerPolicy) {
+    const file = await this.nativeAccountPath(action !== 'repair-marker');
     return new OwnerAccountTransaction(file, this.lockWaitSeconds, action, marker);
+  }
+
+  consumeTotp(expected: Pick<OwnerAccount, 'accountId' | 'epoch' | 'totp'>, code: string, nowMs: number) {
+    const { accountId, epoch, totp } = expected;
+    if (!totp) return Promise.resolve('changed' as const);
+    const { enabledAt, secret } = totp;
+    return this.enqueue(async () => consumeTotp(await this.nativeAccountPath(false), this.lockWaitSeconds, {
+      accountId, epoch, enabledAt, secret, code, nowMs,
+    }));
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {

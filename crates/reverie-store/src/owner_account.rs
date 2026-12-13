@@ -6,6 +6,7 @@ use serde::Deserialize;
 use std::{fs::File, io, path::Path, time::Duration};
 
 mod service;
+pub mod totp;
 pub use service::{ServicePrincipal, verify_service};
 
 pub const MAX_ACCOUNT_BYTES: usize = 1024 * 1024;

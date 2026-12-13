@@ -9,7 +9,9 @@ import fastifyCookie from '@fastify/cookie';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { base32Decode, base32Encode, hotp, matchTotp, newRecoveryCodes, totpStep } from '../src/owner-auth/crypto.js';
+import { newRecoveryCodes } from '../src/owner-auth/crypto.js';
+import { matchPendingTotp } from '../src/owner-auth/native-totp.js';
+import { base32Decode, hotp, totpStep } from './helpers/authenticator.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import {
   OwnerAuthService,
@@ -36,30 +38,16 @@ const NEW_PASSWORD = 'synthetic-correct-horse-42';
 const AGENT = '0000002d-0035-4000-8000-000000000047';
 
 describe('TOTP primitives', () => {
-  it('matches the RFC 6238 SHA-1 test vectors', () => {
-    const secret = Buffer.from('12345678901234567890');
-    for (const [time, code] of [
-      [59, '94287082'],
-      [1111111109, '07081804'],
-      [1111111111, '14050471'],
-      [1234567890, '89005924'],
-      [2000000000, '69279037'],
-      [20000000000, '65353130'],
-    ] as Array<[number, string]>) {
-      expect(hotp(secret, Math.floor(time / 30), 8)).toBe(code);
-    }
-  });
-
-  it('round-trips base32 and accepts only ±1 step', () => {
-    const key = base32Encode(Buffer.from('12345678901234567890'));
+  it('verifies authenticator enrollment codes within one clock step', async () => {
+    const key = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
     expect(base32Decode(key).toString()).toBe('12345678901234567890');
     const now = 1_700_000_000_000;
     const at = (delta: number) => hotp(base32Decode(key), totpStep(now) + delta);
-    expect(matchTotp(key, at(0), now)).toBe(totpStep(now));
-    expect(matchTotp(key, at(-1), now)).toBe(totpStep(now) - 1);
-    expect(matchTotp(key, at(1), now)).toBe(totpStep(now) + 1);
-    expect(matchTotp(key, at(2), now)).toBeUndefined();
-    expect(matchTotp(key, '12345', now)).toBeUndefined();
+    expect(await matchPendingTotp(key, at(0), now)).toBe(totpStep(now));
+    expect(await matchPendingTotp(key, at(-1), now)).toBe(totpStep(now) - 1);
+    expect(await matchPendingTotp(key, at(1), now)).toBe(totpStep(now) + 1);
+    expect(await matchPendingTotp(key, at(2), now)).toBeUndefined();
+    expect(await matchPendingTotp(key, '12345', now)).toBeUndefined();
   });
 
   it('makes ten distinct recovery codes', () => {

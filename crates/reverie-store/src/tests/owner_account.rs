@@ -2,7 +2,11 @@ use super::{Tree, inject, injected};
 use crate::{
     StoreError,
     faults::{self, Point},
-    owner_account::{Operation, Policy, transact, verify_service},
+    owner_account::{
+        Operation, Policy,
+        totp::{self, Attempt, Outcome},
+        transact, verify_service,
+    },
     private_fs::{CloseRole, Directory},
 };
 use sha2::{Digest, Sha256};
@@ -10,6 +14,51 @@ use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
 const FIRST: &[u8] = b"{\n  \"policy\": \"enforce\",\n  \"name\": \"synthetic\"\n}\n";
 const SECOND: &[u8] = b"{\"policy\":\"log\",\"futureField\":\"\\ud800\"}\n";
+
+#[test]
+fn concurrent_totp_checks_persist_one_step_and_preserve_the_rest_of_the_document() {
+    let tree = Tree::new();
+    let account = tree.root.join("owner-auth.json");
+    let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let raw = format!(
+        r#"{{"policy":"enforce","epoch":3,"future":"\ud800","totp":{{"secret":"{secret}","enabledAt":0,"lastStep":0}}}}"#
+    );
+    assert!(
+        transact(&account, Operation::Claim, Duration::ZERO, |_| Ok(Some(
+            raw.as_bytes().to_vec()
+        )))
+        .unwrap()
+    );
+    let attempt = Attempt {
+        account_id: None,
+        epoch: 3,
+        enabled_at: 0.0,
+        secret: secret.to_owned(),
+        code: "287082".to_owned(),
+        now_ms: 30_000,
+    };
+    let submit = || totp::consume(&account, Duration::from_secs(2), &attempt).unwrap();
+    let (a, b) = std::thread::scope(|scope| {
+        let one = scope.spawn(submit);
+        let two = submit();
+        (one.join().unwrap(), two)
+    });
+    assert!(matches!(
+        (a, b),
+        (Outcome::Accepted, Outcome::ReusedCode) | (Outcome::ReusedCode, Outcome::Accepted)
+    ));
+    let acknowledged = raw.replace(r#""lastStep":0"#, r#""lastStep":1"#);
+    assert_eq!(fs::read(&account).unwrap(), acknowledged.as_bytes());
+    let replacement = acknowledged.replace(r#""enabledAt":0"#, r#""enabledAt":1"#);
+    assert!(
+        transact(&account, Operation::Edit, Duration::ZERO, |_| Ok(Some(
+            replacement.as_bytes().to_vec()
+        )))
+        .unwrap()
+    );
+    assert_eq!(submit(), Outcome::Changed);
+    assert_eq!(fs::read(&account).unwrap(), replacement.as_bytes());
+}
 
 #[test]
 fn service_tokens_are_verified_against_the_current_generation() {
