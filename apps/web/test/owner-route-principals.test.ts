@@ -269,7 +269,7 @@ it('refuses headerless service reaching restart-website with no maintenance-sess
   });
 });
 it('ownerVerifier already refuses service and missing auth and accepts full owner', async () => {
-  expect(callerOf({ headers: headers(), cookies: {} } as any, { service, ctx }).kind).toBe('service');
+  expect(callerOf({ headers: headers(), cookies: {} } as any, { service, ctx }).kind).toBe('anonymous');
   for (const h of [headers(), {}, { [SERVICE_HEADER]: 'synthetic-invalid' }])
     expect((await app.inject({ url: '/api/chatrooms/_verify-owner', headers: h })).statusCode).toBe(
       h[SERVICE_HEADER] === token ? 403 : 401
