@@ -1236,11 +1236,6 @@ Object.assign(ReverieApp.prototype, {
     }
   },
 
-  // Legacy alias for task panel toggle (used by session tab badge)
-  toggleTaskPanel() {
-    this.toggleMonitorPanel();
-  },
-
   // ═══════════════════════════════════════════════════════════════
   // Monitor Panel Detach & Drag
   // ═══════════════════════════════════════════════════════════════
@@ -1521,11 +1516,6 @@ Object.assign(ReverieApp.prototype, {
   // ═══════════════════════════════════════════════════════════════
   // Subagent Panel (Claude Code Background Agents)
   // ═══════════════════════════════════════════════════════════════
-
-  // Legacy alias
-  toggleSubagentPanel() {
-    this.toggleSubagentsPanel();
-  },
 
   updateSubagentBadge() {
     const badge = this.$('subagentCountBadge');

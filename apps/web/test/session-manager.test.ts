@@ -50,7 +50,6 @@ vi.mock('../src/session.js', async () => {
   class MockSession extends EventEmitter {
     id: string;
     workingDir: string;
-    _started = false;
     _stopped = false;
 
     constructor(options: { workingDir: string }) {
@@ -58,11 +57,6 @@ vi.mock('../src/session.js', async () => {
       this.id = `session-${Math.random().toString(36).substr(2, 9)}`;
       this.workingDir = options.workingDir;
       mockState.sessions.set(this.id, this);
-    }
-
-    async start() {
-      this._started = true;
-      return this;
     }
 
     async stop() {
@@ -74,8 +68,8 @@ vi.mock('../src/session.js', async () => {
       return {
         id: this.id,
         workingDir: this.workingDir,
-        status: this._stopped ? 'stopped' : this._started ? 'running' : 'pending',
-        pid: this._started && !this._stopped ? 12345 : null,
+        status: this._stopped ? 'stopped' : 'idle',
+        pid: null,
       };
     }
 
@@ -141,11 +135,12 @@ describe('SessionManager', () => {
   });
 
   describe('createSession', () => {
-    it('should create and start a new session', async () => {
+    it('creates an idle session before any process starts', async () => {
       const session = await manager.createSession('/tmp/test');
 
       expect(session).toBeDefined();
       expect(session.workingDir).toBe('/tmp/test');
+      expect(session.toState()).toMatchObject({ status: 'idle', pid: null });
       expect(manager.hasSession(session.id)).toBe(true);
     });
 

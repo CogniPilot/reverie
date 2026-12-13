@@ -3,7 +3,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { CompanyStore } from '../src/company-store.js';
 import { GoalLifecycle, type GoalCommandResult } from '../src/goal-lifecycle.js';
-import { registerGoalRoutes } from '../src/web/routes/goal-routes.js';
+import { registerGoalServiceRoutes } from '../src/web/routes/goal-routes.js';
 import { goalFixture } from './helpers/goal-test-fixture.js';
 
 describe('Goal mutation and replay response privacy', () => {
@@ -61,7 +61,7 @@ describe('Goal mutation and replay response privacy', () => {
       });
       const app = Fastify();
       apps.push(app);
-      registerGoalRoutes(app, f.store, f.auth, () => f.clock.now);
+      registerGoalServiceRoutes(app, f.goals);
       const call = async () => {
         if (transport === 'core') return f.goals.transition(command, 'verifier');
         const { goalId, ...payload } = command;
@@ -132,7 +132,7 @@ describe('Goal mutation and replay response privacy', () => {
     await expect(f.goals.transition(decision, 'verifier')).rejects.toMatchObject({ code: 'GOAL_FORBIDDEN' });
     const app = Fastify();
     apps.push(app);
-    registerGoalRoutes(app, f.store, f.auth, () => f.clock.now);
+    registerGoalServiceRoutes(app, f.goals);
     const { goalId, ...payload } = decision;
     const denied = await app.inject({
       method: 'POST',

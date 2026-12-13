@@ -1,14 +1,5 @@
 /**
- * @fileoverview Simplified plan generation with 2 agents instead of 9.
- *
- * Previous architecture (removed):
- * - 4 parallel analysis agents (requirements, architecture, testing, risks)
- * - Synthesis phase
- * - Verification agent
- * - Execution optimizer agent (output was ignored anyway)
- * - Final review agent
- *
- * New architecture:
+ * @fileoverview Plan generation with two agents.
  * 1. Research Agent - gather context (optional, can fail)
  * 2. Planner Agent - single agent generates complete TDD plan
  *
@@ -22,9 +13,6 @@ import { join } from 'node:path';
 import { RESEARCH_AGENT_PROMPT, PLANNER_PROMPT } from './prompts/index.js';
 import { applyWorkspaceHooks } from './hooks-config.js';
 import { getErrorMessage, type PlanItem, type ClaudeMode } from './types.js';
-
-// Re-export for backward compatibility
-export type { PlanItem };
 
 export interface ResearchResult {
   success: boolean;

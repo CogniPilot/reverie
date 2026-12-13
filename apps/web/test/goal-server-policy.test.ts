@@ -7,7 +7,8 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { dirname, join } from 'node:path';
 import type { SessionPort } from '../src/web/ports/session-port.js';
 import { createGoalServerBoundary, type GoalServerPorts } from '../src/goal-server-integration.js';
-import { registerGoalRoutes } from '../src/web/routes/goal-routes.js';
+import { GoalLifecycle } from '../src/goal-lifecycle.js';
+import { registerGoalServiceRoutes } from '../src/web/routes/goal-routes.js';
 import { goalFixture } from './helpers/goal-test-fixture.js';
 
 const apps: FastifyInstance[] = [];
@@ -100,7 +101,7 @@ it.each([
   if (mode === 'employee-mints-owner') employee.authenticate = async () => ({ kind: 'owner', owner: 'a' });
   const boundary = createGoalServerBoundary({ session: () => undefined }, f.file, ports);
   boundary.register(app);
-  registerGoalRoutes(app, f.store, boundary.authentication, () => f.clock.now);
+  registerGoalServiceRoutes(app, new GoalLifecycle(f.store, () => f.clock.now, boundary.authentication));
   const result = await app.inject({
     method: 'POST',
     url: '/api/goals',

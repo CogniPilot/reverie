@@ -43,7 +43,7 @@ import { isSameProcess, parseLivePane, PANE_LIVENESS_FORMAT, readProcStat, resol
 import { execSync, exec, execFile, execFileSync } from 'node:child_process';
 import { promisify } from 'node:util';
 import { workerLaunchCommand, WorkerViewerEndpoint, WorkerViewerEndpointCustodyError } from './worker-execution.js';
-import { MuxMutationRefusedError } from './mux-interface.js';
+import { MuxMutationRefusedError, SAFE_MUX_NAME_PATTERN } from './mux-interface.js';
 
 const execAsync = promisify(exec);
 const execFileAsync = promisify(execFile);
@@ -282,12 +282,6 @@ function isRemoteAutoReconnectEnabled(): boolean {
     return true;
   }
 }
-
-/** Regex to validate tmux session names (only allow safe characters) */
-const SAFE_MUX_NAME_PATTERN = /^reverie-[a-f0-9-]+$/;
-
-/** Legacy pattern for pre-rename sessions (claudeman- prefix) */
-const LEGACY_MUX_NAME_PATTERN = /^claudeman-[a-f0-9-]+$/;
 
 /** Regex to validate tmux pane targets (e.g., "%0", "%1", "0", "1") */
 const SAFE_PANE_TARGET_PATTERN = /^(%\d+|\d+)$/;
@@ -991,7 +985,7 @@ const UNSAFE_PATH_CHARS = /[;&|$`(){}<>'"\n\r]/;
  * Prevents command injection via malformed session IDs.
  */
 function isValidMuxName(name: string): boolean {
-  return SAFE_MUX_NAME_PATTERN.test(name) || LEGACY_MUX_NAME_PATTERN.test(name);
+  return SAFE_MUX_NAME_PATTERN.test(name);
 }
 
 function isValidTerminalDimension(value: number): boolean {
@@ -3611,7 +3605,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       }
     }
 
-    // Discover untracked reverie/claudeman sessions on our socket. Dedup by
+    // Discover untracked Reverie sessions on our socket. Dedup by
     // muxName (globally unique) so a name we already track never spawns a
     // second "Restored:" entry.
     const knownMuxNames = new Set<string>();
@@ -3620,18 +3614,19 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     }
 
     for (const [sessionName, pid] of active) {
-      if (!sessionName.startsWith('reverie-') && !sessionName.startsWith('claudeman-')) continue;
+      if (!sessionName.startsWith('reverie-')) continue;
       // Only admit names that pass the safe-name pattern. A foreign process on the
       // shared `tmux -L reverie` socket could create a `reverie-…` session whose name
       // contains shell metacharacters; rejecting it here keeps it out of this.sessions
       // and away from the name-interpolating tmux call sites (M1).
-      if (!isValidMuxName(sessionName)) {
+      const match = SAFE_MUX_NAME_PATTERN.exec(sessionName);
+      if (!match) {
         console.warn(`[TmuxManager] Skipping discovered tmux session with unsafe name: ${sessionName}`);
         continue;
       }
       if (knownMuxNames.has(sessionName)) continue;
 
-      const fragment = sessionName.replace(/^(?:reverie|claudeman)-/, '');
+      const fragment = match[1];
       const sessionId = `restored-${fragment}`;
       const session: MuxSession = {
         sessionId,

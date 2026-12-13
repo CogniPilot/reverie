@@ -55,6 +55,7 @@ import {
   type ReverieCredentials,
 } from '../reverie-credentials.js';
 import { EXEC_TIMEOUT_MS } from '../config/exec-timeout.js';
+import { SAFE_MUX_NAME_PATTERN } from '../mux-interface.js';
 import { probeServer } from '../daemon-control.js';
 import { getErrorMessage } from '../types/api.js';
 import {
@@ -306,14 +307,6 @@ const defaultExecFile: TuiExecFile = async (file, args) => {
   return { stdout, stderr };
 };
 
-/**
- * Session names Reverie owns on this socket. Remote (`reverie-ssh-…`) and
- * docker (`reverie-dkr-…`) names deliberately fail this pattern (they live on
- * their own sockets and must never be adopted), and the letters they use are
- * outside `[a-f0-9-]`, so this is the same fence `tmux-manager.ts` draws.
- */
-const MUX_NAME_PATTERN = /^(?:reverie|claudeman)-([a-f0-9-]+)$/;
-
 /** Field separator for `list-sessions -F`. Session names cannot contain a tab. */
 const TMUX_FIELD_SEPARATOR = '\t';
 
@@ -343,7 +336,7 @@ export function parseTmuxSessionList(stdout: string): TuiTmuxSession[] {
   for (const line of stdout.split('\n')) {
     if (!line.trim()) continue;
     const [muxName = '', attached = '', created = '', windows = ''] = line.split(TMUX_FIELD_SEPARATOR);
-    const match = MUX_NAME_PATTERN.exec(muxName);
+    const match = SAFE_MUX_NAME_PATTERN.exec(muxName);
     if (!match) continue;
     const createdSeconds = Number.parseInt(created, 10);
     const windowCount = Number.parseInt(windows, 10);
@@ -812,7 +805,7 @@ export class TuiClient {
    * cannot be measured still attaches.
    */
   async readWindowSizing(muxName: string): Promise<TuiWindowSizing | null> {
-    if (!MUX_NAME_PATTERN.test(muxName)) return null;
+    if (!SAFE_MUX_NAME_PATTERN.test(muxName)) return null;
     try {
       const { stdout } = await this.exec('tmux', [
         '-L',
@@ -836,7 +829,7 @@ export class TuiClient {
    * on every SIGWINCH, and the TUI process is blocked in `spawnSync` and cannot.
    */
   async followAttachingClient(muxName: string): Promise<boolean> {
-    if (!MUX_NAME_PATTERN.test(muxName)) return false;
+    if (!SAFE_MUX_NAME_PATTERN.test(muxName)) return false;
     try {
       await this.exec('tmux', ['-L', this.socket, 'set-window-option', '-t', muxName, 'window-size', 'latest']);
       return true;
@@ -862,7 +855,7 @@ export class TuiClient {
    * `latest` back so a mid-attach terminal resize still follows.
    */
   async presizeWindow(muxName: string, cols: number, rows: number): Promise<boolean> {
-    if (!MUX_NAME_PATTERN.test(muxName)) return false;
+    if (!SAFE_MUX_NAME_PATTERN.test(muxName)) return false;
     if (!Number.isSafeInteger(cols) || !Number.isSafeInteger(rows) || cols <= 0 || rows <= 0) return false;
     try {
       await this.exec('tmux', [
@@ -889,7 +882,7 @@ export class TuiClient {
    * means "nothing set here".
    */
   async readPrefixKey(muxName: string): Promise<string | null> {
-    if (!MUX_NAME_PATTERN.test(muxName)) return null;
+    if (!SAFE_MUX_NAME_PATTERN.test(muxName)) return null;
     for (const args of [
       ['-L', this.socket, 'show-options', '-t', muxName, '-v', 'prefix'],
       ['-L', this.socket, 'show-options', '-gv', 'prefix'],
@@ -960,7 +953,7 @@ export class TuiClient {
    * before, still holding the restore it owes.
    */
   async bindSwitchKey(key: string, target: string): Promise<boolean> {
-    if (!MUX_NAME_PATTERN.test(target)) return false;
+    if (!SAFE_MUX_NAME_PATTERN.test(target)) return false;
     try {
       // Two commands: go there, then let that window follow this terminal again.
       // It is already the right size (see presizeWindow), so `latest` changes
@@ -1034,7 +1027,7 @@ export class TuiClient {
    * a pane that is perfectly alive.
    */
   async isPaneDead(muxName: string): Promise<boolean> {
-    if (!MUX_NAME_PATTERN.test(muxName)) return false;
+    if (!SAFE_MUX_NAME_PATTERN.test(muxName)) return false;
     try {
       const { stdout } = await this.exec('tmux', [
         '-L',
@@ -1053,7 +1046,7 @@ export class TuiClient {
 
   /** Snapshot the session-level options an attach is about to overwrite. */
   async readSessionOptions(muxName: string, keys: readonly string[]): Promise<TuiSessionOptions | null> {
-    if (!MUX_NAME_PATTERN.test(muxName)) return null;
+    if (!SAFE_MUX_NAME_PATTERN.test(muxName)) return null;
     try {
       const { stdout } = await this.exec('tmux', ['-L', this.socket, 'show-options', '-t', muxName]);
       return parseSessionOptions(stdout, keys);
@@ -1068,7 +1061,7 @@ export class TuiClient {
    * that one option instead of every option after it.
    */
   async applySessionOptions(muxName: string, values: Record<string, string>): Promise<void> {
-    if (!MUX_NAME_PATTERN.test(muxName)) return;
+    if (!SAFE_MUX_NAME_PATTERN.test(muxName)) return;
     for (const [key, value] of Object.entries(values)) {
       try {
         await this.exec('tmux', ['-L', this.socket, 'set-option', '-t', muxName, key, value]);
@@ -1089,7 +1082,7 @@ export class TuiClient {
    * back on top.
    */
   async restoreSessionOptions(muxName: string, snapshot: TuiSessionOptions): Promise<void> {
-    if (!MUX_NAME_PATTERN.test(muxName)) return;
+    if (!SAFE_MUX_NAME_PATTERN.test(muxName)) return;
     const arrays = new Set<string>();
     for (const key of Object.keys(snapshot)) {
       const base = arrayOptionBase(key);
@@ -1134,7 +1127,7 @@ export class TuiClient {
       names = stdout
         .split('\n')
         .map((line) => line.trim())
-        .filter((line) => MUX_NAME_PATTERN.test(line));
+        .filter((line) => SAFE_MUX_NAME_PATTERN.test(line));
     } catch {
       return 0;
     }
@@ -1186,7 +1179,7 @@ export class TuiClient {
    * the option write would silently undo a restored `latest`.
    */
   async restoreWindowSizing(muxName: string, sizing: TuiWindowSizing): Promise<void> {
-    if (!MUX_NAME_PATTERN.test(muxName)) return;
+    if (!SAFE_MUX_NAME_PATTERN.test(muxName)) return;
     try {
       if (sizing.mode === 'manual') {
         await this.exec('tmux', [

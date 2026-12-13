@@ -953,12 +953,6 @@ Object.assign(ReverieApp.prototype, {
     }
   },
 
-  // Legacy method for backwards compatibility
-  getTodoIcon(status) {
-    return this.getRalphTaskIcon(status);
-  },
-
-
   // ═══════════════════════════════════════════════════════════════
   // Plan Versioning
   // ═══════════════════════════════════════════════════════════════

@@ -3,8 +3,8 @@ import fs from 'node:fs/promises';
 import { join } from 'node:path';
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
-import { registerGoalRoutes } from '../src/web/routes/goal-routes.js';
-import { goalDigest } from '../src/goal-lifecycle.js';
+import { registerGoalServiceRoutes } from '../src/web/routes/goal-routes.js';
+import { GoalLifecycle, goalDigest } from '../src/goal-lifecycle.js';
 import { goalFixture } from './helpers/goal-test-fixture.js';
 
 describe('independent successor authority and persistence edges', () => {
@@ -19,7 +19,7 @@ describe('independent successor authority and persistence edges', () => {
 
   it('denies every optional command family when authentication/custody adapters are missing', async () => {
     const app = Fastify();
-    registerGoalRoutes(app, f.store);
+    registerGoalServiceRoutes(app, new GoalLifecycle(f.store));
     try {
       const before = await fs.readFile(f.file, 'utf8');
       const goal = {

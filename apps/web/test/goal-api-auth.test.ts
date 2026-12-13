@@ -3,7 +3,8 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import cookie from '@fastify/cookie';
-import { registerGoalRoutes } from '../src/web/routes/goal-routes.js';
+import { GoalLifecycle } from '../src/goal-lifecycle.js';
+import { registerGoalServiceRoutes } from '../src/web/routes/goal-routes.js';
 import { ownerGoalAuthentication } from '../src/goal-owner-auth.js';
 import { createGoalServerBoundary } from '../src/goal-server-integration.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
@@ -34,7 +35,7 @@ describe('Goal API authentication and private custody boundary', () => {
   it('denies reads and valid commands with the default unavailable auth/custody integration', async () => {
     const app = Fastify();
     apps.push(app);
-    registerGoalRoutes(app, f.store);
+    registerGoalServiceRoutes(app, new GoalLifecycle(f.store));
     expect((await app.inject('/api/goals')).statusCode).toBe(403);
     expect(
       (await app.inject({ method: 'POST', url: '/api/goals', headers: as('owner'), payload: f.createInput })).statusCode
@@ -45,7 +46,7 @@ describe('Goal API authentication and private custody boundary', () => {
   it('uses authenticated scoped principal rather than parent/header/body assertions and retains independent verification', async () => {
     const app = Fastify();
     apps.push(app);
-    registerGoalRoutes(app, f.store, f.auth, () => f.clock.now);
+    registerGoalServiceRoutes(app, f.goals);
     const created = await app.inject({
       method: 'POST',
       url: '/api/goals',
@@ -175,7 +176,7 @@ describe('Goal API authentication and private custody boundary', () => {
         admin: () => false,
       },
     });
-    registerGoalRoutes(app, f.store, boundary.authentication, () => f.clock.now);
+    registerGoalServiceRoutes(app, new GoalLifecycle(f.store, () => f.clock.now, boundary.authentication));
     const payload = { ...f.createInput, employeeId: 'local', sessionId: 'local-s' };
     const owner = { cookies: { [OWNER_COOKIE]: token }, headers: { origin: 'http://localhost' } };
     expect((await app.inject({ ...owner, method: 'POST', url: '/api/goals', payload })).statusCode).toBe(200);
@@ -219,7 +220,7 @@ describe('Goal API authentication and private custody boundary', () => {
     const app = Fastify();
     apps.push(app);
     await app.register(cookie);
-    registerGoalRoutes(app, f.store, ownerGoalAuthentication(service));
+    registerGoalServiceRoutes(app, new GoalLifecycle(f.store, Date.now, ownerGoalAuthentication(service)));
     expect(
       (await app.inject({ method: 'GET', url: '/api/goals', cookies: { [OWNER_COOKIE]: token } })).statusCode
     ).toBe(403);

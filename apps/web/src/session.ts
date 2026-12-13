@@ -7304,12 +7304,7 @@ export class Session extends EventEmitter {
     }
   }
 
-  // Legacy method for compatibility with session-manager
-  async start(): Promise<void> {
-    this._status = 'idle';
-  }
-
-  // Legacy method for sending input - wraps runPrompt
+  /** Submit a queued task and report any later failure through the session events. */
   async sendInput(input: string): Promise<void> {
     this._status = 'busy';
     this._markActivity(true);

@@ -4,7 +4,7 @@ import { registerSettingsGet } from './settings-get-route.js';
 /**
  * @fileoverview System, config, settings, subagent, and debug routes.
  * Covers status, stats, config CRUD, settings, subagent monitoring,
- * debug/memory, lifecycle logs, screenshots, and various persistence endpoints.
+ * debug/memory, lifecycle logs, and various persistence endpoints.
  */
 
 import { FastifyInstance, type FastifyReply } from 'fastify';
@@ -78,9 +78,6 @@ const DEEPSEEK_DEFAULT_PROFILE = 'dsh-tui';
 
 /** A plugin install compiles and links a dependency tree; npm-scale, not curl-scale. */
 const DEEPSEEK_INSTALL_TIMEOUT_MS = 300_000;
-
-// Screenshots directory
-const SCREENSHOTS_DIR = dataPath('screenshots');
 
 /** Cached CPU count — doesn't change at runtime */
 const CPU_COUNT = cpus().length;
@@ -1314,47 +1311,5 @@ export function registerSystemRoutes(
     if (isMultiUserMode() && !requireAdmin(req, reply)) return;
     const cleared = subagentWatcher.clearAll();
     return { success: true, data: { cleared } };
-  });
-
-  // ═══════════════════════════════════════════════════════════════
-  // Screenshots (serve only)
-  // ═══════════════════════════════════════════════════════════════
-
-  // ========== Screenshots ==========
-  // Deprecated: the upload page and its upload/list routes are gone; this only
-  // serves files already in the screenshots folder. Warns once per process.
-  let screenshotsDeprecationWarned = false;
-  const warnScreenshotsDeprecated = (): void => {
-    if (screenshotsDeprecationWarned) return;
-    screenshotsDeprecationWarned = true;
-    console.warn(
-      '[deprecated] /api/screenshots is deprecated and will be removed in a future major release. ' +
-        'Use POST /api/sessions/:id/paste-image to hand a file to a session.'
-    );
-  };
-
-  app.get('/api/screenshots/:name', async (req, reply) => {
-    warnScreenshotsDeprecated();
-    const { name } = req.params as { name: string };
-    // Prevent path traversal
-    if (name.includes('/') || name.includes('\\') || name.includes('..')) {
-      reply.code(400);
-      return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid filename');
-    }
-    const filepath = join(SCREENSHOTS_DIR, name);
-    if (!existsSync(filepath)) {
-      reply.code(404);
-      return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Screenshot not found');
-    }
-    const ext = name.match(/\.(png|jpg|jpeg|webp|gif)$/i)?.[1]?.toLowerCase() ?? 'png';
-    const mimeMap: Record<string, string> = {
-      png: 'image/png',
-      jpg: 'image/jpeg',
-      jpeg: 'image/jpeg',
-      webp: 'image/webp',
-      gif: 'image/gif',
-    };
-    reply.type(mimeMap[ext] ?? 'image/png');
-    return fs.readFile(filepath);
   });
 }

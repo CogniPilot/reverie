@@ -43,15 +43,11 @@ payload return `{ "success": true, "data": {} }`.
 
 > Non-JSON endpoints are exempt from the envelope: `GET /api/sessions/:id/file-raw`,
 > `GET /api/sessions/:id/tail-file` (SSE), `GET /api/download`,
-> `GET /api/screenshots/:name`, `GET /q/:code` (QR redirect),
+> `GET /q/:code` (QR redirect),
 > `GET /html-view/:cap/*` (a [rendered HTML file](#rendered-html-files) and its
 > assets), and the `GET /ws/sessions/:id/terminal` WebSocket upgrade.
 >
-> **Removed:** `POST /api/screenshots` and `GET /api/screenshots`.
-> **Deprecated:** `GET /api/screenshots/:name` still serves files already saved
-> there and logs a one-time warning on first use. To hand a file to an agent, use
-> `POST /api/sessions/:id/paste-image`, which saves it into that session's
-> workspace.
+> Use `POST /api/sessions/:id/paste-image` to save a file into a session’s workspace.
 
 > The [agent wait endpoints](#long-polling-agent-wait) use the normal envelope but
 > are the only JSON endpoints that deliberately **hold the connection open**, for up

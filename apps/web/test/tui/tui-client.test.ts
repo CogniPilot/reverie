@@ -444,7 +444,7 @@ describe('degraded-mode tmux enumeration', () => {
 
   it('parses the list format and keeps only Reverie-owned names', () => {
     const rows = parseTmuxSessionList(listing);
-    expect(rows.map((row) => row.muxName)).toEqual(['reverie-0000000b', 'reverie-deadbeef', 'claudeman-cafe0001']);
+    expect(rows.map((row) => row.muxName)).toEqual(['reverie-0000000b', 'reverie-deadbeef']);
     expect(rows[0]).toMatchObject({ sessionIdPrefix: '0000000b', attached: true, createdAt: 1_700_000_000_000 });
     expect(rows[1]).toMatchObject({ attached: false, windows: 2 });
   });

@@ -7268,7 +7268,7 @@ class ReverieApp {
             ${showFolder ? `<span class="tab-folder">\u{1F4C1} ${escapeHtml(folderName)}</span>` : ''}
             ${richMeta}
           </span>
-          ${hasRunningTasks ? `<span class="tab-badge" onclick="event.stopPropagation(); app.toggleTaskPanel()" aria-label="${taskStats.running} running tasks">${taskStats.running}</span>` : ''}
+          ${hasRunningTasks ? `<span class="tab-badge" onclick="event.stopPropagation(); app.toggleMonitorPanel()" aria-label="${taskStats.running} running tasks">${taskStats.running}</span>` : ''}
           ${subagentBadge}
           ${ultracodeBadge}
           ${inlineSessionActions ? '' : tabActionsHtml}
@@ -11073,21 +11073,9 @@ class ReverieApp {
 }
 
 // ═══════════════════════════════════════════════════════════════
-// Module Init — localStorage migration and app start
+// Module Init
 // ═══════════════════════════════════════════════════════════════
 
-// Migrate legacy localStorage keys (claudeman-* → reverie-*)
-try {
-  for (let i = 0; i < localStorage.length; i++) {
-    const key = localStorage.key(i);
-    if (key && (key.startsWith('claudeman-') || key.startsWith('claudeman_'))) {
-      const newKey = key.replace(/^claudeman[-_]/, (m) => 'reverie' + m.charAt(m.length - 1));
-      if (localStorage.getItem(newKey) === null) {
-        localStorage.setItem(newKey, localStorage.getItem(key));
-      }
-    }
-  }
-} catch {}
 
 // Initialize — use DOMContentLoaded to ensure all defer'd mixin modules
 // (terminal-ui.js, settings-ui.js, etc.) have executed their Object.assign

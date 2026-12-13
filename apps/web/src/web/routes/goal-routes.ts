@@ -1,18 +1,7 @@
 /** Effect-free Goal API over one server-composed canonical facade; omitted trust/custody denies. */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { CompanyStore } from '../../company-store.js';
-import { GoalLifecycle, GoalLifecycleError } from '../../goal-lifecycle.js';
-import { GoalAccessError, type GoalAuthentication } from '../../goal-access.js';
-
-export function registerGoalRoutes(
-  app: FastifyInstance,
-  store: CompanyStore,
-  auth?: GoalAuthentication,
-  now: () => number = Date.now
-): void {
-  // Compatibility helper for isolated core/API tests. Production registers CompanyService.goals directly below.
-  registerGoalServiceRoutes(app, new GoalLifecycle(store, now, auth));
-}
+import { type GoalLifecycle, GoalLifecycleError } from '../../goal-lifecycle.js';
+import { GoalAccessError } from '../../goal-access.js';
 
 export function registerGoalServiceRoutes(app: FastifyInstance, goals: GoalLifecycle): void {
   const run = async (reply: FastifyReply, operation: () => Promise<unknown>) => {

@@ -460,7 +460,7 @@ curl -sk https://localhost:3000/api/subagents | jq # Background agents
 cat ~/.reverie/state.json | jq                     # Persisted state
 ```
 
-Legacy screenshots (deprecated): the upload and list routes are gone; only `GET /api/screenshots/:name` still serves files already in `~/.reverie/screenshots/`, with a one-time deprecation warning. To hand a file to an agent use `POST /api/sessions/:id/paste-image` (see Prompt uploads).
+Use `POST /api/sessions/:id/paste-image` to hand a file to an agent (see Prompt uploads).
 
 ## Performance & Limits
 

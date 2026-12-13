@@ -716,9 +716,9 @@ describe('system-routes', () => {
     });
   });
 
-  // ========== Removed screenshot upload and list ==========
+  // ========== Removed screenshot routes ==========
 
-  describe('removed /api/screenshots upload and list', () => {
+  describe('removed screenshot endpoints', () => {
     it.each([
       { label: 'GET /api/screenshots', method: 'GET' as const },
       { label: 'POST /api/screenshots', method: 'POST' as const },
@@ -737,70 +737,16 @@ describe('system-routes', () => {
       expect(res.statusCode).toBe(404);
       expect(mockedWriteFile).not.toHaveBeenCalled();
     });
-  });
-
-  describe('/api/screenshots/:name deprecation', () => {
-    it('warns once across requests and leaves the response unchanged', async () => {
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
-      try {
-        mockedExistsSync.mockReturnValue(false);
-        const first = await harness.app.inject({ method: 'GET', url: '/api/screenshots/nonexistent.png' });
-        const second = await harness.app.inject({ method: 'GET', url: '/api/screenshots/nonexistent.png' });
-        expect(first.statusCode).toBe(404);
-        expect(second.statusCode).toBe(404);
-        const deprecations = warn.mock.calls.filter((c) => String(c[0]).includes('/api/screenshots'));
-        expect(deprecations).toHaveLength(1);
-        expect(String(deprecations[0][0])).toContain('POST /api/sessions/:id/paste-image');
-      } finally {
-        warn.mockRestore();
+    it.each(['test-image.png', 'photo.jpg', '..%2F..%2Fetc%2Fpasswd'])(
+      'does not read a file for GET /api/screenshots/%s',
+      async (name) => {
+        mockedExistsSync.mockReturnValue(true);
+        mockedReadFile.mockClear();
+        const res = await harness.app.inject({ method: 'GET', url: `/api/screenshots/${name}` });
+        expect(res.statusCode).toBe(404);
+        expect(mockedReadFile).not.toHaveBeenCalled();
       }
-    });
-  });
-
-  // ========== GET /api/screenshots/:name ==========
-
-  describe('GET /api/screenshots/:name', () => {
-    it('rejects path traversal attempts', async () => {
-      const res = await harness.app.inject({
-        method: 'GET',
-        url: '/api/screenshots/..%2F..%2Fetc%2Fpasswd',
-      });
-      expect(res.statusCode).toBe(400);
-    });
-
-    it('returns 404 when screenshot does not exist', async () => {
-      mockedExistsSync.mockReturnValue(false);
-
-      const res = await harness.app.inject({
-        method: 'GET',
-        url: '/api/screenshots/nonexistent.png',
-      });
-      expect(res.statusCode).toBe(404);
-    });
-
-    it('serves existing screenshot with correct content type', async () => {
-      mockedExistsSync.mockReturnValue(true);
-      mockedReadFile.mockResolvedValue(Buffer.from('fake-png-data') as never);
-
-      const res = await harness.app.inject({
-        method: 'GET',
-        url: '/api/screenshots/test-image.png',
-      });
-      expect(res.statusCode).toBe(200);
-      expect(res.headers['content-type']).toBe('image/png');
-    });
-
-    it('serves jpeg with correct content type', async () => {
-      mockedExistsSync.mockReturnValue(true);
-      mockedReadFile.mockResolvedValue(Buffer.from('fake-jpg-data') as never);
-
-      const res = await harness.app.inject({
-        method: 'GET',
-        url: '/api/screenshots/photo.jpg',
-      });
-      expect(res.statusCode).toBe(200);
-      expect(res.headers['content-type']).toBe('image/jpeg');
-    });
+    );
   });
 
   // ========== GET /api/session-lifecycle ==========

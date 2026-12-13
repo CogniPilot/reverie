@@ -3,6 +3,9 @@ import type {DockerEmployeeProviderLaunch} from './docker-employee-provider-laun
 import type { Session } from './session.js';
 import type { ProviderLaunchPublication } from './provider-launch-publication.js';
 
+/** Local tmux sessions only. Group 1 is the session ID prefix used for recovery. */
+export const SAFE_MUX_NAME_PATTERN = /^reverie-([a-f0-9-]+)$/;
+
 /** A selected terminal mutation was refused; this never permits a fallback process. */
 export class MuxMutationRefusedError extends Error {
   constructor(reason: 'busy' | 'changed') {

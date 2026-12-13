@@ -150,8 +150,6 @@ export class SessionManager extends EventEmitter {
       // Store handlers for later cleanup
       this.sessionHandlers.set(session.id, handlers);
 
-      await session.start();
-
       this.sessions.set(session.id, session);
       this.updateSessionState(session);
 
