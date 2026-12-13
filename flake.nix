@@ -255,6 +255,15 @@
         in {
           inherit (packages) reverie start update cleanupObservations;
           inherit (packages.console) workerWebFixtures;
+          # One evaluation lets Nix schedule independent client builds together.
+          webTestClients = pkgs.linkFarm "reverie-web-test-clients" {
+            recovery-ledger = packages.recoveryLedger;
+            goal-worker-exec = packages.workerExec;
+            goal-custody-fixture = packages.console.workerWebFixtures;
+            viewer-lease = packages.leaseCli;
+            admin-memory = packages.reverie.runtime.adminMemory;
+            reverie-backend = packages.backendNativeCli;
+          };
           # The suites an unchecked deploy-path build skips, from the default set and
           # in the same build sandbox. Each entry is its own derivation, so
           # `nix build .#checks.SYSTEM.deployPathSuites --keep-going` runs them

@@ -492,6 +492,12 @@ jobs:
           nix develop --command npm ci --prefix apps/web --ignore-scripts
           nix develop --command node apps/web/scripts/fix-node-pty.mjs
           nix develop --command node apps/web/scripts/prepare-test-vendor.mjs
+      - name: Check plan journal loading before building the worker image
+        working-directory: apps/web
+        run: |
+          set -euo pipefail
+          mkdir -m 700 "$HOME/reverie-hook-tmp"
+          nix develop --command env TMPDIR="$HOME/reverie-hook-tmp" npm test -- test/plan-move-owed-handoff.test.ts 2>&1 | tee "$GITHUB_WORKSPACE/acceptance/journal-check.log"
       - name: Qualify private native hook generations through the actual guest and Office
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/reverie-native-hook-target
