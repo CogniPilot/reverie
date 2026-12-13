@@ -8,7 +8,7 @@ export async function newTotpSecret(): Promise<string> {
 }
 
 export async function matchPendingTotp(secret: string, code: string, nowMs: number): Promise<number | undefined> {
-  const result = await runNativeCredential('--owner-factor', ['pending'], { secret, code, nowMs });
+  const result = await runNativeCredential('--owner-factor', ['pending'], { secret, code: Buffer.from(code, 'utf8').toString('utf8'), nowMs });
   return z.number().int().nonnegative().nullable().parse(result) ?? undefined;
 }
 
@@ -30,7 +30,7 @@ export async function consumeOwnerFactor(
   const result = await runNativeCredential(
     '--owner-factor',
     [`consume-${factor}`, accountPath, String(Math.round(waitSeconds * 1000))],
-    attempt,
+    { ...attempt, code: Buffer.from(attempt.code, 'utf8').toString('utf8') },
   );
   return z.enum(['accepted', 'bad_code', 'reused_code', 'changed']).parse(result);
 }

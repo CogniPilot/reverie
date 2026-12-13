@@ -376,7 +376,7 @@ describe('owner sign-in', () => {
         url: '/api/owner/login/second-factor',
         payload: { challenge: await challenge(), recoveryCode: c },
       });
-    expect((await use(recovery[0].toUpperCase())).statusCode).toBe(200);
+    expect((await use('\ud800' + recovery[0].toUpperCase())).statusCode).toBe(200);
     clock += 10_000;
     expect((await use(recovery[0])).statusCode).toBe(401);
     const status = await app.inject({ method: 'GET', url: '/api/owner/status', cookies: as(session) });
