@@ -1,4 +1,5 @@
 //! A streamed scan of the rooms the application has already authorized.
+pub(super) mod history;
 use base64::Engine;
 use reverie_core::mentions::{
     Cursor, Direction, Matcher, MessageFacts, MessageText, Reason, Scan, select,
@@ -102,11 +103,47 @@ struct Match {
     reasons: Vec<&'static str>,
 }
 
-#[derive(Default)]
-struct Findings {
+struct Findings<T> {
     scans: Vec<Scan>,
     keys: Vec<Cursor>,
-    matches: Vec<Match>,
+    matches: Vec<T>,
+}
+
+impl<T: Serialize> Findings<T> {
+    fn new() -> Self {
+        Self {
+            scans: Vec::new(),
+            keys: Vec::new(),
+            matches: Vec::new(),
+        }
+    }
+
+    fn matched(&mut self, key: &Cursor, matched: T) {
+        self.keys.push(key.clone());
+        self.matches.push(matched);
+    }
+
+    fn finish(self, recent: bool, after: &Cursor, limit: usize) -> Option<Value> {
+        let direction = if recent {
+            Direction::Latest
+        } else {
+            Direction::Forward
+        };
+        let page = select(direction, after, limit, &self.scans, &self.keys)?;
+        let hits: Vec<_> = page
+            .indices
+            .iter()
+            .map(|&index| &self.matches[index])
+            .collect();
+        let mut value = json!({"hits":hits,"complete":page.complete});
+        if let Some(next) = page.next {
+            value["next"] = json!({"at":next.at,"id":next.id});
+        }
+        if recent {
+            value["olderOmitted"] = json!(page.older_omitted);
+        }
+        Some(value)
+    }
 }
 
 fn record<'a, T: Deserialize<'a>>(
@@ -133,7 +170,7 @@ fn scan(
     matcher: &Matcher,
     room_index: usize,
     room: Room,
-    output: &mut Findings,
+    output: &mut Findings<Match>,
 ) -> Option<()> {
     let mut last = None;
     for row in 0..room.count {
@@ -144,12 +181,14 @@ fn scan(
             id: message.id,
         };
         if !reasons.is_empty() {
-            output.keys.push(key.clone());
-            output.matches.push(Match {
-                room: room_index,
-                row,
-                reasons: reasons.into_iter().map(|reason| reason.as_str()).collect(),
-            });
+            output.matched(
+                &key,
+                Match {
+                    room: room_index,
+                    row,
+                    reasons: reasons.into_iter().map(|reason| reason.as_str()).collect(),
+                },
+            );
         }
         last = Some(key);
     }
@@ -173,7 +212,7 @@ fn page(mut input: impl BufRead) -> Option<Value> {
     } = record(&mut input, &mut buffer).ok()??;
     let matcher = Matcher::new(&name.units()?, holds);
     drop(name);
-    let mut output = Findings::default();
+    let mut output = Findings::new();
     let mut room_index = 0;
     while let Some(room) = record(&mut input, &mut buffer).ok()? {
         scan(
@@ -186,29 +225,11 @@ fn page(mut input: impl BufRead) -> Option<Value> {
         )?;
         room_index += 1;
     }
-    let direction = if recent {
-        Direction::Latest
-    } else {
-        Direction::Forward
-    };
     let after = Cursor {
         at: after.0,
         id: after.1,
     };
-    let page = select(direction, &after, limit, &output.scans, &output.keys)?;
-    let hits: Vec<_> = page
-        .indices
-        .iter()
-        .map(|&index| &output.matches[index])
-        .collect();
-    let mut value = json!({"hits":hits,"complete":page.complete});
-    if let Some(next) = page.next {
-        value["next"] = json!({"at":next.at,"id":next.id});
-    }
-    if recent {
-        value["olderOmitted"] = json!(page.older_omitted);
-    }
-    Some(value)
+    output.finish(recent, &after, limit)
 }
 
 fn run() -> Option<()> {

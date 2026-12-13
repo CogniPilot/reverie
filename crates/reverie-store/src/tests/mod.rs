@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 mod chat_cursors;
+mod chat_history;
 mod failures;
 mod locked_read;
 mod plan_usage_history;

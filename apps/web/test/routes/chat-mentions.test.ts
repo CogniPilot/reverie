@@ -123,6 +123,22 @@ it('withholds a completed scan when the boxed caller’s credential has been rev
   }
 });
 
+it('reads persisted history outside the recent window and keeps the original UTF-16 excerpt', async () => {
+  const f = await fixture();
+  try {
+    const lead = 'x'.repeat(238) + '\ud800';
+    const message = f.say(f.office.id, `${lead}😀 @Reviewer archived request`);
+    f.service.room(f.office.id)!.messages.length = 0;
+    const response = await f.app.inject({ url: `/api/chatrooms/mentions?since=${message.at - 1}`, headers });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data).toMatchObject({ source: 'database', items: [{
+      messageId: message.id, roomId: f.office.id, reasons: ['mention'], excerpt: lead + '\ud83d',
+    }] });
+  } finally {
+    await f.app.close();
+  }
+});
+
 it('pages forward by cursor and returns nothing new after the last page', async () => {
   const f = await fixture();
   try {

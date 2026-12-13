@@ -161,6 +161,7 @@ fn main() -> ExitCode {
         Some("--plan-report") if raw.next().is_none() => return plan_report::entry(),
         Some("--chat-cursors") => return chat_cursors::entry(raw.collect()),
         Some("--mention-page") if raw.next().is_none() => return mention_page::entry(),
+        Some("--mention-history") if raw.next().is_none() => return mention_page::history::entry(),
         _ => {}
     }
     match run(Args::parse()) {

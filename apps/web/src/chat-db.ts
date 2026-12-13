@@ -180,6 +180,23 @@ function createPrivate(file: string): void {
   }
 }
 
+export interface ChatHistorySource {
+  readonly path: string;
+  readonly device: string;
+  readonly inode: string;
+}
+
+function historySource(file: string): ChatHistorySource {
+  const path = fs.realpathSync(file);
+  const identity = fs.statSync(path, { bigint: true });
+  if (!identity.isFile()) throw new ChatDbRefusal('Chat history requires a regular database file');
+  return { path, device: identity.dev.toString(), inode: identity.ino.toString() };
+}
+
+function sameHistorySource(left: ChatHistorySource, right: ChatHistorySource): boolean {
+  return left.path === right.path && left.device === right.device && left.inode === right.inode;
+}
+
 export class ChatDb {
   /** The JSON last written per room row, and per message (by room); what `sync()` diffs against. */
   private readonly savedRooms = new Map<string, string>();
@@ -189,7 +206,8 @@ export class ChatDb {
 
   private constructor(
     readonly file: string,
-    readonly db: SqlDatabase
+    readonly db: SqlDatabase,
+    readonly history: ChatHistorySource,
   ) {
     this.upsertMessage = db.prepare(
       'INSERT INTO messages(room_id, id, at, data) VALUES (?, ?, ?, ?) ON CONFLICT(room_id, id) DO UPDATE SET at = excluded.at, data = excluded.data RETURNING rowid'
@@ -223,6 +241,7 @@ export class ChatDb {
   /** Open `file`; `check` is its integrity check, run on the new connection before anything else reads it. */
   private static openAfter(file: string, check: (db: SqlDatabase) => void): ChatDb {
     createPrivate(file);
+    const history = historySource(file);
     const db = new (sqlite().DatabaseSync)(file);
     try {
       db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
@@ -241,12 +260,14 @@ export class ChatDb {
       } else if (Number(version) > CHAT_DB_SCHEMA_VERSION) {
         throw new ChatDbRefusal(`chat database ${file} has schema ${version}; this build knows ${CHAT_DB_SCHEMA_VERSION}`);
       }
+      if (!sameHistorySource(history, historySource(file)))
+        throw new ChatDbRefusal('Chat history database changed during open');
     } catch (err) {
       db.close();
       if (err instanceof ChatDbError) throw err;
       throw new ChatDbError(`chat database ${file} could not be opened: ${(err as Error).message}`);
     }
-    return new ChatDb(file, db);
+    return new ChatDb(file, db, history);
   }
 
   close(): void {
@@ -304,12 +325,13 @@ export class ChatDb {
     return new Set([...ids].filter((id) => has.get(id) !== undefined));
   }
 
-  /** A room's messages after (at, id), oldest first, at most `limit`: the mention feed's forward scan. */
-  messagesAfter(roomId: string, after: { at: number; id: string }, limit: number, newestFirst = false): ChatMessage[] {
-    const order = newestFirst ? 'at DESC, id DESC' : 'at, id';
-    const rows = this.db.prepare(`SELECT data FROM messages INDEXED BY messages_room_at WHERE room_id = ?
-      AND (at, id) > (?, ?) ORDER BY ${order} LIMIT ?`).all(roomId, after.at, after.id, limit) as Array<{ data: string }>;
-    return rows.map((row) => JSON.parse(String(row.data)) as ChatMessage);
+  /** Verify that a native reader's result still belongs to this connection's file. */
+  historyCurrent(): boolean {
+    try {
+      return sameHistorySource(this.history, historySource(this.file));
+    } catch {
+      return false;
+    }
   }
 
   /** Indexed owner-source discovery, not an unbounded history walk. Budget is shared across rooms. */

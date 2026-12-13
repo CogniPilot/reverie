@@ -9,6 +9,7 @@
 import { chatBackend } from './chatroom-native.js';
 import { z } from 'zod';
 import type { ChatMessage } from './chatroom-store.js';
+import type { ChatHistorySource } from './chat-db.js';
 
 export interface MentionCursor {
   at: number;
@@ -51,15 +52,26 @@ const MENTION_EXCERPT = 240;
 type MentionOptions = { cursor: MentionCursor; limit: number; holds: boolean; recent?: boolean };
 type Observer = { sessionId: string; name: string };
 
-const selection = z.object({
-  hits: z.array(z.object({
-    room: z.number().int().nonnegative(),
-    row: z.number().int().nonnegative(),
-    reasons: z.array(z.enum(['mention', 'addressed', 'everyone', 'hold'])).min(1).max(4),
-  }).strict()).max(200),
+const reasons = z.array(z.enum(['mention', 'addressed', 'everyone', 'hold'])).min(1).max(4);
+const pageResult = z.object({
   complete: z.boolean(),
   olderOmitted: z.boolean().optional(),
   next: z.object({ at: z.number().int(), id: z.string() }).optional(),
+});
+const selection = pageResult.extend({
+  hits: z.array(z.object({
+    room: z.number().int().nonnegative(),
+    row: z.number().int().nonnegative(),
+    reasons,
+  }).strict()).max(200),
+}).strict();
+const decodedText = z.union([z.string(), z.object({ utf16: z.string() }).strict()])
+  .transform(value => typeof value === 'string' ? value : Buffer.from(value.utf16, 'base64').toString('utf16le'));
+const historySelection = pageResult.extend({
+  hits: z.array(z.object({
+    room: z.number().int().nonnegative(), messageId: z.string(), at: z.number().int(),
+    from: decodedText, fromKind: z.string(), excerpt: decodedText, reasons,
+  }).strict()).max(200),
 }).strict();
 
 /** Unpaired UTF-16 surrogates in historical JavaScript strings cannot be decoded
@@ -86,11 +98,15 @@ function snapshot(rooms: MentionRoomScan[], sessionId: string) {
   }));
 }
 
-function* records(rooms: ReturnType<typeof snapshot>, me: Observer, options: MentionOptions) {
-  yield JSON.stringify({
+function windowFor(me: Observer, options: MentionOptions) {
+  return {
     recent: options.recent ?? false, after: [options.cursor.at, options.cursor.id], limit: options.limit,
     name: wireText(me.name), holds: options.holds,
-  }) + '\n';
+  };
+}
+
+function* records(rooms: ReturnType<typeof snapshot>, me: Observer, options: MentionOptions) {
+  yield JSON.stringify(windowFor(me, options)) + '\n';
   for (const room of rooms) {
     yield JSON.stringify({ capped: room.capped, count: room.messages.length }) + '\n';
     for (const { id, at, own, deleted, addressed, text } of room.messages) {
@@ -111,6 +127,22 @@ export async function buildMentionFeed(rooms: MentionRoomScan[], me: Observer, o
       roomId: room.id, room: room.name, messageId: message.id, at: message.at, from: message.from,
       fromKind: message.fromKind, reasons, excerpt: message.text.slice(0, MENTION_EXCERPT),
     };
+  });
+  return { items, ...page };
+}
+
+/** Query only the rooms the Office has authorized against its selected database. */
+export async function readMentionHistory(
+  database: ChatHistorySource, rooms: ReadonlyArray<{ id: string; name: string }>, me: Observer, options: MentionOptions,
+): Promise<MentionFeed> {
+  const response = await chatBackend(['--mention-history'], JSON.stringify({
+    database, sessionId: me.sessionId, rooms: rooms.map(room => room.id), window: windowFor(me, options),
+  }) + '\n', 512 * 1024);
+  const { hits, ...page } = historySelection.parse(JSON.parse(response));
+  const items = hits.map(({ room: index, ...hit }) => {
+    const room = rooms[index];
+    if (!room) throw new Error('Invalid mention history room');
+    return { ...hit, roomId: room.id, room: room.name };
   });
   return { items, ...page };
 }
