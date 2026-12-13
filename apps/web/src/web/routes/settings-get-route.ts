@@ -1,37 +1,22 @@
-/**
- * GET /api/settings, served by TS or, when the owner moved it, by the Rust handler. Both answer from
- * the same file and the same envelope; only one of them serves a given server.
- */
+/** The Rust handler owns GET /api/settings and never writes defaults on read. */
+import { routeChannel } from '../../rust-routes/config.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { OwnerVerifier } from '../../owner-auth/marks.js';
 import type { RouteChannel } from '../../rust-routes/channel.js';
 import { SETTINGS } from '../../rust-routes/frames.js';
 import { publishOutcome } from '../../rust-routes/publish.js';
 import { ApiErrorCode, createErrorResponse } from '../../types.js';
-import { readJsonConfig } from '../route-helpers.js';
 
 export interface SettingsGetDeps {
-  /** The exact path TS reads; it may be relative to this process's working directory. */
+  /** The configured settings file; it may be relative to this process's working directory. */
   settingsPath: string;
   verifiedOwner: OwnerVerifier;
   rust?: RouteChannel;
 }
 
 export function registerSettingsGet(app: FastifyInstance, deps: SettingsGetDeps): void {
-  app.get('/api/settings', async (req, reply) => {
-    if (deps.rust) return forwardSettings(deps.rust, deps, req, reply);
-    // A plain read. This route must NEVER write settings.json: readJsonConfig()
-    // answers `{}` for read failures including malformed JSON and permission errors,
-    // and every page load calls this route, so a "persist the default when the
-    // key is absent" reconcile here replaced a whole settings file with one key
-    // on the first unlucky read. The plan-usage default is resolved by the
-    // READERS instead: an absent `showPlanUsageLimits` means ON to
-    // readPlanUsageTelemetryEnabled() (hooks-config.ts), the same way an absent
-    // `workspaceHooksEnabled` means ON, and the client resolves its own display
-    // default through planUsageChipEnabled(). Pinned by
-    // test/routes/system-routes-settings-get-plan-usage-default.test.ts.
-    return readJsonConfig(deps.settingsPath, 'settings', {});
-  });
+  const channel = routeChannel(app, deps.rust);
+  app.get('/api/settings', async (req, reply) => forwardSettings(channel(), deps, req, reply));
 }
 
 /**

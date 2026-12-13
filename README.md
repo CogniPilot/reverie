@@ -60,6 +60,31 @@ acceptance checks for moving each workflow to the standalone Rust service.
 The [Rust migration roadmap](docs/typescript-migration.md) breaks that work into
 independently testable pull requests for the service, browser and CLI.
 
+## Office from a terminal
+
+The Nix launcher dispatches these read-only commands to Rust. Run
+`reverie office --help` for authentication and exit codes.
+
+```console
+reverie whoami
+reverie channels list --json
+reverie employees list
+reverie employees show "Casey Lee"
+```
+
+Use `REVERIE_API_URL` with HTTPS or loopback HTTP. The native commands can use
+the installed worker identity when available. For a human session, supply
+`--session-stdin` and pipe the current `reverie_owner` value from a trusted
+credential source. Keep it out of arguments and logs. Human readers can also
+use `reverie inbox --session-stdin` to list unread channels without marking
+anything read. Employee directory results describe the requested state.
+The terminal may still be starting or waiting for recovery.
+
+For focused web tests outside the packaged checks, build
+`nix build .#checks.x86_64-linux.webTestClients`. Use its
+`reverie-backend/bin` on PATH and set `NIX_REVERIE_TEST_RUST_ROUTE_HANDLER`
+to the absolute path of its `route-handler/bin/reverie-route-handler`.
+
 ## Automatic startup
 
 For Docker on a systemd Linux host, enable the engine at boot:

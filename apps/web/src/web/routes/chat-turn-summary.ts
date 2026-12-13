@@ -146,7 +146,7 @@ export function registerChatTurnSummary(app: FastifyInstance, ctx: SessionPort, 
         .send({ success: false, error: 'since must be a cursor from an earlier page or epoch ms; limit 1-200' });
     reply.header('Cache-Control', 'no-store');
     try {
-      const feed = service.mentionFeed(self, { roomId, cursor, limit, holds: parsed.data.holds === '1', recent: since === undefined });
+      const feed = await service.mentionFeed(self, { roomId, cursor, limit, holds: parsed.data.holds === '1', recent: since === undefined });
       return {
         success: true,
         data: { ...feed, next: feed.next ? encodeMentionCursor(feed.next) : (since ?? encodeMentionCursor(cursor)) },

@@ -79,6 +79,7 @@ let
     nativeCheckInputs = [ pkgs.nix pkgs.git pkgs.tmux pkgs.curl pkgs.which pkgs.procps (lib.getBin pkgs.util-linux) backendNativeCli ] ++ lib.optionals pkgs.stdenv.isLinux [ pkgs.bubblewrap ];
     checkPhase = ''
       runHook preCheck
+      export NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=${rustRouteHandler}/bin/reverie-route-handler
       export NIX_TEST_RECOVERY_LEDGER=${lib.getExe recoveryLedger}
       export NIX_TEST_GOAL_WORKER_EXEC=${workerExec}/bin/reverie-worker-exec
       export NIX_TEST_GOAL_FIXTURE=${workerWebFixtures}/bin/reverie-goal-custody-fixture
@@ -355,7 +356,6 @@ let
         test/routes/subscription-profiles-forwarder.test.ts
       npm test -- test/rust-front/frames.test.ts
       (
-        export NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=${rustRouteHandler}/bin/reverie-route-handler
         npm test -- test/office-settings-file.test.ts test/routes/settings-rust-goldens.test.ts test/routes/settings-forwarder.test.ts \
           test/rust-routes/settings-fixtures.test.ts
       )
@@ -649,7 +649,8 @@ let
       makeWrapper ${pkgs.nodejs_22}/bin/node "$out/bin/reverie" \
         --prefix PATH : ${lib.getBin pkgs.util-linux}/bin \
         --set REVERIE_NATIVE_FRONT_BIN ${rustFront}/bin/reverie-front \
-        --set-default REVERIE_RUST_ROUTE_HANDLER ${rustRouteHandler}/bin/reverie-route-handler \
+        --set REVERIE_MENTION_BACKEND ${backendNativeCli}/bin/reverie-backend \
+        --set REVERIE_RUST_ROUTE_HANDLER ${rustRouteHandler}/bin/reverie-route-handler \
         --add-flags "$out/lib/reverie/dist/index.js"
       runHook postInstall
     '';
@@ -774,6 +775,10 @@ let
     exec ${pkgs.bash}/bin/bash ${providerLauncherSource} ${provider} ${installClis}/bin/reverie-install-clis ${lib.escapeShellArg (if provider == "codex" then codexRelease.version else if provider == "claude" then claudeRelease.version else "unversioned")} "$@"
   '') [ "claude" "codex" "opencode" ];
   launcher = pkgs.writeShellScript "reverie-launcher" ''
+    case "''${1:-}" in
+      office) shift; exec ${backendNativeCli}/bin/reverie-backend --office "$@" ;;
+      whoami|channels|inbox|employees) exec ${backendNativeCli}/bin/reverie-backend --office "$@" ;;
+    esac
     export PATH=${installClis}/bin:${runtime}/bin:$PATH
     export REVERIE_MANAGED_INSTALL=nix
     export REVERIE_OWNER_SETUP=1

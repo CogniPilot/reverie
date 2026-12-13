@@ -79,6 +79,8 @@ process.env.VITEST = 'true';
 for (const key of Object.keys(process.env)) {
   if (key.startsWith('REVERIE_')) delete process.env[key];
 }
+if (process.env.NIX_REVERIE_TEST_RUST_ROUTE_HANDLER)
+  process.env.REVERIE_RUST_ROUTE_HANDLER = process.env.NIX_REVERIE_TEST_RUST_ROUTE_HANDLER;
 
 // Explicitly document the most consequential inherited settings below. The
 // loop above intentionally also catches future container/deployment variables.

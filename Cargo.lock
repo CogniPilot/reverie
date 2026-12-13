@@ -1498,6 +1498,7 @@ dependencies = [
  "http",
  "nix",
  "reverie-contracts",
+ "reverie-core",
  "reverie-host",
  "serde",
  "serde_json",

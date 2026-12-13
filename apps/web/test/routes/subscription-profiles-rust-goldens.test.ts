@@ -1,8 +1,8 @@
 /**
- * Byte goldens for the Rust GET /api/subscription-profiles handler, produced by the real TS route.
+ * Byte goldens for the Rust GET /api/subscription-profiles handler through the HTTP adapter.
  *
  * The cases manifest and the goldens live with the Rust crate (crates/reverie-routes); the Rust test reads
- * the same two files, so both implementations answer to one recorded response per case. Each case gets a
+ * the same two files, so the handler and HTTP adapter share the same response contract. Each case gets a
  * fresh root with HOME=<root>/home, the data dir at <root>/data and the process cwd at <root>.
  * RECORD_RUST_GOLDENS=1 rewrites goldens.json from this route instead of comparing.
  */

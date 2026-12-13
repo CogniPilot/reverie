@@ -187,7 +187,7 @@ describe('Codex launch defaults', () => {
       const put = (payload: unknown) => system.app.inject({ method: 'PUT', url: '/api/settings', payload });
       expect((await put({ codexModel: 'gpt-6.1', codexReasoningEffort: 'xhigh' })).statusCode).toBe(200);
       const read = await system.app.inject({ method: 'GET', url: '/api/settings' });
-      expect(read.json()).toMatchObject({ codexModel: 'gpt-6.1', codexReasoningEffort: 'xhigh' });
+      expect(read.json().data).toMatchObject({ codexModel: 'gpt-6.1', codexReasoningEffort: 'xhigh' });
       expect((await put({ codexReasoningEffort: 'bogus' })).statusCode).toBe(400);
       expect((await put({ codexModel: 'bad;command' })).statusCode).toBe(400);
       expect((await put({ codexModel: '', codexReasoningEffort: '' })).statusCode).toBe(200);

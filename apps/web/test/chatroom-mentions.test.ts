@@ -52,8 +52,8 @@ describe('mentionReasons', () => {
 });
 
 describe('buildMentionFeed', () => {
-  it('merges rooms in time order and continues after everything scanned', () => {
-    const feed = buildMentionFeed(
+  it('merges rooms in time order and continues after everything scanned', async () => {
+    const feed = await buildMentionFeed(
       [
         room('A', [msg('a1', 10, '@Reviewer one'), msg('a2', 30, 'noise')]),
         room('B', [msg('b1', 20, '@Reviewer two')]),
@@ -69,27 +69,27 @@ describe('buildMentionFeed', () => {
     expect(feed).toMatchObject({ next: { at: 30, id: 'a2' }, complete: true });
   });
 
-  it('pages by limit without losing or repeating items', () => {
+  it('pages by limit without losing or repeating items', async () => {
     const messages = [1, 2, 3, 4, 5].map((n) => msg(`m${n}`, n, `@Reviewer ${n}`));
-    const first = buildMentionFeed([room('A', messages)], ME, { cursor: start, limit: 2, holds: false });
+    const first = await buildMentionFeed([room('A', messages)], ME, { cursor: start, limit: 2, holds: false });
     expect(first.items.map((i) => i.messageId)).toEqual(['m1', 'm2']);
     expect(first.complete).toBe(false);
     const rest = messages.filter((m) => m.at > first.next!.at || (m.at === first.next!.at && m.id > first.next!.id));
-    const second = buildMentionFeed([room('A', rest)], ME, { cursor: first.next!, limit: 10, holds: false });
+    const second = await buildMentionFeed([room('A', rest)], ME, { cursor: first.next!, limit: 10, holds: false });
     expect(second.items.map((i) => i.messageId)).toEqual(['m3', 'm4', 'm5']);
     expect(second.complete).toBe(true);
   });
 
-  it('stops at a capped room’s last scanned message so a quieter room cannot skip ahead of it', () => {
+  it('stops at a capped room’s last scanned message so a quieter room cannot skip ahead of it', async () => {
     const busy = room('Busy', [msg('x1', 10, '@Reviewer a'), msg('x2', 20, 'noise')], true);
     const quiet = room('Quiet', [msg('q1', 15, '@Reviewer b'), msg('q2', 40, '@Reviewer c')]);
-    const feed = buildMentionFeed([busy, quiet], ME, { cursor: start, limit: 10, holds: false });
+    const feed = await buildMentionFeed([busy, quiet], ME, { cursor: start, limit: 10, holds: false });
     expect(feed.items.map((i) => i.messageId)).toEqual(['x1', 'q1']);
     expect(feed).toMatchObject({ next: { at: 20, id: 'x2' }, complete: false });
   });
 
-  it('caps excerpts', () => {
-    const feed = buildMentionFeed([room('A', [msg('a', 1, `@Reviewer ${'x'.repeat(1000)}`)])], ME, {
+  it('caps excerpts', async () => {
+    const feed = await buildMentionFeed([room('A', [msg('a', 1, `@Reviewer ${'x'.repeat(1000)}`)])], ME, {
       cursor: start,
       limit: 1,
       holds: false,

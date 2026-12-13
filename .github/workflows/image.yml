@@ -893,6 +893,7 @@ jobs:
         run: |
           nix build .#checks.x86_64-linux.webTestClients --max-jobs 2 --cores 2 --out-link "$RUNNER_TEMP/clients"
           echo "$RUNNER_TEMP/clients/reverie-backend/bin" >> "$GITHUB_PATH"
+          echo "NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=$RUNNER_TEMP/clients/route-handler/bin/reverie-route-handler" >> "$GITHUB_ENV"
       - name: Run every default web test and enforce source coverage
         working-directory: apps/web
         env:

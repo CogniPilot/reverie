@@ -605,15 +605,16 @@ export class ChatroomService {
    * The caller's mention feed after `cursor` across its visible rooms (or one), read from the chat database when there
    * is one and from the in-memory window otherwise. Read-only: no seen mark, delivery or attention changes.
    */
-  mentionFeed(
+  async mentionFeed(
     sessionId: string,
     options: { roomId?: string; cursor: MentionCursor; limit: number; holds: boolean; recent?: boolean }
-  ): MentionFeed & { source: 'database' | 'recent-only'; timeZone: string } {
+  ): Promise<MentionFeed & { source: 'database' | 'recent-only'; timeZone: string }> {
     const session = this.deps.getSession(sessionId);
     if (!session || session.pid === null) throw new ChatroomError('A live own session is required for the mention feed', 'NOT_FOUND');
-    const visible = this.store
+    const visibleRooms = () => this.store
       .roomsFor(sessionId)
       .filter((room) => !room.archivedAt && room.owner === session.owner && (!isDm(room) || room.dm.includes(sessionId)));
+    const visible = visibleRooms();
     const rooms = options.roomId ? visible.filter((room) => room.id === options.roomId) : visible;
     if (options.roomId && !rooms.length) throw new ChatroomError('No visible room for the mention feed', 'NOT_FOUND');
     const scans: MentionRoomScan[] = rooms.map((room) => {
@@ -628,7 +629,12 @@ export class ChatroomService {
       const messages = room.messages.filter((m) => m.at > options.cursor.at || (m.at === options.cursor.at && m.id > options.cursor.id));
       return { id: room.id, name, messages, capped: false };
     });
-    const feed = buildMentionFeed(scans, { sessionId, name: this.nameOf(sessionId) }, options);
+    const feed = await buildMentionFeed(scans, { sessionId, name: this.nameOf(sessionId) }, options)
+      .catch(() => { throw new ChatroomError('Mention pagination unavailable', 'UNAVAILABLE'); });
+    const current = this.deps.getSession(sessionId);
+    const allowed = new Set(visibleRooms().map(room => room.id));
+    if (!current || current.pid === null || current.owner !== session.owner || rooms.some(room => !allowed.has(room.id)))
+      throw new ChatroomError('Mention visibility changed', 'NOT_FOUND');
     return { ...feed, source: this.db ? 'database' : 'recent-only', timeZone: this.displayTimeZone(session.owner) };
   }
 

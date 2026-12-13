@@ -1,11 +1,11 @@
 /**
- * Byte goldens for the Rust GET /api/settings handler, produced by the real TS route behind the real
+ * Byte goldens for the Rust GET /api/settings handler, checked against the original responses behind the real
  * response envelope and route error handler.
  *
  * The cases manifest and the goldens live with the Rust crate (crates/reverie-routes); the Rust test reads
- * the same two files, so both implementations answer to one recorded response per case. Each case gets a
+ * the same two files, so both test suites answer to one recorded response per case. Each case gets a
  * fresh root with the settings file at <root>/data/settings.json (or that path relative to cwd <root>).
- * RECORD_RUST_GOLDENS=1 rewrites goldens.json from this route instead of comparing.
+ * The native safety limits explicitly refuse the oversized and deeply nested fixtures.
  */
 import { afterEach, describe, expect, it } from 'vitest';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -21,7 +21,6 @@ import { registerSettingsGet } from '../../src/web/routes/settings-get-route.js'
 const copied = resolve(import.meta.dirname, '../fixtures/settings');
 const source = resolve(import.meta.dirname, '../../../../crates/reverie-routes/tests/fixtures/settings');
 const fixtures = existsSync(join(copied, 'cases.json')) ? copied : source;
-const RECORD = process.env.RECORD_RUST_GOLDENS === '1';
 /** Bodies longer than this are pinned by length and digest instead of their bytes. */
 const INLINE_BYTES = 8192;
 
@@ -93,11 +92,16 @@ async function respond(testCase: Case): Promise<Golden> {
 
 describe('GET /api/settings goldens for the Rust handler', () => {
   it('records or matches every case', async () => {
-    const answers: Record<string, Golden> = {};
-    for (const testCase of cases) answers[testCase.name] = await respond(testCase);
     const path = join(fixtures, 'goldens.json');
-    if (RECORD) writeFileSync(path, JSON.stringify({ cases: answers }, null, 1) + '\n');
     const goldens = JSON.parse(readFileSync(path, 'utf8')) as { cases: Record<string, Golden> };
-    expect(answers).toEqual(goldens.cases);
+    for (const testCase of cases) {
+      const answer = await respond(testCase);
+      if (!testCase.deviation) expect(answer, testCase.name).toEqual(goldens.cases[testCase.name]);
+      else {
+        expect(['DEPTH_BOUND', 'FILE_BOUND']).toContain(testCase.deviation);
+        expect(answer.status, testCase.name).toBe(503);
+        expect(JSON.parse(Buffer.from(answer.bodyHex!, 'hex').toString())).toMatchObject({ success: false, errorCode: 'OPERATION_FAILED' });
+      }
+    }
   }, 120_000);
 });

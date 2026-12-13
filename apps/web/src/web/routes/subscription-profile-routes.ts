@@ -15,6 +15,7 @@ import {
   type SubscriptionSelection,
 } from '../../subscription-profiles.js';
 import { SubscriptionUsageReader } from '../../subscription-usage.js';
+import { routeChannel } from '../../rust-routes/config.js';
 import type { RouteChannel } from '../../rust-routes/channel.js';
 import { publishOutcome } from '../../rust-routes/publish.js';
 import { SUBSCRIPTION_PROFILES } from '../../rust-routes/frames.js';
@@ -44,7 +45,6 @@ export function registerSubscriptionProfileRoutes(
   sessionsOn: SessionsOnProfile,
   verifiedOwner: OwnerVerifier = NO_OWNER,
   usageService: ServiceVerifier = NO_OWNER,
-  /** Present only when the owner moved this route to the Rust handler. */
   rust?: RouteChannel
 ): void {
   const authorize = (req: FastifyRequest): boolean => verifiedOwner(req) && (!isMultiUserMode() || isAdmin(req));
@@ -92,11 +92,10 @@ export function registerSubscriptionProfileRoutes(
     }
   });
 
+  const profilesChannel = routeChannel(app, rust);
   app.get('/api/subscription-profiles', async (req, reply) => {
     if (!authorize(req)) return reply.code(403).send(forbidden());
-    if (rust) return forwardSubscriptionProfiles(rust, req, reply, () => authorize(req), forbidden);
-    const profiles = await readSubscriptionProfiles();
-    return { success: true, data: { profiles: profiles.map((p) => ({ ...p, modes: subscriptionModes(p.provider) })) } };
+    return forwardSubscriptionProfiles(profilesChannel(), req, reply, () => authorize(req), forbidden);
   });
   app.post('/api/subscription-profiles', async (req, reply) => {
     if (!authorize(req))

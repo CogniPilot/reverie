@@ -1,8 +1,6 @@
-/**
- * Which routes a Rust handler serves, read once at startup. The list is empty unless the owner sets
- * REVERIE_RUST_ROUTES to exact route keys; an unknown key, or a list without an absolute
- * REVERIE_RUST_ROUTE_HANDLER file, refuses to start, so a typo never leaves a route silently on TS.
- */
+/** The two read handlers are native. Route registration owns their child lifetime. */
+import type { FastifyInstance } from 'fastify';
+import { RouteChannel } from './channel.js';
 import { isAbsolute } from 'node:path';
 import { envValue } from '../config/reverie-env.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../types/api.js';
@@ -26,24 +24,21 @@ export const ROUTE_MEDIA: Record<string, readonly Media[]> = {
   [SETTINGS]: [1, 2],
 };
 
-export interface RustRoutes {
-  moved: ReadonlySet<string>;
-  handlerPath: string;
+export function handlerPath(env: NodeJS.ProcessEnv): string {
+  const path = envValue(env, 'RUST_ROUTE_HANDLER');
+  if (!path || !isAbsolute(path) || !isExecutableRegularFile(path))
+    throw new Error('REVERIE_RUST_ROUTE_HANDLER must be the absolute path of an executable handler file');
+  return path;
 }
 
-export function rustRoutes(env: NodeJS.ProcessEnv): RustRoutes | undefined {
-  const list = envValue(env, 'RUST_ROUTES');
-  if (!list) return undefined;
-  const moved = new Set(list.split(','));
-  for (const key of moved) {
-    if (!Object.hasOwn(ROUTE_STATUSES, key))
-      throw new Error(`REVERIE_RUST_ROUTES names an unknown route: ${JSON.stringify(key)}`);
-  }
-  const handlerPath = envValue(env, 'RUST_ROUTE_HANDLER');
-  if (!handlerPath || !isAbsolute(handlerPath) || !isExecutableRegularFile(handlerPath)) {
-    throw new Error(
-      'REVERIE_RUST_ROUTES is set, so REVERIE_RUST_ROUTE_HANDLER must be the absolute path of an executable handler file'
-    );
-  }
-  return { moved, handlerPath };
+/** Separate bounded queues prevent a slow profile observation from blocking settings. */
+export function routeChannel(app: FastifyInstance, injected?: RouteChannel): () => RouteChannel {
+  let channel = injected;
+  app.addHook('onClose', async () => { if (!injected) await channel?.close(); });
+  return () => channel ??= new RouteChannel({
+    handlerPath: handlerPath(process.env),
+    statuses: ROUTE_STATUSES,
+    media: ROUTE_MEDIA,
+    log: message => app.log.warn(message),
+  });
 }

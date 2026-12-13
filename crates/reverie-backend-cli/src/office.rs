@@ -1,4 +1,5 @@
 //! Read the fixed Office launch endpoints using the packaged HTTP/TLS client.
+pub(super) mod client;
 mod identity;
 
 use crate::Result;

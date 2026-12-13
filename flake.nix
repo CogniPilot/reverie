@@ -263,6 +263,7 @@
             viewer-lease = packages.leaseCli;
             admin-memory = packages.reverie.runtime.adminMemory;
             reverie-backend = packages.backendNativeCli;
+            route-handler = packages.rustRouteHandler;
           };
           # The suites an unchecked deploy-path build skips, from the default set and
           # in the same build sandbox. Each entry is its own derivation, so
