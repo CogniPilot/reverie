@@ -64,7 +64,7 @@ let
   backend = builtins.filter (value: builtins.isString value
     && builtins.substring 0 (builtins.stringLength prefix) value == prefix) env;
   config = baseConfig // {
-    Env = env ++ pkgs.lib.optional (sourceRevision != null) "REVERIE_BUILD_REVISION=${sourceRevision}" ++ (if backend == [] then [ "${prefix}boxed-docker-v1" ] else []);
+    Env = env ++ (if sourceRevision == null then [] else [ "REVERIE_BUILD_REVISION=${sourceRevision}" ]) ++ (if backend == [] then [ "${prefix}boxed-docker-v1" ] else []);
   } // (if !(baseConfig ? Labels) && privateAccessRuntime == null && compatibleRollbackSource == null then {} else {
     Labels = (builtins.removeAttrs (baseConfig.Labels or {}) [ "org.reverie.website.compatible-rollback" ])
       // (if privateAccessRuntime == null then {} else { "org.reverie.tailscale" = "1"; })

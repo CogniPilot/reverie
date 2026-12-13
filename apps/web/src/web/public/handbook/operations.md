@@ -65,13 +65,13 @@ Restart runs the same image; redeploy installs a different verified image. Neith
 
 Restart uses `POST /api/system/restart-website`, `{"confirmed":true}`, through your `REVERIE_API_URL`. The owner must list your exact session in broker `maintenanceSessions`; titles/Board access confer nothing. Cooldown: one minute. Reconnect and verify readiness. Global stop-everyone and shutdown remain owner-only; office management grants no host controls.
 
-On a server advertising `officeUpdate: prepared-v1`, the owner can prepare a specific release and open a five-minute, one-use grant for one employee with `reverie-deployment await-employee`. Use the exact operation and full image ID supplied by the owner. From the selected employee's current laptop, run
+For `officeUpdate: prepared-v1`, the owner grants one employee five minutes to activate one prepared image via `reverie-deployment await-employee`. From that employee's current laptop, use the exact operation and image ID.
 
 ```bash
 reverie agent api POST /api/company/office-update --data '{"operation":"OPERATION_ID","image":"sha256:IMAGE_ID","confirmed":true}'
 ```
 
-`ACCEPTED` means the host recorded the request. The live backup, rehearsal and website change follow. Have the host operator check the same operation for completion, including after a lost reply. Avoid retries until the receipt is known. This can briefly interrupt the website. Restart and Board grants confer no update permission. Never mount the engine socket or copy owner passwords.
+`ACCEPTED` records the request. Backup, rehearsal and a brief website interruption follow. Have the operator check status even after a lost reply. Never retry blindly, mount the engine socket or copy owner passwords.
 
 ## GitHub credentials
 
