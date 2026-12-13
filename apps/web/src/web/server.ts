@@ -29,6 +29,7 @@ import { AvatarStore } from '../agent-avatars.js';
 import { CompanyStore } from '../company-store.js';
 import { BoardStore } from '../board-store.js';
 import type { Issue } from '../board-types.js';
+import { assignmentQueue } from '../board-assignments.js';
 import { decisionWritesEnabled } from './decision-config.js';
 import { fullAccessAlertRoom } from '../full-access-default.js';
 import { CompanyService, CompanyError } from '../company-service.js';
@@ -2114,7 +2115,7 @@ export class WebServer extends EventEmitter {
         const board = this.boardStore;
         const issues = board && !board.held ? board.committed().issues.filter(i => i.owner === employeeId) : undefined;
         const latest = (status: string) => issues?.filter(i => i.status === status).sort((a,b) => b.updatedAt - a.updatedAt)[0];
-        const card = latest('doing') ?? latest('blocked');
+        const card = issues && assignmentQueue(issues).available[0];
         const completed = latest('done');
         const summary = this.chatroomService.turnSummary(sessionId);
         return {

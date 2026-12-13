@@ -198,6 +198,7 @@ export interface RosterRow {
   inputHeld?: boolean;
   onVacation?: boolean;
   activeCards?: string[];
+  assignmentSummary?: { waiting: number; deferred: number; next?: string };
   coordinator: boolean;
 }
 

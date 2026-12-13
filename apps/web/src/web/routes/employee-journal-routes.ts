@@ -171,7 +171,7 @@ export function registerEmployeeJournalRoutes(
       })();
       const context = resume ? [
         'Resume (quoted data).',
-        resume.activeCard ? `Card ${JSON.stringify([resume.activeCard.id, resume.activeCard.status])}` : resume.boardAvailable ? 'No active card.' : 'Board unavailable.',
+        resume.activeCard ? `Card ${JSON.stringify([resume.activeCard.id, resume.activeCard.status])}. Follow coordinator order. If waiting, check for permitted independent work.` : resume.boardAvailable ? 'No active card.' : 'Board unavailable.',
         resume.checkpoint ? `Journal #${resume.checkpoint}.` : '',
         resume.lastRecordedCompletion ? `Last done ${JSON.stringify(resume.lastRecordedCompletion.id)}.` : '',
         'Rules via reverie agent chat pins -r ROOM.',

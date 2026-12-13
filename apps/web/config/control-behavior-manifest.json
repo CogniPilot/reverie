@@ -898,6 +898,29 @@
       ],
       "outcome": "For a dead agent the company card offers Restart session for the employee as its one next step; pressing it opens the restart confirmation and sends nothing until that is accepted, then one restart request. DOM/API fixture only; the server restart and installed office behavior require separate verification."
     },
+    "board-acceptance": {
+      "test": "test/board-kanban-wontdo.test.ts",
+      "title": "opens card details with escaped descriptions and acceptance checks",
+      "assertions": [
+        "expect(details.open).toBe(true)",
+        "expect(details.textContent).toContain('<i>draft</i>')",
+        "expect(details.querySelector('li')!.textContent).toBe('<img src=x>')",
+        "expect(details.querySelector('i,img')).toBeNull()"
+      ],
+      "outcome": "Opening a card shows its description and acceptance criteria as literal text."
+    },
+    "board-activity": {
+      "test": "test/board-kanban-wontdo.test.ts",
+      "title": "shows waits and next work and only wakes a gone employee after an explicit click",
+      "assertions": [
+        "expect(panel.open).toBe(true)",
+        "expect(panel.textContent).toContain('i-next · 3 waiting · 48 queued')",
+        "expect(panel.querySelectorAll('button')).toHaveLength(1)",
+        "expect(post).not.toHaveBeenCalled()",
+        "expect(post).toHaveBeenCalledWith('/api/company/employees/gone/wake', {})"
+      ],
+      "outcome": "Opening activity shows waiting and deferred counts, and only clicking Wake submits the request for the gone employee."
+    },
     "board-kanban-wontdo": {
       "test": "test/board-kanban-wontdo.test.ts",
       "title": "draws the Won't do cards when its summary is opened and keeps the list open across refreshes",
@@ -1308,6 +1331,21 @@
     }
   },
   "mappings": [
+    {
+      "declaration": "src/web/public/board.html::html::summary:activitySummary::1",
+      "scenarios": ["board-activity"],
+      "remaining": "The activity panel uses a DOM fixture. Installed laptop wake and recovery need live verification."
+    },
+    {
+      "declaration": "src/web/public/board.html#inline-1::activityPanel::contents::button:[binding label]",
+      "scenarios": ["board-activity"],
+      "remaining": "The activity panel uses a DOM fixture. Installed laptop wake and recovery need live verification."
+    },
+    {
+      "declaration": "src/web/public/board.html#inline-1::card::inline::summary:[binding label]",
+      "scenarios": ["board-acceptance"],
+      "remaining": "The disclosure uses a DOM fixture. Verify the layout with long descriptions on mobile."
+    },
     {
       "declaration": "src/web/public/index.html::html::button:muxMetadataRefresh::1",
       "scenarios": ["mux.metadata.original-repair-readback"],

@@ -2288,18 +2288,22 @@ sets none there yet. The company's canonical Goals (`/api/goals`) are separate
 and are not created by this: creating one needs an authenticated owner or
 employee, and the office has no principal of its own.
 
-The goal names every open Board item the employee owns (`todo` and `doing`), in
+The goal covers available Board items the employee owns (`todo` and `doing`), in
 progress first, then by due time (`end`), then oldest first, each as its id and
 a title cut to 80 characters, with line breaks, double quotes and anything that
 looks like a secret taken out. It is one line of at most 600 characters, worded
-as the condition Claude's loop checks: each item finished and moved to done with
-`reverie board issue move <id> done`. Items that do not fit are counted ("and 3
-more") with `reverie board show --mine` to list them. Claude's loop starts
-another turn after each turn until its condition is met, and nothing else ends
-it, so the line always closes with a second way to meet it: "Or else you are
-blocked, or an item needs the owner, and you said so in the office room
-(reverie agent chat say --room reverie)." An agent that cannot go on stops and
-says why instead of turning in the loop.
+to close only verified completions. The line counts any overflow and points to
+`reverie board show --mine --status doing,todo`. One dependency leaves that
+card open. Continue independent work in the coordinator's order. When nothing
+permitted remains, report the dependency once and stop.
+
+Use `reverie board issue tag ID wait:review` to park work awaiting a reviewer.
+The same applies to `wait:merge`, `wait:ci`, `wait:owner` and `wait:capacity`.
+Use `wait:queue` for a deferred backlog. The roster counts these separately
+from waits and shows the next available to-do by due date. These tags leave
+the card's status and ownership intact. Remove the tag when the dependency
+clears, for example with `reverie board issue tag ID wait:review --remove`.
+The office does not infer a merge or free capacity from a quiet terminal.
 
 Every 20 seconds the office compares that line with what it set before:
 

@@ -17,6 +17,7 @@ import { z } from 'zod';
 import { BoardError, type BoardStore } from '../../board-store.js';
 import { applyTrackOp, TrackError, TrackOpSchema } from '../../board-track.js';
 import { boardOwnerIds, boardPace, importContent, importSchedule, upsertById, type ContentFile, type ScheduleFile } from '../../board-logic.js';
+import { assignmentQueue } from '../../board-assignments.js';
 import {
   BlockerSchema,
   DecisionSchema,
@@ -402,16 +403,17 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       const state = deps.store.committed();
       const at = now();
       const rooms = visibleRooms(c);
-      const assignments = new Map<string, string[]>();
+      const assignments = new Map<string, Issue[]>();
       for (const issue of state.issues) {
-        if (issue.status !== 'doing' || !issue.owner) continue;
+        if (!issue.owner || !['doing', 'todo', 'blocked'].includes(issue.status)) continue;
         const cards = assignments.get(issue.owner) ?? [];
-        cards.push(issue.id);
+        cards.push(issue);
         assignments.set(issue.owner, cards);
       }
       const roster: RosterRow[] = company.employees.map((e) => {
         const s = e.sessionId ? ctx.sessions.get(e.sessionId) : undefined;
         const alive = !!s && s.pid !== null;
+        const { available, waiting, deferred } = assignmentQueue(assignments.get(e.id) ?? []);
         return {
           id: e.id,
           name: e.name,
@@ -423,7 +425,8 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
           lastOutputAt: s?.lastOutputAt,
           inputHeld: alive && !!(s?.terminalInputHeld || s?.viewerInputHeld || s?.providerInputHeld),
           onVacation: !!e.onVacation,
-          activeCards: assignments.get(e.id) ?? [],
+          activeCards: available.filter(i => i.status === 'doing').map(i => i.id),
+          assignmentSummary: { waiting, deferred, next: available.find(i => i.status === 'todo')?.id },
           coordinator: !!e.sessionId && isCoordinator(e.sessionId),
         };
       });

@@ -140,12 +140,32 @@ function harness(
 
 const typed = (session: FakeSession) => session.writes.map((write) => write.data);
 const GOAL_1 =
-  '/goal Each of your open Reverie Board assignments is finished and moved to done (reverie board issue move <id> done): ' +
+  '/goal Continue your Board work. Close only verified completions (reverie board issue move <id> done). ' +
   'i-1 "Task i-1" (doing).' +
   GOAL_STOP_CLAUSE +
   '\r';
 
 describe('setting the goal of an employee with open assignments', () => {
+  it('skips explicit waits, keeps the order of independent work and reconsiders a released card', async () => {
+    const h = harness();
+    h.issues[0].tags = ['wait:review'];
+    for (const why of ['merge', 'ci', 'capacity', 'owner', 'queue'])
+      h.issues.push(issue('i-' + why, { tags: ['wait:' + why] }));
+    await h.service.tick();
+    expect(typed(h.session)).toEqual([]);
+    h.issues.push(issue('i-next', { tags: ['review'] }));
+    await h.service.tick();
+    expect(h.service.status('ada').items).toEqual(['i-next']);
+    expect(typed(h.session)[0]).toContain('Follow coordinator order');
+    await h.service.tick();
+    h.issues[0].tags = [];
+    h.advance(HOUR);
+    h.session.screen = withGoal('1h');
+    await h.service.tick();
+    expect(h.service.status('ada').items).toEqual(['i-1', 'i-next']);
+    expect(typed(h.session)).toHaveLength(2);
+  });
+
   it('types /goal into an idle empty composer through the gated write, records it and audits it', async () => {
     const h = harness();
     await h.service.tick();

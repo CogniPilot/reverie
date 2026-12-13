@@ -42,13 +42,6 @@
         </details>
       </section>
 
-      <details class="panel" id="activityPanel">
-        <summary id="activitySummary">Employee activity</summary>
-        <ul id="activityList"></ul>
-        <small id="officeVersion"></small>
-        <div role="status" id="activityStatus"></div>
-      </details>
-
       <section class="panel" id="sec-issues">
         <div class="phead">
           <div class="tools" id="tabs">
@@ -77,6 +70,13 @@
         <div class="legend" id="legend"></div>
         <div id="kanban" hidden></div>
       </section>
+
+      <details class="panel" id="activityPanel">
+        <summary id="activitySummary">Employee activity</summary>
+        <ul id="activityList"></ul>
+        <small id="officeVersion"></small>
+        <div role="status" id="activityStatus"></div>
+      </details>
 
       <section class="panel" id="sec-ms">
         <div class="phead">
@@ -430,7 +430,7 @@
             next.rev,
             next.timeZone,
             next.company,
-            next.roster?.map(({ lastOutputAt, inputHeld, activeCards, onVacation, ...row }) => row),
+            next.roster?.map(({ lastOutputAt, inputHeld, activeCards, assignmentSummary, onVacation, ...row }) => row),
             next.ownerIds,
             next.polls,
             next.pins,
@@ -522,12 +522,25 @@
         const flagged = rows.filter(needsHelp).length;
         document.getElementById('activitySummary').textContent = `Employee activity · ${flagged} to check`;
         const contents = rows.sort((a,b) => Number(needsHelp(b)) - Number(needsHelp(a))).map(r => {
-          const cards = r.activeCards?.length ? r.activeCards.join(', ') : 'No card in progress';
+          const { next, waiting, deferred } = r.assignmentSummary || {};
+          const cards = [
+            r.activeCards?.length ? r.activeCards.join(', ') : 'No card in progress',
+            next && 'Next by due date ' + next,
+            waiting && waiting + ' waiting',
+            deferred && deferred + ' queued',
+          ].filter(Boolean).join(' · ');
           const output = r.lastOutputAt ? when(r.lastOutputAt) : 'unobserved';
-          const wake = r.state === 'gone' && B.capabilities?.company?.recoverEmployees;
+          let wake;
+          if (r.state === 'gone' && B.capabilities?.company?.recoverEmployees) {
+            wake = document.createElement('button');
+            wake.className = 'btn';
+            wake.dataset.wake = r.id;
+            wake.disabled = waking.has(r.id);
+            wake.textContent = 'Wake';
+          }
           return `<li><b>${esc(r.name)}</b> · ${esc(r.state)} · last output ${esc(output)} · ${esc(cards)}
             ${r.inputHeld ? '<b>Input on hold</b>' : ''}
-            ${wake ? `<button class="btn" data-wake="${esc(r.id)}" ${waking.has(r.id) ? 'disabled' : ''}>Wake</button>` : ''}</li>`;
+            ${wake?.outerHTML || ''}</li>`;
         }).join('');
         if (list.dataset.last === contents) return;
         list.dataset.last = contents;
@@ -1015,8 +1028,13 @@
           lk = linksHtml(i),
           ms = i.milestoneId ? msTitle(i.milestoneId) : '';
         const late = overdue(i, now);
+        let summary;
+        if (i.description || i.acceptance?.length) {
+          summary = document.createElement('summary');
+          summary.textContent = 'Details';
+        }
         return `<div class="card"><div>${esc(i.title)}</div>
-    ${i.description || i.acceptance?.length ? `<details><summary>Details</summary>
+    ${summary ? `<details>${summary.outerHTML}
       ${i.description ? `<div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(i.description)}</div>` : ''}
       ${i.acceptance?.length ? `<b>Acceptance checks</b><ul>${i.acceptance.map(check => `<li>${esc(check)}</li>`).join('')}</ul>` : ''}
     </details>` : ''}

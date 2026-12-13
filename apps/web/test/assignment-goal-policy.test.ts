@@ -55,7 +55,7 @@ describe('the goal line', () => {
     const goal = assignmentGoalText(open)!;
     expect(goal.items).toEqual(['i-doing', 'i-due', 'i-old', 'i-new']);
     expect(goal.text).toBe(
-      'Each of your open Reverie Board assignments is finished and moved to done (reverie board issue move <id> done): ' +
+      'Continue your Board work. Close only verified completions (reverie board issue move <id> done). ' +
         'i-doing "Task i-doing" (doing); i-due "Task i-due"; i-old "Task i-old"; i-new "Task i-new".' +
         GOAL_STOP_CLAUSE
     );
@@ -77,7 +77,7 @@ describe('the goal line', () => {
     expect(goal.items.length).toBeLessThan(30);
     expect(goal.text.endsWith(GOAL_STOP_CLAUSE)).toBe(true);
     expect(goal.text.slice(0, -GOAL_STOP_CLAUSE.length)).toMatch(
-      new RegExp(`; and ${30 - goal.items.length} more \\(reverie board show --mine\\)\\.$`)
+      new RegExp(`; and ${30 - goal.items.length} more \\(reverie board show --mine --status doing,todo\\)\\.$`)
     );
   });
 
@@ -313,10 +313,10 @@ describe('a goal loop that stopped', () => {
 
   it('is resumed with one line that names the Board and the office room and sets no goal', () => {
     expect(GOAL_RESUME_LINE).toBe(
-      'Reverie: your goal is still set and you have open Board assignments (reverie board show --mine), but no turn ' +
-        'is running. Carry on with them. If you are blocked, or an item needs the owner, say so in the office room ' +
-        '(reverie agent chat say --room reverie).'
+      'Reverie: your goal is still set. Check your Board (reverie board show --mine --status doing,todo).' + GOAL_STOP_CLAUSE
     );
+    expect(GOAL_RESUME_LINE).toContain('next permitted independent task');
+    expect(GOAL_RESUME_LINE).toContain('reverie agent chat say --room reverie');
     expect(GOAL_RESUME_LINE).not.toMatch(/[\r\n]|^\//);
   });
 });

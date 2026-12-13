@@ -84,6 +84,43 @@ it("draws the Won't do cards when its summary is opened and keeps the list open 
   expect(f.titles()).toEqual([]);
 });
 
+it('opens card details with escaped descriptions and acceptance checks', () => {
+  const card = { ...issue('work', 'doing', 2), description: '<i>draft</i>', acceptance: ['<img src=x>'] };
+  const f = fixture([card]);
+  const details = f.host.querySelector<HTMLDetailsElement>('.card details')!;
+  expect(details.open).toBe(false);
+  details.querySelector('summary')!.click();
+  expect(details.open).toBe(true);
+  expect(details.textContent).toContain('<i>draft</i>');
+  expect(details.querySelector('li')!.textContent).toBe('<img src=x>');
+  expect(details.querySelector('i,img')).toBeNull();
+});
+
+it('shows waits and next work and only wakes a gone employee after an explicit click', async () => {
+  const html = readFileSync(new URL('../src/web/public/board.html', import.meta.url), 'utf8');
+  const script = /<script>([\s\S]*)<\/script>/.exec(html)![1];
+  const dom = new JSDOM(html);
+  windows.push(dom);
+  const document = dom.window.document;
+  const post = vi.fn(async () => ({ data: { recovery: { awakened: ['gone'] } } }));
+  const roster = () => [
+    { id: 'gone', name: 'Alex', state: 'gone' },
+    { id: 'idle', name: 'Robin', state: 'idle', activeCards: [], assignmentSummary: { waiting: 3, deferred: 48, next: 'i-next' } },
+  ];
+  new vm.Script(frontendDeclarations(script, ['esc', 'waking', 'activityPanel']) + '\nactivityPanel();').runInNewContext({
+    document, post, roster, load: vi.fn(), B: { capabilities: { company: { recoverEmployees: true } } },
+  });
+  document.getElementById('activitySummary')!.click();
+  const panel = document.querySelector<HTMLDetailsElement>('#activityPanel')!;
+  expect(panel.open).toBe(true);
+  expect(panel.textContent).toContain('i-next · 3 waiting · 48 queued');
+  expect(panel.querySelectorAll('button')).toHaveLength(1);
+  expect(post).not.toHaveBeenCalled();
+  panel.querySelector('button')!.click();
+  expect(post).toHaveBeenCalledWith('/api/company/employees/gone/wake', {});
+  await vi.waitFor(() => expect(panel.textContent).toContain('Wake acknowledged.'));
+});
+
 it("shows no Won't do list when nothing was declined", () => {
   const f = fixture([issue('kept', 'todo', 1)]);
   expect(f.box()).toBeNull();

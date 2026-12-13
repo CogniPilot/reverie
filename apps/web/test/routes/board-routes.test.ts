@@ -82,6 +82,21 @@ describe('board routes', () => {
   const post = (url: string, payload: unknown, session?: string) => app.inject({ method: 'POST', url, payload: payload as object, headers: as(session) });
   const patch = (url: string, payload: unknown, session?: string) => app.inject({ method: 'PATCH', url, payload: payload as object, headers: as(session) });
 
+  it('shows review waits, deferred backlog and next due work separately without moving cards', async () => {
+    const add = async (title: string, options: object) =>
+      (await post('/api/board/issues', { title, owner: 'e-builder', ...options }, COORD)).json().data.item.id;
+    await add('queued', { status: 'todo', tags: ['wait:queue'] });
+    await add('review', { status: 'doing', tags: ['wait:review'] });
+    await add('blocked', { status: 'blocked', reason: 'external dependency' });
+    await add('later', { status: 'todo', end: NOW + 100 });
+    const next = await add('earlier', { status: 'todo', end: NOW });
+    const board = (await app.inject({ method: 'GET', url: '/api/board', headers: as(COORD) })).json().data;
+    expect(board.roster.find((r: { id: string }) => r.id === 'e-builder')).toMatchObject({
+      activeCards: [], assignmentSummary: { waiting: 2, deferred: 1, next },
+    });
+    expect(board.issues.find((i: Issue) => i.title === 'review').status).toBe('doing');
+  });
+
   it('adds a card to a board at the former issue limit and keeps its closed history on reload', async () => {
     const history: Issue[] = Array.from({ length: 2_000 }, (_, index) => ({
       id: `i-history-${index}`,

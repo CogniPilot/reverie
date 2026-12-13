@@ -12,8 +12,7 @@
  * Claude Code's goal loop (code.claude.com/docs/en/goal): `/goal <condition>` sets a goal and starts a turn at once;
  * typed while a goal is set, it replaces that goal. `/goal clear` removes it (`Goal cleared: …` or `No goal set`).
  * The loop ends by itself when its condition is met or cannot be met, and `/clear` also removes it. Nothing else ends it,
- * so every goal the office sets also counts as met once the agent is blocked, or an item needs the owner, and it said so
- * in the office room (GOAL_STOP_CLAUSE).
+ * so the goal can also end when no permitted work remains and the agent reported the dependency.
  *
  * Tests: `test/assignment-goal-policy.test.ts`.
  *
@@ -29,16 +28,13 @@ import { stripAnsi } from './utils/index.js';
 export const GOAL_TEXT_MAX = 600;
 /** The longest title of one item inside the goal line. */
 export const GOAL_TITLE_MAX = 80;
-/** How the office reads the full list when the line names only the first items. */
-export const GOAL_LIST_COMMAND = 'reverie board show --mine';
+/** Read the remaining work without fetching the employee's closed history. */
+export const GOAL_LIST_COMMAND = 'reverie board show --mine --status doing,todo';
 /** How an agent closes an item: the goal's condition names it, so the loop knows what "met" is. */
 export const GOAL_CLOSE_COMMAND = 'reverie board issue move <id> done';
-/**
- * The goal's other way to be met, so the loop it starts can end without every item finished: the agent is blocked, or an
- * item needs the owner, and it said so in the office room (the owner's room named `reverie`). Always the end of the line.
- */
+/** A single dependency must not end the entire loop or authorize jumping the coordinator's queue. */
 export const GOAL_STOP_CLAUSE =
-  ' Or else you are blocked, or an item needs the owner, and you said so in the office room (reverie agent chat say --room reverie).';
+  ' Follow coordinator order. Skip wait:* cards. If a card is blocked, needs the owner or awaits review, merge or capacity, leave it open and continue the next permitted independent task. Stop if none remains. Report the dependency once (reverie agent chat say --room reverie).';
 /** The rules room, found by name, never by id. */
 export const RULES_ROOM_NAME = 'rules';
 /** The agents' own command to read a room; more than this many messages needs `--limit`. */
@@ -47,20 +43,7 @@ const CHAT_READ_MAX_LIMIT = 200;
 /** A visible goal younger than the office's own by more than this was set by someone else. */
 const OWN_GOAL_MARGIN_MS = 2 * 60_000;
 
-const OPEN_STATUSES = new Set<Issue['status']>(['todo', 'doing']);
-
-/** An employee's open Board items in the goal's order: in progress first, then by due time, then oldest first. */
-export function openAssignments(issues: readonly Issue[], employeeId: string): Issue[] {
-  return issues
-    .filter((issue) => issue.owner === employeeId && OPEN_STATUSES.has(issue.status))
-    .sort(
-      (a, b) =>
-        Number(b.status === 'doing') - Number(a.status === 'doing') ||
-        (a.end ?? Number.MAX_SAFE_INTEGER) - (b.end ?? Number.MAX_SAFE_INTEGER) ||
-        a.createdAt - b.createdAt ||
-        a.id.localeCompare(b.id)
-    );
-}
+export { openAssignments } from './board-assignments.js';
 
 /** One item as the goal names it: its id, a short title with no secrets, quotes or line breaks, and `doing` if so. */
 function goalItem(issue: Issue): string {
@@ -88,7 +71,7 @@ export interface AssignmentGoal {
  */
 export function assignmentGoalText(open: readonly Issue[]): AssignmentGoal | null {
   if (open.length === 0) return null;
-  const head = `Each of your open Reverie Board assignments is finished and moved to done (${GOAL_CLOSE_COMMAND}):`;
+  const head = `Continue your Board work. Close only verified completions (${GOAL_CLOSE_COMMAND}).`;
   const named: Issue[] = [];
   const line = (count: number, items: readonly Issue[]) => {
     const rest = open.length - count;
@@ -354,9 +337,7 @@ export const GOAL_RESUME_BACKOFF_MS: readonly number[] = [30 * MINUTE, 60 * MINU
 export const GOAL_RESUME_FORGET_MS = 12 * 60 * MINUTE;
 /** The one line that starts the next turn of a stopped loop. It sets, replaces and clears no goal. */
 export const GOAL_RESUME_LINE =
-  `Reverie: your goal is still set and you have open Board assignments (${GOAL_LIST_COMMAND}), but no turn is ` +
-  'running. Carry on with them. If you are blocked, or an item needs the owner, say so in the office room ' +
-  '(reverie agent chat say --room reverie).';
+  `Reverie: your goal is still set. Check your Board (${GOAL_LIST_COMMAND}).` + GOAL_STOP_CLAUSE;
 
 /** The resume lines the office typed for the goal on screen: how many, and when the last one. */
 export interface GoalResumeRecord {
