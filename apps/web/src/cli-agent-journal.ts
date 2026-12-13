@@ -59,7 +59,7 @@ const SAVE_HINTS: Record<string, string> = {
   JOURNAL_SOURCE_WINDOW: 'cite only sources sent no later than the --turn message',
   JOURNAL_SOURCE_QUOTE: 'each --quote must be exact words from its --source',
   JOURNAL_RATE_LIMITED: 'too many attempts this hour; try later',
-  JOURNAL_TURN_CONFLICT: 'this turn already holds a different entry; repeat the identical save or use another turn',
+  JOURNAL_TURN_CONFLICT: 'check journal receipt <turn-id>. Retry identically or correct the current entry with --supersedes <entry-id>',
 };
 
 function saveRefused(deps: AgentDeps, error: string, code: string | undefined, gates?: JournalGate[]): number {
@@ -102,7 +102,7 @@ function entryText(entry: JournalEntryView, now: number): string {
 }
 
 export interface JournalSaveOptions {
-  room: string; turn: string; text: string; tag: string[]; source?: string[]; quote?: string[];
+  room: string; turn?: string; text: string; tag?: string[]; source?: string[]; quote?: string[];
   topic?: string[]; importance?: string; provenance?: string; supersedes?: number[]; related?: number[]; reason?: string;
   /** Save to a project every employee of the owner can read, instead of your own journal. */
   project?: string;
@@ -115,7 +115,10 @@ export interface JournalSaveOptions {
 }
 
 export async function agentJournalSave(deps: AgentDeps, options: JournalSaveOptions): Promise<number> {
-  const ids = options.source ?? []; const quotes = options.quote ?? []; const refs = options.ref ?? [];
+  const quotes = options.quote ?? []; const refs = options.ref ?? [];
+  const ids = options.source ?? (options.turn && quotes.length === 1 ? [options.turn] : []);
+  const turn = options.turn ?? (ids.length === 1 ? ids[0] : undefined);
+  if (!turn) return refused(deps, 'Give --turn or cite a single --source as the turn.');
   if (ids.length !== quotes.length) return refused(deps, 'Each --source needs one --quote, in the same order.');
   if (!ids.length && !refs.length) return refused(deps, 'Give at least one --source with --quote, or a --ref.');
   const due = options.due === undefined ? undefined : normalizeJournalDue(options.due);
@@ -134,11 +137,11 @@ export async function agentJournalSave(deps: AgentDeps, options: JournalSaveOpti
     ...(due ? { due } : {}),
     ...(options.outcomeOf !== undefined ? { outcomeOf: { entry: outcomeEntry, status: options.status } } : {}),
   };
-  const draft = { text: options.text, tags: options.tag,
+  const draft = { text: options.text, tags: options.tag ?? [options.supersedes?.length ? 'correction' : 'lesson'],
     sources: [...ids.map((id, index) => ({ roomId: options.room, id, quote: quotes[index]! })), ...refs.map(ref => ({ ref }))],
     ...(Object.keys(annotations).length ? { annotations } : {}) };
   try {
-    const result = await call(deps, 'POST', '/api/agent/journal/save', { body: { roomId: options.room, turnId: options.turn, draft,
+    const result = await call(deps, 'POST', '/api/agent/journal/save', { body: { roomId: options.room, turnId: turn, draft,
       ...(options.project ? { project: options.project } : {}) } });
     if (!result.ok) return saveRefused(deps, result.error, result.code, result.gates);
     const data = result.data as { entryId: number; turnId: string; replayed: boolean; payloadSha256: string };
@@ -146,7 +149,7 @@ export async function agentJournalSave(deps: AgentDeps, options: JournalSaveOpti
     else deps.io.out(`${data.replayed ? 'Already saved' : 'Saved'} entry #${data.entryId} for turn ${data.turnId} (sha256 ${data.payloadSha256}). Sources checked; interpretation is not verified.`);
     return AGENT_EXIT.ok;
   } catch {
-    return refused(deps, `Journal save outcome unknown: it may or may not have been written, so it is unresolved. Check \`reverie agent journal receipt ${options.turn}\`; `
+    return refused(deps, `Journal save outcome unknown: it may or may not have been written, so it is unresolved. Check \`reverie agent journal receipt ${turn}\`; `
       + 'a not_found there does not prove the save failed. To retry, repeat the identical save, which replays; never a changed one.');
   }
 }
@@ -242,16 +245,16 @@ export function registerJournalCommands(
   journal.command('save')
     .description('Save one bounded entry for the message you are acting on; the server checks the turn gates and every quote')
     .requiredOption('-r, --room <room>', 'Room (id or name) of the turn message and of the cited sources')
-    .requiredOption('--turn <message-id>', 'The message you are acting on (read-only and save-reason gates read it)')
+    .option('--turn <message-id>', 'The message you are acting on (defaults to the sole --source)')
     .requiredOption('--text <text>', 'Entry text, at most 1024 UTF-8 bytes')
-    .requiredOption('--tag <kind>', 'decision, promise, correction, preference, identity, relationship, open-question, lesson or personal-reflection (repeat, 1-6)', repeat)
+    .option('--tag <kind>', 'decision, promise, correction, preference, identity, relationship, open-question, lesson or personal-reflection (default lesson, correction with --supersedes)', repeat)
     .option('--source <message-id>', 'A cited message (repeat, 1-4; pair each with --quote)', repeat)
-    .option('--quote <text>', 'Exact words from the matching --source, at most 256 bytes', repeat)
+    .option('--quote <text>', 'Exact words from the matching --source (defaults to --turn for one quote), at most 256 bytes', repeat)
     .option('--ref <text>', 'A non-chat source such as a commit, report or URL, at most 256 bytes; shown as unverified (repeat)', repeat)
     .option('--topic <topic>', 'Shared history, People, Work, Memory and harness, Games and play, Identity or Other (repeat)', repeat)
     .option('--importance <level>', 'notable, important or keystone')
     .option('--provenance <kind>', 'direct, relayed, reconstructed or unknown')
-    .option('--supersedes <entry-id>', 'With --tag correction: an earlier entry this corrects (repeat, 1-4)', repeatId)
+    .option('--supersedes <entry-id>', 'Correct an earlier entry (repeat, 1-4). To revise this turn, name just its current entry', repeatId)
     .option('--related <entry-id>', 'An earlier related entry (repeat, 1-4)', repeatId)
     .option('--reason <why>', 'Why save now; required unless the turn message asks you to remember something')
     .option('--project <id>', 'Save to this project (readable by every employee, shown with your name) instead of your own journal')

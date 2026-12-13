@@ -40,6 +40,7 @@ describe('agent chat say --reply-to', () => {
   it('sends the id as replyTo with the message', async () => {
     const { d, calls, out } = deps(true);
     expect(await agentChatSay(d, { text: 'It is noon.', replyTo: ASKED })).toBe(EXIT.ok);
+    expect(calls[0].query).toEqual({ member: 'self', replyTo: ASKED });
     expect(calls.at(-1)).toMatchObject({ method: 'POST', path: '/api/v1/chatrooms/room-1/messages' });
     expect(calls.at(-1)!.body).toEqual({ text: 'It is noon.', replyTo: ASKED });
     expect(JSON.parse(out[0])).toMatchObject({ message: { replyTo: ASKED } });

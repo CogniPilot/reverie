@@ -544,19 +544,22 @@ export interface AgentDeps {
 export async function agentChatSummary(deps: AgentDeps, hookEvent?: string): Promise<number> {
   if (hookEvent && !['SessionStart', 'UserPromptSubmit', 'PostToolUse'].includes(hookEvent))
     return fail(deps, 'Unsupported summary hook event');
-  const result = await deps.request(deps.ctx, { method: 'GET', path: '/api/chatrooms/turn-summary', timeoutMs: 2000 });
+  const result = await deps.request(deps.ctx, {
+    method: 'GET', path: '/api/chatrooms/turn-summary', timeoutMs: 2000,
+    ...(hookEvent ? { query: { fresh: 1 } } : {}),
+  });
   const data = result.json?.data as TurnSummary | undefined;
   if (!result.json?.success || typeof data?.text !== 'string' || data.text.length > TURN_SUMMARY_MAX_CHARS)
     return fail(deps, 'Pending message summary unavailable');
   if (hookEvent) {
     // A command boundary is a nudge. Preserve complete briefing/notice fragments,
-    // and leave full pending history available via SessionStart and chat summary.
+    // and leave full pending history available via explicit chat summary.
     let additionalContext = data.text;
     if (hookEvent === 'PostToolUse' && !data.briefings?.length && !data.notices?.length && Array.isArray(data.messages)) {
       const fresh = data.messages.filter(m => m.transport !== 'unknown').slice(0, 3);
       const refs = fresh.map(m => `${m.roomId}/${m.messageId}`);
       if (refs.every(ref => /^[a-f0-9-]{36}\/[a-f0-9-]{36}$/i.test(ref))) {
-        additionalContext = refs.length ? 'Reverie chat updates (room/message). Read with agent chat summary. ' + refs.join(' ') : data.total ? 'Earlier requests remain in agent chat summary.' : '';
+        additionalContext = refs.length ? 'Reverie chat updates (room/message). Read with agent chat summary. ' + refs.join(' ') : '';
       }
     }
     deps.io.out(JSON.stringify({ hookSpecificOutput: { hookEventName: hookEvent, additionalContext } }));
@@ -1261,12 +1264,13 @@ function chatRoomLabel(room: ChatRoomRow): string {
  */
 export async function resolveChatRoom(
   deps: AgentDeps,
-  room: string | undefined
+  room: string | undefined,
+  replyTo?: string
 ): Promise<{ room: ChatRoomRow; ownerNames?: string[] } | { error: string; code: number }> {
   const res = await deps.request(deps.ctx, {
     method: 'GET',
     path: '/api/v1/chatrooms',
-    query: { member: room ? undefined : 'self' },
+    query: { member: room ? undefined : 'self', ...(!room && replyTo ? { replyTo } : {}) },
   });
   if (!res.json?.success) return { error: describeFailure(res), code: EXIT.error };
   const rooms = ((res.json.data as { rooms?: ChatRoomRow[] } | undefined)?.rooms ?? []) as ChatRoomRow[];
@@ -1296,6 +1300,7 @@ export async function resolveChatRoom(
     return { error: `"${room}" matches ${matches.length} chatrooms; use the id`, code: EXIT.error };
   }
   if (rooms.length === 1) return found(rooms[0]);
+  if (replyTo) return { error: 'No unique joined room for --reply-to. Check the message id or specify --room.', code: EXIT.refused };
   if (rooms.length === 0) {
     return { error: 'this session is not in any chatroom (the user or a coordinator adds it)', code: EXIT.error };
   }
@@ -1670,7 +1675,7 @@ export async function agentChatSay(
     return fail(deps, `refusing: --if-no-newer-than needs a message id, got ${JSON.stringify(options.ifNoNewerThan).slice(0, 80)}`, EXIT.refused);
   if (options.ifLatest && options.ifNoNewerThan !== undefined)
     return fail(deps, 'refusing: use --if-latest or --if-no-newer-than, not both', EXIT.refused);
-  const target = await resolveChatRoom(deps, options.room);
+  const target = await resolveChatRoom(deps, options.room, options.replyTo);
   if ('error' in target) return fail(deps, target.error, target.code);
   // Each --file is copied into the room's attachment store first, then the message names them.
   const attachments: string[] = [];
@@ -1904,7 +1909,7 @@ export async function agentChatMentions(
   const result = await deps.request(deps.ctx, { method: 'GET', path: '/api/v1/chatrooms/mentions', query: {
     ...(roomId ? { roomId } : {}), ...(since ? { since } : {}), limit: String(options.limit ?? 50), holds: options.holds ? '1' : '0' } });
   const data = result.json?.data as { items?: Array<{ room: string; messageId: string; at: number; from: string; reasons: string[]; excerpt: string }>;
-    next?: string; complete?: boolean; source?: string; timeZone?: string } | undefined;
+    next?: string; complete?: boolean; olderOmitted?: boolean; source?: string; timeZone?: string } | undefined;
   if (!result.json?.success || !Array.isArray(data?.items) || typeof data.next !== 'string') return fail(deps, describeFailure(result));
   if (deps.json) {
     emitJson(deps, data);
@@ -1913,6 +1918,7 @@ export async function agentChatMentions(
   for (const item of data.items)
     deps.io.out(`${displayTime(item.at, data.timeZone)} ${quoteForPane(item.room, 60)} ${quoteForPane(item.from, 60)} [${item.reasons.join(',')}] ${item.messageId.slice(0, 8)}: ${quoteForPane(item.excerpt, 240)}`);
   if (!data.items.length) deps.io.out('No new mentions.');
+  if (data.olderOmitted) deps.io.out('Older messages omitted. Use --since <time> to page forward from an earlier time.');
   deps.io.out(`${data.complete ? 'next' : 'more after'}: --since ${data.next}${data.source === 'recent-only' ? ' (recent window only: no chat database)' : ''}`);
   return EXIT.ok;
 }
@@ -3467,7 +3473,7 @@ export function registerAgentCommands(program: Command): Command {
     .command('mentions')
     .description('Messages across your rooms that @-mention or address you, or say @everyone, after a cursor or time; read-only, nothing expires')
     .option('-r, --room <room>', 'Only this room (id or name)')
-    .option('--since <cursor-or-time>', 'Cursor printed by the last call, epoch ms, or ISO 8601 with Z or an offset (default: the last 24 h)')
+    .option('--since <cursor-or-time>', 'Page forward from a cursor, epoch ms, or ISO 8601 with Z or an offset (default: newest matches in the last 24 h)')
     .option('--holds', 'Also any message using hold, blocker or NO-GO wording')
     .option('-n, --limit <n>', 'At most this many (1-200)', '50')
     .option('--json', 'Machine-readable output')

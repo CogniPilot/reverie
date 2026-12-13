@@ -436,15 +436,21 @@ export class EmployeeJournalStore {
     pass();
     const supersedes = draft.annotations?.supersedes ?? [];
     const related = draft.annotations?.related ?? [];
+    let revision: number | undefined;
     for (const target of [...supersedes, ...related]) {
-      const prior = this.db.prepare('SELECT committed_ms, payload FROM journal_entries WHERE id = ? AND owner = ? AND employee_id = ?').get(target, owner, employeeId);
+      const prior = this.db.prepare('SELECT turn_id, committed_ms, payload FROM journal_entries WHERE id = ? AND owner = ? AND employee_id = ?').get(target, owner, employeeId);
       if (!prior) return refuse(400, `linked entry ${target} is not an entry of this journal`, 'JOURNAL_LINK');
+      if (supersedes.length === 1 && supersedes[0] === target && String(prior.turn_id).split(':')[0] === input.turnId)
+        revision = target;
       // Same rule as the hands journal: a link may only point back, to an entry about an earlier or the same turn.
       const priorTurnAt = (JSON.parse(String(prior.payload)) as { turn: { at: number } }).turn.at;
       if (priorTurnAt > turn.at || Number(prior.committed_ms) > now)
         return refuse(400, `linked entry ${target} is about a later turn than this one`, 'JOURNAL_LINK');
     }
-    const outcomeRefusal = this.outcomeRefusal(owner, employeeId, input.turnId, draft, input.project, turn.at, now);
+    // One append per predecessor. ':' is outside the message id alphabet, so
+    // retries have a distinct, stable key without changing any source or audit id.
+    const key = revision ? `${input.turnId}:${revision}` : input.turnId;
+    const outcomeRefusal = this.outcomeRefusal(owner, employeeId, key, draft, input.project, turn.at, now);
     if (outcomeRefusal) return refuse(outcomeRefusal[0], outcomeRefusal[1], outcomeRefusal[2]);
     pass();
     const payload = { draft, turn: { roomId: turn.roomId, id: turn.id, at: turn.at },
@@ -453,23 +459,29 @@ export class EmployeeJournalStore {
     const hash = sha256(encoded);
     try {
       return this.transaction(() => {
-        const old = this.db.prepare('SELECT id, payload_hash FROM journal_entries WHERE owner = ? AND employee_id = ? AND turn_id = ?').get(owner, employeeId, input.turnId);
+        const old = this.db.prepare('SELECT id, payload_hash, project FROM journal_entries WHERE owner = ? AND employee_id = ? AND turn_id = ?').get(owner, employeeId, key);
         if (old) {
-          if (old.payload_hash !== hash) throw new EmployeeJournalError(409, 'this turn already has a different saved entry', 'JOURNAL_TURN_CONFLICT');
+          if (old.payload_hash !== hash || old.project !== (input.project ?? null))
+            throw new EmployeeJournalError(409, 'this turn already has a different saved entry', 'JOURNAL_TURN_CONFLICT');
           gates[step]!.outcome = 'pass';
           this.insertAttempt(owner, employeeId, input.turnId, now, 'replayed', gates, Number(old.id));
           return { status: 'committed' as const, entryId: Number(old.id), turnId: input.turnId, replayed: true, payloadSha256: hash, gates, sources: checks };
         }
+        if (revision && !this.db.prepare(`SELECT 1 FROM journal_entries e WHERE e.id = ? AND e.owner = ? AND e.employee_id = ?
+          AND e.room_id = ? AND e.project IS ? AND NOT EXISTS
+          (SELECT 1 FROM journal_links WHERE target_id = e.id AND kind = 'supersedes')`)
+          .get(revision, owner, employeeId, input.roomId, input.project ?? null))
+          throw new EmployeeJournalError(409, 'correct the current entry in the same room and journal', 'JOURNAL_TURN_CONFLICT');
         if (this.savesThisHour(owner, employeeId, now) >= JOURNAL_SAVES_PER_HOUR)
           throw new EmployeeJournalError(429, 'journal save limit reached for this hour', 'JOURNAL_RATE_LIMITED');
         // Again under the write lock: another save may have closed or corrected the same promise since the link gate.
-        const raced = this.outcomeRefusal(owner, employeeId, input.turnId, draft, input.project, turn.at, now);
+        const raced = this.outcomeRefusal(owner, employeeId, key, draft, input.project, turn.at, now);
         if (raced) throw new EmployeeJournalError(raced[0], raced[1], raced[2]);
         if (input.project !== undefined && this.count('SELECT COUNT(*) AS n FROM journal_entries WHERE owner = ? AND employee_id = ? AND project IS NOT NULL AND committed_ms > ?',
           owner, employeeId, now - 24 * HOUR) >= JOURNAL_PROJECT_SAVES_PER_DAY)
           throw new EmployeeJournalError(429, 'project journal save limit reached for today', 'JOURNAL_RATE_LIMITED');
         const row = this.db.prepare('INSERT INTO journal_entries(owner, employee_id, room_id, turn_id, committed_ms, payload_hash, payload, project) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(owner, employeeId, input.roomId, input.turnId, now, hash, encoded, input.project ?? null);
+          .run(owner, employeeId, input.roomId, key, now, hash, encoded, input.project ?? null);
         const entryId = Number(row.lastInsertRowid);
         this.db.prepare('INSERT INTO journal_fts(rowid, text) VALUES (?, ?)').run(entryId, indexText(draft));
         if (input.project !== undefined) this.db.prepare('INSERT INTO journal_project_fts(rowid, text) VALUES (?, ?)').run(entryId, projectIndexText(draft));
@@ -607,7 +619,7 @@ export class EmployeeJournalStore {
       : payload.draft.sources.map(source => ({ ...source, status: 'unverified' as const, detail: 'not re-checked in this view' }));
     const sources = readerId !== undefined && readerId !== String(row.employee_id) ? withholdUnreadableQuotes(checked) : checked;
     const outcome = scope ? this.outcomeState(row, payload.draft, scope) : undefined;
-    return { entryId: id, turnId: String(row.turn_id), roomId: String(row.room_id), committedAt: iso(Number(row.committed_ms)),
+    return { entryId: id, turnId: String(row.turn_id).split(':')[0]!, roomId: String(row.room_id), committedAt: iso(Number(row.committed_ms)),
       text: payload.draft.text, tags: payload.draft.tags, ...(payload.draft.annotations ? { annotations: payload.draft.annotations } : {}),
       ...(row.project ? { project: String(row.project), authorEmployeeId: String(row.employee_id) } : {}),
       ...(payload.imported ? { imported: payload.imported } : {}),
@@ -720,13 +732,18 @@ export class EmployeeJournalStore {
   /** The saved payload and hash for one turn, plus the last ten recorded attempts and their gates. */
   receipt(owner: string, employeeId: string, turnId: string) {
     if (!journalId(turnId)) throw invalid('turn message id required');
-    const row = this.db.prepare('SELECT id, turn_id, room_id, committed_ms, payload_hash, payload FROM journal_entries WHERE owner = ? AND employee_id = ? AND turn_id = ?').get(owner, employeeId, turnId);
+    // A validated turn id contains no GLOB metacharacters. Retain original
+    // receipts as well as the latest revision, even after later replays.
+    const [row, ...prior] = this.db.prepare(`SELECT id, room_id, committed_ms, payload_hash, payload FROM journal_entries
+      WHERE owner = ? AND employee_id = ? AND (turn_id = ? OR turn_id GLOB ?) ORDER BY id DESC LIMIT 11`)
+      .all(owner, employeeId, turnId, `${turnId}:*`);
     const attempts = this.db.prepare('SELECT at_ms, outcome, gates, entry_id FROM journal_attempts WHERE owner = ? AND employee_id = ? AND turn_id = ? ORDER BY id DESC LIMIT 10')
       .all(owner, employeeId, turnId).map(attempt => ({ at: iso(Number(attempt.at_ms)), outcome: String(attempt.outcome),
         gates: JSON.parse(String(attempt.gates)) as JournalGate[], ...(attempt.entry_id == null ? {} : { entryId: Number(attempt.entry_id) }) }));
-    const entry = row ? { entryId: Number(row.id), turnId: String(row.turn_id), roomId: String(row.room_id), committedAt: iso(Number(row.committed_ms)),
+    const entry = row ? { entryId: Number(row.id), turnId, roomId: String(row.room_id), committedAt: iso(Number(row.committed_ms)),
       payloadSha256: String(row.payload_hash), payload: JSON.parse(String(row.payload)) as unknown } : undefined;
     return { turnId, status: entry ? 'committed' as const : 'not_found' as const, ...(entry ? { entry } : {}), attempts,
+      ...(prior.length ? { previous: prior.map(r => ({ entryId: Number(r.id), payloadSha256: String(r.payload_hash) })) } : {}),
       evidence: entry ? 'durable write receipt; sources are checked at save and again on recall, interpretation is not verified'
         : 'no saved entry for this turn at lookup time; after a save with an unknown outcome this is unresolved, it does not prove the save failed' };
   }

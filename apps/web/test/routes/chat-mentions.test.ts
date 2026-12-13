@@ -96,6 +96,10 @@ it('pages forward by cursor and returns nothing new after the last page', async 
   const f = await fixture();
   try {
     const posted = [1, 2, 3].map((n) => f.say(f.office.id, `@Reviewer item ${n}`));
+    const recent = (await f.app.inject({ url: '/api/chatrooms/mentions?limit=2', headers })).json().data;
+    expect(recent.items.map((i: { messageId: string }) => i.messageId)).toEqual([posted[1].id, posted[2].id]);
+    expect(recent).toMatchObject({ complete: true, olderOmitted: true });
+    expect((await f.app.inject({ url: `/api/chatrooms/mentions?since=${recent.next}`, headers })).json().data.items).toEqual([]);
     const first = (
       await f.app.inject({ url: `/api/chatrooms/mentions?since=${posted[0].at - 1}&limit=2`, headers })
     ).json().data;

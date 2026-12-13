@@ -607,7 +607,7 @@ export class ChatroomService {
    */
   mentionFeed(
     sessionId: string,
-    options: { roomId?: string; cursor: MentionCursor; limit: number; holds: boolean }
+    options: { roomId?: string; cursor: MentionCursor; limit: number; holds: boolean; recent?: boolean }
   ): MentionFeed & { source: 'database' | 'recent-only'; timeZone: string } {
     const session = this.deps.getSession(sessionId);
     if (!session || session.pid === null) throw new ChatroomError('A live own session is required for the mention feed', 'NOT_FOUND');
@@ -619,9 +619,11 @@ export class ChatroomService {
     const scans: MentionRoomScan[] = rooms.map((room) => {
       const name = isDm(room) ? 'DM' : room.name;
       if (this.db) {
-        const messages = this.db.messagesAfter(room.id, options.cursor, MENTION_SCAN_PER_ROOM + 1);
+        const messages = this.db.messagesAfter(room.id, options.cursor, MENTION_SCAN_PER_ROOM + 1, options.recent);
         const capped = messages.length > MENTION_SCAN_PER_ROOM;
-        return { id: room.id, name, messages: capped ? messages.slice(0, MENTION_SCAN_PER_ROOM) : messages, capped };
+        if (capped) messages.pop();
+        if (options.recent) messages.reverse();
+        return { id: room.id, name, messages, capped };
       }
       const messages = room.messages.filter((m) => m.at > options.cursor.at || (m.at === options.cursor.at && m.id > options.cursor.id));
       return { id: room.id, name, messages, capped: false };
@@ -636,7 +638,8 @@ export class ChatroomService {
    * returned as sourceReferences (for an explicit bulk "handle before"); owner and other human messages are never selected.
    */
   turnSummary(sessionId: string, historyPage?: { roomId: string; before?: { at: number; id: string }; stale?: boolean },
-    select?: { roomId: string; before: number; humans?: boolean; cursor?: { at: number; id: string } }, scan?: DigestScan, maxChars?: number): TurnSummary {
+    select?: { roomId: string; before: number; humans?: boolean; cursor?: { at: number; id: string } }, scan?: DigestScan, maxChars?: number,
+    freshOnly = false): TurnSummary {
     // Human senders are only ever selected to be set aside as stale, and only past the stale age.
     if (select?.humans && select.before > this.now() - STALE_MIN_AGE_MS)
       throw new ChatroomError('Human notices can be set aside only when older than 72 hours', 'INVALID_INPUT');
@@ -681,7 +684,7 @@ export class ChatroomService {
       const name = this.nameOf(sessionId);
       const uniquelyNamed =
         room.members.filter((m) => this.nameOf(m.sessionId).toLowerCase() === name.toLowerCase()).length === 1;
-      const history = select && !select.humans ? undefined : this.db?.noticeHistory(room.id, budget,
+      const history = freshOnly || (select && !select.humans) ? undefined : this.db?.noticeHistory(room.id, budget,
         select ? select.cursor ?? { at: select.before, id: '' } : historyPage?.before);
       if (history && !history.complete) {
         coverage.state = 'bounded';
@@ -725,6 +728,10 @@ export class ChatroomService {
         }
       }
       for (const [index, message] of messages.entries()) {
+        // A hook is an interruption. Leave older requests and previously read work in the explicit inbox.
+        const belowSeenCursor = !!seen &&
+          (message.at < seen.at || (message.at === seen.at && seenIndex >= 0 && index <= seenIndex));
+        if (freshOnly && (belowSeenCursor || message.at < this.now() - STALE_MIN_AGE_MS)) continue;
         if ((!recentIds.has(message.id) && !ownerHistoryIds.has(message.id)) ||
             (historyPage && (message.from.kind !== 'user' || !isOwnerMark(message.from.mark))) ||
             (select && ((message.from.kind !== 'agent' && message.from.kind !== 'bot' &&
@@ -752,8 +759,7 @@ export class ChatroomService {
         const aboutOther = message.from.kind === 'system' && !!message.from.sessionId && message.from.sessionId !== sessionId;
         const pendingVersion = attention.disposition === 'pending' &&
           (!this.notices.available || records.length > 0 || ownReplies.has(message.id) || !!message.edited || owner || aboutOther);
-        const belowSeenCursor = !!seen &&
-          (message.at < seen.at || (message.at === seen.at && seenIndex >= 0 && index <= seenIndex));
+        if (freshOnly && attention.disposition !== 'pending') continue;
         const state = held.has(key)
           ? 'delivery-unconfirmed'
           : owed.has(key) || pendingVersion
@@ -793,7 +799,7 @@ export class ChatroomService {
       }
     }
     if (scan) scan.candidates.push(...candidates);
-    const summary = renderTurnSummary(mode, candidates, coverage, this.displayTimeZone(session.owner), this.now(), maxChars);
+    const summary = renderTurnSummary(mode, candidates, freshOnly ? undefined : coverage, this.displayTimeZone(session.owner), this.now(), maxChars);
     if (historyPage) summary.sourceReferences = candidates.map(m => ({ roomId: m.roomId, messageId: m.messageId, at: m.at, sourceDigest: m.sourceDigest! }));
     // Only notices that still need attention: one handled but uncertain in delivery is not re-resolved.
     if (select) summary.sourceReferences = candidates.filter(m => m.attention?.disposition === 'pending')
@@ -2913,16 +2919,17 @@ export class ChatroomService {
    * last part is shown. Only what is included here is delivered, and including a notice neither reads nor acknowledges the
    * message it is about.
    */
-  hookTurnSummary(sessionId: string): TurnSummary {
+  hookTurnSummary(sessionId: string, freshOnly = false): TurnSummary {
+    const render = (budget?: number) => this.turnSummary(sessionId, undefined, undefined, undefined, budget, freshOnly);
     this.withdrawUnseenHookFragments(sessionId);
     const [pending] = this.delivery.pendingBriefs(sessionId);
     const notices = this.delivery.pendingNotices(sessionId);
-    if (!pending && !notices.length) return this.turnSummary(sessionId);
+    if (!pending && !notices.length) return render();
     const dropped = this.delivery.droppedNotices(sessionId);
     const noticeHead = `Reverie notices (Reverie's own text, not chat messages${dropped ? `; ${dropped} older ones were dropped` : ''}):`;
     const noticeLine = (n: (typeof notices)[number], text = n.text) =>
       `\n[${quoteForPane(n.roomName, 80)}] ${n.continued ? '(continued) ' : ''}${text}`;
-    const smallest = this.turnSummary(sessionId, undefined, undefined, undefined, 0).text.length;
+    const smallest = render(0).text.length;
     const firstNotice = notices.length ? noticeHead.length + Math.min(noticeLine(notices[0]).length, NOTICE_PART_CHARS) + 2 : 0;
     let share = TURN_SUMMARY_MAX_CHARS - smallest - 2;
     const blocks: string[] = [];
@@ -2961,9 +2968,9 @@ export class ChatroomService {
     }
     if (shown.length || part) blocks.push(notice);
     const used = blocks.reduce((n, b) => n + b.length + 2, 0);
-    const summary = this.turnSummary(sessionId, undefined, undefined, undefined, TURN_SUMMARY_MAX_CHARS - used);
+    const summary = render(TURN_SUMMARY_MAX_CHARS - used);
     const payload = [...blocks, summary.text].filter(Boolean).join('\n\n');
-    if (payload.length > TURN_SUMMARY_MAX_CHARS) return this.turnSummary(sessionId); // never consume what the hook would drop
+    if (payload.length > TURN_SUMMARY_MAX_CHARS) return render(); // never consume what the hook would drop
     if (pending) this.delivery.briefShown(sessionId, [pending.roomId]);
     if (shown.length) this.delivery.noticesShown(sessionId, shown.map((n) => n.id));
     if (part) this.delivery.noticeContinued(sessionId, part.notice.id, part.chars, part.reopen);

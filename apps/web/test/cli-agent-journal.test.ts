@@ -20,6 +20,17 @@ const entry = { entryId: 4, turnId: 'm-turn', roomId: 'room-one', committedAt: '
   sources: [{ roomId: 'room-one', id: 'm-source', quote: 're-test', status: 'checked', detail: 'quote matches' }] };
 
 describe('journal CLI', () => {
+  it('uses a lone cited message as the turn or a turn as the source for one exact quote', async () => {
+    const f = fixture(false, { status: 200, json: { success: true, data: entry } });
+    for (const citation of [{ turn: 'm-turn' }, { source: ['m-turn'] }]) {
+      expect(await agentJournalSave(f.deps, { room: 'room-one', text: 'Lesson', quote: ['re-test'], ...citation })).toBe(0);
+    }
+    expect(f.calls[0].body).toEqual(f.calls[1].body);
+    expect(f.calls[0].body).toMatchObject({ turnId: 'm-turn', draft: { tags: ['lesson'],
+      sources: [{ roomId: 'room-one', id: 'm-turn', quote: 're-test' }] } });
+    expect(await agentJournalSave(f.deps, { room: 'room-one', text: 'Lesson', source: ['a', 'b'], quote: ['a', 'b'] })).not.toBe(0);
+    expect(f.calls).toHaveLength(2);
+  });
   it('prints the memory brief, as SessionStart hook JSON on request, and in the hook says when it could not be read', async () => {
     const ok = fixture(false, { status: 200, json: { success: true, data: { text: 'Your memory: you are Maple.', total: 0, entries: [] } } });
     expect(await agentJournalBrief(ok.deps)).toBe(0);

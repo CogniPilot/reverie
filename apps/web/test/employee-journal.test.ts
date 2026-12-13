@@ -299,6 +299,23 @@ describe('employee journal store', () => {
     expect(receipt.attempts[0]!.gates.find(gate => gate.gate === 'commit')).toMatchObject({ outcome: 'fail' });
   });
 
+  it('appends an explicit same-turn correction once, preserving scope, quote checks and original receipts', () => {
+    const input = { roomId: ROOM, turnId: 'm-turn', draft: draft() };
+    const first = store.save(OWNER, SELF, input, read);
+    const revise = (id: number, text: string) => ({ ...input, draft: draft({ text, tags: ['correction'], annotations: { supersedes: [id] } }) });
+    const second = revise(first.entryId, 'Corrected record.');
+    expect(refusal(() => store.save(OWNER, SELF, { ...second, project: 'shared' }, read)).status).toBe(409);
+    expect(store.save(OWNER, SELF, second, read)).toMatchObject({ entryId: 2, replayed: false });
+    expect(refusal(() => store.save(OWNER, SELF, revise(first.entryId, 'A fork.'), read)).status).toBe(409);
+    expect(store.save(OWNER, SELF, revise(2, 'Latest record.'), read)).toMatchObject({ entryId: 3, replayed: false });
+    expect(store.save(OWNER, SELF, second, read)).toMatchObject({ entryId: 2, replayed: true });
+    expect(store.save(OWNER, SELF, input, read)).toMatchObject({ entryId: 1, replayed: true });
+    expect(store.receipt(OWNER, SELF, input.turnId)).toMatchObject({ entry: { entryId: 3, turnId: input.turnId },
+      previous: [{ entryId: 2 }, { entryId: 1, payloadSha256: first.payloadSha256 }] });
+    message('m-source', 'Edited.', 100);
+    expect(refusal(() => store.save(OWNER, SELF, revise(3, 'Stale quote.'), read)).code).toBe('JOURNAL_SOURCE_QUOTE');
+  });
+
   it('applies the turn gates from the turn message and records each refusal', () => {
     message('m-ro', 'Read only: remember this but do not save it.', 300);
     const readOnly = refusal(() => store.save(OWNER, SELF, { roomId: ROOM, turnId: 'm-ro', draft: draft() }, read));

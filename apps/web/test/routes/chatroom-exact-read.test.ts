@@ -28,6 +28,12 @@ it('exact-read routes preserve membership scope, require an agent and never ackn
     const message = service.post(room.id, { kind: 'user', name: 'owner' }, 'read this', 'all', { deliver: false });
     service.delivery.holdForInspection(a, [{ roomId: room.id, messageId: message.id }]);
     const headers = { 'x-reverie-parent-session': a };
+    const other = service.createRoom('other', undefined);
+    service.addMember(other.id, a);
+    service.addMember(other.id, b);
+    const lookup = '/api/chatrooms?member=self&replyTo=' + message.id;
+    expect((await app.inject({ url: lookup, headers })).json().data.rooms.map((r: { id: string }) => r.id)).toEqual([room.id]);
+    expect((await app.inject({ url: lookup, headers: { 'x-reverie-parent-session': b } })).json().data.rooms).toEqual([]);
     const url = `/api/chatrooms/${room.id}/messages/${message.id}`;
     expect((await app.inject({ method: 'GET', url })).statusCode).toBe(403);
     expect((await app.inject({ method: 'GET', url, headers: { 'x-reverie-parent-session': b } })).statusCode).toBe(404);

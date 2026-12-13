@@ -215,6 +215,11 @@ describe('reverie board', () => {
 });
 
 describe('board issue set', () => {
+  it('accepts the same time scale as issue add', () => {
+    const issue = registerBoardCommands(new Command()).commands.find((cmd) => cmd.name() === 'issue')!;
+    for (const verb of ['add', 'set'])
+      expect(issue.commands.find((cmd) => cmd.name() === verb)?.options.some((o) => o.long === '--scale')).toBe(true);
+  });
   it('sends one PATCH with exactly the given fields, names and times resolved', async () => {
     const { deps, calls } = fake();
     expect(await boardIssueSet(deps, { id: 'i-1', status: 'doing', reason: 'resumed', owner: 'Builder', end: '2026-11-03T04:15' })).toBe(0);
@@ -226,9 +231,9 @@ describe('board issue set', () => {
 
   it('reads the board only when a name or a time needs it', async () => {
     const { deps, calls } = fake();
-    expect(await boardIssueSet(deps, { id: 'i-1', reason: '' })).toBe(0);
+    expect(await boardIssueSet(deps, { id: 'i-1', reason: '', scale: 'hour' })).toBe(0);
     expect(calls.map((c) => [c.method, c.path])).toEqual([['PATCH', '/api/board/issues/i-1']]);
-    expect(calls[0].body).toEqual({ reason: '' });
+    expect(calls[0].body).toEqual({ reason: '', scale: 'hour' });
   });
 
   it('refuses nothing to change, a bad status and an over-long title before any request', async () => {

@@ -305,9 +305,10 @@ export class ChatDb {
   }
 
   /** A room's messages after (at, id), oldest first, at most `limit`: the mention feed's forward scan. */
-  messagesAfter(roomId: string, after: { at: number; id: string }, limit: number): ChatMessage[] {
+  messagesAfter(roomId: string, after: { at: number; id: string }, limit: number, newestFirst = false): ChatMessage[] {
+    const order = newestFirst ? 'at DESC, id DESC' : 'at, id';
     const rows = this.db.prepare(`SELECT data FROM messages INDEXED BY messages_room_at WHERE room_id = ?
-      AND (at, id) > (?, ?) ORDER BY at, id LIMIT ?`).all(roomId, after.at, after.id, limit) as Array<{ data: string }>;
+      AND (at, id) > (?, ?) ORDER BY ${order} LIMIT ?`).all(roomId, after.at, after.id, limit) as Array<{ data: string }>;
     return rows.map((row) => JSON.parse(String(row.data)) as ChatMessage);
   }
 

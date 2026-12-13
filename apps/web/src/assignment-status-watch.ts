@@ -398,11 +398,11 @@ export class AssignmentStatusWatch {
         const replies = room.messages
           .filter(
             (m) =>
-              m.replyTo === entry.promptId &&
               !m.deleted &&
               !m.edited &&
               m.at >= entry.createdAt &&
-              (!entry.response || m.at > entry.response.at)
+              (!entry.response || m.at > entry.response.at) &&
+              this.answersPrompt(entry, m, state.entries)
           )
           .sort((a, b) => a.at - b.at);
         for (const message of replies) {
@@ -612,11 +612,26 @@ export class AssignmentStatusWatch {
       !!message &&
       !message.deleted &&
       !message.edited &&
-      message.replyTo === entry.promptId &&
+      this.answersPrompt(entry, message) &&
       message.from.kind === 'agent' &&
       message.from.sessionId === current.employee.sessionId &&
       message.from.employeeId === current.employee.id &&
       this.replyDigest(entry, message) === response.sourceDigest
+    );
+  }
+  /** A top-level status must name one card and fall inside its response window.
+   * Explicit links take precedence. Author, binding and status syntax are checked separately. */
+  private answersPrompt(entry: Entry, message: ChatMessage, entries?: readonly Entry[]): boolean {
+    if (message.replyTo) return message.replyTo === entry.promptId;
+    if (message.from.kind !== 'agent' || message.from.sessionId !== entry.sessionId || message.text.length > MAX_MESSAGE_CHARS)
+      return false;
+    if (!entry.promptId || entry.askedAt === undefined || message.at <= entry.askedAt || message.at > entry.deadline)
+      return false;
+    if (!namesTask(message.text, entry.taskId)) return false;
+    return !(entries ?? this.store.snapshot().entries).some((other) =>
+      other.id !== entry.id && other.sessionId === entry.sessionId && other.roomId === entry.roomId &&
+      other.askedAt !== undefined && other.askedAt <= message.at && other.deadline >= message.at &&
+      namesTask(message.text, other.taskId)
     );
   }
   private stampAsked(entry: Entry, message: ChatMessage) {

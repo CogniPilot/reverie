@@ -78,6 +78,21 @@ async function fixture(owner?: string, database = false) {
   };
 }
 
+it('keeps old requests available without replaying them in automatic hooks', async () => {
+  const f = await fixture();
+  try {
+    const owner = { kind: 'user', name: 'Owner', mark: 'owner_typed' } as const;
+    const old = f.emit({ from: owner, text: 'old notice' });
+    f.advance(4 * 86400000);
+    const recent = f.emit({ from: owner, text: 'new notice' });
+    const res = await f.app.inject({ url: '/api/chatrooms/turn-summary?fresh=1', headers });
+    expect(res.json().data.messages.map((m: { messageId: string }) => m.messageId)).toEqual([recent.id]);
+    expect(f.service.turnSummary(A).messages.map((m) => m.messageId)).toContain(old.id);
+  } finally {
+    await f.app.close();
+  }
+});
+
 it('requires an exact authenticated caller and rejects every target/query parameter', async () => {
   const f = await fixture('alice');
   try {

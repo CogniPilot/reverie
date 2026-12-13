@@ -63,10 +63,11 @@ export function registerChatTurnSummary(app: FastifyInstance, ctx: SessionPort, 
       req.headers['x-reverie-service-token'] !== undefined
     )
       return reply.code(403).send({ success: false, error: 'Exact agent caller required' });
-    if (Object.keys(req.query as object).length)
-      return reply.code(400).send({ success: false, error: 'Summary takes no target or query parameters' });
+    const query = z.object({ fresh: z.literal('1').optional() }).strict().safeParse(req.query);
+    if (!query.success)
+      return reply.code(400).send({ success: false, error: 'Summary accepts only fresh=1' });
     reply.header('Cache-Control', 'no-store');
-    return { success: true, data: service.hookTurnSummary(self) };
+    return { success: true, data: service.hookTurnSummary(self, query.data.fresh === '1') };
   });
 
   app.get('/api/chatrooms/digest', async (req, reply) => {
@@ -145,7 +146,7 @@ export function registerChatTurnSummary(app: FastifyInstance, ctx: SessionPort, 
         .send({ success: false, error: 'since must be a cursor from an earlier page or epoch ms; limit 1-200' });
     reply.header('Cache-Control', 'no-store');
     try {
-      const feed = service.mentionFeed(self, { roomId, cursor, limit, holds: parsed.data.holds === '1' });
+      const feed = service.mentionFeed(self, { roomId, cursor, limit, holds: parsed.data.holds === '1', recent: since === undefined });
       return {
         success: true,
         data: { ...feed, next: feed.next ? encodeMentionCursor(feed.next) : (since ?? encodeMentionCursor(cursor)) },

@@ -350,15 +350,17 @@ export function registerChatroomRoutes(
     return session.id;
   };
 
-  app.get('/api/chatrooms', async (req) => {
+  app.get('/api/chatrooms', async (req, reply) => {
     // The stall watcher needs only aggregate pending counts. Never return room names,
     // room identities, content, attachments or owner/role capabilities through this grant.
     if (host.pendingStatus?.(req) && !verifiedOwner(req)) {
       const sessions = new Set(service.rooms().flatMap(room => room.members.map(member => member.sessionId)));
       return { success: true, data: { serviceView: 'pending-deliveries', rooms: [{ members: [...sessions].map(sessionId => ({ sessionId, pendingDeliveries: service.deliveryStatus(sessionId).pending })) }] } };
     }
-    const { member } = req.query as { member?: string };
+    const { member, replyTo } = req.query as { member?: string; replyTo?: string };
     const self = caller(req);
+    if (replyTo !== undefined && (!self || member !== 'self' || !z.string().uuid().safeParse(replyTo).success))
+      return reply.code(400).send({ success: false, error: 'Use a message id with member=self' });
     const memberId = member === 'self' ? self : member;
     const user = getAuthUser(req);
     const rooms = service
@@ -366,7 +368,18 @@ export function registerChatroomRoutes(
       .filter((r) => canAccessOwned(user, r.owner))
       // An agent lists the rooms it is in (`agent chat rooms --all` also lists the public ones it could join).
       .filter((r) => !self || r.members.some((m) => m.sessionId === self))
-      .filter((r) => !memberId || r.members.some((m) => m.sessionId === memberId));
+      .filter((r) => !memberId || r.members.some((m) => m.sessionId === memberId))
+      .filter((r) => {
+        if (!replyTo) return true;
+        if (r.archivedAt) return false;
+        try {
+          service.agentVisibleMessage(self!, r.id, replyTo);
+          return true;
+        } catch (error) {
+          if (error instanceof ChatroomError && (error.code === 'NOT_FOUND' || error.code === 'CONFLICT')) return false;
+          throw error;
+        }
+      });
     return {
       success: true,
       data: {

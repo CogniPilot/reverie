@@ -140,6 +140,7 @@ export async function boardIssueMove(deps: AgentDeps, options: { id: string; sta
 
 export interface IssueSetOptions extends CardDetails {
   id: string;
+  scale?: IssueAddOptions['scale'];
   status?: string;
   reason?: string;
   title?: string;
@@ -154,6 +155,7 @@ export interface IssueSetOptions extends CardDetails {
  */
 export async function boardIssueSet(deps: AgentDeps, options: IssueSetOptions): Promise<number> {
   const body: Record<string, unknown> = cardDetails(options);
+  if (options.scale !== undefined) body.scale = options.scale;
   if (options.status !== undefined) {
     if (!(ISSUE_STATUSES as readonly string[]).includes(options.status)) return fail(deps, `status is one of ${ISSUE_STATUSES.join('|')}`);
     body.status = options.status;
@@ -179,7 +181,7 @@ export async function boardIssueSet(deps: AgentDeps, options: IssueSetOptions): 
       return fail(deps, (err as Error).message);
     }
   }
-  if (!Object.keys(body).length) return fail(deps, 'Give at least one of --status, --reason, --title, --owner, --start or --end');
+  if (!Object.keys(body).length) return fail(deps, 'Give at least one card field to change, such as --title, --status or --scale');
   const result = await call(deps, { method: 'PATCH', path: `/api/board/issues/${encodeURIComponent(options.id)}`, body });
   return done(deps, result, (i) => `${i.id} set: ${Object.keys(body).join(', ')} (now ${i.status})`);
 }
@@ -599,6 +601,7 @@ Examples:
     );
   issue
     .command('set <id>')
+    .option('--scale <scale>', 'hour|day')
     .description('Change status, reason, title, owner and dates of one issue in a single update; omitted fields are kept')
     .option('--status <status>', ISSUE_STATUSES.join('|'))
     .option('--reason <text>', 'Reason (required with blocked and wontdo); an empty string clears it')

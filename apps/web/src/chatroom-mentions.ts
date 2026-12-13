@@ -32,7 +32,7 @@ export interface MentionRoomScan {
   name: string;
   /** Messages after the cursor, oldest first. */
   messages: ChatMessage[];
-  /** True when `messages` stops at the scan cap, so later messages in this room are still unread by the feed. */
+  /** At the scan cap, older messages are omitted for recent reads and newer ones for forward reads. */
   capped: boolean;
 }
 
@@ -42,6 +42,7 @@ export interface MentionFeed {
   next?: MentionCursor;
   /** False when more matching messages may follow `next` (the limit or a room's scan cap was reached). */
   complete: boolean;
+  olderOmitted?: boolean;
 }
 
 export const MENTION_EXCERPT = 240;
@@ -76,7 +77,7 @@ export function mentionReasons(
 export function buildMentionFeed(
   rooms: MentionRoomScan[],
   me: { sessionId: string; name: string },
-  options: { cursor: MentionCursor; limit: number; holds: boolean }
+  options: { cursor: MentionCursor; limit: number; holds: boolean; recent?: boolean }
 ): MentionFeed {
   let horizon: MentionCursor | undefined;
   let latest: MentionCursor | undefined;
@@ -85,7 +86,7 @@ export function buildMentionFeed(
     if (last && (!latest || order(last, latest) > 0)) latest = { at: last.at, id: last.id };
   }
   for (const room of rooms) {
-    if (!room.capped || !room.messages.length) continue;
+    if (options.recent || !room.capped || !room.messages.length) continue;
     const last = room.messages[room.messages.length - 1];
     if (!horizon || order(last, horizon) < 0) horizon = { at: last.at, id: last.id };
   }
@@ -108,8 +109,11 @@ export function buildMentionFeed(
       });
     }
   matched.sort(order);
-  const items = matched.slice(0, options.limit).map(({ id: _id, ...item }) => item);
+  const page = options.recent ? matched.slice(-options.limit) : matched.slice(0, options.limit);
+  const items = page.map(({ id: _id, ...item }) => item);
   const truncated = matched.length > options.limit;
+  if (options.recent)
+    return { items, ...(latest ? { next: latest } : {}), complete: true, olderOmitted: truncated || rooms.some(r => r.capped) };
   const lastItem = items[items.length - 1];
   // Continue after the last item returned when the limit cut the list; otherwise after everything scanned.
   const next = truncated ? { at: lastItem.at, id: lastItem.messageId } : (horizon ?? latest);

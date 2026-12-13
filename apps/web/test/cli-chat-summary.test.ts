@@ -67,7 +67,7 @@ describe('read-only summary client', () => {
   it('fetches own bounded summary and prints model context without API envelope', async () => {
     const c = client({ text: 'pending excerpt', total: 1 });
     expect(await agentChatSummary(c.deps, 'UserPromptSubmit')).toBe(0);
-    expect(c.calls).toEqual([{ method: 'GET', path: '/api/chatrooms/turn-summary', timeoutMs: 2000 }]);
+    expect(c.calls).toEqual([{ method: 'GET', path: '/api/chatrooms/turn-summary', timeoutMs: 2000, query: { fresh: 1 } }]);
     expect(JSON.parse(c.out[0])).toEqual({
       hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: 'pending excerpt' },
     });

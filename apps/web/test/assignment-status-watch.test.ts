@@ -142,6 +142,17 @@ describe('typed assignment check-ins, real durable Board/ledger', () => {
     } as ChatMessage);
     at += 2;
   };
+  it('matches a timely top-level assignee status only when it names the card', async () => {
+    await watch.tick();
+    reply('On track', { replyTo: undefined });
+    reply('On track: another-task', { replyTo: undefined });
+    reply('On track: task', { replyTo: 'unrelated' });
+    await watch.tick();
+    expect(watch.status().entries[0]!.response).toBeUndefined();
+    reply('On track: task is in review', { replyTo: undefined });
+    await watch.tick();
+    expect(watch.status().entries[0]!.response).toMatchObject({ status: 'on-track', applied: true });
+  });
   it('returns detached issue reads and immediately observes committed changes', async () => {
     const issue = board.issue('task')!;
     issue.owner = 'caller mutation';
