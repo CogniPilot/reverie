@@ -305,7 +305,7 @@ async function fixture(
     },
     sessions: () => [],
     coordinatorIds: () => [],
-    historyFile: join(directory, 'history.json'),
+    historyRoot: directory,
     home: directory,
   });
   vi.spyOn(plans, 'account').mockImplementation(async (id) => accounts.get(id));
@@ -899,7 +899,7 @@ async function publishedTargetFixture(
       },
       sessions: () => [],
       coordinatorIds: () => [],
-      historyFile: join(directory, 'history.json'),
+      historyRoot: directory,
       home: directory,
     }),
     provider = new DockerEmployeeSessionProvider(sourceStore, ctx, 'http://reverie:3000'),

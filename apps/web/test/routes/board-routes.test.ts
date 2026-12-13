@@ -801,7 +801,16 @@ describe('board logic', () => {
       company: () => ({ employees: [], settings: { timeZone: 'America/New_York', ownerName: 'Owner' } }),
       rooms: () => [],
       audit: async () => {},
-      plans: async () => rows as never,
+      plans: async () => ({
+        accounts: rows as never,
+        history: {
+          'p-1': [
+            { at: NOW - 2 * 86400_000, weekly: 12 },
+            { at: NOW - 3600_000, weekly: 80, misattributed: true },
+            { at: NOW, weekly: 40 },
+          ],
+        },
+      }),
       now: () => NOW,
     }), verifiedOwner: trustedFixtureOwner });
     await own.ready();
@@ -812,6 +821,8 @@ describe('board logic', () => {
       expect(burn[1]).toMatchObject({ id: 'acct-openai-spare', profileId: null, who: '', banked: { count: 2, expiresAt: NOW + 5 } });
       expect(burn[0].fiveHour).toEqual({ used: 25, reset: NOW + 7200000, asOf: NOW - 60000, stale: false });
       expect(burn[1].fiveHour).toEqual({ used: null, reset: null, asOf: null, stale: false });
+      expect(burn[0].points).toMatchObject([{ t: NOW, used: 40 }]);
+      expect(burn[1].points).toEqual([]);
       expect(burn[0].banked).toBeNull();
       expect(JSON.stringify(burn)).not.toContain('Old note name');
     } finally {

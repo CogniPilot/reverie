@@ -21,6 +21,7 @@ it('does not reuse another PlanService instance accuracy history for the same ac
   const make = (name: string, populated: boolean) => {
     const home = join(ROOT, name);
     const account = join(home, '.claude-accounts', 'cache-review');
+    mkdirSync(home, { mode: 0o700 });
     mkdirSync(account, { recursive: true });
     writeFileSync(join(account, '.credentials.json'), '{}');
     const usage = [];
@@ -31,7 +32,7 @@ it('does not reuse another PlanService instance accuracy history for the same ac
       for (let at = NOW - 24 * H; at <= NOW; at += M)
         costs.push({ at, cost: 2 * (at - NOW + 24 * H) / H });
     }
-    const historyFile = join(home, 'usage.json');
+    const historyFile = join(home, 'plan-usage-history.json');
     const costFile = join(home, 'costs.json');
     writeFileSync(historyFile, JSON.stringify({ 'acct-anthropic-cache-review': usage }));
     writeFileSync(costFile, JSON.stringify({ worker: costs }));
@@ -41,7 +42,7 @@ it('does not reuse another PlanService instance accuracy history for the same ac
         usage: { sevenDay: { usedPercentage: populated ? 28 : 0, resetAt: RESET } } }) },
       sessions: () => [{ id: 'worker', name: 'Worker', mode: 'claude', status: 'idle',
         getEnvOverridesForPersist: () => ({ CLAUDE_CONFIG_DIR: account }) }],
-      coordinatorIds: () => [], historyFile, costs: new PlanCostTracker(costFile), home, now: () => NOW,
+      coordinatorIds: () => [], historyRoot: home, costs: new PlanCostTracker(costFile), home, now: () => NOW,
     });
     services.push(service);
     return service;

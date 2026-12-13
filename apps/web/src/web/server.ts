@@ -2326,8 +2326,7 @@ export class WebServer extends EventEmitter {
       company: (owner) => this.companyService.view(owner),
       rooms: () => this.chatroomService.rooms(),
       audit: (entry) => this.chatroomService.auditEntry(entry),
-      plans: async () => (this.planService ? (await this.planService.plans()).accounts : []),
-      usageHistory: async () => (this.planService ? this.planService.usageHistory() : {}),
+      plans: async () => (this.planService ? this.planService.rows() : { accounts: [], history: {} }),
     });
     // New decisions and polls waiting on the owner reach their devices as one batched push per 10 minutes (decision-alert.ts).
     const decisionAlerts = new DecisionAlerts({
@@ -2678,7 +2677,7 @@ export class WebServer extends EventEmitter {
         this.chatroomService
           .rooms()
           .flatMap((r) => r.members.filter((m) => m.role === 'coordinator').map((m) => m.sessionId)),
-      historyFile: dataPath('plan-usage-history.json'),
+      historyRoot: dataPath(),
       costs: this.planCosts,
     });
     // One-click sign-in: the provider's login CLI in a hidden pane on its own tmux socket.

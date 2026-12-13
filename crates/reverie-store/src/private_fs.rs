@@ -114,8 +114,16 @@ pub(crate) fn close(file: File, role: CloseRole, path: &Path) -> Result<()> {
     result.map_err(StoreError::unconfirmed_close)
 }
 pub(crate) fn private_stamp(file: &File) -> Result<Stamp> {
-    let value = Stamp::from_metadata(&file.metadata().map_err(StoreError::io)?);
+    let value = owned_stamp(file)?;
     need(value.private_file(), StoreFault::PrivateFile)?;
+    Ok(value)
+}
+
+/// For legacy files already protected by a private directory. Replacement
+/// files still use the stricter private stamp and are published with 0600.
+pub(crate) fn owned_stamp(file: &File) -> Result<Stamp> {
+    let value = Stamp::from_metadata(&file.metadata().map_err(StoreError::io)?);
+    need(value.owned_regular(), StoreFault::PrivateFile)?;
     Ok(value)
 }
 fn chmod_private(file: &File, path: &Path) -> Result<()> {

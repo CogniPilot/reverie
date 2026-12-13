@@ -21,7 +21,7 @@ describe('plan usage marks', () => {
       reader: { read: async () => ({ id: '', label: '', provider: 'anthropic', status: 'ready', updatedAt: 0, usage: null }) as never },
       sessions: () => [],
       coordinatorIds: () => [],
-      historyFile: history,
+      historyRoot: dir,
       home: dir,
     });
   const samples = (id: string) => (JSON.parse(readFileSync(history, 'utf8')) as Record<string, { at: number; misattributed?: boolean }[]>)[id];

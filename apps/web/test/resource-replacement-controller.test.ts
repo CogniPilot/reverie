@@ -132,7 +132,7 @@ beforeEach(async () => {
     sessionId: source.id, researchEnabled: false}); eid = employee.id;
   await company.setDesiredRunning(source.id, true); await company.saveRuntimeRecipe(source.id, expertRuntimeRecipe(source));
   const plans = new PlanService({reader: {read: async () => {throw new Error('PROVIDER_FORBIDDEN');}},
-    home: directory, historyFile: join(directory, 'usage.json'), sessions: () => sessions.values(), coordinatorIds: () => []});
+    home: directory, historyRoot: directory, sessions: () => sessions.values(), coordinatorIds: () => []});
   const account = {id: 'same', provider: 'openai', label: 'Same', configDir: join(directory, 'login'),
     realDir: join(directory, 'login'), isDefault: true, profile: {id: 'same', label: 'Same', provider: 'openai',
       configDir: join(directory, 'login')}} as PlanAccount;

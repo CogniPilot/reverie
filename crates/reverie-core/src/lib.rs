@@ -19,6 +19,7 @@ pub mod operations;
 pub mod ops;
 pub mod persona;
 pub mod plan_quota;
+pub mod plan_sampling;
 pub mod posix_path;
 pub mod posix_text;
 pub mod privacy_floor;

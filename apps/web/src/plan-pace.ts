@@ -221,16 +221,3 @@ export function suggestAccount<T extends { provider: string; pace: PlanPace; sig
   usable.sort((a, b) => (a.pace.pace ?? 0) - (b.pace.pace ?? 0) || (a.pace.fiveHour ?? 0) - (b.pace.fiveHour ?? 0));
   return usable[0] ?? null;
 }
-
-const sampleBucket = (at: number) => Math.floor(at / (5 * 60_000));
-
-/** Keep the latest reading in each fixed five-minute interval for eight days.
- * Measuring from the last poll instead would erase the graph under continuous polling. */
-export function addSample(samples: UsageSample[], sample: UsageSample): UsageSample[] {
-  const kept = samples.filter((s) => s.at > sample.at - 8 * 24 * 3600 * 1000);
-  const last = kept[kept.length - 1];
-  if (last && sample.at < last.at) return kept;
-  if (last && sampleBucket(sample.at) === sampleBucket(last.at)) kept[kept.length - 1] = sample;
-  else kept.push(sample);
-  return kept;
-}

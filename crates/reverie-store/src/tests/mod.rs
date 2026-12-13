@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 mod chat_cursors;
 mod failures;
 mod locked_read;
+mod plan_usage_history;
 mod storage;
 mod subscription_profiles;
 mod threaded;

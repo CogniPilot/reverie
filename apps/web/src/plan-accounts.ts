@@ -19,7 +19,7 @@ import type{SessionState}from'./types.js';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, join } from 'node:path';
 import { promisify } from 'node:util';
 import {
   subscriptionBinding,
@@ -34,7 +34,8 @@ import {
 import type { SubscriptionUsage } from './subscription-usage.js';
 import { getLatestAccountPlanUsage } from './web/plan-usage-latest.js';
 import type { BankedResets } from './usage-telemetry.js';
-import { addSample, planPace, suggestAccount, toMs, type PlanPace, type UsageSample } from './plan-pace.js';
+import { planPace, suggestAccount, toMs, type PlanPace } from './plan-pace.js';
+import { PlanUsageHistory, type UsageHistory, type UsageObservation } from './plan-usage-history.js';
 import {
   cachedBurnCheck,
   moveImpact,
@@ -65,9 +66,6 @@ export interface PlanSession {
   status: string;
 }
 
-/** Status-line numbers older than this are shown as stale, with their as-of time. */
-export const USAGE_STALE_MS = 30 * 60 * 1000;
-
 export interface PlanRow {
   id: string;
   label: string;
@@ -88,7 +86,7 @@ export interface PlanRow {
   usageSource: 'statusline' | 'history' | 'provider' | null;
   /** When the numbers were reported (epoch ms); null when there are none. */
   usageAsOf: number | null;
-  /** True when the numbers are older than `USAGE_STALE_MS`. */
+  /** True when a status-line or stored reading exceeds the history service's freshness threshold. */
   usageStale: boolean;
   pace: PlanPace;
   /** Codex banked resets; null when not read (shown as "unknown"), and always null for Claude. */
@@ -245,7 +243,7 @@ export interface PlanServiceDeps {
   sessions(): Iterable<PlanSessionLike>;
   /** Session ids that coordinate a chatroom: their accounts are marked as the orchestrator's. */
   coordinatorIds(): string[];
-  historyFile: string;
+  historyRoot: string;
   /** Per-session status-line cost samples (Claude Code only); without it no per-agent burn is computed. */
   costs?: PlanCostTracker;
   home?: string;
@@ -256,92 +254,43 @@ export interface PlanServiceDeps {
 /** When this server process started: a restart shows as a later time, and samples older than it survive only if saved. */
 const SERVER_STARTED_AT = Date.now() - Math.round(process.uptime() * 1000);
 
+function planReading(account: PlanAccount, provider: SubscriptionUsage) {
+  if (provider.usage) return { reading: provider, source: 'provider' as const, asOf: provider.updatedAt };
+  if (account.provider === 'anthropic' && (provider.authState === 'signed-in' || provider.status === 'ready')) {
+    const reported = getLatestAccountPlanUsage(account.id);
+    if (reported?.usage) {
+      return { reading: { ...provider, usage: reported.usage }, source: 'statusline' as const, asOf: reported.updatedAt };
+    }
+  }
+  return { reading: provider, source: null, asOf: null };
+}
+
 export class PlanService {
-  private history: Record<string, UsageSample[]> | null = null;
-  private saving: Promise<void> = Promise.resolve();
-  /** The last history write failure, cleared by the next write that succeeds. */
-  private historySaveError: string | null = null;
-  /** When a history write last succeeded in this process. */
-  private lastHistorySaveAt: number | null = null;
+  private readonly usage: PlanUsageHistory;
   /** Each plan's last `burnCheck` from this service's own history, by account id (see `cachedBurnCheck`). */
   private readonly burnChecks = new Map<string, { at: number; weekReset: number | null; check: BurnCheck | null }>();
 
-  constructor(private readonly deps: PlanServiceDeps) {}
+  constructor(private readonly deps: PlanServiceDeps) {
+    this.usage = new PlanUsageHistory(deps.historyRoot);
+  }
 
   private now(): number {
     return (this.deps.now ?? Date.now)();
   }
 
-  private async loadHistory(): Promise<Record<string, UsageSample[]>> {
-    if (this.history) return this.history;
-    try {
-      this.history = JSON.parse(await fs.readFile(this.deps.historyFile, 'utf8')) as Record<string, UsageSample[]>;
-    } catch {
-      this.history = {};
-    }
-    if (await this.applyMarks(this.history)) this.saveHistory();
-    return this.history;
-  }
-
-  /**
-   * `plan-usage-marks.json` beside the history: a list of `{ account, at }` naming readings that were filed under the wrong
-   * account. Read once, as the history loads; each exact match gets `misattributed: true` in memory and is saved through the
-   * normal path. The file is never written here, a missing or unreadable one is ignored, and a second load changes nothing.
-   * Returns whether any sample changed.
-   */
-  private async applyMarks(history: Record<string, UsageSample[]>): Promise<boolean> {
-    let marks: unknown;
-    try {
-      marks = JSON.parse(await fs.readFile(join(dirname(this.deps.historyFile), 'plan-usage-marks.json'), 'utf8'));
-    } catch {
-      return false;
-    }
-    if (!Array.isArray(marks)) return false;
-    let changed = false;
-    for (const mark of marks as { account?: unknown; at?: unknown }[]) {
-      if (!mark || typeof mark.account !== 'string' || typeof mark.at !== 'number' || !Array.isArray(history[mark.account])) continue;
-      for (const sample of history[mark.account]) {
-        if (sample && sample.at === mark.at && !sample.misattributed) {
-          sample.misattributed = true;
-          changed = true;
-        }
-      }
-    }
-    return changed;
-  }
-
-  private saveHistory(): void {
-    const snapshot = JSON.stringify(this.history ?? {});
-    this.saving = this.saving
-      .then(async () => {
-        const tmp = `${this.deps.historyFile}.${process.pid}.tmp`;
-        await fs.writeFile(tmp, snapshot, { mode: 0o600 });
-        await fs.rename(tmp, this.deps.historyFile);
-        this.historySaveError = null;
-        this.lastHistorySaveAt = Date.now();
-      })
-      .catch((error: unknown) => {
-        const code = (error as NodeJS.ErrnoException)?.code ?? (error instanceof Error ? error.message : String(error));
-        const message = `Usage history could not be saved (${code}); new samples live only until the server restarts.`;
-        // Log a failure once, not on every five-minute refresh.
-        if (message !== this.historySaveError) console.warn(`[plans] ${message} File: ${this.deps.historyFile}`);
-        this.historySaveError = message;
-      });
-  }
-
   /** When a history write last succeeded in this process, or null. */
   historySavedAt(): number | null {
-    return this.lastHistorySaveAt;
+    return this.usage.savedAt;
   }
 
   /** Why the last history write failed, or null when it succeeded (or none has run). */
   historyError(): string | null {
-    return this.historySaveError;
+    return this.usage.error;
   }
 
   /** Resolves once every history write started so far has finished (for shutdown and for tests that remove the file's directory). */
   settled(): Promise<void> {
-    return this.saving;
+    return this.usage.settled();
   }
 
   private async assignedCatalogue() {
@@ -373,9 +322,8 @@ export class PlanService {
   }
 
   /** Every account with its pace and sessions; records one usage sample per account. */
-  async rows(): Promise<{ accounts: PlanRow[]; catalogue: PlanAccount[] }> {
+  async rows(): Promise<{ accounts: PlanRow[]; catalogue: PlanAccount[]; history: UsageHistory }> {
     const { catalogue, assigned: sessionsByAccount } = await this.assignedCatalogue();
-    const history = await this.loadHistory();
     const now = this.now();
     const readings = await Promise.all(
       catalogue.map((a) =>
@@ -391,60 +339,39 @@ export class PlanService {
         )
       )
     );
-    const coordinators = new Set(this.deps.coordinatorIds());
-    const costs = this.deps.costs ? await this.deps.costs.snapshot() : null;
-    let changed = false;
-    const accounts = catalogue.map((a, i): PlanRow => {
-      let reading = readings[i];
-      let usageSource: PlanRow['usageSource'] = reading.usage ? 'provider' : null;
-      let usageAsOf: number | null = reading.usage ? reading.updatedAt : null;
-      let seeded = false;
-      if (a.provider === 'anthropic' && !reading.usage && (reading.authState === 'signed-in' || reading.status === 'ready')) {
-        // Claude Code reports its own limits through its status line; use the newest report from any
-        // session on this account when polling is unavailable. After a restart, fall back to the last saved sample.
-        const reported = getLatestAccountPlanUsage(a.id);
-        if (reported?.usage) {
-          reading = { ...reading, usage: reported.usage };
-          usageSource = 'statusline';
-          usageAsOf = reported.updatedAt;
-        } else {
-          const last = (history[a.id] ?? []).at(-1);
-          if (last) {
-            // The saved sample keeps its reset, so a restart does not blank the period; a reset already past means a new
-            // period whose end is not known yet.
-            const savedReset = last.resetAt !== undefined && last.resetAt > now ? last.resetAt : Number.NaN;
-            reading = { ...reading, usage: { sevenDay: { usedPercentage: last.weekly, resetAt: savedReset } } };
-            usageSource = 'history';
-            usageAsOf = last.at;
-            seeded = true;
-          }
-        }
-      }
+    const observed = catalogue.map((account, i) => planReading(account, readings[i]));
+    const observations = observed.flatMap(({ reading, source, asOf }, index): UsageObservation[] => {
       const weekly = reading.usage?.sevenDay?.usedPercentage;
-      const sampleReset = toMs(reading.usage?.sevenDay?.resetAt);
-      const withReset = (weeklyValue: number): UsageSample => ({
-        at: now,
-        weekly: weeklyValue,
-        ...(sampleReset !== null ? { resetAt: sampleReset } : {}),
-      });
-      if (
-        !seeded &&
-        usageSource !== 'provider' &&
-        Number.isFinite(weekly) &&
-        now - (usageAsOf ?? 0) <= USAGE_STALE_MS
-      ) {
-        history[a.id] = addSample(history[a.id] ?? [], withReset(weekly as number));
-        changed = true;
-      } else if (usageSource === 'provider' && Number.isFinite(weekly)) {
-        history[a.id] = addSample(history[a.id] ?? [], withReset(weekly as number));
-        changed = true;
+      if (source === null || typeof weekly !== 'number' || !Number.isFinite(weekly)) return [];
+      const sample = { account: catalogue[index].id, weekly, resetAt: toMs(reading.usage?.sevenDay?.resetAt) ?? undefined };
+      return [source === 'provider' ? { ...sample, source } : { ...sample, source, asOf }];
+    });
+    const [{ history, staleBefore, error, savedAt }, costs] = await Promise.all([
+      this.usage.refresh(now, observations),
+      this.deps.costs?.snapshot() ?? null,
+    ]);
+    const coordinators = new Set(this.deps.coordinatorIds());
+    const accounts = catalogue.map((a, i): PlanRow => {
+      const { reading: current, source, asOf } = observed[i];
+      const samples = history[a.id] ?? [];
+      let reading = current;
+      let usageSource: PlanRow['usageSource'] = source;
+      let usageAsOf = asOf;
+      if (a.provider === 'anthropic' && source === null && (current.authState === 'signed-in' || current.status === 'ready')) {
+        const last = samples.slice().reverse().find((sample) => !sample.misattributed);
+        if (last) {
+          const resetAt = last.resetAt !== undefined && last.resetAt > now ? last.resetAt : Number.NaN;
+          reading = { ...current, usage: { sevenDay: { usedPercentage: last.weekly, resetAt } } };
+          usageSource = 'history';
+          usageAsOf = last.at;
+        }
       }
       const sessions = sessionsByAccount.get(a.id) ?? [];
       const burnInput = costs && a.provider === 'anthropic'
         ? {
             provider: a.provider,
             label: a.label,
-            usage: history[a.id] ?? [],
+            usage: samples,
             sessions: sessions.map((s) => ({ id: s.id, name: s.name, costs: costs[s.id] ?? [] })),
             weekReset: toMs(reading.usage?.sevenDay?.resetAt),
             now,
@@ -467,17 +394,17 @@ export class PlanService {
         status: reading.status,
         authState: reading.authState,
         usageError: reading.usageError,
-        historyError: this.historySaveError,
-        historyStatus: { serverStartedAt: SERVER_STARTED_AT, savedAt: this.lastHistorySaveAt },
+        historyError: error,
+        historyStatus: { serverStartedAt: SERVER_STARTED_AT, savedAt },
         updatedAt: reading.updatedAt,
         usageSource,
         usageAsOf,
-        usageStale: usageAsOf !== null && usageSource !== 'provider' && now - usageAsOf > USAGE_STALE_MS,
+        usageStale: usageAsOf !== null && usageSource !== 'provider' && (staleBefore === null || usageAsOf < staleBefore),
         pace: planPace({
           signedIn: reading.authState ? reading.authState === 'signed-in' : reading.status === 'ready',
           fiveHour: reading.usage?.fiveHour ?? null,
           sevenDay: reading.usage?.sevenDay ?? null,
-          samples: history[a.id] ?? [],
+          samples,
           bankedResets: reading.usage?.bankedResets,
           now,
         }),
@@ -487,13 +414,12 @@ export class PlanService {
         agentBurn,
       };
     });
-    if (changed) this.saveHistory();
-    return { accounts, catalogue };
+    return { accounts, catalogue, history };
   }
 
-  /** A copy of the per-account weekly usage samples (the board draws its burn lines from them). */
-  async usageHistory(): Promise<Record<string, UsageSample[]>> {
-    return structuredClone(await this.loadHistory());
+  /** A copy of the per-account weekly usage samples. */
+  async usageHistory(): Promise<UsageHistory> {
+    return structuredClone((await this.usage.refresh(this.now(), [])).history);
   }
 
   async plans(): Promise<{ generatedAt: number; accounts: PlanRow[]; gpu: GpuStatus }> {

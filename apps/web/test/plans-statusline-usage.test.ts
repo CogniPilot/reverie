@@ -3,11 +3,11 @@
  * (newest report on the account), marked stale after 30 minutes; after a restart the last saved
  * weekly sample seeds the card, labelled with its as-of time. Nothing is fetched.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { PlanService, USAGE_STALE_MS } from '../src/plan-accounts.js';
+import { PlanService } from '../src/plan-accounts.js';
 import { WEEK_MS } from '../src/plan-pace.js';
 import { getDataDir } from '../src/config/instance.js';
 import {
@@ -44,7 +44,7 @@ describe('Plans Claude usage from the status line', () => {
       },
       sessions: () => [],
       coordinatorIds: () => [],
-      historyFile: history,
+      historyRoot: home,
       home,
       now: () => clock,
       gpu: async () => ({
@@ -115,10 +115,10 @@ describe('Plans Claude usage from the status line', () => {
   });
 
   it('marks the numbers stale after 30 minutes but keeps them with their as-of time', async () => {
-    report(NOW - USAGE_STALE_MS - 1000);
+    report(NOW - 30 * 60_000 - 1000);
     const row = await secondary();
     expect(row.usageStale).toBe(true);
-    expect(row.usageAsOf).toBe(NOW - USAGE_STALE_MS - 1000);
+    expect(row.usageAsOf).toBe(NOW - 30 * 60_000 - 1000);
     expect(row.pace.weekly).toBe(42);
   });
 
@@ -131,8 +131,6 @@ describe('Plans Claude usage from the status line', () => {
   it('saves each reading with its own reset, and a restart keeps the period instead of blanking it', async () => {
     report(NOW - 60_000);
     await secondary();
-    // The history is written in the background.
-    await vi.waitFor(() => expect(existsSync(history)).toBe(true));
     const saved = JSON.parse(readFileSync(history, 'utf8'))['acct-anthropic-secondary'];
     expect(saved.at(-1).resetAt).toBe(RESET);
     resetLatestAccountPlanUsage();
@@ -158,6 +156,17 @@ describe('Plans Claude usage from the status line', () => {
     expect(row.usageStale).toBe(true);
     expect(row.pace.weekly).toBe(37);
     expect(row.pace.fiveHour).toBeNull();
+  });
+
+  it('skips a misattributed saved reading when seeding the weekly figure', async () => {
+    const saved = [
+      { at: NOW - 60_000, weekly: 37, resetAt: RESET },
+      { at: NOW, weekly: 99, resetAt: RESET, misattributed: true },
+    ];
+    writeFileSync(history, JSON.stringify({ 'acct-anthropic-secondary': saved }));
+    const row = await secondary();
+    expect(row.usageAsOf).toBe(NOW - 60_000);
+    expect(row.pace.weekly).toBe(37);
   });
 
   it('a seeded sample is not written back as a fresh one', async () => {

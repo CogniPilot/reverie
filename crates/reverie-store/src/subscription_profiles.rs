@@ -1,25 +1,17 @@
 //! Single writer for the console's named subscription profile catalogue.
-use crate::error::{Result, StoreError, StoreFault, need};
+use crate::StoreError;
 use crate::private_document::{Document, Edit};
-use crate::private_fs::Stamp;
+use crate::private_fs::owned_stamp;
 use reverie_contracts::subscription_profiles_v1::{self as v1, Profile};
-use std::{fs::File, path::Path, time::Duration};
+use std::{path::Path, time::Duration};
 
 const DOCUMENT: Document = Document {
     name: v1::FILE_NAME,
     lock: "subscription-profiles.lock",
     temporary: ".subscription-profiles-",
     bound: v1::MAX_FILE_BYTES,
-    stamp: stamp_existing,
+    stamp: owned_stamp,
 };
-
-fn stamp_existing(file: &File) -> Result<Stamp> {
-    // Existing regular files can predate the 0600 writer. The enclosing
-    // directory is private and the replacement is always published with 0600.
-    let stamp = Stamp::from_metadata(&file.metadata().map_err(StoreError::io)?);
-    need(stamp.owned_regular(), StoreFault::PrivateFile)?;
-    Ok(stamp)
-}
 
 pub enum Update<T> {
     Keep(T),

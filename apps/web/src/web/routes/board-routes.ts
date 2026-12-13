@@ -70,8 +70,7 @@ export interface BoardDeps {
   rooms: () => readonly ChatRoom[];
   audit: (entry: Record<string, unknown>) => Promise<void>;
   /** Plan rows and usage history (admin-only data, like GET /api/plans). */
-  plans?: () => Promise<PlanRow[]>;
-  usageHistory?: () => Promise<Record<string, UsageSample[]>>;
+  plans?: () => Promise<{ accounts: PlanRow[]; history: Record<string, UsageSample[]> }>;
   now?: () => number;
 }
 
@@ -534,13 +533,13 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
 
   const planBurn = async (state: BoardState): Promise<PlanBurn[] | null> => {
     if (!deps.plans) return null;
-    const [rows, history] = await Promise.all([deps.plans(), deps.usageHistory?.() ?? Promise.resolve({})]);
-    return rows.map((row) => {
+    const { accounts, history } = await deps.plans();
+    return accounts.map((row) => {
       // The plan name is the account label itself (renamed on the Board); only `who` still comes from the note.
       const who = state.plans[row.label]?.who ?? '';
       const weekStart = row.pace.weekStart;
       const reset = row.pace.weekReset;
-      const samples = ((history as Record<string, UsageSample[]>)[row.id] ?? []).filter((s) => !s.misattributed && (weekStart === null || s.at >= weekStart));
+      const samples = (history[row.id] ?? []).filter((s) => !s.misattributed && (weekStart === null || s.at >= weekStart));
       const rates = historyBurnRates(samples, weekStart, reset);
       const points = samples.map((s, i) => {
         const rate = rates[i];

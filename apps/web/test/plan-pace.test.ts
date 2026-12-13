@@ -3,7 +3,7 @@
  * account suggestion, with time as a parameter.
  */
 import { describe, expect, it } from 'vitest';
-import { addSample, burnRate, historyBurnRates, planPace, recommend, suggestAccount, WEEK_MS } from '../src/plan-pace.js';
+import { burnRate, historyBurnRates, planPace, recommend, suggestAccount, WEEK_MS } from '../src/plan-pace.js';
 
 const H = 3600 * 1000;
 const RESET = Date.UTC(2026, 9, 20, 0, 0, 0);
@@ -223,33 +223,6 @@ describe('suggestAccount', () => {
     expect(suggestAccount(rows, 'anthropic')?.id).toBe('fresh');
     expect(suggestAccount(rows, 'openai')?.id).toBe('codex');
     expect(suggestAccount([row('only', 'anthropic', 0, 'stop')], 'anthropic')).toBeNull();
-  });
-});
-
-describe('addSample', () => {
-  it('keeps a graph when the office polls more often than every five minutes', () => {
-    const minute = 60_000;
-    const samples = Array.from({ length: 21 }, (_, i) => ({ at: i * minute, weekly: 30 + i / 10 }));
-    const history = samples.reduce<ReturnType<typeof addSample>>(addSample, []);
-    expect(history).toEqual([4, 9, 14, 19, 20].map((i) => samples[i]));
-  });
-
-  it('preserves the last reading on either side of a five-minute boundary', () => {
-    const boundary = Date.parse('2026-12-13T14:30:00Z');
-    const before = { at: boundary - 1, weekly: 10 };
-    const after = { at: boundary, weekly: 11 };
-    expect(addSample([before], after)).toEqual([before, after]);
-    expect(addSample([after], before)).toEqual([after]); // A slower poll returns after the next one.
-  });
-
-  it('keeps one sample per 5 minutes and 8 days of history', () => {
-    let s = addSample([], { at: 0, weekly: 1 });
-    s = addSample(s, { at: 60_000, weekly: 2 });
-    expect(s).toEqual([{ at: 60_000, weekly: 2 }]);
-    s = addSample(s, { at: 10 * 60_000, weekly: 3 });
-    expect(s).toHaveLength(2);
-    s = addSample(s, { at: 9 * 24 * H, weekly: 5 });
-    expect(s).toEqual([{ at: 9 * 24 * H, weekly: 5 }]);
   });
 });
 

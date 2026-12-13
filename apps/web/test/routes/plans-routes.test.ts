@@ -92,7 +92,7 @@ describe('plans routes', () => {
       reader: reader as never,
       sessions: () => sessions,
       coordinatorIds: () => ['s-orch'],
-      historyFile: join(home, 'plan-history.json'),
+      historyRoot: home,
       home,
       now: () => NOW,
       gpu: async () => ({
@@ -164,7 +164,7 @@ describe('plans routes', () => {
     expect(updated.accounts.find((account: { id: string }) => account.id === 'openai-default').sessionIds).toEqual([]);
     expect(updated.accounts.find((account: { id: string }) => account.id === registered.id).sessionIds).toEqual(['s-codex']);
     expect(usageReads).toBe(0);
-    expect(existsSync(join(home, 'plan-history.json'))).toBe(false);
+    expect(existsSync(join(home, 'plan-usage-history.json'))).toBe(false);
     expect(updated.employees).toEqual([]);
     expect(JSON.stringify(updated)).not.toMatch(/configDir|token|password|pace|usedPercentage/);
   });
