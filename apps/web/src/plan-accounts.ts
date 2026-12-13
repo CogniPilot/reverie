@@ -35,7 +35,7 @@ import type { SubscriptionUsage } from './subscription-usage.js';
 import { getLatestAccountPlanUsage } from './web/plan-usage-latest.js';
 import type { BankedResets } from './usage-telemetry.js';
 import type { PlanBurn } from './board-types.js';
-import { suggestAccount, toMs, type PlanPace, type UsageWindow } from './plan-pace.js';
+import { toMs, type PlanPace, type UsageWindow } from './plan-pace.js';
 import { PlanUsageHistory, type PlanForecastRequest, type PlanMoveQuery, type UsageHistory, type UsageObservation } from './plan-usage-history.js';
 import type { CostSample, PlanAgentBurn, PlanCostTracker } from './plan-agent-burn.js';
 
@@ -356,6 +356,7 @@ export class PlanService {
       const anthropic = provider === 'anthropic';
       return {
         account: id,
+        provider,
         label,
         signedIn: signedIn(reading),
         fiveHour: forecastWindow(reading.usage?.fiveHour),
@@ -367,7 +368,7 @@ export class PlanService {
         burn: anthropic && costs ? { sessions: costSessions(sessionsByAccount.get(id) ?? [], costs) } : undefined,
       };
     });
-    const { staleBefore, error, savedAt, projections, impact } = await this.usage.refresh(now, observations, forecasts, move);
+    const { staleBefore, error, savedAt, projections, impact, suggestions } = await this.usage.refresh(now, observations, forecasts, move);
     const coordinators = new Set(this.deps.coordinatorIds());
     const points: Record<string, PlanBurn['points']> = Object.fromEntries(
       Object.entries(projections).flatMap(([account, receipt]) => receipt.points ? [[account, receipt.points]] : [])
@@ -404,7 +405,7 @@ export class PlanService {
         agentBurn: projected.agentBurn ?? null,
       };
     });
-    return { accounts, catalogue, points, impact };
+    return { accounts, catalogue, points, impact, suggestions };
   }
 
   /** A copy of the per-account weekly usage samples. */
@@ -451,10 +452,12 @@ export class PlanService {
   }
   /** The account a new session should use, and how to launch on it; null when none fits. */
   async suggest(provider: SubscriptionProvider) {
-    const { accounts, catalogue } = await this.rows();
-    const pick = suggestAccount(accounts, provider);
-    if (!pick) return null;
-    const account = catalogue.find((a) => a.id === pick.id)!;
+    const { accounts, catalogue, suggestions } = await this.rows();
+    const id = suggestions[provider];
+    if (id === undefined) return null;
+    const pick = accounts.find((account) => account.id === id);
+    const account = catalogue.find((account) => account.id === id);
+    if (!pick || !account) throw Error('The native recommendation did not match the plan catalogue');
     return { account: pick, launch: launchFor(account) };
   }
 }

@@ -1,6 +1,7 @@
 //! Usage forecast input from the provider adapters and the existing Plans API
 //! projection. Reset and observation times are already in epoch milliseconds.
 use crate::plan_burn_v1;
+use crate::subscription_profiles_v1::Provider;
 use reverie_core::plan_burn::{MoveProjection, RateBasis};
 use reverie_core::plan_pace::{BurnBasis, Forecast, Point, Recommendation, UsageWindow};
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,7 @@ impl From<&Window> for UsageWindow {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
     pub account: String,
+    pub provider: Option<Provider>,
     #[serde(default)]
     pub label: String,
     pub signed_in: bool,

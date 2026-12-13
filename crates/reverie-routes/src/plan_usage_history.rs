@@ -2,12 +2,13 @@
 use reverie_contracts::{
     plan_burn_v1, plan_forecast_v1,
     plan_usage_history_v1::{MAX_FILE_BYTES, MAX_REQUEST_BYTES, Reply, Request, Sample},
-    subscription_profiles_v1::{Refusal, Response},
+    subscription_profiles_v1::{Provider, Refusal, Response},
 };
 use reverie_core::{
     plan_burn,
-    plan_pace::{self, ForecastInput, UsageWindow, WeeklyWindow},
+    plan_pace::{self, ForecastInput, SuggestionPriority, UsageWindow, WeeklyWindow},
 };
+use std::collections::BTreeMap;
 
 pub fn refresh(raw: &[u8]) -> Result<Response, Refusal> {
     if raw.len() > MAX_REQUEST_BYTES {
@@ -30,6 +31,7 @@ pub fn refresh(raw: &[u8]) -> Result<Response, Refusal> {
         })
         .collect();
     let move_impact = move_request.and_then(|request| move_impact(request, &projections, now));
+    let suggestions = suggestions(&projections);
     let forecasts = projections
         .into_iter()
         .map(|plan| (plan.id, plan.receipt))
@@ -38,6 +40,7 @@ pub fn refresh(raw: &[u8]) -> Result<Response, Refusal> {
         history_report,
         forecasts,
         move_impact,
+        suggestions,
     })
     .map_err(|_| Refusal::ResponseBound)?;
     if body.len() > 2 * MAX_FILE_BYTES + 1024 {
@@ -49,6 +52,8 @@ pub fn refresh(raw: &[u8]) -> Result<Response, Refusal> {
 struct ProjectedAccount {
     id: String,
     label: String,
+    provider: Option<Provider>,
+    suggestion: Option<SuggestionPriority>,
     conversion: plan_burn::Conversion,
     receipt: plan_forecast_v1::Receipt,
 }
@@ -92,6 +97,8 @@ fn forecast(request: plan_forecast_v1::Request, samples: &[Sample], now: f64) ->
     ProjectedAccount {
         id: request.account,
         label: request.label,
+        provider: request.provider,
+        suggestion: result.suggestion_priority(),
         conversion,
         receipt: plan_forecast_v1::Receipt {
             pace: result.into(),
@@ -101,6 +108,20 @@ fn forecast(request: plan_forecast_v1::Request, samples: &[Sample], now: f64) ->
             burn_cache,
         },
     }
+}
+
+fn suggestions(plans: &[ProjectedAccount]) -> BTreeMap<&'static str, String> {
+    [Provider::Anthropic, Provider::Openai]
+        .into_iter()
+        .filter_map(|provider| {
+            let picked = plans
+                .iter()
+                .filter(|plan| plan.provider == Some(provider))
+                .filter_map(|plan| Some((plan.suggestion?, &plan.id)))
+                .min_by(|(a, _), (b, _)| a.compare(*b))?;
+            Some((provider.as_str(), picked.1.clone()))
+        })
+        .collect()
 }
 
 struct Measurement {

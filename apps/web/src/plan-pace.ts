@@ -47,19 +47,3 @@ export function toMs(value: number | string | undefined | null): number | null {
   const ms = typeof value === 'number' ? (value < 1e12 ? value * 1000 : value) : Date.parse(value);
   return Number.isFinite(ms) ? ms : null;
 }
-
-/**
- * The account a new session should use: signed in, not told to stop, of the requested
- * provider, with the most headroom (lowest pace; then the emptiest 5-hour window).
- */
-export function suggestAccount<T extends { provider: string; pace: PlanPace; signedIn: boolean }>(
-  rows: T[],
-  provider: string
-): T | null {
-  const usable = rows.filter(
-    (r) =>
-      r.provider === provider && r.signedIn && r.pace.recommendation !== 'stop' && r.pace.recommendation !== 'login'
-  );
-  usable.sort((a, b) => (a.pace.pace ?? 0) - (b.pace.pace ?? 0) || (a.pace.fiveHour ?? 0) - (b.pace.fiveHour ?? 0));
-  return usable[0] ?? null;
-}

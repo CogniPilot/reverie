@@ -232,82 +232,14 @@ export interface FallbackTargetChoice {
   /** The target is a plan the office has no recent usage reading of, chosen because no plan with one qualifies. */
   readonly lastResort?: true;
   /** Why every other plan was not chosen, in words for the owner. */
-  readonly passed: readonly { readonly id: string; readonly label: string; readonly why: string }[];
+  readonly passed: readonly { readonly id: string; readonly label: string; readonly why: string; readonly code?: string }[];
 }
-
-/** The words of a plan passed over because a move of this employee there failed within `failedTargetMs`. */
-export const MOVE_FAILED_RECENTLY = 'a move there failed recently';
 
 /**
  * What `PlanFallback.requestPlanMove` answers while another move requested there has not closed. The office makes
  * one such move at a time, and each ends by itself, so a caller waits behind it (supervisor-escalation.ts).
  */
 export const MOVE_IN_FLIGHT = 'Another plan move the office requested is still in flight';
-
-/** The words of a plan passed over only because the office has no recent usage reading of it. */
-export const NO_USAGE_READING =
-  'the office has no recent usage reading of it, so it is chosen only when no plan with one qualifies';
-
-/** Why one plan cannot be a target, or undefined when it can. */
-export function targetRefusal(
-  plan: FallbackPlan,
-  failedAt: number | undefined,
-  now: number,
-  policy: PlanFallbackPolicy = PLAN_FALLBACK_POLICY,
-  /** A plan with no usage reading may be chosen (`FallbackTargetInput.lastResort`); every other rule holds. */
-  unread: 'refuse' | 'allow' = 'refuse'
-): string | undefined {
-  if (plan.payPerUse) return 'it is billed per use';
-  if (!plan.harness) return 'the office cannot start an agent on it';
-  if (plan.unusable) return 'it cannot be used itself';
-  if (!plan.signedIn) return 'it is not signed in';
-  if (plan.extraUsageAt !== undefined && now - plan.extraUsageAt < policy.extraUsageMs)
-    return 'extra (paid) usage was seen on it';
-  if (plan.fiveHour === null || plan.weekly === null) {
-    if (unread === 'refuse') return NO_USAGE_READING;
-  } else if (plan.fiveHour >= policy.roomFiveHour || plan.weekly >= policy.roomWeekly)
-    return `it is near its limit (five-hour ${Math.round(plan.fiveHour)} %, week ${Math.round(plan.weekly)} %)`;
-  if (failedAt !== undefined && now - failedAt < policy.failedTargetMs) return MOVE_FAILED_RECENTLY;
-  return undefined;
-}
-
-/** Fewer employees first, then the plan with more room, then a fixed order. */
-function spread(a: FallbackPlan, b: FallbackPlan): number {
-  if (a.occupants !== b.occupants) return a.occupants - b.occupants;
-  const used = (plan: FallbackPlan) => Math.max(plan.fiveHour ?? 100, plan.weekly ?? 100);
-  if (used(a) !== used(b)) return used(a) - used(b);
-  return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
-}
-
-/**
- * The fixed rule: a plan of the same provider first, then any other provider the office can start an agent on;
- * signed in, with room, never billed per use or seen spending extra usage; among those, the one with the fewest
- * employees. With `lastResort`, when none qualifies, the same rule once more admitting a plan the office has no
- * recent usage reading of. No target when none qualifies.
- */
-export function chooseFallbackTarget(input: FallbackTargetInput): FallbackTargetChoice {
-  const strict = pickTarget(input, 'refuse');
-  if (strict.target || !input.lastResort) return strict;
-  const loose = pickTarget(input, 'allow');
-  return loose.target ? { ...loose, lastResort: true, passed: strict.passed } : strict;
-}
-
-function pickTarget(input: FallbackTargetInput, unread: 'refuse' | 'allow'): FallbackTargetChoice {
-  const passed: { id: string; label: string; why: string }[] = [];
-  const open: FallbackPlan[] = [];
-  for (const plan of input.plans) {
-    if (plan.id === input.currentAccountId) continue;
-    const why =
-      targetRefusal(plan, input.failed?.get(plan.id), input.now, input.policy, unread) ?? input.refuse?.(plan);
-    if (why) passed.push({ id: plan.id, label: plan.label, why });
-    else open.push(plan);
-  }
-  const same = open.filter((plan) => plan.provider === input.currentProvider).sort(spread);
-  if (same[0]) return { target: same[0], tier: 'same-provider', passed };
-  const other = open.sort(spread);
-  if (other[0]) return { target: other[0], tier: 'other-provider', passed };
-  return { passed };
-}
 
 /** What the office's terminal shows of the agent's turn, as the move gate reads it. */
 export interface FallbackTurnReading {

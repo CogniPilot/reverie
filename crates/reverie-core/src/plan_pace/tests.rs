@@ -27,6 +27,28 @@ fn input(now: f64, used_percent: f64) -> ForecastInput<'static> {
 }
 
 #[test]
+fn ranks_admissible_suggestions_by_weekly_pace_before_the_short_window() {
+    let now = START + WEEK_MS / 2.0;
+    let mut fresh = input(now, 10.0);
+    fresh.five_hour = Some(UsageWindow {
+        used_percent: Some(70.0),
+        reset_at: Some(now + HOUR_MS),
+    });
+    let slow = input(now, 40.0);
+    let fresh_rank = forecast(&fresh).suggestion_priority().unwrap();
+    let slow_rank = forecast(&slow).suggestion_priority().unwrap();
+    assert_eq!(fresh_rank.compare(slow_rank), Ordering::Less);
+    let short_window = forecast(&input(now, 10.0)).suggestion_priority().unwrap();
+    assert_eq!(short_window.compare(fresh_rank), Ordering::Less);
+    assert!(forecast(&input(now, 100.0)).suggestion_priority().is_none());
+    let signed_out = ForecastInput {
+        signed_in: false,
+        ..fresh
+    };
+    assert!(forecast(&signed_out).suggestion_priority().is_none());
+}
+
+#[test]
 fn chart_rates_match_every_prefix_across_gaps_and_imported_disorder() {
     let window = WeeklyWindow::from_reset(Some(RESET));
     let mut history: Vec<_> = (0..400)

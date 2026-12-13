@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   PLAN_FALLBACK_POLICY,
-  chooseFallbackTarget,
   describePlanUnusable,
   describeWaiting,
   fallbackHandoff,
@@ -11,6 +10,7 @@ import {
   refusalHolds,
   type FallbackPlan,
 } from '../src/plan-fallback-policy.js';
+import { chooseFallbackTarget } from '../src/plan-fallback-decisions.js';
 
 const NOW = Date.UTC(2026, 10, 27, 12, 0, 0);
 const MIN = 60_000;
@@ -150,8 +150,8 @@ describe('chooseFallbackTarget: the fixed safe rule', () => {
   const choose = (plans: FallbackPlan[], failed?: Map<string, number>) =>
     chooseFallbackTarget({ currentAccountId: 'own', currentProvider: 'anthropic', plans, failed, now: NOW });
 
-  it('takes another plan of the same provider before any other provider', () => {
-    const choice = choose([
+  it('takes another plan of the same provider before any other provider', async () => {
+    const choice = await choose([
       plan('own'),
       plan('codex', { provider: 'openai', occupants: 0 }),
       plan('claude2', { occupants: 3 }),
@@ -160,14 +160,14 @@ describe('chooseFallbackTarget: the fixed safe rule', () => {
     expect(choice.tier).toBe('same-provider');
   });
 
-  it('takes another provider when no plan of the same provider qualifies', () => {
-    const choice = choose([plan('own'), plan('claude2', { fiveHour: 95 }), plan('codex', { provider: 'openai' })]);
+  it('takes another provider when no plan of the same provider qualifies', async () => {
+    const choice = await choose([plan('own'), plan('claude2', { fiveHour: 95 }), plan('codex', { provider: 'openai' })]);
     expect(choice.target?.id).toBe('codex');
     expect(choice.tier).toBe('other-provider');
   });
 
-  it('never takes a plan without room, without a reading, not signed in, unusable, billed per use or seen spending extra usage', () => {
-    const choice = choose([
+  it('never takes a plan without room, without a reading, not signed in, unusable, billed per use or seen spending extra usage', async () => {
+    const choice = await choose([
       plan('full', { weekly: 90 }),
       plan('unread', { fiveHour: null }),
       plan('out', { signedIn: false }),
@@ -188,21 +188,23 @@ describe('chooseFallbackTarget: the fixed safe rule', () => {
     });
   });
 
-  it('takes a plan again a week after extra usage was seen on it', () => {
-    expect(choose([plan('extra', { extraUsageAt: NOW - PLAN_FALLBACK_POLICY.extraUsageMs })]).target?.id).toBe('extra');
+  it('takes a plan again a week after extra usage was seen on it', async () => {
+    const choice = await choose([plan('extra', { extraUsageAt: NOW - PLAN_FALLBACK_POLICY.extraUsageMs })]);
+    expect(choice.target?.id).toBe('extra');
   });
 
-  it('spreads employees: the plan with the fewest employees, then the one with more room', () => {
-    expect(choose([plan('b', { occupants: 2 }), plan('c', { occupants: 1 })]).target?.id).toBe('c');
-    expect(choose([plan('b', { occupants: 1, weekly: 60 }), plan('c', { occupants: 1, weekly: 30 })]).target?.id).toBe(
-      'c'
-    );
+  it('spreads employees: the plan with the fewest employees, then the one with more room', async () => {
+    const byOccupants = await choose([plan('b', { occupants: 2 }), plan('c', { occupants: 1 })]);
+    const byRoom = await choose([plan('b', { occupants: 1, weekly: 60 }), plan('c', { occupants: 1, weekly: 30 })]);
+    expect(byOccupants.target?.id).toBe('c');
+    expect(byRoom.target?.id).toBe('c');
   });
 
-  it('passes over a plan a move of this employee failed to reach, for six hours', () => {
+  it('passes over a plan a move of this employee failed to reach, for six hours', async () => {
     const failed = new Map([['b', NOW - MIN]]);
-    expect(choose([plan('b')], failed).target).toBeUndefined();
-    expect(choose([plan('b')], new Map([['b', NOW - PLAN_FALLBACK_POLICY.failedTargetMs]])).target?.id).toBe('b');
+    expect((await choose([plan('b')], failed)).target).toBeUndefined();
+    const cooled = await choose([plan('b')], new Map([['b', NOW - PLAN_FALLBACK_POLICY.failedTargetMs]]));
+    expect(cooled.target?.id).toBe('b');
   });
 });
 
@@ -280,17 +282,17 @@ describe('chooseFallbackTarget: a plan with no usage reading is the last resort'
       lastResort,
     });
 
-  it('takes an unread plan only for an employee who cannot work where they are, and only when none with a reading qualifies', () => {
+  it('takes an unread plan only for an employee who cannot work where they are, and only when none with a reading qualifies', async () => {
     const unread = plan('unread', { fiveHour: null, weekly: null });
-    expect(choose([plan('own'), unread], false).target).toBeUndefined();
-    const choice = choose([plan('own'), unread, plan('full', { weekly: 95 })], true);
+    expect((await choose([plan('own'), unread], false)).target).toBeUndefined();
+    const choice = await choose([plan('own'), unread, plan('full', { weekly: 95 })], true);
     expect(choice).toMatchObject({ target: { id: 'unread' }, tier: 'same-provider', lastResort: true });
     // The reasons stay those of the strict rule, so the owner reads why the unread plan was a last resort.
     expect(choice.passed.map((row) => row.id)).toEqual(['unread', 'full']);
   });
 
-  it('prefers any plan with a reading, of another provider too, over an unread one', () => {
-    const choice = choose(
+  it('prefers any plan with a reading, of another provider too, over an unread one', async () => {
+    const choice = await choose(
       [plan('unread', { fiveHour: null, weekly: null }), plan('codex', { provider: 'openai', occupants: 3 })],
       true
     );
@@ -298,19 +300,18 @@ describe('chooseFallbackTarget: a plan with no usage reading is the last resort'
     expect(choice.lastResort).toBeUndefined();
   });
 
-  it('keeps every other rule for an unread plan: signed in, never billed per use, no extra usage, no recent failure', () => {
+  it('keeps every other rule for an unread plan: signed in, never billed per use, no extra usage, no recent failure', async () => {
     const unread = { fiveHour: null, weekly: null };
-    expect(
-      choose(
-        [
-          plan('out', { ...unread, signedIn: false }),
-          plan('metered', { ...unread, payPerUse: true }),
-          plan('extra', { ...unread, extraUsageAt: NOW - MIN }),
-          plan('failed', unread),
-        ],
-        true,
-        new Map([['failed', NOW - MIN]])
-      ).target
-    ).toBeUndefined();
+    const choice = await choose(
+      [
+        plan('out', { ...unread, signedIn: false }),
+        plan('metered', { ...unread, payPerUse: true }),
+        plan('extra', { ...unread, extraUsageAt: NOW - MIN }),
+        plan('failed', unread),
+      ],
+      true,
+      new Map([['failed', NOW - MIN]])
+    );
+    expect(choice.target).toBeUndefined();
   });
 });

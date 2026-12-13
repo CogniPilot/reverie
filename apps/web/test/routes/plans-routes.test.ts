@@ -221,6 +221,16 @@ describe('plans routes', () => {
     expect(res.statusCode).toBe(409);
   });
 
+  it('breaks equal weekly pace by the five-hour window within the requested provider', async () => {
+    usage['anthropic-default'] = { status: 'ready', five: 15, week: 10 };
+    usage['acct-anthropic-secondary'] = { status: 'ready', five: 30, week: 10 };
+    usage['openai-default'] = { status: 'ready', five: 0, week: 0 };
+    const res = await app.inject({ method: 'POST', url: '/api/plans/suggest', payload: { provider: 'anthropic' } });
+    expect(res.json().data.account.id).toBe('anthropic-default');
+    const codex = await app.inject({ method: 'POST', url: '/api/plans/suggest', payload: { provider: 'openai' } });
+    expect(codex.json().data.account.id).toBe('openai-default');
+  });
+
   it('launches on a default-directory account through its profile with no override', async () => {
     usage['acct-anthropic-secondary'] = { status: 'ready', five: 99, week: 10 }; // secondary must stop
     const res = await app.inject({ method: 'POST', url: '/api/plans/suggest', payload: {} });

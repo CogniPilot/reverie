@@ -30,20 +30,17 @@
  */
 import { createHash, randomUUID } from 'node:crypto';
 import { PlanMoveError, type PlanMoveExecutor, type PlanMoveRecord, type PlanMoves } from './plan-move.js';
+import { chooseFallbackTarget, targetRefusals } from './plan-fallback-decisions.js';
 import {
   PLAN_FALLBACK_POLICY,
   bottomRows,
-  chooseFallbackTarget,
   describePlanUnusable,
   describeWaiting,
   fallbackHandoff,
   fallbackTurnGate,
-  NO_USAGE_READING,
   nextRefusalRun,
   readPlanScreen,
   refusalHolds,
-  targetRefusal,
-  MOVE_FAILED_RECENTLY,
   MOVE_IN_FLIGHT,
   type FallbackPlan,
   type FallbackTargetChoice,
@@ -361,8 +358,10 @@ export class PlanFallback {
    */
   async planView(): Promise<readonly PlanFallbackPlanView[]> {
     const now = this.ports.now();
-    return (await this.#plans(this.ports.employees(), true)).map((plan) => {
-      const notTarget = this.#limitRefusal(plan) ?? targetRefusal(plan, undefined, now, this.policy),
+    const plans = await this.#plans(this.ports.employees(), true);
+    const refusals = await targetRefusals({ plans, now, policy: this.policy });
+    return plans.map((plan, index) => {
+      const notTarget = this.#limitRefusal(plan) ?? refusals[index]?.why,
         mark = this.#active(plan.id),
         limit = this.#limits.of(plan.id),
         spread = this.#spreads.get(plan.id);
@@ -485,7 +484,7 @@ export class PlanFallback {
     const plans = await this.#plans(this.ports.employees(), true);
     const target = plans.find((row) => row.id === input.toAccount);
     if (!target) throw new PlanMoveError('Unknown destination plan', 404);
-    const refusal = this.#targetRefusal(employee, target, plans, kind);
+    const refusal = await this.#targetRefusal(employee, target, plans, kind);
     if (refusal) throw new PlanMoveError(`The plan ${quoted(target.label)} cannot take them: ${refusal}`, 409);
     const executor = actor.executor(owner, grantOf(kind));
     const snapshot = await executor.snapshot(employee.id, owner);
@@ -599,19 +598,21 @@ export class PlanFallback {
    * recent usage reading takes an employee who cannot work where they are (moved off a plan that cannot be used or is
    * at its limit) only as the last resort: when the fixed rule, asked now, finds no plan with a reading that qualifies.
    */
-  #targetRefusal(
+  async #targetRefusal(
     employee: FallbackEmployee,
     target: FallbackPlan,
     plans: readonly FallbackPlan[],
     kind: FallbackMoveKind
-  ): string | undefined {
+  ): Promise<string | undefined> {
     const now = this.ports.now();
     const limited = this.#limitRefusal(target);
     if (limited) return limited;
-    const strict = targetRefusal(target, undefined, now, this.policy);
-    if (kind === 'rebalance') return strict ?? this.#spreadRefusal(employee.plan!, target, now);
-    if (strict !== NO_USAGE_READING || (kind !== 'away' && kind !== 'limit')) return strict;
-    const choice = chooseFallbackTarget({
+    if (kind !== 'away' && kind !== 'limit') {
+      const [strict] = await targetRefusals({ plans: [target], now, policy: this.policy });
+      return this.#limitRefusal(target) ?? strict?.why
+        ?? (kind === 'rebalance' ? this.#spreadRefusal(employee.plan!, target, now) : undefined);
+    }
+    const choice = await chooseFallbackTarget({
       currentAccountId: employee.plan!.id,
       currentProvider: employee.plan!.provider,
       plans,
@@ -620,7 +621,8 @@ export class PlanFallback {
       lastResort: true,
       refuse: (plan) => this.#limitRefusal(plan),
     });
-    return choice.lastResort ? undefined : strict;
+    const strict = choice.passed.find((row) => row.id === target.id);
+    return this.#limitRefusal(target) ?? (strict?.code === 'usage-unread' && choice.lastResort ? undefined : strict?.why);
   }
 
   /**
@@ -638,7 +640,7 @@ export class PlanFallback {
       const forecast = forecastPlan(plan, now, this.forecastPolicy);
       const spread = spreadOf(forecast, on.length, this.#movedOff(plan.id, now), now, this.forecastPolicy);
       if (!spread || !on.length) continue;
-      const room = !!this.#spreadChoice(plan, plans, spread, now, undefined).target;
+      const room = !!(await this.#spreadChoice(plan, plans, spread, now, undefined)).target;
       this.#spreads.set(plan.id, { ...spread, room });
       if (room && spread.need > spread.moved && !this.#state.inFlight && !this.#requesting)
         await this.#spreadOne(plan, on, plans, spread, now);
@@ -655,7 +657,7 @@ export class PlanFallback {
   ): Promise<void> {
     for (const employee of spreadOrder(on, (row) => this.ports.turn(row).idleSince)) {
       if (this.#held(employee, now, 'rebalance') || this.#chosenElsewhere(employee, now)) continue;
-      const target = this.#spreadChoice(plan, plans, spread, now, employee).target;
+      const target = (await this.#spreadChoice(plan, plans, spread, now, employee)).target;
       if (!target) continue;
       const reason = forecastReason(plan.label, spread.forecast);
       try {
@@ -1159,7 +1161,7 @@ export class PlanFallback {
   async #away(employee: FallbackEmployee, mark: PlanFallbackMark, plans: FallbackPlan[], now: number): Promise<void> {
     const plan = employee.plan!,
       unusable = this.#unusable(mark);
-    const choice = chooseFallbackTarget({
+    const choice = await chooseFallbackTarget({
       currentAccountId: plan.id,
       currentProvider: plan.provider,
       plans,
@@ -1200,11 +1202,15 @@ export class PlanFallback {
     now: number
   ): Promise<void> {
     const original = plans.find((row) => row.id === placement.originalAccountId);
+    const [strict] = original ? await targetRefusals({
+      plans: [original],
+      now,
+      policy: this.policy,
+      failed: new Map(Object.entries(this.#state.failed[employee.id] ?? {})),
+    }) : [];
     const originalMark = this.#active(placement.originalAccountId);
     const refusal = original
-      ? (targetRefusal(original, this.#state.failed[employee.id]?.[original.id], now, this.policy) ??
-        this.#limitRefusal(original) ??
-        this.#backAheadRefusal(employee, placement, original, plans, now))
+      ? (strict?.why ?? this.#limitRefusal(original) ?? this.#backAheadRefusal(employee, placement, original, plans, now))
       : 'it is no longer listed';
     const limit = placement.cause !== undefined;
     const report = (sentence: string, needsOwner?: string): void => {
@@ -1257,7 +1263,7 @@ export class PlanFallback {
     now: number
   ): Promise<void> {
     const plan = employee.plan!;
-    const choice = chooseFallbackTarget({
+    const choice = await chooseFallbackTarget({
       currentAccountId: plan.id,
       currentProvider: plan.provider,
       plans,
@@ -1292,7 +1298,7 @@ export class PlanFallback {
     const plan = employee.plan!,
       since = this.#limits.since(plan.id) ?? now;
     // Only the owner can add room when no plan was passed over for a reason that passes: a move there failed lately.
-    const ownerOnly = !choice.target && !choice.passed.some((row) => row.why === MOVE_FAILED_RECENTLY);
+    const ownerOnly = !choice.target && !choice.passed.some((row) => row.code === 'recent-failure');
     const head = `Their plan ${quoted(plan.label)} ${limitWords(limit)}.`;
     const sentence = choice.target
       ? `${head} The office moves them to ${quoted(choice.target.label)}; it is waiting because ` +

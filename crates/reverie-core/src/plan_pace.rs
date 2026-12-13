@@ -4,6 +4,7 @@
 mod history;
 
 pub use history::{Point, Sample, WeeklyWindow, burn_rate, history_points};
+use std::cmp::Ordering;
 
 pub(crate) const HOUR_MS: f64 = 3_600_000.0;
 pub const WEEK_MS: f64 = 7.0 * 24.0 * HOUR_MS;
@@ -58,6 +59,40 @@ pub struct Forecast {
     pub projected: Option<f64>,
     pub runs_out_at: Option<f64>,
     pub recommendation: Recommendation,
+}
+
+/// A display recommendation uses the lowest weekly pace, then the emptiest
+/// five-hour window. This ranks candidates for review by the caller.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SuggestionPriority {
+    pace: f64,
+    five_hour: f64,
+}
+
+impl SuggestionPriority {
+    pub fn compare(self, other: Self) -> Ordering {
+        self.pace
+            .partial_cmp(&other.pace)
+            .unwrap_or(Ordering::Equal)
+            .then_with(|| {
+                self.five_hour
+                    .partial_cmp(&other.five_hour)
+                    .unwrap_or(Ordering::Equal)
+            })
+    }
+}
+
+impl Forecast {
+    pub fn suggestion_priority(self) -> Option<SuggestionPriority> {
+        (!matches!(
+            self.recommendation,
+            Recommendation::Login | Recommendation::Stop
+        ))
+        .then_some(SuggestionPriority {
+            pace: self.pace.unwrap_or(0.0),
+            five_hour: self.five_hour.unwrap_or(0.0),
+        })
+    }
 }
 
 pub fn forecast(input: &ForecastInput<'_>) -> Forecast {

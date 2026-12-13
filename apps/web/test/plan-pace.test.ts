@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PlanBurn } from '../src/board-types.js';
-import { suggestAccount, toMs, WEEK_MS, type PlanPace, type UsageSample, type UsageWindow } from '../src/plan-pace.js';
+import { toMs, WEEK_MS, type PlanPace, type UsageSample, type UsageWindow } from '../src/plan-pace.js';
 import { handlerPath } from '../src/rust-routes/config.js';
 
 const H = 3600 * 1000;
@@ -218,27 +218,6 @@ describe('burn rate needs an hour of readings from one period', () => {
     expect(p.sustainablePctPerHour).toBe(0.3);
     const over = planPace({ signedIn: true, sevenDay: { usedPercentage: 104, resetAt: RESET }, samples: [], now });
     expect(over.remainingPct).toBe(0);
-  });
-});
-
-describe('suggestAccount', () => {
-  const row = (id: string, provider: string, pace: number, rec = 'steady', signedIn = true, fiveHour = 10) => ({
-    id,
-    provider,
-    signedIn,
-    pace: { pace, fiveHour, recommendation: rec } as never,
-  });
-  it('picks the signed-in account of that provider with the most headroom, never one told to stop', () => {
-    const rows = [
-      row('busy', 'anthropic', 20, 'ease'),
-      row('fresh', 'anthropic', -30, 'push'),
-      row('spent', 'anthropic', -60, 'stop'),
-      row('out', 'anthropic', -90, 'login', false),
-      row('codex', 'openai', -80, 'push'),
-    ];
-    expect(suggestAccount(rows, 'anthropic')?.id).toBe('fresh');
-    expect(suggestAccount(rows, 'openai')?.id).toBe('codex');
-    expect(suggestAccount([row('only', 'anthropic', 0, 'stop')], 'anthropic')).toBeNull();
   });
 });
 

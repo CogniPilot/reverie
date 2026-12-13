@@ -4,6 +4,7 @@ import type { PlanBurn } from './board-types.js';
 import type { BurnCheck, CostSample, PlanAgentBurn, PlanMoveImpact } from './plan-agent-burn.js';
 import type { PlanPace, UsageSample } from './plan-pace.js';
 import { handlerPath } from './rust-routes/config.js';
+import type { SubscriptionProvider } from './subscription-profiles.js';
 
 export type UsageHistory = Record<string, UsageSample[]>;
 
@@ -13,6 +14,7 @@ export type UsageObservation = Reading & ({ source: 'provider' } | { source: 'st
 type Window = { usedPercent: number; resetAt: number | null };
 export interface PlanForecastRequest {
   account: string;
+  provider: SubscriptionProvider;
   label: string;
   signedIn: boolean;
   fiveHour?: Window;
@@ -42,6 +44,7 @@ interface Reply {
   staleBefore: number;
   forecasts: Record<string, ForecastReceipt>;
   moveImpact: PlanMoveImpact | null;
+  suggestions: Partial<Record<SubscriptionProvider, string>>;
 }
 
 /** Retains the native receipt and queues requests while the console is running. */
@@ -72,6 +75,7 @@ export class PlanUsageHistory {
     let staleBefore: number | null = null;
     let projections: Reply['forecasts'] = {};
     let impact: PlanMoveImpact | null = null;
+    let suggestions: Reply['suggestions'] = {};
     try {
       const requests = forecasts.map((forecast) => ({
         ...forecast,
@@ -88,6 +92,7 @@ export class PlanUsageHistory {
       staleBefore = reply.staleBefore;
       projections = reply.forecasts;
       impact = reply.moveImpact;
+      suggestions = reply.suggestions;
       for (const [account, receipt] of Object.entries(projections)) {
         if (receipt.burnCache) this.checks.set(account, receipt.burnCache);
       }
@@ -95,7 +100,7 @@ export class PlanUsageHistory {
     } catch {
       this.noteError('NATIVE_UNAVAILABLE');
     }
-    return { history: this.history, staleBefore, error: this.error, savedAt: this.savedAt, projections, impact };
+    return { history: this.history, staleBefore, error: this.error, savedAt: this.savedAt, projections, impact, suggestions };
   }
 
   private noteError(code: string | null): void {

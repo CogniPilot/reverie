@@ -76,4 +76,5 @@ pub struct Reply {
     pub history_report: Report,
     pub forecasts: BTreeMap<String, plan_forecast_v1::Receipt>,
     pub move_impact: Option<plan_forecast_v1::MoveReceipt>,
+    pub suggestions: BTreeMap<&'static str, String>,
 }

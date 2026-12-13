@@ -41,6 +41,11 @@ fn main() -> ExitCode {
         [option] if option == "--plan-catalogue" => catalogue(MAX_PLAN_REQUEST_BYTES, read_plan_catalogue),
         [option] if option == "--plan-bindings" => catalogue(MAX_PLAN_REQUEST_BYTES, read_plan_bindings),
         #[cfg(target_os = "linux")]
+        [option] if option == "--plan-fallback" => catalogue(
+            reverie_contracts::plan_fallback_v1::MAX_BYTES,
+            reverie_routes::plan_fallback::assess,
+        ),
+        #[cfg(target_os = "linux")]
         [option] if option == "--plan-usage-history" => catalogue(
             reverie_contracts::plan_usage_history_v1::MAX_REQUEST_BYTES,
             reverie_routes::plan_usage_history::refresh,

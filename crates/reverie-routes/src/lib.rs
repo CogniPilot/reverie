@@ -3,6 +3,8 @@ pub mod channel;
 mod config_file;
 mod node_path;
 #[cfg(target_os = "linux")]
+pub mod plan_fallback;
+#[cfg(target_os = "linux")]
 pub mod plan_usage_history;
 pub mod settings;
 pub mod subscription_profiles;
