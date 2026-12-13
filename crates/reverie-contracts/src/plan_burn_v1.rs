@@ -137,6 +137,22 @@ pub struct Report {
     agents: Vec<Agent>,
 }
 
+impl Report {
+    pub fn session_rate(&self, id: &str) -> Option<f64> {
+        self.agents
+            .iter()
+            .find(|agent| agent.session_id == id)?
+            .usd_per_hour
+    }
+
+    pub fn reported_rate(&self) -> Option<f64> {
+        self.agents
+            .iter()
+            .any(|agent| agent.usd_per_hour.is_some())
+            .then_some(self.realtime_per_hour)
+    }
+}
+
 impl From<plan_burn::Burn<'_>> for Report {
     fn from(burn: plan_burn::Burn<'_>) -> Self {
         Self {

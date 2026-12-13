@@ -1,4 +1,4 @@
-/** Plan burn API types, move estimates and cost telemetry. */
+/** Plan burn API types and cost telemetry. */
 import { promises as fs } from 'node:fs';
 
 export interface CostSample {
@@ -11,10 +11,6 @@ export interface CostSample {
 export const COST_HISTORY_MS = 26 * 3600 * 1000;
 /** At most one sample per session per minute. */
 export const COST_SAMPLE_MS = 60 * 1000;
-const HOUR_MS = 3600 * 1000;
-
-const round = (n: number, places: number): number => Math.round(n * 10 ** places) / 10 ** places;
-
 /** Append one reading: one per minute (the newest in a minute replaces the last), older than the retention dropped. */
 export function addCostSample(samples: CostSample[], sample: CostSample): CostSample[] {
   const kept = samples.filter((s) => s.at > sample.at - COST_HISTORY_MS && s.at <= sample.at);
@@ -82,65 +78,26 @@ export interface PlanAgentBurn {
   agents: AgentBurn[];
 }
 
-export interface PlanSide {
+interface PlanMoveSide {
+  id: string;
+  label: string;
+  rateBasis: 'realtime' | 'steady' | 'none';
+  conversion: PlanConversion;
   used: number | null;
-  /** Weekly points per hour now, and with the move. */
-  rateNow: number | null;
-  rateAfter: number | null;
-  /** Projected weekly percent at the plan's budget stop, now and with the move (capped at 100). */
+  rateNow: number;
+  rateAfter: number;
   endNow: number | null;
   endAfter: number | null;
-  /** When the projection with the move reaches 100 %, if before the stop (epoch ms). */
+  endAfterLow: number | null;
+  endAfterHigh: number | null;
   runsOutAfter: number | null;
 }
 
-/** One side of a move: a plan whose rate changes by `deltaPerHour` weekly points per hour until its budget stop. */
-export function projectSide(input: {
-  used: number | null;
-  rate: number | null;
-  deltaPerHour: number | null;
-  budgetStop: number | null;
-  now: number;
-}): PlanSide {
-  const hours = input.budgetStop === null ? null : Math.max(0, (input.budgetStop - input.now) / HOUR_MS);
-  const after = input.rate === null || input.deltaPerHour === null ? null : Math.max(0, input.rate + input.deltaPerHour);
-  const end = (rate: number | null) =>
-    input.used === null || rate === null || hours === null ? null : round(Math.min(100, input.used + rate * hours), 1);
-  const runsOutAfter =
-    input.used !== null && after !== null && after > 0 && hours !== null && input.used + after * hours > 100
-      ? input.now + Math.max(0, ((100 - input.used) / after) * HOUR_MS)
-      : null;
-  return { used: input.used, rateNow: input.rate, rateAfter: after, endNow: end(input.rate), endAfter: end(after), runsOutAfter };
-}
-
-export interface MovePlan {
-  used: number | null;
-  /** The plan's weekly points per hour before the move (its realtime or steady rate). */
-  rate: number | null;
-  conversion: PlanConversion;
-  budgetStop: number | null;
-}
-
-/**
- * Moving a session that does `usdPerHour` work units an hour from plan `from` to plan `to`, assuming it keeps that pace:
- * the plan left loses that work at its own conversion and the plan joined gains it at the joined plan's conversion, so a
- * move between tiers or providers is converted by both plans' factors. `endAfterLow`/`endAfterHigh` carry each
- * conversion's band.
- */
-export function moveImpact(input: { usdPerHour: number; from: MovePlan; to: MovePlan; now: number }): {
-  left: PlanSide & { endAfterLow: number | null; endAfterHigh: number | null };
-  joined: PlanSide & { endAfterLow: number | null; endAfterHigh: number | null };
-} {
-  const side = (plan: MovePlan, sign: 1 | -1) => {
-    const at = (factor: number) =>
-      projectSide({ used: plan.used, rate: plan.rate, deltaPerHour: sign * input.usdPerHour * factor, budgetStop: plan.budgetStop, now: input.now });
-    const mid = at(plan.conversion.pctPerUsd);
-    // Leaving, the higher factor removes more; joining, it adds more: the band's ends swap with the sign.
-    const lo = at(sign > 0 ? plan.conversion.low : plan.conversion.high).endAfter;
-    const hi = at(sign > 0 ? plan.conversion.high : plan.conversion.low).endAfter;
-    return { ...mid, endAfterLow: lo, endAfterHigh: hi };
-  };
-  return { left: side(input.from, -1), joined: side(input.to, 1) };
+export interface PlanMoveImpact {
+  sessionId: string;
+  usdPerHour: number;
+  from: PlanMoveSide;
+  to: PlanMoveSide;
 }
 
 /** Per-session cost samples from the status line, persisted beside the plan usage history. */

@@ -1,7 +1,7 @@
 import { resolve } from 'node:path';
 import { nativeRequest } from './native-request.js';
 import type { PlanBurn } from './board-types.js';
-import type { BurnCheck, CostSample, PlanAgentBurn, PlanConversion } from './plan-agent-burn.js';
+import type { BurnCheck, CostSample, PlanAgentBurn, PlanMoveImpact } from './plan-agent-burn.js';
 import type { PlanPace, UsageSample } from './plan-pace.js';
 import { handlerPath } from './rust-routes/config.js';
 
@@ -24,12 +24,12 @@ export interface PlanForecastRequest {
 }
 
 type BurnCache = { at: number; weekReset: number | null; check: BurnCheck | null };
+export type PlanMoveQuery = { sessionId: string; toId: string };
 
 interface ForecastReceipt {
   pace: PlanPace;
   savedReadingAt: number | null;
   points?: PlanBurn['points'];
-  conversion: PlanConversion;
   agentBurn?: PlanAgentBurn;
   burnCache?: BurnCache;
 }
@@ -41,6 +41,7 @@ interface Reply {
   errorCode: string | null;
   staleBefore: number;
   forecasts: Record<string, ForecastReceipt>;
+  moveImpact: PlanMoveImpact | null;
 }
 
 /** Retains the native receipt and queues requests while the console is running. */
@@ -57,8 +58,8 @@ export class PlanUsageHistory {
     this.root = resolve(root);
   }
 
-  refresh(at: number, observations: UsageObservation[], forecasts: PlanForecastRequest[] = []) {
-    const reply = this.chain.then(() => this.exchange(at, observations, forecasts));
+  refresh(at: number, observations: UsageObservation[], forecasts: PlanForecastRequest[] = [], moveImpact?: PlanMoveQuery) {
+    const reply = this.chain.then(() => this.exchange(at, observations, forecasts, moveImpact));
     this.chain = reply.catch(() => {});
     return reply;
   }
@@ -67,15 +68,16 @@ export class PlanUsageHistory {
     await this.chain;
   }
 
-  private async exchange(at: number, observations: UsageObservation[], forecasts: PlanForecastRequest[]) {
+  private async exchange(at: number, observations: UsageObservation[], forecasts: PlanForecastRequest[], moveImpact?: PlanMoveQuery) {
     let staleBefore: number | null = null;
     let projections: Reply['forecasts'] = {};
+    let impact: PlanMoveImpact | null = null;
     try {
       const requests = forecasts.map((forecast) => ({
         ...forecast,
         burn: forecast.burn && { ...forecast.burn, cached: this.checks.get(forecast.account) },
       }));
-      const input = JSON.stringify({ root: this.root, at, observations, pending: this.pending, forecasts: requests });
+      const input = JSON.stringify({ root: this.root, at, observations, pending: this.pending, forecasts: requests, moveImpact });
       const output = await nativeRequest(
         handlerPath(process.env), ['--plan-usage-history'], input, 32 * 1024 * 1024 + 1024
       );
@@ -85,6 +87,7 @@ export class PlanUsageHistory {
       if (reply.saved) this.savedAt = Date.now();
       staleBefore = reply.staleBefore;
       projections = reply.forecasts;
+      impact = reply.moveImpact;
       for (const [account, receipt] of Object.entries(projections)) {
         if (receipt.burnCache) this.checks.set(account, receipt.burnCache);
       }
@@ -92,7 +95,7 @@ export class PlanUsageHistory {
     } catch {
       this.noteError('NATIVE_UNAVAILABLE');
     }
-    return { history: this.history, staleBefore, error: this.error, savedAt: this.savedAt, projections };
+    return { history: this.history, staleBefore, error: this.error, savedAt: this.savedAt, projections, impact };
   }
 
   private noteError(code: string | null): void {

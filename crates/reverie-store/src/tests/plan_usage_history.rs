@@ -10,6 +10,7 @@ fn request(root: &Path, at: u64, observations: Vec<Observation>) -> Request {
         observations,
         pending: History::new(),
         forecasts: Vec::new(),
+        move_impact: None,
     }
 }
 

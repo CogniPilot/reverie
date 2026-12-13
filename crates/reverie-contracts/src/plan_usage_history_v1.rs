@@ -56,6 +56,7 @@ pub struct Request {
     pub pending: History,
     #[serde(default)]
     pub forecasts: Vec<plan_forecast_v1::Request>,
+    pub move_impact: Option<plan_forecast_v1::MoveRequest>,
 }
 
 #[derive(Serialize)]
@@ -74,4 +75,5 @@ pub struct Reply {
     #[serde(flatten)]
     pub history_report: Report,
     pub forecasts: BTreeMap<String, plan_forecast_v1::Receipt>,
+    pub move_impact: Option<plan_forecast_v1::MoveReceipt>,
 }

@@ -36,8 +36,8 @@ import { getLatestAccountPlanUsage } from './web/plan-usage-latest.js';
 import type { BankedResets } from './usage-telemetry.js';
 import type { PlanBurn } from './board-types.js';
 import { suggestAccount, toMs, type PlanPace, type UsageWindow } from './plan-pace.js';
-import { PlanUsageHistory, type PlanForecastRequest, type UsageHistory, type UsageObservation } from './plan-usage-history.js';
-import { moveImpact, type CostSample, type PlanAgentBurn, type PlanConversion, type PlanCostTracker } from './plan-agent-burn.js';
+import { PlanUsageHistory, type PlanForecastRequest, type PlanMoveQuery, type UsageHistory, type UsageObservation } from './plan-usage-history.js';
+import type { CostSample, PlanAgentBurn, PlanCostTracker } from './plan-agent-burn.js';
 
 export interface PlanAccount {
   /** The profile id when there is one, else `acct-<provider>-<name>`. */
@@ -326,7 +326,7 @@ export class PlanService {
   }
 
   /** Every account with its pace and sessions; records one usage sample per account. */
-  async rows(includePoints = false) {
+  async rows(includePoints = false, move?: PlanMoveQuery) {
     const { catalogue, assigned: sessionsByAccount } = await this.assignedCatalogue();
     const now = this.now();
     const providerReadings = Promise.all(
@@ -367,7 +367,7 @@ export class PlanService {
         burn: anthropic && costs ? { sessions: costSessions(sessionsByAccount.get(id) ?? [], costs) } : undefined,
       };
     });
-    const { staleBefore, error, savedAt, projections } = await this.usage.refresh(now, observations, forecasts);
+    const { staleBefore, error, savedAt, projections, impact } = await this.usage.refresh(now, observations, forecasts, move);
     const coordinators = new Set(this.deps.coordinatorIds());
     const points: Record<string, PlanBurn['points']> = Object.fromEntries(
       Object.entries(projections).flatMap(([account, receipt]) => receipt.points ? [[account, receipt.points]] : [])
@@ -404,10 +404,7 @@ export class PlanService {
         agentBurn: projected.agentBurn ?? null,
       };
     });
-    const conversions: Record<string, PlanConversion> = Object.fromEntries(
-      Object.entries(projections).map(([account, receipt]) => [account, receipt.conversion])
-    );
-    return { accounts, catalogue, points, conversions };
+    return { accounts, catalogue, points, impact };
   }
 
   /** A copy of the per-account weekly usage samples. */
@@ -423,37 +420,10 @@ export class PlanService {
     return { generatedAt: this.now(), accounts, gpu };
   }
 
-  /**
-   * What moving one session to another plan would do to both plans, from that session's last 30 minutes of work (see
-   * `moveImpact` in plan-agent-burn.ts). A plan with no cost reports converts with its provider/tier prior. Each plan's
-   * rate now is its realtime rate when its sessions report cost, else its 6-hour slope, else 0 (`rateBasis` says which).
-   * Null when the session or the
-   * target plan is unknown, or the session has no work rate yet.
-   */
+  /** Preview a session move against the same usage snapshot as the plan rows. */
   async moveImpact(sessionId: string, toId: string) {
-    const { accounts, conversions } = await this.rows();
-    const from = accounts.find((r) => r.sessions.some((s) => s.id === sessionId));
-    const to = accounts.find((r) => r.id === toId);
-    const usdPerHour = from?.agentBurn?.agents.find((a) => a.sessionId === sessionId)?.usdPerHour ?? null;
-    if (!from || !to || from.id === to.id || usdPerHour === null) return null;
-    const now = this.now();
-    const rated = (row: PlanRow) => Boolean(row.agentBurn?.agents.some((a) => a.usdPerHour !== null));
-    const rateBasis = (row: PlanRow): 'realtime' | 'steady' | 'none' =>
-      rated(row) ? 'realtime' : row.pace.burnPerHour !== null ? 'steady' : 'none';
-    // A plan with neither a reporting session nor a steady rate is taken as idle (0 %/h), and says so.
-    const side = (row: PlanRow) => ({
-      used: row.pace.weekly,
-      rate: rated(row) ? row.agentBurn!.realtimePerHour : (row.pace.burnPerHour ?? 0),
-      conversion: conversions[row.id],
-      budgetStop: row.pace.budgetStop,
-    });
-    const impact = moveImpact({ usdPerHour, from: side(from), to: side(to), now });
-    return {
-      sessionId,
-      usdPerHour,
-      from: { id: from.id, label: from.label, rateBasis: rateBasis(from), conversion: conversions[from.id], ...impact.left },
-      to: { id: to.id, label: to.label, rateBasis: rateBasis(to), conversion: conversions[to.id], ...impact.joined },
-    };
+    const { impact } = await this.rows(false, { sessionId, toId });
+    return impact;
   }
 
   /** One catalogue account by id (a Plans row id), or undefined. */

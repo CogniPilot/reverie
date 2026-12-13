@@ -1,6 +1,7 @@
 //! Usage forecast input from the provider adapters and the existing Plans API
 //! projection. Reset and observation times are already in epoch milliseconds.
 use crate::plan_burn_v1;
+use reverie_core::plan_burn::{MoveProjection, RateBasis};
 use reverie_core::plan_pace::{BurnBasis, Forecast, Point, Recommendation, UsageWindow};
 use serde::{Deserialize, Serialize};
 
@@ -42,11 +43,71 @@ pub struct Receipt {
     pub saved_reading_at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub points: Option<Vec<PlotPoint>>,
-    pub conversion: plan_burn_v1::Conversion,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent_burn: Option<plan_burn_v1::Report>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burn_cache: Option<plan_burn_v1::Cache>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MoveRequest {
+    pub session_id: String,
+    pub to_id: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveReceipt {
+    pub session_id: String,
+    pub usd_per_hour: f64,
+    pub from: MoveSide,
+    pub to: MoveSide,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveSide {
+    pub id: String,
+    pub label: String,
+    pub conversion: plan_burn_v1::Conversion,
+    #[serde(flatten)]
+    pub projection: MoveValues,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoveValues {
+    rate_basis: &'static str,
+    used: Option<f64>,
+    rate_now: f64,
+    rate_after: f64,
+    end_now: Option<f64>,
+    end_after: Option<f64>,
+    end_after_low: Option<f64>,
+    end_after_high: Option<f64>,
+    runs_out_after: Option<f64>,
+}
+
+impl From<MoveProjection> for MoveValues {
+    fn from(value: MoveProjection) -> Self {
+        let rate_basis = match value.basis {
+            RateBasis::Realtime => "realtime",
+            RateBasis::Steady => "steady",
+            RateBasis::None => "none",
+        };
+        Self {
+            rate_basis,
+            used: value.used,
+            rate_now: value.rate_now,
+            rate_after: value.rate_after,
+            end_now: value.end_now,
+            end_after: value.end_after,
+            end_after_low: value.end_after_low,
+            end_after_high: value.end_after_high,
+            runs_out_after: value.runs_out_after,
+        }
+    }
 }
 
 #[derive(Serialize)]

@@ -4,9 +4,11 @@ use crate::plan_pace::{
 };
 
 mod conversion;
+mod movement;
 
 pub use conversion::{Conversion, Tier, prior_conversion};
 use conversion::{conversion, fit};
+pub use movement::{MovePlan, MoveProjection, RateBasis, project_move};
 
 const COST_HISTORY_MS: f64 = 26.0 * HOUR_MS;
 const RATE_WINDOW_MS: f64 = 30.0 * 60_000.0;
