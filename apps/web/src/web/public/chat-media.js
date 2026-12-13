@@ -432,6 +432,24 @@ function chatFileSize(bytes) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
+// Some clipboards expose the same file twice. Compare only within one paste.
+// Names and sizes alone cannot distinguish two different files.
+async function sameClipboardFile(a, b) {
+  if (a === b) return true;
+  if (a.name !== b.name || a.size !== b.size || a.type !== b.type) return false;
+  const chunk = 64 * 1024;
+  try {
+    for (let start = 0; start < a.size; start += chunk) {
+      const [left, right] = await Promise.all([a, b].map(file => file.slice(start, start + chunk).arrayBuffer()));
+      const bytes = new Uint8Array(right);
+      if (!new Uint8Array(left).every((value, i) => value === bytes[i])) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 Object.assign(ReverieApp.prototype, {
   // ─── Composer ────────────────────────────────────────────────────────────────
 
@@ -476,10 +494,11 @@ Object.assign(ReverieApp.prototype, {
     input.addEventListener('input', () => this._updateEmojiSuggest());
     input.addEventListener('keydown', (e) => this._emojiSuggestKey(e), true);
     input.addEventListener('paste', (e) => {
+      if (e.defaultPrevented) return;
       const files = [...(e.clipboardData?.files || [])];
       if (files.length) {
         e.preventDefault();
-        this._attachChatFiles(files);
+        this._attachChatFiles(files, { paste: true });
       }
     });
     panel.addEventListener('dragover', (e) => {
@@ -511,15 +530,22 @@ Object.assign(ReverieApp.prototype, {
 
   // ─── Attachments ─────────────────────────────────────────────────────────────
 
-  async _attachChatFiles(files) {
-    if (!this._chatRoomId) return;
-    for (const file of files.slice(0, 10)) {
+  async _attachChatFiles(files, { paste = false } = {}) {
+    const room = this._chatRoomId;
+    if (!room) return;
+    const seen = [];
+    nextFile: for (const file of files.slice(0, 10)) {
+      if (paste) {
+        for (const other of seen) if (await sameClipboardFile(file, other)) continue nextFile;
+        seen.push(file);
+      }
+      if (room !== this._chatRoomId) return;
       const item = { name: file.name || 'pasted', size: file.size, type: file.type, id: null, state: 'uploading' };
       this._chatPending.push(item);
       this._renderChatTray();
       const q = `name=${encodeURIComponent(item.name)}&type=${encodeURIComponent(file.type || '')}`;
       try {
-        const res = await fetch(this._chatUrl(`/api/chatrooms/${encodeURIComponent(this._chatRoomId)}/files?${q}`), {
+        const res = await fetch(this._chatUrl(`/api/chatrooms/${encodeURIComponent(room)}/files?${q}`), {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream' },
           body: file,

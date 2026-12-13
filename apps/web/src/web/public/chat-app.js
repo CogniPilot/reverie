@@ -8843,7 +8843,8 @@ class ReverieChatApp {
     chat.addEventListener('drop', (e) => {
       const files = [...(e.dataTransfer?.files || [])];
       chat.classList.remove('is-dropping');
-      if (!files.length) return;
+      // The nested chatroom panel handles drops within the composer first.
+      if (e.defaultPrevented || !files.length) return;
       e.preventDefault();
       this.app._attachChatFiles?.(files);
     });
@@ -16644,12 +16645,12 @@ function caInstall(proto) {
       this._chatApp?.fitInput?.();
       return result;
     },
-    _attachChatFiles(files) {
+    _attachChatFiles(files, options) {
       if (this._chatApp?.embassy?.selected) {
         this.showToast?.('Embassy attachments are not available yet', 'info');
         return;
       }
-      return original._attachChatFiles?.call(this, files);
+      return original._attachChatFiles?.call(this, files, options);
     },
     _renderChatBadge() {
       original._renderChatBadge?.call(this);

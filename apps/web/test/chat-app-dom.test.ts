@@ -55,6 +55,32 @@ it('projects a reported input hold without a journal or retransmission in the sh
   }
 });
 
+it('attaches once per paste or bubbling drop, preserving separate gestures and distinct same-size files', async () => {
+  const h = await createHarness({ sessions, rooms: fixtureRooms() });
+  try {
+    const input = h.app._chatEls.input;
+    const upload = vi.fn(async () => Response.json({ success: true, data: { file: { id: 'uploaded' } } }));
+    h.window.fetch = upload;
+    const send = (kind: 'paste' | 'drop', files: File[]) => {
+      const event = new h.window.Event(kind, { bubbles: true, cancelable: true });
+      Object.defineProperty(event, kind === 'paste' ? 'clipboardData' : 'dataTransfer', { value: { files } });
+      input.dispatchEvent(event);
+      expect(event.defaultPrevented).toBe(true);
+    };
+    const file = new File(['one'], 'note.txt');
+    send('paste', [file, new File(['one'], 'note.txt'), new File(['two'], 'note.txt')]);
+    await vi.waitFor(() => expect(h.app._chatPending).toHaveLength(2));
+    send('paste', [file]);
+    send('drop', [file]);
+    await vi.waitFor(() => expect(h.app._chatPending.map((item: {state: string}) => item.state))
+      .toEqual(['ready', 'ready', 'ready', 'ready']));
+    expect(upload).toHaveBeenCalledTimes(4);
+    expect(h.app._chatPending).toHaveLength(4);
+  } finally {
+    h.dom.window.close();
+  }
+});
+
 describe('the default view', () => {
   it('exposes the full terminal interface only through the explicit legacy flag', async () => {
     const legacy = await createHarness({ sessions, rooms: fixtureRooms(), hash: '?legacy=1' });
