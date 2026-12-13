@@ -23,6 +23,7 @@ nix = { workspace = true, features = ["fs", "user"] }
 reverie-contracts.workspace = true
 reverie-core.workspace = true
 reverie-host.workspace = true
+reverie-office-cli.workspace = true
 reverie-store.workspace = true
 reverie-time-zone.workspace = true
 serde.workspace = true

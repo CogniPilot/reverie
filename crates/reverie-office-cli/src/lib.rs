@@ -1,7 +1,9 @@
 //! Read-only public Office commands. The server resolves identity and visibility.
 mod employee;
-use super::{FetchError, Response, http_uri, identity, request};
+mod identity;
 use clap::{Parser, Subcommand};
+use http::Uri;
+pub use identity::selected_worker_identity;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -9,6 +11,7 @@ use std::{
     ffi::OsString,
     fmt::Write as _,
     io::{self, IsTerminal, Read, Write},
+    path::Path,
     process::ExitCode,
 };
 
@@ -19,7 +22,7 @@ use std::{
     after_help = "Start here\n  reverie whoami                     Check the authenticated session\n  reverie channels list --json        Find channel names and IDs\n  reverie employees list              Check directory access\n  reverie employees show 'Casey Lee'  Look up one exact name\n  reverie inbox --session-stdin       Read human unread counts from the API\n  reverie office plans                Inspect visible provider quotas\n\nAuthentication\n  Set REVERIE_API_URL to HTTPS or loopback HTTP. A laptop uses its installed\n  identity. Humans pipe the reverie_owner token with --session-stdin. Never put\n  credentials on the command line. Reads do not acknowledge messages.\n\nAutomation\n  Most commands emit a versioned JSON result. Plans keeps its existing account\n  list and account object formats. See reverie office plans --help."
 )]
 struct Args {
-    /// Emit a single versioned JSON result.
+    /// Emit a single machine-readable JSON result.
     #[arg(long, global = true)]
     json: bool,
     /// Read a human Office session from a pipe. Never pass the secret as an argument.
@@ -135,7 +138,33 @@ const AUTH: Failure = (
     "Use an installed laptop identity or pipe your current human session with --session-stdin",
 );
 
-fn human_headers(mut input: impl Read) -> Result<String> {
+/// The fixed worker installation inputs. The server still checks the bound identity and scope.
+pub enum Origin<'a> {
+    Host,
+    Worker {
+        api_url: &'a str,
+        session_id: Option<&'a str>,
+        identity_file: Option<&'a Path>,
+    },
+}
+
+/// One authenticated API read issued by a supported Office command.
+pub struct ReadRequest<'a> {
+    pub url: &'a str,
+    pub headers: &'a [(&'static str, String)],
+}
+
+pub enum ReadError {
+    Status(u16),
+    Unavailable,
+}
+
+struct Credentials {
+    session: Option<String>,
+    headers: Vec<(&'static str, String)>,
+}
+
+fn human_cookie(mut input: impl Read) -> Result<String> {
     let mut raw = String::new();
     input
         .by_ref()
@@ -151,17 +180,10 @@ fn human_headers(mut input: impl Read) -> Result<String> {
     {
         return Err(AUTH);
     }
-    Ok(format!("Cookie: reverie_owner={token}\n"))
+    Ok(format!("reverie_owner={token}"))
 }
 
-fn credentials(human: bool) -> Result<(Option<String>, String)> {
-    if human {
-        if io::stdin().is_terminal() || env::var_os("REVERIE_WORKER_IDENTITY_FILE").is_some() {
-            return Err(AUTH);
-        }
-        return Ok((None, human_headers(io::stdin().lock())?));
-    }
-    let id = env::var("REVERIE_SESSION_ID").map_err(|_| AUTH)?;
+fn worker_credentials(id: &str, token: String) -> Result<Credentials> {
     if id.is_empty()
         || id.len() > 100
         || !id
@@ -170,32 +192,94 @@ fn credentials(human: bool) -> Result<(Option<String>, String)> {
     {
         return Err(AUTH);
     }
-    let token = identity::selected().ok().flatten().ok_or(AUTH)?;
-    let header = format!("X-Reverie-Parent-Session: {id}\nX-Reverie-Worker-Identity: {token}\n");
-    Ok((Some(id), header))
+    Ok(Credentials {
+        session: Some(id.to_owned()),
+        headers: vec![
+            ("X-Reverie-Parent-Session", id.to_owned()),
+            ("X-Reverie-Worker-Identity", token),
+        ],
+    })
 }
 
-fn base_url(url: &str) -> Result<&str> {
-    let invalid = (
-        "invalid_server",
-        "Set REVERIE_API_URL to HTTPS or loopback HTTP",
-    );
+fn credentials(human: bool, origin: Origin<'_>) -> Result<Credentials> {
+    if let Origin::Worker {
+        session_id,
+        identity_file,
+        ..
+    } = origin
+    {
+        if human {
+            return Err(AUTH);
+        }
+        let session_id = session_id
+            .filter(|id| {
+                uuid::Uuid::parse_str(id).is_ok_and(|uuid| uuid.hyphenated().to_string() == *id)
+            })
+            .ok_or(AUTH)?;
+        let token = identity_file.and_then(identity::read).ok_or(AUTH)?;
+        return worker_credentials(session_id, token);
+    }
+    if human {
+        if io::stdin().is_terminal() || env::var_os("REVERIE_WORKER_IDENTITY_FILE").is_some() {
+            return Err(AUTH);
+        }
+        return Ok(Credentials {
+            session: None,
+            headers: vec![("Cookie", human_cookie(io::stdin().lock())?)],
+        });
+    }
+    let id = env::var("REVERIE_SESSION_ID").map_err(|_| AUTH)?;
+    let token = selected_worker_identity().ok().flatten().ok_or(AUTH)?;
+    worker_credentials(&id, token)
+}
+
+fn base_url(url: &str, worker: bool) -> Result<&str> {
+    let invalid = if worker {
+        ("invalid_server", "Use the installed HTTP Office address")
+    } else {
+        (
+            "invalid_server",
+            "Set REVERIE_API_URL to HTTPS or loopback HTTP",
+        )
+    };
     let base = url.trim_end_matches('/');
-    let uri = http_uri(base).map_err(|_| invalid)?;
+    let uri: Uri = base.parse().map_err(|_| invalid)?;
+    let authority = uri.authority().ok_or(invalid)?;
     if uri.query().is_some()
         || base.contains('\\')
-        || (uri.scheme_str() != Some("https")
-            && !matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]")))
+        || base.contains('#')
+        || authority.host().is_empty()
+        || authority.as_str().contains('@')
     {
         return Err(invalid);
+    }
+    let local = matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    match (worker, uri.scheme_str()) {
+        (true, Some("http"))
+            if base.len() <= 2048
+                && (authority.as_str() == authority.host()
+                    || authority.port_u16().is_some_and(|port| port != 0)) => {}
+        (false, Some("https")) => {}
+        (false, Some("http")) if local => {}
+        _ => return Err(invalid),
     }
     Ok(base)
 }
 
-fn run(args: &Args) -> Result<(Value, String)> {
-    let url = env::var("REVERIE_API_URL").unwrap_or_default();
-    let base = base_url(&url)?;
-    let (session, headers) = credentials(args.session_stdin)?;
+fn run(
+    args: &Args,
+    origin: Origin<'_>,
+    read: impl FnOnce(ReadRequest<'_>) -> std::result::Result<Value, ReadError>,
+) -> Result<(Value, String)> {
+    let configured;
+    let base = match &origin {
+        Origin::Host => {
+            configured = env::var("REVERIE_API_URL").unwrap_or_default();
+            base_url(&configured, false)?
+        }
+        Origin::Worker { api_url, .. } => base_url(api_url, true)?,
+    };
+    let Credentials { session, headers } = credentials(args.session_stdin, origin)?;
     let plans_path;
     let path: &str = match (&args.command, &session) {
         (Action::Plans { command }, _) => {
@@ -214,18 +298,21 @@ fn run(args: &Args) -> Result<(Value, String)> {
         (_, None) => "/api/v1/chatrooms",
     };
     // Never redirect a session credential or substitute another identity.
-    let value = match request(&format!("{base}{path}"), &headers, "10") {
-        Ok(Response::Data(v)) if v["success"] == true => v,
-        Err(FetchError::Http(401 | 403)) => {
+    let value = match read(ReadRequest {
+        url: &format!("{base}{path}"),
+        headers: &headers,
+    }) {
+        Ok(v) if v["success"] == true => v,
+        Err(ReadError::Status(401 | 403)) => {
             return Err(("refused", "Office refused this identity or action"));
         }
-        Err(FetchError::Http(404)) if matches!(args.command, Action::Plans { .. }) => {
+        Err(ReadError::Status(404)) if matches!(args.command, Action::Plans { .. }) => {
             return Err((
                 "plan_missing",
                 "No matching plan is visible to this session",
             ));
         }
-        Err(FetchError::Http(409)) if matches!(args.command, Action::Plans { .. }) => {
+        Err(ReadError::Status(409)) if matches!(args.command, Action::Plans { .. }) => {
             return Err((
                 "plan_ambiguous",
                 "More than one visible plan has that label. Use the ID from reverie office plans --json",
@@ -298,7 +385,12 @@ fn project(action: &Action, session: Option<&str>, data: &Value) -> Result<(Valu
     Ok((json!({"rooms":visible}), lines.join("\n")))
 }
 
-pub(crate) fn entry(raw: impl Iterator<Item = OsString>) -> ExitCode {
+/// Parse an Office read command and return the chosen output and exit status.
+pub fn entry(
+    raw: impl Iterator<Item = OsString>,
+    origin: Origin<'_>,
+    read: impl FnOnce(ReadRequest<'_>) -> std::result::Result<Value, ReadError>,
+) -> ExitCode {
     let argv: Vec<_> = std::iter::once(OsString::from("reverie"))
         .chain(raw)
         .collect();
@@ -312,7 +404,7 @@ pub(crate) fn entry(raw: impl Iterator<Item = OsString>) -> ExitCode {
         Err(error) => error.exit(),
     };
     let plans = matches!(args.command, Action::Plans { .. });
-    let (text, code) = match run(&args) {
+    let (text, code) = match run(&args, origin, read) {
         Ok((data, text)) => (
             match (args.json, plans) {
                 (false, _) => text,
@@ -363,13 +455,10 @@ mod tests {
         let key = "g".repeat(43);
         let cookie = format!("reverie_owner={key}");
         for value in [key.clone(), format!("{cookie}\n")] {
-            assert_eq!(
-                human_headers(value.as_bytes()).unwrap(),
-                format!("Cookie: {cookie}\n")
-            );
+            assert_eq!(human_cookie(value.as_bytes()).unwrap(), cookie);
         }
         for value in ["x", &format!("{key}\nX: header"), &format!("{key};a=b")] {
-            assert!(human_headers(value.as_bytes()).is_err());
+            assert!(human_cookie(value.as_bytes()).is_err());
         }
         for url in [
             "http://office.example",
@@ -377,10 +466,15 @@ mod tests {
             "http://localhost.example",
             "https://office.example/?t=1",
         ] {
-            assert!(base_url(url).is_err());
+            assert!(base_url(url, false).is_err());
         }
-        assert!(base_url("http://127.0.0.1:3000").is_ok());
-        assert!(base_url("https://office.example/company").is_ok());
+        assert!(base_url("http://127.0.0.1:3000", false).is_ok());
+        assert!(base_url("https://office.example/company", false).is_ok());
+        assert!(base_url("http://reverie:3000/company", true).is_ok());
+        assert!(base_url("http://user@reverie:3000", true).is_err());
+        assert!(base_url("http://reverie:99999", true).is_err());
+        assert!(base_url("http://reverie:0", true).is_err());
+        assert!(base_url("https://reverie:3000", true).is_err());
     }
 
     #[test]

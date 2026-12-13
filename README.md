@@ -83,6 +83,9 @@ The terminal may still be starting or waiting for recovery.
 Plans reads use the same visibility checks as the Plans page. With `--json`,
 `plans` returns the array of visible accounts and `plans show` returns one
 account by exact label or ID. Quote labels with spaces.
+On a boxed employee laptop, use `reverie plans` or
+`reverie plans show "Codex Gmail"`. The installed HTTP Office connection uses
+the native command and the laptop's bound identity.
 
 For focused web tests outside the packaged checks, build
 `nix build .#checks.x86_64-linux.webTestClients`. Use its

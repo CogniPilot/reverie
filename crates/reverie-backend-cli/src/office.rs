@@ -1,15 +1,14 @@
 //! Read the fixed Office launch endpoints using the packaged HTTP/TLS client.
-pub(super) mod client;
-mod identity;
-
 use crate::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderValue, Uri};
+use reverie_office_cli::{Origin, ReadError, selected_worker_identity};
 use serde_json::Value;
 use std::{
     env,
+    ffi::OsString,
     io::{Read, Write},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitCode, Stdio},
 };
 
 const SESSIONS: &str = "/api/v1/sessions";
@@ -58,7 +57,7 @@ fn headers(id: Option<&str>, default_user: &str) -> Result<String> {
     }
     // A boxed laptop proves itself with its own office credential. The office
     // refuses that credential beside a human password, so it is sent alone.
-    if let Some(credential) = identity::selected()? {
+    if let Some(credential) = selected_worker_identity()? {
         HeaderValue::from_str(&credential).map_err(|_| "invalid Reverie laptop credential")?;
         headers.push_str(&format!("X-Reverie-Worker-Identity: {credential}\n"));
         return Ok(headers);
@@ -183,6 +182,21 @@ fn request(url: &str, headers: &str, timeout: &str) -> FetchResult<Response> {
         }
         _ => Err("invalid Reverie API response".into()),
     }
+}
+
+pub(super) fn client_entry(raw: impl Iterator<Item = OsString>) -> ExitCode {
+    reverie_office_cli::entry(raw, Origin::Host, |read| {
+        let headers: String = read
+            .headers
+            .iter()
+            .map(|(name, value)| format!("{name}: {value}\n"))
+            .collect();
+        match request(read.url, &headers, "10") {
+            Ok(Response::Data(value)) => Ok(value),
+            Err(FetchError::Http(status)) => Err(ReadError::Status(status)),
+            _ => Err(ReadError::Unavailable),
+        }
+    })
 }
 
 fn get(base: &str, id: Option<&str>, path: &str, user: &str, timeout: &str) -> FetchResult<Value> {

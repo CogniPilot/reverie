@@ -1501,6 +1501,7 @@ dependencies = [
  "reverie-contracts",
  "reverie-core",
  "reverie-host",
+ "reverie-office-cli",
  "reverie-store",
  "reverie-time-zone",
  "serde",
@@ -1874,6 +1875,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "reverie-office-cli"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "http",
+ "nix",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "reverie-ops-cli"
 version = "0.1.0"
 dependencies = [
@@ -2121,11 +2134,18 @@ dependencies = [
 name = "reverie-worker-client-entry"
 version = "0.1.0"
 dependencies = [
+ "bytes",
+ "http",
+ "http-body-util",
+ "hyper-util",
  "nix",
+ "reverie-http",
+ "reverie-office-cli",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
 ]
 
 [[package]]

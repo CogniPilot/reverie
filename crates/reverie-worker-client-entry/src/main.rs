@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 use std::{ffi::OsString, os::unix::process::CommandExt, process::Command};
 mod install;
+mod office;
 #[cfg(target_os = "linux")]
 mod plan_install;
 #[cfg(target_os = "linux")]
@@ -92,6 +93,9 @@ fn main() -> std::process::ExitCode {
                 std::process::ExitCode::FAILURE
             }
         };
+    }
+    if let Some(status) = office::plans(&args) {
+        return status;
     }
     let error = match command(&args, std::env::vars_os()) {
         Ok(mut command) => command.exec().to_string(),

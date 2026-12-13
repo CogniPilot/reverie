@@ -3,11 +3,10 @@
 //! The office refuses every agent request from a laptop that does not present
 //! this credential. Absence selects the ordinary client path; a selected file
 //! that cannot be trusted fails closed rather than falling back to a password.
-use crate::Result;
 use nix::{fcntl::OFlag, unistd::getuid};
 use std::{
     env,
-    fs::{self, OpenOptions},
+    fs::{self, Metadata, OpenOptions},
     io::Read,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::{Component, Path},
@@ -18,15 +17,18 @@ const LIMIT: usize = 2048;
 const UNAVAILABLE: &str = "this laptop's office credential is unavailable";
 
 /// The credential to present, when the launcher selected one.
-pub(super) fn selected() -> Result<Option<String>> {
+pub fn selected_worker_identity() -> Result<Option<String>, &'static str> {
     match env::var_os(SELECTION) {
         None => Ok(None),
         Some(path) => read(Path::new(&path)).map(Some).ok_or(UNAVAILABLE),
     }
 }
 
-fn read(path: &Path) -> Option<String> {
-    if !canonical(path) || !private_parents(path) {
+pub(super) fn read(path: &Path) -> Option<String> {
+    if !canonical(path)
+        || !private_parents(path)
+        || fs::canonicalize(path).ok()?.as_os_str() != path.as_os_str()
+    {
         return None;
     }
     let flags = OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
@@ -35,19 +37,45 @@ fn read(path: &Path) -> Option<String> {
         .custom_flags(flags.bits())
         .open(path)
         .ok()?;
-    let info = file.metadata().ok()?;
-    if !info.is_file()
-        || info.uid() != getuid().as_raw()
-        || info.mode() & 0o777 != 0o600
-        || info.nlink() != 1
+    let before = file.metadata().ok()?;
+    if !before.is_file()
+        || before.uid() != getuid().as_raw()
+        || before.mode() & 0o777 != 0o600
+        || before.nlink() != 1
+        || !(1..=(LIMIT + 1) as u64).contains(&before.len())
+        || !same_stamp(&before, &fs::symlink_metadata(path).ok()?)
     {
         return None;
     }
     let mut bytes = Vec::new();
-    file.take(LIMIT as u64 + 2).read_to_end(&mut bytes).ok()?;
+    (&file)
+        .take(LIMIT as u64 + 2)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 != before.len()
+        || !same_stamp(&before, &file.metadata().ok()?)
+        || !same_stamp(&before, &fs::symlink_metadata(path).ok()?)
+        || !private_parents(path)
+    {
+        return None;
+    }
     let text = String::from_utf8(bytes).ok()?;
     let token = text.strip_suffix('\n').unwrap_or(&text);
     valid(token).then(|| token.to_owned())
+}
+
+fn same_stamp(a: &Metadata, b: &Metadata) -> bool {
+    a.dev() == b.dev()
+        && a.ino() == b.ino()
+        && a.mode() == b.mode()
+        && a.uid() == b.uid()
+        && a.gid() == b.gid()
+        && a.nlink() == b.nlink()
+        && a.len() == b.len()
+        && a.mtime() == b.mtime()
+        && a.mtime_nsec() == b.mtime_nsec()
+        && a.ctime() == b.ctime()
+        && a.ctime_nsec() == b.ctime_nsec()
 }
 
 fn canonical(path: &Path) -> bool {

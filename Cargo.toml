@@ -62,6 +62,7 @@ reverie-worker-client = { path = "crates/reverie-worker-client" }
 reverie-application = { path = "crates/reverie-application" }
 reverie-deployment = { path = "crates/reverie-deployment" }
 reverie-diagnostics = { path = "crates/reverie-diagnostics" }
+reverie-office-cli = { path = "crates/reverie-office-cli" }
 reverie-elf-bundle = { path = "crates/reverie-elf-bundle" }
 
 # Derived from CogniPilot/rumoca 0bab7e08c42dced38488abd298a4b9bb77d2b0cc.
