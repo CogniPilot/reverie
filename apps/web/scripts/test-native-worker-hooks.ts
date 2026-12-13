@@ -16,6 +16,7 @@ const options = parseArgs({
   options: {
     image: { type: 'string' },
     'worker-exec': { type: 'string' },
+    'owner-store': { type: 'string' },
     'host-tests': { type: 'string' },
     docker: { type: 'string' },
     tmux: { type: 'string' },
@@ -32,12 +33,13 @@ const image = z
   .string()
   .regex(/^sha256:[a-f0-9]{64}$/)
   .parse(required('image'));
-const executable = (name: 'worker-exec' | 'host-tests' | 'docker' | 'tmux') => {
+const executable = (name: 'worker-exec' | 'owner-store' | 'host-tests' | 'docker' | 'tmux') => {
   const path = realpathSync(required(name));
   assert(lstatSync(path).isFile(), `Expected --${name} executable`);
   return path;
 };
 const client = executable('worker-exec'),
+  ownerStore = executable('owner-store'),
   hostTests = executable('host-tests'),
   docker = executable('docker'),
   tmux = executable('tmux');
@@ -118,6 +120,7 @@ async function launch() {
       REVERIE_USERNAME: 'native-fixture-owner',
       REVERIE_PASSWORD: 'Synthetic-only-native!82-orbit',
       REVERIE_OWNER_SETUP: '1',
+      REVERIE_OWNER_STORE_BIN: ownerStore,
       REVERIE_NATIVE_HOOK_FIXTURE: '1',
       ...(process.env.DOCKER_HOST ? { DOCKER_HOST: process.env.DOCKER_HOST } : {}),
     };
@@ -129,6 +132,8 @@ async function launch() {
       image,
       '--worker-exec',
       client,
+      '--owner-store',
+      ownerStore,
       '--host-tests',
       hostTests,
       '--docker',

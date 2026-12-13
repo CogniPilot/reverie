@@ -99,6 +99,7 @@ effect to its owner before retiring a service.
 | Plan catalogue | Discovery, canonical login paths, account aliases, session assignment and the explicit catalogue's discovery boundary | Move owner operations and provider observations |
 | Plan usage and forecasts | Admit readings, publish fixed five-minute samples, and calculate weekly pace, per-agent burn, backtests and move previews. Classify account-wide limits, assess fallback destinations, forecast rebalance needs, and order staff by disruption | Move provider and cost telemetry, terminal notice parsing, and execution of plan moves |
 | Mentions | Matching, paging, and indexed SQLite history reads over one read-only snapshot. Rust returns just the selected message fields | Move membership and the recent in-memory window into Rust |
+| Owner account | Current account snapshot under the existing flock, first-setup claim, atomic account writes and policy marker reconciliation | Move account reads, credential verification, sessions, and request admission into Rust |
 | Last seen and digest positions | Reading, validating, locking, committing and replaying the two existing JSON documents | Move the in-memory advance rules, eviction and batching into the Rust service. Retire the subprocess adapter |
 
 The web service launches the native chat adapter once per feed read or

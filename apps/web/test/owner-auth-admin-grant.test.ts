@@ -7,12 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Fastify, { type FastifyInstance, type FastifyRequest } from 'fastify';
 import fastifyCookie from '@fastify/cookie';
 import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { existsSync, promises as fsp } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { spawn, spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
+import { OwnerAccountTransaction } from '../src/owner-auth/native-store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { ADMIN_ROUTES, adminGrant, registerOwnerPolicy } from '../src/owner-auth/policy.js';
 import { relations, type RelationSources } from '../src/owner-auth/relations.js';
@@ -279,39 +280,40 @@ describe('owner auth: board, admins and the enforce lockout guard', () => {
       expect(store.read()!.totp).toBeUndefined();
     });
 
-    /** Run `between` once, after the flip's checks passed and its account is written to the temp file, before the rename. */
+    /** Run once after the flip's checks passed and before it submits to its waiting lock holder. */
     function beforeCommit(between: () => Promise<unknown>) {
-      const real = fsp.rename.bind(fsp);
+      const real = OwnerAccountTransaction.prototype.submit;
       let left = 1;
-      return vi.spyOn(fsp, 'rename').mockImplementation(async (from, to) => {
-        if (String(to) === store.file && left > 0) {
+      return vi.spyOn(OwnerAccountTransaction.prototype, 'submit').mockImplementation(async function (this: OwnerAccountTransaction, update) {
+        if (update !== undefined && left > 0) {
           left--;
           await between();
         }
-        return real(from, to);
+        return real.call(this, update);
       });
     }
 
     /**
      * A separate node process that removes TOTP through OwnerAuthStore (as the host CLI does). It writes
      * `<gate>.trying` just before it asks for the lock; with `hold`, it then stops inside the lock just
-     * before its rename (writes `<gate>.held`) until `<gate>.go` exists.
+     * before submitting the replacement (writes `<gate>.held`) until `<gate>.go` exists.
      */
     async function writerProcess(gate: string, hold: boolean) {
       const script = join(dir, 'writer.mts');
       await writeFile(script, `
-        import { existsSync, promises as fsp, writeFileSync } from 'node:fs';
+        import { existsSync, writeFileSync } from 'node:fs';
         import { OwnerAuthStore } from ${JSON.stringify(join(CONSOLE_ROOT, 'src/owner-auth/store.ts'))};
+        import { OwnerAccountTransaction } from ${JSON.stringify(join(CONSOLE_ROOT, 'src/owner-auth/native-store.ts'))};
         const [file, gate, hold] = process.argv.slice(2);
         const store = new OwnerAuthStore(file);
         if (hold === 'hold') {
-          const real = fsp.rename.bind(fsp);
-          fsp.rename = async (from, to) => {
-            if (to === file) {
+          const real = OwnerAccountTransaction.prototype.submit;
+          OwnerAccountTransaction.prototype.submit = async function (update) {
+            if (update !== undefined) {
               writeFileSync(gate + '.held', '');
               while (!existsSync(gate + '.go')) await new Promise((r) => setTimeout(r, 20));
             }
-            return real(from, to);
+            return real.call(this, update);
           };
         }
         writeFileSync(gate + '.trying', '');
@@ -428,7 +430,7 @@ describe('owner auth: board, admins and the enforce lockout guard', () => {
         for (let i = 0; i < 250 && spawnSync(flock, ['--nonblock', impatient.lockFile, 'true']).status === 0; i++) await pause(20);
         await expect(impatient.update((a) => { a.policy = 'enforce'; })).rejects.toThrow(/busy.*nothing was written/);
         await expect(admin.setPolicy(impatient, 'enforce', { now: NOW })).rejects.toThrow(/busy/);
-        await expect(impatient.replace({ ...store.read()!, policy: 'off' })).rejects.toThrow(/busy/); // the bootstrap writer too
+        await expect(admin.bootstrap(impatient, USER, { force: true })).rejects.toThrow(/busy/);
       } finally {
         holder.kill('SIGKILL'); // our own test process
       }

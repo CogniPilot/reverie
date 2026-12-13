@@ -10,9 +10,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) struct Document {
-    pub(crate) name: &'static str,
-    pub(crate) lock: &'static str,
+pub(crate) struct Document<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) lock: &'a str,
     pub(crate) temporary: &'static str,
     pub(crate) bound: usize,
     pub(crate) stamp: fn(&File) -> Result<Stamp>,
@@ -35,8 +35,8 @@ pub(crate) enum Edit<T> {
     Replace(Vec<u8>, T),
 }
 
-impl Document {
-    fn load(&self, dir: &Directory) -> Result<Snapshot> {
+impl Document<'_> {
+    pub(crate) fn load(&self, dir: &Directory) -> Result<Snapshot> {
         let Some(mut file) = dir.read_file(self.name)? else {
             need(dir.stamp(self.name)?.is_none(), StoreFault::Changed)?;
             return Ok(Snapshot {
@@ -72,9 +72,20 @@ impl Document {
         apply: impl FnOnce(&Snapshot) -> Result<Edit<T>>,
     ) -> Result<T> {
         let dir = Directory::open(root)?;
+        self.transact(dir, wait, |dir, lock, attempted| {
+            self.edit(dir, lock, apply, attempted)
+        })
+    }
+
+    pub(crate) fn transact<T>(
+        &self,
+        dir: Directory,
+        wait: Duration,
+        apply: impl FnOnce(&Directory, &File, &mut bool) -> Result<T>,
+    ) -> Result<T> {
         let mut attempted = false;
         let result = self.lock(&dir, wait).and_then(|lock| {
-            let edited = self.edit(&dir, &lock, apply, &mut attempted);
+            let edited = apply(&dir, &lock, &mut attempted);
             let checked = finalized(edited, dir.check_lock_named(&lock, self.lock));
             finalized(
                 checked,
@@ -125,7 +136,7 @@ impl Document {
         }
     }
 
-    fn replace(
+    pub(crate) fn replace(
         &self,
         dir: &Directory,
         lock: &File,

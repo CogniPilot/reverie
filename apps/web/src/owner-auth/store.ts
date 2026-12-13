@@ -7,63 +7,20 @@
  * lockout state, the session epoch ("log out everywhere" bumps it) and the enforcement policy.
  *
  * The console and the host CLI (`reverie owner ...`) both edit it, so every read checks the file's
- * mtime and every change is a read-modify-write under a cross-process lock (flock(2) on
- * `<data>/owner-auth.json.lock`, held from the read to the rename) plus a process-local queue. The
- * CLI writes while the console runs; the console notices on its next request.
+ * mtime. The native writer holds flock(2) on `<data>/owner-auth.json.lock` while this adapter
+ * applies an edit to its snapshot. The CLI writes while the console runs, and the console reads
+ * the new account on its next request.
  *
  * The policy is also kept in its own small file, `<data>/owner-auth.policy`, rewritten with every
  * account write. If the account file disappears, a restarted console still knows that owner
  * sign-in was set up and keeps the policy (failing closed) instead of turning it off.
  */
-import { randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
-import { constants as fsConstants, promises as fs, statSync, lstatSync, readFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
+import { promises as fs, statSync, lstatSync, readFileSync } from 'node:fs';
+import { basename, dirname, join } from 'node:path';
 import type { PasswordHash } from '../types.js';
+import { OwnerAccountTransaction, type OwnerAccountAction } from './native-store.js';
 
 const LOCK_WAIT_SECONDS = 10;
-const LOCK_BUSY = 75;
-
-/** flock(2) LOCK_EX on `fd` (an open file description of ours), waiting up to `waitSeconds`. */
-function takeLock(fd: number, lockFile: string, waitSeconds: number): Promise<void> {
-  const flock = process.env.REVERIE_FLOCK_BIN || 'flock';
-  return new Promise((resolve, reject) => {
-    const child = spawn(
-      flock,
-      ['--exclusive', '--wait', String(waitSeconds), '--conflict-exit-code', String(LOCK_BUSY), '3'],
-      {
-        stdio: ['ignore', 'ignore', 'pipe', fd],
-        env: { PATH: process.env.PATH },
-      }
-    );
-    let stderr = '';
-    child.stderr?.on('data', (chunk) => {
-      stderr += String(chunk);
-    });
-    child.on('error', (error) =>
-      reject(
-        new Error(
-          `Cannot lock the owner account (${flock}: ${(error as NodeJS.ErrnoException).code ?? error.message}); nothing was written`
-        )
-      )
-    );
-    child.on('close', (code) => {
-      if (code === 0) resolve();
-      else if (code === LOCK_BUSY)
-        reject(
-          new Error(
-            `The owner account is busy: another writer has held ${lockFile} for ${waitSeconds} s; nothing was written, try again`
-          )
-        );
-      else
-        reject(
-          new Error(
-            `Cannot lock the owner account (flock exit ${code}: ${stderr.trim().slice(0, 200)}); nothing was written`
-          )
-        );
-    });
-  });
-}
 
 export type OwnerPolicy = 'off' | 'log' | 'enforce';
 
@@ -148,27 +105,9 @@ export class OwnerAuthStore {
   }
 
   async writeMarker(policy: OwnerPolicy): Promise<void> {
-    const directory = dirname(this.markerFile);
-    await fs.mkdir(directory, { recursive: true, mode: 0o700 });
-    const temporary = `${this.markerFile}.${randomUUID()}.tmp`;
-    try {
-      const handle = await fs.open(temporary, 'wx', 0o600);
-      try {
-        await handle.writeFile(policy + '\n');
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      await fs.rename(temporary, this.markerFile);
-      const parent = await fs.open(directory, 'r');
-      try {
-        await parent.sync();
-      } finally {
-        await parent.close();
-      }
-    } finally {
-      await fs.rm(temporary, { force: true });
-    }
+    await this.enqueue(async () => {
+      await (await this.transaction('repair-marker', policy)).submit();
+    });
   }
 
   /** The account, or undefined before the host has bootstrapped one. Cheap: re-reads only on change. */
@@ -197,26 +136,21 @@ export class OwnerAuthStore {
     return `${this.file}.lock`;
   }
 
-  /**
-   * Run `body` holding the account lock, so a writer in another process (the host CLI, a second
-   * console) cannot commit between this read and this write. The lock is flock(2) on our own open
-   * file description: `flock` (util-linux) sets it on the descriptor we pass it and exits, and it is
-   * released when we close the descriptor, or by the kernel if this process dies. A lock still busy
-   * after `lockWaitSeconds` fails closed: nothing is written.
-   */
-  private async locked<T>(body: () => Promise<T>): Promise<T> {
-    await fs.mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-    const handle = await fs.open(
-      this.lockFile,
-      fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_APPEND | fsConstants.O_NOFOLLOW,
-      0o600
-    );
-    try {
-      await takeLock(handle.fd, this.lockFile, this.lockWaitSeconds);
-      return await body();
-    } finally {
-      await handle.close();
-    }
+  private async transaction(action: OwnerAccountAction, marker?: OwnerPolicy) {
+    const directory = dirname(this.file);
+    if (action !== 'repair-marker') await fs.mkdir(directory, { recursive: true, mode: 0o700 });
+    const file = join(await fs.realpath(directory), basename(this.file));
+    return new OwnerAccountTransaction(file, this.lockWaitSeconds, action, marker);
+  }
+
+  private enqueue<T>(operation: () => Promise<T>): Promise<T> {
+    const run = this.chain.then(async () => {
+      this.cache = undefined;
+      try { return await operation(); }
+      finally { this.cache = undefined; }
+    });
+    this.chain = run.catch(() => undefined);
+    return run;
   }
 
   /**
@@ -225,18 +159,36 @@ export class OwnerAuthStore {
    * throw to write nothing.
    */
   update<T>(change: (account: OwnerAccount) => T): Promise<T> {
-    const run = this.chain.then(() =>
-      this.locked(async () => {
-        this.cache = undefined;
-        const account = this.read();
-        if (!account) throw new Error('No owner account; bootstrap it with `reverie owner bootstrap`');
-        const result = change(account);
-        await this.write(account);
+    return this.edit(account => {
+      if (!account) throw new Error('No owner account; bootstrap it with `reverie owner bootstrap`');
+      return { account, result: change(account) };
+    });
+  }
+
+  /** Host bootstrap must check the original account under the same lock as browser setup. */
+  bootstrap(make: (current: OwnerAccount | undefined) => OwnerAccount): Promise<OwnerAccount> {
+    return this.edit(current => {
+      const account = make(current);
+      return { account, result: account };
+    });
+  }
+
+  private edit<T>(change: (current: OwnerAccount | undefined) => { account: OwnerAccount; result: T }): Promise<T> {
+    return this.enqueue(async () => {
+      const transaction = await this.transaction('edit');
+      try {
+        const raw = await transaction.snapshot();
+        let current: OwnerAccount | undefined;
+        try { current = raw === null ? undefined : JSON.parse(raw) as OwnerAccount; }
+        catch { throw new Error('Cannot decode the owner account'); }
+        const { account, result } = change(current);
+        if (!(await transaction.submit(JSON.stringify(account, null, 2) + '\n')))
+          throw new Error('The owner account update was not committed');
         return result;
-      })
-    );
-    this.chain = run.catch(() => undefined);
-    return run;
+      } finally {
+        await transaction.close();
+      }
+    });
   }
 
   /** Only genuine absence is unclaimed: unreadable paths, symlinks and old policy markers fail closed. */
@@ -253,48 +205,6 @@ export class OwnerAuthStore {
 
   /** First browser registration competes under the same cross-process lock as every account writer. */
   claim(account: OwnerAccount): Promise<boolean> {
-    const run = this.chain.then(() =>
-      this.locked(async () => {
-        if (!this.isUnclaimed()) return false;
-        // Persist the closed-registration marker FIRST: interruption can require host recovery, never reopen setup.
-        await this.writeMarker('enforce');
-        await this.write(account);
-        return true;
-      })
-    );
-    this.chain = run.catch(() => undefined);
-    return run;
-  }
-
-  /** Create or replace the whole account (host CLI bootstrap only). */
-  replace(account: OwnerAccount): Promise<void> {
-    const run = this.chain.then(() => this.locked(() => this.write(account)));
-    this.chain = run.catch(() => undefined);
-    return run;
-  }
-
-  /** Only under the account lock. */
-  private async write(account: OwnerAccount): Promise<void> {
-    await fs.mkdir(dirname(this.file), { recursive: true, mode: 0o700 });
-    const temporary = `${this.file}.${randomUUID()}.tmp`;
-    const handle = await fs.open(temporary, 'wx', 0o600);
-    const errors: unknown[] = [];
-    try {
-      await handle.writeFile(JSON.stringify(account, null, 2) + '\n');
-      await handle.sync();
-    } catch (error) {
-      errors.push(error);
-    }
-    try {
-      await handle.close();
-    } catch (error) {
-      errors.push(error);
-    }
-    if (errors.length === 1) throw errors[0];
-    if (errors.length > 1) throw new AggregateError(errors, 'Owner account write and close both failed');
-    await fs.rename(temporary, this.file);
-    await fs.chmod(this.file, 0o600);
-    this.cache = undefined;
-    await this.writeMarker(account.policy);
+    return this.enqueue(async () => (await this.transaction('claim')).submit(JSON.stringify(account, null, 2) + '\n'));
   }
 }

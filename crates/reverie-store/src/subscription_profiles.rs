@@ -5,7 +5,7 @@ use crate::private_fs::owned_stamp;
 use reverie_contracts::subscription_profiles_v1::{self as v1, Profile};
 use std::{path::Path, time::Duration};
 
-const DOCUMENT: Document = Document {
+const DOCUMENT: Document<'static> = Document {
     name: v1::FILE_NAME,
     lock: "subscription-profiles.lock",
     temporary: ".subscription-profiles-",

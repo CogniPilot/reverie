@@ -4,6 +4,7 @@ mod claude_launch;
 mod hands_launch;
 mod mention_page;
 mod office;
+mod owner_account;
 mod persistent_ids;
 mod plan_report;
 
@@ -160,6 +161,7 @@ fn main() -> ExitCode {
         Some("--office") => return office::client_entry(raw),
         Some("--plan-report") if raw.next().is_none() => return plan_report::entry(),
         Some("--chat-cursors") => return chat_cursors::entry(raw.collect()),
+        Some("--owner-account") => return owner_account::entry(raw.collect()),
         Some("--mention-page") if raw.next().is_none() => return mention_page::entry(),
         Some("--mention-history") if raw.next().is_none() => return mention_page::history::entry(),
         _ => {}

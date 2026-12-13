@@ -11,6 +11,7 @@ pub mod cycle_plan;
 mod error;
 pub mod memory;
 pub mod operations;
+pub mod owner_account;
 pub mod plan_usage_history;
 mod private_document;
 mod private_fs;

@@ -63,7 +63,7 @@ fn validate_existing(snapshot: &DocumentSnapshot) -> Result<()> {
 }
 
 impl CursorFile {
-    fn document(self) -> Document {
+    fn document(self) -> Document<'static> {
         let (name, lock) = match self {
             Self::Seen => ("chat-last-seen.json", "chat-last-seen.lock"),
             Self::Digest => ("chat-digest-cursor.json", "chat-digest-cursor.lock"),

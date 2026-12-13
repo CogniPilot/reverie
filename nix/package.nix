@@ -80,6 +80,7 @@ let
     checkPhase = ''
       runHook preCheck
       export NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=${rustRouteHandler}/bin/reverie-route-handler
+      export NIX_REVERIE_TEST_OWNER_STORE=${backendNativeCli}/bin/reverie-backend
       export NIX_TEST_RECOVERY_LEDGER=${lib.getExe recoveryLedger}
       export NIX_TEST_GOAL_WORKER_EXEC=${workerExec}/bin/reverie-worker-exec
       export NIX_TEST_GOAL_FIXTURE=${workerWebFixtures}/bin/reverie-goal-custody-fixture
@@ -650,6 +651,7 @@ let
         --prefix PATH : ${lib.getBin pkgs.util-linux}/bin \
         --set REVERIE_NATIVE_FRONT_BIN ${rustFront}/bin/reverie-front \
         --set REVERIE_CHAT_BACKEND ${backendNativeCli}/bin/reverie-backend \
+        --set REVERIE_OWNER_STORE_BIN ${backendNativeCli}/bin/reverie-backend \
         --set REVERIE_RUST_ROUTE_HANDLER ${rustRouteHandler}/bin/reverie-route-handler \
         --add-flags "$out/lib/reverie/dist/index.js"
       runHook postInstall

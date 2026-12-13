@@ -34,6 +34,7 @@ executable in isolated outputs:
 
 ```sh
 nix build .#workerNativeClient --out-link /tmp/native-hook-client
+nix build .#backendNativeCli --out-link /tmp/native-hook-owner-store
 nix develop --command env CARGO_TARGET_DIR=/tmp/native-hook-target \
   cargo test --locked -p reverie-host --lib --no-run --message-format=json
 ```
@@ -45,6 +46,7 @@ test artifact:
 node --import tsx scripts/test-native-worker-hooks.ts \
   --image sha256:IMMUTABLE_WORKER_IMAGE \
   --worker-exec /tmp/native-hook-client/bin/reverie-worker-exec \
+  --owner-store /tmp/native-hook-owner-store/bin/reverie-backend \
   --host-tests /tmp/native-hook-target/debug/deps/reverie_host-ARTIFACT \
   --docker /absolute/path/to/docker --tmux /absolute/path/to/tmux \
   --output /absolute/path/to/synthetic-component-report.json

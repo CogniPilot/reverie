@@ -89,24 +89,28 @@ export async function bootstrap(
   }
   const password = oneTimePassword();
   const now = options.now ?? Date.now();
-  const account: OwnerAccount = {
-    version: 1,
-    accountId: randomUUID(),
-    username: name,
-    password: await hashPassword(password, OWNER_SCRYPT_PARAMS),
-    mustChange: true,
-    oneTimeExpiresAt: now + ONE_TIME_TTL_MS,
-    passwordChangedAt: now,
-    recovery: [],
-    devices: [],
-    services: store.read()?.services ?? [],
-    keepers: store.read()?.keepers ?? [],
-    throttles: {},
-    epoch: (store.read()?.epoch ?? 0) + 1,
-    // `enforce` (a fresh native install) only ever raises the policy; it never lowers one.
-    policy: options.enforce ? 'enforce' : (store.read()?.policy ?? markerPolicy(store)),
-  };
-  await store.replace(account);
+  const hashed = await hashPassword(password, OWNER_SCRYPT_PARAMS);
+  const account = await store.bootstrap(current => {
+    if (current && !options.force)
+      throw new OwnerAdminError('An owner account exists; use reset-password, or --force to replace it entirely');
+    return {
+      version: 1,
+      accountId: randomUUID(),
+      username: name,
+      password: hashed,
+      mustChange: true,
+      oneTimeExpiresAt: now + ONE_TIME_TTL_MS,
+      passwordChangedAt: now,
+      recovery: [],
+      devices: [],
+      services: current?.services ?? [],
+      keepers: current?.keepers ?? [],
+      throttles: {},
+      epoch: (current?.epoch ?? 0) + 1,
+      // A managed install may raise enforcement. Bootstrap does not lower its marker.
+      policy: options.enforce ? 'enforce' : (current?.policy ?? markerPolicy(store)),
+    };
+  });
   await auditAdmin(store, 'owner_bootstrapped', { username: name, replaced: !!options.force, policy: account.policy, ...(options.auditActor ? { actor: options.auditActor } : {}) });
   return { username: name, oneTimePassword: password };
 }

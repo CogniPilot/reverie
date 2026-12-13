@@ -81,6 +81,8 @@ for (const key of Object.keys(process.env)) {
 }
 if (process.env.NIX_REVERIE_TEST_RUST_ROUTE_HANDLER)
   process.env.REVERIE_RUST_ROUTE_HANDLER = process.env.NIX_REVERIE_TEST_RUST_ROUTE_HANDLER;
+if (process.env.NIX_REVERIE_TEST_OWNER_STORE)
+  process.env.REVERIE_OWNER_STORE_BIN = process.env.NIX_REVERIE_TEST_OWNER_STORE;
 
 // Explicitly document the most consequential inherited settings below. The
 // loop above intentionally also catches future container/deployment variables.

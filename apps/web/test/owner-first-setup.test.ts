@@ -98,6 +98,19 @@ describe('first browser account claim', () => {
       expect(store.isUnclaimed()).toBe(true);
     }
   });
+
+  it('permits exactly one concurrent host bootstrap without force', async () => {
+    const result = await Promise.allSettled([
+      admin.bootstrap(store, 'first-operator'),
+      admin.bootstrap(new OwnerAuthStore(store.file), 'second-operator'),
+    ]);
+    const winner = result.find(item => item.status === 'fulfilled');
+    const refused = result.find(item => item.status === 'rejected');
+    expect(winner?.status).toBe('fulfilled');
+    expect(refused?.reason).toMatchObject({ message: expect.stringContaining('An owner account exists') });
+    expect(store.readCurrent()?.username).toBe(winner?.value.username);
+    expect(store.readCurrent()?.epoch).toBe(1);
+  });
   it('rejects invalid names, weak passwords and mismatched confirmation without claiming, and bounds source attempts', async () => {
     expect((await claim({ username: 'a', password: PASSWORD, confirmation: PASSWORD })).statusCode).toBe(400);
     expect((await claim({ username: 'valid', password: 'short', confirmation: 'short' })).statusCode).toBe(400);
@@ -134,13 +147,9 @@ describe('first browser account claim', () => {
     expect(make().setupAvailable()).toBe(false);
     expect(make().policy()).toBe('enforce');
   });
-  it('persists the enforce marker before account exposure, so interrupted setup requires recovery instead of reopening registration', async () => {
-    const original = store.writeMarker.bind(store);
-    vi.spyOn(store, 'writeMarker').mockImplementation(async (policy) => {
-      await original(policy);
-      throw new Error('simulated interruption');
-    });
-    await expect(service.setup('owner-name', PASSWORD, PASSWORD, 'source')).rejects.toThrow('simulated interruption');
+  it('refuses browser setup if only the enforce marker survived an interruption', async () => {
+    await writeFile(store.markerFile, 'enforce\n', { mode: 0o600 });
+    expect((await claim()).statusCode).toBe(409);
     expect(store.read()).toBeUndefined();
     expect(store.readMarker()).toBe('enforce');
     expect(make().setupAvailable()).toBe(false);

@@ -142,9 +142,37 @@ pub(crate) struct Directory {
     file: File,
     path: PathBuf,
     identity: Stamp,
+    mode: DirectoryMode,
+}
+
+#[derive(Clone, Copy)]
+enum DirectoryMode {
+    Private,
+    OwnerWritable,
+}
+
+impl DirectoryMode {
+    fn accepts(self, stamp: &Stamp) -> bool {
+        match self {
+            Self::Private => stamp.private_directory(),
+            Self::OwnerWritable => {
+                stamp.mode & libc::S_IFMT == libc::S_IFDIR
+                    && stamp.uid == uid()
+                    && stamp.mode & 0o022 == 0
+            }
+        }
+    }
 }
 impl Directory {
     pub(crate) fn open(path: &Path) -> Result<Self> {
+        Self::open_mode(path, DirectoryMode::Private)
+    }
+
+    pub(crate) fn open_owner_writable(path: &Path) -> Result<Self> {
+        Self::open_mode(path, DirectoryMode::OwnerWritable)
+    }
+
+    fn open_mode(path: &Path, mode: DirectoryMode) -> Result<Self> {
         need(
             path.is_absolute()
                 && path
@@ -184,7 +212,7 @@ impl Directory {
             .map_err(StoreError::io)
             .and_then(|metadata| {
                 let identity = Stamp::from_metadata(&metadata);
-                need(identity.private_directory(), StoreFault::PrivateDirectory)?;
+                need(mode.accepts(&identity), StoreFault::PrivateDirectory)?;
                 Ok(identity)
             });
         let identity = match checked {
@@ -195,6 +223,7 @@ impl Directory {
             file,
             path: path.to_owned(),
             identity,
+            mode,
         })
     }
     pub(crate) fn path(&self) -> &Path {
@@ -266,8 +295,10 @@ impl Directory {
         }
     }
     pub(crate) fn check(&self) -> Result<()> {
-        let other = Self::open(&self.path).map_err(|cause| StoreError::DirectoryRecheck {
-            cause: Box::new(cause),
+        let other = Self::open_mode(&self.path, self.mode).map_err(|cause| {
+            StoreError::DirectoryRecheck {
+                cause: Box::new(cause),
+            }
         })?;
         let same = self.identity.same_inode(&other.identity);
         other.close_as(CloseRole::Recheck)?;

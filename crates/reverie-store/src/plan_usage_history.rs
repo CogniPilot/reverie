@@ -17,14 +17,14 @@ use std::{
     time::Duration,
 };
 
-const DOCUMENT: Document = Document {
+const DOCUMENT: Document<'static> = Document {
     name: FILE,
     lock: "plan-usage-history.lock",
     temporary: ".plan-usage-history-",
     bound: MAX_FILE_BYTES,
     stamp: owned_stamp,
 };
-const MARKS: Document = Document {
+const MARKS: Document<'static> = Document {
     name: MARKS_FILE,
     lock: "plan-usage-marks.lock",
     temporary: ".plan-usage-marks-",

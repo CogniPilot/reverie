@@ -440,6 +440,8 @@ jobs:
         run: |
           set -euo pipefail
           nix build .#browserRuntime --out-link "$RUNNER_TEMP/browser-runtime" --print-build-logs
+          owner_store=$(nix build .#backendNativeCli --no-link --max-jobs 2 --cores 2 --print-out-paths)
+          export PATH="$owner_store/bin:$PATH"
           nix develop --command npm ci --prefix apps/web --ignore-scripts
           nix develop --command node apps/web/scripts/fix-node-pty.mjs
           nix develop --command node apps/web/scripts/prepare-test-vendor.mjs
@@ -562,6 +564,7 @@ jobs:
           client="$RUNNER_TEMP/native-hook-client"
           test ! -e "$client" && test ! -L "$client"
           nix build .#workerNativeClient --out-link "$client" --print-build-logs --no-write-lock-file --max-jobs 2 --cores 2
+          nix build .#backendNativeCli --out-link "$RUNNER_TEMP/native-hook-owner-store" --print-build-logs --no-write-lock-file --max-jobs 2 --cores 2
           # The image archive keeps no store reference to its guest helper, and a restored store
           # cache may lack it; the test compares the guest copy with this exact declared path.
           child="$RUNNER_TEMP/native-hook-worker-child"
@@ -595,6 +598,7 @@ jobs:
             node --import tsx scripts/test-native-worker-hooks.ts \
               --image "$(cat "$GITHUB_WORKSPACE/acceptance/native-hook-image-id")" \
               --worker-exec "$RUNNER_TEMP/native-hook-client/bin/reverie-worker-exec" \
+              --owner-store "$RUNNER_TEMP/native-hook-owner-store/bin/reverie-backend" \
               --host-tests "$host_test" --docker "$(command -v docker)" --tmux "$(command -v tmux)" \
               --output "$GITHUB_WORKSPACE/acceptance/native-hooks.json"
           ' 2>&1 | tee acceptance/native-hooks.log
@@ -894,6 +898,7 @@ jobs:
           nix build .#checks.x86_64-linux.webTestClients --max-jobs 2 --cores 2 --out-link "$RUNNER_TEMP/clients"
           echo "$RUNNER_TEMP/clients/reverie-backend/bin" >> "$GITHUB_PATH"
           echo "NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=$RUNNER_TEMP/clients/route-handler/bin/reverie-route-handler" >> "$GITHUB_ENV"
+          echo "NIX_REVERIE_TEST_OWNER_STORE=$RUNNER_TEMP/clients/reverie-backend/bin/reverie-backend" >> "$GITHUB_ENV"
       - name: Run every default web test and enforce source coverage
         working-directory: apps/web
         env:

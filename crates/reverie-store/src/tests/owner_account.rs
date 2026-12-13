@@ -1,0 +1,199 @@
+use super::{Tree, inject, injected};
+use crate::{
+    StoreError,
+    faults::{self, Point},
+    owner_account::{Operation, Policy, transact},
+    private_fs::{CloseRole, Directory},
+};
+use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
+
+const FIRST: &[u8] = b"{\n  \"policy\": \"enforce\",\n  \"name\": \"synthetic\"\n}\n";
+const SECOND: &[u8] = b"{\"policy\":\"log\",\"futureField\":\"\\ud800\"}\n";
+
+#[test]
+fn claim_edit_and_repair_keep_exact_account_bytes_and_sync_the_policy() {
+    let tree = Tree::new();
+    let account = tree.root.join("owner-auth.json");
+    let marker = tree.root.join("owner-auth.policy");
+    fs::set_permissions(&tree.root, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        transact(&account, Operation::Claim, Duration::ZERO, |before| {
+            assert!(before.is_none());
+            Ok(Some(FIRST.to_vec()))
+        })
+        .unwrap()
+    );
+    assert_eq!(fs::read(&account).unwrap(), FIRST);
+    assert_eq!(fs::read(&marker).unwrap(), b"enforce\n");
+    assert!(
+        !transact(&account, Operation::Claim, Duration::ZERO, |_| panic!(
+            "duplicate setup"
+        ))
+        .unwrap()
+    );
+    assert!(
+        transact(&account, Operation::Edit, Duration::ZERO, |before| {
+            assert_eq!(before, Some(FIRST));
+            Ok(Some(SECOND.to_vec()))
+        })
+        .unwrap()
+    );
+    assert_eq!(fs::read(&account).unwrap(), SECOND);
+    for path in [&account, &marker] {
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    fs::remove_file(&marker).unwrap();
+    assert!(
+        !transact(
+            &account,
+            Operation::RepairMarker(Policy::Enforce),
+            Duration::ZERO,
+            |_| panic!("stale policy")
+        )
+        .unwrap()
+    );
+    assert!(!marker.exists());
+    assert!(
+        transact(
+            &account,
+            Operation::RepairMarker(Policy::Log),
+            Duration::ZERO,
+            |_| panic!("read current policy")
+        )
+        .unwrap()
+    );
+    assert_eq!(fs::read(&marker).unwrap(), b"log\n");
+}
+
+#[test]
+fn existing_marker_closes_setup_and_external_flock_excludes_the_writer() {
+    let tree = Tree::new();
+    let account = tree.root.join("owner-auth.json");
+    let marker = tree.root.join("owner-auth.policy");
+    fs::write(&marker, b"enforce\n").unwrap();
+    let dir = Directory::open(&tree.root).unwrap();
+    let lock = dir.lock_named("owner-auth.json.lock").unwrap();
+    let error = transact(&account, Operation::Edit, Duration::ZERO, |_| {
+        panic!("locked")
+    })
+    .unwrap_err();
+    assert_eq!(error.code(), "STORE_LOCK_BUSY");
+    drop(lock);
+    assert!(
+        !transact(&account, Operation::Claim, Duration::ZERO, |_| panic!(
+            "setup is closed"
+        ))
+        .unwrap()
+    );
+    assert!(!account.exists());
+    assert!(!transact(&account, Operation::Edit, Duration::ZERO, |_| Ok(None)).unwrap());
+    assert_eq!(fs::read(&marker).unwrap(), b"enforce\n");
+    assert!(!account.exists());
+}
+
+#[test]
+fn interrupted_first_claim_leaves_the_enforced_setup_barrier() {
+    let tree = Tree::new();
+    let account = tree.root.join("owner-auth.json");
+    let marker = tree.root.join("owner-auth.policy");
+    inject(|point, path| {
+        if point == Point::BeforeRename && path.join("owner-auth.policy").exists() {
+            Err(injected())
+        } else {
+            Ok(())
+        }
+    });
+    let error = transact(&account, Operation::Claim, Duration::ZERO, |_| {
+        Ok(Some(FIRST.to_vec()))
+    })
+    .unwrap_err();
+    assert!(error.is_uncertain());
+    assert_eq!(fs::read(marker).unwrap(), b"enforce\n");
+    assert!(!account.exists());
+    faults::reset();
+    assert!(
+        !transact(&account, Operation::Claim, Duration::ZERO, |_| panic!(
+            "interrupted setup reopened"
+        ))
+        .unwrap()
+    );
+}
+
+#[test]
+fn account_preparation_faults_preserve_the_previous_account_and_marker() {
+    for (write, sync, close) in [
+        (true, false, false),
+        (false, true, false),
+        (false, false, true),
+        (true, false, true),
+    ] {
+        let tree = Tree::new();
+        let account = tree.root.join("owner-auth.json");
+        let marker = tree.root.join("owner-auth.policy");
+        assert!(
+            transact(&account, Operation::Claim, Duration::ZERO, |_| {
+                Ok(Some(FIRST.to_vec()))
+            })
+            .unwrap()
+        );
+        faults::STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            state.fail_write = write;
+            state.close = close.then_some(CloseRole::Temporary);
+        });
+        inject(move |point, _| {
+            if sync && point == Point::FileSync {
+                Err(injected())
+            } else {
+                Ok(())
+            }
+        });
+        let error = transact(&account, Operation::Edit, Duration::ZERO, |_| {
+            Ok(Some(SECOND.to_vec()))
+        })
+        .unwrap_err();
+        assert!(!error.is_uncertain());
+        if write && close {
+            assert!(matches!(error, StoreError::Finalization { .. }));
+        }
+        assert_eq!(fs::read(&account).unwrap(), FIRST);
+        assert_eq!(fs::read(&marker).unwrap(), b"enforce\n");
+        assert_eq!(fs::read_dir(&tree.root).unwrap().count(), 3);
+        assert_eq!(tree.fd_count(), 0);
+    }
+}
+
+#[test]
+fn lost_acknowledgment_after_account_publication_remains_uncertain() {
+    for failure in [Point::DirectorySync, Point::FileSync] {
+        let tree = Tree::new();
+        let account = tree.root.join("owner-auth.json");
+        let marker = tree.root.join("owner-auth.policy");
+        assert!(
+            transact(&account, Operation::Claim, Duration::ZERO, |_| {
+                Ok(Some(FIRST.to_vec()))
+            })
+            .unwrap()
+        );
+        let published = account.clone();
+        inject(move |point, _| {
+            if point == failure && fs::read(&published).unwrap() == SECOND {
+                Err(injected())
+            } else {
+                Ok(())
+            }
+        });
+        let error = transact(&account, Operation::Edit, Duration::ZERO, |_| {
+            Ok(Some(SECOND.to_vec()))
+        })
+        .unwrap_err();
+        assert!(error.is_uncertain());
+        assert_eq!(fs::read(&account).unwrap(), SECOND);
+        assert_eq!(fs::read(&marker).unwrap(), b"enforce\n");
+        assert_eq!(fs::read_dir(&tree.root).unwrap().count(), 3);
+        assert_eq!(tree.fd_count(), 0);
+    }
+}
