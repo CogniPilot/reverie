@@ -1,7 +1,7 @@
 use super::{Point, Tree, faults, fs, inject, injected};
 use crate::plan_usage_history::refresh;
 use reverie_contracts::plan_usage_history_v1::{FILE, History, MARKS_FILE, Observation, Request};
-use std::{os::unix::fs::PermissionsExt, path::Path};
+use std::{fs::File, os::unix::fs::PermissionsExt, path::Path, time::SystemTime};
 
 fn request(root: &Path, at: u64, observations: Vec<Observation>) -> Request {
     Request {
@@ -30,7 +30,7 @@ fn concurrent_refreshes_keep_each_accounts_samples() {
             let root = &tree.root;
             scope.spawn(move || {
                 let receipt = refresh(request(root, 600_000, vec![provider(account, 23)]));
-                assert!(receipt.saved);
+                assert!(receipt.saved, "{:?}", receipt.error_code);
                 assert_eq!(receipt.error_code, None);
             });
         }
@@ -46,6 +46,25 @@ fn concurrent_refreshes_keep_each_accounts_samples() {
         fs::metadata(file).unwrap().permissions().mode() & 0o777,
         0o600
     );
+}
+
+#[test]
+fn lock_metadata_refresh_keeps_the_same_private_inode() {
+    let tree = Tree::new();
+    let lock = tree.root.join("plan-usage-history.lock");
+    let mut checked = false;
+    inject(move |point, _| {
+        if point == Point::BeforeLockPathCheck && !checked {
+            File::open(&lock)
+                .unwrap()
+                .set_modified(SystemTime::UNIX_EPOCH)
+                .unwrap();
+            checked = true;
+        }
+        Ok(())
+    });
+    let receipt = refresh(request(&tree.root, 600_000, vec![provider("primary", 23)]));
+    assert!(receipt.saved, "{:?}", receipt.error_code);
 }
 
 #[test]

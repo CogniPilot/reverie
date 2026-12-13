@@ -381,8 +381,14 @@ impl Directory {
     }
     pub(crate) fn check_lock_named(&self, file: &File, leaf: &str) -> Result<()> {
         let value = private_stamp(file)?;
+        #[cfg(test)]
+        crate::faults::hit(crate::faults::Point::BeforeLockPathCheck, &self.path)?;
+        // The creator can finish chmod(0600) while another writer opens this
+        // inode. Locks carry no data revision. Check both names for custody
+        // and require them to identify the same inode.
         need(
-            self.stamp(leaf)?.as_ref() == Some(&value),
+            self.stamp(leaf)?
+                .is_some_and(|path| path.private_file() && path.same_inode(&value)),
             StoreFault::LockRebound,
         )
     }
