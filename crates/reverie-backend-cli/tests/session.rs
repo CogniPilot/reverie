@@ -7,7 +7,7 @@ use std::{
     net::{TcpListener, TcpStream},
     os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
-    process::{Command, Output},
+    process::{Command, Output, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
         mpsc,
@@ -61,6 +61,15 @@ impl Fixture {
         replies: Vec<(String, Value)>,
         configure: impl FnOnce(&mut Command),
     ) -> (Output, Vec<String>) {
+        self.run_sequence_with_input(replies, configure, None)
+    }
+
+    fn run_sequence_with_input(
+        &self,
+        replies: Vec<(String, Value)>,
+        configure: impl FnOnce(&mut Command),
+        input: Option<&str>,
+    ) -> (Output, Vec<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/office///", listener.local_addr().unwrap());
         let count = replies.len();
@@ -78,14 +87,31 @@ impl Fixture {
         });
         let mut cmd = self.command(&url);
         configure(&mut cmd);
-        let output = cmd.output().unwrap();
+        let output = if let Some(input) = input {
+            let mut child = cmd
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            child.wait_with_output().unwrap()
+        } else {
+            cmd.output().unwrap()
+        };
         let requests = (0..count)
             .map(|_| {
                 receive
                     .recv_timeout(Duration::from_secs(5))
                     .unwrap_or_else(|error| {
                         panic!(
-                            "API exchange did not finish: {error}: {}",
+                            "API exchange did not finish: {error}; stdout: {}; stderr: {}",
+                            String::from_utf8_lossy(&output.stdout),
                             String::from_utf8_lossy(&output.stderr)
                         )
                     })
@@ -127,6 +153,20 @@ fn assert_refused(output: &Output, reason: &str) {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+/// Build sandboxes can expose an ancestor owned by a uid outside the namespace.
+fn ancestry_admits_no_other_writer(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let me = fs::metadata(path).unwrap().uid();
+    path.ancestors().skip(1).all(|directory| {
+        fs::symlink_metadata(directory).is_ok_and(|info| {
+            let sticky_root = info.uid() == 0 && info.mode() & 0o1000 != 0;
+            info.is_dir()
+                && (info.uid() == 0 || info.uid() == me)
+                && (info.mode() & 0o022 == 0 || sticky_root)
+        })
+    })
 }
 
 fn continuity_replies(sessions: Value, members: Value, binding: &str) -> Vec<(String, Value)> {
@@ -362,25 +402,57 @@ fn office_plans_uses_the_scoped_read_and_preserves_account_json() {
     let token = format!("fixture.{}", "a".repeat(64));
     fs::write(&identity, &token).unwrap();
     fs::set_permissions(&identity, fs::Permissions::from_mode(0o600)).unwrap();
+    let trusted = ancestry_admits_no_other_writer(&identity);
     let name = "Codex & Co";
+    let args = ["--office", "plans", "show", name, "--json"];
+    if !trusted {
+        let output = fixture
+            .command("http://127.0.0.1:1")
+            .args(args)
+            .env("REVERIE_WORKER_IDENTITY_FILE", &identity)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let denial: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(denial["success"], false);
+        assert!(
+            denial["error"]
+                .as_str()
+                .unwrap()
+                .contains("installed laptop identity")
+        );
+    }
+    let cookie = "q".repeat(43);
     let account = json!({"id":"acct-test","label":name,"pace":{"weekly":20},"extension":"kept"});
-    let (output, request) = fixture.run(
-        "200 OK",
-        json!({"success":true,"data":{"result":account,"text":"Week 20%"}}),
+    let response = json!({"success":true,"data":{"result":account,"text":"Week 20%"}});
+    let (output, requests) = fixture.run_sequence_with_input(
+        vec![("200 OK".into(), response)],
         |cmd| {
-            cmd.args(["--office", "plans", "show", name, "--json"])
-                .env("REVERIE_WORKER_IDENTITY_FILE", &identity);
+            cmd.args(args);
+            if trusted {
+                cmd.env("REVERIE_WORKER_IDENTITY_FILE", &identity);
+            } else {
+                cmd.arg("--session-stdin")
+                    .env_remove("REVERIE_WORKER_IDENTITY_FILE");
+            }
         },
+        (!trusted).then_some(cookie.as_str()),
     );
     assert!(output.status.success(), "{output:?}");
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout).unwrap(),
         account
     );
+    let request = &requests[0];
     assert!(
         request.starts_with("GET /office/api/v1/plans?view=terminal&name=Codex%20%26%20Co HTTP/")
     );
-    assert!(request.contains(&format!("X-Reverie-Worker-Identity: {token}\r\n")));
+    if trusted {
+        assert!(request.contains(&format!("X-Reverie-Worker-Identity: {token}\r\n")));
+    } else {
+        assert!(request.contains(&format!("Cookie: reverie_owner={cookie}\r\n")));
+        assert!(!request.contains("X-Reverie-Worker-Identity:"));
+    }
     assert!(!request.contains("Authorization:"));
 }
 

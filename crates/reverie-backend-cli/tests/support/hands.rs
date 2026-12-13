@@ -175,22 +175,6 @@ fn hands_refuses_office_denial_and_private_settings_aliases() {
     assert!(!directory.join("profile.txt").exists());
 }
 
-/// Whether every directory above `path` belongs to root or to this user and
-/// is writable by nobody else: the condition under which the harness trusts a
-/// credential file found there.
-fn ancestry_admits_no_other_writer(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let me = fs::metadata(path).unwrap().uid();
-    path.ancestors().skip(1).all(|directory| {
-        fs::symlink_metadata(directory).is_ok_and(|info| {
-            let sticky_root = info.uid() == 0 && info.mode() & 0o1000 != 0;
-            info.is_dir()
-                && (info.uid() == 0 || info.uid() == me)
-                && (info.mode() & 0o022 == 0 || sticky_root)
-        })
-    })
-}
-
 #[test]
 fn hands_presents_the_laptop_credential_alone_and_fails_closed_without_it() {
     let fixture = Fixture::create();
