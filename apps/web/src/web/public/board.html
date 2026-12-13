@@ -323,7 +323,7 @@
         clockTimer = null,
         readyForActions = false;
       // Choices need a board that has loaded while visible. A refresh does not take them away: the first click into the frame
-      // is what focuses it and starts one, so an inert section would drop that click, and a stale choice is refused by ifRev.
+      // is what focuses it and starts one. The server checks the displayed decision when saving a choice.
       function boardActionState(ready) {
         readyForActions = ready;
         document.getElementById('sec-decisions').inert = !ready;
@@ -1130,6 +1130,8 @@
       // A card shows the summary, the named recommendation and the trade-off; the full text folds away. Voting uses the chat
       // room's own vote path (the owner votes as "user"); a decision is marked decided with the board's clear path.
       const cardErr = {};
+      const savingChoices = new Set();
+      let cardsKey;
       function recLine(rec, label) {
         if (!rec) return '<div class="rec none">No recommendation yet</div>';
         return `<div class="rec">Recommended: <b>${esc(label || rec.option)}</b>${rec.reason ? ' — ' + esc(rec.reason) : ''}<div class="who">by ${esc(rec.by)}</div></div>`;
@@ -1179,6 +1181,10 @@
         return j;
       }
       function cards() {
+        // Focus and polling can refresh other panels between pointerdown and click.
+        const key = JSON.stringify([B.decisions, B.polls, B.pollNotes, B.structuredDecisionWrites, cardErr, [...savingChoices]]);
+        if (cardsKey === key) return;
+        cardsKey = key;
         const open = (B.decisions || []).filter((d) => !d.clearedAt).sort((a, b) => a.at - b.at);
         const polls = (B.polls || []).slice().sort((x, y) => (x.createdAt || 0) - (y.createdAt || 0));
         const waiting = polls.filter((p) => !(p.ownerVote || []).length);
@@ -1213,22 +1219,35 @@
           ),
         ].join('');
         const root = document.getElementById('sec-decisions');
+        for (const id of savingChoices) {
+          const card = root.querySelector(`[data-key="${CSS.escape('d:' + id)}"]`);
+          card?.querySelectorAll('button').forEach(button => (button.disabled = true));
+          card?.setAttribute('aria-busy', 'true');
+        }
         root.querySelectorAll('[data-decide]').forEach(
           (b) =>
             (b.onclick = async () => {
-              if (B.structuredDecisionWrites !== true) return;
-              const key = 'd:' + b.dataset.decide;
-              root
-                .querySelectorAll(`[data-key="${CSS.escape(key)}"] button`)
-                .forEach((button) => (button.disabled = true));
+              const id = b.dataset.decide;
+              if (B.structuredDecisionWrites !== true || savingChoices.has(id)) return;
+              const key = 'd:' + id;
+              const token = B.decisionKeys?.[id];
+              savingChoices.add(id);
+              cards();
               try {
-                await post(`/api/board/decisions/${encodeURIComponent(b.dataset.decide)}/choose`, {
+                const result = await post(`/api/board/decisions/${encodeURIComponent(id)}/choose`, {
                   option: b.dataset.opt,
-                  ifRev: B.rev,
+                  ...(typeof token === 'string' ? { ifDecision: token } : { ifRev: B.rev }),
                 });
                 delete cardErr[key];
+                // Close on the audited write receipt, without waiting for the full Board read.
+                const item = result.data?.item;
+                if (B && item?.id === id && item.clearedAt && result.data.rev >= B.rev)
+                  B.decisions = B.decisions.map(d => d.id === id ? item : d);
               } catch (e) {
                 cardErr[key] = 'Choice not saved: ' + e.message;
+              } finally {
+                savingChoices.delete(id);
+                if (B) cards();
               }
               await load(false, true);
             })

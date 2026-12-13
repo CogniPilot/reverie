@@ -33,6 +33,25 @@ it('renders real choice buttons and recommendation; a click sends the exact owne
   expect(f.document.querySelector('.hint')!.textContent).toContain('does not execute');
 });
 
+it('keeps the pressed button across unrelated refreshes and closes on the choice receipt before the next read', async () => {
+  const decision = { id: 'snapshot', text: 'Publish?', at: 1, options: ['Approve', 'Hold'] };
+  const f = fixture(decision);
+  const button = f.document.querySelector<HTMLButtonElement>('[data-opt="Hold"]')!;
+  new vm.Script('B.rev++; B.decisionKeys = {snapshot: "a".repeat(64)}; cards();').runInContext(f.context);
+  expect(button.isConnected).toBe(true);
+  f.fetch.mockResolvedValueOnce({ ok: true, json: async () => ({ success: true, data: {
+    rev: 9, item: { ...decision, clearedAt: 2, chosen: 'Hold' },
+  } }) });
+  button.click();
+  expect(f.document.querySelector('[aria-busy] button:enabled')).toBeNull();
+  await vi.waitFor(() => expect(f.load).toHaveBeenCalledOnce());
+  expect(f.fetch).toHaveBeenCalledWith('/api/board/decisions/snapshot/choose', expect.objectContaining({
+    body: JSON.stringify({ option: 'Hold', ifDecision: 'a'.repeat(64) }),
+  }));
+  expect(f.document.querySelector('.dcard')).toBeNull();
+  expect(f.document.querySelector('#decided b')?.textContent).toBe('Hold');
+});
+
 it('preserves legacy prose without inventing choices, and explains how its author can repair it', () => {
   const f = fixture({ id: 'old', text: 'Approve, Hold, or Reject in prose', at: 1 });
   expect(f.document.querySelectorAll('[data-decide]')).toHaveLength(0);

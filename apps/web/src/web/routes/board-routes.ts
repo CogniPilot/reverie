@@ -129,6 +129,8 @@ const ImportInput = z.object({ content: z.unknown().optional(), schedule: z.unkn
 const ISSUE_FIELDS = Object.keys(IssueSchema.shape) as (keyof Issue)[];
 /** GET /api/board?known=: the state key the caller already holds, or empty to ask for one. */
 const BoardKnownQuerySchema = z.object({ known: z.string().max(80).optional() });
+const decisionKey = (decision: BoardState['decisions'][number]) =>
+  createHash('sha256').update(JSON.stringify(DecisionSchema.parse(decision))).digest('hex');
 /**
  * What the stored part of a Board view depends on: the board revision, and the employee ids and names the display owners
  * (`ownerIds`) are resolved against. Equal keys mean equal cards, decisions and owners.
@@ -460,7 +462,10 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       if (known === undefined) return { ...state, ...live, ownerIds } satisfies BoardView;
       const stateKey = boardStateKey(state.rev, company.employees);
       if (known === stateKey) return { rev: state.rev, ...live, stateKey, unchanged: true } satisfies BoardRefresh;
-      return { ...state, ...live, ownerIds, stateKey } satisfies BoardView & { stateKey: string };
+      const decisionKeys = c.kind === 'owner'
+        ? Object.fromEntries(state.decisions.filter(d => !d.clearedAt).map(d => [d.id, decisionKey(d)]))
+        : undefined;
+      return { ...state, ...live, ownerIds, stateKey, decisionKeys } satisfies BoardView & { stateKey: string };
     })
   );
   app.get('/api/board/issues/:id', async (req, reply) =>
@@ -737,11 +742,16 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       const c = caller(req);
       if (c.kind !== 'owner') throw new BoardError('Only the verified owner may choose a decision option', 403);
       requireDecisionWrites();
-      const body = parse(z.object({ option: z.string().trim().min(1).max(200) }).merge(IfRev).strict(), req.body);
+      const body = parse(z.object({
+        option: z.string().trim().min(1).max(200),
+        ifDecision: z.string().regex(/^[0-9a-f]{64}$/).optional(),
+      }).merge(IfRev).strict(), req.body);
       return write(c, 'decision-choose', body.ifRev, { id: req.params.id, option: body.option }, s => {
         const decision = s.decisions.find(d => d.id === req.params.id);
         if (!decision) throw new BoardError(`No decision ${req.params.id}`, 404);
         if (decision.clearedAt) throw new BoardError('This decision is already decided or dismissed', 409);
+        if (body.ifDecision !== undefined && body.ifDecision !== decisionKey(decision))
+          throw new BoardError('This decision changed. Review the updated card before choosing.', 409);
         const option = decision.options?.find(o => o === body.option);
         if (!option) throw new BoardError('Choose one of the options provided by the author', 400);
         decision.chosen = option;

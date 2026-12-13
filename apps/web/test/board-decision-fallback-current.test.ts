@@ -83,6 +83,23 @@ async function fixture(mode?: boolean, existingStore?: BoardStore) {
   return { app, store, deps, audit, broadcast };
 }
 
+it('allows unrelated Board activity but rejects changes to the displayed decision and repeat choices', async () => {
+  const { app, store, audit } = await fixture(true);
+  const read = async () => (await app.inject('/api/board?known=')).json().data.decisionKeys.pending;
+  const choose = (ifDecision: string) => app.inject({
+    method: 'POST', url: '/api/board/decisions/pending/choose', payload: { option: 'Hold', ifDecision },
+  });
+  const original = await read();
+  expect(original).toMatch(/^[a-f0-9]{64}$/);
+  await store.update({}, state => { state.decisions[1].text = 'Different question'; });
+  expect((await choose(original)).statusCode).toBe(409);
+  const updated = await read();
+  await store.update({}, state => { state.decisions[0].text = 'Unrelated edit'; });
+  expect((await choose(updated)).statusCode).toBe(200);
+  expect((await choose(updated)).statusCode).toBe(409);
+  expect(audit).toHaveBeenCalledOnce();
+});
+
 const gatedRequests = [
   {
     label: 'create',

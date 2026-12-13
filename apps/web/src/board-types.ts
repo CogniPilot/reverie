@@ -264,6 +264,8 @@ export interface BoardPin {
 
 /** GET /api/board. */
 export interface BoardView extends BoardState {
+  /** Owner choice preconditions for open decisions, independent of other Board writes. */
+  decisionKeys?: Record<string, string>;
   /** Startup-only write availability; not persisted Board data or an authority grant. */
   structuredDecisionWrites?: boolean;
   /** Current authenticated caller; derived by the Board's actual write gates. */
