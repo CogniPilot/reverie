@@ -166,6 +166,7 @@
       let data = '',
         reservations = [],
         task = null,
+        typingTimer = null,
         revision = 0;
       const owner = Object.freeze({
         sessionId,
@@ -189,7 +190,17 @@
           changed(owner);
           return true;
         },
+        // While another frame waits for delivery, group printable keystrokes in
+        // the original session's reserved buffer. Never move the deadline as
+        // more text arrives. Enter, navigation and a session switch flush now.
+        flushTyped() {
+          if (!app._inputFlights?.has(sessionId) && !app._pendingDeliveries?.get(sessionId)?.length)
+            return owner.flush();
+          typingTimer ??= setTimeout(() => void owner.flush(), 120);
+        },
         flush() {
+          clearTimeout(typingTimer);
+          typingTimer = null;
           if (task) return task;
           if (!data) return Promise.resolve(true);
           const original = data;
@@ -219,7 +230,7 @@
             return accepted;
           })().finally(() => {
             task = null;
-            if (data)
+            if (data && typingTimer === null)
               queueMicrotask(() => {
                 void owner.flush();
               });

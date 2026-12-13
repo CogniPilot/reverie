@@ -42,6 +42,7 @@ export interface RawInputBuffer {
   readonly data: string;
   readonly revision: number;
   append(text: string): boolean;
+  flushTyped(): void;
   flush(): Promise<boolean>;
 }
 export interface InputApp {

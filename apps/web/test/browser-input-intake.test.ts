@@ -28,6 +28,38 @@ function pageIntake(now = () => performance.now()): Intake {
 }
 afterEach(() => vi.useRealTimers());
 
+it('batches typing behind a slow terminal write and flushes the exact reserved bytes on Enter', async () => {
+  let release!: () => void;
+  const delay = new Promise<void>(done => { release = done; });
+  const writes: string[] = [];
+  const fixture = browserInputFixture();
+  const app = await fixture.page(async (_url, options) => {
+    writes.push(JSON.parse(String(options?.body)).input);
+    await delay;
+    return Response.json({ success: true, data: {} });
+  });
+  try {
+    const buffer = app._createRawInputBuffer('session-1');
+    buffer.append('a');
+    buffer.flushTyped();
+    await vi.waitFor(() => expect(writes).toEqual(['a']));
+    for (const key of 'bcdef') {
+      expect(buffer.append(key)).toBe(true);
+      buffer.flushTyped();
+      await Promise.resolve();
+    }
+    expect(buffer.data).toBe('bcdef');
+    buffer.append('\r');
+    expect(await buffer.flush()).toBe(true);
+    release();
+    await vi.waitFor(() => expect(writes).toEqual(['a', 'bcdef\r']));
+    expect(fixture.intake(app).snapshot().chars).toBe(0);
+  } finally {
+    release();
+    await fixture.close();
+  }
+});
+
 it('binds one canonical page owner once; local reservation handles grant no second journal binding', () => {
   const owner = pageIntake(),
     journal = {};

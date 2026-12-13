@@ -1818,22 +1818,24 @@ Object.assign(ReverieApp.prototype, {
           return;
         }
 
-        // Regular chars — flush immediately if typed after a gap (>50ms),
-        // otherwise batch via microtask to coalesce rapid keystrokes (paste).
+        // Send the first character immediately. If delivery has fallen behind,
+        // let the original input buffer batch the following printable keys.
         const now = performance.now();
         if (now - this._lastKeystrokeTime > 50) {
-          // Single char after a gap — send immediately, no setTimeout latency
           if (this._inputFlushTimeout) {
             clearTimeout(this._inputFlushTimeout);
             this._inputFlushTimeout = null;
           }
           this._lastKeystrokeTime = now;
-          flushInput();
+          inputOwner.flushTyped();
         } else {
-          // Rapid sequence (paste or fast typing) — coalesce via microtask
+          // Coalesce characters emitted together in one event loop turn.
           this._lastKeystrokeTime = now;
           if (!this._inputFlushTimeout) {
-            this._inputFlushTimeout = setTimeout(flushInput, 0);
+            this._inputFlushTimeout = setTimeout(() => {
+              this._inputFlushTimeout = null;
+              inputOwner.flushTyped();
+            }, 0);
           }
         }
       }
