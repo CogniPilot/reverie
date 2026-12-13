@@ -57,6 +57,8 @@ original office again and reports both results; `check-storage` and
 The running office still uses TypeScript for HTTP authentication and routing.
 The [owner API specification](spec/SPEC_0001_OWNER_OPERATIONS.md) defines the
 acceptance checks for moving each workflow to the standalone Rust service.
+The [Rust migration roadmap](docs/typescript-migration.md) breaks that work into
+independently testable pull requests for the service, browser and CLI.
 
 ## Automatic startup
 
