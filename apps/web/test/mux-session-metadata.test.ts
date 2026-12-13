@@ -27,6 +27,7 @@ beforeEach(async () => {
   vi.mocked(storage.unlink).mockReset().mockImplementation(actual.unlink);
 });
 afterEach(async () => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   for (const directory of directories.splice(0)) await rm(directory, { recursive: true, force: true });
 });
@@ -229,6 +230,9 @@ it('isolates a failing diagnostic and observers after installing the original ho
 it.each(['write', 'file-sync', 'directory-sync', 'directory-close'] as const)(
   'does not acknowledge publication when its actual descriptor %s boundary fails',
   async (phase) => {
+    // A pre-rename failure schedules a real retry. Settle it here, before a
+    // later test installs its own rename observer or the fixture is removed.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     const f = await fixture(),
       primary = new Error('private descriptor boundary failure');
     const actual = await vi.importActual<typeof storage>('node:fs/promises');
@@ -266,7 +270,14 @@ it.each(['write', 'file-sync', 'directory-sync', 'directory-close'] as const)(
     if (phase.startsWith('directory')) incident(f.store);
     else expect(f.store.getStatus()).toMatchObject({ kind: 'retrying' });
     if (phase.startsWith('directory')) expect(JSON.parse(await readFile(f.file, 'utf8'))[0].name).toBe('original');
-    else expect(storage.rename).not.toHaveBeenCalled();
+    else {
+      expect(storage.rename).not.toHaveBeenCalled();
+      vi.mocked(storage.open).mockImplementation(actual.open);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await f.store.flush();
+      expect(storage.rename).toHaveBeenCalledOnce();
+      expect(JSON.parse(await readFile(f.file, 'utf8'))[0].name).toBe('original');
+    }
   }
 );
 
