@@ -48,18 +48,43 @@ pub(crate) fn resolve(cwd: &str, path: &str) -> String {
 
 /// Node `normalizeString`: drops empty and `.` segments and folds `..` into its parent.
 fn segments(path: &str, above_root: bool) -> String {
-    let mut kept: Vec<&str> = Vec::new();
-    for segment in path.split('/') {
-        match segment {
-            "" | "." => {}
-            ".." if kept.last().is_some_and(|last| *last != "..") => {
-                kept.pop();
-            }
-            ".." if !above_root => {}
-            other => kept.push(other),
+    fold_segments(path.split('/'), "", ".", "..", above_root).join("/")
+}
+
+/// The catalogue compares Node's lexical paths without losing UTF-16 units.
+#[cfg(target_os = "linux")]
+pub(crate) fn absolute_units(path: &[u16]) -> Vec<&[u16]> {
+    const DOT: u16 = b'.' as u16;
+    fold_segments(
+        path.split(|unit| *unit == u16::from(b'/')),
+        &[],
+        &[DOT],
+        &[DOT, DOT],
+        false,
+    )
+}
+
+fn fold_segments<T: Copy + PartialEq>(
+    segments: impl Iterator<Item = T>,
+    empty: T,
+    dot: T,
+    parent: T,
+    above_root: bool,
+) -> Vec<T> {
+    let mut kept = Vec::new();
+    for segment in segments {
+        if segment == empty || segment == dot {
+            continue;
+        }
+        if segment != parent {
+            kept.push(segment);
+        } else if kept.last().is_some_and(|last| *last != parent) {
+            kept.pop();
+        } else if above_root {
+            kept.push(parent);
         }
     }
-    kept.join("/")
+    kept
 }
 
 #[cfg(test)]

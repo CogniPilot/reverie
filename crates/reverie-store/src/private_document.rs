@@ -1,0 +1,154 @@
+//! Bounded updates of a single document in an already private data directory.
+use crate::error::{Result, StoreError, StoreFault, finalized, need};
+use crate::private_fs::{self, CloseRole, Directory, Stamp};
+use crate::transaction;
+use std::{
+    fs::File,
+    io::ErrorKind,
+    path::Path,
+    thread,
+    time::{Duration, Instant},
+};
+
+pub(crate) struct Document {
+    pub(crate) name: &'static str,
+    pub(crate) lock: &'static str,
+    pub(crate) temporary: &'static str,
+    pub(crate) bound: usize,
+    pub(crate) stamp: fn(&File) -> Result<Stamp>,
+}
+
+pub(crate) struct Snapshot {
+    pub(crate) bytes: Vec<u8>,
+    stamp: Option<Stamp>,
+}
+
+impl Snapshot {
+    pub(crate) fn existing(&self) -> Option<&[u8]> {
+        self.stamp.as_ref().map(|_| self.bytes.as_slice())
+    }
+}
+
+pub(crate) enum Edit<T> {
+    Keep(T),
+    Confirm(T),
+    Replace(Vec<u8>, T),
+}
+
+impl Document {
+    fn load(&self, dir: &Directory) -> Result<Snapshot> {
+        let Some(mut file) = dir.read_file(self.name)? else {
+            need(dir.stamp(self.name)?.is_none(), StoreFault::Changed)?;
+            return Ok(Snapshot {
+                bytes: Vec::new(),
+                stamp: None,
+            });
+        };
+        let result = (|| {
+            let stamp = (self.stamp)(&file)?;
+            let bytes = private_fs::read_bounded(&mut file, self.bound)?;
+            need(
+                (self.stamp)(&file)? == stamp && dir.stamp(self.name)?.as_ref() == Some(&stamp),
+                StoreFault::Changed,
+            )?;
+            Ok(Snapshot {
+                bytes,
+                stamp: Some(stamp),
+            })
+        })();
+        finalized(result, private_fs::close(file, CloseRole::Data, dir.path()))
+    }
+
+    pub(crate) fn read(&self, root: &Path) -> Result<Snapshot> {
+        let dir = Directory::open(root)?;
+        let result = finalized(self.load(&dir), dir.check());
+        finalized(result, dir.close())
+    }
+
+    pub(crate) fn update<T>(
+        &self,
+        root: &Path,
+        wait: Duration,
+        apply: impl FnOnce(&Snapshot) -> Result<Edit<T>>,
+    ) -> Result<T> {
+        let dir = Directory::open(root)?;
+        let mut attempted = false;
+        let result = self.lock(&dir, wait).and_then(|lock| {
+            let edited = self.edit(&dir, &lock, apply, &mut attempted);
+            let checked = finalized(edited, dir.check_lock_named(&lock, self.lock));
+            finalized(
+                checked,
+                private_fs::close(lock, CloseRole::Lock, dir.path()),
+            )
+        });
+        let result = finalized(finalized(result, dir.check()), dir.close());
+        if attempted {
+            result.map_err(StoreError::uncertain)
+        } else {
+            result
+        }
+    }
+
+    fn lock(&self, dir: &Directory, wait: Duration) -> Result<File> {
+        let start = Instant::now();
+        loop {
+            let result = dir.lock_named(self.lock);
+            let busy = matches!(&result, Err(StoreError::Io { fault: StoreFault::LockBusy, source })
+                if source.kind() == ErrorKind::WouldBlock);
+            let remaining = wait.saturating_sub(start.elapsed());
+            if !busy || remaining.is_zero() {
+                return result;
+            }
+            thread::sleep(remaining.min(Duration::from_millis(5)));
+        }
+    }
+
+    fn edit<T>(
+        &self,
+        dir: &Directory,
+        lock: &File,
+        apply: impl FnOnce(&Snapshot) -> Result<Edit<T>>,
+        attempted: &mut bool,
+    ) -> Result<T> {
+        let before = self.load(dir)?;
+        match apply(&before)? {
+            Edit::Keep(value) => Ok(value),
+            Edit::Confirm(value) => {
+                dir.sync()?;
+                need(dir.stamp(self.name)? == before.stamp, StoreFault::Changed)?;
+                Ok(value)
+            }
+            Edit::Replace(bytes, value) => {
+                self.replace(dir, lock, &before, &bytes, attempted)?;
+                Ok(value)
+            }
+        }
+    }
+
+    fn replace(
+        &self,
+        dir: &Directory,
+        lock: &File,
+        before: &Snapshot,
+        bytes: &[u8],
+        attempted: &mut bool,
+    ) -> Result<()> {
+        need(bytes.len() <= self.bound, StoreFault::StoreBound)?;
+        let temp = transaction::prepare(dir, bytes, self.bound, self.temporary)?;
+        let result = (|| {
+            dir.check()?;
+            dir.check_lock_named(lock, self.lock)?;
+            need(dir.stamp(self.name)? == before.stamp, StoreFault::Changed)?;
+            temp.check(dir)?;
+            *attempted = true;
+            dir.publish_named(&temp.name, self.name, before.stamp.is_none())?;
+            dir.sync()?;
+            let actual = self.load(dir)?;
+            need(
+                actual.bytes == bytes && actual.stamp == Some(temp.stamp()?),
+                StoreFault::Changed,
+            )
+        })();
+        finalized(result, temp.cleanup(dir))
+    }
+}

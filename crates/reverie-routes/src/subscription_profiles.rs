@@ -3,15 +3,19 @@
 //! profiles only inspects credential metadata.
 use crate::node_path::{join, resolve};
 use reverie_contracts::subscription_profiles_v1::{
-    self as v1, JsString, MAX_FILE_BYTES, Modes, PlanAccount, Platform, Profile, Provider, Refusal,
-    Request, Response,
+    self as v1, FILE_NAME, JsString, MAX_FILE_BYTES, Modes, PlanAccount, Platform, Profile,
+    Provider, Refusal, Request, Response,
 };
 use std::collections::HashSet;
 use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::PathBuf;
 
-const FILE: &str = "subscription-profiles.json";
+#[cfg(target_os = "linux")]
+mod mutation;
+#[cfg(target_os = "linux")]
+pub use mutation::change_profile;
+
 const ACCOUNT_DIRS: [(Provider, &str); 2] = [
     (Provider::Anthropic, ".claude-accounts"),
     (Provider::Openai, ".codex-accounts"),
@@ -160,7 +164,7 @@ fn load_profiles(request: &Request) -> Result<Option<Loaded>, Refusal> {
         return Err(Refusal::Platform);
     }
     let host = Host { cwd: &request.cwd };
-    let loaded = match host.read(&join(&[&request.data_dir, FILE]))? {
+    let loaded = match host.read(&join(&[&request.data_dir, FILE_NAME]))? {
         Contents::Found(raw) => v1::parse_file(&raw, Platform::Posix)
             .ok()
             .map(|profiles| Loaded {

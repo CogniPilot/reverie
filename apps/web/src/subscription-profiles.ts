@@ -1,9 +1,6 @@
 /** Named subscription profiles. Stores paths and labels only; credentials stay with each CLI. */
-import fs from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { z } from 'zod';
+import { join, resolve } from 'node:path';
 import { getDataDir } from './config/instance.js';
 import { handlerPath } from './rust-routes/config.js';
 import { nativeRequest } from './native-request.js';
@@ -11,18 +8,14 @@ import type { PlanAccount } from './plan-accounts.js';
 import { getCli, listClis } from './config/cli-registry/registry.js';
 import { ensureOpenCodeSubscriptionAuth } from './opencode-subscription-auth.js';
 
-export const subscriptionProviderSchema = z.enum(['anthropic', 'openai']);
-export type SubscriptionProvider = z.infer<typeof subscriptionProviderSchema>;
-export const subscriptionProfileSchema = z
-  .object({
-    id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,63}$/),
-    label: z.string().trim().min(1).max(64),
-    provider: subscriptionProviderSchema,
-    configDir: z.string().refine(isAbsolute, 'Account directory must be absolute'),
-    openCodeDataDir: z.string().refine(isAbsolute, 'OpenCode data directory must be absolute'),
-  })
-  .strict();
-export type SubscriptionProfile = z.infer<typeof subscriptionProfileSchema>;
+export type SubscriptionProvider = 'anthropic' | 'openai';
+export interface SubscriptionProfile {
+  id: string;
+  label: string;
+  provider: SubscriptionProvider;
+  configDir: string;
+  openCodeDataDir: string;
+}
 export type SubscriptionSelection = Pick<SubscriptionProfile, 'id' | 'label' | 'provider'>;
 
 export function defaultSubscriptionProfiles(): SubscriptionProfile[] {
@@ -90,106 +83,76 @@ export async function subscriptionCatalogue<K extends keyof Catalogues>(
   return result.data;
 }
 
-let writing: Promise<unknown> = Promise.resolve();
-
-/** Thrown when another profile already has the label (compared ignoring case), so two plans never share a name. */
 export class DuplicateLabelError extends Error {}
-
-function refuseDuplicateLabel(others: SubscriptionProfile[], label: string): void {
-  const key = label.trim().toLowerCase();
-  if (others.some((p) => p.label.trim().toLowerCase() === key)) throw new DuplicateLabelError('Another account already has that name');
+export class ProfileStoreUnavailable extends Error {}
+export class ProfileWriteUnconfirmed extends Error {
+  constructor() {
+    super('The account update could not be confirmed. Refresh the account list before trying again.');
+  }
 }
 
-export function addSubscriptionProfile(input: {
+type ProfileMutation =
+  | { kind: 'add'; label: number[]; provider: SubscriptionProvider; configDir?: number[] }
+  | { kind: 'rename'; id: number[]; label: number[] }
+  | { kind: 'remove'; id: number[] };
+
+type MutationReceipt = { profile: SubscriptionProfile | null; from?: string };
+type MutationReply =
+  | { success: true; data: MutationReceipt }
+  | { success: false; error: string; errorCode: string };
+
+function codeUnits(value: string): number[] {
+  return Array.from({ length: value.length }, (_, index) => value.charCodeAt(index));
+}
+
+async function changeProfile(mutation: ProfileMutation): Promise<MutationReceipt> {
+  const handler = handlerPath(process.env);
+  const input = JSON.stringify({ request: subscriptionProfileRequest(), mutation });
+  let reply: MutationReply;
+  try {
+    reply = JSON.parse(await nativeRequest(handler, ['--profile-mutation'], input, 8 * 1024 * 1024));
+  } catch {
+    // If the helper disappears after dispatch, the publication may already exist.
+    throw new ProfileWriteUnconfirmed();
+  }
+  if (reply?.success === true && reply.data && typeof reply.data === 'object' && 'profile' in reply.data)
+    return reply.data;
+  if (reply?.success !== false) throw new ProfileWriteUnconfirmed();
+  switch (reply.errorCode) {
+    case 'DUPLICATE_LABEL': throw new DuplicateLabelError(reply.error);
+    case 'STORE_UNAVAILABLE': throw new ProfileStoreUnavailable(reply.error);
+    case 'WRITE_UNCONFIRMED': throw new ProfileWriteUnconfirmed();
+    default: throw new Error(reply.error);
+  }
+}
+
+export async function addSubscriptionProfile(input: {
   label: string;
   provider: SubscriptionProvider;
   configDir?: string;
 }): Promise<SubscriptionProfile> {
-  const result = writing.then(async () => {
-    const profiles = await readSubscriptionProfiles();
-    if (profiles.length >= 32) throw new Error('At most 32 account profiles are supported');
-    refuseDuplicateLabel(profiles, input.label);
-    const id = `${input.provider}-${randomUUID().slice(0, 8)}`;
-    const configDir = input.configDir || join(getDataDir(), 'accounts', id);
-    const profile = subscriptionProfileSchema.parse({
-      ...input,
-      id,
-      configDir,
-      openCodeDataDir: join(getDataDir(), 'accounts', id, 'opencode-data'),
-    });
-    if (profiles.some((p) => p.provider === profile.provider && resolve(p.configDir) === resolve(profile.configDir)))
-      throw new Error('That login directory already has a profile');
-    const path = join(getDataDir(), 'subscription-profiles.json');
-    await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    const tmp = `${path}.${randomUUID()}.tmp`;
-    try {
-      await fs.writeFile(tmp, JSON.stringify([...profiles, profile], null, 2) + '\n', { mode: 0o600 });
-      await fs.rename(tmp, path);
-    } finally {
-      await fs.rm(tmp, { force: true });
-    }
-    return profile;
+  const { profile } = await changeProfile({
+    kind: 'add',
+    label: codeUnits(input.label),
+    provider: input.provider,
+    configDir: input.configDir ? codeUnits(input.configDir) : undefined,
   });
-  writing = result.catch(() => {});
-  return result;
+  if (!profile) throw new ProfileWriteUnconfirmed();
+  return profile;
 }
 
-/**
- * Label-only update. Materializes the built-in defaults on first use, like an addition does. Returns the
- * renamed profile with the label it replaced, read inside the write chain so a concurrent rename cannot skew it.
- */
-export function renameSubscriptionProfile(
+export async function renameSubscriptionProfile(
   id: string,
   label: string
 ): Promise<{ profile: SubscriptionProfile; from: string } | null> {
-  const result = writing.then(async () => {
-    const profiles = await readSubscriptionProfiles();
-    const index = profiles.findIndex((p) => p.id === id);
-    if (index < 0) return null;
-    refuseDuplicateLabel(profiles.filter((_, i) => i !== index), label);
-    const renamed = subscriptionProfileSchema.parse({ ...profiles[index], label });
-    const next = profiles.map((p, i) => (i === index ? renamed : p));
-    const path = join(getDataDir(), 'subscription-profiles.json');
-    await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    const tmp = `${path}.${randomUUID()}.tmp`;
-    try {
-      await fs.writeFile(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
-      await fs.rename(tmp, path);
-    } finally {
-      await fs.rm(tmp, { force: true });
-    }
-    return { profile: renamed, from: profiles[index].label };
-  });
-  writing = result.catch(() => {});
-  return result;
+  const { profile, from } = await changeProfile({ kind: 'rename', id: codeUnits(id), label: codeUnits(label) });
+  if (!profile) return null;
+  if (typeof from !== 'string') throw new ProfileWriteUnconfirmed();
+  return { profile, from };
 }
 
-/**
- * Unlist a profile. Only the entry goes: the login directory and everything in it stay on disk (a
- * removed account can be listed again by pointing a new profile at the same directory), and the
- * default profiles can also be unlisted. Returns the removed profile, or null when there is no such id.
- */
-/** Thrown for the one refusal that is bad input; any other error from a remove is a failure of ours. */
-
-export function removeSubscriptionProfile(id: string): Promise<SubscriptionProfile | null> {
-  const result = writing.then(async () => {
-    const profiles = await readSubscriptionProfiles();
-    const index = profiles.findIndex((p) => p.id === id);
-    if (index < 0) return null;
-    const next = profiles.filter((_, i) => i !== index);
-    const path = join(getDataDir(), 'subscription-profiles.json');
-    await fs.mkdir(dirname(path), { recursive: true, mode: 0o700 });
-    const tmp = `${path}.${randomUUID()}.tmp`;
-    try {
-      await fs.writeFile(tmp, JSON.stringify(next, null, 2) + '\n', { mode: 0o600 });
-      await fs.rename(tmp, path);
-    } finally {
-      await fs.rm(tmp, { force: true });
-    }
-    return profiles[index];
-  });
-  writing = result.catch(() => {});
-  return result;
+export async function removeSubscriptionProfile(id: string): Promise<SubscriptionProfile | null> {
+  return (await changeProfile({ kind: 'remove', id: codeUnits(id) })).profile;
 }
 
 /** Resolve by existing registry capabilities, so custom CLI entries can take the same profiles. */

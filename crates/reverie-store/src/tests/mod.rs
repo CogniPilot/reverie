@@ -15,6 +15,7 @@ mod chat_cursors;
 mod failures;
 mod locked_read;
 mod storage;
+mod subscription_profiles;
 mod threaded;
 
 const E: &str = "11111111-1111-4111-8111-111111111111";

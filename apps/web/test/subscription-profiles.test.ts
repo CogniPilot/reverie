@@ -6,6 +6,7 @@ import { getDataDir } from '../src/config/instance.js';
 import {
   defaultSubscriptionProfiles,
   addSubscriptionProfile,
+  DuplicateLabelError,
   readSubscriptionProfiles,
   renameSubscriptionProfile,
   selectedSubscription,
@@ -66,6 +67,33 @@ describe('named subscription profiles', () => {
     await fs.writeFile(path, '{broken');
     await expect(addSubscriptionProfile({ label: 'Other', provider: 'openai' })).rejects.toThrow('invalid');
     expect(await fs.readFile(path, 'utf8')).toBe('{broken');
+  });
+  it('publishes the existing JSON format, retaining JavaScript string values and login paths', async () => {
+    const path = join(getDataDir(), 'subscription-profiles.json');
+    const created = await addSubscriptionProfile({ label: ' Oslo \ud801 ', provider: 'openai', configDir: '/login/\ud801' });
+    await addSubscriptionProfile({ label: 'Oslo \ud802', provider: 'openai', configDir: '/login/\ud802' });
+    await expect(addSubscriptionProfile({ label: 'Other', provider: 'openai', configDir: '/login/./\ud801/' }))
+      .rejects.toThrow('That login directory already has a profile');
+    const renamed = await renameSubscriptionProfile(created.id, 'North \ud801');
+    expect(renamed?.from).toBe('Oslo \ud801');
+    expect(renamed?.profile).toEqual({ ...created, label: 'North \ud801' });
+    const profiles = await readSubscriptionProfiles();
+    expect(await fs.readFile(path, 'utf8')).toBe(JSON.stringify(profiles, null, 2) + '\n');
+  });
+  it('makes concurrent case-insensitive renames contend for the same label', async () => {
+    const [a, b] = await Promise.all([
+      addSubscriptionProfile({ label: 'First', provider: 'openai' }),
+      addSubscriptionProfile({ label: 'Second', provider: 'anthropic' }),
+    ]);
+    const outcomes = await Promise.allSettled([
+      renameSubscriptionProfile(a.id, 'ΟΣ'),
+      renameSubscriptionProfile(b.id, 'ος'),
+    ]);
+    expect(outcomes.filter(outcome => outcome.status === 'fulfilled')).toHaveLength(1);
+    expect(outcomes.find(outcome => outcome.status === 'rejected')?.reason).toBeInstanceOf(DuplicateLabelError);
+    const profiles = await readSubscriptionProfiles();
+    expect(profiles.filter(profile => profile.label.toLowerCase() === 'ος')).toHaveLength(1);
+    expect(profiles.map(profile => profile.id)).toEqual(expect.arrayContaining([a.id, b.id]));
   });
   it('recognizes a long account-directory name until an explicit catalogue unlists it', async () => {
     const home = await fs.mkdtemp(join(tmpdir(), 'long-plan-alias-'));

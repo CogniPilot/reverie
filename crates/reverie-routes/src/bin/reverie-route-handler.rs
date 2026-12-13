@@ -1,4 +1,4 @@
-//! The Rust route handler child. It receives frames or a single catalogue
+//! The Rust route handler child. It receives frames or a single account
 //! request on stdin, starts no processes and reads no environment.
 use reverie_contracts::subscription_profiles_v1::{MAX_REQUEST_BYTES, Refusal, Response};
 use reverie_routes::subscription_profiles::{read_catalogue, read_plan_catalogue};
@@ -34,6 +34,8 @@ fn main() -> ExitCode {
     let result = match args.as_slice() {
         [option] if option == "--profile-catalogue" => catalogue(read_catalogue),
         [option] if option == "--plan-catalogue" => catalogue(read_plan_catalogue),
+        #[cfg(target_os = "linux")]
+        [option] if option == "--profile-mutation" => catalogue(reverie_routes::subscription_profiles::change_profile),
         [option, value] if option == "--generation" => match value.parse::<u64>() {
             Ok(generation) if generation != 0 => channel(generation),
             _ => Err("invalid generation".into()),

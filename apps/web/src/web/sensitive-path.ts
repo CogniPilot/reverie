@@ -40,12 +40,16 @@ const PRIVATE_RUNTIME_FILE =
   /^(?:hook-secret|state[^/]*\.json|(?:users|settings|push-keys|push-subscriptions|subscription-profiles|custom-model-hosts|webhook|webviews|remote-hosts|remote-cases|docker-hosts|docker-cases|intents|external-chat|embassy-guest|chatrooms|company|company-research|mux-sessions|subagent-parents|subagent-window-states|linked-cases|clis|plan-usage-history|docker-env-applied|update-status)\.json)(?:\.(?:bak|[^/]*tmp))?$/;
 // The append-only audit logs hold deleted message text and reports.
 const PRIVATE_RUNTIME_LOG = /^(?:chatrooms\.json\.audit|admin-audit)\.jsonl(?:\.(?:bak|[^/]*tmp))?$/;
+// Native document publication uses random temporary leaves in the same directory.
+const PRIVATE_NATIVE_DOCUMENT =
+  /^(?:\.(?:subscription-profiles|chat-cursors)-[a-f0-9]{32}|(?:chat-last-seen|chat-digest-cursor)\.json|(?:subscription-profiles|chat-last-seen|chat-digest-cursor)\.lock)$/;
 // chatroom-files-deleted holds the files of deleted channels (kept for the audit log, never cleaned up automatically).
 const PRIVATE_RUNTIME_TREE =
   /^(?:certs|accounts|embassy-guest|docker-seeds|cred-seeds|custom-model-configs|chatroom-files-deleted)(?:\/|$)/;
 
 function isPrivateRuntimeMember(member: string): boolean {
-  return PRIVATE_RUNTIME_FILE.test(member) || PRIVATE_RUNTIME_LOG.test(member) || PRIVATE_RUNTIME_TREE.test(member);
+  return PRIVATE_RUNTIME_FILE.test(member) || PRIVATE_RUNTIME_LOG.test(member) ||
+    PRIVATE_NATIVE_DOCUMENT.test(member) || PRIVATE_RUNTIME_TREE.test(member);
 }
 
 const SENSITIVE_PATTERNS: RegExp[] = [

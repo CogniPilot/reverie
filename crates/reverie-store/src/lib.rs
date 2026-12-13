@@ -10,10 +10,12 @@ pub mod cycle_plan;
 mod error;
 pub mod memory;
 pub mod operations;
+mod private_document;
 mod private_fs;
 pub mod profiles;
 pub mod recovery_ledger;
 pub mod storage_identity;
+pub mod subscription_profiles;
 mod transaction;
 pub mod worker_storage;
 

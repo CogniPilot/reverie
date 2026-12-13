@@ -5,7 +5,7 @@ import { z } from 'zod';
 import { CompanyStore } from '../../src/company-store.js';
 import { EmployeeSchema, EmployeePermissionsSchema, CompanySettingsSchema } from '../../src/company-types.js';
 import { StateStore } from '../../src/state-store.js';
-import { subscriptionProfileSchema } from '../../src/subscription-profiles.js';
+import type { SubscriptionProfile } from '../../src/subscription-profiles.js';
 import type { SessionState } from '../../src/types.js';
 
 const uuid = z.string().uuid();
@@ -85,15 +85,13 @@ export async function seedPlanOffice(input: unknown) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
   }
-  const profiles = ['a', 'b'].map((letter) =>
-    subscriptionProfileSchema.parse({
-      id: 'ci-plan-' + letter,
-      label: 'CI Plan ' + letter.toUpperCase(),
-      provider: 'anthropic',
-      configDir: '/fixture/accounts/plan-' + letter,
-      openCodeDataDir: '/fixture/accounts/plan-' + letter + '/opencode-data',
-    })
-  );
+  const profiles = ['a', 'b'].map((letter): SubscriptionProfile => ({
+    id: 'ci-plan-' + letter,
+    label: 'CI Plan ' + letter.toUpperCase(),
+    provider: 'anthropic',
+    configDir: '/fixture/accounts/plan-' + letter,
+    openCodeDataDir: '/fixture/accounts/plan-' + letter + '/opencode-data',
+  }));
   for (const profile of profiles) {
     await privateDirectory(profile.configDir);
     await createFile(profile.configDir + '/.credentials.json', {

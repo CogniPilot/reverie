@@ -1,5 +1,7 @@
 //! `JSON.stringify` of the route's reply objects, in their construction order: schema keys, then `modes`.
-use super::{MAX_RESPONSE_BYTES, Modes, PlanAccount, Profile, Refusal, Response};
+use super::{
+    InvalidFile, MAX_FILE_BYTES, MAX_RESPONSE_BYTES, Modes, PlanAccount, Profile, Refusal, Response,
+};
 use crate::js_json::quote;
 
 const INVALID_FILE: &str = r#"{"success":false,"error":"Subscription profile file is invalid; it has not been changed","errorCode":"OPERATION_FAILED"}"#;
@@ -23,7 +25,7 @@ pub fn catalogue_response(profiles: &[Profile]) -> Result<Response, Refusal> {
 
 fn response(profiles: &[Profile], modes: Option<&Modes>) -> Result<Response, Refusal> {
     list_response("profiles", profiles, |body, profile| {
-        append_profile_fields(body, profile);
+        append_profile_fields(body, profile, "");
         if let Some(modes) = modes {
             append_modes(body, modes.of(profile.provider));
         }
@@ -57,21 +59,48 @@ fn append_plan_fields(body: &mut String, account: &PlanAccount) {
     body.push_str(r#","isDefault":"#);
     body.push_str(if account.is_default { "true" } else { "false" });
     body.push_str(r#","profile":{"#);
-    append_profile_fields(body, profile);
+    append_profile_fields(body, profile, "");
     body.push('}');
 }
 
-fn append_profile_fields(body: &mut String, profile: &Profile) {
-    body.push_str(r#""id":"#);
-    quote(body, profile.id.units());
-    body.push_str(r#","label":"#);
-    quote(body, profile.label.units());
-    body.push_str(r#","provider":""#);
-    body.push_str(profile.provider.as_str());
-    body.push_str(r#"","configDir":"#);
-    quote(body, profile.config_dir.units());
-    body.push_str(r#","openCodeDataDir":"#);
-    quote(body, profile.open_code_data_dir.units());
+pub(super) fn append_profile_fields(body: &mut String, profile: &Profile, indent: &str) {
+    let provider: Vec<_> = profile.provider.as_str().encode_utf16().collect();
+    let fields = [
+        ("id", profile.id.units()),
+        ("label", profile.label.units()),
+        ("provider", &provider),
+        ("configDir", profile.config_dir.units()),
+        ("openCodeDataDir", profile.open_code_data_dir.units()),
+    ];
+    for (index, (key, value)) in fields.into_iter().enumerate() {
+        if index > 0 {
+            body.push(',');
+        }
+        body.push_str(indent);
+        body.push('"');
+        body.push_str(key);
+        body.push_str(if indent.is_empty() { "\":" } else { "\": " });
+        quote(body, value);
+    }
+}
+
+/// Existing console format with two-space indentation and one trailing newline.
+pub fn encode_file(profiles: &[Profile]) -> Result<Vec<u8>, InvalidFile> {
+    let mut body = String::from("[");
+    for (index, profile) in profiles.iter().enumerate() {
+        if index > 0 {
+            body.push(',');
+        }
+        body.push_str("\n  {");
+        append_profile_fields(&mut body, profile, "\n    ");
+        body.push_str("\n  }");
+    }
+    body.push_str(if profiles.is_empty() { "]\n" } else { "\n]\n" });
+    let raw = body.into_bytes();
+    if raw.len() > MAX_FILE_BYTES || super::parse_file(&raw, super::Platform::Posix)? != profiles {
+        return Err(InvalidFile);
+    }
+    Ok(raw)
 }
 
 fn list_response<T>(

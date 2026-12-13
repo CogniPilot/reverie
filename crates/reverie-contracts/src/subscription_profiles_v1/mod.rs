@@ -2,11 +2,17 @@
 //! its route returns. The file grammar is ECMAScript `JSON.parse`, the schema is zod 4.4.3
 //! `subscriptionProfileSchema`, and the body is `JSON.stringify` output. This JS codec shares no code
 //! with the Python-compatible profile codec.
+mod mutation;
 mod parse;
 mod stringify;
 
+pub use mutation::{
+    Mutation, MutationOutcome, MutationRequest, decode_mutation, mutation_response,
+};
 pub use parse::{InvalidFile, parse_file};
-pub use stringify::{catalogue_response, invalid_file, plan_catalogue_response, profiles_response};
+pub use stringify::{
+    catalogue_response, encode_file, invalid_file, plan_catalogue_response, profiles_response,
+};
 
 use serde::Deserialize;
 use std::fmt;
@@ -17,9 +23,11 @@ pub const MAX_REQUEST_BYTES: usize = 64 << 10;
 pub const MAX_RESPONSE_BYTES: usize = 8 << 20;
 pub const MAX_PROFILES: usize = 32;
 pub const CONTENT_TYPE: &str = "application/json; charset=utf-8";
+pub const FILE_NAME: &str = "subscription-profiles.json";
 
 /// A JS string value: UTF-16 code units, which `JSON.parse` lets carry lone surrogates.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[serde(transparent)]
 pub struct JsString(Vec<u16>);
 impl JsString {
     pub fn units(&self) -> &[u16] {
@@ -31,8 +39,14 @@ impl From<&str> for JsString {
         Self(value.encode_utf16().collect())
     }
 }
+impl From<Vec<u16>> for JsString {
+    fn from(value: Vec<u16>) -> Self {
+        Self(value)
+    }
+}
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
 pub enum Provider {
     Anthropic,
     Openai,

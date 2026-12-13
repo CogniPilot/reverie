@@ -1,11 +1,11 @@
 //! Read receipts and digest positions share the existing ordered JSON format.
 //! Retain exact bytes because map iteration order determines eviction.
-use crate::error::{Result, StoreError, StoreFault, finalized, need};
-use crate::private_fs::{self, CloseRole, Directory, Stamp};
-use crate::transaction;
+use crate::error::{Result, StoreError, StoreFault, need};
+use crate::private_document::{Document, Edit, Snapshot as DocumentSnapshot};
+use crate::private_fs::private_stamp;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, fs::File, path::Path};
+use std::{collections::BTreeMap, path::Path, time::Duration};
 
 pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 
@@ -39,123 +39,67 @@ fn validate(bytes: &[u8]) -> Result<()> {
 
 pub struct Snapshot {
     pub bytes: Vec<u8>,
-    stamp: Option<Stamp>,
+    revision: String,
 }
 
 impl Snapshot {
     pub fn revision(&self) -> String {
-        if self.stamp.is_none() {
-            return "missing".to_owned();
-        }
-        format!("{:x}", Sha256::digest(&self.bytes))
+        self.revision.clone()
     }
 }
 
+fn digest(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn revision(snapshot: &DocumentSnapshot) -> String {
+    snapshot
+        .existing()
+        .map_or_else(|| "missing".to_owned(), digest)
+}
+
+fn validate_existing(snapshot: &DocumentSnapshot) -> Result<()> {
+    snapshot.existing().map_or(Ok(()), validate)
+}
+
 impl CursorFile {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Seen => "chat-last-seen.json",
-            Self::Digest => "chat-digest-cursor.json",
-        }
-    }
-
-    fn lock_name(self) -> &'static str {
-        match self {
-            Self::Seen => "chat-last-seen.lock",
-            Self::Digest => "chat-digest-cursor.lock",
-        }
-    }
-
-    fn load(self, dir: &Directory) -> Result<Snapshot> {
-        let Some(mut file) = dir.read_file(self.name())? else {
-            need(dir.stamp(self.name())?.is_none(), StoreFault::Changed)?;
-            return Ok(Snapshot {
-                bytes: b"{}".to_vec(),
-                stamp: None,
-            });
+    fn document(self) -> Document {
+        let (name, lock) = match self {
+            Self::Seen => ("chat-last-seen.json", "chat-last-seen.lock"),
+            Self::Digest => ("chat-digest-cursor.json", "chat-digest-cursor.lock"),
         };
-        let result = (|| {
-            let stamp = private_fs::private_stamp(&file)?;
-            let bytes = private_fs::read_bounded(&mut file, MAX_BYTES)?;
-            validate(&bytes)?;
-            need(
-                private_fs::private_stamp(&file)? == stamp
-                    && dir.stamp(self.name())?.as_ref() == Some(&stamp),
-                StoreFault::Changed,
-            )?;
-            Ok(Snapshot {
-                bytes,
-                stamp: Some(stamp),
-            })
-        })();
-        finalized(result, private_fs::close(file, CloseRole::Data, dir.path()))
+        Document {
+            name,
+            lock,
+            temporary: ".chat-cursors-",
+            bound: MAX_BYTES,
+            stamp: private_stamp,
+        }
     }
 
     pub fn read(self, root: &Path) -> Result<Snapshot> {
-        let dir = Directory::open(root)?;
-        let result = finalized(self.load(&dir), dir.check());
-        finalized(result, dir.close())
+        let current = self.document().read(root)?;
+        validate_existing(&current)?;
+        let revision = revision(&current);
+        let bytes = if current.existing().is_some() {
+            current.bytes
+        } else {
+            b"{}".to_vec()
+        };
+        Ok(Snapshot { revision, bytes })
     }
 
     /// A repeated save with a lost response can confirm identical bytes. Never
     /// replace another writer's generation with a stale in-memory snapshot.
     pub fn save(self, root: &Path, expected: &str, bytes: &[u8]) -> Result<String> {
         validate(bytes)?;
-        let dir = Directory::open(root)?;
-        let mut attempted = false;
-        let result = dir.lock_named(self.lock_name()).and_then(|lock| {
-            let saved = self.commit(&dir, &lock, expected, bytes, &mut attempted);
-            let checked = finalized(saved, dir.check_lock_named(&lock, self.lock_name()));
-            finalized(
-                checked,
-                private_fs::close(lock, CloseRole::Lock, dir.path()),
-            )
-        });
-        let result = finalized(finalized(result, dir.check()), dir.close());
-        if attempted {
-            result.map_err(StoreError::uncertain)
-        } else {
-            result
-        }
-    }
-
-    fn commit(
-        self,
-        dir: &Directory,
-        lock: &File,
-        expected: &str,
-        bytes: &[u8],
-        attempted: &mut bool,
-    ) -> Result<String> {
-        let current = self.load(dir)?;
-        if current.stamp.is_some() && current.bytes == bytes {
-            dir.sync()?;
-            need(
-                dir.stamp(self.name())? == current.stamp,
-                StoreFault::Changed,
-            )?;
-            return Ok(current.revision());
-        }
-        need(current.revision() == expected, StoreFault::Changed)?;
-        let temp = transaction::prepare(dir, bytes, MAX_BYTES, ".chat-cursors-")?;
-        let result = (|| {
-            dir.check()?;
-            dir.check_lock_named(lock, self.lock_name())?;
-            need(
-                dir.stamp(self.name())? == current.stamp,
-                StoreFault::Changed,
-            )?;
-            temp.check(dir)?;
-            *attempted = true;
-            dir.publish_named(&temp.name, self.name(), current.stamp.is_none())?;
-            dir.sync()?;
-            let actual = self.load(dir)?;
-            need(
-                actual.bytes == bytes && actual.stamp == Some(temp.stamp()?),
-                StoreFault::Changed,
-            )?;
-            Ok(actual.revision())
-        })();
-        finalized(result, temp.cleanup(dir))
+        self.document().update(root, Duration::ZERO, |current| {
+            validate_existing(current)?;
+            if current.existing() == Some(bytes) {
+                return Ok(Edit::Confirm(digest(bytes)));
+            }
+            need(revision(current) == expected, StoreFault::Changed)?;
+            Ok(Edit::Replace(bytes.to_vec(), digest(bytes)))
+        })
     }
 }

@@ -9,6 +9,8 @@ import {
   readSubscriptionProfiles,
   removeSubscriptionProfile,
   DuplicateLabelError,
+  ProfileStoreUnavailable,
+  ProfileWriteUnconfirmed,
   renameSubscriptionProfile,
   selectedSubscription,
   subscriptionModes,
@@ -106,6 +108,8 @@ export function registerSubscriptionProfileRoutes(
     } catch (error) {
       if (error instanceof DuplicateLabelError)
         return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, error.message));
+      if (error instanceof ProfileStoreUnavailable || error instanceof ProfileWriteUnconfirmed)
+        return reply.code(500).send(createErrorResponse(ApiErrorCode.INTERNAL_ERROR, error.message));
       return reply.code(400).send(createErrorResponse(ApiErrorCode.INVALID_INPUT, (error as Error).message));
     }
   });
@@ -124,6 +128,8 @@ export function registerSubscriptionProfileRoutes(
     } catch (err) {
       if (err instanceof DuplicateLabelError)
         return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, err.message));
+      if (err instanceof ProfileStoreUnavailable || err instanceof ProfileWriteUnconfirmed)
+        return reply.code(500).send(createErrorResponse(ApiErrorCode.INTERNAL_ERROR, err.message));
       throw err;
     }
     if (!renamed) return reply.code(404).send(createErrorResponse(ApiErrorCode.NOT_FOUND, 'No such account profile'));
@@ -145,6 +151,7 @@ export function registerSubscriptionProfileRoutes(
       return reply.code(403).send(createErrorResponse(ApiErrorCode.FORBIDDEN, 'Account profiles are owner-only'));
     const id = req.params.id;
     const running = await sessionsOn(id);
+    if (!authorize(req)) return reply.code(403).send(forbidden());
     if (running.length)
       return reply
         .code(409)
@@ -158,9 +165,12 @@ export function registerSubscriptionProfileRoutes(
     try {
       removed = await removeSubscriptionProfile(id);
     } catch (error) {
+      const message = error instanceof ProfileWriteUnconfirmed
+        ? error.message
+        : 'Could not remove the account; nothing was changed';
       return reply
         .code(500)
-        .send(createErrorResponse(ApiErrorCode.INTERNAL_ERROR, 'Could not remove the account; nothing was changed'));
+        .send(createErrorResponse(ApiErrorCode.INTERNAL_ERROR, message));
     }
     if (!removed) return reply.code(404).send(createErrorResponse(ApiErrorCode.NOT_FOUND, 'No such account profile'));
     await appendAdminAudit({

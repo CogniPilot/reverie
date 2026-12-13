@@ -1,5 +1,5 @@
 import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import fs from 'node:fs/promises';
 import { join } from 'node:path';
@@ -51,11 +51,18 @@ describe('removeSubscriptionProfile', () => {
 describe('DELETE /api/subscription-profiles/:id', () => {
   let app: FastifyInstance;
   let running: Record<string, string[]>;
+  let ownerPresent: boolean;
+  let duringOccupancyRead: () => void;
 
   beforeEach(async () => {
     running = {};
+    ownerPresent = true;
+    duringOccupancyRead = () => {};
     app = Fastify();
-    registerSubscriptionProfileRoutes(app, {} as SubscriptionUsageReader, async (id) => running[id] ?? [], trustedFixtureOwner);
+    registerSubscriptionProfileRoutes(app, {} as SubscriptionUsageReader, async (id) => {
+      duringOccupancyRead();
+      return running[id] ?? [];
+    }, (request) => ownerPresent && trustedFixtureOwner(request));
     await app.ready();
   });
   afterEach(async () => {
@@ -88,6 +95,12 @@ describe('DELETE /api/subscription-profiles/:id', () => {
     expect(JSON.stringify(response.json())).toContain('Sleeping expert');
     expect((await readSubscriptionProfiles()).some(p => p.id === 'anthropic-default')).toBe(true);
   });
+  it('rechecks owner access after the employee occupancy read', async () => {
+    duringOccupancyRead = () => { ownerPresent = false; };
+    const response = await app.inject({ method: 'DELETE', url: '/api/subscription-profiles/anthropic-default' });
+    expect(response.statusCode).toBe(403);
+    expect((await readSubscriptionProfiles()).some(p => p.id === 'anthropic-default')).toBe(true);
+  });
 
   it('allows unused defaults, refuses unknown ids (404) and any agent caller (403)', async () => {
     const p = await addSubscriptionProfile({ label: 'Agentless', provider: 'openai' });
@@ -104,11 +117,16 @@ describe('DELETE /api/subscription-profiles/:id', () => {
 
   it('answers 500, not 400, when the write itself fails, and keeps the account', async () => {
     const p = await addSubscriptionProfile({ label: 'Unwritable', provider: 'openai' });
-    const spy = vi.spyOn(fs, 'rename').mockRejectedValueOnce(new Error('EIO'));
-    const r = await app.inject({ method: 'DELETE', url: `/api/subscription-profiles/${p.id}` });
-    spy.mockRestore();
-    expect(r.statusCode).toBe(500);
-    expect(JSON.stringify(r.json())).not.toContain('EIO');
-    expect((await readSubscriptionProfiles()).some((x) => x.id === p.id)).toBe(true);
+    const lock = join(getDataDir(), 'subscription-profiles.lock');
+    await fs.unlink(lock);
+    await fs.mkdir(lock, { mode: 0o700 });
+    try {
+      const r = await app.inject({ method: 'DELETE', url: `/api/subscription-profiles/${p.id}` });
+      expect(r.statusCode).toBe(500);
+      expect(r.json().error).toBe('Could not remove the account; nothing was changed');
+      expect((await readSubscriptionProfiles()).some((x) => x.id === p.id)).toBe(true);
+    } finally {
+      await fs.rmdir(lock);
+    }
   });
 });
