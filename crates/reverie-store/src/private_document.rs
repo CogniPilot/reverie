@@ -27,6 +27,10 @@ impl Snapshot {
     pub(crate) fn existing(&self) -> Option<&[u8]> {
         self.stamp.as_ref().map(|_| self.bytes.as_slice())
     }
+
+    pub(crate) fn stamp(&self) -> Option<&Stamp> {
+        self.stamp.as_ref()
+    }
 }
 
 pub(crate) enum Edit<T> {
@@ -60,7 +64,10 @@ impl Document<'_> {
     }
 
     pub(crate) fn read(&self, root: &Path) -> Result<Snapshot> {
-        let dir = Directory::open(root)?;
+        self.read_from(Directory::open(root)?)
+    }
+
+    pub(crate) fn read_from(&self, dir: Directory) -> Result<Snapshot> {
         let result = finalized(self.load(&dir), dir.check());
         finalized(result, dir.close())
     }

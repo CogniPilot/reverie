@@ -46,6 +46,8 @@ import type { Relations } from './relations.js';
 import { goalRouteAction, type GoalAction } from '../goal-route-policy.js';
 import { credentiallessTransportCurrent, recheckTransportAuthentication } from '../web/middleware/auth.js';
 import { Session } from '../session.js';
+import { routeChannel } from '../rust-routes/config.js';
+import { captureServiceIdentity, serviceIdentity } from './service-identity.js';
 
 export const OWNER_COOKIE = 'reverie_owner';
 export const DEVICE_COOKIE = 'reverie_owner_device';
@@ -53,11 +55,10 @@ export const SERVICE_HEADER = 'x-reverie-service-token';
 
 export type RouteClass = 'public' | 'agent' | 'service' | 'owner';
 export type CallerKind = 'owner' | 'restricted-owner' | 'limited' | 'service' | 'agent' | 'invalid' | 'anonymous';
-export interface Caller {
-  kind: CallerKind;
-  /** The agent's own session id, for an agent caller. */
-  session?: string;
-}
+export type Caller =
+  | { kind: 'agent'; session: string }
+  | { kind: 'service'; name: string }
+  | { kind: Exclude<CallerKind, 'agent' | 'service'> };
 
 /** The decoded, slash-collapsed path of an unmatched request, or undefined when it cannot be decoded. */
 export function decodedPath(url: string): string | undefined {
@@ -146,7 +147,9 @@ export function callerOf(req: FastifyRequest, deps: Pick<PolicyDeps, 'service' |
   if (session)
     return { kind: session.role === 'limited' ? 'limited' : session.restricted ? 'restricted-owner' : 'owner' };
   const token = req.headers[SERVICE_HEADER];
-  if (typeof token === 'string' && deps.service.service(token)) return { kind: 'service' };
+  const named = serviceIdentity(req, deps.service.store, token);
+  if (named === false) return { kind: 'invalid' };
+  if (named !== undefined) return { kind: 'service', name: named };
   if (req.headers['x-reverie-parent-session'] !== undefined) {
     const id = resolveParentSessionId(deps.ctx, req, undefined, ownerFor(req)) ?? delegatedSessionStartCaller(req);
     return id ? { kind: 'agent', session: id } : { kind: 'invalid' };
@@ -247,6 +250,7 @@ function captureAdminContinuation(req: FastifyRequest, deps: PolicyDeps, session
 
 export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): void {
   const groups = officeRoutePolicy().groups;
+  const credentials = routeChannel(app);
   const logged = new Map<string, { at: number; count: number }>();
   const now = () => (deps.now ?? Date.now)();
 
@@ -294,12 +298,14 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
         );
     const policy = deps.service.policy();
     const caller = callers.get(req);
+    if (caller?.kind === 'service' && serviceIdentity(req, deps.service.store, req.headers[SERVICE_HEADER]) !== caller.name)
+      return reply.code(403).send(createErrorResponse(ApiErrorCode.FORBIDDEN, 'Service authorization changed'));
     if (policy === 'off' || caller?.kind !== 'agent') return;
     const key = `${req.method} ${req.routeOptions?.url}`;
     const body = req.body as { parentSessionId?: unknown } | undefined;
     const declared = body && typeof body === 'object' ? body.parentSessionId : undefined;
     if (!groups.parentBody.has(key) || declared === undefined || declared === null || declared === '') return;
-    if (typeof declared === 'string' && deps.relations.related(caller.session!, declared)) return;
+    if (typeof declared === 'string' && deps.relations.related(caller.session, declared)) return;
     const detail = { caller: caller.session, route: key, declared: String(declared).slice(0, 100) };
     if (policy === 'log')
       return auditHourly('policy_would_deny', `agent parent_declared ${key}`, { ...detail, reason: 'parent_declared' });
@@ -361,6 +367,15 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
     // Keep the current Limited-account boundary ahead of Goal's purpose-specific gate.
     // Exact Goal routes still require raw-body/provenance verification and the preHandler below.
     if (goalRouteAction(req)) return;
+    const token = req.headers[SERVICE_HEADER];
+    if (!signedIn && !dockerWorkerIdentityPresented(req) && typeof token === 'string') {
+      try {
+        await captureServiceIdentity(req, reply, credentials, deps.service.store, token);
+      } catch {
+        return reply.code(503).send(createErrorResponse(ApiErrorCode.INTERNAL_ERROR, 'Service authentication unavailable'));
+      }
+      if (reply.raw.destroyed) return reply.hijack();
+    }
     // Machine credentials always keep agent scope, including human compatibility off/log modes.
     const policy = dockerWorkerIdentityPresented(req) ? 'enforce' : deps.service.policy();
     if (policy === 'off' && !hasDelegatedSessionCreate()) return;
@@ -414,9 +429,9 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
     if (caller.kind === 'service' && groups.boardWrite.has(key)) {
       return deny(403, 'Only the verified owner or a permitted employee may update the board', 'decision_service');
     }
-    const admin = caller.kind === 'agent' && groups.admin.has(key) && deps.relations.admin(caller.session!);
+    const admin = caller.kind === 'agent' && groups.admin.has(key) && deps.relations.admin(caller.session);
     if (admin) {
-      adminGrants.set(req, captureAdminContinuation(req, deps, caller.session!));
+      adminGrants.set(req, captureAdminContinuation(req, deps, caller.session));
       auditHourly('admin_action', `${caller.session} ${key}`, { caller: caller.session, route: key });
     }
     if (groups.routine.has(key) && caller.kind === 'service') {
@@ -428,7 +443,7 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
     }
     if (caller.kind === 'agent' && groups.sessionScoped.has(key)) {
       const target = (req.params as { id?: string } | undefined)?.id;
-      const self = caller.session!;
+      const self = caller.session;
       // A stopped session's persisted record counts too: ending it retires its restore record.
       if (target && target !== self && deps.relations.known(target)) {
         // Full control only over itself and its recorded descendants; everything else is input only.

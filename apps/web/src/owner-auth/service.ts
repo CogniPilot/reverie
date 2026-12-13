@@ -954,16 +954,6 @@ export class OwnerAuthService {
     return removed;
   }
 
-  // ── service tokens (the host's watcher and units) ───────────────────────────
-
-  service(token: string | undefined): string | undefined {
-    if (!token) return undefined;
-    const hash = sha256(token);
-    let name: string | undefined;
-    for (const s of this.account()?.services ?? []) if (safeEqualText(s.hash, hash) && !name) name = s.name;
-    return name;
-  }
-
   status(token: string | undefined) {
     const account = this.account();
     const session = this.session(token);

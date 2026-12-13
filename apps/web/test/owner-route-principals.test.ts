@@ -51,6 +51,8 @@ const recoveryAction = vi.fn((employeeId: string, _owner: string | undefined, ca
   return { require: requireRecovery, current: () => true };
 });
 const headers = () => ({ [SERVICE_HEADER]: token });
+const watcherProbe = '/api/handbook';
+let revokeWatcherBeforeHandler = false;
 beforeAll(async () => {
   dir = await mkdtemp(join(tmpdir(), 'owner-principal-synthetic-'));
   const store = new OwnerAuthStore(join(dir, 'owner.json'));
@@ -169,6 +171,12 @@ beforeAll(async () => {
     sessionExists: () => false,
   } as any);
   const verify = ownerVerifier({ service, ctx });
+  const verifyWatcher = serviceVerifier({ service, ctx }, 'watcher');
+  app.addHook('preValidation', async (req) => {
+    if (req.routeOptions.url === watcherProbe && revokeWatcherBeforeHandler)
+      await admin.revokeServiceToken(storeRef, 'watcher');
+  });
+  app.get(watcherProbe, async (req, reply) => reply.code(verifyWatcher(req) ? 200 : 403).send());
   app.get('/api/chatrooms/_verify-owner', async (req: any, reply: any) =>
     verify(req) ? { owner: true } : reply.code(403).send({ owner: false })
   );
@@ -413,14 +421,28 @@ it('headerless and mixed-header services cannot hire, retire or pin a runtime, b
   }
 });
 it('named service grants refuse mixed identities and other service names', async () => {
-  const verify = serviceVerifier({ service, ctx }, 'watcher');
   const named = await admin.issueServiceToken(storeRef, 'watcher');
-  expect(verify({ headers: { [SERVICE_HEADER]: named }, cookies: {} } as any)).toBe(true);
-  expect(verify({ headers: headers(), cookies: {} } as any)).toBe(false);
-  expect(
-    verify({ headers: { [SERVICE_HEADER]: named, 'x-reverie-parent-session': 'unknown' }, cookies: {} } as any)
-  ).toBe(false);
-  expect(verify({ headers: { [SERVICE_HEADER]: named }, cookies: ownerCookies() } as any)).toBe(false);
+  const h = { [SERVICE_HEADER]: named };
+  const admitted = await app.inject({ url: watcherProbe, headers: h });
+  expect(admitted.statusCode, admitted.body).toBe(200);
+  expect((await app.inject({ url: watcherProbe, headers: headers() })).statusCode).toBe(403);
+  expect((await app.inject({
+    url: watcherProbe, headers: { ...h, 'x-reverie-parent-session': 'unknown' },
+  })).statusCode).toBe(403);
+  expect((await app.inject({ url: watcherProbe, headers: h, cookies: ownerCookies() })).statusCode).toBe(403);
+});
+
+it('revocation after native authentication is visible before the service handler', async () => {
+  const named = await admin.issueServiceToken(storeRef, 'watcher');
+  revokeWatcherBeforeHandler = true;
+  try {
+    const response = await app.inject({ url: watcherProbe, headers: { [SERVICE_HEADER]: named } });
+    expect(response.statusCode).toBe(403);
+    expect(response.body).toContain('Service authorization changed');
+  } finally {
+    revokeWatcherBeforeHandler = false;
+  }
+  expect((await app.inject({ url: watcherProbe, headers: { [SERVICE_HEADER]: named } })).statusCode).toBe(401);
 });
 
 it('local owner boundaries remain strict in log and off policies', async () => {
@@ -510,9 +532,7 @@ it('host service grants fail closed in multi-user mode', async () => {
   const named = await admin.issueServiceToken(storeRef, 'watcher');
   vi.stubEnv('REVERIE_MULTIUSER', '1');
   try {
-    expect(
-      serviceVerifier({ service, ctx }, 'watcher')({ headers: { [SERVICE_HEADER]: named }, cookies: {} } as any)
-    ).toBe(false);
+    expect((await app.inject({ url: watcherProbe, headers: { [SERVICE_HEADER]: named } })).statusCode).toBe(403);
   } finally {
     vi.unstubAllEnvs();
     vi.stubEnv('REVERIE_WORKER_SOCKET', '/synthetic/broker.sock');

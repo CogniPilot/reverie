@@ -2,13 +2,56 @@ use super::{Tree, inject, injected};
 use crate::{
     StoreError,
     faults::{self, Point},
-    owner_account::{Operation, Policy, transact},
+    owner_account::{Operation, Policy, transact, verify_service},
     private_fs::{CloseRole, Directory},
 };
+use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
 const FIRST: &[u8] = b"{\n  \"policy\": \"enforce\",\n  \"name\": \"synthetic\"\n}\n";
 const SECOND: &[u8] = b"{\"policy\":\"log\",\"futureField\":\"\\ud800\"}\n";
+
+#[test]
+fn service_tokens_are_verified_against_the_current_generation() {
+    let tree = Tree::new();
+    let account = tree.root.join("owner-auth.json");
+    let token = "synthetic-service-token";
+    let grant = format!(
+        r#"{{"policy":"enforce","services":[{{"name":"watcher","hash":"{:x}"}}]}}"#,
+        Sha256::digest(token.as_bytes())
+    );
+    assert!(verify_service(&account, token).unwrap().is_none());
+    assert!(
+        transact(&account, Operation::Claim, Duration::ZERO, |_| Ok(Some(
+            grant.clone().into_bytes()
+        )))
+        .unwrap()
+    );
+    let first = verify_service(&account, token).unwrap().unwrap();
+    assert_eq!(first.name, "watcher");
+    assert!(
+        verify_service(&account, "another-synthetic-token")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        transact(&account, Operation::Edit, Duration::ZERO, |_| Ok(Some(
+            grant.into_bytes()
+        )))
+        .unwrap()
+    );
+    assert_ne!(
+        verify_service(&account, token).unwrap().unwrap().generation,
+        first.generation
+    );
+    assert!(
+        transact(&account, Operation::Edit, Duration::ZERO, |_| Ok(Some(
+            FIRST.to_vec()
+        )))
+        .unwrap()
+    );
+    assert!(verify_service(&account, token).unwrap().is_none());
+}
 
 #[test]
 fn claim_edit_and_repair_keep_exact_account_bytes_and_sync_the_policy() {

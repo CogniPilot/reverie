@@ -48,6 +48,18 @@ impl Stamp {
             && self.mtime == other.mtime
             && self.ctime == other.ctime
     }
+    pub(crate) fn generation_fields(&self) -> [String; 5] {
+        let nanoseconds = |(seconds, nanos): (i64, i64)| {
+            (i128::from(seconds) * 1_000_000_000 + i128::from(nanos)).to_string()
+        };
+        [
+            self.dev.to_string(),
+            self.ino.to_string(),
+            self.size.to_string(),
+            nanoseconds(self.mtime),
+            nanoseconds(self.ctime),
+        ]
+    }
     fn private_directory(&self) -> bool {
         self.mode & libc::S_IFMT == libc::S_IFDIR
             && self.mode & 0o7777 == 0o700

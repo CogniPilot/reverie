@@ -121,6 +121,11 @@ impl<I: Read, O: Write> Channel<'_, I, O> {
                 Some(body) => self.send(id, Body::Response { status: 200, body }),
                 None => self.refuse(id, "INVALID_INPUT"),
             },
+            #[cfg(target_os = "linux")]
+            frames::OWNER_SERVICE => match crate::owner_service::verify(json) {
+                Ok(body) => self.send(id, Body::Response { status: 200, body }),
+                Err(code) => self.refuse(id, code),
+            },
             _ => self.refuse(id, UNKNOWN_ROUTE),
         }
     }

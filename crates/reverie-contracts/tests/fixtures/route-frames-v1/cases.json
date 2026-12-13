@@ -31,6 +31,11 @@
    "key": "GET /api/chatrooms/directory",
    "statuses": [200],
    "content_type": "application/json; charset=utf-8"
+  },
+  {
+   "key": "POST /internal/office-service-credential",
+   "statuses": [200],
+   "content_type": "application/json; charset=utf-8"
   }
  ],
  "cases": [

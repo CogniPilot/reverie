@@ -14,7 +14,7 @@
  */
 import { isMultiUserMode } from '../config/multiuser.js';
 import type { FastifyRequest } from 'fastify';
-import { callerOf, SERVICE_HEADER, type PolicyDeps } from './policy.js';
+import { callerOf, type PolicyDeps } from './policy.js';
 
 export type OwnerMark = 'owner_typed' | 'owner_spoken';
 export const OWNER_MARKS: readonly OwnerMark[] = ['owner_typed', 'owner_spoken'];
@@ -44,7 +44,9 @@ export function isOwnerMark(value: unknown): value is OwnerMark {
  */
 export type ServiceVerifier = (req: FastifyRequest) => boolean;
 export function serviceVerifier(deps: Pick<PolicyDeps, 'service' | 'ctx'>, name: string): ServiceVerifier {
-  return (req) => !isMultiUserMode() && req.headers['x-reverie-parent-session'] === undefined &&
-    callerOf(req, deps).kind === 'service' &&
-    deps.service.service(typeof req.headers[SERVICE_HEADER] === 'string' ? req.headers[SERVICE_HEADER] : undefined) === name;
+  return (req) => {
+    if (isMultiUserMode() || req.headers['x-reverie-parent-session'] !== undefined) return false;
+    const caller = callerOf(req, deps);
+    return caller.kind === 'service' && caller.name === name;
+  };
 }

@@ -63,6 +63,7 @@ impl Media {
 pub const SUBSCRIPTION_PROFILES: &str = "GET /api/subscription-profiles";
 pub const SETTINGS: &str = "GET /api/settings";
 pub const CHANNEL_DIRECTORY: &str = "GET /api/chatrooms/directory";
+pub const OWNER_SERVICE: &str = "POST /internal/office-service-credential";
 
 pub const ROUTES: &[Route] = &[
     Route {
@@ -78,6 +79,11 @@ pub const ROUTES: &[Route] = &[
     },
     Route {
         key: CHANNEL_DIRECTORY,
+        statuses: &[200],
+        reply: Reply::Fixed(profiles::CONTENT_TYPE),
+    },
+    Route {
+        key: OWNER_SERVICE,
         statuses: &[200],
         reply: Reply::Fixed(profiles::CONTENT_TYPE),
     },

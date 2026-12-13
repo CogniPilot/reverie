@@ -5,6 +5,9 @@ use crate::private_fs::{Directory, owned_stamp};
 use serde::Deserialize;
 use std::{fs::File, io, path::Path, time::Duration};
 
+mod service;
+pub use service::{ServicePrincipal, verify_service};
+
 pub const MAX_ACCOUNT_BYTES: usize = 1024 * 1024;
 const MARKER: &str = "owner-auth.policy";
 
@@ -154,17 +157,21 @@ pub fn transact(
     wait: Duration,
     revise: impl FnOnce(Option<&[u8]>) -> Result<Option<Vec<u8>>>,
 ) -> Result<bool> {
-    need(path.is_absolute(), StoreFault::InvalidPath)?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(invalid)?;
-    need(name != MARKER, StoreFault::InvalidPath)?;
-    let root = path.parent().ok_or_else(invalid)?;
+    let (name, root) = account_location(path)?;
     let dir = Directory::open_owner_writable(root)?;
     let lock_name = format!("{name}.lock");
     let files = Files::new(name, &lock_name);
     files.account.transact(dir, wait, |dir, lock, attempted| {
         files.run(dir, lock, operation, attempted, revise)
     })
+}
+
+fn account_location(path: &Path) -> Result<(&str, &Path)> {
+    need(path.is_absolute(), StoreFault::InvalidPath)?;
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(invalid)?;
+    need(name != MARKER, StoreFault::InvalidPath)?;
+    Ok((name, path.parent().ok_or_else(invalid)?))
 }
