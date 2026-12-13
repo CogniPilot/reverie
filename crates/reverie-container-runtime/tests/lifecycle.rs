@@ -198,15 +198,12 @@ fn until(limit: Duration, mut done: impl FnMut() -> bool) {
     }
 }
 
-/// One command on a model control socket, and its JSON answer.
-fn command(socket: &Path, order: &str) -> serde_json::Value {
-    // The website reports its configured path before the independent model
-    // supervisor has necessarily bound and started listening on that socket.
-    // Only retry connection setup. A submitted order must never be replayed.
+/// The website can publish socket paths before the model supervisor listens.
+fn connect_model_socket(socket: &Path) -> UnixStream {
     let deadline = Instant::now() + Duration::from_secs(5);
-    let mut stream = loop {
+    loop {
         match UnixStream::connect(socket) {
-            Ok(stream) => break stream,
+            Ok(stream) => return stream,
             Err(error)
                 if matches!(
                     error.kind(),
@@ -217,7 +214,12 @@ fn command(socket: &Path, order: &str) -> serde_json::Value {
             }
             Err(error) => panic!("could not connect to {}: {error}", socket.display()),
         }
-    };
+    }
+}
+
+/// One command on a model control socket, and its JSON answer.
+fn command(socket: &Path, order: &str) -> serde_json::Value {
+    let mut stream = connect_model_socket(socket);
     stream.write_all(format!("{order}\n").as_bytes()).unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
@@ -226,7 +228,7 @@ fn command(socket: &Path, order: &str) -> serde_json::Value {
 
 /// A request through the configured model socket, as a laptop's relay sends it.
 fn request(front: &Path) -> String {
-    let mut stream = UnixStream::connect(front).unwrap();
+    let mut stream = connect_model_socket(front);
     stream
         .write_all(b"GET /v1/models HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .unwrap();
@@ -486,11 +488,13 @@ fn a_missing_model_file_is_found_once_it_is_there() {
 #[test]
 fn a_request_waits_while_the_model_loads_and_then_gets_its_answer() {
     let fixture = Fixture::new();
-    let mut child = fixture
-        .command(true)
-        .env("REVERIE_FIXTURE_MODEL_LOAD_MS", "700")
-        .spawn()
-        .unwrap();
+    let mut child = Running(
+        fixture
+            .command(true)
+            .env("REVERIE_FIXTURE_MODEL_LOAD_MS", "700")
+            .spawn()
+            .unwrap(),
+    );
     fixture.ready("website");
     let control = fs::read_to_string(fixture.0.join("control-path")).unwrap();
     let directory = Path::new(&control).parent().unwrap();
@@ -512,7 +516,7 @@ fn a_request_waits_while_the_model_loads_and_then_gets_its_answer() {
     assert!(answer.ends_with("synthetic model reply"), "{answer}");
     assert_eq!(fixture.state(), "ready");
     assert_eq!(fixture.model_starts(), 1);
-    terminate(&mut child);
+    terminate(&mut child.0);
 }
 
 #[test]
