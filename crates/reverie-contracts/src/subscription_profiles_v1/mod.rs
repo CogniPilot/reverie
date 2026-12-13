@@ -11,7 +11,8 @@ pub use mutation::{
 };
 pub use parse::{InvalidFile, parse_file};
 pub use stringify::{
-    catalogue_response, encode_file, invalid_file, plan_catalogue_response, profiles_response,
+    catalogue_response, encode_file, invalid_file, plan_bindings_response, plan_catalogue_response,
+    profiles_response,
 };
 
 use serde::Deserialize;
@@ -20,6 +21,7 @@ use std::fmt;
 /// TS reads the whole file; larger files are refused (curated 503) instead of buffered.
 pub const MAX_FILE_BYTES: usize = 1 << 20;
 pub const MAX_REQUEST_BYTES: usize = 64 << 10;
+pub const MAX_PLAN_REQUEST_BYTES: usize = 8 << 20;
 pub const MAX_RESPONSE_BYTES: usize = 8 << 20;
 pub const MAX_PROFILES: usize = 32;
 pub const CONTENT_TYPE: &str = "application/json; charset=utf-8";
@@ -172,6 +174,37 @@ pub struct Request {
 pub struct PlanRequest {
     pub request: Request,
     pub accounts_home: String,
+    #[serde(default)]
+    pub sessions: Vec<PlanSelection>,
+}
+
+/// The only runtime observations needed to place a session on a subscription.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PlanSelection {
+    pub profile_id: Option<JsString>,
+    pub claude_config_dir: Option<JsString>,
+    pub codex_home: Option<JsString>,
+    pub native_provider: Option<Provider>,
+}
+
+/// Status telemetry reuses a previously observed catalogue.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PlanBindingRequest {
+    pub cwd: String,
+    pub platform: String,
+    pub accounts: Vec<PlanIdentity>,
+    pub sessions: Vec<PlanSelection>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PlanIdentity {
+    pub profile_id: Option<JsString>,
+    pub provider: Provider,
+    pub real_dir: String,
+    pub is_default: bool,
 }
 
 pub struct PlanAccount {
@@ -225,11 +258,26 @@ pub fn decode_request(raw: &[u8]) -> Result<Request, Refusal> {
 }
 
 pub fn decode_plan_request(raw: &[u8]) -> Result<PlanRequest, Refusal> {
-    decode_bounded(raw)
+    decode_plan(raw)
+}
+
+pub fn decode_plan_bindings(raw: &[u8]) -> Result<PlanBindingRequest, Refusal> {
+    decode_plan(raw)
+}
+
+fn decode_plan<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, Refusal> {
+    decode_with_limit(raw, MAX_PLAN_REQUEST_BYTES)
 }
 
 fn decode_bounded<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, Refusal> {
-    if raw.len() > MAX_REQUEST_BYTES {
+    decode_with_limit(raw, MAX_REQUEST_BYTES)
+}
+
+fn decode_with_limit<T: serde::de::DeserializeOwned>(
+    raw: &[u8],
+    limit: usize,
+) -> Result<T, Refusal> {
+    if raw.len() > limit {
         return Err(Refusal::RequestBound);
     }
     serde_json::from_slice(raw).map_err(|_| Refusal::RequestSchema)

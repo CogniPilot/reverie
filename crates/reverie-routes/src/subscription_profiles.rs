@@ -11,6 +11,9 @@ use std::fs;
 use std::io::{ErrorKind, Read as _};
 use std::path::PathBuf;
 
+mod binding;
+pub use binding::read_plan_bindings;
+
 #[cfg(target_os = "linux")]
 mod mutation;
 #[cfg(target_os = "linux")]
@@ -76,7 +79,11 @@ pub fn read_plan_catalogue(json: &[u8]) -> Result<Response, Refusal> {
         return Ok(v1::invalid_file());
     };
     let accounts = plan_accounts(&input.request, &input.accounts_home, loaded);
-    v1::plan_catalogue_response(&accounts)
+    let host = Host {
+        cwd: &input.request.cwd,
+    };
+    let bindings = binding::bindings(&host, accounts.iter(), &input.sessions);
+    v1::plan_catalogue_response(&accounts, &bindings)
 }
 
 fn plan_accounts(request: &Request, home: &str, loaded: Loaded) -> Vec<PlanAccount> {

@@ -1,17 +1,22 @@
 //! The Rust route handler child. It receives frames or a single account
 //! request on stdin, starts no processes and reads no environment.
-use reverie_contracts::subscription_profiles_v1::{MAX_REQUEST_BYTES, Refusal, Response};
-use reverie_routes::subscription_profiles::{read_catalogue, read_plan_catalogue};
+use reverie_contracts::subscription_profiles_v1::{
+    MAX_PLAN_REQUEST_BYTES, MAX_REQUEST_BYTES, Refusal, Response,
+};
+use reverie_routes::subscription_profiles::{
+    read_catalogue, read_plan_bindings, read_plan_catalogue,
+};
 use std::io::{self, Read, Write};
 use std::process::ExitCode;
 
 fn catalogue(
+    limit: usize,
     read: fn(&[u8]) -> Result<Response, Refusal>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut request = Vec::new();
     io::stdin()
         .lock()
-        .take(MAX_REQUEST_BYTES as u64 + 1)
+        .take(limit as u64 + 1)
         .read_to_end(&mut request)?;
     let reply = read(&request)?;
     let mut stdout = io::stdout().lock();
@@ -32,10 +37,11 @@ fn channel(generation: u64) -> Result<(), Box<dyn std::error::Error>> {
 fn main() -> ExitCode {
     let args: Vec<_> = std::env::args().skip(1).collect();
     let result = match args.as_slice() {
-        [option] if option == "--profile-catalogue" => catalogue(read_catalogue),
-        [option] if option == "--plan-catalogue" => catalogue(read_plan_catalogue),
+        [option] if option == "--profile-catalogue" => catalogue(MAX_REQUEST_BYTES, read_catalogue),
+        [option] if option == "--plan-catalogue" => catalogue(MAX_PLAN_REQUEST_BYTES, read_plan_catalogue),
+        [option] if option == "--plan-bindings" => catalogue(MAX_PLAN_REQUEST_BYTES, read_plan_bindings),
         #[cfg(target_os = "linux")]
-        [option] if option == "--profile-mutation" => catalogue(reverie_routes::subscription_profiles::change_profile),
+        [option] if option == "--profile-mutation" => catalogue(MAX_REQUEST_BYTES, reverie_routes::subscription_profiles::change_profile),
         [option, value] if option == "--generation" => match value.parse::<u64>() {
             Ok(generation) if generation != 0 => channel(generation),
             _ => Err("invalid generation".into()),

@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
 import { registerPlansRoutes } from '../../src/web/routes/plans-routes.js';
-import { PlanService, type PlanSessionLike } from '../../src/plan-accounts.js';
+import { PlanService, accountForSession, planCatalogue, type PlanSessionLike } from '../../src/plan-accounts.js';
 import { WEEK_MS } from '../../src/plan-pace.js';
 import { getDataDir } from '../../src/config/instance.js';
 import { defaultSubscriptionProfiles, type SubscriptionProfile } from '../../src/subscription-profiles.js';
@@ -174,6 +174,27 @@ describe('plans routes', () => {
     const allocations = (await app.inject({ method: 'GET', url: '/api/plans/allocations' })).json().data.accounts;
     expect(allocations.find((account: { id: string }) => account.id === 'anthropic-default').sessionIds).toContain('s-secondary');
     expect(allocations.find((account: { id: string }) => account.id === 'acct-anthropic-secondary').sessionIds).not.toContain('s-secondary');
+    expect(usageReads).toBe(0);
+  });
+
+  it('uses the same precedence for allocations and telemetry with a cached catalogue', async () => {
+    const selected = sessions.find(current => current.id === 's-secondary')!;
+    const catalogue = await planCatalogue(home);
+    const alias = join(home, 'renamed-claude-home');
+    symlinkSync(join(home, '.claude-accounts', 'secondary'), alias);
+    selected.getEnvOverridesForPersist = () => ({ CLAUDE_CONFIG_DIR: alias, CODEX_HOME: join(home, '.codex') });
+    const ownerAllocation = async () => {
+      const reply = await app.inject({ method: 'GET', url: '/api/plans/allocations' });
+      expect(reply.statusCode).toBe(200);
+      return reply.json().data.accounts.find((account: { sessionIds: string[] }) =>
+        account.sessionIds.includes(selected.id)
+      )?.id;
+    };
+    expect((await accountForSession(selected, catalogue))?.id).toBe('acct-anthropic-secondary');
+    expect(await ownerAllocation()).toBe('acct-anthropic-secondary');
+    selected.subscriptionProfile = { id: 'removed-profile' };
+    expect(await accountForSession(selected, catalogue)).toBeUndefined();
+    expect(await ownerAllocation()).toBeUndefined();
     expect(usageReads).toBe(0);
   });
 

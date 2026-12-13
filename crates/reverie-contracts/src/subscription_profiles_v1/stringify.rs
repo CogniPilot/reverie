@@ -24,16 +24,38 @@ pub fn catalogue_response(profiles: &[Profile]) -> Result<Response, Refusal> {
 }
 
 fn response(profiles: &[Profile], modes: Option<&Modes>) -> Result<Response, Refusal> {
-    list_response("profiles", profiles, |body, profile| {
-        append_profile_fields(body, profile, "");
-        if let Some(modes) = modes {
-            append_modes(body, modes.of(profile.provider));
-        }
+    list_response(
+        "profiles",
+        profiles,
+        |body, profile| {
+            append_profile_fields(body, profile, "");
+            if let Some(modes) = modes {
+                append_modes(body, modes.of(profile.provider));
+            }
+        },
+        |_| Ok(()),
+    )
+}
+
+pub fn plan_catalogue_response(
+    accounts: &[PlanAccount],
+    bindings: &[Option<usize>],
+) -> Result<Response, Refusal> {
+    list_response("accounts", accounts, append_plan_fields, |body| {
+        body.push_str(r#","bindings":"#);
+        append_bindings(body, bindings)
     })
 }
 
-pub fn plan_catalogue_response(accounts: &[PlanAccount]) -> Result<Response, Refusal> {
-    list_response("accounts", accounts, append_plan_fields)
+pub fn plan_bindings_response(bindings: &[Option<usize>]) -> Result<Response, Refusal> {
+    let mut body = String::from(r#"{"success":true,"data":{"bindings":"#);
+    append_bindings(&mut body, bindings)?;
+    json_response(body)
+}
+
+fn append_bindings(body: &mut String, bindings: &[Option<usize>]) -> Result<(), Refusal> {
+    body.push_str(&serde_json::to_string(bindings).map_err(|_| Refusal::ResponseBound)?);
+    Ok(())
 }
 
 fn append_plan_fields(body: &mut String, account: &PlanAccount) {
@@ -107,8 +129,8 @@ fn list_response<T>(
     name: &str,
     items: &[T],
     append_fields: impl Fn(&mut String, &T),
+    append_details: impl FnOnce(&mut String) -> Result<(), Refusal>,
 ) -> Result<Response, Refusal> {
-    const CLOSE: &str = "]}}";
     let mut body = format!(r#"{{"success":true,"data":{{"{name}":["#);
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
@@ -118,11 +140,17 @@ fn list_response<T>(
         append_fields(&mut body, item);
         body.push('}');
         // The body only grows, so stop as soon as the finished reply could no longer fit.
-        if body.len() + CLOSE.len() > MAX_RESPONSE_BYTES {
+        if body.len() + 3 > MAX_RESPONSE_BYTES {
             return Err(Refusal::ResponseBound);
         }
     }
-    body.push_str(CLOSE);
+    body.push(']');
+    append_details(&mut body)?;
+    json_response(body)
+}
+
+fn json_response(mut body: String) -> Result<Response, Refusal> {
+    body.push_str("}}");
     if body.len() > MAX_RESPONSE_BYTES {
         return Err(Refusal::ResponseBound);
     }

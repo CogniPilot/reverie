@@ -61,11 +61,32 @@ export async function readSubscriptionProfiles(): Promise<SubscriptionProfile[]>
 }
 
 type ProfileRequest = ReturnType<typeof subscriptionProfileRequest>;
+// Matches the native catalogue transport bound. Large rosters can send more than one request.
+const MAX_PLAN_REQUEST_BYTES = 8 * 1024 * 1024;
+export class PlanCatalogueRequestTooLarge extends Error {}
+export interface PlanSelection {
+  profileId?: number[];
+  claudeConfigDir?: number[];
+  codexHome?: number[];
+  nativeProvider?: SubscriptionProvider;
+}
+
+interface PlanIdentity {
+  profileId?: number[];
+  provider: SubscriptionProvider;
+  realDir: string;
+  isDefault: boolean;
+}
+
 interface Catalogues {
   '--profile-catalogue': { request: ProfileRequest; data: { profiles: SubscriptionProfile[] } };
   '--plan-catalogue': {
-    request: { request: ProfileRequest; accountsHome: string };
-    data: { accounts: PlanAccount[] };
+    request: { request: ProfileRequest; accountsHome: string; sessions?: PlanSelection[] };
+    data: { accounts: PlanAccount[]; bindings: Array<number | null> };
+  };
+  '--plan-bindings': {
+    request: { cwd: string; platform: string; accounts: PlanIdentity[]; sessions: PlanSelection[] };
+    data: { bindings: Array<number | null> };
   };
 }
 
@@ -73,8 +94,11 @@ export async function subscriptionCatalogue<K extends keyof Catalogues>(
   command: K,
   request: Catalogues[K]['request']
 ): Promise<Catalogues[K]['data']> {
+  const input = JSON.stringify(request);
+  if (command !== '--profile-catalogue' && Buffer.byteLength(input) > MAX_PLAN_REQUEST_BYTES)
+    throw new PlanCatalogueRequestTooLarge('Plan catalogue request is too large');
   const response = await nativeRequest(
-    handlerPath(process.env), [command], JSON.stringify(request), 8 * 1024 * 1024
+    handlerPath(process.env), [command], input, 8 * 1024 * 1024
   );
   const result = JSON.parse(response) as
     | { success: true; data: Catalogues[K]['data'] }
@@ -101,7 +125,7 @@ type MutationReply =
   | { success: true; data: MutationReceipt }
   | { success: false; error: string; errorCode: string };
 
-function codeUnits(value: string): number[] {
+export function codeUnits(value: string): number[] {
   return Array.from({ length: value.length }, (_, index) => value.charCodeAt(index));
 }
 

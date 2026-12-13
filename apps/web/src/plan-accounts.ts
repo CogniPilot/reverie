@@ -19,12 +19,15 @@ import type{SessionState}from'./types.js';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import {
   subscriptionBinding,
   subscriptionCatalogue,
   subscriptionProfileRequest,
+  codeUnits,
+  PlanCatalogueRequestTooLarge,
+  type PlanSelection,
   type SubscriptionProfile,
   type SubscriptionProvider,
 } from './subscription-profiles.js';
@@ -114,43 +117,63 @@ export interface PlanSessionLike {
   getEnvOverridesForPersist(): Record<string, string> | undefined;
 }
 
-async function real(path: string): Promise<string> {
-  try {
-    return await fs.realpath(path);
-  } catch {
-    return resolve(path);
-  }
+function planSelection(session: PlanSessionLike): PlanSelection {
+  const id = session.subscriptionProfile?.id;
+  if (id) return { profileId: codeUnits(id) };
+  const env = session.getEnvOverridesForPersist() ?? {};
+  return {
+    claudeConfigDir: env.CLAUDE_CONFIG_DIR ? codeUnits(env.CLAUDE_CONFIG_DIR) : undefined,
+    codexHome: env.CODEX_HOME ? codeUnits(env.CODEX_HOME) : undefined,
+    nativeProvider: (['anthropic', 'openai'] as const).find(
+      (candidate) => subscriptionBinding(session.mode, candidate) === 'native'
+    ),
+  };
 }
 
 /** Reverie profiles plus `acct` accounts, one entry per real login directory. */
 export async function planCatalogue(home = homedir()): Promise<PlanAccount[]> {
-  const { accounts } = await subscriptionCatalogue('--plan-catalogue', {
-    request: subscriptionProfileRequest(),
-    accountsHome: home,
-  });
-  return accounts;
+  return (await catalogueWithBindings(home, [])).accounts;
 }
 
-/** Which account a session runs on (see the file overview), or undefined. */
+async function catalogueWithBindings(home: string, sessions: PlanSessionLike[]) {
+  const request = subscriptionProfileRequest();
+  const selections = sessions.map(planSelection);
+  try {
+    return await subscriptionCatalogue('--plan-catalogue', { request, accountsHome: home, sessions: selections });
+  } catch (error) {
+    if (!(error instanceof PlanCatalogueRequestTooLarge) || !sessions.length) throw error;
+    const { accounts } = await subscriptionCatalogue('--plan-catalogue', { request, accountsHome: home });
+    return { accounts, bindings: await bindObservedAccounts(accounts, selections) };
+  }
+}
+
+async function bindObservedAccounts(accounts: PlanAccount[], sessions: PlanSelection[]): Promise<Array<number | null>> {
+  const request = {
+    cwd: process.cwd(),
+    platform: process.platform,
+    accounts: accounts.map(({ profileId, provider, realDir, isDefault }) => ({
+      profileId: profileId ? codeUnits(profileId) : undefined,
+      provider, realDir, isDefault,
+    })),
+    sessions,
+  };
+  try {
+    return (await subscriptionCatalogue('--plan-bindings', request)).bindings;
+  } catch (error) {
+    if (!(error instanceof PlanCatalogueRequestTooLarge) || sessions.length < 2) throw error;
+    const middle = Math.floor(sessions.length / 2);
+    const first = await bindObservedAccounts(accounts, sessions.slice(0, middle));
+    return first.concat(await bindObservedAccounts(accounts, sessions.slice(middle)));
+  }
+}
+
+/** Resolve status telemetry against its already observed catalogue. */
 export async function accountForSession(
   session: PlanSessionLike,
   accounts: PlanAccount[]
 ): Promise<PlanAccount | undefined> {
-  const byProfile = session.subscriptionProfile?.id;
-  if (byProfile) return accounts.find((a) => a.profileId === byProfile);
-  const env = session.getEnvOverridesForPersist() ?? {};
-  const provider = (['anthropic', 'openai'] as const).find(
-    (candidate) => subscriptionBinding(session.mode, candidate) === 'native'
-  );
-  if (env.CLAUDE_CONFIG_DIR) {
-    const dir = await real(env.CLAUDE_CONFIG_DIR);
-    return accounts.find((a) => a.provider === 'anthropic' && a.realDir === dir);
-  }
-  if (env.CODEX_HOME) {
-    const dir = await real(env.CODEX_HOME);
-    return accounts.find((a) => a.provider === 'openai' && a.realDir === dir);
-  }
-  return provider ? accounts.find((a) => a.provider === provider && a.isDefault) : undefined;
+  const [binding] = await bindObservedAccounts(accounts, [planSelection(session)]);
+  return binding == null ? undefined : accounts[binding];
 }
 
 /** What a new session needs to run on `account`: the profile id and/or the env override `acct spawn` uses. */
@@ -321,21 +344,25 @@ export class PlanService {
     return this.saving;
   }
 
-  private async sessionsByAccount(catalogue: PlanAccount[]): Promise<Map<string, PlanSession[]>> {
+  private async assignedCatalogue() {
+    const sessions = Array.from(this.deps.sessions());
+    const members = sessions.map(({ id, name, mode, status }) => ({ id, name, mode, status }));
+    const { accounts: catalogue, bindings } = await catalogueWithBindings(this.deps.home ?? homedir(), sessions);
+    if (bindings.length !== sessions.length) throw Error('Unexpected plan allocation response');
     const assigned = new Map<string, PlanSession[]>();
-    for (const session of this.deps.sessions()) {
-      const account = await accountForSession(session, catalogue);
-      if (!account) continue;
-      const members = assigned.get(account.id) ?? [];
-      members.push({ id: session.id, name: session.name, mode: session.mode, status: session.status });
-      assigned.set(account.id, members);
+    for (const [index, binding] of bindings.entries()) {
+      if (binding === null) continue;
+      const account = catalogue[binding];
+      if (!account) throw Error('Unknown account in plan allocation response');
+      const assignedMembers = assigned.get(account.id) ?? [];
+      assignedMembers.push(members[index]);
+      assigned.set(account.id, assignedMembers);
     }
-    return assigned;
+    return { catalogue, assigned };
   }
 
   async allocations(): Promise<{ generatedAt: number; accounts: Array<{ id: string; sessionIds: string[] }> }> {
-    const catalogue = await planCatalogue(this.deps.home);
-    const assigned = await this.sessionsByAccount(catalogue);
+    const { catalogue, assigned } = await this.assignedCatalogue();
     return {
       generatedAt: this.now(),
       accounts: catalogue.map((account) => ({
@@ -347,7 +374,7 @@ export class PlanService {
 
   /** Every account with its pace and sessions; records one usage sample per account. */
   async rows(): Promise<{ accounts: PlanRow[]; catalogue: PlanAccount[] }> {
-    const catalogue = await planCatalogue(this.deps.home);
+    const { catalogue, assigned: sessionsByAccount } = await this.assignedCatalogue();
     const history = await this.loadHistory();
     const now = this.now();
     const readings = await Promise.all(
@@ -364,7 +391,6 @@ export class PlanService {
         )
       )
     );
-    const sessionsByAccount = await this.sessionsByAccount(catalogue);
     const coordinators = new Set(this.deps.coordinatorIds());
     const costs = this.deps.costs ? await this.deps.costs.snapshot() : null;
     let changed = false;
@@ -524,7 +550,17 @@ export class PlanService {
     const raw=(saved as SessionState&{__envOverrides?:unknown}).__envOverrides;
     if(raw!==undefined&&(!raw||typeof raw!=='object'||Array.isArray(raw)||Object.values(raw).some(v=>typeof v!=='string')))throw Error('Saved account selection unconfirmed');
     const env=raw as Record<string,string>|undefined;
-    return accountForSession({id:saved.id,name:saved.name??'',mode:saved.mode??'claude',status:saved.status,subscriptionProfile:saved.subscriptionProfile,getEnvOverridesForPersist:()=>env},await planCatalogue(this.deps.home));
+    const session = {
+      id: saved.id,
+      name: saved.name ?? '',
+      mode: saved.mode ?? 'claude',
+      status: saved.status,
+      subscriptionProfile: saved.subscriptionProfile,
+      getEnvOverridesForPersist: () => env,
+    };
+    const { accounts, bindings } = await catalogueWithBindings(this.deps.home ?? homedir(), [session]);
+    const binding = bindings[0];
+    return binding == null ? undefined : accounts[binding];
   }
   /** The account a new session should use, and how to launch on it; null when none fits. */
   async suggest(provider: SubscriptionProvider) {
