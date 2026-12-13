@@ -227,6 +227,21 @@ describe('suggestAccount', () => {
 });
 
 describe('addSample', () => {
+  it('keeps a graph when the office polls more often than every five minutes', () => {
+    const minute = 60_000;
+    const samples = Array.from({ length: 21 }, (_, i) => ({ at: i * minute, weekly: 30 + i / 10 }));
+    const history = samples.reduce<ReturnType<typeof addSample>>(addSample, []);
+    expect(history).toEqual([4, 9, 14, 19, 20].map((i) => samples[i]));
+  });
+
+  it('preserves the last reading on either side of a five-minute boundary', () => {
+    const boundary = Date.parse('2026-12-13T14:30:00Z');
+    const before = { at: boundary - 1, weekly: 10 };
+    const after = { at: boundary, weekly: 11 };
+    expect(addSample([before], after)).toEqual([before, after]);
+    expect(addSample([after], before)).toEqual([after]); // A slower poll returns after the next one.
+  });
+
   it('keeps one sample per 5 minutes and 8 days of history', () => {
     let s = addSample([], { at: 0, weekly: 1 });
     s = addSample(s, { at: 60_000, weekly: 2 });
