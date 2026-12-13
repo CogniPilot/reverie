@@ -665,7 +665,7 @@ export class ChatroomService {
     const recipient: NoticeRecipient = { owner: session.owner ?? null,
       kind: employeeId ? 'employee' : 'session', id: employeeId ?? sessionId };
     const candidates: TurnSummaryCandidate[] = [];
-    const budget = { rows: 1000, bytes: 8 * 1024 * 1024 };
+    const budget = { rows: 1000, replyRows: 1000, bytes: 8 * 1024 * 1024 };
     const coverage: NoticeHistoryCoverage = { state: this.db ? 'complete' : 'recent-only', rooms: [] };
     const rooms = this.store.roomsFor(sessionId);
     const scoped = historyPage ?? select;

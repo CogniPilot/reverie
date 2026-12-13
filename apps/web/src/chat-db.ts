@@ -312,7 +312,7 @@ export class ChatDb {
   }
 
   /** Indexed owner-source discovery, not an unbounded history walk. Budget is shared across rooms. */
-  noticeHistory(roomId: string, budget: { rows: number; bytes: number }, before?: { at: number; id: string }):
+  noticeHistory(roomId: string, budget: { rows: number; replyRows?: number; bytes: number }, before?: { at: number; id: string }):
     { messages: ChatMessage[]; replies: ChatMessage[]; complete: boolean; before?: { at: number; id: string } } {
     const messages: ChatMessage[] = [], replies: ChatMessage[] = [];
     const owner = this.db.prepare(`SELECT data FROM messages INDEXED BY messages_owner_notice WHERE room_id = ?
@@ -320,33 +320,35 @@ export class ChatDb {
       AND json_extract(data, '$.from.mark') IN ('owner_typed', 'owner_spoken')
       ${before ? 'AND (at, id) < (?, ?)' : ''} ORDER BY at DESC, id DESC LIMIT ?`);
     let complete = true;
-    const take = (rows: IterableIterator<Record<string, unknown>>, into: ChatMessage[]) => {
+    const take = (rows: IterableIterator<Record<string, unknown>>, into: ChatMessage[], limit: number) => {
       for (const row of rows) {
         const raw = String(row.data), bytes = Buffer.byteLength(raw);
-        if (budget.rows <= 0 || bytes > budget.bytes) { complete = false; break; }
-        budget.rows--; budget.bytes -= bytes;
+        if (limit-- <= 0 || bytes > budget.bytes) { complete = false; break; }
+        budget.bytes -= bytes;
         into.push(JSON.parse(raw) as ChatMessage);
       }
     };
-    // Leave room for proof of replies. Previously a busy room could spend the
-    // entire budget on questions and report all their answers as missing.
-    const reserved = Math.floor(budget.rows / 2);
-    budget.rows -= reserved;
+    // Keep the owner page and the evidence for it separately bounded. Both
+    // share the same byte cap, including across rooms in a single request.
     const ownerLimit = Math.min(1000, Math.max(0, budget.rows));
-    take(owner.iterate(roomId, ...(before ? [before.at, before.id] : []), ownerLimit + 1), messages);
-    budget.rows += reserved;
+    take(owner.iterate(roomId, ...(before ? [before.at, before.id] : []), ownerLimit + 1), messages, ownerLimit);
+    budget.rows -= messages.length;
     const next = !complete ? (messages.length ? { at: messages.at(-1)!.at, id: messages.at(-1)!.id } : before) : undefined;
     if (messages.length) {
       const answers = this.db.prepare(`SELECT data FROM messages INDEXED BY messages_notice_reply WHERE room_id = ?
         AND json_extract(data, '$.from.kind') = 'agent' AND json_extract(data, '$.replyTo') IS NOT NULL
         AND json_extract(data, '$.replyTo') IN (SELECT value FROM json_each(?)) LIMIT ?`);
       const ids = JSON.stringify(messages.map(m => m.id));
-      take(answers.iterate(roomId, ids, Math.min(1000, Math.max(0, budget.rows)) + 1), replies);
+      const replyLimit = Math.min(1000, Math.max(0, budget.replyRows ?? budget.rows));
+      take(answers.iterate(roomId, ids, replyLimit + 1), replies, replyLimit);
       const extra = this.db.prepare(`SELECT data FROM messages INDEXED BY messages_multiple_answers WHERE room_id = ?
         AND json_extract(data, '$.from.kind') = 'agent' AND json_extract(data, '$.alsoAnswers') IS NOT NULL
         AND EXISTS (SELECT 1 FROM json_each(data, '$.alsoAnswers') WHERE value IN (SELECT value FROM json_each(?)))
         AND json_extract(data, '$.replyTo') NOT IN (SELECT value FROM json_each(?)) LIMIT ?`);
-      take(extra.iterate(roomId, ids, ids, Math.min(1000, Math.max(0, budget.rows)) + 1), replies);
+      const remaining = replyLimit - replies.length;
+      take(extra.iterate(roomId, ids, ids, remaining + 1), replies, remaining);
+      if (budget.replyRows !== undefined) budget.replyRows -= replies.length;
+      else budget.rows -= replies.length;
     }
     return { messages, replies, complete, ...(next ? { before: next } : {}) };
   }

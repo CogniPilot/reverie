@@ -105,6 +105,19 @@ it('uses durable owner/reply indexes and bounded cursors, with no sort or peer-h
   expect(JSON.stringify(plans)).not.toContain('TEMP B-TREE');
 });
 
+it('still finds a shared reply when owner questions fill the entire source page', async () => {
+  const reply = { ...peer('answer', 5), replyTo: 'q1', alsoAnswers: ['q2'] };
+  const f = await fixture([owner('q1'), owner('q2'), reply]);
+  const budget = { rows: 2, replyRows: 1, bytes: 8192 };
+  const page = f.db.noticeHistory('room', budget);
+  expect(page.messages.map(m => m.id)).toEqual(['q2', 'q1']);
+  expect(page.replies.map(m => m.id)).toEqual(['answer']);
+  expect(page.complete).toBe(true);
+  expect(budget).toMatchObject({ rows: 0, replyRows: 0 });
+  const second = f.db.noticeHistory('room', { rows: 1, replyRows: 1, bytes: 8192 });
+  expect(second.replies.map(m => m.id)).toEqual(['answer']);
+});
+
 it('retains explicit handling of an archived owner request without any delivery ACK', async () => {
   const q = owner('original'),
     f = await fixture([q, ...Array.from({ length: 1001 }, (_, i) => peer('p' + i, 10 + i))]);
