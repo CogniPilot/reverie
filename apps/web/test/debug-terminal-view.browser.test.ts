@@ -36,6 +36,10 @@ describe('minimal agent terminal in Chromium', () => {
     await page.route('http://reverie.test/api/**', async (route) => {
       const request = route.request();
       const url = new URL(request.url());
+      const ok = (data: object) => route.fulfill({ json: { success: true, data } });
+      if (url.pathname === '/api/company') return ok({ canManage: true, employees: [], settings: { ownerName: 'Owner' } });
+      if (url.pathname === '/api/chatrooms/phone-status') return ok({ self: 'owner', canSetOwn: true });
+      if (url.pathname === '/api/office/me') return ok({ person: { id: 'owner', role: 'owner', primary: true } });
       const response = await server.handle(url.pathname + url.search, {
         method: request.method(),
         body: request.postData() ? JSON.parse(request.postData()!) : undefined,
@@ -111,7 +115,7 @@ describe('minimal agent terminal in Chromium', () => {
     });
     await page.waitForFunction(() => (window as any).reverieChat?.built);
     if (await page.evaluate(() => (window as any).reverieChat.view === 'chat')) {
-      await page.waitForSelector('.ca-item[data-key="page:board"]', { state: 'attached' });
+      await page.waitForFunction(() => Boolean((window as any).reverieChat.room));
     }
     return server;
   }
@@ -222,10 +226,12 @@ describe('minimal agent terminal in Chromium', () => {
     await open(1280, '#plans');
     expect(await page.locator('.ca-pages .ca-item').allTextContents()).toEqual([]);
     expect(await page.locator('.ca-page').count()).toBe(0);
+    const gear = page.getByRole('button', { name: 'Office settings', exact: true });
+    if (await gear.getAttribute('aria-expanded') !== 'true') await gear.click();
     await page.getByRole('button', { name: 'Board', exact: true }).click();
-    expect(await page.locator('.ca-page-frame').getAttribute('src')).toBe('/board');
-    await page.frameLocator('.ca-page-frame').getByText('Usage and resets').waitFor({ state: 'visible' });
-    expect(await page.frameLocator('.ca-page-frame').getByText('Usage and resets').isVisible()).toBe(true);
+    expect(await page.locator('.ca-board-frame').getAttribute('src')).toBe('/board');
+    await page.frameLocator('.ca-board-frame').getByText('Usage and resets').waitFor({ state: 'visible' });
+    expect(await page.frameLocator('.ca-board-frame').getByText('Usage and resets').isVisible()).toBe(true);
   });
   it('fits the debug terminal to keyboard height and viewport panning, then restores it', async () => {
     await open(390);
