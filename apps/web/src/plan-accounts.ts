@@ -34,8 +34,9 @@ import {
 import type { SubscriptionUsage } from './subscription-usage.js';
 import { getLatestAccountPlanUsage } from './web/plan-usage-latest.js';
 import type { BankedResets } from './usage-telemetry.js';
-import { planPace, suggestAccount, toMs, type PlanPace } from './plan-pace.js';
-import { PlanUsageHistory, type UsageHistory, type UsageObservation } from './plan-usage-history.js';
+import type { PlanBurn } from './board-types.js';
+import { suggestAccount, toMs, type PlanPace, type UsageWindow } from './plan-pace.js';
+import { PlanUsageHistory, type PlanForecastRequest, type UsageHistory, type UsageObservation } from './plan-usage-history.js';
 import {
   cachedBurnCheck,
   moveImpact,
@@ -265,6 +266,14 @@ function planReading(account: PlanAccount, provider: SubscriptionUsage) {
   return { reading: provider, source: null, asOf: null };
 }
 
+function signedIn(reading: SubscriptionUsage): boolean {
+  return reading.authState ? reading.authState === 'signed-in' : reading.status === 'ready';
+}
+
+function forecastWindow(window: UsageWindow | undefined) {
+  return window && { usedPercent: window.usedPercentage, resetAt: toMs(window.resetAt) };
+}
+
 export class PlanService {
   private readonly usage: PlanUsageHistory;
   /** Each plan's last `burnCheck` from this service's own history, by account id (see `cachedBurnCheck`). */
@@ -322,7 +331,7 @@ export class PlanService {
   }
 
   /** Every account with its pace and sessions; records one usage sample per account. */
-  async rows(): Promise<{ accounts: PlanRow[]; catalogue: PlanAccount[]; history: UsageHistory }> {
+  async rows(includePoints = false) {
     const { catalogue, assigned: sessionsByAccount } = await this.assignedCatalogue();
     const now = this.now();
     const readings = await Promise.all(
@@ -346,26 +355,32 @@ export class PlanService {
       const sample = { account: catalogue[index].id, weekly, resetAt: toMs(reading.usage?.sevenDay?.resetAt) ?? undefined };
       return [source === 'provider' ? { ...sample, source } : { ...sample, source, asOf }];
     });
-    const [{ history, staleBefore, error, savedAt }, costs] = await Promise.all([
-      this.usage.refresh(now, observations),
+    const forecasts = observed.map(({ reading, source }, index): PlanForecastRequest => ({
+      account: catalogue[index].id,
+      signedIn: signedIn(reading),
+      fiveHour: forecastWindow(reading.usage?.fiveHour),
+      sevenDay: forecastWindow(reading.usage?.sevenDay),
+      bankedExpiry: reading.usage?.bankedResets?.availableCount ? reading.usage.bankedResets.earliestExpiresAt : undefined,
+      allowSavedReading: catalogue[index].provider === 'anthropic' && source === null
+        && (reading.authState === 'signed-in' || reading.status === 'ready'),
+      includePoints,
+    }));
+    const [{ history, staleBefore, error, savedAt, projections }, costs] = await Promise.all([
+      this.usage.refresh(now, observations, forecasts),
       this.deps.costs?.snapshot() ?? null,
     ]);
     const coordinators = new Set(this.deps.coordinatorIds());
+    const points: Record<string, PlanBurn['points']> = Object.fromEntries(
+      Object.entries(projections).flatMap(([account, receipt]) => receipt.points ? [[account, receipt.points]] : [])
+    );
     const accounts = catalogue.map((a, i): PlanRow => {
-      const { reading: current, source, asOf } = observed[i];
+      const { reading, source, asOf } = observed[i];
       const samples = history[a.id] ?? [];
-      let reading = current;
-      let usageSource: PlanRow['usageSource'] = source;
-      let usageAsOf = asOf;
-      if (a.provider === 'anthropic' && source === null && (current.authState === 'signed-in' || current.status === 'ready')) {
-        const last = samples.slice().reverse().find((sample) => !sample.misattributed);
-        if (last) {
-          const resetAt = last.resetAt !== undefined && last.resetAt > now ? last.resetAt : Number.NaN;
-          reading = { ...current, usage: { sevenDay: { usedPercentage: last.weekly, resetAt } } };
-          usageSource = 'history';
-          usageAsOf = last.at;
-        }
-      }
+      const projected = projections[a.id];
+      if (!projected) throw Error('The native plan forecast is unavailable');
+      const { savedReadingAt, pace } = projected;
+      const usageSource: PlanRow['usageSource'] = savedReadingAt === null ? source : 'history';
+      const usageAsOf = savedReadingAt ?? asOf;
       const sessions = sessionsByAccount.get(a.id) ?? [];
       const burnInput = costs && a.provider === 'anthropic'
         ? {
@@ -373,7 +388,7 @@ export class PlanService {
             label: a.label,
             usage: samples,
             sessions: sessions.map((s) => ({ id: s.id, name: s.name, costs: costs[s.id] ?? [] })),
-            weekReset: toMs(reading.usage?.sevenDay?.resetAt),
+            weekReset: pace.weekReset,
             now,
           }
         : null;
@@ -390,7 +405,7 @@ export class PlanService {
         profileId: a.profileId ?? null,
         acctName: a.acctName ?? null,
         isDefault: a.isDefault,
-        signedIn: reading.authState ? reading.authState === 'signed-in' : reading.status === 'ready',
+        signedIn: signedIn(reading),
         status: reading.status,
         authState: reading.authState,
         usageError: reading.usageError,
@@ -400,21 +415,14 @@ export class PlanService {
         usageSource,
         usageAsOf,
         usageStale: usageAsOf !== null && usageSource !== 'provider' && (staleBefore === null || usageAsOf < staleBefore),
-        pace: planPace({
-          signedIn: reading.authState ? reading.authState === 'signed-in' : reading.status === 'ready',
-          fiveHour: reading.usage?.fiveHour ?? null,
-          sevenDay: reading.usage?.sevenDay ?? null,
-          samples,
-          bankedResets: reading.usage?.bankedResets,
-          now,
-        }),
+        pace,
         bankedResets: reading.usage?.bankedResets ?? null,
         sessions,
         orchestrator: sessions.some((s) => coordinators.has(s.id)),
         agentBurn,
       };
     });
-    return { accounts, catalogue, history };
+    return { accounts, catalogue, points };
   }
 
   /** A copy of the per-account weekly usage samples. */

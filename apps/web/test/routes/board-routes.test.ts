@@ -803,12 +803,8 @@ describe('board logic', () => {
       audit: async () => {},
       plans: async () => ({
         accounts: rows as never,
-        history: {
-          'p-1': [
-            { at: NOW - 2 * 86400_000, weekly: 12 },
-            { at: NOW - 3600_000, weekly: 80, misattributed: true },
-            { at: NOW, weekly: 40 },
-          ],
+        points: {
+          'p-1': [{ t: NOW, used: 40, rate: null, proj: null }],
         },
       }),
       now: () => NOW,

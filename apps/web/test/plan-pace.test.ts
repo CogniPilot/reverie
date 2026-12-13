@@ -3,11 +3,53 @@
  * account suggestion, with time as a parameter.
  */
 import { describe, expect, it } from 'vitest';
-import { burnRate, historyBurnRates, planPace, recommend, suggestAccount, WEEK_MS } from '../src/plan-pace.js';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { PlanBurn } from '../src/board-types.js';
+import { burnRate, suggestAccount, toMs, WEEK_MS, type PlanPace, type UsageSample, type UsageWindow } from '../src/plan-pace.js';
+import { handlerPath } from '../src/rust-routes/config.js';
 
 const H = 3600 * 1000;
 const RESET = Date.UTC(2026, 9, 20, 0, 0, 0);
 const START = RESET - WEEK_MS;
+
+function forecast(input: {
+  signedIn: boolean;
+  fiveHour?: UsageWindow;
+  sevenDay?: UsageWindow;
+  samples?: UsageSample[];
+  bankedResets?: { availableCount: number; earliestExpiresAt: number | null };
+  now: number;
+}): { pace: PlanPace; points: PlanBurn['points'] } {
+  const root = mkdtempSync(join(tmpdir(), 'reverie-plan-pace-'));
+  const account = 'plan-fixture';
+  const window = (value: UsageWindow | undefined) => value && ({
+    usedPercent: value.usedPercentage,
+    resetAt: toMs(value.resetAt),
+  });
+  try {
+    writeFileSync(join(root, 'plan-usage-history.json'), JSON.stringify({ [account]: input.samples ?? [] }), { mode: 0o600 });
+    const payload = {
+      root, at: input.now, observations: [],
+      forecasts: [{
+        account, signedIn: input.signedIn, fiveHour: window(input.fiveHour), sevenDay: window(input.sevenDay),
+        bankedExpiry: input.bankedResets?.availableCount ? input.bankedResets.earliestExpiresAt : null,
+        allowSavedReading: false, includePoints: true,
+      }],
+    };
+    const reply = JSON.parse(execFileSync(handlerPath(process.env), ['--plan-usage-history'], {
+      input: JSON.stringify(payload), encoding: 'utf8', timeout: 5000, env: { PATH: process.env.PATH },
+    }));
+    expect(reply.errorCode).toBeNull();
+    return reply.forecasts[account];
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+const planPace = (input: Parameters<typeof forecast>[0]) => forecast(input).pace;
 
 describe('planPace', () => {
   it('computes elapsed, pace, burn and projection for an account half way through its week', () => {
@@ -71,23 +113,6 @@ describe('planPace', () => {
   });
 });
 
-describe('recommend', () => {
-  it('stops at a nearly full 5-hour window or a spent week, whatever the pace', () => {
-    expect(recommend({ signedIn: true, fiveHour: 95, weekly: 10, pace: -40 })).toBe('stop');
-    expect(recommend({ signedIn: true, fiveHour: 10, weekly: 100, pace: 0 })).toBe('stop');
-  });
-  it('pushes below -15, eases above +15, steadies between', () => {
-    expect(recommend({ signedIn: true, fiveHour: 5, weekly: 10, pace: -15.1 })).toBe('push');
-    expect(recommend({ signedIn: true, fiveHour: 5, weekly: 60, pace: 15.1 })).toBe('ease');
-    expect(recommend({ signedIn: true, fiveHour: 5, weekly: 40, pace: -15 })).toBe('steady');
-    expect(recommend({ signedIn: true, fiveHour: 5, weekly: 40, pace: 15 })).toBe('steady');
-  });
-  it('asks for a login when signed out, and says unknown with no readings', () => {
-    expect(recommend({ signedIn: false, fiveHour: null, weekly: null, pace: null })).toBe('login');
-    expect(recommend({ signedIn: true, fiveHour: null, weekly: null, pace: null })).toBe('unknown');
-  });
-});
-
 describe('burnRate', () => {
   it('matches every prefix across window boundaries, mixed periods, gaps, duplicates and imported disorder', () => {
     const history = Array.from({ length: 400 }, (_, i) => ({
@@ -97,8 +122,13 @@ describe('burnRate', () => {
       resetAt: i % 11 === 0 ? RESET + WEEK_MS : RESET,
     }));
     for (const samples of [history, [...history, history[399], history[100]]]) {
-      const expected = samples.map((s, i) => burnRate(samples.slice(0, i + 1), s.at, START, RESET));
-      expect(historyBurnRates(samples, START, RESET)).toEqual(expected);
+      const visible = samples.filter((s) => !s.misattributed && s.at >= START);
+      const expected = visible.map((s, i) => burnRate(visible.slice(0, i + 1), s.at, START, RESET));
+      const result = forecast({
+        samples, signedIn: true, now: history[399].at,
+        sevenDay: { usedPercentage: history[399].weekly, resetAt: RESET },
+      });
+      expect(result.points.map((point) => point.rate)).toEqual(expected);
     }
   });
 

@@ -1977,6 +1977,7 @@ dependencies = [
  "getrandom",
  "libc",
  "reverie-contracts",
+ "reverie-core",
  "reverie-store",
  "serde_json",
  "sha2",

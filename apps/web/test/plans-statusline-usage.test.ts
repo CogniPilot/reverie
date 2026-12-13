@@ -169,6 +169,25 @@ describe('Plans Claude usage from the status line', () => {
     expect(row.pace.weekly).toBe(37);
   });
 
+  it('plots the same reading that refreshes the account and leaves marked samples out', async () => {
+    const account = 'acct-anthropic-secondary';
+    writeFileSync(history, JSON.stringify({
+      [account]: [
+        { at: NOW - 2 * 3600_000, weekly: 38, resetAt: RESET },
+        { at: NOW - 3600_000, weekly: 95, resetAt: RESET, misattributed: true },
+      ],
+    }));
+    report(NOW - 60_000, 42);
+    const plans = service();
+    const { accounts, points } = await plans.rows(true);
+    expect(accounts.find((row) => row.id === account)?.pace.weekly).toBe(42);
+    expect(points[account]).toMatchObject([
+      { t: NOW - 2 * 3600_000, used: 38 },
+      { t: NOW, used: 42, rate: 2 },
+    ]);
+    expect((await plans.rows()).points).toEqual({});
+  });
+
   it('a seeded sample is not written back as a fresh one', async () => {
     const saved = [{ at: NOW - 3 * 3600_000, weekly: 37 }];
     writeFileSync(history, JSON.stringify({ 'acct-anthropic-secondary': saved }));

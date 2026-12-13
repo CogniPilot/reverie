@@ -95,7 +95,7 @@ effect to its owner before retiring a service.
 | Office reads | Clap commands for identity, channels, human inbox and employee lookup use the existing authenticated transport | Port server identity and visibility checks. Exercise an installed employee capsule |
 | Settings and subscription profiles | Settings reads, profile discovery, add, rename, remove and atomic catalogue publication | Move settings writes, CLI mode registry observations and request authorization |
 | Plan catalogue | Discovery, canonical login paths, account aliases, session assignment and the explicit catalogue's discovery boundary | Move owner operations and provider observations |
-| Plan usage history | Admit readings, keep fixed five-minute samples, apply misattribution marks and publish the existing history file under one Rust writer. The Board reads the same snapshot as the plan rows | Move provider observations, burn projections, quota decisions and the plan-move workflow |
+| Plan usage and forecasts | Admit readings, publish fixed five-minute samples, apply misattribution marks and calculate weekly pace and graph points from the same snapshot | Move provider observations, per-agent burn and backtesting, quota decisions and the plan-move workflow |
 | Mentions | Page order, bounds and next cursor | Move membership, matching and message projection |
 | Last seen and digest positions | Reading, validating, locking, committing and replaying the two existing JSON documents | Move the in-memory advance rules, eviction and batching into the Rust service. Retire the subprocess adapter |
 

@@ -1,4 +1,5 @@
 //! Existing usage history file and the private batch request from the console.
+use crate::plan_forecast_v1;
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 use std::collections::BTreeMap;
@@ -53,6 +54,8 @@ pub struct Request {
     pub observations: Vec<Observation>,
     #[serde(default)]
     pub pending: History,
+    #[serde(default)]
+    pub forecasts: Vec<plan_forecast_v1::Request>,
 }
 
 #[derive(Serialize)]
@@ -63,4 +66,12 @@ pub struct Report {
     pub saved: bool,
     pub error_code: Option<&'static str>,
     pub stale_before: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Reply {
+    #[serde(flatten)]
+    pub history_report: Report,
+    pub forecasts: BTreeMap<String, plan_forecast_v1::Receipt>,
 }

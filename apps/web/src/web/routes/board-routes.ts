@@ -41,7 +41,6 @@ import {
 import { pollIsOpen, USER_RECIPIENT, type ChatRoom } from '../../chatroom-store.js';
 import { waitingForOwner } from '../../decision-alert.js';
 import { effectiveBoardPermissions, isBoardCoordinator, type BoardPermissionFlags } from '../../board-permissions.js';
-import { historyBurnRates, type UsageSample } from '../../plan-pace.js';
 import type { PlanRow } from '../../plan-accounts.js';
 import type { SessionPort } from '../ports/session-port.js';
 import type { EventPort } from '../ports/event-port.js';
@@ -69,12 +68,11 @@ export interface BoardDeps {
   /** Chat rooms through the chat service (never chatrooms.json). */
   rooms: () => readonly ChatRoom[];
   audit: (entry: Record<string, unknown>) => Promise<void>;
-  /** Plan rows and usage history (admin-only data, like GET /api/plans). */
-  plans?: () => Promise<{ accounts: PlanRow[]; history: Record<string, UsageSample[]> }>;
+  /** Plan rows and graph points (admin-only data, like GET /api/plans). */
+  plans?: () => Promise<{ accounts: PlanRow[]; points: Record<string, PlanBurn['points']> }>;
   now?: () => number;
 }
 
-const HOUR = 3600_000;
 const newId = (prefix: string) => `${prefix}-${randomBytes(4).toString('hex')}`;
 const IfRev = z.object({ ifRev: z.number().int().nonnegative().optional() });
 
@@ -533,19 +531,12 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
 
   const planBurn = async (state: BoardState): Promise<PlanBurn[] | null> => {
     if (!deps.plans) return null;
-    const { accounts, history } = await deps.plans();
+    const { accounts, points } = await deps.plans();
     return accounts.map((row) => {
       // The plan name is the account label itself (renamed on the Board); only `who` still comes from the note.
       const who = state.plans[row.label]?.who ?? '';
       const weekStart = row.pace.weekStart;
       const reset = row.pace.weekReset;
-      const samples = (history[row.id] ?? []).filter((s) => !s.misattributed && (weekStart === null || s.at >= weekStart));
-      const rates = historyBurnRates(samples, weekStart, reset);
-      const points = samples.map((s, i) => {
-        const rate = rates[i];
-        const proj = rate === null || reset === null ? null : Math.round((s.weekly + (rate * (reset - s.at)) / HOUR) * 10) / 10;
-        return { t: s.at, used: s.weekly, rate, proj };
-      });
       return {
         id: row.id,
         profileId: row.profileId,
@@ -573,7 +564,7 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
         at: row.updatedAt,
         banked: row.bankedResets ? { count: row.bankedResets.availableCount, expiresAt: row.bankedResets.earliestExpiresAt } : null,
         agentBurn: row.agentBurn ?? null,
-        points,
+        points: points[row.id] ?? [],
       };
     });
   };

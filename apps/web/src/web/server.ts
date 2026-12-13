@@ -2326,7 +2326,7 @@ export class WebServer extends EventEmitter {
       company: (owner) => this.companyService.view(owner),
       rooms: () => this.chatroomService.rooms(),
       audit: (entry) => this.chatroomService.auditEntry(entry),
-      plans: async () => (this.planService ? this.planService.rows() : { accounts: [], history: {} }),
+      plans: async () => (this.planService ? this.planService.rows(true) : { accounts: [], points: {} }),
     });
     // New decisions and polls waiting on the owner reach their devices as one batched push per 10 minutes (decision-alert.ts).
     const decisionAlerts = new DecisionAlerts({
