@@ -4,7 +4,7 @@ import { trustedFixtureOwner } from '../helpers/trusted-owner-fixture.js';
  * can list the public channels it is not in (name, topic and size only) and join one itself; a private channel is not there for it at
  * all. A non-member sees nothing said in a room. Only the owner or the room's coordinator changes visibility. Direct messages are always private.
  */
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -13,6 +13,9 @@ import { createRouteTestHarness } from './_route-test-utils.js';
 import { createMockSession, type MockRouteContext } from '../mocks/index.js';
 import { ChatroomService } from '../../src/chatroom-service.js';
 import { ChatFileStore } from '../../src/chatroom-files.js';
+import { DOCKER_WORKER_IDENTITY_HEADER, DockerWorkerIdentityAuthentication, registerDockerWorkerIdentity } from '../../src/docker-worker-identity.js';
+import { Ticket } from '../../src/rust-routes/channel.js';
+import { CHANNEL_DIRECTORY } from '../../src/rust-routes/frames.js';
 import { registerChatroomRoutes } from '../../src/web/routes/chatroom-routes.js';
 
 const A = '0000002d-0035-4000-8000-000000000047';
@@ -25,11 +28,23 @@ describe('public and private channels', () => {
   let ctx: MockRouteContext;
   let service: ChatroomService;
   let events: Array<{ event: string; data: unknown }>;
+  let workerAuth: DockerWorkerIdentityAuthentication;
+  let workerHeaders: Record<string, string>;
 
   beforeEach(async () => {
     events = [];
+    const binding = {
+      employeeId: B, sessionId: A, sessionGeneration: 1, owner: undefined,
+      containerId: 'a'.repeat(64), credentialId: C,
+    };
+    workerAuth = new DockerWorkerIdentityAuthentication(A, Buffer.alloc(32, 1), {
+      binding: employee => employee === B ? binding : undefined,
+      keyCurrent: () => true,
+    });
+    workerHeaders = { ...AS(A), [DOCKER_WORKER_IDENTITY_HEADER]: workerAuth.issue(binding, () => true) };
     const file = join(mkdtempSync(join(tmpdir(), 'chatroom-')), 'chatrooms.json');
     const harness = await createRouteTestHarness((fastify, c) => {
+      registerDockerWorkerIdentity(fastify, workerAuth);
       service = new ChatroomService({ file, getSession: (id) => c.sessions.get(id), broadcast: (event, data) => events.push({ event, data }) });
       registerChatroomRoutes(fastify, c, service, new ChatFileStore(mkdtempSync(join(tmpdir(), 'chatfiles-'))), trustedFixtureOwner);
     });
@@ -42,6 +57,7 @@ describe('public and private channels', () => {
     }
   });
   afterEach(async () => {
+    workerAuth.close();
     await service.stop();
     await app.close();
   });
@@ -118,6 +134,41 @@ describe('public and private channels', () => {
     expect(((await publicList(A)).json().data.rooms as Array<{ joined: boolean }>)[0].joined).toBe(true);
     // the room the agent is not in is not in its own list of rooms
     expect((await app.inject({ method: 'GET', url: '/api/chatrooms?member=self', headers: AS(C) })).json().data.rooms).toEqual([]);
+  });
+
+  it.each(['membership', 'worker credential'] as const)('withholds a room when its %s changes before publication', async (revocation) => {
+    const id = await make('Private planning', [A, B]);
+    const next = Ticket.prototype.next;
+    const changed = vi.spyOn(Ticket.prototype, 'next').mockImplementationOnce(async function (this: Ticket) {
+      expect(this.route).toBe(CHANNEL_DIRECTORY);
+      const result = await next.call(this);
+      expect(result.kind).toBe('done');
+      if (revocation === 'worker credential') workerAuth.close();
+      else expect(service.removeMember(id, A)).toBe(true);
+      return result;
+    });
+    try {
+      const response = await app.inject({ method: 'GET', url: '/api/chatrooms?member=self', headers: workerHeaders });
+      expect(changed).toHaveBeenCalledOnce();
+      expect(response.statusCode).toBe(503);
+      expect(response.body).not.toContain(id);
+      const retry = await app.inject({ method: 'GET', url: '/api/chatrooms?member=self', headers: workerHeaders });
+      if (revocation === 'worker credential') expect(retry.statusCode).toBe(403);
+      else expect(retry.json().data.rooms).toEqual([]);
+    } finally {
+      changed.mockRestore();
+    }
+  });
+
+  it('preserves directory order across multiple native batches', async () => {
+    for (let index = 0; index < 34; index++) {
+      service.createRoom(`Channel ${index}`, undefined);
+    }
+    const response = await app.inject({ method: 'GET', url: '/api/chatrooms' });
+    expect(response.statusCode).toBe(200);
+    expect(response.json().data.rooms.map((room: { name: string }) => room.name)).toEqual(
+      Array.from({ length: 34 }, (_, index) => `Channel ${index}`),
+    );
   });
 
   it('an agent joins a public channel itself, through the add checks, and a private one refuses with what to do', async () => {

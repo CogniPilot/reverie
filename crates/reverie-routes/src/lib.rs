@@ -1,5 +1,6 @@
 //! Native owners of the settings and subscription profile reads forwarded by the HTTP adapter.
 pub mod channel;
+mod channel_directory;
 mod config_file;
 mod node_path;
 #[cfg(target_os = "linux")]

@@ -7,6 +7,8 @@ publish.workspace = true
 
 [dependencies]
 reverie-contracts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
@@ -15,10 +17,8 @@ libc.workspace = true
 getrandom.workspace = true
 reverie-core.workspace = true
 reverie-store.workspace = true
-serde_json.workspace = true
 
 [dev-dependencies]
-serde_json.workspace = true
 sha2.workspace = true
 
 [lints]

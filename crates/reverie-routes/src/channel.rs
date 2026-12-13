@@ -4,8 +4,8 @@
 //! only valid frames are the next request (`id == last + 1`) and a late cancel of the request it
 //! already answered. While Awaiting, only that request's observation or cancel is valid. Every
 //! request gets exactly one response or refusal, so TS always knows which frame comes next.
-use crate::settings;
 use crate::subscription_profiles::{self, Pending, Read as ProfilesRead};
+use crate::{channel_directory, settings};
 use reverie_contracts::route_frames_v1::{
     self as frames, Body, Direction, Frame, FrameError, Media, Observation,
 };
@@ -117,6 +117,10 @@ impl<I: Read, O: Write> Channel<'_, I, O> {
         match route {
             frames::SUBSCRIPTION_PROFILES => self.subscription_profiles(id, json),
             frames::SETTINGS => self.settings(id, json),
+            frames::CHANNEL_DIRECTORY => match channel_directory::select(json) {
+                Some(body) => self.send(id, Body::Response { status: 200, body }),
+                None => self.refuse(id, "INVALID_INPUT"),
+            },
             _ => self.refuse(id, UNKNOWN_ROUTE),
         }
     }

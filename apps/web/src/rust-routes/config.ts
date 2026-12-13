@@ -1,11 +1,11 @@
-/** The two read handlers are native. Route registration owns their child lifetime. */
+/** Route registration owns the lifetime of the native handler. */
 import type { FastifyInstance } from 'fastify';
 import { RouteChannel } from './channel.js';
 import { isAbsolute } from 'node:path';
 import { envValue } from '../config/reverie-env.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../types/api.js';
 import { isExecutableRegularFile } from '../utils/cli-executable-resolver.js';
-import { SETTINGS, SUBSCRIPTION_PROFILES, type Media } from './frames.js';
+import { CHANNEL_DIRECTORY, SETTINGS, SUBSCRIPTION_PROFILES, type Media } from './frames.js';
 
 /** 200, 400, 500 and every status the error-code table maps to, ascending. */
 function settingsStatuses(): number[] {
@@ -17,6 +17,7 @@ function settingsStatuses(): number[] {
 export const ROUTE_STATUSES: Record<string, readonly number[]> = {
   [SUBSCRIPTION_PROFILES]: [200, 500],
   [SETTINGS]: settingsStatuses(),
+  [CHANNEL_DIRECTORY]: [200],
 };
 
 /** The routes answered with typed responses and their media; mirrors `route_frames_v1::Reply::Typed`. */

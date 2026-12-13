@@ -12,6 +12,7 @@ export const VERSION = 1;
 export const HEADER_BYTES = 18;
 export const SUBSCRIPTION_PROFILES = 'GET /api/subscription-profiles';
 export const SETTINGS = 'GET /api/settings';
+export const CHANNEL_DIRECTORY = 'GET /api/chatrooms/directory';
 
 /** The finite media a typed response may name; mirrors `route_frames_v1::Media`. */
 export const MEDIA = {

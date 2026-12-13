@@ -3,6 +3,9 @@ import { listClis } from '../../config/cli-registry/registry.js';
 import { modePollsChat } from '../../chatroom-delivery.js';
 import { registerChatAttention } from './chat-attention.js';
 import { agentMessage } from '../../chatroom-agent-message.js';
+import { readChannelDirectory } from './chat-channel-directory.js';
+import { routeChannel } from '../../rust-routes/config.js';
+import { dockerWorkerIdentityOf, dockerWorkerIdentityPresented } from '../../docker-worker-identity.js';
 import { z } from 'zod';
 import { ChatDbError } from '../../chat-db.js';
 /**
@@ -151,6 +154,22 @@ export function registerChatroomRoutes(
   /** The session this request speaks as, or undefined for the user. */
   const caller = (req: FastifyRequest): string | undefined =>
     resolveParentSessionId(ctx, req, undefined, ownerFor(req));
+  const directoryChannel = routeChannel(app);
+  const directoryActor = (req: FastifyRequest) => {
+    const user = getAuthUser(req);
+    const worker = dockerWorkerIdentityOf(req);
+    if (!worker && dockerWorkerIdentityPresented(req)) throw Error('Channel directory worker changed');
+    return {
+      owner: isMultiUserMode() ? user.username : undefined,
+      admin: !isMultiUserMode() || user.role === 'admin',
+      session: caller(req),
+      verifiedOwner: verifiedOwner(req),
+      worker,
+    };
+  };
+  const directoryUnavailable = (reply: FastifyReply) => reply.code(503).send(
+    createErrorResponse(ApiErrorCode.OPERATION_FAILED, 'Channel directory unavailable; retry the read')
+  );
 
   // Every room route needs an actual owner or an agent session. Services cannot borrow
   // owner identity by omitting a header, or impersonate an agent by adding one.
@@ -361,25 +380,26 @@ export function registerChatroomRoutes(
     const self = caller(req);
     if (replyTo !== undefined && (!self || member !== 'self' || !z.string().uuid().safeParse(replyTo).success))
       return reply.code(400).send({ success: false, error: 'Use a message id with member=self' });
-    const memberId = member === 'self' ? self : member;
     const user = getAuthUser(req);
-    const rooms = service
-      .rooms()
-      .filter((r) => canAccessOwned(user, r.owner))
-      // An agent lists the rooms it is in (`agent chat rooms --all` also lists the public ones it could join).
-      .filter((r) => !self || r.members.some((m) => m.sessionId === self))
-      .filter((r) => !memberId || r.members.some((m) => m.sessionId === memberId))
-      .filter((r) => {
-        if (!replyTo) return true;
-        if (r.archivedAt) return false;
-        try {
-          service.agentVisibleMessage(self!, r.id, replyTo);
-          return true;
-        } catch (error) {
-          if (error instanceof ChatroomError && (error.code === 'NOT_FOUND' || error.code === 'CONFLICT')) return false;
-          throw error;
-        }
+    let listing;
+    try {
+      const publish = await readChannelDirectory(directoryChannel(), reply, service, () => directoryActor(req), {
+        kind: 'listed', member, reply: !!replyTo,
       });
+      listing = publish();
+    } catch {
+      return directoryUnavailable(reply);
+    }
+    const rooms = listing.map(row => row.room).filter((r) => {
+      if (!replyTo) return true;
+      try {
+        service.agentVisibleMessage(self!, r.id, replyTo);
+        return true;
+      } catch (error) {
+        if (error instanceof ChatroomError && (error.code === 'NOT_FOUND' || error.code === 'CONFLICT')) return false;
+        throw error;
+      }
+    });
     return {
       success: true,
       data: {
@@ -552,10 +572,16 @@ export function registerChatroomRoutes(
   });
 
   // The public channels an agent could join: name, topic and size only. A private channel is never listed.
-  app.get('/api/chatrooms/public', async (req) => {
-    const self = caller(req);
-    const user = getAuthUser(req);
-    return { success: true, data: { rooms: service.publicRooms(isMultiUserMode() ? user.username : undefined, self) } };
+  app.get('/api/chatrooms/public', async (req, reply) => {
+    try {
+      const publish = await readChannelDirectory(directoryChannel(), reply, service, () => directoryActor(req), { kind: 'public' });
+      const rooms = publish().map(({ room, joined }) => ({
+        id: room.id, name: room.name, topic: room.topic, memberCount: room.members.length, joined,
+      }));
+      return { success: true, data: { rooms } };
+    } catch {
+      return directoryUnavailable(reply);
+    }
   });
 
   // An agent joins a public channel itself, through the same checks as being added (a live session that takes chat); a private one

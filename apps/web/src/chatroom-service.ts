@@ -2160,13 +2160,6 @@ export class ChatroomService {
     return room;
   }
 
-  /** The public rooms an agent could join: name, topic and size only, never a member list or a message. */
-  publicRooms(owner: string | undefined, memberOf?: string): Array<{ id: string; name: string; topic?: string; memberCount: number; joined: boolean }> {
-    return this.rooms()
-      .filter((r) => isPublicRoom(r) && !r.archivedAt && (r.owner ?? undefined) === (owner ?? undefined))
-      .map((r) => ({ id: r.id, name: r.name, topic: r.topic, memberCount: r.members.length, joined: !!memberOf && r.members.some((m) => m.sessionId === memberOf) }));
-  }
-
   /** Set who a post to the whole room wakes (`default` clears the room's own setting). */
   setRoomWake(id: string, mode: 'all' | 'mentions' | 'default'): ChatRoom {
     const room = this.store.setWake(id, mode);

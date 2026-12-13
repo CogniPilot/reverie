@@ -26,6 +26,11 @@
     "application/json; charset=utf-8",
     "text/plain; charset=utf-8"
    ]
+  },
+  {
+   "key": "GET /api/chatrooms/directory",
+   "statuses": [200],
+   "content_type": "application/json; charset=utf-8"
   }
  ],
  "cases": [

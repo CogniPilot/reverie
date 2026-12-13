@@ -90,10 +90,11 @@ process calls, 306 filesystem or database calls and 62 stream or socket
 references for review. Aliases and wrappers can hide effects. Follow each
 effect to its owner before retiring a service.
 
-| Path | Rust owns now on the integration branch | Remaining work |
+| Path | Rust owns now across the migration branches | Remaining work |
 | --- | --- | --- |
 | Office reads | Clap commands for identity, channels, human inbox and employee lookup use the existing authenticated transport | Port server identity and visibility checks. Exercise an installed employee capsule |
 | Plans terminal reads | Host and boxed HTTP laptop clients share the Rust Plans command and scoped endpoint. MCP uses the same Rust report. A repeated label asks for a plan ID | Move HTTPS laptop certificate handling into the native client and retire the transitional transport |
+| Channel directory | Room membership filters, company scope, reply lookup candidates and public discovery use one framed Rust handler | Move authenticated caller resolution, reply visibility and the room store into Rust |
 | Settings and subscription profiles | Settings reads, profile discovery, add, rename, remove and atomic catalogue publication | Move settings writes, CLI mode registry observations and request authorization |
 | Plan catalogue | Discovery, canonical login paths, account aliases, session assignment and the explicit catalogue's discovery boundary | Move owner operations and provider observations |
 | Plan usage and forecasts | Admit readings, publish fixed five-minute samples, and calculate weekly pace, per-agent burn, backtests and move previews. Classify account-wide limits, assess fallback destinations, forecast rebalance needs, and order staff by disruption | Move provider and cost telemetry, terminal notice parsing, and execution of plan moves |

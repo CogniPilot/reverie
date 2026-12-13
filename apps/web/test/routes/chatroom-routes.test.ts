@@ -833,4 +833,17 @@ describe('chatroom creation by a coordinator in multi-user mode', () => {
     expect(res.statusCode).toBe(404);
     expect(service.rooms().map((r) => r.name)).toEqual(['Seed']);
   });
+
+  it('keeps company scope on both channel directories', async () => {
+    const alice = service.rooms()[0]!;
+    const bob = service.createRoom('Other company', 'bob');
+    const actor = { name: 'Owner', kind: 'user' } as const;
+    await service.setRoomVisibility(alice.id, 'public', actor);
+    await service.setRoomVisibility(bob.id, 'public', actor);
+    for (const url of ['/api/chatrooms', '/api/chatrooms/public']) {
+      const response = await app.inject({ method: 'GET', url });
+      expect(response.statusCode).toBe(200);
+      expect(response.json().data.rooms.map((room: { id: string }) => room.id)).toEqual([alice.id]);
+    }
+  });
 });

@@ -62,6 +62,7 @@ impl Media {
 
 pub const SUBSCRIPTION_PROFILES: &str = "GET /api/subscription-profiles";
 pub const SETTINGS: &str = "GET /api/settings";
+pub const CHANNEL_DIRECTORY: &str = "GET /api/chatrooms/directory";
 
 pub const ROUTES: &[Route] = &[
     Route {
@@ -74,6 +75,11 @@ pub const ROUTES: &[Route] = &[
         // {200, 400, 500} and every ErrorStatus value; a test checks it against that fixture.
         statuses: &[200, 400, 401, 403, 404, 409, 422, 429, 500],
         reply: Reply::Typed(&[Media::ApplicationJsonUtf8, Media::TextPlainUtf8]),
+    },
+    Route {
+        key: CHANNEL_DIRECTORY,
+        statuses: &[200],
+        reply: Reply::Fixed(profiles::CONTENT_TYPE),
     },
 ];
 
