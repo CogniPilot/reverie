@@ -1554,6 +1554,7 @@ name = "reverie-core"
 version = "0.1.0"
 dependencies = [
  "blake2",
+ "memchr",
  "serde_json",
  "unicode_names2",
 ]

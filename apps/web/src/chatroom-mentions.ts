@@ -8,7 +8,7 @@
  */
 import { chatBackend } from './chatroom-native.js';
 import { z } from 'zod';
-import { textMentions, type ChatMessage } from './chatroom-store.js';
+import type { ChatMessage } from './chatroom-store.js';
 
 export interface MentionCursor {
   at: number;
@@ -47,71 +47,70 @@ export interface MentionFeed {
   olderOmitted?: boolean;
 }
 
-export const MENTION_EXCERPT = 240;
+const MENTION_EXCERPT = 240;
+type MentionOptions = { cursor: MentionCursor; limit: number; holds: boolean; recent?: boolean };
+type Observer = { sessionId: string; name: string };
 
-/** Hold wording, as reviewers use it. Broad on purpose: a coordinator would rather see a stray "hold" than miss one. */
-const HOLD_WORDING = /\b(hold|holds|holding|blocker|blocked|do not merge|don't merge)\b|\bNO[- ]GO\b/i;
-
-/** Why `message` is in the caller's feed, or an empty list when it is not. */
-export function mentionReasons(
-  message: ChatMessage,
-  me: { sessionId: string; name: string },
-  holds: boolean
-): MentionReason[] {
-  if (message.deleted || (message.from.kind === 'agent' && message.from.sessionId === me.sessionId)) return [];
-  const reasons: MentionReason[] = [];
-  if (me.name && textMentions(message.text, me.name)) reasons.push('mention');
-  if (message.to !== 'all' && message.to.includes(me.sessionId)) reasons.push('addressed');
-  if (textMentions(message.text, 'everyone')) reasons.push('everyone');
-  if (holds && HOLD_WORDING.test(message.text ?? '')) reasons.push('hold');
-  return reasons;
-}
-
-// Send only ordering keys to the Rust service, once per explicit read. Never forward
-// office credentials, bodies or excerpts. The API still owns membership checks.
 const selection = z.object({
-  indices: z.array(z.number().int().nonnegative()).max(200),
+  hits: z.array(z.object({
+    room: z.number().int().nonnegative(),
+    row: z.number().int().nonnegative(),
+    reasons: z.array(z.enum(['mention', 'addressed', 'everyone', 'hold'])).min(1).max(4),
+  }).strict()).max(200),
   complete: z.boolean(),
   olderOmitted: z.boolean().optional(),
   next: z.object({ at: z.number().int(), id: z.string() }).optional(),
 }).strict();
 
-async function selectPage(input: string): Promise<z.infer<typeof selection>> {
-  return selection.parse(JSON.parse(await chatBackend(['--mention-page'], input)));
+/** Unpaired UTF-16 surrogates in historical JavaScript strings cannot be decoded
+ * as Rust strings. Preserve them explicitly while using plain JSON for normal text. */
+function wireText(text: string) {
+  return /[\uD800-\uDFFF]/u.test(text) ? { utf16: Buffer.from(text, 'utf16le').toString('base64') } : text;
 }
 
-export async function buildMentionFeed(
-  rooms: MentionRoomScan[],
-  me: { sessionId: string; name: string },
-  options: { cursor: MentionCursor; limit: number; holds: boolean; recent?: boolean }
-): Promise<MentionFeed> {
-  const scans = rooms.flatMap(room => {
-    const last = room.messages.at(-1);
-    return last ? [[last.at, last.id, room.capped]] : [];
-  });
-  const matched: MentionItem[] = [];
-  for (const room of rooms)
-    for (const message of room.messages) {
-      const reasons = mentionReasons(message, me, options.holds);
-      if (!reasons.length) continue;
-      matched.push({
-        roomId: room.id,
-        room: room.name,
-        messageId: message.id,
-        at: message.at,
-        from: message.from.name,
-        fromKind: message.from.kind,
-        reasons,
-        excerpt: (message.text ?? '').slice(0, MENTION_EXCERPT),
-      });
-    }
-  const { indices, ...page } = await selectPage(JSON.stringify({
-    recent: options.recent ?? false, after: [options.cursor.at, options.cursor.id], limit: options.limit,
-    scans, hits: matched.map(item => [item.at, item.messageId]),
+function snapshot(rooms: MentionRoomScan[], sessionId: string) {
+  return rooms.map(room => ({
+    id: room.id,
+    name: room.name,
+    capped: room.capped,
+    messages: room.messages.map(message => ({
+      id: message.id,
+      at: message.at,
+      from: message.from.name,
+      fromKind: message.from.kind,
+      own: message.from.kind === 'agent' && message.from.sessionId === sessionId,
+      deleted: !!message.deleted,
+      addressed: Array.isArray(message.to) && message.to.includes(sessionId),
+      text: message.text ?? '',
+    })),
   }));
-  const items = indices.map(index => {
-    if (!matched[index]) throw new Error('Invalid mention page');
-    return matched[index];
+}
+
+function* records(rooms: ReturnType<typeof snapshot>, me: Observer, options: MentionOptions) {
+  yield JSON.stringify({
+    recent: options.recent ?? false, after: [options.cursor.at, options.cursor.id], limit: options.limit,
+    name: wireText(me.name), holds: options.holds,
+  }) + '\n';
+  for (const room of rooms) {
+    yield JSON.stringify({ capped: room.capped, count: room.messages.length }) + '\n';
+    for (const { id, at, own, deleted, addressed, text } of room.messages) {
+      yield JSON.stringify({ id, at, own, deleted, addressed, text: own || deleted ? '' : wireText(text) }) + '\n';
+    }
+  }
+}
+
+export async function buildMentionFeed(rooms: MentionRoomScan[], me: Observer, options: MentionOptions): Promise<MentionFeed> {
+  const visible = snapshot(rooms, me.sessionId);
+  const response = await chatBackend(['--mention-page'], records(visible, me, options));
+  const { hits, ...page } = selection.parse(JSON.parse(response));
+  const items = hits.map(({ room: roomIndex, row, reasons }) => {
+    const room = visible[roomIndex];
+    const message = room?.messages[row];
+    if (!message) throw new Error('Invalid mention page');
+    return {
+      roomId: room.id, room: room.name, messageId: message.id, at: message.at, from: message.from,
+      fromKind: message.fromKind, reasons, excerpt: message.text.slice(0, MENTION_EXCERPT),
+    };
   });
   return { items, ...page };
 }

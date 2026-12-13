@@ -7,6 +7,7 @@ import { ChatroomError } from '../../chatroom-store.js';
 import { z } from 'zod';
 import { DIGEST_CURSOR_MAX } from '../../chatroom-digest.js';
 import { decodeMentionCursor, encodeMentionCursor } from '../../chatroom-mentions.js';
+import { dockerWorkerIdentityOf, dockerWorkerIdentityPresented } from '../../docker-worker-identity.js';
 
 const ref = z
   .object({ roomId: z.string().min(1).max(200), messageId: z.string().min(1).max(200), readToken: z.string().uuid() })
@@ -120,8 +121,10 @@ export function registerChatTurnSummary(app: FastifyInstance, ctx: SessionPort, 
   // The caller's mentions, addressed messages, @everyone and (holds=1) hold wording across its rooms, paged forward by
   // cursor. Read-only: unlike the room messages route it never moves the seen mark.
   app.get('/api/chatrooms/mentions', async (req, reply) => {
+    const worker = dockerWorkerIdentityOf(req);
     const self = resolveParentSessionId(ctx, req, undefined, ownerFor(req));
     if (
+      (dockerWorkerIdentityPresented(req) && !worker) ||
       !self ||
       req.headers['x-reverie-parent-session'] !== self ||
       req.headers['x-reverie-service-token'] !== undefined
@@ -147,6 +150,8 @@ export function registerChatTurnSummary(app: FastifyInstance, ctx: SessionPort, 
     reply.header('Cache-Control', 'no-store');
     try {
       const feed = await service.mentionFeed(self, { roomId, cursor, limit, holds: parsed.data.holds === '1', recent: since === undefined });
+      if (worker && dockerWorkerIdentityOf(req) !== worker)
+        return reply.code(403).send({ success: false, error: 'Agent identity changed during the mention read' });
       return {
         success: true,
         data: { ...feed, next: feed.next ? encodeMentionCursor(feed.next) : (since ?? encodeMentionCursor(cursor)) },

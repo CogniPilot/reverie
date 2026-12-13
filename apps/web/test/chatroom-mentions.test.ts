@@ -8,7 +8,6 @@ import {
   buildMentionFeed,
   decodeMentionCursor,
   encodeMentionCursor,
-  mentionReasons,
   type MentionRoomScan,
 } from '../src/chatroom-mentions.js';
 import type { ChatMessage } from '../src/chatroom-store.js';
@@ -27,27 +26,41 @@ const room = (id: string, messages: ChatMessage[], capped = false): MentionRoomS
 const start = { at: 0, id: '' };
 
 describe('mentionReasons', () => {
-  it('names each reason a message is in the feed', () => {
-    expect(mentionReasons(msg('a', 1, '@Reviewer look'), ME, false)).toEqual(['mention']);
-    expect(mentionReasons(msg('a', 1, 'look', { to: [ME.sessionId] }), ME, false)).toEqual(['addressed']);
-    expect(mentionReasons(msg('a', 1, '@everyone standup'), ME, false)).toEqual(['everyone']);
-    expect(mentionReasons(msg('a', 1, 'HOLD on the branch'), ME, true)).toEqual(['hold']);
-    expect(mentionReasons(msg('a', 1, 'NO-GO on that'), ME, true)).toEqual(['hold']);
+  it('names each reason a message is in the feed', async () => {
+    const messages = [
+      msg('a', 1, '@Reviewer look'),
+      msg('b', 2, 'look', { to: [ME.sessionId] }),
+      msg('c', 3, '@everyone standup'),
+      msg('d', 4, 'HOLD on the branch'),
+      msg('e', 5, 'NO-GO on that'),
+    ];
+    const feed = await buildMentionFeed([room('A', messages)], ME, { cursor: start, limit: 10, holds: true });
+    expect(feed.items.map(item => item.reasons)).toEqual([
+      ['mention'], ['addressed'], ['everyone'], ['hold'], ['hold'],
+    ]);
   });
 
-  it('leaves out plain room posts, holds unless asked, the caller’s own posts and deleted messages', () => {
-    expect(mentionReasons(msg('a', 1, 'general update'), ME, true)).toEqual([]);
-    expect(mentionReasons(msg('a', 1, 'HOLD on the branch'), ME, false)).toEqual([]);
-    expect(
-      mentionReasons(
-        msg('a', 1, '@Reviewer', { from: { kind: 'agent', sessionId: ME.sessionId, name: 'Reviewer' } }),
-        ME,
-        true
-      )
-    ).toEqual([]);
-    expect(mentionReasons(msg('a', 1, '@Reviewer', { deleted: { at: 2, by: 'user' } }), ME, true)).toEqual([]);
-    // A mention is a whole @name, not a prefix of a longer one.
-    expect(mentionReasons(msg('a', 1, '@Reviewers all'), ME, false)).toEqual([]);
+  it('leaves out plain room posts, holds unless asked, the caller’s own posts and deleted messages', async () => {
+    const messages = [
+      msg('a', 1, 'general update'),
+      msg('b', 2, 'HOLD on the branch'),
+      msg('c', 3, '@Reviewer', { from: { kind: 'agent', sessionId: ME.sessionId, name: 'Reviewer' } }),
+      msg('d', 4, '@Reviewer', { deleted: { at: 5, by: 'user' } }),
+      msg('e', 5, '@Reviewers all'),
+    ];
+    const feed = await buildMentionFeed([room('A', messages)], ME, { cursor: start, limit: 10, holds: false });
+    expect(feed.items).toEqual([]);
+    expect(feed.next).toEqual({ at: 5, id: 'e' });
+  });
+
+  it('preserves literal Unicode names and lone surrogates from existing chat text', async () => {
+    const me = { ...ME, name: '\uD800Éva+' };
+    const direct = msg('a', 1, '😀 @\uD800éVA+! @everyone HOLD');
+    const messages = [direct, msg('b', 2, '@\uFFFDÉva+!'), msg('c', 3, 'a@\uD800Éva+!')];
+    const feed = await buildMentionFeed([room('A', messages)], me, { cursor: start, limit: 10, holds: true });
+    expect(feed.items.map(({ messageId, reasons, excerpt }) => ({ messageId, reasons, excerpt }))).toEqual([
+      { messageId: 'a', reasons: ['mention', 'everyone', 'hold'], excerpt: direct.text },
+    ]);
   });
 });
 

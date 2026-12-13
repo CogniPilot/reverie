@@ -98,11 +98,11 @@ effect to its owner before retiring a service.
 | Settings and subscription profiles | Settings reads, profile discovery, add, rename, remove and atomic catalogue publication | Move settings writes, CLI mode registry observations and request authorization |
 | Plan catalogue | Discovery, canonical login paths, account aliases, session assignment and the explicit catalogue's discovery boundary | Move owner operations and provider observations |
 | Plan usage and forecasts | Admit readings, publish fixed five-minute samples, and calculate weekly pace, per-agent burn, backtests and move previews. Classify account-wide limits, assess fallback destinations, forecast rebalance needs, and order staff by disruption | Move provider and cost telemetry, terminal notice parsing, and execution of plan moves |
-| Mentions | Page order, bounds and next cursor | Move membership, matching and message projection |
+| Mentions | Matching, page order, bounds and next cursor. The scan streams message records from the authorized room snapshot | Move membership, history reads and message projection into Rust |
 | Last seen and digest positions | Reading, validating, locking, committing and replaying the two existing JSON documents | Move the in-memory advance rules, eviction and batching into the Rust service. Retire the subprocess adapter |
 
-The web service still launches the native chat adapter once per feed read
-or debounced save. It keeps reads in memory if a cursor document is invalid,
+The web service launches the native chat adapter once per feed read or
+debounced save. It keeps reads in memory if a cursor document is invalid,
 has changed unexpectedly or lacks private storage permissions. Confirm
 the directory is private (0700) and both files are owner-only (0600) before
 deploying the cursor change. Preserve the original documents on a refusal.

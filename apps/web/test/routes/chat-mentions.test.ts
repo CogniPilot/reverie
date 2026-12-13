@@ -7,6 +7,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ChatroomService } from '../../src/chatroom-service.js';
+import { DOCKER_WORKER_IDENTITY_HEADER, DockerWorkerIdentityAuthentication, registerDockerWorkerIdentity } from '../../src/docker-worker-identity.js';
 import { registerChatTurnSummary } from '../../src/web/routes/chat-turn-summary.js';
 import { createRouteTestHarness } from './_route-test-utils.js';
 import { createMockSession, type MockRouteContext } from '../mocks/index.js';
@@ -19,6 +20,11 @@ afterEach(() => vi.unstubAllEnvs());
 async function fixture() {
   const directory = await mkdtemp(join(tmpdir(), 'chat-mentions-'));
   let context!: MockRouteContext;
+  const binding = { employeeId: B, sessionId: A, owner: undefined, containerId: 'a'.repeat(64), credentialId: A, sessionGeneration: 1 };
+  const worker = new DockerWorkerIdentityAuthentication(A, Buffer.alloc(32, 1), {
+    binding: employee => employee === B ? binding : undefined,
+    keyCurrent: () => true,
+  });
   const service = new ChatroomService({
     file: join(directory, 'rooms.json'),
     database: join(directory, 'chat.db'),
@@ -33,8 +39,10 @@ async function fixture() {
     ctx.sessions.set(B, createMockSession(B));
     ctx.sessions.get(A).name = 'Reviewer';
     ctx.sessions.get(B).name = 'Peer';
+    registerDockerWorkerIdentity(app, worker);
     registerChatTurnSummary(app, ctx, service);
     app.addHook('onClose', async () => {
+      worker.close();
       await service.stop();
       await rm(directory, { recursive: true, force: true });
     });
@@ -48,7 +56,7 @@ async function fixture() {
   }
   const peer = { kind: 'agent', sessionId: B, name: 'Peer' } as const;
   const say = (roomId: string, text: string) => service.post(roomId, peer, text, 'all', { deliver: false });
-  return { app, service, office, lab, say };
+  return { app, service, office, lab, say, worker, token: worker.issue(binding, () => true) };
 }
 
 it('requires the exact caller and validates its query', async () => {
@@ -87,6 +95,29 @@ it('returns mentions across rooms, holds on request, and moves no seen mark', as
     expect(labOnly.items.map((i: { messageId: string }) => i.messageId)).toEqual([two.id]);
     expect(f.service.lastSeen(A, f.office.id)).toEqual(seen);
     expect(ack).not.toHaveBeenCalled();
+  } finally {
+    await f.app.close();
+  }
+});
+
+it('withholds a completed scan when the boxed caller’s credential has been revoked', async () => {
+  const f = await fixture();
+  try {
+    const message = f.say(f.office.id, '@Reviewer private request');
+    const scan = f.service.mentionFeed.bind(f.service);
+    const completed = vi.spyOn(f.service, 'mentionFeed').mockImplementationOnce(async (...args) => {
+      const result = await scan(...args);
+      expect(result.items.map(item => item.messageId)).toEqual([message.id]);
+      f.worker.close();
+      return result;
+    });
+    const response = await f.app.inject({ url: '/api/chatrooms/mentions', headers: {
+      ...headers, [DOCKER_WORKER_IDENTITY_HEADER]: f.token,
+    } });
+    expect(completed).toHaveBeenCalledOnce();
+    expect(response.statusCode).toBe(403);
+    expect(response.body).not.toContain(message.id);
+    expect(f.service.lastSeen(A, f.office.id)).toBeUndefined();
   } finally {
     await f.app.close();
   }

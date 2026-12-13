@@ -1,4 +1,6 @@
-//! Cross-room pagination. Only ordering keys cross this boundary, never chat content.
+//! Cross-room mention matching and pagination.
+mod matching;
+pub use matching::{Matcher, MessageFacts, MessageText, Reason};
 
 /// Stable order of messages in the office database.
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
