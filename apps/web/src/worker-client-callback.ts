@@ -75,6 +75,7 @@ export function workerHookSettings() {
     timeout: HOOK_TIMEOUT_SECONDS,
   });
   return {
+    attribution: { commit: '', pr: '' },
     hooks: {
       Notification: [
         'idle_prompt',

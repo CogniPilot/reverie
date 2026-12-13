@@ -1314,6 +1314,8 @@ describe('new boxed Docker destination', () => {
       Privileged: false,
     });
     expect(created.Env).toContain('VK_DRIVER_FILES=/etc/vulkan/icd.d/nvidia_icd.json');
+    expect(created.Env).toContain(`LD_LIBRARY_PATH=${driver}/lib:/run/opengl-driver/lib`);
+    expect(created.Env).toContainEqual(expect.stringMatching(/^PATH=.*:\/usr\/bin(?:$|:)/));
     expect(created.Labels).toMatchObject({ 'reverie.boxed.gpu': expect.stringMatching(/^[a-f0-9]{64}$/) });
     await expect(f.engine.observeDestination(f.row)).resolves.toMatchObject({ state: 'stopped' });
     f.observed.HostConfig.DeviceRequests = null;

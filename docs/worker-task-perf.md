@@ -71,6 +71,16 @@ workflow (`POST /api/company/employees/:id/docker-rebuild/preview`, then `/apply
 then continue it). `docker ps --filter label=reverie.boxed.perf` lists the laptops
 that have it, and `perf stat -e task-clock:u true` inside a laptop is the proof.
 
+An older laptop can have the same filter without the label. For a direct test
+of inherited user-space recording run the packaged two-thread probe
+`/opt/reverie/perf/bin/reverie-perf-check --nonce "$(cat /proc/sys/kernel/random/uuid)"`
+and check its exit status and positive sample count. The nonce correlates this
+local observation only. To profile a compile in a task-v2 laptop, use
+`perf record --all-user -e task-clock:u -F 99 -m 8 -- cargo build` in a private
+task directory, then `perf report --stdio`. The recorded command should be the
+workload itself. Inspect the command column for its child processes. The initial
+probe warnings alone cannot tell you whether samples were captured.
+
 **When the image has no profile.** An office image built without the two files
 (`laptopTaskPerfPolicy = null`, or an older image), or with files that fail the
 checks, creates laptops with the engine's default filter as before and says so

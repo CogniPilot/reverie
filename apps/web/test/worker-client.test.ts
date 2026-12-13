@@ -283,6 +283,7 @@ describe('safe worker callback transport', () => {
     const settings = workerHookSettings(),
       raw = JSON.stringify(settings);
     expect(raw).toContain('/opt/reverie-worker-client/bin/reverie worker-callback');
+    expect(settings.attribution).toEqual({ commit: '', pr: '' });
     expect(raw).not.toMatch(/curl|Hook-Secret|\$\(|REVERIE_PASSWORD/);
     expect(settings.hooks.Stop[0]!.hooks[0]!.command).toMatch(/--event stop$/);
     expect(settings.statusLine.command).toMatch(/worker-callback status-telemetry$/);

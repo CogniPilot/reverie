@@ -36,16 +36,21 @@ export function gpuHostConfig(gpu: DockerWorkerGpu) {
 }
 
 export function gpuWorkerEnvironment(environment: string[], gpu: DockerWorkerGpu): string[] {
-  if (!gpu.driverStorePaths.length) return environment;
+  // Docker CDI installs nvidia-smi in /usr/bin. Nix images normally end at /bin,
+  // and Nix-linked programs may ignore the container's /etc/ld.so.cache.
+  const withTools = environment.map(value => value.startsWith('PATH=') && !value.slice(5).split(':').includes('/usr/bin')
+    ? value + ':/usr/bin' : value);
+  if (!gpu.driverStorePaths.length) return withTools;
   const key = 'LD_LIBRARY_PATH=';
   const previous =
     environment
       .find((value) => value.startsWith(key))
       ?.slice(key.length)
       .split(':') ?? [];
-  const libraryPaths = [...new Set(['/run/opengl-driver/lib', ...previous])].join(':');
+  const drivers = gpu.driverStorePaths.filter(path => /-nvidia-(?:x11|driver)(?:-|$)/.test(path));
+  const libraryPaths = [...new Set([...drivers.map(path => path + '/lib'), '/run/opengl-driver/lib', ...previous])].join(':');
   return [
-    ...environment.filter((value) => !value.startsWith(key) && !value.startsWith('VK_DRIVER_FILES=')),
+    ...withTools.filter((value) => !value.startsWith(key) && !value.startsWith('VK_DRIVER_FILES=')),
     key + libraryPaths,
     'VK_DRIVER_FILES=/etc/vulkan/icd.d/nvidia_icd.json',
   ];
