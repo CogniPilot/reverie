@@ -1,18 +1,129 @@
-# Deferred TypeScript migration
+# Seven-day Rust office roadmap
 
-The current stage makes installation reproducible with Nix and establishes shared
-agent types and explicit permissions in the TypeScript console. All experts use
-the same agent model and memory machinery. CTO and COO are organizational roles;
-authorization is never inferred from role labels. Employee recovery requires the
-explicit console employee permission `permissions.recoverEmployees`.
+The browser and native CLI should give the same answer to “What needs me?” and
+“Did that operation finish?” Rust owns identity, permissions, validation,
+workflow state, storage and effects. TypeScript owns browser presentation,
+keyboard and pointer handling, drafts and local view state. The Clap CLI owns
+argument parsing, formatting, exit codes and interactive selection. Both use
+the same versioned API. An employee title confers no permissions.
 
-The user has deferred further migration work. A future stage may port memory
-storage to TypeScript with parity tests against the
-existing Python behavior. Import must consume an exported backup, preserve durable
-identity and memory, and validate counts and behavior before cutover. The Python
-orchestration bridge moves after its TypeScript replacement passes parity tests.
-Python remains appropriate long term for machine learning and numerical work.
+## Finish line
 
-Existing Python memory and orchestration remain in service during this staged
-migration. Do not restore personal data until the user finishes hiring tests and
-authorizes restoration. Installation and generic-agent acceptance use fresh data.
+The office must boot in Docker without the browser or CLI. Rust alone serves
+the API, checks grants, owns persistent state, orchestrates work, supervises
+sessions and publishes events. The browser and CLI can submit a typed request,
+display progress and reconnect by operation ID. Neither can open an office
+database, decide who may act, choose a plan, drive Docker or retry an uncertain
+effect on its own. Browser JavaScript, CLI presentation, build tools and
+employee-selected applications are outside the backend boundary.
+
+Run the same acceptance cases against the API alone, through the compiled CLI
+and through the browser. Compare decisions, error codes, receipts and resulting
+state. Inspect the actual runtime process tree and packaged dependencies. Count
+the migration complete only at **zero** backend operations owned by TypeScript,
+zero duplicate writers and zero unclassified service entry points.
+
+## Seven-day integration plan
+
+This is a stretch target. It assumes four concurrent workstreams and a reviewer
+who can integrate and test daily. These are proposed responsibilities. They
+confer no access or authority to change a running office.
+
+| Day | API and CLI | Collaboration | Runtime and storage | Integration and acceptance |
+| --- | --- | --- | --- | --- |
+| 1 · Dec 13 | Map the public commands and reuse the existing Clap client | Capture inbox, Board and journal behavior | Map session, plan, Docker, job and storage writers | Land PR 1. Inventory every route, stream, timer, child process and store. Assign the miscellaneous files now |
+| 2 · Dec 14 | Land PR 2. Establish shared identity, error and operation types | Prove mention ordering, visibility and notification semantics | Replay redacted move and restart fixtures in isolated stores | Freeze API examples. Compare a browser read and CLI read to an API-only read. Review PR 3 |
+| 3 · Dec 15 | Land PR 3. Exercise denial and revocation without Node | Land PR 4. Prepare check-in, journal and correction cases | Build supervisor and session adapters against the agreed types | Test authentication and delivery end to end. List every remaining Node-owned read and write |
+| 4 · Dec 16 | Wire Board and memory commands to the same endpoints | Land PRs 5 and 6. Verify idempotency and immutable receipts | Exercise graph sampling, plan holds, input and reconnect | Run the collaboration suite with the browser closed, restart, then compare browser state |
+| 5 · Dec 17 | Remove client-side decisions for moves and wake actions | Complete media and integration endpoints assigned on day 1 | Land PRs 7 and 8. Verify simultaneous plan and session failures | Run upgrade rehearsal with synthetic existing data. Freeze schema changes and reconcile the inventory |
+| 6 · Dec 18 | Check command discovery, machine errors and recovery by operation ID | Remove remaining background policy and duplicated delivery paths | Land PRs 9 and 10. Test one laptop, then a small isolated fleet | Build one release candidate. Exercise real GPU and perf, blocked moves, restart and backup verification |
+| 7 · Dec 19 | Prove all supported workflows through the API and clients | Verify no browser-only operation or unclassified task remains | Boot fresh and upgraded offices without the Node backend | Land PR 11 only if all gates pass. Compare container identities, first useful output, data hashes and operation history before any wider rollout |
+
+Develop against agreed contracts in parallel. “After” below governs merge
+order. Keep an integration branch for the combined checks, rebase each bundle
+onto its actual landing tip, and run the affected tests after every substantive
+change. Batch commits into a reviewed push instead of spending an image build
+on every intermediate edit. Do not serialize all work on the shared build host.
+
+At each daily review, report operations moved versus inventoried, remaining
+writers, passing client/API cases, cold and warm CI duration, unresolved holds
+and the next blocking decision. If a gate fails, keep the last qualified release
+serving the office. Publish the specific remaining operations and failed cases,
+even on day seven. Do not delete the last working implementation to meet a date.
+
+## What has to move
+
+At `ce3615e6`, the console had **271,457 candidate lines across 834 files**.
+These are physical lines including comments, interfaces and whitespace.
+Retiring adapters and sharing contracts should remove part of that work.
+
+| Area under apps/web/src | Files | Lines |
+| --- | ---: | ---: |
+| HTTP, WebSocket and server ports under web, excluding public | 145 | 53,615 |
+| Laptop, Docker, worker, resource, recovery and pool modules | 148 | 49,757 |
+| Company, sessions, plans, employees, supervisor and owners | 104 | 37,347 |
+| Chat, notices, assignments, Board, goals, memory and journal | 58 | 18,485 |
+| Other server modules and shared code | 271 | 83,453 |
+| Types and configuration | 63 | 10,301 |
+| CLI and terminal UI | 45 | 18,499 |
+
+The count uses tracked JS and TS source, grouping CLI and TUI first, then
+directory and filename prefixes. It excludes public assets, vendor code,
+tests, separate packages and build tooling. Keep the 113,800 lines of browser
+source under public and use the web tests as behavior evidence. Classify the
+shared files by their actual imports before assigning them to a migration.
+
+## Merge plan
+
+Each row is one proposed **PR bundle**. Keep commits independently readable
+inside it. Include the API, relevant clients, parity tests, documentation and
+retirement of the replaced implementation together. The first two can land
+independently. Keep the active office rollout on its pinned release.
+
+Reuse the packaged `reverie-backend` Office transport and the employee selector
+from `56b3a899`. That prototype's server was intended for fresh stores. Importing
+its separate company database would create a second source of truth.
+
+| PR | After | Issues grouped together | Evidence required to merge |
+| --- | --- | --- | --- |
+| 1. CI and migration baseline | Current main | One CI run per event, shared cache strategy, slow-test schedule, this inventory and a record of existing checks | Compare job names, release permissions and suite selection. Record warm and cold time, runner minutes and cache hits on comparable commits |
+| 2. Office reads and attention | Current main | Native identity, channel list and inbox, recent mentions, forward cursors, room inference for replies and quiet automatic notices | Real authenticated reads, equal timestamps and busy rooms. No private-room leaks, repeated handled notices, hidden acknowledgements or skipped cursor pages |
+| 3. Identity and access | 2 | Rust login and session checks, worker identity, scoped grants, membership and exact name resolution for those reads. Remove the corresponding Node guards when traffic moves | Browser and compiled CLI against the Rust service. Deny expired, revoked, ambiguous and cross-company callers before any data leaves |
+| 4. Message delivery | 3 | Post and reply, multiple reply links, attachments, read markers, explicit handling, inbox state and reconnect replay | Retry a lost response with its original ID. Verify one post and one attachment, no false acknowledgement, no missed messages after a move |
+| 5. Board and check-ins | 3, 4 | Card bodies, scale, consistent JSON, assignment response correlation, decision submission and blocked-work visibility | One click records one decision. Match the right assignee, room, deadline and card. Reject forged, ambiguous or late replies. Preserve every existing card ID |
+| 6. Journal and resume | 3, 4 | Save, source validation, corrections, receipts, rules pin, keystones and move summaries | Reopen an existing database. Replay identical saves, keep previous receipts, reject forks and unreadable quotes. Resume with the right card and message IDs |
+| 7. Plans and usage | 3, 6 | Sampling, graph history, capacity, grants, plan selection and the move state machine | Compare usage under continuous polling. Resume a held move after restart with the same operation, workspace and employee. Changed authorization must block the effect |
+| 8. Sessions and terminals | 3, 6 | Session lifecycle, terminal input and resizing, event streaming, reconnect and liveness. Remove duplicate polling and recovery decisions | Measure input-to-echo and reconnect-to-first-output under load. Disconnect mid-command and prove no repeated input or unwanted restart |
+| 9. Laptops and resources | 7, 8 | Continue or rebuild, shared job slots, storage and resource limits, GPU and perf eligibility. Reuse the Rust broker and resource owners | Synthetic Docker canary with real GPU and perf checks. Preserve home, scratch and journal, refuse busy or wrong-generation swaps, retain one operation receipt |
+| 10. Supervisor and updates | 5, 9 | Idle detection, held operations, scoped update requests, owner controls and recovery after deployment | Exercise revoked grants, uncertain outcomes and restart reconciliation. Verify backup, network continuity, agent activity and rollback boundaries |
+| 11. Remaining server and package retirement | 4–10 | Close the remaining route inventory including integrations, media and background jobs. Remove migrated Node dispatch, obsolete launchers and dependencies | Every supported action has an API and client acceptance case. Boot a fresh and upgraded office with the browser closed. Inspect the shipped closure and prove no service or CLI fallback to Node or Python |
+
+Treat the counts and sequence as planning estimates. Before opening each PR,
+name the exact operations and remaining callers. Split a bundle at a durable
+state boundary if it would otherwise require two independent migrations or
+would prevent a safe rollback. Do not open a separate PR per issue, test or file.
+
+## Working agreement
+
+1. Record the existing request, success, error, scope and persistence contracts
+   using synthetic data. Add regression cases for the reported failure first.
+2. Put pure decisions in `reverie-core`, wire types in `reverie-contracts`,
+   workflows in `reverie-application` and effects in the existing host and
+   store adapters. Use the existing Rust HTTP and route boundaries. Keep each
+   state transition under one writer. Never run two copies of an effect.
+3. Compare read results and run client parity tests. Exercise stale selections,
+   revoked grants and a restart after submission. An uncertain result retains
+   its original operation handle. A read never marks work complete.
+4. Run focused tests after each commit, then the workspace and affected image
+   gates on the combined tip. Push the tested bundle together. Record the
+   reviewed SHA, affected routes, remaining Node callers, test results and
+   installed revision separately. A merged PR does not upgrade an office.
+5. Use supported owner operations for a verified backup and a scoped canary.
+   Measure both HTTP downtime and time until agents process work. Stop expansion
+   on a failed check. After new writes, require a demonstrated compatible
+   recovery path before restoring an older binary.
+
+Track progress by workflows usable with the browser closed, data preserved,
+and TypeScript policy owners removed. See the [Rust inventory](rust-overhaul.md),
+[owner operations](owner-operations.md), [CLI acceptance criteria](../spec/SPEC_0010_AGENT_OFFICE_INTERFACE.md)
+and [data compatibility requirements](../spec/SPEC_0007_DATA_COMPATIBILITY.md).

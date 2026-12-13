@@ -1,4 +1,4 @@
-name: image
+name: CI
 
 # Every pull request and every push to main builds the image, checks its contents and boots it once;
 # nothing is published.
@@ -8,6 +8,8 @@ name: image
 # a release whose tag points elsewhere is refused.
 
 on:
+  schedule:
+    - cron: '23 7 * * *'
   pull_request:
   push:
     branches: [main]
@@ -33,12 +35,46 @@ permissions:
 
 concurrency:
   # Manual acceptance scenarios run independently of automatic CI.
-  group: image-${{ github.event_name == 'workflow_dispatch' && format('manual-{0}-{1}', github.ref, inputs.plan_office_scenario) || github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.plan_office_scenario || 'all' }}
   # Once a tagged release starts, let it finish publishing its artifacts.
   cancel-in-progress: ${{ github.event_name != 'release' }}
 
 jobs:
+  # Keep the image, Rust and isolation jobs independent of this short diff.
+  # Missing history, a first push, or a diff error runs both expensive suites.
+  changes:
+    if: github.event_name != 'release'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      coverage: ${{ steps.scope.outputs.coverage }}
+      audio: ${{ steps.scope.outputs.audio }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: scope
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          coverage=true
+          audio=true
+          if [[ "$BASE_SHA" =~ ^[a-f0-9]{40}$ ]] && git cat-file -e "$BASE_SHA^{commit}"; then
+            shared=(.github flake.nix flake.lock nix Cargo.toml Cargo.lock .cargo)
+            if git diff --quiet --no-renames "$BASE_SHA" HEAD -- "${shared[@]}" apps/web crates/reverie-backend-cli crates/reverie-routes crates/reverie-core crates/reverie-contracts; then
+              coverage=false
+            fi
+            if git diff --quiet --no-renames "$BASE_SHA" HEAD -- "${shared[@]}" apps/web/src apps/web/config apps/web/scripts apps/web/packages 'apps/web/*.json' '*voice*' '*audio*' '*kokoro*' '*whisper*' '*speech*' crates/reverie-core crates/reverie-contracts; then
+              audio=false
+            fi
+          fi
+          echo "coverage=$coverage" >> "$GITHUB_OUTPUT"
+          echo "audio=$audio" >> "$GITHUB_OUTPUT"
+
   memory-high-native:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -53,6 +89,16 @@ jobs:
           extra_nix_config: |
             max-jobs = 1
             cores = 2
+      - &restore-native
+        name: Reuse native build inputs without writing a competing cache
+        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          save: false
+          primary-key: nix-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-${{ github.sha }}
+          restore-prefixes-first-match: |
+            nix-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-
+            nix-hooks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-
+            nix-image-${{ runner.os }}-${{ runner.arch }}-
       - name: Prove real isolated memory.high-only helper effects
         env:
           REVERIE_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
@@ -66,6 +112,7 @@ jobs:
           path: ${{ runner.temp }}/reverie-ci-memory-high-*
 
   image:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
@@ -142,7 +189,7 @@ jobs:
           mkdir -p "$HOME/scratch/reverie/build" "$HOME/scratch/reverie/tmp"
           export TMPDIR="$HOME/scratch/reverie/tmp"
           nix flake check --print-build-logs
-          # The voice workflow runs the inference tests with its pinned model files.
+          # The audio job runs the inference tests with its pinned model files.
           shopt -s extglob
           nix develop --command nix shell .#reverie.runtime.adminMemory --command node --test tests/!(test_native_kokoro|test_native_voice_fixture).mjs
           nix develop --command node --experimental-strip-types --test scripts/build-boxed-worker-image.test.mts
@@ -333,6 +380,7 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           df -h / /scratch
       - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31
+      - *restore-native
       - name: Load and identify the tested image
         run: |
           set -euo pipefail
@@ -450,6 +498,7 @@ jobs:
           if-no-files-found: error
 
   native-hooks:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     # The cold worker-image build includes native compilation and console
     # checks before hook acceptance starts. Keep that work inside the gate.
@@ -492,12 +541,6 @@ jobs:
           nix develop --command npm ci --prefix apps/web --ignore-scripts
           nix develop --command node apps/web/scripts/fix-node-pty.mjs
           nix develop --command node apps/web/scripts/prepare-test-vendor.mjs
-      - name: Check plan journal loading before building the worker image
-        working-directory: apps/web
-        run: |
-          set -euo pipefail
-          mkdir -m 700 "$HOME/reverie-hook-tmp"
-          nix develop --command env TMPDIR="$HOME/reverie-hook-tmp" npm test -- test/plan-move-owed-handoff.test.ts 2>&1 | tee "$GITHUB_WORKSPACE/acceptance/journal-check.log"
       - name: Qualify private native hook generations through the actual guest and Office
         env:
           CARGO_TARGET_DIR: ${{ runner.temp }}/reverie-native-hook-target
@@ -684,3 +727,193 @@ jobs:
           fi
           gh release upload "$TAG" "${assets[@]}" scripts/setup.sh --clobber --repo "$GITHUB_REPOSITORY"
           printf 'Release assets attached for %s; see publish-image separately for GHCR status.\n' "$TAG" >> "$GITHUB_STEP_SUMMARY"
+
+  # Independent checks share a run and cancellation policy. Releases retain
+  # their original image verification and publication dependency graph.
+  check:
+    if: github.event_name != 'release' && github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    # Ordered gates: Rust/policies 25m + real cgroup 5m + selected package 15m,
+    # with 5m for checkout, Nix setup, boundary checks and namespace preparation.
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31
+      - *restore-native
+      - name: Enforce retired host-launch boundaries without building images
+        run: |
+          nix eval --raw .#checks.x86_64-linux.boxedRuntimeBoundary.drvPath
+          nix eval --raw .#checks.aarch64-linux.boxedRuntimeBoundary.drvPath
+      - name: Prepare exact owned user-namespace test prerequisite
+        env:
+          REVERIE_CI_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/reverie-rust-target
+          TMPDIR: ${{ runner.temp }}
+        run: nix develop --command cargo xtask prepare-ci-userns
+      - name: Verify Rust and repository policies through cargo xtask
+        timeout-minutes: 25
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/reverie-rust-target
+          TMPDIR: ${{ runner.temp }}
+        run: nix develop --command cargo xtask verify
+      - name: Qualify real cgroup2 writer observation outside the Nix build sandbox
+        timeout-minutes: 5
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/reverie-rust-target
+          TMPDIR: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          nix develop --command cargo test --locked -p reverie-deployment --lib -- --ignored service::apply::live_accounts::tests::cgroup_observer | tee "$RUNNER_TEMP/reverie-cgroup2-observer-tests.log"
+          grep -F 'test result: ok. 3 passed; 0 failed;' "$RUNNER_TEMP/reverie-cgroup2-observer-tests.log"
+      - name: Qualify selected native worker executable and manifest
+        timeout-minutes: 15
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}/reverie-rust-target
+          TMPDIR: ${{ runner.temp }}
+        run: nix develop --command cargo xtask verify-worker-package
+
+  portable:
+    if: github.event_name != 'release' && github.event_name != 'schedule'
+    name: Portable Rust (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master, pinned
+        with:
+          toolchain: 1.95.0
+          components: clippy, rustfmt
+      - name: Verify portable contracts and tooling
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}/reverie-rust-portable
+        run: cargo xtask verify-portable
+
+  voice-audio:
+    needs: changes
+    if: needs.changes.outputs.audio == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Free disposable hosted-runner toolchains
+        run: |
+          set -euo pipefail
+          # This ephemeral job uses the flake's tools, not these preinstalled SDKs.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift
+          df -h / "$RUNNER_TEMP"
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31
+      - uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          save: ${{ github.ref == 'refs/heads/main' }}
+          gc-max-store-size-linux: 4G
+          primary-key: nix-voice-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-${{ github.sha }}
+          restore-prefixes-first-match: |
+            nix-voice-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-
+            nix-voice-${{ runner.os }}-${{ runner.arch }}-
+      - name: Retain the voice environment for the main cache
+        if: github.ref == 'refs/heads/main'
+        run: nix build .#devShells.x86_64-linux.voice-ci --out-link "$RUNNER_TEMP/voice-ci-shell"
+      - name: Allow sandboxed Chromium user namespaces on this ephemeral runner
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install locked browser-test dependencies without browser downloads
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+        run: nix develop .#voice-ci --command npm ci --prefix apps/web --ignore-scripts
+      - name: Check audio validators and browser launcher
+        run: |
+          nix develop .#voice-ci --command node apps/web/node_modules/typescript/bin/tsc --project apps/web/config/tsconfig.voice-ci.json
+          nix develop .#voice-ci --command node --test tests/test_native_voice_fixture.mjs
+          nix develop .#voice-ci --command node --test tests/test_voice_ci_launch.mjs
+          nix develop .#voice-ci --command node --test apps/web/scripts/voice-ci-launch.test.mjs
+          nix develop .#voice-ci --command node --test tests/test_native_kokoro.mjs
+      - name: Build and verify the native PTY used by the Console
+        working-directory: apps/web
+        # node-gyp's third-party build tooling uses Python in the build shell.
+        run: nix develop --command node scripts/fix-node-pty.mjs
+      - name: Run real Chromium, Kokoro and Whisper audio acceptance
+        env:
+          REVERIE_VOICE_CI_ARTIFACTS: ${{ runner.temp }}/voice-ci-artifacts
+        run: |
+          df -h / "$RUNNER_TEMP"
+          nix develop .#voice-ci --command reverie-buildenv --scratch "$RUNNER_TEMP/voice-ci-build" --project voice-ci --repo "$PWD" --expect 4G --disk 2G --jobs 1 -- bash scripts/test-voice-ci.sh
+          test -s "$REVERIE_VOICE_CI_ARTIFACTS/acceptance.json"
+      - name: Keep synthetic audio, recognition, latency and browser evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: voice-audio-${{ github.sha }}
+          if-no-files-found: warn
+          retention-days: 7
+          path: |
+            ${{ runner.temp }}/voice-ci-artifacts/*.wav
+            ${{ runner.temp }}/voice-ci-artifacts/*.txt
+            ${{ runner.temp }}/voice-ci-artifacts/*.json
+            ${{ runner.temp }}/voice-ci-artifacts/*.jsonl
+            ${{ runner.temp }}/voice-ci-artifacts/*.log
+            ${{ runner.temp }}/voice-ci-artifacts/trace.zip
+
+  web-coverage:
+    needs: changes
+    if: needs.changes.outputs.coverage == 'true'
+    runs-on: ubuntu-24.04
+    # The full default suite measured 43 minutes before dependency/environment setup.
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31
+      - *restore-native
+      - name: Allow isolated fixture namespaces on this ephemeral runner
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - name: Install locked test dependencies
+        run: nix develop --command npm ci --prefix apps/web --ignore-scripts
+      - name: Enforce strict production, tooling and resource browser types
+        run: nix develop --command npm --prefix apps/web run typecheck
+      - name: Enforce strict web source lint
+        run: nix develop --command npm --prefix apps/web run lint -- --max-warnings 0
+      - name: Verify the native PTY
+        working-directory: apps/web
+        run: nix develop --command node scripts/fix-node-pty.mjs
+      - name: Build native web test clients
+        run: |
+          nix build .#checks.x86_64-linux.webTestClients --max-jobs 2 --cores 2 --out-link "$RUNNER_TEMP/clients"
+          echo "$RUNNER_TEMP/clients/reverie-backend/bin" >> "$GITHUB_PATH"
+      - name: Run every default web test and enforce source coverage
+        working-directory: apps/web
+        env:
+          NIX_TEST_FILE_WORKERS: 2
+        run: |
+          # Credential custody intentionally refuses world-writable ancestry.
+          # Use only fresh synthetic state under this runner's private home.
+          mkdir -m 700 "$HOME/reverie-coverage-tmp"
+          nix develop --command env TMPDIR="$HOME/reverie-coverage-tmp" \
+            NIX_TEST_RECOVERY_LEDGER="$RUNNER_TEMP/clients/recovery-ledger/bin/reverie-recovery-ledger" \
+            NIX_TEST_GOAL_WORKER_EXEC="$RUNNER_TEMP/clients/goal-worker-exec/bin/reverie-worker-exec" \
+            NIX_TEST_GOAL_FIXTURE="$RUNNER_TEMP/clients/goal-custody-fixture/bin/reverie-goal-custody-fixture" \
+            NIX_TEST_VIEWER_FIXTURE="$RUNNER_TEMP/clients/goal-custody-fixture/bin/reverie-viewer-fixture" \
+            NIX_TEST_VIEWER_WORKSPACES="$RUNNER_TEMP/clients/viewer-lease/bin/reverie-workspaces" \
+            NIX_TEST_HANDS_ADMISSION="$RUNNER_TEMP/clients/admin-memory/bin/reverie-admin-memory" \
+            npm run test:coverage
+      - name: Preserve coverage even when tests or thresholds fail
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: web-source-coverage
+          path: apps/web/coverage/
+          if-no-files-found: error
+          retention-days: 14

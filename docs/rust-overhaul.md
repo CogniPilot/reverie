@@ -1,5 +1,8 @@
 # Rust overhaul
 
+See the [PR roadmap](typescript-migration.md) for the sequence from the current
+TypeScript console to a Rust API shared by the browser and native CLI.
+
 The target is a Rust core/backend and TypeScript frontend with no first-party
 Python and no Python interpreter in the shipped service runtime. This migration
 also consolidates deployment, configuration and recovery
