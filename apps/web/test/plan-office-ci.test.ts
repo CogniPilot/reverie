@@ -884,6 +884,27 @@ it('publishes useful closed child/operation diagnostics without hostile tokens, 
     errorName: 'Error',
   });
 });
+it("publishes a held move's coded refusal, and 'uncoded' for a held move whose reason was only text", () => {
+  const token = 'DOCKER_TOKEN_SHAPED_SECRET_ABC';
+  const id = '55555555-5555-4555-8555-555555555555';
+  const report = planOfficeCiFailureDiagnostic({ status: 1, signal: null }, [
+    { kind: 'canonical-move', id, employeeId, phase: 'recovery-required', errorCode: 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED', error: token },
+    { kind: 'canonical-request', id, employeeId, phase: 'recovery-required', movePhase: 'starting', error: 'free text ' + token },
+    { kind: 'canonical-move', id, employeeId, phase: 'failed', errorCode: 'token=' + token },
+    { kind: 'canonical-move', id, employeeId, phase: 'executing' },
+    // Only a canonical move or request is labelled: a status observation at a failed phase keeps no code.
+    { kind: 'request-status', id, employeeId, phase: 'failed', error: 'free text ' + token },
+  ]);
+  expect(report.operations).toEqual([
+    { kind: 'canonical-move', id, employeeId, phase: 'recovery-required', errorCode: 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED' },
+    { kind: 'canonical-request', id, employeeId, phase: 'recovery-required', movePhase: 'starting', errorCode: 'uncoded' },
+    { kind: 'canonical-move', id, employeeId, phase: 'failed', errorCode: 'uncoded' },
+    { kind: 'canonical-move', id, employeeId, phase: 'executing' },
+    { kind: 'request-status', id, employeeId, phase: 'failed' },
+  ]);
+  expect(JSON.stringify(report)).not.toContain('free text');
+  expect(JSON.stringify(report)).not.toContain('token=');
+});
 it('projects only bounded owned observations/canonical phases and preserves an absent original status before failure', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-diagnostic-'));
   const token = 'PRIVATE_FAKE_PASSWORD_AND_HMAC_DO_NOT_PUBLISH';
@@ -925,7 +946,12 @@ it('projects only bounded owned observations/canonical phases and preserves an a
     write('request-' + requestId + '-intent.json', { credential: token, phase: 'completed' });
     write('owner-session.json', { cookie: token, id: requestId, employeeId, phase: 'completed' });
     fs.symlinkSync(path.join(root, 'owner-session.json'), path.join(root, 'status-' + requestId + '-9.json'));
-    write('data/plan-moves.json', [{ id: requestId, employeeId: sessionId, phase: 'completed', error: token }]);
+    write('data/plan-moves.json', [
+      { id: requestId, employeeId: sessionId, phase: 'completed', error: token },
+      { id: operationId, employeeId, phase: 'recovery-required', error: token, errorCode: 'DOCKER_PLAN_SOURCE_UNCONFIRMED' },
+      // Text that happens to look like a code is still text: with no code beside it, the move is uncoded.
+      { id: sessionId, employeeId, phase: 'failed', error: 'DOCKER_RESOURCE_HELPER_FAILED' },
+    ]);
     const projected = planOfficeCiFailureDiagnostic(
       { status: 1, signal: null },
       readPlanOfficeCiFailureState(root, employeeId)
@@ -953,6 +979,22 @@ it('projects only bounded owned observations/canonical phases and preserves an a
       phase: 'executing',
       movePhase: 'checking',
     });
+    // The held move's record keeps its code beside its text: the code is published, the text never.
+    expect(projected.operations).toContainEqual({
+      kind: 'canonical-move',
+      id: operationId,
+      employeeId,
+      phase: 'recovery-required',
+      errorCode: 'DOCKER_PLAN_SOURCE_UNCONFIRMED',
+    });
+    expect(projected.operations).toContainEqual({
+      kind: 'canonical-move',
+      id: sessionId,
+      employeeId,
+      phase: 'failed',
+      errorCode: 'uncoded',
+    });
+    expect(JSON.stringify(projected)).not.toContain('DOCKER_RESOURCE_HELPER_FAILED');
     expect(JSON.stringify(projected)).not.toContain(token);
     expect(projected.operations.some((record) => record.phase === 'completed')).toBe(false);
     expect(readPlanOfficeCiFailureState(root, 'foreign-secret')).toEqual([]);

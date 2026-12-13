@@ -9,6 +9,7 @@ import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { requirePlanOfficeViewerAcceptance } from './plan-office-viewer-acceptance.mts';
+import { isDockerRefusalCode } from '../src/plan-move-error-code.ts';
 // The hosted command executes this source with Node --experimental-strip-types.
 import {
   readPlanOfficeStartupDiagnostic,
@@ -625,16 +626,10 @@ const diagnosticCodes = new Set([
   'USER_EXISTS',
   'USER_NOT_FOUND',
   'LAST_ADMIN',
-  'DOCKER_CONTINUATION_EFFECT_UNCONFIRMED',
-  'DOCKER_CONTINUATION_ORIGINAL_HELD',
-  'DOCKER_CONTINUATION_DESTINATION_UNCONFIRMED',
-  'DOCKER_CONTINUATION_UNKNOWN_OPERATION',
-  'DOCKER_CONTINUATION_TARGET_CHANGED',
-  'DOCKER_CONTINUATION_POLICY_CHANGED',
 ]);
-/** The product's own Docker refusal codes are fixed upper-case names. A begin can be refused with any of several
- * dozen of them; the shape admits those and nothing a credential, path or sentence could be. */
-const dockerRefusalCode = /^DOCKER_[A-Z][A-Z0-9]*(?:_[A-Z0-9]+){1,11}$/;
+/** A move or request that failed with no coded refusal: its reason was free text, which is never published. */
+const UNCODED = 'uncoded';
+const failedMoveKinds = new Set(['canonical-move', 'canonical-request']);
 const diagnosticKinds = new Set([
   'recovery-status',
   'request-status',
@@ -706,11 +701,12 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
       if (typeof v[key] === 'string' && diagnosticPhases.has(v[key] as string)) result[key] = v[key];
     if (Number.isInteger(v.httpStatus) && Number(v.httpStatus) >= 100 && Number(v.httpStatus) <= 599)
       result.httpStatus = v.httpStatus;
-    if (
-      typeof v.errorCode === 'string' &&
-      (diagnosticCodes.has(v.errorCode) || (v.errorCode.length <= 96 && dockerRefusalCode.test(v.errorCode)))
-    )
+    // The product's own Docker refusal codes are fixed upper-case names (isDockerRefusalCode owns their shape): it
+    // admits those and nothing a credential, path or sentence could be.
+    if (typeof v.errorCode === 'string' && (diagnosticCodes.has(v.errorCode) || isDockerRefusalCode(v.errorCode)))
       result.errorCode = v.errorCode;
+    else if (failedMoveKinds.has(v.kind) && (result.phase === 'recovery-required' || result.phase === 'failed'))
+      result.errorCode = UNCODED;
     return Object.keys(result).length > 1 ? [result] : [];
   });
   const startup = instance ? projectPlanOfficeStartupDiagnostic(c.startup, instance) : undefined;

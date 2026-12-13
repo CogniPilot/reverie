@@ -1,5 +1,6 @@
 /** Constructive maximum DATA for this closed native journal protocol.
  * The witness is decoded by the same owning schemas. It grants no effect credit. */
+import { DOCKER_REFUSAL_CODE_MAX } from './plan-move-error-code.js';
 import {
   DockerPlanMoveJournalState,
   dockerPlanMoveHandoffDigest,
@@ -254,6 +255,7 @@ export function dockerPlanMaximumRecord<T extends { dockerReplacement?: DockerPl
     phase: 'recovery-required',
     at: MAX,
     error: '\0'.repeat(4000),
+    errorCode: 'DOCKER_' + 'A'.repeat(DOCKER_REFUSAL_CODE_MAX - 9) + '_A',
     sourceStopRequested: true,
     sourceCleanupVerified: true,
     recoveryAction: 'adopt-existing',
