@@ -14,7 +14,6 @@ import { sha256 } from './crypto.js';
 import {
   OwnerAuthService,
   OwnerAuthError,
-  CHALLENGE_TTL_MS,
   type OwnerAuthDeps,
   type HumanIdentity,
   type OwnerSession,
@@ -45,7 +44,6 @@ export class OfficeAuthService extends OwnerAuthService {
   private people: OfficePerson[];
   private readonly accessChanging = new Set<string>();
   private readonly children = new Map<string, OwnerAuthService>();
-  private readonly challengesFor = new Map<string, { id: string; expires: number }>();
   private readonly leases = new Map<string, { id: string; at: number }>();
   private writes: Promise<unknown> = Promise.resolve();
   private logins = 0;
@@ -95,6 +93,8 @@ export class OfficeAuthService extends OwnerAuthService {
             store: new OwnerAuthStore(join(dirname(deps.store.file), 'people', p.id, 'owner-auth.json')),
             auditFile: join(dirname(deps.store.file), 'people', p.id, 'owner-auth-audit.jsonl'),
             now: deps.now,
+            challengeSubject: p.id,
+            challengeChannel: () => this.ownerChallengeChannel(),
           })
         );
     this.people = people;
@@ -256,28 +256,20 @@ export class OfficeAuthService extends OwnerAuthService {
           : this.people.find((p) => !p.disabled && this.children.get(p.id)?.account()?.username === username);
       if (person && this.accessChanging.has(person.id))
         throw new OwnerAuthError('Account access is changing; sign in again shortly', 429);
-      const result = person ? await this.children.get(person.id)!.login(...args) : await super.login(...args);
-      for (const [key, value] of this.challengesFor) if (value.expires <= this.clock()) this.challengesFor.delete(key);
-      if (person && result.challenge) {
-        if (this.challengesFor.size >= 256) throw new OwnerAuthError('Too many pending sign-ins', 429);
-        this.challengesFor.set(sha256(result.challenge), { id: person.id, expires: this.clock() + CHALLENGE_TTL_MS });
-      }
-      return result;
+      return person ? await this.children.get(person.id)!.login(...args) : await super.login(...args);
     } finally {
       this.logins--;
     }
   }
 
   override async secondFactor(...args: Parameters<OwnerAuthService['secondFactor']>) {
-    const route = this.challengesFor.get(sha256(args[0]));
-    if (!route) return super.secondFactor(...args);
-    if (this.accessChanging.has(route.id))
+    const subject = await this.resolveChallenge(args[0]);
+    if (subject === 'owner') return super.secondFactor(...args);
+    if (subject && this.accessChanging.has(subject))
       throw new OwnerAuthError('Account access is changing; sign in again shortly', 429);
-    const p = this.people.find((p) => p.id === route.id && !p.disabled);
-    if (!p || route.expires <= this.clock()) throw new OwnerAuthError('Sign in again', 401);
-    const result = await this.children.get(p.id)!.secondFactor(...args);
-    this.challengesFor.delete(sha256(args[0]));
-    return result;
+    const person = this.people.find(p => p.id === subject && !p.disabled);
+    if (!person) throw new OwnerAuthError('The sign-in expired; enter the password again', 401);
+    return this.children.get(person.id)!.secondFactor(...args);
   }
 
   override status(token: string | undefined): ReturnType<OwnerAuthService['status']> {
@@ -323,6 +315,8 @@ export class OfficeAuthService extends OwnerAuthService {
       store: new OwnerAuthStore(join(dirname(this.peopleFile), 'people', person.id, 'owner-auth.json')),
       auditFile: join(dirname(this.peopleFile), 'people', person.id, 'owner-auth-audit.jsonl'),
       now: this.clock,
+      challengeSubject: person.id,
+      challengeChannel: () => this.ownerChallengeChannel(),
     });
     const result = await bootstrap(child.store, input.username, {
       enforce: true,

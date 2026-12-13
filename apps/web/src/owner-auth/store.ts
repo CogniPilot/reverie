@@ -22,6 +22,8 @@ import { OwnerAccountTransaction, type OwnerAccountAction } from './native-store
 import { consumeOwnerFactor, manageOwnerFactor, type FactorAction, type OwnerFactor } from './native-factor.js';
 import { ownerRetry, type RetryAction } from './native-retry.js';
 import { lookupLoginDevice, verifyOwnerLogin, type PasswordAttempt } from './native-login.js';
+import { nativeChallenge, type ChallengeAction } from './native-challenge.js';
+import type { RouteChannel } from '../rust-routes/channel.js';
 
 const LOCK_WAIT_SECONDS = 10;
 
@@ -175,6 +177,11 @@ export class OwnerAuthStore {
   retry(expected: Pick<OwnerAccount, 'accountId' | 'epoch'>, action: RetryAction, bucket: string, nowMs: number) {
     const invoke = async () => ownerRetry(await this.nativeAccountPath(false), this.lockWaitSeconds, expected, action, bucket, nowMs);
     return action === 'admit' ? invoke() : this.enqueue(invoke);
+  }
+
+  challenge(channel: RouteChannel, subject: string, expected: Pick<OwnerAccount, 'accountId' | 'epoch'>, action: ChallengeAction, nowMs: number) {
+    const invoke = async () => nativeChallenge(channel, await this.nativeAccountPath(false), this.lockWaitSeconds, subject, expected, action, nowMs);
+    return action.kind === 'verify' ? this.enqueue(invoke) : invoke();
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {

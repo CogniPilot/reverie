@@ -38,6 +38,7 @@ export interface ChannelOptions {
   log: (message: string) => void;
   spawn?: (path: string, args: string[]) => ChildProcessWithoutNullStreams;
   now?: () => number;
+  timeoutMs?: number;
 }
 
 export class Ticket {
@@ -126,7 +127,7 @@ export class RouteChannel {
       return ticket;
     }
     this.queue.push(ticket);
-    ticket.timer = setTimeout(() => this.timedOut(ticket), TIMEOUT_MS);
+    ticket.timer = setTimeout(() => this.timedOut(ticket), this.options.timeoutMs ?? TIMEOUT_MS);
     this.dispatch();
     return ticket;
   }

@@ -46,6 +46,8 @@ struct Channel<'a, I, O> {
     generation: u64,
     input: &'a mut I,
     output: &'a mut O,
+    #[cfg(target_os = "linux")]
+    challenges: reverie_store::owner_account::challenge::Challenges,
 }
 
 /// Serves `generation` until end of input in Idle (`Ok`) or the first fatal frame.
@@ -54,6 +56,8 @@ pub fn serve(generation: u64, input: &mut impl Read, output: &mut impl Write) ->
         generation,
         input,
         output,
+        #[cfg(target_os = "linux")]
+        challenges: reverie_store::owner_account::challenge::Challenges::default(),
     };
     let mut last = 0;
     while let Some(frame) = channel.next()? {
@@ -126,8 +130,40 @@ impl<I: Read, O: Write> Channel<'_, I, O> {
                 Ok(body) => self.send(id, Body::Response { status: 200, body }),
                 Err(code) => self.refuse(id, code),
             },
+            #[cfg(target_os = "linux")]
+            frames::OWNER_CHALLENGE => self.owner_challenge(id, json),
             _ => self.refuse(id, UNKNOWN_ROUTE),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn owner_challenge(&mut self, id: u64, json: &[u8]) -> Result<(), Fatal> {
+        use reverie_store::owner_account::challenge::Request;
+        #[derive(serde::Deserialize)]
+        #[serde(
+            deny_unknown_fields,
+            tag = "op",
+            rename_all = "snake_case",
+            rename_all_fields = "camelCase"
+        )]
+        enum ChallengeMessage {
+            Scoped { request: Request },
+            Resolve { challenge: String, now_ms: u64 },
+        }
+        let Ok(request) = serde_json::from_slice(json) else {
+            return self.refuse(id, "INVALID_INPUT");
+        };
+        let result = match request {
+            ChallengeMessage::Scoped { request } => match self.challenges.dispatch(request) {
+                Ok(result) => result,
+                Err(_) => return self.refuse(id, "OWNER_CHALLENGE_UNAVAILABLE"),
+            },
+            ChallengeMessage::Resolve { challenge, now_ms } => {
+                self.challenges.resolve(&challenge, now_ms)
+            }
+        };
+        let body = serde_json::to_vec(&result).map_err(|_| Fatal::Write)?;
+        self.send(id, Body::Response { status: 200, body })
     }
 
     /// Settings answers in one step, always with a typed response.

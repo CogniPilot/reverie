@@ -480,3 +480,85 @@ fn native_login_uses_the_same_record_for_every_username_and_checks_retry_first()
     ));
     assert_eq!(fs::read(&account).unwrap(), data);
 }
+
+#[test]
+fn owner_challenges_route_to_one_account_and_can_be_completed_only_once() {
+    use crate::owner_account::challenge::{Challenges, Receipt};
+
+    let tree = Tree::new();
+    let account = tree.root.join("owner-auth.json");
+    let raw = br#"{"policy":"enforce","epoch":3,"totp":{"enabledAt":0,"lastStep":0,"secret":"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"}}"#;
+    assert!(
+        transact(&account, Operation::Claim, Duration::ZERO, |_| Ok(Some(
+            raw.to_vec()
+        )))
+        .unwrap()
+    );
+    let make = |subject, action, now| {
+        serde_json::from_value(serde_json::json!({
+            "subject": subject, "account": account, "expected": { "epoch": 3 },
+            "nowMs": now, "lockWaitMs": 2000, "action": action,
+        }))
+        .unwrap()
+    };
+    let mut book = Challenges::default();
+    let Receipt::Issued { challenge } = book
+        .dispatch(make(
+            "guest",
+            serde_json::json!({
+                "kind":"issue", "bucket":"src:loopback"
+            }),
+            30_000,
+        ))
+        .unwrap()
+    else {
+        panic!("challenge issuance required")
+    };
+    let inspect = serde_json::json!({ "kind":"inspect", "challenge": challenge });
+    assert!(
+        matches!(book.resolve(&challenge, 30_000), Receipt::Route { subject } if subject == "guest")
+    );
+    assert!(matches!(
+        book.dispatch(make("owner", inspect.clone(), 30_000))
+            .unwrap(),
+        Receipt::Expired
+    ));
+    assert!(matches!(
+        Challenges::default().resolve(&challenge, 30_000),
+        Receipt::Expired
+    ));
+    assert!(matches!(
+        book.resolve(&challenge, 330_001),
+        Receipt::Expired
+    ));
+    assert!(
+        matches!(book.dispatch(make("guest", inspect, 30_000)).unwrap(), Receipt::Active { bucket } if bucket == "src:loopback")
+    );
+
+    let verify = |code, now| {
+        make(
+            "guest",
+            serde_json::json!({
+                "kind":"verify", "challenge": challenge, "factor":"totp", "code":code
+            }),
+            now,
+        )
+    };
+    assert!(matches!(
+        book.dispatch(verify("bad", 30_000)).unwrap(),
+        Receipt::Verified {
+            result: Outcome::BadCode
+        }
+    ));
+    assert!(matches!(
+        book.dispatch(verify("287082", 30_000)).unwrap(),
+        Receipt::Verified {
+            result: Outcome::Accepted
+        }
+    ));
+    assert!(matches!(
+        book.dispatch(verify("359152", 60_000)).unwrap(),
+        Receipt::Expired
+    ));
+    assert!(matches!(book.resolve(&challenge, 60_000), Receipt::Expired));
+}

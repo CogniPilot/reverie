@@ -24,6 +24,7 @@ export function isLoopbackHost(host: string): boolean {
 }
 
 export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthService, https: boolean): void {
+  app.addHook('onClose', () => service.closeNativeChallenges());
   const accountFor = (req: FastifyRequest) => service.forSession(req.cookies?.[OWNER_COOKIE]);
   // Secure everywhere except a loopback Host (browsers accept Secure cookies on http://localhost),
   // so the flag does not depend on a proxy's X-Forwarded-Proto.

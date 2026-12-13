@@ -4,6 +4,7 @@ use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::{borrow::Cow, path::Path, time::Duration};
+use zeroize::Zeroize;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
@@ -16,6 +17,13 @@ pub struct Attempt {
     pub now_ms: u64,
 }
 
+impl Drop for Attempt {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+        self.code.zeroize();
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Outcome {
@@ -25,6 +33,8 @@ pub enum Outcome {
     Changed,
 }
 
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Factor {
     Totp,
     Recovery,

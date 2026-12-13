@@ -31,6 +31,9 @@ import {
   sha256,
 } from './crypto.js';
 import type { FactorAction } from './native-factor.js';
+import { resolveNativeChallenge, type ChallengeAction } from './native-challenge.js';
+import type { RouteChannel } from '../rust-routes/channel.js';
+import { nativeRouteChannel } from '../rust-routes/config.js';
 import type { OwnerAccount, OwnerAuthStore, OwnerPolicy } from './store.js';
 
 const MessageOwnerAccountSchema = z.object({
@@ -56,7 +59,6 @@ const MessageOwnerAccountSchema = z.object({
 export const OWNER_SCRYPT_PARAMS = { N: 32768, r: 8, p: 1 } as const;
 export const SESSION_IDLE_MS = 12 * 60 * 60 * 1000;
 export const SESSION_MAX_MS = 7 * 24 * 60 * 60 * 1000;
-export const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 export const DEVICE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const ONE_TIME_TTL_MS = 30 * 60 * 1000;
 export const MAX_CONCURRENT_VERIFICATIONS = 2;
@@ -122,6 +124,8 @@ export interface LoginResult {
 }
 
 export interface OwnerAuthDeps {
+  challengeChannel?: () => RouteChannel;
+  challengeSubject?: string;
   setupEnabled?: boolean;
   store: OwnerAuthStore;
   auditFile: string;
@@ -179,7 +183,7 @@ function requireCurrentAuthenticator(expected: OwnerAccount, current: OwnerAccou
 
 export class OwnerAuthService {
   private readonly sessions = new Map<string, Session>();
-  private readonly challenges = new Map<string, { expiresAt: number; epoch: number; bucket: string }>();
+  private nativeChallenges: RouteChannel | undefined;
   private readonly busy = new Set<string>();
   private verifying = 0;
   private setupBusy = false;
@@ -529,14 +533,40 @@ export class OwnerAuthService {
     });
   }
 
+  protected ownerChallengeChannel(): RouteChannel {
+    return this.deps.challengeChannel?.() ?? (this.nativeChallenges ??= nativeRouteChannel(
+      reason => { void this.audit('owner_challenge_unavailable', { reason }); },
+      15_000,
+    ));
+  }
+
+  protected async resolveChallenge(challenge: string): Promise<string | undefined> {
+    try {
+      return await resolveNativeChallenge(this.ownerChallengeChannel(), challenge, this.now());
+    } catch {
+      throw new OwnerAuthError('The sign-in challenge service is unavailable; try again', 503);
+    }
+  }
+
+  private async challenge(expected: OwnerAccount, action: ChallengeAction) {
+    try {
+      return await this.deps.store.challenge(this.ownerChallengeChannel(), this.deps.challengeSubject ?? 'owner', expected, action, this.now());
+    } catch {
+      throw new OwnerAuthError('The sign-in challenge service is unavailable; try again', 503);
+    }
+  }
+
+  async closeNativeChallenges(): Promise<void> {
+    await this.nativeChallenges?.close();
+  }
+
   private async beginSignInChallenge(account: OwnerAccount, bucket: string, ip: string): Promise<LoginResult> {
-    const now = this.now();
-    for (const [key, value] of this.challenges) if (value.expiresAt <= now) this.challenges.delete(key);
-    if (this.challenges.size >= 256) throw new OwnerAuthError('Too many pending sign-ins; try again later', 429);
-    const challenge = randomToken();
-    this.challenges.set(sha256(challenge), { expiresAt: now + CHALLENGE_TTL_MS, epoch: account.epoch, bucket });
+    const receipt = await this.challenge(account, { kind: 'issue', bucket });
+    if (receipt.outcome === 'full') throw new OwnerAuthError('Too many pending sign-ins; try again later', 429);
+    if (receipt.outcome === 'changed') throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
+    if (receipt.outcome !== 'issued') throw new Error('Unexpected owner challenge issuance response');
     await this.audit('password_ok_second_factor_required', { ip });
-    return { next: 'second-factor', challenge };
+    return { next: 'second-factor', challenge: receipt.challenge };
   }
 
   /** Second step: a TOTP code (never the same step twice) or an unused recovery code. */
@@ -545,33 +575,26 @@ export class OwnerAuthService {
     input: { code?: string; recoveryCode?: string; remember?: boolean; label?: string },
     ip: string
   ): Promise<LoginResult> {
-    const key = sha256(String(challenge ?? ''));
-    const pending = this.challenges.get(key);
     const account = this.requireAccount();
-    if (!pending || pending.expiresAt < this.now() || pending.epoch !== account.epoch) {
-      throw new OwnerAuthError('The sign-in expired; enter the password again', 401);
-    }
+    const ticket = String(challenge ?? '');
+    const pending = await this.challenge(account, { kind: 'inspect', challenge: ticket });
+    if (pending.outcome !== 'active') throw signInExpired();
     return this.attempt(pending.bucket, false, async (acc) => {
-      if (pending.epoch !== acc.epoch || pending.expiresAt < this.now())
-        throw new OwnerAuthError('The sign-in expired; enter the password again', 401);
       if (!acc.totp) throw new OwnerAuthError('Two-factor is not enabled', 400);
-      let method: 'totp' | 'recovery';
-      if (input.code !== undefined) {
-        await this.useTotpCode(acc, String(input.code), pending.bucket, 'second_factor_failed', ip);
-        method = 'totp';
-      } else if (input.recoveryCode !== undefined) {
-        const outcome = await this.deps.store.consumeFactor(acc, 'recovery', String(input.recoveryCode), this.now());
-        if (outcome === 'changed') throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
-        if (outcome !== 'accepted') return this.fail(acc, pending.bucket, 'second_factor_failed', 'bad_recovery_code', ip);
-        method = 'recovery';
-      } else {
-        throw new OwnerAuthError('Give a code from the authenticator app or a recovery code', 400);
+      const rawCode = input.code ?? input.recoveryCode;
+      if (rawCode === undefined) throw new OwnerAuthError('Give a code from the authenticator app or a recovery code', 400);
+      const method = input.code === undefined ? 'recovery' : 'totp';
+      const code = method === 'totp' ? String(rawCode).trim() : String(rawCode);
+      const receipt = await this.challenge(acc, { kind: 'verify', challenge: ticket, factor: method, code });
+      if (receipt.outcome === 'expired') throw signInExpired();
+      if (receipt.outcome !== 'verified') throw new Error('Unexpected owner challenge verification response');
+      if (receipt.result === 'changed') throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
+      if (receipt.result !== 'accepted') {
+        return this.fail(acc, pending.bucket, 'second_factor_failed', method === 'totp' ? receipt.result : 'bad_recovery_code', ip);
       }
-      this.challenges.delete(key);
       await this.succeed(acc, pending.bucket);
       const fresh = this.requireAccount();
       requireCurrentAuthenticator(acc, fresh);
-      // A reset password (one-time) still has to be changed, even when two-step is on.
       const result: LoginResult = {
         next: fresh.mustChange ? 'change-password' : 'done',
         session: this.newSession(fresh),
@@ -679,7 +702,6 @@ export class OwnerAuthService {
       account.devices = [];
     });
     this.sessions.clear();
-    this.challenges.clear();
     this.closeEnded();
     await this.audit('logout_everywhere', { ip });
   }
@@ -731,7 +753,6 @@ export class OwnerAuthService {
         return a;
       });
       this.sessions.clear();
-      this.challenges.clear();
       this.closeEnded();
       await this.succeed(updated, bucket);
       await this.audit('password_changed', { ip, kept_device: !!keepDevice });
@@ -873,6 +894,10 @@ export class OwnerAuthService {
         : {}),
     };
   }
+}
+
+function signInExpired(): OwnerAuthError {
+  return new OwnerAuthError('The sign-in expired; enter the password again', 401);
 }
 
 function retryError(receipt: { locked: boolean; retryAfterSeconds: number }): OwnerAuthError {

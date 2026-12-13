@@ -64,6 +64,7 @@ pub const SUBSCRIPTION_PROFILES: &str = "GET /api/subscription-profiles";
 pub const SETTINGS: &str = "GET /api/settings";
 pub const CHANNEL_DIRECTORY: &str = "GET /api/chatrooms/directory";
 pub const OWNER_SERVICE: &str = "POST /internal/office-service-credential";
+pub const OWNER_CHALLENGE: &str = "POST /internal/owner-sign-in-challenge";
 
 pub const ROUTES: &[Route] = &[
     Route {
@@ -84,6 +85,11 @@ pub const ROUTES: &[Route] = &[
     },
     Route {
         key: OWNER_SERVICE,
+        statuses: &[200],
+        reply: Reply::Fixed(profiles::CONTENT_TYPE),
+    },
+    Route {
+        key: OWNER_CHALLENGE,
         statuses: &[200],
         reply: Reply::Fixed(profiles::CONTENT_TYPE),
     },

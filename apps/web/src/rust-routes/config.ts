@@ -5,7 +5,7 @@ import { isAbsolute } from 'node:path';
 import { envValue } from '../config/reverie-env.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../types/api.js';
 import { isExecutableRegularFile } from '../utils/cli-executable-resolver.js';
-import { CHANNEL_DIRECTORY, OWNER_SERVICE, SETTINGS, SUBSCRIPTION_PROFILES, type Media } from './frames.js';
+import { CHANNEL_DIRECTORY, OWNER_CHALLENGE, OWNER_SERVICE, SETTINGS, SUBSCRIPTION_PROFILES, type Media } from './frames.js';
 
 /** 200, 400, 500 and every status the error-code table maps to, ascending. */
 function settingsStatuses(): number[] {
@@ -19,6 +19,7 @@ export const ROUTE_STATUSES: Record<string, readonly number[]> = {
   [SETTINGS]: settingsStatuses(),
   [CHANNEL_DIRECTORY]: [200],
   [OWNER_SERVICE]: [200],
+  [OWNER_CHALLENGE]: [200],
 };
 
 /** The routes answered with typed responses and their media; mirrors `route_frames_v1::Reply::Typed`. */
@@ -33,14 +34,19 @@ export function handlerPath(env: NodeJS.ProcessEnv): string {
   return path;
 }
 
+export function nativeRouteChannel(log: (message: string) => void, timeoutMs?: number): RouteChannel {
+  return new RouteChannel({
+    handlerPath: handlerPath(process.env),
+    statuses: ROUTE_STATUSES,
+    media: ROUTE_MEDIA,
+    log,
+    timeoutMs,
+  });
+}
+
 /** Separate bounded queues prevent a slow profile observation from blocking settings. */
 export function routeChannel(app: FastifyInstance, injected?: RouteChannel): () => RouteChannel {
   let channel = injected;
   app.addHook('onClose', async () => { if (!injected) await channel?.close(); });
-  return () => channel ??= new RouteChannel({
-    handlerPath: handlerPath(process.env),
-    statuses: ROUTE_STATUSES,
-    media: ROUTE_MEDIA,
-    log: message => app.log.warn(message),
-  });
+  return () => channel ??= nativeRouteChannel(message => app.log.warn(message));
 }

@@ -2145,6 +2145,7 @@ dependencies = [
 name = "reverie-store"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "getrandom",
  "hmac 0.12.1",
  "indexmap",

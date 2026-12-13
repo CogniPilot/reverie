@@ -398,6 +398,11 @@ it('completes two-step sign-in for a limited account using only its own authenti
   });
   expect(second.statusCode, second.body).toBe(200);
   expect(auth.identity(tokenOf(second))).toMatchObject({ id: person.person.id, role: 'limited' });
+  clock += 30_000;
+  const repeat = await call('POST', '/api/owner/login/second-factor', undefined, {
+    challenge: first.json().data.challenge, code: code(),
+  });
+  expect(repeat.statusCode).toBe(401);
   const ownerLogin = await call('POST', '/api/owner/login', undefined, { username: 'fixture-owner', password });
   expect(ownerLogin.json().data.next).toBe('done');
 });
