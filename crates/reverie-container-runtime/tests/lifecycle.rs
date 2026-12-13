@@ -200,7 +200,24 @@ fn until(limit: Duration, mut done: impl FnMut() -> bool) {
 
 /// One command on a model control socket, and its JSON answer.
 fn command(socket: &Path, order: &str) -> serde_json::Value {
-    let mut stream = UnixStream::connect(socket).unwrap();
+    // The website reports its configured path before the independent model
+    // supervisor has necessarily bound and started listening on that socket.
+    // Only retry connection setup. A submitted order must never be replayed.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut stream = loop {
+        match UnixStream::connect(socket) {
+            Ok(stream) => break stream,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::ConnectionRefused
+                ) && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => panic!("could not connect to {}: {error}", socket.display()),
+        }
+    };
     stream.write_all(format!("{order}\n").as_bytes()).unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
@@ -501,7 +518,7 @@ fn a_request_waits_while_the_model_loads_and_then_gets_its_answer() {
 #[test]
 fn stop_is_refused_while_a_request_is_open_and_unloads_once_none_is() {
     let fixture = Fixture::new();
-    let mut child = fixture.command(true).spawn().unwrap();
+    let mut child = Running(fixture.command(true).spawn().unwrap());
     fixture.ready("website");
     fixture.control("start");
     until(Duration::from_secs(5), || fixture.state() == "ready");
@@ -523,10 +540,10 @@ fn stop_is_refused_while_a_request_is_open_and_unloads_once_none_is() {
     assert_eq!(stopped["wanted"], false);
     assert!(kill(Pid::from_raw(model), None).is_err());
     // The container keeps running without its model server, and loads it again for a request.
-    assert!(child.try_wait().unwrap().is_none());
+    assert!(child.0.try_wait().unwrap().is_none());
     assert!(request(&fixture.front()).ends_with("synthetic model reply"));
     assert_eq!(fixture.model_starts(), 2);
-    terminate(&mut child);
+    terminate(&mut child.0);
 }
 
 #[test]
