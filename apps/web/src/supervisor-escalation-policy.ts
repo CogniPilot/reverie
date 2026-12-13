@@ -10,7 +10,7 @@
  * for an employee (it is made from the record of an earlier laptop and an office network the host set up), and a
  * session started outside a laptop would run inside the office container, beside every credential the office
  * holds. An employee already has a laptop of its own, a machine identity the office checks on every request, and
- * a plan that does not spend usage credits. It is briefed in a room of its own.
+ * a plan that does not spend usage credits. It receives a private pointer to the brief.
  *
  * WHAT IT MAY DO. Exactly what `ESCALATION_GRANT` lists, for exactly the one employee the escalation is about, for
  * as long as the escalation is open, and only from the one laptop binding it was granted to. Nothing a title, a
@@ -152,7 +152,6 @@ export interface SupervisorEscalation {
   readonly openedAt: number;
   readonly deadlineAt: number;
   readonly fixer: EscalationActor;
-  readonly roomId?: string;
   readonly briefedAt?: number;
   readonly grant: {
     readonly id: string;
@@ -168,7 +167,7 @@ export interface SupervisorEscalation {
     readonly moveId?: string;
     /**
      * The move waits: another move the office requested was in flight when the agent asked (its id, where known).
-     * The agent is told in its room once that move has ended, and asks again (`SupervisorEscalations`).
+     * The agent is told privately once that move has ended, and asks again (`SupervisorEscalations`).
      */
     readonly queuedBehind?: string;
   };
@@ -599,7 +598,7 @@ export function officeSettles(
   if (escalation.planMove?.queuedBehind !== undefined)
     return (
       'The plan move you asked for waits behind another plan move the office has in flight. That move ends by ' +
-      'itself: the office continues it, and closes it when it cannot be finished. You are told in this room when ' +
+      'itself: the office continues it, and closes it when it cannot be finished. You are told privately when ' +
       `it has ended, and ${escalation.employeeName}'s move is asked for again then.`
     );
   if (moveOpen(report))
@@ -623,7 +622,7 @@ export function moveQueuedNotice(escalation: Pick<SupervisorEscalation, 'employe
   return (
     'Another plan move the office requested is in flight, and the office makes one such move at a time, so ' +
     `${escalation.employeeName}'s move to ${clean(label, 100)} waits behind it. That move ends by itself: the office ` +
-    'continues it, and closes it when it cannot be finished. You are told in this room when it has ended. Nothing ' +
+    'continues it, and closes it when it cannot be finished. You are told privately when it has ended. Nothing ' +
     "here is the owner's: do not report needs-owner for it."
   );
 }
@@ -781,7 +780,7 @@ function briefRules(e: SupervisorEscalation): string[] {
     `- Model: PUT /api/company/employees/${id}/model {model} (reverie agent model ${id} <model>). The office types /model only at an idle, empty composer.`,
     `- Input: POST /api/company/escalations/${e.id}/input {key: "compact" | "escape"} (reverie agent escalation input ${e.id} compact). Escape closes a menu or a limit prompt; it is refused while a turn runs.`,
     `- Rebuild the laptop: POST /api/company/escalations/${e.id}/rebuild (reverie agent escalation rebuild ${e.id}). The office does it between turns only, under its own limits (two a day, one an hour across the office); the home directory and the conversation are kept.`,
-    `- Plan: decide which plan is best for the owner. Read the plans above; if you do not know which is best, or what a plan costs or offers now, look the latest plans up on the providers' own pricing pages with your own web tools. Record your choice first: POST /api/company/escalations/${e.id}/plan-choice {accountId, reason, better?: {label, url, reason}} (reverie agent escalation plan-choice ${e.id} <account-id> --reason "…"). Only a signed-in subscription plan can be chosen: never one billed per use or with extra usage seen. If the best plan is one the office does not have, name it as "better" with a link to the provider's own page (${pricingDomains().join(', ')} only): the owner is told once, as a message from you, and you choose the best signed-in plan meanwhile. Then move the employee: POST /api/company/escalations/${e.id}/plan-move {accountId, reason} (reverie agent escalation plan-move ${e.id} <account-id> --reason "…"), only to the plan you recorded. The office moves them through its plan fallback, between turns, one move at a time, to a plan with room (below 80% of the five-hour window and 90% of the week). While another move of the office is in flight yours is queued (the answer says "queued"): that move ends by itself, you are told here when it has, and you ask again then.`,
+    `- Plan: decide which plan is best for the owner. Read the plans above; if you do not know which is best, or what a plan costs or offers now, look the latest plans up on the providers' own pricing pages with your own web tools. Record your choice first: POST /api/company/escalations/${e.id}/plan-choice {accountId, reason, better?: {label, url, reason}} (reverie agent escalation plan-choice ${e.id} <account-id> --reason "…"). Only a signed-in subscription plan can be chosen: never one billed per use or with extra usage seen. If the best plan is one the office does not have, name it as "better" with a link to the provider's own page (${pricingDomains().join(', ')} only): the owner is told once, as a message from you, and you choose the best signed-in plan meanwhile. Then move the employee: POST /api/company/escalations/${e.id}/plan-move {accountId, reason} (reverie agent escalation plan-move ${e.id} <account-id> --reason "…"), only to the plan you recorded. The office moves them through its plan fallback, between turns, one move at a time, to a plan with room (below 80% of the five-hour window and 90% of the week). While another move of the office is in flight yours is queued (the answer says "queued"): that move ends by itself, you are told privately when it has, and you ask again then.`,
     `- Each step names its route. If your reverie client has no command for one, call the route itself with your laptop's own credential: reverie agent api <METHOD> <route> [--data '<json>'], for example reverie agent api POST /api/company/escalations/${e.id}/rebuild.`,
     "- Never: another employee, credentials, settings, resource limits, attendance, deleting a home, plan or history, /clear, signing a plan in, subscribing, buying or enabling usage credits. Those are refused or are the owner's.",
     `Report back when done: POST /api/company/escalations/${e.id}/close {outcome: "fixed" | "needs-owner", reason} (reverie agent escalation close ${e.id} --outcome fixed --reason "…"). "needs-owner" with a one-line reason tells the owner once; the office then does not ask again about this for a day. It is only for what the office cannot do at all (a sign-in, a purchase, a decision that is his) and is refused for what the office settles itself: a plan move that is in flight, held or queued is never the owner's.`,

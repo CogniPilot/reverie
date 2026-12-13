@@ -39,10 +39,8 @@ export interface OfficeEscalationDeps {
   glyph(mode: string): string;
   readonly chat: {
     rooms(): readonly { id: string; name: string; kind?: string; owner?: string; archivedAt?: number }[];
-    createRoom(name: string, owner: string | undefined): { id: string };
-    addMember(roomId: string, sessionId: string): unknown;
+    openDm(sessionId: string, owner: string | undefined): { id: string; owner?: string };
     noticeMember(roomId: string, sessionId: string, text: string): unknown;
-    archiveRoom(roomId: string, archived: boolean): unknown;
     post(
       roomId: string,
       from: { kind: 'system'; name: string } | { kind: 'agent'; sessionId: string; name: string; employeeId: string },
@@ -103,6 +101,16 @@ function planOf(row: PlanFallbackPlanView, now: number): EscalationPlanRow {
   };
 }
 
+export function escalationNotifier(
+  chat: Pick<OfficeEscalationDeps['chat'], 'openDm' | 'noticeMember'>
+): SupervisorEscalationPorts['notice'] {
+  return (owner, sessionId, text) => {
+    const dm = chat.openDm(sessionId, owner);
+    if (dm.owner !== owner) throw new Error('The direct conversation belongs to a different owner');
+    chat.noticeMember(dm.id, sessionId, text);
+  };
+}
+
 export function officeEscalationPorts(deps: OfficeEscalationDeps): SupervisorEscalationPorts {
   return {
     now: Date.now,
@@ -122,13 +130,7 @@ export function officeEscalationPorts(deps: OfficeEscalationDeps): SupervisorEsc
     plans: async () => (await deps.fallback.planView()).map((row) => planOf(row, Date.now())),
     movePlan: (input, actor) => deps.fallback.requestPlanMove({ ...input, kind: 'choice' }, actor),
     moveInFlight: () => deps.fallback.inFlight()?.moveId,
-    openRoom: (owner, name, sessionId) => {
-      const room = deps.chat.createRoom(name, owner);
-      deps.chat.addMember(room.id, sessionId);
-      return room.id;
-    },
-    notice: (roomId, sessionId, text) => void deps.chat.noticeMember(roomId, sessionId, text),
-    closeRoom: (roomId) => void deps.chat.archiveRoom(roomId, true),
+    notice: escalationNotifier(deps.chat),
     tellOwner: (owner, text, from) => {
       const room = fullAccessAlertRoom(deps.chat.rooms(), owner);
       if (room && !room.archivedAt)

@@ -8,7 +8,7 @@
  *   gone, the employee stopped by the owner, the setting switched off). Closing revokes the grant at once;
  * - opens at most `maxOpen` escalations across the office, one per employee, for a problem that the policy says has
  *   outlasted the fixed rules, and not again for the same problem within its cooldown. For each it chooses the agent
- *   to ask, opens a room for it, and briefs it there.
+ *   to ask and sends a private pointer to the access-controlled brief.
  *
  * The agent acts through the owner workflows the product already has. Where a route admits an employee by an
  * owner-granted permission (`recoverEmployees`, `manageModels`, a plan move), `permits` lets the one agent of an
@@ -123,12 +123,8 @@ export interface SupervisorEscalationPorts {
   ): Promise<{ readonly id: string; readonly phase: string }>;
   /** The id of the move the plan fallback has in flight, if any. */
   moveInFlight(): string | undefined;
-  /** A room of the owner for one escalation, with the agent as its one agent member. Returns its id. */
-  openRoom(owner: string | undefined, name: string, sessionId: string): string;
-  /** A message in that room, delivered to the agent. */
-  notice(roomId: string, sessionId: string, text: string): void;
-  /** The escalation is over: the room is archived and stays as a record. */
-  closeRoom(roomId: string): void;
+  /** A private system notice to the assigned agent. */
+  notice(owner: string | undefined, sessionId: string, text: string): void;
   /**
    * One message in the owner's office room. `from`: the agent whose words it carries, who is shown as its sender;
    * without it the message is the office supervisor's own.
@@ -177,7 +173,6 @@ export interface EscalationView {
   readonly deadlineAt: number;
   readonly fixer: { readonly employeeId: string; readonly name: string };
   readonly grant: { readonly permissions: readonly EscalationPermission[]; readonly revokedAt?: number };
-  readonly roomId?: string;
   readonly planChoice?: SupervisorEscalation['planChoice'];
   readonly steps: readonly EscalationStep[];
   readonly closedAt?: number;
@@ -237,7 +232,7 @@ export class SupervisorEscalations {
     const reports = this.#currentReports(employees);
     this.#noteReports(employees, reports, now);
     for (const escalation of this.#open()) this.#follow(escalation, employees, reports, now);
-    for (const escalation of this.#open()) if (escalation.briefedAt === undefined) this.#brief(escalation, reports);
+    for (const escalation of this.#open()) if (escalation.briefedAt === undefined) this.#brief(escalation);
     for (const escalation of this.#open()) this.#releaseQueuedMove(escalation);
     this.#openNew(employees, reports, now);
     this.#prune(now);
@@ -246,24 +241,20 @@ export class SupervisorEscalations {
 
   /**
    * A plan move that waited behind another move of the office: once the office has no move in flight, the agent is
-   * told in its room, once, to ask for it again. The move itself stays the agent's own request, so that the move
+   * told privately, once, to ask for it again. The move itself stays the agent's own request, so that the move
    * service captures the agent's laptop identity as for any move it asks for.
    */
   #releaseQueuedMove(escalation: SupervisorEscalation): void {
     const queued = escalation.planMove;
     if (queued?.queuedBehind === undefined || this.ports.moveInFlight() !== undefined) return;
-    const { planMove: _queued, ...without } = escalation;
-    this.#replace(this.#step(without, { kind: 'plan-move', outcome: 'slot-free', detail: queued.accountId }));
-    if (!escalation.roomId) return;
     try {
-      this.ports.notice(
-        escalation.roomId,
-        escalation.fixer.sessionId,
-        moveSlotFreeNotice(escalation, queued.accountId)
-      );
+      this.ports.notice(escalation.owner, escalation.fixer.sessionId, moveSlotFreeNotice(escalation, queued.accountId));
     } catch (error) {
       this.ports.log(`[escalation] ${escalation.employeeName}: the agent could not be told: ${describe(error)}`);
+      return;
     }
+    const { planMove: _queued, ...without } = escalation;
+    this.#replace(this.#step(without, { kind: 'plan-move', outcome: 'slot-free', detail: queued.accountId }));
   }
 
   async #readPlans(): Promise<void> {
@@ -306,7 +297,7 @@ export class SupervisorEscalations {
 
   #fixerCurrent(escalation: SupervisorEscalation, employees: readonly EscalationEmployee[]): boolean {
     const fixer = employees.find((row) => row.employeeId === escalation.fixer.employeeId);
-    return inOffice(fixer) && sameBinding(escalation.fixer, fixer);
+    return inOffice(fixer) && fixer?.owner === escalation.owner && sameBinding(escalation.fixer, fixer);
   }
 
   #follow(
@@ -436,20 +427,17 @@ export class SupervisorEscalations {
       `[escalation] ${employee.name} (${employee.employeeId}): ${trigger}; ${fixer.name} is asked to look into it ` +
         `(escalation ${escalation.id})`
     );
-    this.#brief(escalation, new Map([[employee.employeeId, report]]));
+    this.#brief(escalation);
   }
 
-  /** Open the room and send the brief. Sent once: also after an office restart that came between the two. */
-  #brief(escalation: SupervisorEscalation, reports: Map<string, SupervisorReport>): void {
+  /** Keep plan details and diagnostics behind the grant check. Retry an unsent notice on the next pass. */
+  #brief(escalation: SupervisorEscalation): void {
     try {
-      const roomId =
-        escalation.roomId ??
-        this.ports.openRoom(escalation.owner, `Escalation: ${escalation.employeeName}`, escalation.fixer.sessionId);
-      if (roomId !== escalation.roomId) this.#replace({ ...escalation, roomId });
       this.ports.notice(
-        roomId,
+        escalation.owner,
         escalation.fixer.sessionId,
-        this.brief(escalation.id, reports.get(escalation.employeeId))
+        `Office supervisor requests help with ${redact(escalation.employeeName, 100)}. Read the brief before acting. ` +
+          `Run reverie agent escalation show ${escalation.id} or reverie agent api GET /api/company/escalations/${escalation.id}`
       );
       const briefed = { ...this.#find(escalation.id)!, briefedAt: this.ports.now() };
       this.#replace(this.#step(briefed, { kind: 'briefed' }));
@@ -507,16 +495,15 @@ export class SupervisorEscalations {
     if (outcome === 'needs-owner')
       this.#tellOwner(closed, needsOwnerNotice(closed, reason), by === closed.fixer.name ? closed.fixer : undefined);
     this.ports.log(`[escalation] ${closed.employeeName}: closed (${outcome}): ${closed.reason}`);
-    if (!closed.roomId) return;
+    if (closed.briefedAt === undefined || !this.#fixerCurrent(closed, this.ports.employees())) return;
     try {
       this.ports.notice(
-        closed.roomId,
+        closed.owner,
         closed.fixer.sessionId,
-        `Escalation ${closed.id} is closed (${outcome}): ${closed.reason}. Your grant for ${closed.employeeName} has ended.`
+        `Escalation ${closed.id} closed (${outcome}). Your grant for ${redact(closed.employeeName, 100)} has ended.`
       );
-      this.ports.closeRoom(closed.roomId);
     } catch (error) {
-      this.ports.log(`[escalation] ${closed.employeeName}: the room could not be closed: ${describe(error)}`);
+      this.ports.log(`[escalation] ${closed.employeeName}: closure notice failed: ${describe(error)}`);
     }
   }
 
@@ -1048,7 +1035,6 @@ function view(escalation: SupervisorEscalation): EscalationView {
       permissions: escalation.grant.permissions,
       ...(escalation.grant.revokedAt !== undefined ? { revokedAt: escalation.grant.revokedAt } : {}),
     },
-    ...(escalation.roomId ? { roomId: escalation.roomId } : {}),
     ...(escalation.planChoice ? { planChoice: escalation.planChoice } : {}),
     steps: escalation.steps.slice(-10),
     ...(escalation.closedAt !== undefined ? { closedAt: escalation.closedAt } : {}),

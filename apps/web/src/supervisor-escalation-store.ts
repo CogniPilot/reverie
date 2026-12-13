@@ -39,7 +39,6 @@ const Escalation = z
     openedAt: time,
     deadlineAt: time,
     fixer: z.object({ ...Binding, name: phrase(100) }).strict(),
-    roomId: id.optional(),
     briefedAt: time.optional(),
     grant: z
       .object({
@@ -73,11 +72,13 @@ const Escalation = z
     reason: phrase(400).optional(),
   })
   .strict();
+// Discard obsolete channel references at the storage boundary without losing grants or cooldowns.
+const StoredEscalation = Escalation.extend({ roomId: id.optional() }).transform(({ roomId: _removed, ...row }) => row);
 const File = z
   .object({
     version: z.literal(1),
     purpose: z.literal('supervisor-escalations-v1'),
-    escalations: z.array(Escalation).max(ESCALATION_POLICY.maxClosed + ESCALATION_POLICY.maxOpen),
+    escalations: z.array(StoredEscalation).max(ESCALATION_POLICY.maxClosed + ESCALATION_POLICY.maxOpen),
     cooldowns: z
       .array(z.object({ employeeId: id, fingerprint: phrase(200), until: time, fixerId: id.optional() }).strict())
       .max(512),

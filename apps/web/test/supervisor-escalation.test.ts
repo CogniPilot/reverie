@@ -8,6 +8,8 @@ import { join } from 'node:path';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { CompanyStore } from '../src/company-store.js';
+import { ChatroomStore } from '../src/chatroom-store.js';
+import { escalationNotifier } from '../src/supervisor-escalation-office.js';
 import { CompanyService, type CompanyServiceDeps } from '../src/company-service.js';
 import { EmployeeSchema } from '../src/company-types.js';
 import type { SupervisorActionResult, SupervisorAuditEntry, SupervisorReport } from '../src/employee-supervisor.js';
@@ -121,7 +123,7 @@ function office(options: { state?: EscalationState; idle?: Set<string> } = {}) {
     ]),
     idle: options.idle ?? new Set(['session-' + FIXER, 'session-' + OTHER]),
     plans: PLANS,
-    rooms: [] as Array<{ id: string; owner?: string; name: string; member: string; archived: boolean }>,
+    chat: new ChatroomStore(),
     notices: [] as Array<{ roomId: string; sessionId: string; text: string }>,
     owner: [] as string[],
     ownerFrom: [] as string[],
@@ -143,15 +145,10 @@ function office(options: { state?: EscalationState; idle?: Set<string> } = {}) {
     reports: () => [...w.reports.values()],
     idle: (sessionId) => w.idle.has(sessionId),
     plans: async () => w.plans,
-    openRoom: (owner, name, sessionId) => {
-      const id = `room-${w.rooms.length + 1}`;
-      w.rooms.push({ id, ...(owner ? { owner } : {}), name, member: sessionId, archived: false });
-      return id;
-    },
-    notice: (roomId, sessionId, text) => void w.notices.push({ roomId, sessionId, text }),
-    closeRoom: (roomId) => {
-      w.rooms.find((room) => room.id === roomId)!.archived = true;
-    },
+    notice: escalationNotifier({
+      openDm: (sessionId, owner) => w.chat.openDm(['user', sessionId], owner).room,
+      noticeMember: (roomId, sessionId, text) => w.notices.push({ roomId, sessionId, text }),
+    }),
     tellOwner: (_owner, text, from) => {
       w.owner.push(text);
       w.ownerFrom.push(from?.name ?? 'Office supervisor');
@@ -428,18 +425,22 @@ describe('the grant', () => {
 });
 
 describe('an escalation, start to finish', () => {
-  it('opens one for the longest-standing problem, briefs the agent in a room of its own and records it all', async () => {
+  it('sends one private pointer for the longest-standing problem without creating a channel', async () => {
     const f = office();
+    const dm = f.w.chat.openDm(['user', f.fixer.sessionId], undefined).room;
     await f.tick(29);
     expect(f.open()).toBeUndefined();
     await f.tick(1);
     const opened = f.open()!;
     expect(opened).toMatchObject({ employeeId: STUCK, trigger: 'stood', fixer: { employeeId: FIXER, name: 'Ada' } });
-    expect(f.w.rooms).toEqual([
-      { id: 'room-1', name: 'Escalation: Burt', member: 'session-' + FIXER, archived: false },
-    ]);
+    expect(f.w.chat.list()).toEqual([dm]);
+    expect(opened).not.toHaveProperty('roomId');
     expect(f.w.notices).toHaveLength(1);
-    expect(f.w.notices[0]!.text).toContain(`POST /api/company/escalations/${opened.id}/close`);
+    expect(f.w.notices[0]).toMatchObject({ roomId: dm.id, sessionId: f.fixer.sessionId });
+    expect(f.w.notices[0]!.text).toContain(`reverie agent escalation show ${opened.id}`);
+    expect(f.w.notices[0]!.text).toContain(`reverie agent api GET /api/company/escalations/${opened.id}`);
+    expect(f.w.notices[0]!.text).not.toContain('plan-pro');
+    expect(f.escalations.read(opened.id, f.agent).brief).toContain(`POST /api/company/escalations/${opened.id}/close`);
     expect(f.w.audits.map((row) => row.action)).toEqual(['supervisor_escalation_open', 'supervisor_escalation_grant']);
     expect(f.w.audits.every((row) => row.admin === 'office supervisor')).toBe(true);
     expect(f.escalations.forEmployee(STUCK)).toMatchObject({ state: 'open', fixer: { name: 'Ada' } });
@@ -460,7 +461,7 @@ describe('an escalation, start to finish', () => {
     expect(f.open()?.fixer.name).toBe('Cy');
   });
 
-  it('closes once the employee has been healthy for ten minutes, revokes the grant and archives the room', async () => {
+  it('revokes the grant after ten healthy minutes and reuses the same DM across incidents', async () => {
     const f = office();
     await f.tick(30);
     const id = f.open()!.id;
@@ -477,7 +478,7 @@ describe('an escalation, start to finish', () => {
     const closed = f.w.stored.escalations.find((row) => row.id === id)!;
     expect(closed).toMatchObject({ outcome: 'recovered', grant: { revokedAt: f.w.now } });
     expect(f.escalations.permits(f.fixer, STUCK, 'recoverEmployees')).toBe(false);
-    expect(f.w.rooms[0]!.archived).toBe(true);
+    expect(f.w.notices.at(-1)?.text).toContain('grant for Burt has ended');
     expect(f.w.audits.map((row) => row.action)).toContain('supervisor_escalation_grant_revoked');
     // The same problem is not escalated again for six hours.
     f.w.reports.set(STUCK, report(STUCK, { since: f.w.now }));
@@ -485,6 +486,10 @@ describe('an escalation, start to finish', () => {
     expect(f.open()).toBeUndefined();
     await f.tick(6 * 60);
     expect(f.open()).toBeDefined();
+    expect(f.w.chat.list()).toHaveLength(1);
+    expect(f.w.chat.list()[0]).toMatchObject({ kind: 'dm' });
+    expect(f.w.chat.list()[0]!.archivedAt).toBeUndefined();
+    expect(new Set(f.w.notices.map((notice) => notice.roomId)).size).toBe(1);
   });
 
   it('closes on the agent report; needs-owner tells the owner once and waits a day', async () => {
@@ -553,6 +558,7 @@ describe('an escalation, start to finish', () => {
     );
     await lost.tick(1);
     expect(lost.w.stored.escalations[0]).toMatchObject({ outcome: 'fixer-lost' });
+    expect(lost.w.notices).toHaveLength(1); // No closure message to the replacement session.
     // Another colleague is asked after a short wait.
     await lost.tick(31);
     expect(lost.open()?.fixer.name).toBe('Cy');
@@ -594,16 +600,35 @@ describe('an escalation, start to finish', () => {
     resumed.w.now = before.w.now + MINUTE;
     await resumed.tick(0);
     expect(resumed.w.notices).toHaveLength(1);
-    expect(resumed.w.rooms).toHaveLength(0); // the room it had is reused
+    expect(resumed.w.chat.list().map((room) => room.kind)).toEqual(['dm']);
   });
 
-  it('saves to and reads back from its own file', async () => {
+  it('refuses a DM owned by another office and retries the private brief when the route is available', async () => {
+    const f = office();
+    const foreign = f.w.chat.openDm(['user', f.fixer.sessionId], 'another-owner').room;
+    await f.tick(30);
+    expect(f.open()?.briefedAt).toBeUndefined();
+    expect(f.w.notices).toEqual([]);
+    expect(f.w.chat.list()).toEqual([foreign]);
+    f.w.chat.delete(foreign.id);
+    await f.tick(1);
+    await f.tick(1);
+    expect(f.w.notices).toHaveLength(1);
+    expect(f.w.chat.list().map((room) => room.kind)).toEqual(['dm']);
+  });
+
+  it('discards channel references without losing the grant or case history', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'escalation-store-'));
     cleanups.push(() => rm(directory, { recursive: true, force: true }));
     const f = office();
     await f.tick(30);
     const store = new SupervisorEscalationStore(join(directory, 'escalations.json'));
     await store.save(f.w.stored);
+    expect(store.load()).toEqual(f.w.stored);
+    await store.save({
+      ...f.w.stored,
+      escalations: f.w.stored.escalations.map((row) => ({ ...row, roomId: 'deleted' })),
+    });
     expect(store.load()).toEqual(f.w.stored);
     expect(new SupervisorEscalationStore(join(directory, 'missing.json')).load()).toEqual(EMPTY_ESCALATION_STATE);
   });
@@ -871,8 +896,9 @@ describe('what the office settles itself is never handed to the owner', () => {
     f.w.reports.set(STUCK, heldMove());
     await f.tick(30);
     const id = f.open()!.id;
-    expect(f.w.notices[0]!.text).toContain('DOCKER_PLAN_REPLACEMENT_PRIVATE_OWNER_REQUIRED');
-    expect(f.w.notices[0]!.text).toContain('never that the owner is needed');
+    const { brief } = f.escalations.read(id, f.agent);
+    expect(brief).toContain('DOCKER_PLAN_REPLACEMENT_PRIVATE_OWNER_REQUIRED');
+    expect(brief).toContain('never that the owner is needed');
     await expect(
       f.escalations.close(id, f.agent, 'needs-owner', 'James needs to review the existing move')
     ).rejects.toMatchObject({
@@ -926,10 +952,17 @@ describe('what the office settles itself is never handed to the owner', () => {
     expect(f.w.notices).toHaveLength(before);
     const restarted = new SupervisorEscalations(f.ports);
     f.w.moveInFlight = undefined;
+    const send = f.ports.notice;
+    f.ports.notice = () => {
+      throw new Error('unavailable');
+    };
+    await restarted.tick();
+    expect(f.open()?.planMove?.queuedBehind).toBe('move-of-someone-else');
+    f.ports.notice = send;
     f.w.now += MINUTE;
     await restarted.tick();
     expect(f.w.notices).toHaveLength(before + 1);
-    expect(f.w.notices.at(-1)).toMatchObject({ sessionId: 'session-' + FIXER });
+    expect(f.w.notices.at(-1)).toMatchObject({ sessionId: 'session-' + FIXER, roomId: f.w.notices[0]!.roomId });
     expect(f.w.notices.at(-1)!.text).toContain(`/api/company/escalations/${id}/plan-move`);
     expect(f.w.notices.at(-1)!.text).toContain('plan-pro');
     expect(f.open()?.planMove).toBeUndefined();
@@ -981,7 +1014,7 @@ describe('the brief', () => {
       })
     );
     await f.tick(30);
-    const text = f.w.notices[0]!.text;
+    const text = f.escalations.read(f.open()!.id, f.agent).brief;
     for (const secret of ['sk-ant-oat01', '/home/agent', '.credentials.json', 'abc.def', 'f'.repeat(64)])
       expect(text).not.toContain(secret);
     for (const part of [
@@ -1171,7 +1204,9 @@ describe('an escalation that changed nothing', () => {
     const second = f.open()!;
     expect(second.fixer.name).toBe('Cy');
     expect(second.before.at(-1)).toMatchObject({ kind: 'escalation', outcome: 'no change' });
-    expect(f.w.notices.at(-1)?.text).toContain('escalation -> no change: Ada was asked; did: used recoverEmployees');
+    expect(f.escalations.read(second.id, { kind: 'owner' }).brief).toContain(
+      'escalation -> no change: Ada was asked; did: used recoverEmployees'
+    );
     expect(f.w.owner).toHaveLength(1);
   });
 

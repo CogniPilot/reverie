@@ -578,14 +578,14 @@ office container beside every credential the office holds. An employee already
 has its own laptop, a machine identity the office checks on every request, and
 a plan.
 
-The brief. The office opens a room `Escalation: <name>` with the agent in it and
-sends it a brief there: the employee, the condition and its sentence, what the
+The office sends a short request in the helper's direct conversation with the owner.
+It creates no escalation channel. The private brief covers the employee's condition, what the
 office is waiting for and what it would need a person for, the supervisor's
 last steps and how they ended (codes and short phrases, with anything that
 could be a secret, a token or a home path, removed), the plans the office has,
 what the agent may and may not do, the calls it can make, and how to report
 back. `GET /api/company/escalations/:id` (`reverie agent escalation show <id>`)
-returns the same brief, the plans and what was done so far. Each step in the
+returns the brief, the plans and what was done so far. Each step in the
 brief names its route beside its command, so an agent whose client lacks the
 command calls the route with `reverie agent api` (see
 [the reverie command in a laptop](#the-reverie-command-in-a-laptop)).
@@ -699,7 +699,7 @@ binding changes or it leaves the office (`fixer-lost`, and another colleague
 may be asked after thirty minutes), when the owner stops the employee or sends
 them out of the office (`withdrawn`), or when the setting is switched off. The
 grant is revoked at that moment: an action captured before refuses its next
-check. The room is archived and stays as a record. For `needs-owner` the office
+check. The escalation and audit log retain the record. For `needs-owner` the office
 posts one message in the owner's office room with the agent's reason, shown as
 the agent's message. The close records what the agent did on the escalation (its
 keys, rebuild, plan choice and move, and every use of a permission for that
