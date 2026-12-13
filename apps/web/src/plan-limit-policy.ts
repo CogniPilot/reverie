@@ -1,5 +1,5 @@
 /**
- * @fileoverview Pure rules for a plan that reached its usage limit (the plan limit move of plan-fallback.ts).
+ * @fileoverview Terminal parsing and notice text for the account-wide limit assessment.
  *
  * A plan is at its limit (`PlanExhaustion`) when one of its two windows is used up and the reset is further away
  * than `nearResetMs`:
@@ -18,7 +18,7 @@
  */
 import { detectUsageLimitPause } from './usage-limit-patterns.js';
 import { MODEL_FAMILIES, readModelLimit } from './employee-model-policy.js';
-import { bottomRows, type FallbackPlan, type PlanFallbackPolicy } from './plan-fallback-policy.js';
+import { bottomRows } from './plan-fallback-policy.js';
 
 const MINUTE = 60_000;
 
@@ -52,32 +52,6 @@ export interface PlanExhaustion {
   readonly source: 'reading' | 'screen';
 }
 
-/** The reset is further away than the bound, or not known at all. */
-function farReset(resetAt: number | null | undefined, now: number, policy: PlanLimitPolicy): boolean {
-  return resetAt === null || resetAt === undefined || resetAt - now > policy.nearResetMs;
-}
-
-/**
- * The plan's own usage reading says one of its windows is used up, with the reset further away than `nearResetMs`.
- * When both are, the one that resets later. Undefined otherwise, and for a plan with no reading.
- */
-export function readingExhaustion(
-  plan: Pick<FallbackPlan, 'fiveHour' | 'weekly' | 'fiveHourResetAt' | 'weeklyResetAt'>,
-  now: number,
-  policy: PlanLimitPolicy = PLAN_LIMIT_POLICY
-): PlanExhaustion | undefined {
-  const weekly =
-    plan.weekly !== null && plan.weekly >= 100 && farReset(plan.weeklyResetAt, now, policy)
-      ? { window: 'weekly' as const, resetAt: plan.weeklyResetAt ?? null, source: 'reading' as const }
-      : undefined;
-  const fiveHour =
-    plan.fiveHour !== null && plan.fiveHour >= 100 && farReset(plan.fiveHourResetAt, now, policy)
-      ? { window: 'five-hour' as const, resetAt: plan.fiveHourResetAt ?? null, source: 'reading' as const }
-      : undefined;
-  if (weekly && fiveHour) return (fiveHour.resetAt ?? Infinity) > (weekly.resetAt ?? Infinity) ? fiveHour : weekly;
-  return weekly ?? fiveHour;
-}
-
 /** An account-wide limit an agent's screen shows: the window it names, and its stated reset. */
 export interface ScreenLimit {
   readonly window: LimitWindow;
@@ -105,27 +79,6 @@ export function readAccountLimit(screen: string | null | undefined, now: number)
   if (MODEL_WORD.test(before)) return null;
   const window = WEEKLY_WORD.test(row) ? 'weekly' : FIVE_HOUR_WORD.test(row) ? 'five-hour' : 'unnamed';
   return { window, resetAt: found.resetAt };
-}
-
-/**
- * A plan at its limit by an employee's screen: the notice's reset is further away than `nearResetMs`, and the plan's
- * own fresh reading does not show room in both windows (`roomFiveHour`, `roomWeekly`). Undefined otherwise.
- */
-export function screenExhaustion(
-  limit: ScreenLimit,
-  plan: Pick<FallbackPlan, 'fiveHour' | 'weekly'> | undefined,
-  now: number,
-  fallback: Pick<PlanFallbackPolicy, 'roomFiveHour' | 'roomWeekly'>,
-  policy: PlanLimitPolicy = PLAN_LIMIT_POLICY
-): PlanExhaustion | undefined {
-  if (!farReset(limit.resetAt, now, policy)) return undefined;
-  const room =
-    plan !== undefined &&
-    plan.fiveHour !== null &&
-    plan.weekly !== null &&
-    plan.fiveHour < fallback.roomFiveHour &&
-    plan.weekly < fallback.roomWeekly;
-  return room ? undefined : { window: limit.window, resetAt: limit.resetAt, source: 'screen' };
 }
 
 /** A time in words: `2026-12-02 09:00 UTC`. */

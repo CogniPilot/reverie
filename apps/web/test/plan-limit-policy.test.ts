@@ -1,17 +1,35 @@
 import { describe, expect, it } from 'vitest';
-import { PLAN_FALLBACK_POLICY } from '../src/plan-fallback-policy.js';
+import { PLAN_FALLBACK_POLICY, type FallbackPlan } from '../src/plan-fallback-policy.js';
+import { assessPlanLimits } from '../src/plan-fallback-limits.js';
 import {
   PLAN_LIMIT_POLICY,
   describePlanLimit,
   limitReason,
   readAccountLimit,
-  readingExhaustion,
-  screenExhaustion,
+  type ScreenLimit,
 } from '../src/plan-limit-policy.js';
 
 const NOW = Date.UTC(2026, 10, 28, 12, 0, 0);
 const MIN = 60_000;
 const HOUR = 60 * MIN;
+const policy = {
+  nearResetMs: PLAN_LIMIT_POLICY.nearResetMs,
+  screenLimitMs: PLAN_LIMIT_POLICY.screenLimitMs,
+  roomFiveHour: PLAN_FALLBACK_POLICY.roomFiveHour,
+  roomWeekly: PLAN_FALLBACK_POLICY.roomWeekly,
+};
+type Reading = Pick<FallbackPlan, 'fiveHour' | 'weekly' | 'fiveHourResetAt' | 'weeklyResetAt'>;
+
+async function providerResult(plan: Reading) {
+  const { limits } = await assessPlanLimits([{ id: 'p', ...plan }], [], NOW, policy);
+  return limits[0]?.[1];
+}
+
+async function screenResult(limit: ScreenLimit, plan?: Reading) {
+  const { limits } = await assessPlanLimits(plan ? [{ id: 'p', ...plan }] : [],
+    [{ accountId: 'p', at: NOW, limit }], NOW, policy);
+  return limits[0]?.[1];
+}
 
 /** Claude Code's weekly limit menu, as Burt's screen showed it. */
 const WEEKLY_MENU = [
@@ -28,38 +46,37 @@ const WEEKLY_MENU = [
   ' Enter to confirm · Esc to cancel',
 ].join('\n');
 
-describe('readingExhaustion: a plan whose own reading is used up', () => {
-  it('names the weekly window at 100 % with the reset days away', () => {
-    expect(readingExhaustion({ fiveHour: 0, weekly: 100, weeklyResetAt: NOW + 86 * HOUR }, NOW)).toEqual({
+describe('Native account limit assessment of provider readings', () => {
+  it('names the weekly window at 100 % with the reset days away', async () => {
+    expect(await providerResult({ fiveHour: 0, weekly: 100, weeklyResetAt: NOW + 86 * HOUR })).toEqual({
       window: 'weekly',
       resetAt: NOW + 86 * HOUR,
       source: 'reading',
     });
   });
 
-  it('names the five-hour window, and the later reset when both are used up', () => {
-    expect(readingExhaustion({ fiveHour: 100, weekly: 40, fiveHourResetAt: NOW + 3 * HOUR }, NOW)?.window).toBe(
+  it('names the five-hour window, and the later reset when both are used up', async () => {
+    expect((await providerResult({ fiveHour: 100, weekly: 40, fiveHourResetAt: NOW + 3 * HOUR }))?.window).toBe(
       'five-hour'
     );
     expect(
-      readingExhaustion(
+      (await providerResult(
         { fiveHour: 100, weekly: 100, fiveHourResetAt: NOW + 3 * HOUR, weeklyResetAt: NOW + 50 * HOUR },
-        NOW
-      )?.window
+      ))?.window
     ).toBe('weekly');
   });
 
-  it('waits for a reset nearer than half an hour, and reads nothing below 100 % or without a reading', () => {
-    expect(readingExhaustion({ fiveHour: 100, weekly: 40, fiveHourResetAt: NOW + 20 * MIN }, NOW)).toBeUndefined();
+  it('waits for a reset nearer than half an hour, and reads nothing below 100 % or without a reading', async () => {
+    expect(await providerResult({ fiveHour: 100, weekly: 40, fiveHourResetAt: NOW + 20 * MIN })).toBeUndefined();
     expect(
-      readingExhaustion({ fiveHour: 100, weekly: 40, fiveHourResetAt: NOW + PLAN_LIMIT_POLICY.nearResetMs }, NOW)
+      await providerResult({ fiveHour: 100, weekly: 40, fiveHourResetAt: NOW + PLAN_LIMIT_POLICY.nearResetMs })
     ).toBeUndefined();
-    expect(readingExhaustion({ fiveHour: 99, weekly: 99 }, NOW)).toBeUndefined();
-    expect(readingExhaustion({ fiveHour: null, weekly: null }, NOW)).toBeUndefined();
+    expect(await providerResult({ fiveHour: 99, weekly: 99 })).toBeUndefined();
+    expect(await providerResult({ fiveHour: null, weekly: null })).toBeUndefined();
   });
 
-  it('counts a used-up window whose reset nothing states', () => {
-    expect(readingExhaustion({ fiveHour: 0, weekly: 100, weeklyResetAt: null }, NOW)).toMatchObject({
+  it('counts a used-up window whose reset nothing states', async () => {
+    expect(await providerResult({ fiveHour: 0, weekly: 100, weeklyResetAt: null })).toMatchObject({
       window: 'weekly',
       resetAt: null,
     });
@@ -90,28 +107,43 @@ describe('readAccountLimit: an account-wide limit on an agent’s screen', () =>
   });
 });
 
-describe('screenExhaustion: a screen limit counts for its plan unless the plan’s reading shows room', () => {
+describe('Native account limit assessment of terminal observations', () => {
   const limit = { window: 'weekly' as const, resetAt: NOW + 80 * HOUR };
 
-  it('counts with no reading, or a reading near the limit', () => {
-    expect(screenExhaustion(limit, { fiveHour: null, weekly: null }, NOW, PLAN_FALLBACK_POLICY)).toMatchObject({
+  it('counts with no reading, or a reading near the limit', async () => {
+    expect(await screenResult(limit, { fiveHour: null, weekly: null })).toMatchObject({
       source: 'screen',
       window: 'weekly',
     });
-    expect(screenExhaustion(limit, undefined, NOW, PLAN_FALLBACK_POLICY)).toBeDefined();
-    expect(screenExhaustion(limit, { fiveHour: 10, weekly: 97 }, NOW, PLAN_FALLBACK_POLICY)).toBeDefined();
+    expect(await screenResult(limit)).toBeDefined();
+    expect(await screenResult(limit, { fiveHour: 10, weekly: 97 })).toBeDefined();
   });
 
-  it('does not count where the plan reads room in both windows, or the reset is near', () => {
-    expect(screenExhaustion(limit, { fiveHour: 10, weekly: 40 }, NOW, PLAN_FALLBACK_POLICY)).toBeUndefined();
+  it('does not count where the plan reads room in both windows, or the reset is near', async () => {
+    expect(await screenResult(limit, { fiveHour: 10, weekly: 40 })).toBeUndefined();
     expect(
-      screenExhaustion(
+      await screenResult(
         { ...limit, resetAt: NOW + 10 * MIN },
-        { fiveHour: null, weekly: null },
-        NOW,
-        PLAN_FALLBACK_POLICY
+        { fiveHour: null, weekly: null }
       )
     ).toBeUndefined();
+  });
+
+  it('keeps provider evidence first and expires only older screen observations', async () => {
+    const later = { window: 'five-hour' as const, resetAt: NOW + 2 * HOUR };
+    const batch = await assessPlanLimits([{ id: 'p', fiveHour: 100, weekly: 20 }], [
+      { accountId: 'p', at: NOW, limit },
+      { accountId: 'q', at: NOW - policy.screenLimitMs - 1, limit },
+      { accountId: 'q', at: NOW - policy.screenLimitMs, limit },
+      { accountId: 'q', at: NOW, limit: later },
+    ], NOW, policy);
+    expect(batch).toEqual({
+      limits: [
+        ['p', { source: 'reading', window: 'five-hour', resetAt: null }],
+        ['q', { ...limit, source: 'screen' }],
+      ],
+      expiredScreens: [1],
+    });
   });
 });
 

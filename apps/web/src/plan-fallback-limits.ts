@@ -1,28 +1,58 @@
 /**
  * @fileoverview What the plan fallback (plan-fallback.ts) knows of plans at their usage limit, from one pass to the
- * next. The rules are plan-limit-policy.ts; this keeps what they read: the account-wide limit each agent's screen
- * showed at its last look, the plans at their limit now and since when, the limit move requests the move service
- * refused in a row, and the reports the escalations read for an employee left on such a plan.
+ * next. Rust classifies the plans at their limits from provider readings and
+ * parsed terminal notices. The supervisor retains the observation times,
+ * consecutive move refusals and the reports used by escalations.
  *
  * It is memory only. After an office restart the next looks find it all again within a minute or two; the owner's
  * one line per limit is keyed by the limit's reset time in `plan-fallback.json`, so a restart does not say it again.
  */
+import { z } from 'zod';
 import type { SupervisorReport } from './employee-supervisor.js';
+import { nativeRequest } from './native-request.js';
 import type { FallbackPlan, PlanFallbackPolicy } from './plan-fallback-policy.js';
 import {
   PLAN_LIMIT_POLICY,
   readAccountLimit,
-  readingExhaustion,
-  screenExhaustion,
   type PlanExhaustion,
   type PlanLimitPolicy,
   type ScreenLimit,
 } from './plan-limit-policy.js';
+import { handlerPath } from './rust-routes/config.js';
 
 /** The code of the report an escalation reads for an employee left on a plan at its limit. */
 export const PLAN_LIMIT_NO_MOVE = 'PLAN_LIMIT_NO_MOVE';
 
 type LimitRow = Pick<FallbackPlan, 'id' | 'fiveHour' | 'weekly' | 'fiveHourResetAt' | 'weeklyResetAt'>;
+type ScreenObservation = { readonly accountId: string; readonly limit: ScreenLimit; readonly at: number };
+type LimitPolicy = Pick<PlanFallbackPolicy, 'roomFiveHour' | 'roomWeekly'> &
+  Pick<PlanLimitPolicy, 'nearResetMs' | 'screenLimitMs'>;
+
+const limitReceipt = z.object({
+  limits: z.array(z.tuple([z.string(), z.object({
+    window: z.enum(['weekly', 'five-hour', 'unnamed']),
+    resetAt: z.number().nullable(),
+    source: z.enum(['reading', 'screen']),
+  })])),
+  expiredScreens: z.array(z.number().int().nonnegative()),
+});
+
+export async function assessPlanLimits(
+  rows: readonly LimitRow[],
+  screens: readonly ScreenObservation[],
+  now: number,
+  policy: LimitPolicy
+) {
+  if (!rows.length && !screens.length) return { limits: [], expiredScreens: [] };
+  const observations = rows.map(({ id, fiveHour, weekly, fiveHourResetAt, weeklyResetAt }) =>
+    ({ id, fiveHour, weekly, fiveHourResetAt, weeklyResetAt }));
+  const raw = await nativeRequest(handlerPath(process.env), ['--plan-limits'],
+    JSON.stringify({ rows: observations, screens, now, policy }), 4 * 1024 * 1024);
+  const receipt = limitReceipt.parse(JSON.parse(raw));
+  if (receipt.expiredScreens.some((index) => index >= screens.length))
+    throw Error('The native limit assessment did not match the terminal observations');
+  return receipt;
+}
 
 /** One employee, as a report for the escalations names them. */
 export interface LimitReportEmployee {
@@ -32,10 +62,7 @@ export interface LimitReportEmployee {
 }
 
 export class PlanLimits {
-  readonly #screens = new Map<
-    string,
-    { readonly accountId: string; readonly limit: ScreenLimit; readonly at: number }
-  >();
+  readonly #screens = new Map<string, ScreenObservation>();
   #limits = new Map<string, PlanExhaustion>();
   readonly #since = new Map<string, number>();
   readonly #refused = new Map<string, number>();
@@ -62,21 +89,17 @@ export class PlanLimits {
   }
 
   /** The plans at their limit now, from their readings and from the screens seen within `screenLimitMs`. */
-  update(rows: readonly LimitRow[], now: number): void {
-    const next = new Map<string, PlanExhaustion>();
-    for (const row of rows) {
-      const found = readingExhaustion(row, now, this.policy);
-      if (found) next.set(row.id, found);
-    }
-    for (const [employeeId, seen] of this.#screens) {
-      if (now - seen.at > this.policy.screenLimitMs) {
-        this.#screens.delete(employeeId);
-        continue;
-      }
-      if (next.has(seen.accountId)) continue;
-      const row = rows.find((plan) => plan.id === seen.accountId);
-      const found = screenExhaustion(seen.limit, row, now, this.fallback, this.policy);
-      if (found) next.set(seen.accountId, found);
+  async update(rows: readonly LimitRow[], now: number): Promise<void> {
+    const { nearResetMs, screenLimitMs } = this.policy;
+    const { roomFiveHour, roomWeekly } = this.fallback;
+    const screens = [...this.#screens];
+    const receipt = await assessPlanLimits(rows, screens.map(([, observation]) => observation), now, {
+      nearResetMs, screenLimitMs, roomFiveHour, roomWeekly,
+    });
+    const next = new Map<string, PlanExhaustion>(receipt.limits);
+    for (const index of receipt.expiredScreens) {
+      const [employeeId, observation] = screens[index];
+      if (this.#screens.get(employeeId) === observation) this.#screens.delete(employeeId);
     }
     for (const id of this.#since.keys()) if (!next.has(id)) this.#since.delete(id);
     for (const id of next.keys()) if (!this.#since.has(id)) this.#since.set(id, now);

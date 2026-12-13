@@ -40,6 +40,7 @@ pub mod perf_transition;
 pub mod plan_burn_v1;
 pub mod plan_fallback_v1;
 pub mod plan_forecast_v1;
+pub mod plan_limits_v1;
 pub mod plan_rebalance_v1;
 pub mod plan_usage_history_v1;
 pub mod profiles_v1;

@@ -1,4 +1,5 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import * as native from '../src/native-request.js';
 import {
   PlanFallback,
   type FallbackEmployee,
@@ -424,6 +425,46 @@ describe('plan fallback: back to the employee’s own plan', () => {
 });
 
 describe('plan fallback: requestPlanMove for an appointed caller', () => {
+  it('waits for the current account-limit assessment before accepting a destination', async () => {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
+    const controller = new PlanFallback(ports(w));
+    const requested = Promise.withResolvers<void>();
+    const receipt = Promise.withResolvers<string>();
+    const run = native.nativeRequest;
+    let checkingLimits = false;
+    let preflightWhileCheckingLimits = false;
+    const request = vi.spyOn(native, 'nativeRequest').mockImplementation((path, args, input, max) => {
+      if (args[0] !== '--plan-limits') {
+        preflightWhileCheckingLimits ||= checkingLimits;
+        return run(path, args, input, max);
+      }
+      checkingLimits = true;
+      requested.resolve();
+      return receipt.promise;
+    });
+    const tick = controller.tick();
+    try {
+      await requested.promise;
+      const move = controller.requestPlanMove({
+        employeeId: 'ada', toAccount: 'max-b', reason: 'test',
+      }, ports(w).supervisor);
+      const refused = expect(move).rejects.toThrow(/reached its weekly limit/);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      checkingLimits = false;
+      receipt.resolve(JSON.stringify({
+        limits: [['max-b', { source: 'screen', window: 'weekly', resetAt: START + HOUR }]],
+        expiredScreens: [],
+      }));
+      await refused;
+      expect(preflightWhileCheckingLimits).toBe(false);
+      expect(w.begun).toHaveLength(0);
+    } finally {
+      receipt.resolve(JSON.stringify({ limits: [], expiredScreens: [] }));
+      await tick;
+      request.mockRestore();
+    }
+  });
+
   it('applies the same checks: a target without room, an employee out of the office, a second move in flight', async () => {
     const w = world(
       [employee('ada', 'max-a'), employee('bob', 'max-a', { inOffice: false }), employee('cy', 'max-a')],

@@ -263,6 +263,7 @@ export class PlanFallback {
   #dirty = false;
   #closed = false;
   readonly #limits: PlanLimits;
+  #limitAssessment: Promise<void> = Promise.resolve();
   /** Each plan on course to run out at the last pass, with whether a plan of its provider has room for one of them. */
   readonly #spreads = new Map<string, PlanSpread & { room: boolean }>();
   /** Every move record the move service lists, from the last pass. */
@@ -405,6 +406,7 @@ export class PlanFallback {
     input: PlanMoveRequestInput,
     actor: PlanMoveActor = this.ports.supervisor
   ): Promise<PlanMoveRecord> {
+    await this.#settledLimits();
     const now = this.ports.now(),
       kind = input.kind ?? 'choice';
     if (!this.ports.ready()) throw new PlanMoveError('The office is not ready to move anybody', 503);
@@ -602,6 +604,7 @@ export class PlanFallback {
     plans: readonly FallbackPlan[],
     kind: FallbackMoveKind
   ): Promise<string | undefined> {
+    await this.#settledLimits();
     const now = this.ports.now();
     const limited = this.#limitRefusal(target);
     if (limited) return limited;
@@ -613,6 +616,7 @@ export class PlanFallback {
         refuse: () => kind === 'rebalance' && !spread ? 'their plan is not on course to run out' : undefined,
         fit: spread && this.#spreadFit(from, spread, now),
       });
+      await this.#settledLimits();
       return this.#limitRefusal(target) ?? strict?.why;
     }
     const choice = await chooseFallbackTarget({
@@ -625,7 +629,17 @@ export class PlanFallback {
       refuse: (plan) => this.#limitRefusal(plan),
     });
     const strict = choice.passed.find((row) => row.id === target.id);
+    await this.#settledLimits();
     return this.#limitRefusal(target) ?? (strict?.code === 'usage-unread' && choice.lastResort ? undefined : strict?.why);
+  }
+
+  /** A move may be requested while the supervisor is assessing a fresh observation. */
+  async #settledLimits(): Promise<void> {
+    try {
+      await this.#limitAssessment;
+    } catch {
+      throw new PlanMoveError('Current plan limits are temporarily unavailable', 503);
+    }
   }
 
   /**
@@ -867,7 +881,8 @@ export class PlanFallback {
     if (this.#needsPlans(employees)) await this.#plans(employees, false);
     const readings = this.#plansRead && this.#plansRead.at >= now - PLANS_REUSE_MS ? this.#plansRead.rows : undefined;
     await this.#updateMarks(employees, readings, now);
-    this.#limits.update(this.#plansRead?.rows ?? [], now);
+    this.#limitAssessment = this.#limits.update(this.#plansRead?.rows ?? [], now);
+    await this.#limitAssessment;
     this.#forgetMovedByOthers(employees);
     this.#reports.clear();
     this.#limits.clearReports();

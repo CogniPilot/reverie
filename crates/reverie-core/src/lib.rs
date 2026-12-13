@@ -20,6 +20,7 @@ pub mod ops;
 pub mod persona;
 pub mod plan_burn;
 pub mod plan_fallback;
+pub mod plan_limits;
 pub mod plan_pace;
 pub mod plan_quota;
 pub mod plan_rebalance;
