@@ -34,7 +34,7 @@ import { isChatRaster, localImageFiles } from './chat-image-paths.js';
  * @module cli-agent
  */
 import http from 'node:http';
-import { displayTime, displayTimeZone } from './display-time.js';
+import { displayTime } from './display-time.js';
 import { TURN_SUMMARY_MAX_CHARS, type TurnSummary } from './chatroom-turn-summary.js';
 import { agentCapabilities } from './cli-agent-capabilities.js';
 import { registerJobCommands } from './cli-job.js';
@@ -2412,151 +2412,32 @@ export async function agentChatVoice(
 // Plans (read-only)
 // ─────────────────────────────────────────────────────────────────────────────
 
-export interface PlanRowView {
-  id: string;
-  label: string;
-  provider: string;
-  signedIn: boolean;
-  status: string;
-  pace: {
-    fiveHour: number | null;
-    weekly: number | null;
-    weekReset: number | null;
-    pace: number | null;
-    burnPerHour?: number | null;
-    burnBasis?: 'recent' | 'average' | null;
-    remainingPct?: number | null;
-    sustainablePctPerHour?: number | null;
-    projected: number | null;
-    runsOutAt: number | null;
-    recommendation: string;
-  };
-  bankedResets: { availableCount: number; earliestExpiresAt: number | null } | null;
-  sessions: Array<{ id: string; name: string }>;
-}
-
 const PLAN_ZONE = 'America/New_York';
 
-/** Legacy export name; human plan clocks use the configured company zone. */
-export function planEt(ms: number | null | undefined, timeZone = 'UTC'): string {
-  if (ms === null || ms === undefined || !Number.isFinite(ms)) return '-';
-  const parts = new Intl.DateTimeFormat('en-GB', {
-    timeZone: displayTimeZone(timeZone),
-    weekday: 'short',
-    day: 'numeric',
-    month: 'short',
-    hour: '2-digit',
-    minute: '2-digit',
-    hourCycle: 'h23',
-    timeZoneName: 'short',
-  }).formatToParts(new Date(ms));
-  const get = (t: string) => parts.find((x) => x.type === t)?.value ?? '';
-  return `${get('weekday')} ${get('day')} ${get('month')} ${get('hour')}:${get('minute')} ${get('timeZoneName')}`;
-}
-
-const planPct = (n: number | null): string => (n === null || !Number.isFinite(n) ? '-' : `${Math.round(n)}%`);
-
-function planState(a: PlanRowView, timeZone?: string): string {
-  if (!a.signedIn) return 'signed out';
-  // A run-out time is only as good as the rate behind it: with no recent rate it says so instead of guessing.
-  if (a.pace.runsOutAt) return `runs out ${planEt(a.pace.runsOutAt, timeZone)}${a.pace.burnBasis === 'average' ? ' (at the weekly average)' : ''}`;
-  return a.pace.burnBasis ? 'on pace' : 'pace: not enough data';
-}
-
-/** "burn 0.8%/h, 39% left = 0.4%/h to the reset", or why there is no burn. */
-function planBurnLine(a: PlanRowView): string {
-  const p = a.pace;
-  const burn =
-    p.burnPerHour === null || p.burnPerHour === undefined
-      ? 'burn: not enough data (needs 1 h of readings)'
-      : `burn ${p.burnPerHour}%/h`;
-  const left =
-    p.remainingPct === null || p.remainingPct === undefined || p.sustainablePctPerHour === null || p.sustainablePctPerHour === undefined
-      ? ''
-      : `, ${p.remainingPct}% left = ${p.sustainablePctPerHour}%/h to the reset`;
-  return `  ${burn}${left}`;
-}
-
-function planLines(a: PlanRowView, timeZone?: string): string[] {
-  const lines = [
-    `${quoteForPane(a.label, 80)}  (${a.provider})  ${planState(a, timeZone)}`,
-    `  week ${planPct(a.pace.weekly)}  5-hour ${planPct(a.pace.fiveHour)}  resets ${planEt(a.pace.weekReset, timeZone)}`,
-    ...(a.signedIn ? [planBurnLine(a)] : []),
-  ];
-  if (a.provider === 'openai') {
-    const b = a.bankedResets;
-    lines.push(`  banked resets: ${b ? b.availableCount + (b.earliestExpiresAt ? ` (earliest ${planEt(b.earliestExpiresAt, timeZone)})` : '') : 'unknown'}`);
+async function terminalPlans(deps: AgentDeps, name?: string): Promise<number> {
+  const response = await deps.request(deps.ctx, {
+    method: 'GET',
+    path: '/api/v1/plans',
+    query: { view: 'terminal', name },
+  });
+  if (!response.json?.success) return fail(deps, describeFailure(response));
+  const report = response.json.data as { result?: unknown; text?: unknown } | undefined;
+  const isListing = name === undefined;
+  if (typeof report?.text !== 'string' ||
+      (isListing ? !Array.isArray(report.result) : !report.result || typeof report.result !== 'object' || Array.isArray(report.result))) {
+    return fail(deps, 'Unexpected Office Plans report');
   }
-  lines.push(`  agents on it: ${a.sessions.length ? a.sessions.map((s) => quoteForPane(s.name, 40)).join(', ') : '(none)'}`);
-  return lines;
-}
-
-/** A banked reset expiring within this long gets a warning in `plans show`. */
-export const BANKED_RESET_EXPIRY_WARN_MS = 72 * 3600_000;
-/** Applying a banked reset this close to the weekly reset wastes it: the week resets on its own anyway. */
-export const BANKED_RESET_NEAR_WEEKLY_MS = 24 * 3600_000;
-
-/**
- * Advice for an account's banked resets, for `plans show`. Reverie only reads them (the provider exposes no redeem call
- * here), so this says where to apply one, warns when one is about to expire, and says whether now is a sensible time:
- * only with the week fully used, and not when the weekly reset is close.
- */
-export function bankedResetAdvice(a: PlanRowView, now: number, timeZone?: string): string[] {
-  const b = a.bankedResets;
-  if (a.provider !== 'openai' || !b || b.availableCount < 1) return [];
-  const hours = (ms: number) => `${Math.max(0, Math.round(ms / 3600_000))} h`;
-  const lines: string[] = [];
-  if (b.earliestExpiresAt && b.earliestExpiresAt > now && b.earliestExpiresAt - now <= BANKED_RESET_EXPIRY_WARN_MS)
-    lines.push(`  ! a banked reset expires in ${hours(b.earliestExpiresAt - now)} (${planEt(b.earliestExpiresAt, timeZone)})`);
-  const weekly = a.pace.weekly;
-  const untilReset = a.pace.weekReset !== null ? a.pace.weekReset - now : null;
-  // A signed-out account, or one whose recorded weekly reset has already passed, is judged from a stale reading.
-  if (!a.signedIn) lines.push('  signed out: the last reading may be stale; sign in before judging whether to apply one');
-  else if (untilReset !== null && untilReset <= 0)
-    lines.push('  the recorded weekly reset has passed, so this reading is stale; check current use before applying one');
-  else if (weekly === null || !Number.isFinite(weekly)) lines.push('  apply one only at 100% of the week; current use is unknown');
-  else if (weekly < 100) lines.push(`  not now: the week is at ${planPct(weekly)}; apply one only at 100%`);
-  else if (untilReset !== null && untilReset <= BANKED_RESET_NEAR_WEEKLY_MS)
-    lines.push(`  not now: the week resets in ${hours(untilReset)} anyway; keep the banked reset`);
-  else lines.push(`  the week is at 100%${untilReset !== null ? ` with ${hours(untilReset)} to its reset` : ''}: a banked reset can be applied now`);
-  lines.push("  Reverie never redeems one: apply it from the provider's own account page for this login");
-  return lines;
-}
-
-async function loadPlans(deps: AgentDeps): Promise<{ rows: PlanRowView[]; timeZone: string } | { error: string }> {
-  const res = await deps.request(deps.ctx, { method: 'GET', path: '/api/v1/plans' });
-  if (!res.json?.success) return { error: describeFailure(res) };
-  const data = res.json.data as { accounts?: PlanRowView[]; timeZone?: string } | undefined;
-  return { rows: data?.accounts ?? [], timeZone: displayTimeZone(data?.timeZone) };
-}
-
-/** `plans`: every account this session may see (a coordinator sees all, any other agent its own account). Read-only. */
-export async function agentPlans(deps: AgentDeps): Promise<number> {
-  const loaded = await loadPlans(deps);
-  if ('error' in loaded) return fail(deps, loaded.error);
-  if (deps.json) {
-    emitJson(deps, loaded.rows);
-    return EXIT.ok;
-  }
-  if (loaded.rows.length === 0) deps.io.out(palette.muted('(no account visible to this session)'));
-  for (const a of loaded.rows) for (const line of planLines(a, loaded.timeZone)) deps.io.out(line);
+  if (deps.json) emitJson(deps, report.result);
+  else deps.io.out(report.text);
   return EXIT.ok;
 }
 
-/** `plans show NAME`: one account by label, id or profile id. */
-export async function agentPlansShow(deps: AgentDeps, options: { name: string }): Promise<number> {
-  const loaded = await loadPlans(deps);
-  if ('error' in loaded) return fail(deps, loaded.error);
-  const want = options.name.trim().toLowerCase();
-  const hit = loaded.rows.find((a) => a.id.toLowerCase() === want || a.label.toLowerCase() === want);
-  if (!hit) return fail(deps, `no account "${quoteForPane(options.name, 80)}" visible to this session`, EXIT.error);
-  if (deps.json) {
-    emitJson(deps, hit);
-    return EXIT.ok;
-  }
-  for (const line of planLines(hit, loaded.timeZone)) deps.io.out(line);
-  for (const line of bankedResetAdvice(hit, (deps.now ?? Date.now)(), loaded.timeZone)) deps.io.out(line);
-  return EXIT.ok;
+export function agentPlans(deps: AgentDeps): Promise<number> {
+  return terminalPlans(deps);
+}
+
+export function agentPlansShow(deps: AgentDeps, options: { name: string }): Promise<number> {
+  return terminalPlans(deps, options.name);
 }
 
 // ─────────────────────────────────────────────────────────────────────────────

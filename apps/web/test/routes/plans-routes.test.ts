@@ -115,6 +115,15 @@ describe('plans routes', () => {
     await app.close();
   });
 
+  it('requires a plan ID when two visible accounts share a label', async () => {
+    const ambiguous = await app.inject({ method: 'GET', url: '/api/plans?view=terminal&name=secondary' });
+    expect(ambiguous.statusCode).toBe(409);
+    expect(ambiguous.json().error).toContain('use a plan ID');
+    const byId = await app.inject({ method: 'GET', url: '/api/plans?view=terminal&name=acct-anthropic-secondary' });
+    expect(byId.statusCode).toBe(200);
+    expect(byId.json().data.result.id).toBe('acct-anthropic-secondary');
+  });
+
   it('lists every account once, named by acct, with pace, recommendation and sessions', async () => {
     const res = await app.inject({ method: 'GET', url: '/api/plans' });
     expect(res.statusCode).toBe(200);

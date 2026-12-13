@@ -30,13 +30,16 @@ function fake(answers: Record<string, (o: RequestOptions) => ApiResponse> = {}) 
 const run = (c: McpConfig, f = fake()) => ({ ...f, runner: createToolRunner({ config: c, request: f.request, started: new Set(), clientId: 'test' }) });
 
 describe('plans tools (read-only)', () => {
-  const ROW = (label: string, provider: string) => ({
-    id: label, label, provider, signedIn: true, status: 'ok',
-    pace: { fiveHour: 12, weekly: 40, weekReset: Date.UTC(2026, 9, 19, 4, 0), pace: 3, projected: 90, runsOutAt: null, recommendation: 'steady' },
-    bankedResets: provider === 'openai' ? { availableCount: 2, earliestExpiresAt: null } : null,
-    sessions: [{ id: SELF, name: 'alpha' }],
-  });
-  const plans = { 'GET /api/v1/plans': () => ok({ generatedAt: 1, timeZone: 'America/New_York', accounts: [ROW('Work', 'anthropic'), ROW('primary', 'openai')] }) };
+  const plan = { id: 'primary', label: 'primary' };
+  const report = '"primary" (openai)\n  week 40%  5-hour 12%  resets Mon 19 Oct 00:00 EDT\n  banked resets: 2';
+  const plans = {
+    'GET /api/v1/plans': ({ query }: RequestOptions) => {
+      if (query?.view !== 'terminal') return refuse(400, 'expected terminal report');
+      if (query.name === undefined) return ok({ result: [{ id: 'work' }, plan], text: '"Work"\n' + report });
+      if (query.name === 'primary') return ok({ result: plan, text: report });
+      return refuse(404, 'No matching plan is visible to this session');
+    },
+  };
 
   it('plans_list and plans_show are offered with the chat tools and print week, 5-hour, reset in the server timezone and banked resets', async () => {
     const { runner, calls } = run(cfg(), fake(plans));
@@ -45,7 +48,7 @@ describe('plans tools (read-only)', () => {
     expect(list.isError).toBeFalsy();
     expect(list.text).toContain('week 40%');
     expect(list.text).toContain('5-hour 12%');
-    expect(list.text).toContain('resets Mon 19 Oct 00:00 GMT-4');
+    expect(list.text).toContain('resets Mon 19 Oct 00:00 EDT');
     expect(list.text).toContain('banked resets: 2');
     const one = await runner.run('plans_show', { name: 'primary' });
     expect(one.text).toContain('primary');

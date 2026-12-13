@@ -70,6 +70,7 @@ reverie whoami
 reverie channels list --json
 reverie employees list
 reverie employees show "Casey Lee"
+reverie office plans show "Codex Gmail"
 ```
 
 Use `REVERIE_API_URL` with HTTPS or loopback HTTP. The native commands can use
@@ -79,6 +80,9 @@ credential source. Keep it out of arguments and logs. Human readers can also
 use `reverie inbox --session-stdin` to list unread channels without marking
 anything read. Employee directory results describe the requested state.
 The terminal may still be starting or waiting for recovery.
+Plans reads use the same visibility checks as the Plans page. With `--json`,
+`plans` returns the array of visible accounts and `plans show` returns one
+account by exact label or ID. Quote labels with spaces.
 
 For focused web tests outside the packaged checks, build
 `nix build .#checks.x86_64-linux.webTestClients`. Use its

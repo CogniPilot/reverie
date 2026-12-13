@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use std::{
     env,
     ffi::OsString,
+    fmt::Write as _,
     io::{self, IsTerminal, Read, Write},
     process::ExitCode,
 };
@@ -15,7 +16,7 @@ use std::{
 #[command(
     name = "reverie",
     about = "Inspect your Office without opening a browser",
-    after_help = "Start here\n  reverie whoami                     Check the authenticated session\n  reverie channels list --json        Find channel names and IDs\n  reverie employees list              Check directory access\n  reverie employees show 'Casey Lee'  Look up one exact name\n  reverie inbox --session-stdin       Read human unread counts from the API\n\nAuthentication\n  Set REVERIE_API_URL to HTTPS or loopback HTTP. A laptop uses its installed\n  identity. Humans pipe the reverie_owner token with --session-stdin. Never put\n  credentials on the command line. Reads do not acknowledge messages.\n\nAutomation\n  --json prints a single versioned result. Exit 0 means success, 2 usage,\n  3 refused or ambiguous, 4 unavailable. See reverie employees --help."
+    after_help = "Start here\n  reverie whoami                     Check the authenticated session\n  reverie channels list --json        Find channel names and IDs\n  reverie employees list              Check directory access\n  reverie employees show 'Casey Lee'  Look up one exact name\n  reverie inbox --session-stdin       Read human unread counts from the API\n  reverie office plans                Inspect visible provider quotas\n\nAuthentication\n  Set REVERIE_API_URL to HTTPS or loopback HTTP. A laptop uses its installed\n  identity. Humans pipe the reverie_owner token with --session-stdin. Never put\n  credentials on the command line. Reads do not acknowledge messages.\n\nAutomation\n  Most commands emit a versioned JSON result. Plans keeps its existing account\n  list and account object formats. See reverie office plans --help."
 )]
 struct Args {
     /// Emit a single versioned JSON result.
@@ -45,6 +46,51 @@ enum Action {
     },
     /// List channels with unread messages or mentions for this human, without marking them read.
     Inbox,
+    /// Read usage and resets for the subscription plans your Office identity can see.
+    #[command(
+        after_help = "Examples\n  reverie office plans --json\n  reverie office plans show 'Codex Gmail'\n\nPass --session-stdin with a human session, or use your installed laptop\nidentity. Office grants determine which plans are visible. In JSON mode,\nlist returns an array and show returns the original account object.\nAn unsuccessful Plans read exits 1, with a JSON error when requested."
+    )]
+    Plans {
+        #[command(subcommand)]
+        command: Option<Plans>,
+    },
+}
+
+#[derive(Subcommand)]
+enum Plans {
+    /// Read one visible plan by its exact label or ID, ignoring case.
+    Show { name: String },
+}
+
+fn plans_path(action: &Option<Plans>) -> Result<String> {
+    let mut path = String::from("/api/v1/plans?view=terminal");
+    if let Some(Plans::Show { name }) = action {
+        if name.encode_utf16().count() > 200 {
+            return Err((
+                "invalid_plan_name",
+                "Plan labels and IDs are limited to 200 characters",
+            ));
+        }
+        path.push_str("&name=");
+        for byte in name.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+                path.push(char::from(byte));
+            } else {
+                let _ = write!(path, "%{byte:02X}");
+            }
+        }
+    }
+    Ok(path)
+}
+
+fn plans_report(action: &Option<Plans>, data: &Value) -> Result<(Value, String)> {
+    let result = &data["result"];
+    let valid = match action {
+        None => result.is_array(),
+        Some(Plans::Show { .. }) => result.is_object(),
+    };
+    let text = data["text"].as_str().filter(|_| valid).ok_or(INVALID)?;
+    Ok((result.clone(), text.to_owned()))
 }
 
 #[derive(Subcommand)]
@@ -150,7 +196,12 @@ fn run(args: &Args) -> Result<(Value, String)> {
     let url = env::var("REVERIE_API_URL").unwrap_or_default();
     let base = base_url(&url)?;
     let (session, headers) = credentials(args.session_stdin)?;
-    let path = match (&args.command, &session) {
+    let plans_path;
+    let path: &str = match (&args.command, &session) {
+        (Action::Plans { command }, _) => {
+            plans_path = self::plans_path(command)?;
+            &plans_path
+        }
         (Action::Employees(_), _) => "/api/company",
         (Action::Whoami, None) => "/api/office/me",
         (Action::Inbox, Some(_)) => {
@@ -168,6 +219,18 @@ fn run(args: &Args) -> Result<(Value, String)> {
         Err(FetchError::Http(401 | 403)) => {
             return Err(("refused", "Office refused this identity or action"));
         }
+        Err(FetchError::Http(404)) if matches!(args.command, Action::Plans { .. }) => {
+            return Err((
+                "plan_missing",
+                "No matching plan is visible to this session",
+            ));
+        }
+        Err(FetchError::Http(409)) if matches!(args.command, Action::Plans { .. }) => {
+            return Err((
+                "plan_ambiguous",
+                "More than one visible plan has that label. Use the ID from reverie office plans --json",
+            ));
+        }
         _ => {
             return Err((
                 "unavailable",
@@ -179,6 +242,9 @@ fn run(args: &Args) -> Result<(Value, String)> {
 }
 
 fn project(action: &Action, session: Option<&str>, data: &Value) -> Result<(Value, String)> {
+    if let Action::Plans { command } = action {
+        return plans_report(command, data);
+    }
     if let Action::Employees(command) = action {
         return employee::report(command, data);
     }
@@ -245,17 +311,20 @@ pub(crate) fn entry(raw: impl Iterator<Item = OsString>) -> ExitCode {
         }
         Err(error) => error.exit(),
     };
+    let plans = matches!(args.command, Action::Plans { .. });
     let (text, code) = match run(&args) {
         Ok((data, text)) => (
-            if args.json {
-                json!({"version":1,"success":true,"data":data}).to_string()
-            } else {
-                text
+            match (args.json, plans) {
+                (false, _) => text,
+                (true, true) => data.to_string(),
+                (true, false) => json!({"version":1,"success":true,"data":data}).to_string(),
             },
             0,
         ),
         Err((code, message)) => {
-            let status = if matches!(
+            let status = if plans {
+                1
+            } else if matches!(
                 code,
                 "refused"
                     | "authentication_required"
@@ -271,11 +340,12 @@ pub(crate) fn entry(raw: impl Iterator<Item = OsString>) -> ExitCode {
                 eprintln!("reverie: {message}");
                 return ExitCode::from(status);
             }
-            (
+            let error = if plans {
+                json!({"success":false,"error":message})
+            } else {
                 json!({"version":1,"success":false,"error":{"code":code,"message":message}})
-                    .to_string(),
-                status,
-            )
+            };
+            (error.to_string(), status)
         }
     };
     if writeln!(io::stdout().lock(), "{text}").is_err() {

@@ -23,6 +23,7 @@ import { z } from 'zod';
 import { ApiErrorCode, createErrorResponse } from '../../types.js';
 import type { PlanService } from '../../plan-accounts.js';
 import { LoginError, type AccountLoginService } from '../../account-login.js';
+import { nativeRequest } from '../../native-request.js';
 import { isAdmin, ownerFor, parseBody } from '../route-helpers.js';
 
 /** Who an agent caller is, for the read-only scoping of `GET /api/plans`. */
@@ -44,6 +45,41 @@ export interface PlansScope {
 const SuggestSchema = z.object({ provider: z.enum(['anthropic', 'openai']).optional() }).strict();
 const CodeSchema = z.object({ code: z.string().min(1).max(2048) }).strict();
 const MoveImpactSchema = z.object({ session: z.string().min(1).max(200), to: z.string().min(1).max(200) }).strict();
+const TerminalQuery = z.object({ view: z.literal('terminal'), name: z.string().max(200).optional() }).strict();
+const TerminalReport = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('list'), text: z.string() }),
+  z.object({ kind: z.literal('selected'), text: z.string(), index: z.number().int().nonnegative() }),
+  z.object({ kind: z.literal('missing'), text: z.string() }),
+  z.object({ kind: z.literal('ambiguous'), text: z.string() }),
+]);
+
+async function plansResponse(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  data: { accounts: Awaited<ReturnType<PlanService['plans']>>['accounts']; timeZone: string },
+) {
+  const query = req.query as { view?: unknown } | undefined;
+  if (query?.view === undefined) return { success: true, data };
+  const selection = TerminalQuery.safeParse(query);
+  if (!selection.success) {
+    return reply.code(400).send(createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid terminal Plans query'));
+  }
+  const { name } = selection.data;
+  try {
+    const stdout = await nativeRequest(process.env.REVERIE_CHAT_BACKEND ?? 'reverie-backend',
+      ['--plan-report'], JSON.stringify({ accounts: data.accounts, timeZone: data.timeZone, name }), 4 * 1024 * 1024);
+    const report = TerminalReport.parse(JSON.parse(stdout));
+    if ((name === undefined) !== (report.kind === 'list')) throw Error('unexpected terminal plan selection');
+    if (report.kind === 'list') return { success: true, data: { result: data.accounts, text: report.text } };
+    if (report.kind === 'missing') return reply.code(404).send(createErrorResponse(ApiErrorCode.NOT_FOUND, report.text));
+    if (report.kind === 'ambiguous') return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, report.text));
+    const result = data.accounts[report.index];
+    if (!result) throw Error('invalid plan selection');
+    return { success: true, data: { result, text: report.text } };
+  } catch {
+    return reply.code(503).send(createErrorResponse(ApiErrorCode.INTERNAL_ERROR, 'Terminal Plans report unavailable'));
+  }
+}
 
 export function registerPlansRoutes(
   app: FastifyInstance,
@@ -71,9 +107,10 @@ export function registerPlansRoutes(
   // A header that does not resolve to a live session the caller may speak as is refused.
   // Add, remove and sign-in stay admin-only below; no token is ever part of a plan row.
   app.get('/api/plans', async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     if (verifiedOwner(req)) {
       if (!isAdmin(req)) return forbid(reply);
-      return { success: true, data: { ...(await plans.plans()), timeZone: displayTimeZone(scope?.timeZone?.(ownerFor(req))) } };
+      return plansResponse(req, reply, { ...(await plans.plans()), timeZone: displayTimeZone(scope?.timeZone?.(ownerFor(req))) });
     }
     if (req.headers['x-reverie-service-token'] !== undefined) return forbid(reply);
     const self = scope?.callerSession(req);
@@ -83,9 +120,9 @@ export function registerPlansRoutes(
         .send(createErrorResponse(ApiErrorCode.FORBIDDEN, 'X-Reverie-Parent-Session does not name a live session you may speak as'));
     }
     const all = { ...(await plans.plans()), timeZone: displayTimeZone(scope?.timeZone?.(ownerFor(req))) };
-    if (scope?.canViewAll(self)) return { success: true, data: all };
+    if (scope?.canViewAll(self)) return plansResponse(req, reply, all);
     const { gpu: _gpu, ...rest } = all;
-    return { success: true, data: { ...rest, accounts: all.accounts.filter((a) => a.sessions.some((s) => s.id === self)) } };
+    return plansResponse(req, reply, { ...rest, accounts: all.accounts.filter((a) => a.sessions.some((s) => s.id === self)) });
   });
 
   // Plan-move impact for one session (owner, or an agent with plans.view_all): both plans' projected end-of-window use.

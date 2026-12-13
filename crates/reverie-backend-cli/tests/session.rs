@@ -353,6 +353,37 @@ fn follows_same_origin_redirects_and_preserves_usage_errors() {
     assert_refused(&output, "API URL and session identity are required");
 }
 
+#[test]
+fn office_plans_uses_the_scoped_read_and_preserves_account_json() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fixture = Fixture::create();
+    let identity = fixture.0.join("office-identity");
+    let token = format!("fixture.{}", "a".repeat(64));
+    fs::write(&identity, &token).unwrap();
+    fs::set_permissions(&identity, fs::Permissions::from_mode(0o600)).unwrap();
+    let name = "Codex & Co";
+    let account = json!({"id":"acct-test","label":name,"pace":{"weekly":20},"extension":"kept"});
+    let (output, request) = fixture.run(
+        "200 OK",
+        json!({"success":true,"data":{"result":account,"text":"Week 20%"}}),
+        |cmd| {
+            cmd.args(["--office", "plans", "show", name, "--json"])
+                .env("REVERIE_WORKER_IDENTITY_FILE", &identity);
+        },
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        account
+    );
+    assert!(
+        request.starts_with("GET /office/api/v1/plans?view=terminal&name=Codex%20%26%20Co HTTP/")
+    );
+    assert!(request.contains(&format!("X-Reverie-Worker-Identity: {token}\r\n")));
+    assert!(!request.contains("Authorization:"));
+}
+
 fn harness_fixture(path: &Path) {
     let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/support/harness.rs");
     let output = Command::new("rustc")

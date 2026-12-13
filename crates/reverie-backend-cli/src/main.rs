@@ -5,6 +5,7 @@ mod hands_launch;
 mod mention_page;
 mod office;
 mod persistent_ids;
+mod plan_report;
 
 use clap::{Parser, ValueEnum};
 use reverie_contracts::memory_instance::primary_agent;
@@ -157,6 +158,7 @@ fn main() -> ExitCode {
         Some("--hands-launch") => return hands_launch::entry(raw.collect()),
         Some("--persistent-ids") => return persistent_ids::entry(raw),
         Some("--office") => return office::client::entry(raw),
+        Some("--plan-report") if raw.next().is_none() => return plan_report::entry(),
         Some("--chat-cursors") => return chat_cursors::entry(raw.collect()),
         Some("--mention-page") if raw.next().is_none() => return mention_page::entry(),
         _ => {}

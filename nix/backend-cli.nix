@@ -5,6 +5,7 @@ let
     members = [
       "reverie-backend-cli" "reverie-contracts" "reverie-core" "reverie-diagnostics"
       "reverie-host" "reverie-http" "reverie-python-regex" "reverie-store" "reverie-worker-client"
+      "reverie-time-zone"
     ];
     vendors = [ "rustpython-sre-engine" "rustpython-wtf8" ];
   };

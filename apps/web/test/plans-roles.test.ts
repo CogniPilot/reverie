@@ -84,6 +84,30 @@ describe('GET /api/plans by role', () => {
     expect(r.json().data.gpu).toBeUndefined();
   });
 
+  it('scopes terminal reports and exact account lookups before calling the native renderer', async () => {
+    await build();
+    const terminal = (session: string, search = '') => app.inject({
+      method: 'GET',
+      url: '/api/plans?view=terminal' + search,
+      headers: { 'x-reverie-parent-session': session },
+    });
+    const list = await terminal(WORKER);
+    expect(list.statusCode).toBe(200);
+    expect(list.headers['cache-control']).toBe('no-store');
+    expect(list.json().data).toEqual({ result: [DATA.accounts[1]], text: expect.stringContaining('week 2%') });
+    expect(list.json().data.text).not.toMatch(/work|spare/);
+    const exact = await terminal(WORKER, '&name=%20COGNI%20');
+    expect(exact.statusCode).toBe(200);
+    expect(exact.json().data.result).toEqual(DATA.accounts[1]);
+    expect((await terminal(WORKER, '&name=work')).statusCode).toBe(404);
+    expect((await terminal(COORD, '&name=work')).json().data.result).toEqual(DATA.accounts[0]);
+    expect((await terminal(IDLE)).json().data).toEqual({
+      result: [], text: '(no account visible to this session)',
+    });
+    expect((await terminal('invalid', '&name=work')).statusCode).toBe(403);
+    expect((await terminal(WORKER, '&name=' + 'z'.repeat(201))).statusCode).toBe(400);
+  });
+
   it('an agent on no account sees nothing; a header that names no live session is refused', async () => {
     await build();
     expect(ids(await get(IDLE))).toEqual([]);
