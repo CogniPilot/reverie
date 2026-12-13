@@ -20,6 +20,7 @@
  * The converter call sites only ever acquire once per request (the office path
  * acquires for `soffice` and `pdftoppm` sequentially, not nested).
  */
+import { createConcurrencyLimiter } from './utils/concurrency-limiter.js';
 
 /**
  * Max converter processes allowed to run concurrently across the whole process.
@@ -30,38 +31,14 @@ const MAX_CONCURRENT_DOCUMENT_CONVERSIONS = (() => {
   return Number.isFinite(raw) && raw >= 1 ? Math.floor(raw) : 3;
 })();
 
-let active = 0;
-const waiters: Array<() => void> = [];
+const conversions = createConcurrencyLimiter(MAX_CONCURRENT_DOCUMENT_CONVERSIONS);
 
 /** Test/diagnostic hook: converters currently holding a slot. */
 export function getActiveConversionCount(): number {
-  return active;
-}
-
-function acquire(): Promise<void> {
-  if (active < MAX_CONCURRENT_DOCUMENT_CONVERSIONS) {
-    active++;
-    return Promise.resolve();
-  }
-  return new Promise<void>((resolve) => waiters.push(resolve));
-}
-
-function release(): void {
-  const next = waiters.shift();
-  if (next) {
-    // Hand the slot straight to the next waiter — `active` stays at the cap.
-    next();
-  } else {
-    active--;
-  }
+  return conversions.activeCount();
 }
 
 /** Run `task` once a converter slot is free, releasing the slot afterward. */
-export async function runWithConversionLimit<T>(task: () => Promise<T>): Promise<T> {
-  await acquire();
-  try {
-    return await task();
-  } finally {
-    release();
-  }
+export function runWithConversionLimit<T>(task: () => Promise<T>): Promise<T> {
+  return conversions.run(task);
 }

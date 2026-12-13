@@ -7,6 +7,7 @@ mod office;
 mod office_access;
 mod owner_account;
 mod owner_totp;
+mod password;
 mod persistent_ids;
 mod plan_report;
 
@@ -165,6 +166,7 @@ fn main() -> ExitCode {
         Some("--chat-cursors") => return chat_cursors::entry(raw.collect()),
         Some("--owner-account") => return owner_account::entry(raw.collect()),
         Some("--owner-totp") => return owner_totp::entry(&raw.collect::<Vec<_>>()),
+        Some("--password-scrypt") if raw.next().is_none() => return password::entry(),
         Some("--office-route-policy") if raw.next().is_none() => return office_access::export(),
         Some("--mention-page") if raw.next().is_none() => return mention_page::entry(),
         Some("--mention-history") if raw.next().is_none() => return mention_page::history::entry(),

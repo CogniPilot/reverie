@@ -26,9 +26,12 @@ reverie-host.workspace = true
 reverie-office-cli.workspace = true
 reverie-store.workspace = true
 reverie-time-zone.workspace = true
+scrypt = { version = "=0.12.0", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 shlex = "2.0.1"
+subtle = "=2.6.1"
+zeroize = "=1.9.1"
 
 [lints]
 workspace = true

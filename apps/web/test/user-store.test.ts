@@ -7,6 +7,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { scryptSync } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { existsSync, statSync } from 'node:fs';
 import os from 'node:os';
@@ -146,6 +147,16 @@ describe('password hashing', () => {
     const b = await hashPassword('same');
     expect(a.salt).not.toBe(b.salt);
     expect(a.hash).not.toBe(b.hash);
+  });
+  it('interoperates with the installed Node scrypt format for both derivation and verification', async () => {
+    const password = 'synthetic-🛠\u0000\ud800';
+    const salt = Buffer.from('synthetic-existing-salt');
+    const legacy = { N: 1024, r: 2, p: 3 };
+    const hash = scryptSync(password, salt, 29, legacy).toString('hex').toUpperCase();
+    expect(await verifyPasswordHash(password, { algo: 'scrypt', ...legacy, salt: salt.toString('hex'), hash }))
+      .toBe(true);
+    const next = await hashPassword(password, legacy);
+    expect(next.hash).toBe(scryptSync(password, Buffer.from(next.salt, 'hex'), 64, legacy).toString('hex'));
   });
   it('never throws on a malformed record', async () => {
     expect(await verifyPasswordHash('x', { algo: 'scrypt', N: 1, r: 1, p: 1, salt: 'zz', hash: '' })).toBe(false);

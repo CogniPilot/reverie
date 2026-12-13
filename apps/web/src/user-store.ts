@@ -6,12 +6,8 @@
  * 0600 and keeps only a SHORT in-process cache so the CLI (`reverie users …`) can
  * edit the file while the server runs and have changes picked up within the TTL.
  *
- * Pure, IO-free helpers (`isValidUsername`, `hashPassword`, `verifyPasswordHash`,
- * `needsRehash`, `resolveClaudeModeForUser`, the last-admin invariants) are split
- * out so they are unit-testable without a server. Hashing is `scrypt` from
- * `node:crypto` (no new deps), compared via `timingSafeEqual`; parameters are
- * stored per record so cost can be raised later and old records rehashed on their
- * next successful login.
+ * The private Rust credential command owns scrypt derivation and verification.
+ * Records keep their own parameters so an older hash can be upgraded after login.
  *
  * See `docs/multi-user-plan.md` sections 4.1, 5, 6.3.
  */
@@ -19,25 +15,16 @@
 import { existsSync, mkdirSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import { isAbsolute, join, relative } from 'node:path';
-import { createHash, randomBytes, scrypt as scryptCb, timingSafeEqual } from 'node:crypto';
-import { promisify } from 'node:util';
+import { createHash, randomBytes } from 'node:crypto';
 import { dataPath, getDataDir } from './config/instance.js';
 import { getUserSpacesDir, isMultiUserMode, maxUsers } from './config/multiuser.js';
 import type { AuthUser, ClaudeMode, PasswordHash, PublicUser, UserRecord, UserRole, UsersFile } from './types.js';
+import { derivePasswordHash, verifyPasswordHash } from './owner-auth/native-password.js';
 
-const scrypt = promisify(scryptCb) as (
-  password: string | Buffer,
-  salt: string | Buffer,
-  keylen: number,
-  options: { N: number; r: number; p: number; maxmem: number }
-) => Promise<Buffer>;
+export { verifyPasswordHash };
 
 const USERS_FILE = 'users.json';
 const CACHE_TTL_MS = 1000;
-const KEYLEN = 64;
-const SALT_BYTES = 32;
-/** Generous ceiling so raising N/r later does not trip scrypt's memory guard. */
-const SCRYPT_MAXMEM = 256 * 1024 * 1024;
 
 /** Current hashing parameters. Stored per record; raise these to increase cost. */
 export const DEFAULT_SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 } as const;
@@ -77,47 +64,11 @@ export function isValidUsername(name: string): boolean {
 }
 
 /** Hash a password with the given (or current) scrypt params + a fresh random salt. */
-export async function hashPassword(
+export function hashPassword(
   password: string,
   params: { N: number; r: number; p: number } = DEFAULT_SCRYPT_PARAMS
 ): Promise<PasswordHash> {
-  const salt = randomBytes(SALT_BYTES);
-  const derived = await scrypt(password, salt, KEYLEN, { ...params, maxmem: SCRYPT_MAXMEM });
-  return {
-    algo: 'scrypt',
-    N: params.N,
-    r: params.r,
-    p: params.p,
-    salt: salt.toString('hex'),
-    hash: derived.toString('hex'),
-  };
-}
-
-/** Constant-time verify of a password against a stored hash record. Never throws. */
-export async function verifyPasswordHash(password: string, record: PasswordHash): Promise<boolean> {
-  if (!record || record.algo !== 'scrypt') return false;
-  let salt: Buffer;
-  let expected: Buffer;
-  try {
-    salt = Buffer.from(record.salt, 'hex');
-    expected = Buffer.from(record.hash, 'hex');
-  } catch {
-    return false;
-  }
-  if (expected.length === 0) return false;
-  let derived: Buffer;
-  try {
-    derived = await scrypt(password, salt, expected.length, {
-      N: record.N,
-      r: record.r,
-      p: record.p,
-      maxmem: SCRYPT_MAXMEM,
-    });
-  } catch {
-    return false;
-  }
-  if (derived.length !== expected.length) return false;
-  return timingSafeEqual(derived, expected);
+  return derivePasswordHash(password, params);
 }
 
 /** True when a stored hash uses weaker params than current and should be rehashed. */
