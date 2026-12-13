@@ -362,6 +362,36 @@ describe('owner sign-in', () => {
     expect(status.json().data.recoveryCodesLeft).toBe(9);
   });
 
+  it('replaces, rotates and removes the authenticator through the owner API', async () => {
+    const session = await signedIn();
+    const { secret } = await enrol(session);
+    const post = (url: string, payload: Record<string, unknown>) =>
+      app.inject({ method: 'POST', url, payload, cookies: as(session) });
+
+    expect((await post('/api/owner/2fa/start', {})).statusCode).toBe(400);
+    const started = await post('/api/owner/2fa/start', { code: code(secret) });
+    expect(started.statusCode).toBe(200);
+    const nextSecret = started.json().data.secret;
+    const confirmed = await post('/api/owner/2fa/confirm', { code: code(nextSecret) });
+    expect(confirmed.statusCode).toBe(200);
+    const previousCodes: string[] = confirmed.json().data.recoveryCodes;
+
+    clock += 30_000;
+    const used = code(nextSecret);
+    const rotated = await post('/api/owner/recovery-codes', { code: used });
+    expect(rotated.statusCode).toBe(200);
+    expect(rotated.json().data.recoveryCodes).toHaveLength(10);
+    expect(rotated.json().data.recoveryCodes).not.toEqual(previousCodes);
+
+    const password = NEW_PASSWORD;
+    expect((await post('/api/owner/2fa/disable', { password, code: used })).statusCode).toBe(401);
+    clock += 30_000;
+    const removed = await post('/api/owner/2fa/disable', { password, code: code(nextSecret) });
+    expect(removed.statusCode).toBe(200);
+    expect(removed.json().data.twoFactor).toBe(false);
+    expect(store.read()?.recovery).toEqual([]);
+  });
+
   it('a remembered device skips only the second step, is revocable, and ends with log-out-everywhere', async () => {
     const session = await signedIn();
     const { secret } = await enrol(session);
