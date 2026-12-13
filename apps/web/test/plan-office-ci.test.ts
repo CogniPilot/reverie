@@ -63,12 +63,20 @@ it.each(['source', 'worker', 'helper', 'control'])(
             throw Object.assign(Error('Original load outcome unconfirmed'), { code: 'ETIMEDOUT' });
           return 'Loaded original image';
         }
+        if (label === 'worker-tools-' + role) return 'tmux 3.5a\n';
         return JSON.stringify([
-          { Id: sha, Os: 'linux', Architecture: 'amd64', RepoTags: [namespace + '-' + role + ':latest'] },
+          {
+            Id: sha,
+            Os: 'linux',
+            Architecture: 'amd64',
+            RepoTags: [namespace + '-' + role + ':latest'],
+            Config: { Labels: { 'org.reverie.worker-tools.manifest': 'e'.repeat(64) } },
+          },
         ]);
       }
     );
     expect(id).toBe(sha);
+    const laptop = ['source', 'worker'].includes(role);
     expect(calls).toEqual([
       {
         label: 'load-' + role,
@@ -76,9 +84,72 @@ it.each(['source', 'worker', 'helper', 'control'])(
         timeout: 600000,
       },
       { label: 'inspect-' + role, argv: ['image', 'inspect', namespace + '-' + role + ':latest'], timeout: undefined },
+      // Only an image laptops are made from is asked for its tmux, in a container that is removed again.
+      ...(laptop
+        ? [
+            {
+              label: 'worker-tools-' + role,
+              argv: [
+                'run',
+                '--rm',
+                '--network',
+                'none',
+                '--read-only',
+                '--cap-drop',
+                'ALL',
+                '--security-opt',
+                'no-new-privileges',
+                '--env',
+                'LANG=C.UTF-8',
+                '--env',
+                'LC_ALL=C.UTF-8',
+                '--env',
+                'LOCALE_ARCHIVE=/opt/reverie-worker-tools/share/locale/locale-archive',
+                '--entrypoint',
+                '/opt/reverie-worker-tools/bin/tmux',
+                sha,
+                '-V',
+              ],
+              timeout: undefined,
+            },
+          ]
+        : []),
     ]);
   }
 );
+it.each(['source', 'worker'])('refuses a loaded %s laptop image that carries no worker tools', (role) => {
+  const image = { Id: sha, Os: 'linux', Architecture: 'amd64', RepoTags: [namespace + '-' + role + ':latest'] };
+  const load = (Config: unknown, tmux: string) => {
+    const calls: string[] = [];
+    return {
+      calls,
+      run: () =>
+        loadPlanOfficeCiImage(role, '/nix/store/' + 'a'.repeat(32) + '-image.tar.gz', namespace, (label) => {
+          calls.push(label);
+          return label === 'load-' + role ? 'Loaded image' : label === 'inspect-' + role ? JSON.stringify([{ ...image, Config }]) : tmux;
+        }),
+    };
+  };
+  // The image of 2026-12-10: a laptop image with its client label and no worker-tools label. Nothing is run in it.
+  for (const Config of [
+    undefined,
+    { Labels: null },
+    { Labels: { 'org.reverie.worker-client.manifest': 'f'.repeat(64) } },
+    { Labels: { 'org.reverie.worker-tools.manifest': 'yes' } },
+  ]) {
+    const attempt = load(Config, 'tmux 3.5a\n');
+    expect(attempt.run).toThrow('built without the worker tools');
+    expect(attempt.calls).toEqual(['load-' + role, 'inspect-' + role]);
+  }
+  // The label alone is not enough: the capsule's tmux has to answer in that image.
+  const labelled = { Labels: { 'org.reverie.worker-tools.manifest': 'e'.repeat(64) } };
+  for (const answer of ['', 'exec: no such file or directory\n']) {
+    const attempt = load(labelled, answer);
+    expect(attempt.run).toThrow('did not answer');
+    expect(attempt.calls).toEqual(['load-' + role, 'inspect-' + role, 'worker-tools-' + role]);
+  }
+  expect(load(labelled, 'tmux 3.5a\n').run()).toBe(sha);
+});
 it('retains an unknown image import without retry or post-load identity inspection', () => {
   const calls: string[] = [],
     failure = Object.assign(Error('Original load outcome unconfirmed'), { code: 'ETIMEDOUT' });
@@ -813,6 +884,27 @@ it('publishes useful closed child/operation diagnostics without hostile tokens, 
     errorName: 'Error',
   });
 });
+it("publishes a held move's coded refusal, and 'uncoded' for a held move whose reason was only text", () => {
+  const token = 'DOCKER_TOKEN_SHAPED_SECRET_ABC';
+  const id = '55555555-5555-4555-8555-555555555555';
+  const report = planOfficeCiFailureDiagnostic({ status: 1, signal: null }, [
+    { kind: 'canonical-move', id, employeeId, phase: 'recovery-required', errorCode: 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED', error: token },
+    { kind: 'canonical-request', id, employeeId, phase: 'recovery-required', movePhase: 'starting', error: 'free text ' + token },
+    { kind: 'canonical-move', id, employeeId, phase: 'failed', errorCode: 'token=' + token },
+    { kind: 'canonical-move', id, employeeId, phase: 'executing' },
+    // Only a canonical move or request is labelled: a status observation at a failed phase keeps no code.
+    { kind: 'request-status', id, employeeId, phase: 'failed', error: 'free text ' + token },
+  ]);
+  expect(report.operations).toEqual([
+    { kind: 'canonical-move', id, employeeId, phase: 'recovery-required', errorCode: 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED' },
+    { kind: 'canonical-request', id, employeeId, phase: 'recovery-required', movePhase: 'starting', errorCode: 'uncoded' },
+    { kind: 'canonical-move', id, employeeId, phase: 'failed', errorCode: 'uncoded' },
+    { kind: 'canonical-move', id, employeeId, phase: 'executing' },
+    { kind: 'request-status', id, employeeId, phase: 'failed' },
+  ]);
+  expect(JSON.stringify(report)).not.toContain('free text');
+  expect(JSON.stringify(report)).not.toContain('token=');
+});
 it('projects only bounded owned observations/canonical phases and preserves an absent original status before failure', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-diagnostic-'));
   const token = 'PRIVATE_FAKE_PASSWORD_AND_HMAC_DO_NOT_PUBLISH';
@@ -854,7 +946,12 @@ it('projects only bounded owned observations/canonical phases and preserves an a
     write('request-' + requestId + '-intent.json', { credential: token, phase: 'completed' });
     write('owner-session.json', { cookie: token, id: requestId, employeeId, phase: 'completed' });
     fs.symlinkSync(path.join(root, 'owner-session.json'), path.join(root, 'status-' + requestId + '-9.json'));
-    write('data/plan-moves.json', [{ id: requestId, employeeId: sessionId, phase: 'completed', error: token }]);
+    write('data/plan-moves.json', [
+      { id: requestId, employeeId: sessionId, phase: 'completed', error: token },
+      { id: operationId, employeeId, phase: 'recovery-required', error: token, errorCode: 'DOCKER_PLAN_SOURCE_UNCONFIRMED' },
+      // Text that happens to look like a code is still text: with no code beside it, the move is uncoded.
+      { id: sessionId, employeeId, phase: 'failed', error: 'DOCKER_RESOURCE_HELPER_FAILED' },
+    ]);
     const projected = planOfficeCiFailureDiagnostic(
       { status: 1, signal: null },
       readPlanOfficeCiFailureState(root, employeeId)
@@ -882,6 +979,22 @@ it('projects only bounded owned observations/canonical phases and preserves an a
       phase: 'executing',
       movePhase: 'checking',
     });
+    // The held move's record keeps its code beside its text: the code is published, the text never.
+    expect(projected.operations).toContainEqual({
+      kind: 'canonical-move',
+      id: operationId,
+      employeeId,
+      phase: 'recovery-required',
+      errorCode: 'DOCKER_PLAN_SOURCE_UNCONFIRMED',
+    });
+    expect(projected.operations).toContainEqual({
+      kind: 'canonical-move',
+      id: sessionId,
+      employeeId,
+      phase: 'failed',
+      errorCode: 'uncoded',
+    });
+    expect(JSON.stringify(projected)).not.toContain('DOCKER_RESOURCE_HELPER_FAILED');
     expect(JSON.stringify(projected)).not.toContain(token);
     expect(projected.operations.some((record) => record.phase === 'completed')).toBe(false);
     expect(readPlanOfficeCiFailureState(root, 'foreign-secret')).toEqual([]);
@@ -979,7 +1092,13 @@ it('rejects present foreign scope in original/status receipts rather than relabe
 it('selects only fresh namespaced actual Engine IDs and fixed immutable current-source inputs', () => {
   for (const invalid of ['production', '', '../office', 'A'.repeat(32), 'a'.repeat(31)])
     expect(() => planOfficeCiNamespace(invalid)).toThrow();
-  const image = { Id: sha, Os: 'linux', Architecture: 'amd64', RepoTags: [namespace + '-source:latest'] };
+  const image = {
+    Id: sha,
+    Os: 'linux',
+    Architecture: 'amd64',
+    RepoTags: [namespace + '-source:latest'],
+    Config: { Labels: { 'org.reverie.worker-tools.manifest': 'e'.repeat(64) } },
+  };
   expect(planOfficeCiImage(image, namespace, 'source')).toBe(sha);
   for (const change of [
     { Id: 'source:latest' },

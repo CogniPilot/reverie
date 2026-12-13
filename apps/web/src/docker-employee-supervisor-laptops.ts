@@ -146,6 +146,8 @@ export interface DockerSupervisorLaptopDeps {
     observeDestination(row: DockerEmployeeContinuationRecord): Promise<DockerContainerObservation | null>;
     /** See `DockerEmployeeEngine.observeOtherWork`. Absent where the office cannot read inside a laptop. */
     observeOtherWork?(row: DockerEmployeeContinuationRecord): Promise<DockerLaptopOtherWork | undefined>;
+    /** See `DockerEmployeeEngine.laptopWithoutTools`. */
+    laptopWithoutTools?(row: DockerEmployeeContinuationRecord): Promise<boolean>;
   };
   readonly service: Pick<DockerEmployeeContinuation, 'observe' | 'selection' | 'begin' | 'repair' | 'flightActive'>;
   /** The shared pool's status, in-place repair, observation record and cold recovery, as the owner's routes call them. */
@@ -518,6 +520,14 @@ export class DockerSupervisorLaptops {
       if (!seen || seen.state !== 'running') return 'unknown';
       return seen.provider.kind;
     } catch {
+      // A laptop whose own read answers that its image has no tmux hosts no agent, because none can be started in
+      // it. It is as empty as one in which the read finds none: a rebuild discards it without waiting for an agent
+      // that cannot exist. Every other failed read stays unknown.
+      try {
+        if (await this.deps.engine.laptopWithoutTools?.(row)) return 'absent';
+      } catch {
+        // Unknown, as before.
+      }
       return 'unknown';
     }
   }

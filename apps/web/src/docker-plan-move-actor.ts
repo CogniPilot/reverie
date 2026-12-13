@@ -1,4 +1,5 @@
 import { captureDockerPlanSourceRetirement } from './docker-plan-source-retirement.js';
+import { releaseAbandonedPlanCandidate, type DockerPlanCandidateRelease } from './docker-plan-candidate-release.js';
 import { captureDockerPlanDisjointGeneration } from './docker-plan-disjoint-generation.js';
 import { dockerPlanAccountStatusArguments, DockerPlanAccountStatus } from './docker-plan-account-status.js';
 /** The one PlanMoves native actor. Request DATA cannot construct its captured
@@ -102,6 +103,9 @@ export interface DockerPlanMoveComposition {
   ) => Promise<DockerEmployeeProviderView | undefined>;
   readonly provider: DockerEmployeeSessionProvider;
   readonly configuration: Readonly<z.infer<typeof DockerRuntimeConfiguration>>;
+  /** The image the office makes laptops from at this moment, where it selects one
+   * (docker-laptop-image-selection.ts). Absent: the configured image. */
+  readonly laptopImage?: () => { readonly imageId: string; readonly clientManifestDigest: string };
   readonly boxId: string;
   /** Group CPU ceilings the owner approved, as the office's own pool checks accept them. */
   readonly approvedPoolCpuMax?: () => readonly string[];
@@ -125,6 +129,17 @@ interface SourceSelection {
 function unavailable(message = 'The protected Docker plan transaction is not available'): never {
   throw new PlanMoveError(message, 503);
 }
+/**
+ * A plan generation is installed in the new laptop by the worker client the office was built with; that pairing is
+ * earned before a source is stopped (docker-plan-protocol.ts). While the office makes laptops from an earlier laptop
+ * image, because its own cannot host an agent, the new laptop would carry that earlier image's client. Such a move is
+ * refused here, in its preflight, instead of failing after the employee's laptop has been stopped.
+ */
+export const PLAN_MOVE_EARLIER_LAPTOP_IMAGE =
+  'A plan move cannot be made right now: the office makes laptops from an earlier laptop image, because the image ' +
+  'it is configured with cannot host an agent, and that earlier image carries another worker client than this ' +
+  'office was built with. Nothing was stopped or changed, and the employee keeps their laptop. Plan moves work ' +
+  'again with an office release whose laptop image carries the worker tools.';
 function same(a: unknown, b: unknown): boolean {
   return isDeepStrictEqual(a, b);
 }
@@ -540,11 +555,19 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
         journal.current()
       );
       journal.current();
+      // The image the candidate laptop would be made from, as the office decided it while the engine was asked
+      // above. Still in the preflight: the source runs, and nothing has been stopped or created.
+      const laptop = this.#d.laptopImage?.() ?? {
+        imageId: this.#d.configuration.workerImageId,
+        clientManifestDigest: this.#d.configuration.clientManifestDigest,
+      };
+      if (laptop.clientManifestDigest !== this.#d.configuration.clientManifestDigest)
+        throw new PlanMoveError(PLAN_MOVE_EARLIER_LAPTOP_IMAGE, 409);
       if (installedOriginal || unissuedOriginal) {
         if (
           selected.sourceImageId !== state.seed.target.workerImage.sourceImageId ||
-          selected.imageId !== this.#d.configuration.workerImageId ||
-          selected.clientManifestDigest !== this.#d.configuration.clientManifestDigest
+          selected.imageId !== laptop.imageId ||
+          selected.clientManifestDigest !== laptop.clientManifestDigest
         )
           throw new PlanMoveError('The current default worker/client pair changed', 409);
         if (installedOriginal)
@@ -1702,6 +1725,34 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
       }
     }
     return new NativeContinuation(this, journal.read(), () => journal.current(), false);
+  }
+  /**
+   * Before a held move is abandoned: the candidate laptop it created is stopped when nothing runs in it
+   * (docker-plan-candidate-release.ts), so that closing the move never leaves a container in the shared pool that
+   * no record names. It needs no requester and launches, installs and reads nothing of a plan: one labelled
+   * container of this move's own journal is read and, when it is empty, stopped. Never the employee's recorded
+   * laptop, never one in which an agent runs, never by force.
+   */
+  async releaseAbandonedCandidate(
+    record: Readonly<PlanMoveRecord>,
+    current: () => void
+  ): Promise<DockerPlanCandidateRelease> {
+    const admitted = () => {
+      current();
+      this.#d.current();
+    };
+    admitted();
+    return releaseAbandonedPlanCandidate(
+      {
+        command: this.#command,
+        engine: this.#d.engine,
+        deployment: this.#d.configuration.deployment,
+        boxId: this.#d.boxId,
+        recorded: (employeeId) => this.#d.store.record(employeeId)?.destination?.containerId,
+      },
+      record,
+      admitted
+    );
   }
   /** Core calls only after its checked completed ACK. Failure affects local
    * cleanup status only; no business cursor/provider input is replayed. */

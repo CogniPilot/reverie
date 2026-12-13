@@ -108,6 +108,13 @@ export function dockerProviderTmuxMayRun(
   return false;
 }
 export const DOCKER_PROVIDER_VIEW_TMUX = '/opt/reverie-worker-tools/bin/tmux';
+/**
+ * What a presence read answers in a laptop whose image was built without the worker tools: it has no tmux, so no
+ * agent can be started in it or read from it, and nothing done to that laptop changes that. The directories above the
+ * missing entry belong to root and nobody else can write to them, so the laptop's own user cannot have removed it. It
+ * is a finding about the laptop image, never "no agent runs here": every caller refuses on it.
+ */
+export const DOCKER_PROVIDER_VIEW_NO_TOOLS = 'NO-TOOLS\n';
 export const DOCKER_PROVIDER_VIEW_PROGRAM = String.raw`
 const fs = require('node:fs');
 const { spawnSync } = require('node:child_process');
@@ -122,11 +129,24 @@ if (!uuid.test(sid || '') || !uuid.test(operation || '') ||
     !['presence', 'observe', 'attach', 'work'].includes(mode) ||
     !['none', 'generation'].includes(hookKind) ||
     argv.length !== (mode === 'attach' ? 8 : 4)) refuse();
-for (const path of ['/', '/opt', '/opt/reverie-worker-tools', '/opt/reverie-worker-tools/bin']) {
+// The image's own tools, under directories only root can write to. One that is not there at all was never built into
+// this laptop's image, and a presence read says so in a word of its own (DOCKER_PROVIDER_VIEW_NO_TOOLS).
+function shipped(path) {
+  try {
+    return fs.lstatSync(path);
+  } catch (error) {
+    if (mode !== 'presence' || !error || error.code !== 'ENOENT') throw error;
+    process.stdout.write(${JSON.stringify(DOCKER_PROVIDER_VIEW_NO_TOOLS)});
+    return process.exit(0);
+  }
+}
+for (const path of ['/', '/opt', '/opt/reverie-worker-tools']) {
   const stat = fs.lstatSync(path);
   if (!stat.isDirectory() || stat.uid !== 0 || (stat.mode & 0o022) !== 0) refuse();
 }
-const tool = fs.lstatSync(tmuxProgram);
+const toolDirectory = shipped('/opt/reverie-worker-tools/bin');
+if (!toolDirectory.isDirectory() || toolDirectory.uid !== 0 || (toolDirectory.mode & 0o022) !== 0) refuse();
+const tool = shipped(tmuxProgram);
 if (!tool.isFile() || tool.uid !== 0 || (tool.mode & 0o222) !== 0 || (tool.mode & 0o111) === 0) refuse();
 if (fs.statfsSync('/proc').type !== 0x9fa0) refuse();
 const privileges = fs.readFileSync('/proc/self/status', 'utf8');

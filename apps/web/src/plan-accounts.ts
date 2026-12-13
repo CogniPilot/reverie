@@ -75,6 +75,10 @@ export interface PlanRow {
   isDefault: boolean;
   authState?: SubscriptionUsage['authState'];
   usageError?: string;
+  /** Why the usage history could not be saved, when the last write failed; samples then live only until the server restarts. */
+  historyError?: string | null;
+  /** When this server process started and when it last saved the usage history (epoch ms; null if it has not saved yet). */
+  historyStatus?: { serverStartedAt: number; savedAt: number | null };
   signedIn: boolean;
   status: SubscriptionUsage['status'];
   updatedAt: number;
@@ -285,9 +289,16 @@ export interface PlanServiceDeps {
   gpu?: () => Promise<GpuStatus>;
 }
 
+/** When this server process started: a restart shows as a later time, and samples older than it survive only if saved. */
+const SERVER_STARTED_AT = Date.now() - Math.round(process.uptime() * 1000);
+
 export class PlanService {
   private history: Record<string, UsageSample[]> | null = null;
   private saving: Promise<void> = Promise.resolve();
+  /** The last history write failure, cleared by the next write that succeeds. */
+  private historySaveError: string | null = null;
+  /** When a history write last succeeded in this process. */
+  private lastHistorySaveAt: number | null = null;
   /** Each plan's last `burnCheck` from this service's own history, by account id (see `cachedBurnCheck`). */
   private readonly burnChecks = new Map<string, { at: number; weekReset: number | null; check: BurnCheck | null }>();
 
@@ -342,8 +353,26 @@ export class PlanService {
         const tmp = `${this.deps.historyFile}.${process.pid}.tmp`;
         await fs.writeFile(tmp, snapshot, { mode: 0o600 });
         await fs.rename(tmp, this.deps.historyFile);
+        this.historySaveError = null;
+        this.lastHistorySaveAt = Date.now();
       })
-      .catch(() => {});
+      .catch((error: unknown) => {
+        const code = (error as NodeJS.ErrnoException)?.code ?? (error instanceof Error ? error.message : String(error));
+        const message = `Usage history could not be saved (${code}); new samples live only until the server restarts.`;
+        // Log a failure once, not on every five-minute refresh.
+        if (message !== this.historySaveError) console.warn(`[plans] ${message} File: ${this.deps.historyFile}`);
+        this.historySaveError = message;
+      });
+  }
+
+  /** When a history write last succeeded in this process, or null. */
+  historySavedAt(): number | null {
+    return this.lastHistorySaveAt;
+  }
+
+  /** Why the last history write failed, or null when it succeeded (or none has run). */
+  historyError(): string | null {
+    return this.historySaveError;
   }
 
   /** Resolves once every history write started so far has finished (for shutdown and for tests that remove the file's directory). */
@@ -471,6 +500,8 @@ export class PlanService {
         status: reading.status,
         authState: reading.authState,
         usageError: reading.usageError,
+        historyError: this.historySaveError,
+        historyStatus: { serverStartedAt: SERVER_STARTED_AT, savedAt: this.lastHistorySaveAt },
         updatedAt: reading.updatedAt,
         usageSource,
         usageAsOf,

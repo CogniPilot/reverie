@@ -82,6 +82,17 @@ export interface PlanMoveDockerActor {
     owner: string | undefined,
     rows: readonly Readonly<PlanMoveRecord>[]
   ): Promise<unknown>;
+  /**
+   * Before a held move is abandoned: stops the candidate laptop the move created, when a read made now shows that
+   * nothing runs in it (docker-plan-candidate-release.ts). A held move accounts for its candidate in the shared
+   * pool and a closed one does not, so a candidate left running would be a container in the pool that no record
+   * names. `occupied`: an agent runs in it or it cannot be read, and it was left as it is. Throws when the Engine
+   * fails. `current` is the caller's guard, asked again immediately before the stop.
+   */
+  releaseAbandonedCandidate?(
+    record: Readonly<PlanMoveRecord>,
+    current: () => void
+  ): Promise<'none' | 'absent' | 'already-stopped' | 'stopped' | 'occupied'>;
   /** Genuine captured requester/runtime grant, including only this journal's exact planned self transition. */
   current(record: Readonly<PlanMoveRecord>, state: Readonly<DockerPlanMoveJournalState>): void;
   /** Cooperative native provider idle/composer gate; a disposable viewer is not proof. */

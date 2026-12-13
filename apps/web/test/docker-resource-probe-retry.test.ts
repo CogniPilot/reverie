@@ -22,7 +22,11 @@ vi.mock('node:child_process', async (original) => {
   };
 });
 import { PackagedDockerEngineCommand, dockerResourceProbeReadRace } from '../src/docker-engine-command.js';
-import { DockerEmployeeContinuationError } from '../src/docker-employee-continuation.js';
+import {
+  DockerEmployeeContinuationError,
+  dockerCommandSaidLine,
+  dockerContinuationFailureCauses,
+} from '../src/docker-employee-continuation.js';
 import { fixture, policy, helper, deployment } from './helpers/docker-resource-physical.js';
 import { DockerContainedResources, DOCKER_PROBE_RACE_PAUSES_MS } from '../src/docker-contained-resource-controller.js';
 const marker = 'BOXED_RESOURCE_IO: No such process (os error 3); effectIssued=false\n';
@@ -56,6 +60,58 @@ async function actualRace(args: readonly string[] = argv, timeoutMs = 30000, std
 afterEach(() => {
   physical.timeouts.length = 0;
   vi.restoreAllMocks();
+});
+describe('what a failed Engine command said', () => {
+  // The read of a laptop: its argv carries the whole fixed program, which the failure's own message repeats.
+  const read = ['exec', anchor, '/opt/reverie-worker-client/bin/node', '-e', 'PRIVATE-PROGRAM;'.repeat(400), 'presence'];
+  // What node printed inside a laptop whose image had no worker tools, as the office received it.
+  const laptop = [
+    'node:fs:1722',
+    '  const stats = binding.lstat(',
+    '                        ^',
+    '',
+    "Error: ENOENT: no such file or directory, lstat '/opt/reverie-worker-tools/bin'",
+    '    at Object.lstatSync (node:fs:1722:25)',
+    '    at [eval]:5:19 {',
+    "  code: 'ENOENT',",
+    "  path: '/opt/reverie-worker-tools/bin'",
+    '}',
+    '',
+    'Node.js v22.20.0',
+    '',
+  ].join('\n');
+  const failed = async (stderr: string, input?: string) => {
+    child(stderr);
+    return new PackagedDockerEngineCommand().run(read, input).catch((error: unknown) => error);
+  };
+  it('is reported with the failure as its one telling line, and the command line never is', async () => {
+    const causes = dockerContinuationFailureCauses(await failed(laptop));
+    expect(causes).toEqual([
+      {
+        errorType: 'Error',
+        said: "Error: ENOENT: no such file or directory, lstat '/opt/reverie-worker-tools/bin'",
+        locations: [],
+      },
+    ]);
+    expect(JSON.stringify(causes)).not.toContain('PRIVATE-PROGRAM');
+    expect(dockerContinuationFailureCauses(await failed('Error response from daemon: No such container: abc\n'))).toEqual([
+      { errorType: 'Error', said: 'Error response from daemon: No such container: abc', locations: [] },
+    ]);
+  });
+  it('is one bounded printable line whatever a laptop prints', async () => {
+    const said = dockerContinuationFailureCauses(
+      await failed('first\nError: ' + 'x'.repeat(5000) + '\u0007\r\n    at somewhere\u001b[0m\n')
+    )[0]!.said!;
+    expect(said).toHaveLength(240);
+    expect(said).toMatch(/^Error: x+\.\.\.$/);
+    expect(dockerCommandSaidLine('one\ntwo\u0000\u001b[0m \n\n')).toBe('two [0m');
+    expect(dockerCommandSaidLine(' \n\n')).toBeUndefined();
+  });
+  it('is not kept for a command that was handed private input, nor when the command said nothing', async () => {
+    const withInput = dockerContinuationFailureCauses(await failed('Error: PRIVATE-TOKEN refused\n', 'PRIVATE-TOKEN'));
+    expect(withInput).toEqual([{ errorType: 'Error', locations: [] }]);
+    expect(dockerContinuationFailureCauses(await failed(''))).toEqual([{ errorType: 'Error', locations: [] }]);
+  });
 });
 describe('complete actual subprocess read-race classification', () => {
   it('binds an exact completed native ENOENT read to the original argv only', async () => {

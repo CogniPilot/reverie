@@ -205,6 +205,10 @@ export interface PlanBurn {
   isDefault: boolean;
   authState?: 'signed-in' | 'signed-out' | 'unavailable' | 'error';
   usageError?: string;
+  /** Why the usage history could not be saved, when the last write failed. */
+  historyError?: string | null;
+  /** When this server process started and last saved the usage history (epoch ms). */
+  historyStatus?: { serverStartedAt: number; savedAt: number | null } | null;
   signedIn: boolean;
   label: string;
   name: string;

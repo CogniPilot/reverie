@@ -51,6 +51,8 @@ impl CheckEngine for Engine {
 impl DeploymentService {
     /// Runs the candidate image's data check. Every refusal happens before anything is stopped.
     pub(super) fn check_candidate_data(&self, operation: &Operation) -> Result<Value> {
+        // A plan prepared by an earlier tool was never asked whether its laptop image carries the worker tools.
+        self.check_worker_tools(&operation.plan.body)?;
         run(&self.engine, &operation.plan.body, || {
             Ok((self.data_source(operation)?, new_id()?))
         })

@@ -268,6 +268,8 @@ export class DockerFirstLaptop {
     if (this.#flights.has(employeeId) || this.deps.busy(employeeId)) refuse('DOCKER_FIRST_LAPTOP_BUSY');
     this.#flights.set(employeeId, Date.now());
     try {
+      // Before anything is made for the hire: the laptop image is one in which an agent can run.
+      await this.deps.configuration.requireUsableWorkerImage?.();
       const facts = this.#facts(employeeId, authority);
       const current = () => {
         const again = this.#facts(employeeId, authority);

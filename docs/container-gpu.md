@@ -294,7 +294,10 @@ It can build independently of the console and its browser assets. The maintainer
 immutable worker base before copying the new capsule. Its fixed build-only
 root step runs `/bin/rm` with an exact argument vector, then restores the
 inspected numeric `UID:GID`. Unsupported or empty source users refuse before
-image tagging or building. The optional tools overlay keeps its existing behavior.
+image tagging or building. The worker-tools capsule is required: `--tools` and
+`--tools-digest` must be given, and the built image is refused unless it
+carries the `org.reverie.worker-tools.manifest` label. A laptop image without
+that capsule has no tmux, so no agent can be started in any laptop made from it.
 The adapter still verifies the entire target configuration and ordered source
 layer prefix. Artifact construction does not qualify a running worker, native
 plan protocol, provider readiness, or an old employee client.

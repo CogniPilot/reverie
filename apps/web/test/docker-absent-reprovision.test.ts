@@ -385,6 +385,8 @@ interface Options {
   discardView?: boolean;
   /** Whether the office's own copy of the employee's plan account is signed in. */
   office?: 'signed-in' | 'signed-out';
+  /** The office's check that the laptop image a new laptop is made from can host an agent. */
+  usableImage?: () => Promise<unknown>;
 }
 /** Synthetic text standing in for the office's signed-in copy of a plan account. */
 const officeSignIn = JSON.stringify({ claudeAiOauth: { accessToken: 'SYNTHETIC_OFFICE_SIGN_IN' } });
@@ -556,7 +558,14 @@ async function fixture(options: Options = {}) {
     company,
     store,
     engine,
-    { deployment, boxId, apiUrl: 'http://synthetic-office:3000', workerImageId: workerImage, sourceImageIds: [legacyImage] },
+    {
+      deployment,
+      boxId,
+      apiUrl: 'http://synthetic-office:3000',
+      workerImageId: workerImage,
+      sourceImageIds: [legacyImage],
+      ...(options.usableImage ? { requireUsableWorkerImage: options.usableImage } : {}),
+    },
     {
       saved: (id) => state.getSession(id) ?? undefined,
       live: () => live,
@@ -2332,6 +2341,68 @@ describe('rebuild laptop', () => {
     expect(f.engine.stopped).toEqual([destinationCid]);
     expect(f.forgotten).toEqual([sid]);
     await beginsAgain(f, result.sourceContainerId!);
+  });
+  it('discards nothing for a new laptop whose image cannot host an agent', async () => {
+    // 2026-12-10: the office's laptop image had been built without tmux. Two rebuilds each stopped and removed a
+    // laptop and made one in which no agent could ever run. The image is asked first now, before the last word and
+    // before the first stop, and a refusal leaves the running laptop exactly as it was.
+    const order: string[] = [];
+    let usable = false;
+    const row = DockerEmployeeContinuationRecord.parse({ ...v2Row('ready'), phase: 'provider-issued' });
+    const f = await fixture({
+      row,
+      moves: abandonedMove(null),
+      usableImage: async () => {
+        order.push('image');
+        if (!usable) throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_WORKER_TOOLS_MISSING');
+      },
+    });
+    f.engine.container(destinationCid, laptopLabels, true, laptopName(destinationCid));
+    f.engine.tenants.add(destinationCid);
+    f.setLive({ inert: false, container: destinationCid });
+    const request = await rebuildRequest(f, retireOperation, { confirmDiscardRunning: true });
+    // A preview reads only and is not what is refused.
+    expect(order).toEqual([]);
+    const authority = { ...f.authority, discarding: () => void order.push('last word') };
+    const discardOne = f.engine.discardLaptopContainer.bind(f.engine);
+    f.engine.discardLaptopContainer = async (id, proof, current) => {
+      order.push('stop');
+      return discardOne(id, proof, current);
+    };
+    await expect(f.service.rebuild(employeeId, request, authority)).rejects.toMatchObject({
+      code: 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING',
+    });
+    expect(order).toEqual(['image']);
+    expect([f.engine.rebuilt, f.engine.stopped, f.forgotten, f.engine.created, f.engine.seats]).toEqual([
+      [],
+      [],
+      [],
+      [],
+      [],
+    ]);
+    expect(f.engine.containers.get(destinationCid)?.State.Running).toBe(true);
+    expect(f.store.record(employeeId)).toEqual(f.row);
+    expect(f.entry()).toBeUndefined();
+    // The same request goes through once the office has an image in which an agent can run.
+    usable = true;
+    const result = await f.service.rebuild(employeeId, request, authority);
+    expect(result.state).toBe('ready');
+    expect(order.slice(0, 3)).toEqual(['image', 'image', 'last word']);
+    expect(order.indexOf('stop')).toBeGreaterThan(order.indexOf('last word'));
+    expect(f.engine.stopped).toEqual([destinationCid]);
+  });
+  it('retires nothing for an absent laptop either while no laptop image can host an agent', async () => {
+    const f = await fixture({
+      usableImage: async () => {
+        throw new DockerEmployeeContinuationError('DOCKER_CONTINUATION_WORKER_TOOLS_MISSING');
+      },
+    });
+    await expect(f.service.reprovision(employeeId, await f.request(), f.authority)).rejects.toMatchObject({
+      code: 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING',
+    });
+    expect(f.store.record(employeeId)).toEqual(f.row);
+    expect(f.entry()).toBeUndefined();
+    expect([f.engine.created, f.engine.seats]).toEqual([[], []]);
   });
   it('sends the owner to abandon a held move first and waits for a working one', async () => {
     const held = await fixture({ moves: abandonedMove(null, [{ id: 'm', docker: true, busy: false }]) });

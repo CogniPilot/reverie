@@ -60,8 +60,17 @@ export interface DockerAbsentReprovisionConfiguration {
   readonly deployment: string;
   readonly boxId: string;
   readonly apiUrl: string;
+  /** The image new laptops are made from. An office that selects it (docker-laptop-image-selection.ts) answers with
+   * its decision of the moment; every use reads it again. */
   readonly workerImageId: string;
   readonly sourceImageIds: readonly string[];
+  /**
+   * Shows that image usable (it carries the worker tools and an agent can be started and read in it), deciding it
+   * first where that is open. Asked before a laptop is discarded or retired for a new one, so that a replacement in
+   * which no agent can run never costs a laptop that works. Refuses
+   * `DOCKER_CONTINUATION_WORKER_TOOLS_MISSING` while no such image exists.
+   */
+  readonly requireUsableWorkerImage?: () => Promise<unknown>;
 }
 /** The state service that owns state.json and the live application Sessions. */
 export interface DockerAbsentReprovisionSessions {
@@ -310,6 +319,13 @@ export class DockerAbsentReprovision {
     )
       throw Error('Actual boxed company owners required');
     if (!cid.test(configuration.boxId)) throw Error('Fixed boxed namespace required');
+  }
+  /** See `DockerAbsentReprovisionConfiguration.requireUsableWorkerImage`. The caller's authority is asked again
+   * after it: the check can run a probe container and takes a moment. */
+  async #requireUsableImage(authority: DockerContinuationAuthority): Promise<void> {
+    await this.configuration.requireUsableWorkerImage?.();
+    this.runtimeCurrent();
+    authority.require();
   }
   /** Denial DATA for other owners of the same employee; never an admission. */
   flightActive(employeeId: string): boolean {
@@ -996,6 +1012,8 @@ export class DockerAbsentReprovision {
     if (this.#flights.has(employeeId)) refuse('DOCKER_REPROVISION_BUSY');
     this.#flights.set(employeeId, this.now());
     try {
+      // Before anything is removed, retired or made: the new laptop's image is one in which an agent can run.
+      await this.#requireUsableImage(authority);
       let entry = this.#entry(input.operationId);
       if (!entry) {
         const scope = await this.#scope(employeeId, input.template, authority);
@@ -1329,6 +1347,10 @@ export class DockerAbsentReprovision {
     if (this.#flights.has(employeeId)) refuse('DOCKER_REPROVISION_BUSY');
     this.#flights.set(employeeId, this.now());
     try {
+      // The first step of every rebuild, before the laptop that runs is stopped or removed: the image the new laptop
+      // will be made from is shown to carry the worker tools, and an agent can be started and read in it. A rebuild
+      // onto an image in which no agent can run would trade a laptop that works for one that never will.
+      await this.#requireUsableImage(authority);
       let entry = this.#entry(input.operationId);
       if (!entry) {
         const scope = await this.rebuildScope(employeeId, input.template, authority);

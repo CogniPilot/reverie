@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { officeSupervisorPorts, type OfficeSupervisorDeps } from '../src/employee-supervisor-office.js';
 import type { SupervisedEmployee, SupervisorAuditEntry } from '../src/employee-supervisor.js';
 import { EmployeeSupervisor } from '../src/employee-supervisor.js';
-import { PlanMoveError, type PlanMoveRecord } from '../src/plan-move.js';
+import { PLAN_MOVE_CANDIDATE_UNCONFIRMED, PlanMoveError, type PlanMoveRecord } from '../src/plan-move.js';
 
 const row = (id: string, patch: Record<string, unknown> = {}) => ({
   id,
@@ -435,6 +435,24 @@ describe('office supervisor ports', () => {
       detail: 'The office supervisor may no longer abandon this move',
     });
     expect(o.state.calls).toHaveLength(1);
+  });
+
+  it('takes an abandonment whose candidate laptop could not be stopped for a step that was not taken', async () => {
+    // Nothing was closed and nothing is wrong with the move: the container engine did not answer. It is asked
+    // again at the next look and does not use up one of the move's two abandons.
+    const o = office();
+    o.state.moves = [move()];
+    const held = (await o.ports.openMove(o.employee()))!;
+    o.state.throwing = new PlanMoveError(PLAN_MOVE_CANDIDATE_UNCONFIRMED, 409);
+    expect(await o.ports.actions['abandon-move']!(o.employee(), pass, held)).toEqual({
+      outcome: 'busy',
+      detail: PLAN_MOVE_CANDIDATE_UNCONFIRMED,
+    });
+    o.state.throwing = undefined;
+    expect(await o.ports.actions['abandon-move']!(o.employee(), pass, held)).toEqual({
+      outcome: 'done',
+      detail: 'abandoned move-1',
+    });
   });
 
   it('reconnects a terminal with the owner’s Wake, which only attaches what already runs', async () => {

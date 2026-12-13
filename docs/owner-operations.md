@@ -1646,11 +1646,25 @@ exists; the journal refuses to hand such a move to a new actor. Abandoning
 takes no executor and no requester at all: it cannot issue, repeat or inspect a
 launch, and it keeps the launch record exactly as it was.
 
-**What abandoning changes.** It writes the move's journal and nothing else. The
-move is closed as `failed`; its sentence says that the office closed it on the
-owner's standing rule and what it had stopped with; the employee is no longer
-locked by it; the containers its journal named are recorded for the laptop
-rebuild. Nothing is started, stopped or removed by the abandonment itself.
+**What abandoning changes.** It stops at most one container and then writes
+the move's journal. The container is the candidate laptop the move created,
+and it is stopped only when a read made at that moment shows that nothing runs
+in it: no agent was launched there, the one that was has exited, or the laptop
+answers that its image has no tmux. A held move accounts for its candidate in
+the shared resource pool and a closed one does not. A candidate left running
+would be a container in the pool that no record names, and the pool's own
+check would then refuse every read and every limits step, for every employee
+(`BOXED_RESOURCE_FOREIGN_CHILD`), until that one laptop was rebuilt. So the
+candidate is stopped first, while the move still accounts for it. It is never
+removed here, never stopped by force, and never the employee's recorded
+laptop. A candidate in which an agent runs, or which cannot be read, is left
+as it is. When the Engine does not confirm the stop, nothing is closed: the
+move stays held and is abandoned again at the next look.
+
+The move is then closed as `failed`; its sentence says that the office closed
+it on the owner's standing rule and what it had stopped with; the employee is
+no longer locked by it; the containers its journal named are recorded for the
+laptop rebuild. Nothing is started or removed by the abandonment itself.
 
 **Where the employee is afterwards** depends on how far the move had come. A
 move switches the employee's record to the new plan and the new session
@@ -2472,6 +2486,21 @@ to its end (killed, or an image that cannot run it) is refused as
 `DEPLOYMENT_DATA_CHECK_FAILED` instead, with `detail.cause`: that says nothing
 about the data, and the update can be tried again once the cause is gone. See
 the deployment [README](../crates/reverie-deployment/README.md#checks-before-the-stop).
+
+**An update whose laptop image has no worker tools.** The office starts and
+reads an agent in a laptop through tmux, which comes with the worker-tools
+capsule of the laptop image. An office image whose runtime configuration names
+a laptop image without that capsule would make an unusable laptop for every
+employee it rebuilds or moves. The deployment refuses such an office image at
+preview, at prepare and once more before apply stops anything, with
+`DEPLOYMENT_WORKER_TOOLS_MISSING`, the laptop image's ID and the reason; the
+office keeps running and no operation is recorded. It reads the candidate's
+runtime configuration, requires the laptop image's
+`org.reverie.worker-tools.manifest` label and runs the capsule's `tmux -V` in a
+throwaway container of the laptop image. The image builder
+(`scripts/build-boxed-worker-image.mts`) no longer builds a laptop image
+without the capsule. See the deployment
+[README](../crates/reverie-deployment/README.md#the-laptop-image-of-the-new-office).
 
 **An update interrupted by a Docker restart.** A host change that restarts
 Docker while an update has the office stopped (a NixOS switch, say) stops
@@ -3500,6 +3529,55 @@ be built on: the policy read and a start request answer
 replacing the source makes one from the current image. The image rule itself
 is unchanged, and a laptop that is not that unused source keeps
 `DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED`.
+
+A laptop image must carry the worker tools (tmux under
+`/opt/reverie-worker-tools`): the office starts and reads every agent through
+them. A laptop made from an image that was built without them starts and can
+host nothing. The office therefore decides which image it makes laptops from
+(`apps/web/src/docker-laptop-image-selection.ts`), at start and before every
+laptop it makes:
+
+- The image its runtime configuration names is used when it is usable: the
+  Engine has it, it carries the `org.reverie.worker-tools.manifest` label the
+  image builder writes with a verified capsule, and an agent can be started and
+  read in it. That last part is known from a laptop of the image that has
+  answered the office's presence read, or else from a probe: one throwaway
+  container of the image (no network, no mounts, read-only root, no
+  capabilities) in which the office runs that same presence read and
+  `tmux -V`. A probe that could not run leaves the label to decide.
+- When that image is not usable, the office makes laptops from the newest
+  laptop image it has used before that passes the same checks. It keeps a
+  private record of the images in which a laptop answered
+  (`docker-laptop-images.json` beside the company record) and also looks at the
+  images of the laptop records it holds. It logs the decision and says it once
+  in the owner's office room. Nothing needs doing: a laptop that was made from
+  the unusable image reads as one of an image no longer in use
+  (`DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED`) and is rebuilt like any such
+  laptop. The cleanup of superseded images never offers an image of that
+  record.
+- Only when no usable image is left does the office hold:
+  `DOCKER_CONTINUATION_WORKER_TOOLS_MISSING`, with the reason for the
+  configured image and for each earlier one it looked at. It makes no laptop,
+  rebuilds and moves nobody, leaves every laptop that runs as it is, looks
+  again every minute and carries on by itself once a usable image is on the
+  host.
+
+A laptop that answers that it has no tmux overrules the label and the probe:
+its image is not used again, across restarts.
+
+A rebuild and an absent-laptop reprovision ask for that decision first, before
+the seat is prepared, before the caller's last word and before any container
+is stopped or removed, so a laptop that works is never given up for one in
+which no agent can run. A plan move asks in its preflight, before the source
+laptop is stopped. While the office makes laptops from an earlier image whose
+worker client is not the one the office was built with, a plan move is refused
+in that preflight with a sentence that says so: the plan generation could not
+be installed in such a laptop, and the employee keeps the one they have.
+Rebuilds are not affected.
+
+When a read or a step of a laptop fails without a code, the line
+`[docker-employee-continuation] recovery held` in the office log carries in
+`said` the last error line that the failed Engine command printed.
 
 Effects: a new journal entry naming the previous operation is recorded first.
 Then the old source is removed by ID, without force, and only while the Engine

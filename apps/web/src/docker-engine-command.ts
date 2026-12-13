@@ -5,7 +5,7 @@ import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { request, type ClientRequest } from 'node:http';
-import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
+import { DockerEmployeeContinuationError, noteDockerCommandSaid } from './docker-employee-continuation.js';
 import type { DockerTaskFailure } from './docker-continuation-task.js';
 import type { DockerSupersededHelperProof } from './docker-leftover-cleanup-data.js';
 import { classifyDockerResourceHelperFailure } from './docker-resource-helper-failure.js';
@@ -26,6 +26,7 @@ import {
   type OfficeNetwork,
 } from './docker-office-network.js';
 import { OFFICE_MODEL_OFFICE_LABEL, OFFICE_MODEL_PURPOSE } from './office-model-container.js';
+import { probeWorkerTools, type DockerWorkerToolsProbeResult } from './docker-worker-tools-probe.js';
 /** The one configuration rejection whose cause the request itself can name: a
  * bind whose host folder does not exist. The Engine's text and the host path
  * are dropped; only the container-side target of the request's own mount that
@@ -106,6 +107,9 @@ export interface DockerEngineCommand {
     deployment: string,
     requireCurrent: () => void
   ): Promise<'removed' | 'absent'>;
+  /** Whether an agent could be started and read in a laptop of this image, asked in one throwaway container of it
+   * before any laptop is made from it (docker-worker-tools-probe.ts). Never throws for the image's sake. */
+  probeWorkerTools?(imageId: string, requireCurrent: () => void): Promise<DockerWorkerToolsProbeResult>;
   /** Removes one recorded laptop container that hosts only its own init. */
   removeIdleLaptop?(containerId: string, requireCurrent: () => void): Promise<void>;
   /** Stops (if running) and removes one container the owner asked to discard
@@ -323,6 +327,10 @@ class ResourceProbeReadRace extends Error {
   }
 }
 Object.freeze(ResourceProbeReadRace.prototype);
+/** The race's code, for a record that keeps codes and never messages. */
+export function dockerResourceProbeRaceCode(error: unknown): 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED' | undefined {
+  return error instanceof ResourceProbeReadRace ? 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED' : undefined;
+}
 export function dockerResourceProbeReadRace(error: unknown, args: readonly string[]): boolean {
   if (!(error instanceof ResourceProbeReadRace) || !probeArgs(args)) return false;
   try {
@@ -361,8 +369,12 @@ export class PackagedDockerEngineCommand implements DockerEngineCommand {
             probeArgs(args)
           )
             reject(new ResourceProbeReadRace(probeOrigin, args));
-          else if (error) reject(error);
-          else resolve(stdout);
+          else if (error) {
+            // What the command itself said goes with its rejection, for the office log only. A command that was
+            // handed private input on stdin is left out: whatever it printed may repeat that input.
+            if (input === undefined && typeof stderr === 'string') noteDockerCommandSaid(error, stderr);
+            reject(error);
+          } else resolve(stdout);
         }
       );
       if (input !== undefined) {
@@ -520,6 +532,9 @@ export class PackagedDockerEngineCommand implements DockerEngineCommand {
     requireCurrent: () => void
   ): Promise<DockerNewEmployeeStorageReceipt> {
     return prepareNewEmployeeStorage(this, name, spec, requireCurrent);
+  }
+  probeWorkerTools(imageId: string, requireCurrent: () => void): Promise<DockerWorkerToolsProbeResult> {
+    return probeWorkerTools(this, imageId, requireCurrent);
   }
   /** The office is the container this process runs in, as its own mount table names it. */
   async prepareOfficeNetwork(

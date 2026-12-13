@@ -72,6 +72,12 @@ export interface DockerLeftoverCleanupConfiguration {
   readonly sourceImageIds: readonly string[];
   /** Every helper image the runtime configuration pins. Never removed. */
   readonly helperImageIds: readonly string[];
+  /**
+   * The laptop images in which the office has seen an agent run, and the one it makes laptops from now
+   * (docker-laptop-image-selection.ts). Never removed: they are what the office falls back to when the image of a
+   * later release turns out to be unusable.
+   */
+  readonly knownGoodImageIds?: () => readonly string[];
 }
 export interface DockerLeftoverCleanupDependencies {
   /** The canonical company state. Read, never edited. */
@@ -315,6 +321,7 @@ export class DockerLeftoverCleanup {
         workerImageId: this.configuration.workerImageId,
         sourceImageIds: this.configuration.sourceImageIds,
         helperImageIds: this.configuration.helperImageIds,
+        knownGoodImageIds: this.configuration.knownGoodImageIds?.() ?? [],
         staying: listed.filter((container) => !going.has(container.id)).map((container) => container.imageId),
       },
       inventory = await this.#images(),

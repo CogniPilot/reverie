@@ -25,6 +25,7 @@ const clientFixture = path.join(owningSource, 'tests/fixtures/boxed_client_capsu
 const fixtureManifestDigest = createHash('sha256')
   .update(fs.readFileSync(path.join(clientFixture, 'opt/reverie-worker-client/manifest.json')))
   .digest('hex');
+const toolsManifestDigest = 'e'.repeat(64);
 const good = 'sha256:' + 'a'.repeat(64),
   ns = 'reverie-ci-plan-office-' + 'b'.repeat(32);
 it('keeps the bundled fake SDK graph free of website Session and native PTY implementation', () => {
@@ -335,7 +336,7 @@ function evaluate(
     good +
     '";}; }'
 ) {
-  const code = `let pkgs={lib.optionalAttrs=condition: value: if condition then value else {};runCommand=name: attrs:  script: "/fake/"+name;buildEnv=attrs: { outPath="/fake/platform"; inherit (attrs) paths; };closureInfo=attrs: "/fake/closure";writeText=name: text: if name == "reverie-helper-image-identity" then "/fake/identity-" + builtins.hashString "sha256" text else "/fake/config";dockerTools.buildLayeredImage=x: x;nodejs_22="/fake/node";esbuild="/fake/esbuild";bashInteractive="/fake/bash";coreutils="/fake/core";findutils="/fake/find";gnugrep="/fake/grep";gnused="/fake/sed";gawk="/fake/awk";util-linux="/fake/util";python3="/fake/python";docker-client="/fake/docker";tmux="/fake/tmux";which="/fake/which";procps="/fake/procps";}; f=import ${JSON.stringify(factory)} ({inherit pkgs;src="/owning/source";dependencyConsole="/deps-only";imageNamespace="${ns}";clientCapsule=${JSON.stringify(clientFixture)};clientManifestDigest="${fixtureManifestDigest}";initCapsule="/init";workerTools="/tools";resourceHelper="/helper";backendCli="/backend";} // {${overrides}}); in ${expression}`;
+  const code = `let pkgs={lib.optionalAttrs=condition: value: if condition then value else {};runCommand=name: attrs:  script: "/fake/"+name;buildEnv=attrs: { outPath="/fake/platform"; inherit (attrs) paths; };closureInfo=attrs: "/fake/closure";writeText=name: text: if name == "reverie-helper-image-identity" then "/fake/identity-" + builtins.hashString "sha256" text else "/fake/config";dockerTools.buildLayeredImage=x: x;nodejs_22="/fake/node";esbuild="/fake/esbuild";bashInteractive="/fake/bash";coreutils="/fake/core";findutils="/fake/find";gnugrep="/fake/grep";gnused="/fake/sed";gawk="/fake/awk";util-linux="/fake/util";python3="/fake/python";docker-client="/fake/docker";tmux="/fake/tmux";which="/fake/which";procps="/fake/procps";}; f=import ${JSON.stringify(factory)} ({inherit pkgs;src="/owning/source";dependencyConsole="/deps-only";imageNamespace="${ns}";clientCapsule=${JSON.stringify(clientFixture)};clientManifestDigest="${fixtureManifestDigest}";initCapsule="/init";workerTools="/tools";workerToolsManifestDigest="${toolsManifestDigest}";resourceHelper="/helper";backendCli="/backend";} // {${overrides}}); in ${expression}`;
   const result = spawnSync('nix-instantiate', ['--store', 'dummy://', '--eval', '--strict', '--expr', code], {
     encoding: 'utf8',
     timeout: 10000,
@@ -356,6 +357,15 @@ it('preserves ordinary current-source control and fixed unprivileged worker imag
   expect(v.worker.config.Entrypoint).toEqual(['/opt/reverie/perf/bin/reverie-worker-init']);
   expect(v.worker.config.Cmd).toEqual([]);
   expect(v.worker.config.Env).toContain('TERMINFO=/opt/reverie-worker-tools/share/terminfo');
+  // Both laptop images name the worker-tools capsule they carry, and the build checks the copied manifest and tmux.
+  for (const laptop of [v.worker, v.source]) {
+    expect(laptop.config.Labels['org.reverie.worker-tools.manifest']).toBe(toolsManifestDigest);
+    expect(laptop.fakeRootCommands).toContain(
+      `test "$(sha256sum opt/reverie-worker-tools/manifest.json | cut -d' ' -f1)" = '${toolsManifestDigest}'`
+    );
+    expect(laptop.fakeRootCommands).toContain('test -x opt/reverie-worker-tools/bin/tmux');
+  }
+  expect(v.metadata.workerToolsManifestDigest).toBe(toolsManifestDigest);
   expect(v.worker.fakeRootCommands).toContain('cp /helper/bin/reverie-docker-resources');
   expect(v.control.config.Cmd).toEqual(['web', '--host', '0.0.0.0', '--port', '3000']);
   expect(v.control.fromImage.contents).toEqual(
@@ -469,6 +479,9 @@ it('rejects generic/invalid namespaces and malformed manifest or actual Engine I
     'imageNamespace="reverie-boxed";',
     'imageNamespace="' + ns.toUpperCase() + '";',
     'clientManifestDigest="short";',
+    // A laptop image is never described without the worker-tools capsule it carries.
+    'workerToolsManifestDigest="short";',
+    'workerToolsManifestDigest=null;',
   ]) {
     const result = evaluate(override);
     expect(result.status, result.stderr).not.toBe(0);

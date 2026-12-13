@@ -9,6 +9,7 @@ import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { requirePlanOfficeViewerAcceptance } from './plan-office-viewer-acceptance.mts';
+import { isDockerRefusalCode } from '../src/plan-move-error-code.ts';
 // The hosted command executes this source with Node --experimental-strip-types.
 import {
   readPlanOfficeStartupDiagnostic,
@@ -113,7 +114,49 @@ export function planOfficeCiImage(value: unknown, namespace: string, role: strin
   assert.ok(Array.isArray(image.RepoTags));
   assert.ok(image.RepoTags.includes(namespace + '-' + role + ':latest'));
   assert.ok(image.RepoTags.every((tag: unknown) => typeof tag === 'string' && tag.startsWith(namespace + '-')));
+  // A laptop image names the worker-tools capsule it was built with. One without the label has no tmux: no agent can
+  // be started in a laptop made from it, and the office and the deployment tool refuse it.
+  if (PLAN_OFFICE_CI_LAPTOP_IMAGE_ROLES.includes(role)) {
+    const labels = (image.Config as Json | null | undefined)?.Labels as Json | null | undefined;
+    assert.match(
+      String(labels?.[PLAN_OFFICE_CI_WORKER_TOOLS_LABEL]),
+      /^[a-f0-9]{64}$/,
+      'The ' + role + ' laptop image was built without the worker tools'
+    );
+  }
   return image.Id as string;
+}
+/** The images laptops are made from. Each must carry the worker-tools capsule. */
+export const PLAN_OFFICE_CI_LAPTOP_IMAGE_ROLES: readonly string[] = ['source', 'worker'];
+export const PLAN_OFFICE_CI_WORKER_TOOLS_LABEL = 'org.reverie.worker-tools.manifest';
+/**
+ * The capsule's tmux, run once in a throwaway container of the loaded laptop image: no network, a read-only root, no
+ * capabilities. The label says the capsule was built in; this shows its tmux starts in that image. The locale is the
+ * one the office gives tmux in a laptop: without a UTF-8 locale tmux exits before it answers.
+ */
+export function planOfficeCiWorkerToolsArgv(imageId: string): string[] {
+  assert.match(imageId, /^sha256:[a-f0-9]{64}$/);
+  return [
+    'run',
+    '--rm',
+    '--network',
+    'none',
+    '--read-only',
+    '--cap-drop',
+    'ALL',
+    '--security-opt',
+    'no-new-privileges',
+    '--env',
+    'LANG=C.UTF-8',
+    '--env',
+    'LC_ALL=C.UTF-8',
+    '--env',
+    'LOCALE_ARCHIVE=/opt/reverie-worker-tools/share/locale/locale-archive',
+    '--entrypoint',
+    '/opt/reverie-worker-tools/bin/tmux',
+    imageId,
+    '-V',
+  ];
 }
 /** Actual import/identity-read sequence. The caller first admits the original
  * absent tag, immutable archive and disposable disk reserve. No failed load is
@@ -133,7 +176,14 @@ export function loadPlanOfficeCiImage(
     docker('inspect-' + role, ['image', 'inspect', namespace + '-' + role + ':latest'])
   );
   assert.equal(rows.length, 1);
-  return planOfficeCiImage(rows[0], namespace, role);
+  const id = planOfficeCiImage(rows[0], namespace, role);
+  if (PLAN_OFFICE_CI_LAPTOP_IMAGE_ROLES.includes(role))
+    assert.match(
+      docker('worker-tools-' + role, planOfficeCiWorkerToolsArgv(id)),
+      /^tmux \S/,
+      'tmux of the ' + role + ' laptop image did not answer'
+    );
+  return id;
 }
 export function planOfficeCiContract(
   metadata: unknown,
@@ -576,16 +626,10 @@ const diagnosticCodes = new Set([
   'USER_EXISTS',
   'USER_NOT_FOUND',
   'LAST_ADMIN',
-  'DOCKER_CONTINUATION_EFFECT_UNCONFIRMED',
-  'DOCKER_CONTINUATION_ORIGINAL_HELD',
-  'DOCKER_CONTINUATION_DESTINATION_UNCONFIRMED',
-  'DOCKER_CONTINUATION_UNKNOWN_OPERATION',
-  'DOCKER_CONTINUATION_TARGET_CHANGED',
-  'DOCKER_CONTINUATION_POLICY_CHANGED',
 ]);
-/** The product's own Docker refusal codes are fixed upper-case names. A begin can be refused with any of several
- * dozen of them; the shape admits those and nothing a credential, path or sentence could be. */
-const dockerRefusalCode = /^DOCKER_[A-Z][A-Z0-9]*(?:_[A-Z0-9]+){1,11}$/;
+/** A move or request that failed with no coded refusal: its reason was free text, which is never published. */
+const UNCODED = 'uncoded';
+const failedMoveKinds = new Set(['canonical-move', 'canonical-request']);
 const diagnosticKinds = new Set([
   'recovery-status',
   'request-status',
@@ -657,11 +701,12 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
       if (typeof v[key] === 'string' && diagnosticPhases.has(v[key] as string)) result[key] = v[key];
     if (Number.isInteger(v.httpStatus) && Number(v.httpStatus) >= 100 && Number(v.httpStatus) <= 599)
       result.httpStatus = v.httpStatus;
-    if (
-      typeof v.errorCode === 'string' &&
-      (diagnosticCodes.has(v.errorCode) || (v.errorCode.length <= 96 && dockerRefusalCode.test(v.errorCode)))
-    )
+    // The product's own Docker refusal codes are fixed upper-case names (isDockerRefusalCode owns their shape): it
+    // admits those and nothing a credential, path or sentence could be.
+    if (typeof v.errorCode === 'string' && (diagnosticCodes.has(v.errorCode) || isDockerRefusalCode(v.errorCode)))
       result.errorCode = v.errorCode;
+    else if (failedMoveKinds.has(v.kind) && (result.phase === 'recovery-required' || result.phase === 'failed'))
+      result.errorCode = UNCODED;
     return Object.keys(result).length > 1 ? [result] : [];
   });
   const startup = instance ? projectPlanOfficeStartupDiagnostic(c.startup, instance) : undefined;

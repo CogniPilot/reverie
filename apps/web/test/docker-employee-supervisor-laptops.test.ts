@@ -58,6 +58,8 @@ function world(extra: Partial<DockerSupervisorLaptopDeps> = {}) {
     retired: [retired()] as Array<Record<string, unknown>>,
     session: { pid: 77 } as ({ pid: number | null } & Record<string, unknown>) | undefined,
     observed: { state: 'running', provider: { kind: 'exited', exit: {} } } as unknown,
+    /** What the laptop itself answers when asked whether its image carries tmux: true when it has none. */
+    withoutTools: false as boolean | Error,
     preview: {
       sessionId: EMPLOYEE.sessionId,
       sessionGeneration: 3,
@@ -166,6 +168,10 @@ function world(extra: Partial<DockerSupervisorLaptopDeps> = {}) {
         state.calls.push(['observeDestination', undefined]);
         if (state.observed instanceof Error) throw state.observed;
         return state.observed;
+      },
+      laptopWithoutTools: async () => {
+        if (state.withoutTools instanceof Error) throw state.withoutTools;
+        return state.withoutTools;
       },
     },
     service: {
@@ -636,6 +642,25 @@ describe('what a rebuild would discard', () => {
     w.state.preview = { ...w.state.preview, runningLaptops: [DESTINATION] };
     w.state.observed = observed;
     expect(await w.laptops.provider(EMPLOYEE, w.guard)).toBe(expected);
+  });
+
+  it('takes a laptop whose own read answers that it has no tmux for an empty one, and nothing else that fails', async () => {
+    // Ada's laptop of 2026-12-10: it runs, every read of it is refused, and no agent can ever be started in it. A
+    // rebuild that waited for proof that it is empty waited for an agent that cannot exist.
+    const w = world();
+    w.state.preview = { ...w.state.preview, runningLaptops: [DESTINATION] };
+    w.state.observed = new DockerEmployeeContinuationError('DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED');
+    w.state.withoutTools = true;
+    expect(await w.laptops.provider(EMPLOYEE, w.guard)).toBe('absent');
+    // The same refusal of a laptop that does not say so, or whose answer cannot be read, shows nothing.
+    w.state.withoutTools = false;
+    expect(await w.laptops.provider(EMPLOYEE, w.guard)).toBe('unknown');
+    w.state.withoutTools = new Error('exec failed');
+    expect(await w.laptops.provider(EMPLOYEE, w.guard)).toBe('unknown');
+    // A laptop that can be read is never asked: what the read found stands.
+    w.state.observed = { state: 'running', provider: { kind: 'running', operationId: 'o', sessionId: 's' } };
+    w.state.withoutTools = true;
+    expect(await w.laptops.provider(EMPLOYEE, w.guard)).toBe('running');
   });
 
   it('calls any other running laptop occupied, because nothing shows it empty', async () => {

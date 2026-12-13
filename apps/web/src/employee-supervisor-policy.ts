@@ -984,6 +984,19 @@ const CODES: Readonly<Record<string, readonly [SupervisorCodeKind, string]>> = {
     'retry-owner',
     'The office is configured with a limits helper image that the container engine does not have.',
   ],
+  // The office has no laptop image in which an agent can run: its own was built without the worker tools and no
+  // earlier one that worked is left (docker-laptop-image-selection.ts). A rebuild would make an unusable laptop, so
+  // none is issued; the step is asked again, and it goes through once a usable image is on the host. While an
+  // earlier image is left the office uses that one, and a laptop of the unusable image is one "of an image this
+  // office no longer uses", which is rebuilt.
+  DOCKER_CONTINUATION_WORKER_TOOLS_MISSING: [
+    'retry-owner',
+    'The office has no laptop image in which an agent can run, so it cannot make {name} a laptop: the image it is configured with was built without the worker tools, and no earlier laptop image that worked is left on this host.',
+  ],
+  DOCKER_CONTINUATION_WORKER_IMAGE_UNCONFIRMED: [
+    'retry',
+    'The office could not read its laptop image from the container engine just now.',
+  ],
 
   DOCKER_CONTINUATION_PROVIDER_UNCONFIRMED: ['provider', "No running agent is confirmed in {name}'s laptop."],
   DOCKER_CONTINUATION_EXISTING_VIEW_UNCONFIRMED: [
@@ -1111,6 +1124,10 @@ const OWNER_STEPS: Readonly<Record<string, string>> = {
   DOCKER_CONTINUATION_POOL_UNCONFIRMED: REPAIR_POOL_BY_HAND,
   DOCKER_RESOURCE_LEAF_WRITER_IMAGE_UNAVAILABLE:
     'Load the configured helper image or correct the office setting, then continue the laptop.',
+  DOCKER_CONTINUATION_WORKER_TOOLS_MISSING:
+    'Nothing has to be done to any laptop: the office makes none until it has a usable laptop image, and it ' +
+    'looks again every minute. It needs an office release whose laptop image carries the worker tools (tmux ' +
+    'under /opt/reverie-worker-tools).',
 };
 
 export function supervisorCodeKind(code: string): SupervisorCodeKind | undefined {

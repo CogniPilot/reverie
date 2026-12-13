@@ -527,6 +527,8 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
         signedIn: row.signedIn,
         authState: row.authState,
         usageError: row.usageError,
+        historyError: row.historyError ?? null,
+        historyStatus: row.historyStatus ?? null,
         label: row.label,
         name: row.label,
         who,

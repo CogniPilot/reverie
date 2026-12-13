@@ -406,6 +406,8 @@ export type DockerLeftoverImageKeepReason =
   | 'foreign-tag'
   /** The laptop or helper image the office is configured to use. */
   | 'configured-image'
+  /** A laptop image the office has seen an agent run in, or makes laptops from now: what it falls back to. */
+  | 'known-good-image'
   /** A current laptop record, an employee's binding or a waiting source names it. */
   | 'recorded'
   /** A container that stays was created from it. */
@@ -430,6 +432,8 @@ export interface DockerLeftoverImageScope {
   readonly workerImageId: string;
   readonly sourceImageIds: readonly string[];
   readonly helperImageIds: readonly string[];
+  /** Laptop images the office has seen work or uses now (`DockerLeftoverCleanupConfiguration.knownGoodImageIds`). */
+  readonly knownGoodImageIds?: readonly string[];
   /** Image of every container that stays after the helper removals of this same report. */
   readonly staying: readonly string[];
 }
@@ -451,15 +455,17 @@ export function classifyDockerLeftoverImages(
         ? 'foreign-tag'
         : image.id === scope.workerImageId || scope.helperImageIds.includes(image.id)
           ? 'configured-image'
-          : scope.facts.liveImages.has(image.id)
-            ? 'recorded'
-            : containers
-              ? 'in-use'
-              : !scope.facts.retiredImages.has(image.id)
-                ? 'never-recorded'
-                : !workerPresent
-                  ? 'worker-image-absent'
-                  : 'superseded-image';
+          : scope.knownGoodImageIds?.includes(image.id)
+            ? 'known-good-image'
+            : scope.facts.liveImages.has(image.id)
+              ? 'recorded'
+              : containers
+                ? 'in-use'
+                : !scope.facts.retiredImages.has(image.id)
+                  ? 'never-recorded'
+                  : !workerPresent
+                    ? 'worker-image-absent'
+                    : 'superseded-image';
       return {
         imageId: image.id,
         tags: [...image.tags].sort(),

@@ -262,10 +262,20 @@ it('refuses product/native images without exact CI factory config and namespace 
       Labels: {
         'org.reverie.fixture': 'ci-plan-office-v1',
         'org.reverie.worker-client.manifest': input.clientManifestDigest,
+        'org.reverie.worker-tools.manifest': 'e'.repeat(64),
       },
     },
   };
   expect(() => requirePlanOfficeImage(image, input, 'worker')).not.toThrow();
+  // A laptop image that was built without the worker-tools capsule (no tmux) is never accepted, as a worker or as
+  // the source a laptop is first made from.
+  for (const tools of [undefined, '', 'yes']) {
+    const { 'org.reverie.worker-tools.manifest': _built, ...rest } = image.Config.Labels;
+    const Labels = tools === undefined ? rest : { ...rest, 'org.reverie.worker-tools.manifest': tools };
+    expect(() => requirePlanOfficeImage({ ...image, Config: { ...image.Config, Labels } }, input, 'worker')).toThrow(
+      'built without the worker tools'
+    );
+  }
   for (const Cmd of [undefined, null, []])
     expect(() => requirePlanOfficeImage({ ...image, Config: { ...image.Config, Cmd } }, input, 'worker')).not.toThrow();
   const omitted = Object.fromEntries(Object.entries(image.Config).filter(([key]) => key !== 'Cmd'));
