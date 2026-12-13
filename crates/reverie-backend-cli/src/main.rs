@@ -1,4 +1,5 @@
 //! Hand off to the harness and model already selected by the Office session.
+mod chat_cursors;
 mod claude_launch;
 mod hands_launch;
 mod mention_page;
@@ -156,6 +157,7 @@ fn main() -> ExitCode {
         Some("--hands-launch") => return hands_launch::entry(raw.collect()),
         Some("--persistent-ids") => return persistent_ids::entry(raw),
         Some("--office") => return office::client::entry(raw),
+        Some("--chat-cursors") => return chat_cursors::entry(raw.collect()),
         Some("--mention-page") if raw.next().is_none() => return mention_page::entry(),
         _ => {}
     }

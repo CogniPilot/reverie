@@ -73,6 +73,36 @@ tests, separate packages and build tooling. Keep the 113,800 lines of browser
 source under public and use the web tests as behavior evidence. Classify the
 shared files by their actual imports before assigning them to a migration.
 
+### Dec 13 progress and remaining work
+
+The first API inventory found **671 route registration sites in 101 files**.
+They include 273 GET, 288 POST, 57 PUT, 40 DELETE, 8 PATCH and 5 generic
+registrations. Of these, 643 use a literal path. Review the other 28 by
+expanding their loops and checking each method and path at startup.
+One registration can serve multiple paths or delegate to Rust already.
+Do not calculate a completion percentage from these counts.
+
+This snapshot used TypeScript call expressions in tracked sources outside
+the public browser directory, excluding top-level CLI and TUI files. It
+counted registrations on the application and scoped route objects, excluding
+four unrelated map operations. It also flagged 241 timer calls, 115 child
+process calls, 306 filesystem or database calls and 62 stream or socket
+references for review. Aliases and wrappers can hide effects. Follow each
+effect to its owner before retiring a service.
+
+| Path | Rust owns now on the integration branch | Remaining work |
+| --- | --- | --- |
+| Office reads | Clap commands for identity, channels, human inbox and employee lookup use the existing authenticated transport | Port server identity and visibility checks. Exercise an installed employee capsule |
+| Settings and subscription profiles | Read handlers and response mapping | Move the remaining Node request adapters and writers |
+| Mentions | Page order, bounds and next cursor | Move membership, matching and message projection |
+| Last seen and digest positions | Reading, validating, locking, committing and replaying the two existing JSON documents | Move the in-memory advance rules, eviction and batching into the Rust service. Retire the subprocess adapter |
+
+The web service still launches the native chat adapter once per feed read
+or debounced save. It keeps reads in memory if a cursor document is invalid,
+has changed unexpectedly or lacks private storage permissions. Confirm
+the directory is private (0700) and both files are owner-only (0600) before
+deploying the cursor change. Preserve the original documents on a refusal.
+
 ## Merge plan
 
 Each row is one proposed **PR bundle**. Keep commits independently readable

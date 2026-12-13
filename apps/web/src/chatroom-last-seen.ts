@@ -7,12 +7,12 @@
  * that was typed but never left the composer (the Codex paste placeholder of 2026-10-16) does
  * NOT count: that is exactly a message the agent has not seen.
  *
- * Kept next to chatrooms.json (0600, tmp+rename, debounced) so a console restart does not reset
+ * Kept next to chatrooms.json (0600, debounced writes through reverie-store) so a console restart does not reset
  * every agent to "has seen nothing". Bounded per session and in total; the marker only ever
  * moves forward (by message time).
  */
-import fs from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { resolve } from 'node:path';
+import { chatBackend } from './chatroom-native.js';
 
 export interface SeenMark {
   messageId: string;
@@ -31,25 +31,33 @@ export class LastSeenStore {
   private timer: ReturnType<typeof setTimeout> | undefined;
   private chain: Promise<void> = Promise.resolve();
 
-  constructor(private readonly file: string | undefined) {}
+  private revision = 'missing';
+  private held = false;
+  private readonly file: string | undefined;
+
+  constructor(file: string | undefined) {
+    this.file = file ? resolve(file) : undefined;
+  }
 
   async load(): Promise<void> {
     if (!this.file) return;
     try {
-      const raw = JSON.parse(await fs.readFile(this.file, 'utf-8')) as unknown;
-      if (!raw || typeof raw !== 'object') return;
-      for (const [sessionId, rooms] of Object.entries(raw as Record<string, unknown>)) {
-        if (!rooms || typeof rooms !== 'object') continue;
-        for (const [roomId, mark] of Object.entries(rooms as Record<string, unknown>)) {
-          const m = mark as Partial<SeenMark>;
-          if (typeof m?.messageId === 'string' && typeof m.at === 'number' && Number.isFinite(m.at)) {
-            this.set(sessionId, roomId, { messageId: m.messageId, at: m.at });
-          }
-        }
-      }
+      const response = await chatBackend(['--chat-cursors', 'read', this.file], '', 64 * 1024 * 1024 + 65);
+      const line = response.indexOf('\n');
+      const revision = response.slice(0, line);
+      if (line < 0 || !/^(missing|[a-f0-9]{64})$/.test(revision)) throw new Error('Invalid cursor response');
+      const raw = JSON.parse(response.slice(line + 1)) as Record<string, Record<string, SeenMark>>;
+      this.marks = new Map(Object.entries(raw).map(([sid, rooms]) => [sid, new Map(Object.entries(rooms))]));
+      this.revision = revision;
+      this.held = false;
     } catch {
-      // A missing or broken file starts empty: the warning just says less until the next delivery.
+      this.hold();
     }
+  }
+
+  private hold(): void {
+    if (!this.held) console.warn('[chatroom] Cursor storage unavailable or changed. Keeping new reads in memory until reload.');
+    this.held = true;
   }
 
   get(sessionId: string, roomId: string): SeenMark | undefined {
@@ -105,7 +113,7 @@ export class LastSeenStore {
   }
 
   private schedulePersist(): void {
-    if (!this.file || this.timer) return;
+    if (!this.file || this.timer || this.held) return;
     this.timer = setTimeout(() => {
       this.timer = undefined;
       this.persist();
@@ -115,16 +123,15 @@ export class LastSeenStore {
 
   private persist(): void {
     const file = this.file;
-    if (!file) return;
-    const snapshot: Record<string, Record<string, SeenMark>> = {};
-    for (const [sid, rooms] of this.marks) snapshot[sid] = Object.fromEntries(rooms);
-    this.chain = this.chain
-      .then(async () => {
-        await fs.mkdir(dirname(file), { recursive: true });
-        const tmp = `${file}.${process.pid}.tmp`;
-        await fs.writeFile(tmp, JSON.stringify(snapshot), { mode: 0o600 });
-        await fs.rename(tmp, file);
-      })
-      .catch(() => undefined);
+    if (!file || this.held) return;
+    const snapshot = JSON.stringify(Object.fromEntries(
+      Array.from(this.marks, ([sid, rooms]) => [sid, Object.fromEntries(rooms)])
+    ));
+    this.chain = this.chain.then(async () => {
+      if (this.held) return;
+      const revision = (await chatBackend(['--chat-cursors', 'save', file, this.revision], snapshot)).trim();
+      if (!/^[a-f0-9]{64}$/.test(revision)) throw new Error('Unconfirmed cursor save');
+      this.revision = revision;
+    }).catch(() => this.hold());
   }
 }

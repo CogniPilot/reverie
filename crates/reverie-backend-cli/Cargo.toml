@@ -22,6 +22,7 @@ nix = { workspace = true, features = ["fs", "user"] }
 reverie-contracts.workspace = true
 reverie-core.workspace = true
 reverie-host.workspace = true
+reverie-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shlex = "2.0.1"

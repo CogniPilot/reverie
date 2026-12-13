@@ -1500,6 +1500,7 @@ dependencies = [
  "reverie-contracts",
  "reverie-core",
  "reverie-host",
+ "reverie-store",
  "serde",
  "serde_json",
  "shlex",

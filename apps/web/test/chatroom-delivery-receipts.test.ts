@@ -3,7 +3,7 @@
  * (the composer emptied), and Codex's folded paste no longer hides a stranded line from the composer check.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { placeholderHoldsPrompt, promptStillInComposer, SubmitVerifier, type SubmitOutcome } from '../src/session-submit-verifier.js';
@@ -162,12 +162,35 @@ describe('LastSeenStore', () => {
     b.forget(undefined, 'r2');
     expect(b.get('s1', 'r2')).toBeUndefined();
     expect(b.get('s1', 'r1')).toBeDefined();
+    await b.flush();
+    const c = new LastSeenStore(file);
+    await c.load();
+    expect(c.get('s1', 'r2')).toBeUndefined();
+    expect(c.get('s1', 'r1')).toBeDefined();
   });
 
-  it('starts empty on a missing or broken file', async () => {
+  it('holds a stale writer without rolling back another session', async () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'seen-')), 'chat-last-seen.json');
+    const a = new LastSeenStore(file);
+    const b = new LastSeenStore(file);
+    await Promise.all([a.load(), b.load()]);
+    a.advance('s', 'r', { messageId: 'a', at: 100 });
+    b.advance('s', 'r', { messageId: 'b', at: 200 });
+    await b.flush();
+    await a.flush();
+    expect(JSON.parse(readFileSync(file, 'utf-8')).s.r.messageId).toBe('b');
+  });
+
+  it('starts empty on a missing file and preserves an unreadable snapshot', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'seen-'));
-    const s = new LastSeenStore(join(dir, 'nope.json'));
+    const file = join(dir, 'chat-digest-cursor.json');
+    const s = new LastSeenStore(file);
     await s.load();
     expect(s.get('s', 'r')).toBeUndefined();
+    writeFileSync(file, 'broken', { mode: 0o600 });
+    await s.load();
+    s.advance('s', 'r', { messageId: 'x', at: 123 });
+    await s.flush();
+    expect(readFileSync(file, 'utf-8')).toBe('broken');
   });
 });

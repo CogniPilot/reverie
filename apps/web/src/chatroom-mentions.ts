@@ -6,7 +6,7 @@
  * The service hands in each visible room's messages after the cursor, already capped, and says which rooms hit
  * their cap. Reading the feed never moves a seen mark, acknowledges delivery or resolves attention.
  */
-import { execFile } from 'node:child_process';
+import { chatBackend } from './chatroom-native.js';
 import { z } from 'zod';
 import { textMentions, type ChatMessage } from './chatroom-store.js';
 
@@ -76,16 +76,8 @@ const selection = z.object({
   next: z.object({ at: z.number().int(), id: z.string() }).optional(),
 }).strict();
 
-function selectPage(input: string): Promise<z.infer<typeof selection>> {
-  return new Promise((resolve, reject) => {
-    const child = execFile(process.env.REVERIE_MENTION_BACKEND ?? 'reverie-backend', ['--mention-page'],
-      { timeout: 2000, maxBuffer: 64 * 1024, env: { PATH: process.env.PATH } }, (error, stdout) => {
-        if (error) return reject(error);
-        try { resolve(selection.parse(JSON.parse(stdout))); } catch (invalid) { reject(invalid); }
-      });
-    child.stdin?.on('error', reject);
-    child.stdin?.end(input);
-  });
+async function selectPage(input: string): Promise<z.infer<typeof selection>> {
+  return selection.parse(JSON.parse(await chatBackend(['--mention-page'], input)));
 }
 
 export async function buildMentionFeed(

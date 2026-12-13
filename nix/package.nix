@@ -649,7 +649,7 @@ let
       makeWrapper ${pkgs.nodejs_22}/bin/node "$out/bin/reverie" \
         --prefix PATH : ${lib.getBin pkgs.util-linux}/bin \
         --set REVERIE_NATIVE_FRONT_BIN ${rustFront}/bin/reverie-front \
-        --set REVERIE_MENTION_BACKEND ${backendNativeCli}/bin/reverie-backend \
+        --set REVERIE_CHAT_BACKEND ${backendNativeCli}/bin/reverie-backend \
         --set REVERIE_RUST_ROUTE_HANDLER ${rustRouteHandler}/bin/reverie-route-handler \
         --add-flags "$out/lib/reverie/dist/index.js"
       runHook postInstall
