@@ -28,7 +28,7 @@ import { isBlockedAttachmentPath, isUnderTree, loadAttachmentGuardConfig } from 
 import { HTML_VIEW_PREFIX, htmlViewCapabilities } from '../../html-view-capabilities.js';
 import { ownerFor, readJsonConfig, SETTINGS_PATH } from '../route-helpers.js';
 import { isBroadHtmlViewRoot } from './html-view-routes.js';
-import { STATUS_PAGE_ROUTE } from '../../owner-auth/policy.js';
+import { statusPageRoute } from '../../owner-auth/route-policy.js';
 
 /** The setting that names the status pages. */
 export const STATUS_PAGES_SETTING = 'statusPages';
@@ -60,7 +60,7 @@ export function registerStatusPageRoutes(
 ): void {
   // GET only: no automatic HEAD route. The owner policy classifies this route 'owner' for every method, before
   // any handler runs, so only a signed-in owner reaches the settings lookup and the mint.
-  app.get(STATUS_PAGE_ROUTE, { exposeHeadRoute: false }, async (req, reply) => {
+  app.get(statusPageRoute(), { exposeHeadRoute: false }, async (req, reply) => {
     const { name } = req.params as { name: string };
     const refuse = (code: number, text: string) =>
       reply.code(code).header('Cache-Control', 'no-store').type('text/plain; charset=utf-8').send(text);

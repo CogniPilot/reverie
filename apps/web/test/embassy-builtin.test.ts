@@ -6,7 +6,7 @@ import { randomUUID, randomBytes, createHash } from 'node:crypto';
 import { BuiltinEmbassy, embassyAdvertisedOrigin } from '../src/embassy-builtin.js';
 import { EmbassyHost } from '../src/embassy-host.js';
 import { parsePairInvite } from '../src/embassy-pair-key.js';
-import { isEmbassyProtocolRoute } from '../src/embassy-public-routes.js';
+import { isEmbassyProtocolRoute } from '../src/owner-auth/route-policy.js';
 const dirs: string[] = [];
 afterEach(async () => {
   await Promise.all(dirs.splice(0).map((d) => fs.rm(d, { recursive: true, force: true })));

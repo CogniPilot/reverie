@@ -6,6 +6,10 @@ const OUTPUT_LIMIT = 2 * 1024 * 1024;
 export type OwnerAccountAction = 'edit' | 'claim' | 'repair-marker';
 type Outcome = { code: number | string | null; stdout: string };
 
+export function ownerNativeBinary(): string {
+  return process.env.REVERIE_OWNER_STORE_BIN || 'reverie-backend';
+}
+
 /** The native process owns the original flock through the read, update and durable reply. */
 export class OwnerAccountTransaction {
   private readonly child: ChildProcess;
@@ -16,7 +20,7 @@ export class OwnerAccountTransaction {
     if (marker) args.push(marker);
     let finish!: (value: Outcome) => void;
     this.exited = new Promise(resolve => { finish = resolve; });
-    this.child = execFile(process.env.REVERIE_OWNER_STORE_BIN || 'reverie-backend', args, {
+    this.child = execFile(ownerNativeBinary(), args, {
       env: { PATH: process.env.PATH }, timeout: Math.ceil(waitSeconds * 1000) + 5000, maxBuffer: OUTPUT_LIMIT,
     }, (error, stdout) => finish({ code: error ? error.code ?? null : 0, stdout }));
     // Final failure comes from the process result, including a refusal before it reads stdin.

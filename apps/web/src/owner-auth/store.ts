@@ -74,7 +74,7 @@ export interface OwnerAccount {
   policy: OwnerPolicy;
   /** Owner-set keepers (company employee ids): may nudge, interrupt and read any agent session. */
   keepers?: string[];
-  /** Owner-set admins (company employee ids): may call the admin routes (policy.ts ADMIN_ROUTES). */
+  /** Owner-set employee IDs that may call the native admin routes. */
   admins?: string[];
 }
 

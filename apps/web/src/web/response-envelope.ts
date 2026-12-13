@@ -7,7 +7,7 @@
  * One hook for the server and for tests that record its exact responses.
  */
 import type { FastifyInstance } from 'fastify';
-import { isEmbassyProtocolRoute } from '../embassy-public-routes.js';
+import { isEmbassyProtocolRoute } from '../owner-auth/route-policy.js';
 import { httpStatusForErrorCode, type ApiErrorCode } from '../types/api.js';
 
 export function installResponseEnvelope(app: FastifyInstance, basePath: string): void {

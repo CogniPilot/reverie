@@ -328,7 +328,7 @@ export function listAdmins(store: OwnerAuthStore): string[] {
 }
 
 /**
- * Let an agent call the admin routes (policy.ts ADMIN_ROUTES): its exact company employee id must be listed. Only this host command sets it, and it is audited.
+ * Let an agent use the native admin route allowlist. Only this audited host command adds an exact employee ID.
  */
 export async function addAdmin(store: OwnerAuthStore, entry: string): Promise<string[]> {
   if (!KEEPER_ENTRY.test(entry)) throw new OwnerAdminError('An admin is a company employee id');

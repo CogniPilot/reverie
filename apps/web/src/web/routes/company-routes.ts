@@ -136,7 +136,7 @@ export function registerCompanyRoutes(
     if (!verifiedOwner(req))
       throw new CompanyError('Only the company owner may configure employees or research', 403);
   };
-  // The owner, or an owner-set admin agent the policy let through (owner-auth/policy.ts ADMIN_ROUTES).
+  // The owner or an agent the owner granted access to the native admin routes.
   const ownerOrAdmin = (req: FastifyRequest): string => {
     const admin = adminGrant(req);
     if (admin) return `session ${admin}`;

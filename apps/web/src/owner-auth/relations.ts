@@ -22,7 +22,7 @@
  *   by the owner or a service, so neither can be self-declared.
  *
  * **admin** (not a session relation): the caller is bound to an employee on the owner-set admin list. The policy lets it call the few company and session routes on the
- * admin list (`policy.ts` ADMIN_ROUTES). Same sources as keeper: the list is set only by the host
+ * admin list. Same sources as keeper: the list is set only by the host
  * (`reverie owner admins`) and the binding only by the owner or a service. Never a name or a title.
  */
 import { readFileSync, statSync } from 'node:fs';
@@ -64,7 +64,7 @@ export interface Relations {
   upward(caller: string, target: string): boolean;
   /** Input only, any session: an owner-set keeper. */
   keeper(caller: string): boolean;
-  /** The admin routes (policy.ts ADMIN_ROUTES): an owner-set admin. */
+  /** Whether the owner granted the caller access to the native admin routes. */
   admin(caller: string): boolean;
 }
 

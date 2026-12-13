@@ -1,5 +1,5 @@
 import { dockerWorkerIdentityOf, dockerWorkerIdentityPresented } from '../../docker-worker-identity.js';
-import { isEmbassyProtocolRoute } from '../../embassy-public-routes.js';
+import { isEmbassyProtocolRoute } from '../../owner-auth/route-policy.js';
 import { isEmployeeRecoveryTransport } from '../../employee-recovery-service.js';
 import { isMuxMetadataTransport } from '../../mux-metadata-reconciliation.js';
 /**
