@@ -10,6 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod adoption;
+mod agent_update;
 mod apply;
 mod claim;
 mod invalid_create;
@@ -637,4 +638,16 @@ fn new_id() -> Result<String> {
     getrandom::getrandom(&mut raw)
         .map_err(|_| DeploymentError::new("DEPLOYMENT_ENTROPY_UNAVAILABLE"))?;
     Ok(raw.iter().map(|b| format!("{b:02x}")).collect())
+}
+fn is_uuid(value: &std::ffi::OsStr) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let value = value.as_bytes();
+    value.len() == 36
+        && value.iter().enumerate().all(|(index, byte)| {
+            if matches!(index, 8 | 13 | 18 | 23) {
+                *byte == b'-'
+            } else {
+                byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)
+            }
+        })
 }

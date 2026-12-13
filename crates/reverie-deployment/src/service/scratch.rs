@@ -166,7 +166,7 @@ fn owned_homes(category: &Path) -> Result<Vec<PathBuf>> {
     match fs::read_dir(category) {
         Ok(entries) => entries
             .filter_map(|entry| match entry {
-                Ok(entry) if !tree::is_uuid(&entry.file_name()) => None,
+                Ok(entry) if !is_uuid(&entry.file_name()) => None,
                 Ok(entry) => Some(Ok(entry.path())),
                 Err(error) => Some(Err(error.into())),
             })

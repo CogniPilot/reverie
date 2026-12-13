@@ -54,6 +54,17 @@ enum Action {
     },
     /// Create and inspect the candidate while the old console stays online.
     Prepare { operation: String },
+    /// Wait up to five minutes for one selected employee to activate this prepared release.
+    AwaitEmployee {
+        operation: String,
+        #[arg(long)]
+        employee: String,
+        /// Private empty directory for the verified live backup rehearsal.
+        #[arg(long)]
+        rehearsal_root: PathBuf,
+        #[arg(long, default_value = "90")]
+        cutover_budget_seconds: NonZeroU32,
+    },
     /// Reinspect a recorded sleeping candidate after a refused validation; never creates again.
     Confirm { operation: String },
     /// Retire only a historical v2 request proven invalid before Docker create.
@@ -183,6 +194,7 @@ fn rollback_command(args: &Arguments) -> Option<Vec<String>> {
     let operation = match &args.action {
         Command::Online(
             Action::Apply { operation, .. }
+            | Action::AwaitEmployee { operation, .. }
             | Action::ActivateRetained { operation, .. }
             | Action::Rollback { operation },
         ) => operation,
@@ -384,95 +396,111 @@ fn run(args: Arguments) -> Result<serde_json::Value, reverie_deployment::Deploym
         Command::Online(action) => action,
     };
     let mut service = DeploymentService::capture(&args.root)?;
-    let result: Result<serde_json::Value, reverie_deployment::DeploymentError> = (|| {
-        let value = match action {
-            Action::Preview {
-                image,
-                profile,
-                preserve_network_grants,
-                live_account_writers_fix_forward,
-                adopt_stale_claim,
-                expected_current_container,
-            } => serde_json::to_value(if let Some(previous) = adopt_stale_claim {
-                let mode = if live_account_writers_fix_forward {
-                    DeploymentPreviewMode::LiveAccountsFixForward
-                } else if preserve_network_grants {
-                    DeploymentPreviewMode::PreserveNetworks
-                } else {
-                    DeploymentPreviewMode::Ordinary
-                };
-                service.preview_adopting_stale_claim(
-                    &image,
-                    profile,
-                    mode,
-                    &previous,
-                    expected_current_container.as_deref().unwrap_or_default(),
-                )?
-            } else if live_account_writers_fix_forward {
-                service.preview_live_accounts_fix_forward(&image, profile)?
-            } else if preserve_network_grants {
-                service.preview_preserving_networks(&image, profile)?
-            } else {
-                service.preview_with_profile(&image, profile)?
-            })?,
-            Action::Prepare { operation } => serde_json::to_value(service.prepare(&operation)?)?,
-            Action::Confirm { operation } => serde_json::to_value(service.confirm(&operation)?)?,
-            Action::RecoverInvalidCreate { operation } => {
-                serde_json::to_value(service.recover_invalid_create(&operation)?)?
-            }
-            Action::ActivateRetained {
-                operation,
-                accept_unverified_backup: _,
-                stop_running_source,
-            } => serde_json::to_value(if stop_running_source {
-                service.activate_retained_from_running(&operation)?
-            } else {
-                service.activate_retained(&operation)?
-            })?,
-            Action::Apply {
-                operation,
-                skip_backup,
-                rehearsal_root,
-                compress_backup,
-                live_backup,
-                cutover_budget_seconds,
-            } => serde_json::to_value(if skip_backup {
-                service.apply_live_without_backup(&operation)?
-            } else if let Some(root) = rehearsal_root {
-                if let Some(seconds) = cutover_budget_seconds {
-                    service.apply_with_live_cutover_budget(&operation, &root, seconds)?
-                } else if live_backup {
-                    service.apply_with_live_backup(&operation, &root)?
-                } else if compress_backup {
-                    service.apply_with_compressed_backup(&operation, &root)?
-                } else {
-                    service.apply_with_rehearsal_root(&operation, &root)?
-                }
-            } else {
-                service.apply(&operation)?
-            })?,
-            Action::CheckStorage {
-                rehearsal_root,
-                compress_backup,
-            } => service.check_backup_storage(rehearsal_root.as_deref(), compress_backup)?,
-            Action::PruneDeployments { apply, keep } => {
-                service.prune_deployments(apply, usize::from(keep))?
-            }
-            Action::PruneScratch {
-                apply,
-                force_read_only,
-                lease_dirs,
-            } => service.prune_scratch(apply, force_read_only, &lease_dirs)?,
-            Action::PruneWorkspace {
-                apply,
-                min_age_days,
-                lease_dirs,
-            } => service.prune_workspace(apply, min_age_days, &lease_dirs)?,
-            Action::Rollback { operation } => serde_json::to_value(service.rollback(&operation)?)?,
-        };
-        Ok(value)
-    })();
+    let result = run_action(&mut service, action);
     finish(result, service.close())
+}
+
+fn run_action(
+    service: &mut DeploymentService,
+    action: Action,
+) -> Result<serde_json::Value, reverie_deployment::DeploymentError> {
+    let value = match action {
+        Action::Preview {
+            image,
+            profile,
+            preserve_network_grants,
+            live_account_writers_fix_forward,
+            adopt_stale_claim,
+            expected_current_container,
+        } => serde_json::to_value(if let Some(previous) = adopt_stale_claim {
+            let mode = if live_account_writers_fix_forward {
+                DeploymentPreviewMode::LiveAccountsFixForward
+            } else if preserve_network_grants {
+                DeploymentPreviewMode::PreserveNetworks
+            } else {
+                DeploymentPreviewMode::Ordinary
+            };
+            service.preview_adopting_stale_claim(
+                &image,
+                profile,
+                mode,
+                &previous,
+                expected_current_container.as_deref().unwrap_or_default(),
+            )?
+        } else if live_account_writers_fix_forward {
+            service.preview_live_accounts_fix_forward(&image, profile)?
+        } else if preserve_network_grants {
+            service.preview_preserving_networks(&image, profile)?
+        } else {
+            service.preview_with_profile(&image, profile)?
+        })?,
+        Action::Prepare { operation } => serde_json::to_value(service.prepare(&operation)?)?,
+        Action::AwaitEmployee {
+            operation,
+            employee,
+            rehearsal_root,
+            cutover_budget_seconds,
+        } => serde_json::to_value(service.await_employee(
+            &operation,
+            &employee,
+            &rehearsal_root,
+            cutover_budget_seconds,
+        )?)?,
+        Action::Confirm { operation } => serde_json::to_value(service.confirm(&operation)?)?,
+        Action::RecoverInvalidCreate { operation } => {
+            serde_json::to_value(service.recover_invalid_create(&operation)?)?
+        }
+        Action::ActivateRetained {
+            operation,
+            accept_unverified_backup: _,
+            stop_running_source,
+        } => serde_json::to_value(if stop_running_source {
+            service.activate_retained_from_running(&operation)?
+        } else {
+            service.activate_retained(&operation)?
+        })?,
+        Action::Apply {
+            operation,
+            skip_backup,
+            rehearsal_root,
+            compress_backup,
+            live_backup,
+            cutover_budget_seconds,
+        } => serde_json::to_value(if skip_backup {
+            service.apply_live_without_backup(&operation)?
+        } else if let Some(root) = rehearsal_root {
+            if let Some(seconds) = cutover_budget_seconds {
+                service.apply_with_live_cutover_budget(&operation, &root, seconds)?
+            } else if live_backup {
+                service.apply_with_live_backup(&operation, &root)?
+            } else if compress_backup {
+                service.apply_with_compressed_backup(&operation, &root)?
+            } else {
+                service.apply_with_rehearsal_root(&operation, &root)?
+            }
+        } else {
+            service.apply(&operation)?
+        })?,
+        Action::CheckStorage {
+            rehearsal_root,
+            compress_backup,
+        } => service.check_backup_storage(rehearsal_root.as_deref(), compress_backup)?,
+        Action::PruneDeployments { apply, keep } => {
+            service.prune_deployments(apply, usize::from(keep))?
+        }
+        Action::PruneScratch {
+            apply,
+            force_read_only,
+            lease_dirs,
+        } => service.prune_scratch(apply, force_read_only, &lease_dirs)?,
+        Action::PruneWorkspace {
+            apply,
+            min_age_days,
+            lease_dirs,
+        } => service.prune_workspace(apply, min_age_days, &lease_dirs)?,
+        Action::Rollback { operation } => serde_json::to_value(service.rollback(&operation)?)?,
+    };
+    Ok(value)
 }
 fn finish(
     result: Result<serde_json::Value, reverie_deployment::DeploymentError>,

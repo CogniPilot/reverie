@@ -194,26 +194,26 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
     const memberId = deps.company(owner).employees.find((e) => e.sessionId === sessionId)?.id;
     return { kind: 'agent', by: memberId ?? sessionId, sessionId, memberId, coordinator: isCoordinator(sessionId), owner };
   };
-  const currentEmployee = (c: Caller) => {
+  const currentEmployee = (c: Caller, company?: ReturnType<BoardDeps['company']>) => {
     if (c.kind !== 'agent' || !c.memberId || !ctx.sessions.has(c.sessionId)) return undefined;
-    const rows = deps.company(c.owner).employees;
+    const rows = (company ?? deps.company(c.owner)).employees;
     const matches = rows.filter(e => e.id === c.memberId && e.sessionId === c.sessionId);
     return matches.length === 1 && rows.filter(e => e.id === c.memberId).length === 1 &&
       rows.filter(e => e.sessionId === c.sessionId).length === 1 ? matches[0] : undefined;
   };
-  const permissions = (c: Caller) => c.kind === 'owner'
+  const permissions = (c: Caller, employee: ReturnType<typeof currentEmployee>) => c.kind === 'owner'
     ? { editBoardIssues: true, manageBoard: true, manageDecisions: true }
-    : effectiveBoardPermissions(currentEmployee(c), isCoordinator(c.sessionId));
-  const lead = (c: Caller) => permissions(c).manageBoard;
-  const requireDecisionManager = (c: Caller, what: string) => {
-    if (!permissions(c).manageDecisions) throw new BoardError(`Board decision permission required to ${what}`, 403);
+    : effectiveBoardPermissions(employee, isCoordinator(c.sessionId));
+  const lead = (c: Caller) => permissions(c, currentEmployee(c)).manageBoard;
+  const requireDecisionManager = (c: Caller, what: string, access = permissions(c, currentEmployee(c))) => {
+    if (!access.manageDecisions) throw new BoardError(`Board decision permission required to ${what}`, 403);
   };
   /** The caller's display name, for "recommended by". */
-  const nameOf = (c: Caller) =>
-    c.kind === 'owner' ? deps.company(c.owner).settings.ownerName || 'owner' : (deps.company(c.owner).employees.find((e) => e.id === c.memberId)?.name ?? c.by);
-  const identityOf = (c: Caller) => ({
+  const nameOf = (c: Caller, company = deps.company(c.owner)) =>
+    c.kind === 'owner' ? company.settings.ownerName || 'owner' : (company.employees.find((e) => e.id === c.memberId)?.name ?? c.by);
+  const identityOf = (c: Caller, company = deps.company(c.owner)) => ({
     kind: c.kind,
-    name: nameOf(c),
+    name: nameOf(c, company),
     ...(c.kind === 'agent' ? { sessionId: c.sessionId, employeeId: c.memberId } : {}),
   });
   /** Apply a card note to a target: a field given as null is removed, one left out is kept. */
@@ -230,21 +230,22 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       target.recommendation = { option: note.recommendation.option, reason: note.recommendation.reason ?? '', by };
     }
   };
-  const requireLead = (c: Caller, what: string) => {
-    if (!lead(c)) throw new BoardError(`Board management permission required to ${what}`, 403);
+  const requireLead = (c: Caller, what: string, access = permissions(c, currentEmployee(c))) => {
+    if (!access.manageBoard) throw new BoardError(`Board management permission required to ${what}`, 403);
   };
   // Called inside the serialized mutation and around its asynchronous audit. An
   // admission made before queuing must not outlive a changed employee binding/grant.
   const authorizeWrite = (c: Caller, op: string, detail: Record<string, unknown>, state: BoardState) => {
-    const access = permissions(c);
-    if (c.kind === 'agent' && !currentEmployee(c)) throw new BoardError('Current employee session required', 403);
+    const employee = currentEmployee(c);
+    const access = permissions(c, employee);
+    if (c.kind === 'agent' && !employee) throw new BoardError('Current employee session required', 403);
     if (op === 'decision-choose') {
       if (c.kind !== 'owner') throw new BoardError('Only the verified owner may choose a decision option', 403);
     } else if (op.startsWith('decision-') || op === 'poll-note') {
-      requireDecisionManager(c, 'update decision cards');
+      requireDecisionManager(c, 'update decision cards', access);
     } else if (op === 'issue-add' || op === 'issue-update' || op === 'win-add' || op === 'agent-update') {
       if (!access.editBoardIssues) throw new BoardError('Board issue editing permission required', 403);
-      if (op === 'issue-add' && detail.status !== 'triage') requireLead(c, 'plan an issue');
+      if (op === 'issue-add' && detail.status !== 'triage') requireLead(c, 'plan an issue', access);
       if (op === 'issue-update' && !access.manageBoard) {
         const issue = state.issues.find(i => i.id === detail.id);
         if (!issue || c.kind !== 'agent' || issue.owner !== c.memberId ||
@@ -265,8 +266,8 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
           throw new BoardError("Only the card's owner or a board lead records heads, bodies and gates", 403);
       }
     } else {
-      requireLead(c, 'manage the board');
-      if (op === 'import' && Number(detail.decisions) > 0) requireDecisionManager(c, 'import decision cards');
+      requireLead(c, 'manage the board', access);
+      if (op === 'import' && Number(detail.decisions) > 0) requireDecisionManager(c, 'import decision cards', access);
     }
     if (op === 'poll-note' && !visibleRooms(c).some(room => room.id === detail.roomId))
       throw new BoardError('Current poll room membership required', 403);
@@ -340,26 +341,28 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
   };
 
   // The caller's capabilities, as the full Board view and the capability-only route both report them.
-  const capabilitiesOf = async (c: Caller, at: number): Promise<AgentCapabilities> => {
-    const company = deps.company(c.owner);
-    const boardAccess = permissions(c);
+  const capabilitiesOf = async (c: Caller, at: number, company = deps.company(c.owner)): Promise<AgentCapabilities> => {
+    const employee = currentEmployee(c, company);
+    const boardAccess = permissions(c, employee);
+    const grants = employee?.permissions;
     return {
+      officeUpdate: 'prepared-v1',
       checkedAt: at,
       // The agent commands of the CLI built from this server's source, so a seat CLI can name what it lacks.
       cli: { commands: await agentCommandPaths().catch(() => [] as string[]) },
-      identity: identityOf(c),
+      identity: identityOf(c, company),
       board: { read: true, fileIssue: boardAccess.editBoardIssues, editBoardIssues: boardAccess.editBoardIssues,
         createDecision: structuredDecisionWrites && boardAccess.manageDecisions,
         clearDecision: boardAccess.manageDecisions, manageBoard: boardAccess.manageBoard,
         manageDecisions: boardAccess.manageDecisions,
         reason: !structuredDecisionWrites ? 'Structured decision writes are disabled; saved answers are preserved. Current Board grants still apply.' : 'Current owner-selected Board permissions; absent grants retain owner-made membership compatibility. Titles and plan/recovery grants confer no Board authority.' },
       company: {
-        manageOffice: c.kind === 'owner' || company.employees.find(e => e.id === c.memberId)?.permissions?.manageOffice === true,
-        recoverEmployees: c.kind === 'owner' || company.employees.find(e => e.id === c.memberId)?.permissions?.recoverEmployees === true,
-        moveOwnPlan: c.kind === 'owner' || !!company.employees.find(e => e.id === c.memberId && (e.permissions?.moveOwnPlan === true || e.permissions?.managePlans === true)),
-        managePlans: c.kind === 'owner' || company.employees.find(e => e.id === c.memberId)?.permissions?.managePlans === true,
-        manageGoals: c.kind === 'owner' || company.employees.find(e => e.id === c.memberId)?.permissions?.manageGoals === true,
-        manageModels: c.kind === 'owner' || company.employees.find(e => e.id === c.memberId)?.permissions?.manageModels === true,
+        manageOffice: c.kind === 'owner' || grants?.manageOffice === true,
+        recoverEmployees: c.kind === 'owner' || grants?.recoverEmployees === true,
+        moveOwnPlan: c.kind === 'owner' || grants?.moveOwnPlan === true || grants?.managePlans === true,
+        managePlans: c.kind === 'owner' || grants?.managePlans === true,
+        manageGoals: c.kind === 'owner' || grants?.manageGoals === true,
+        manageModels: c.kind === 'owner' || grants?.manageModels === true,
         goalPreconditions: 'Canonical Goal permission only. Requires verified Goal identity, private company storage, current same-company bindings and exact CAS. It does not control provider-native goals or grant verification, terminal decisions, adoption, grants or unblocker attestations.',
         planPreconditions: 'Grant admission only. Current owned live source/target bindings, non-vacation employees, supported single-company plan/account and handoff approval are checked again by the plan action. Self runtime refresh additionally requires the unchanged current account and runtime; it grants no installation or session-creation permission.',
       },
@@ -452,7 +455,7 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
         timeZone: company.settings.timeZone,
         ownerName: company.settings.ownerName,
         roster,
-        capabilities: await capabilitiesOf(c, at),
+        capabilities: await capabilitiesOf(c, at, company),
         // Same gate as GET /api/plans.
         planBurn: isAdmin(req) ? await planBurn(state) : null,
         polls,

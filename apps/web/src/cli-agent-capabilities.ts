@@ -102,7 +102,13 @@ export async function agentCapabilities(deps: AgentDeps, references = githubCred
         endpoint: 'POST /api/system/restart-website',
         body: { confirmed: true },
       },
-      redeploy: {
+      redeploy: capabilities.officeUpdate === 'prepared-v1' ? {
+        status: 'unknown',
+        reason: 'Requires a current boxed laptop and a one-use owner grant for the exact prepared release.',
+        endpoint: 'POST /api/company/office-update',
+        body: { operation: '<operation-id>', image: 'sha256:<image-id>', confirmed: true },
+        next: 'Check the host deployment receipt for completion. See /handbook/operations.',
+      } : {
         status: 'unavailable',
         reason:
           'The isolated-laptop updater is not yet connected to a reviewed host image-swap executor. A restart does not install source.',

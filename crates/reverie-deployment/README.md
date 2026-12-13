@@ -15,6 +15,38 @@ For other environment settings, preview refreshes image defaults and preserves
 values that differed from the previous defaults.
 Private environment values remain in the owner-only operation record.
 
+## Delegating activation of one prepared release
+
+The boxed single-user office and host client must both support the prepared
+update protocol. Use the normal owner preview, review and prepare steps first.
+Check the exact image, source, recovery limits, networks and profile. To let
+one employee choose the moment to proceed, run the following in the foreground
+instead of applying directly. Supply an empty private rehearsal directory.
+
+```console
+reverie-deployment --root ROOT await-employee OPERATION_ID --employee EMPLOYEE_UUID --rehearsal-root DIR --cutover-budget-seconds 120
+```
+
+For five minutes the host holds the deployment lock and listens on the existing
+private control mount. The selected employee may confirm the exact operation and
+image through the [office API](../../apps/web/src/web/public/handbook/operations.md#website-restart-versus-redeploy).
+The host verifies the running office process as peer. It trusts that office to
+authenticate the current laptop and assert the employee and session. The grant
+follows the employee across laptop sessions during this window. It gives no
+authority to build, choose another image, skip a backup or admit live account
+writers. No listener service is installed.
+
+The wait expires without a change if nobody accepts. An interrupted listener
+can leave a socket name occupied. Inspect the operation before recovery and
+never unlink a live socket. Once accepted, leave the host command running.
+The one-use acceptance record precedes the reply and live backup. If interrupted,
+inspect `reverie-deployment --root ROOT status OPERATION_ID` and the operation's
+`employee-accepted` receipt. Acceptance can survive a lost reply or precede a
+failure to start the backup. Only the normal deployment result establishes
+readiness. Existing rollback limits apply.
+
+## Image and device compatibility
+
 The existing GPU image has one fixed entrypoint ABI: `tini -g -s --`, the
 immutable `reverie-container-runtime` executable, then
 `/usr/local/bin/reverie-start`. Updating that profile may refresh the runtime's

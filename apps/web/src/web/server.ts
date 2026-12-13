@@ -133,6 +133,7 @@ import { EmployeeSupervisorStore } from '../employee-supervisor-store.js';
 import { SupervisorEscalations } from '../supervisor-escalation.js';
 import { officeEscalationPorts } from '../supervisor-escalation-office.js';
 import { SupervisorEscalationStore } from '../supervisor-escalation-store.js';
+import { registerOfficeUpdateRoutes } from './routes/office-update-routes.js';
 import { registerSupervisorEscalationRoutes } from './routes/supervisor-escalation-routes.js';
 import { OfficeSignInCopy, type SignInProvider } from '../plan-signin-office-copy.js';
 import {
@@ -1670,6 +1671,7 @@ export class WebServer extends EventEmitter {
     registerSystemRoutes(this.app, ctx, verifiedOwner, this.rustRouteChannel(SETTINGS), () => this.clientChurn.snapshot(), () =>
       modelContainerDown(this.modelContainer?.view())
     );
+    registerOfficeUpdateRoutes(this.app);
     registerLaptopPowerRoutes(this.app, {
       verifiedOwner,
       stopIntent: async () => {

@@ -595,6 +595,14 @@ impl DeploymentService {
         Err(DeploymentError::new("DEPLOYMENT_READINESS_UNCONFIRMED"))
     }
     pub(super) fn process_tree(&self, id: &str, required: bool) -> Result<()> {
+        self.verify_front_child(id, required, None)
+    }
+    pub(super) fn verify_front_child(
+        &self,
+        id: &str,
+        required: bool,
+        peer: Option<i32>,
+    ) -> Result<()> {
         let value = self.engine.json(
             "GET",
             &format!("/containers/{id}/top?ps_args=-eo%20pid,ppid,comm"),
@@ -611,7 +619,14 @@ impl DeploymentService {
             return require(front.is_empty(), "DEPLOYMENT_RESTORE_STILL_FRONT");
         }
         require(
-            front.len() == 1 && rows.iter().any(|r| r[2] == "node" && r[1] == front[0][0]),
+            front.len() == 1
+                && rows.iter().any(|r| {
+                    r[2] == "node"
+                        && r[1] == front[0][0]
+                        && peer.is_none_or(|pid| {
+                            r[0].as_str().and_then(|s| s.parse::<i32>().ok()) == Some(pid)
+                        })
+                }),
             "DEPLOYMENT_FRONT_PROCESS_UNCONFIRMED",
         )
     }

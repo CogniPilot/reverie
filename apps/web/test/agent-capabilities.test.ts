@@ -112,6 +112,7 @@ describe('current agent capability command', () => {
     const next = snapshot();
     next.board.createDecision = next.board.manageBoard = false;
     next.checkedAt = 2;
+    next.officeUpdate = 'prepared-v1';
     f.set(next);
     expect(await agentCapabilities(f.deps, refs)).toBe(0);
     expect(JSON.parse(f.output[1]).board.createDecision).toBe(false);
@@ -125,6 +126,9 @@ describe('current agent capability command', () => {
     expect(f.calls[0].bounds?.maxBytes).toBeLessThanOrEqual(64 * 1024);
     expect(f.calls.every((call) => call.body === undefined)).toBe(true);
     expect(JSON.parse(f.output[0]).website.redeploy.status).toBe('unavailable');
+    expect(JSON.parse(f.output[1]).website.redeploy).toMatchObject({
+      status: 'unknown', endpoint: 'POST /api/company/office-update',
+    });
     expect(JSON.parse(f.output[0]).website.restart.status).toBe('unknown');
   });
   it('asks an older server without the capability route for the Board, as before', async () => {

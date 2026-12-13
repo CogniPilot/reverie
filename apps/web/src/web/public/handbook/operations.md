@@ -65,9 +65,13 @@ Restart runs the same image; redeploy installs a different verified image. Neith
 
 Restart uses `POST /api/system/restart-website`, `{"confirmed":true}`, through your `REVERIE_API_URL`. The owner must list your exact session in broker `maintenanceSessions`; titles/Board access confer nothing. Cooldown: one minute. Reconnect and verify readiness. Global stop-everyone and shutdown remain owner-only; office management grants no host controls.
 
-Isolated-laptop automatic redeploy is unavailable: neither `reverie-request-update` nor the optional host-action queue supports it. Never mount the engine socket or copy owner passwords as a workaround.
+On a server advertising `officeUpdate: prepared-v1`, the owner can prepare a specific release and open a five-minute, one-use grant for one employee with `reverie-deployment await-employee`. Use the exact operation and full image ID supplied by the owner. From the selected employee's current laptop, run
 
-An owner-appointed host operator verifies source/image, current base, tests, scan and browser acceptance; preserves configuration, mounts, profiles, laptop/provider identities and broker; retains rollback; swaps only the website; publishes installed source/image, readiness and process-preservation receipts. Prepared is not LIVE. Future switches require an accepted release, bounded executor and receipts; restart grants cannot activate them.
+```bash
+reverie agent api POST /api/company/office-update --data '{"operation":"OPERATION_ID","image":"sha256:IMAGE_ID","confirmed":true}'
+```
+
+`ACCEPTED` means the host recorded the request. The live backup, rehearsal and website change follow. Have the host operator check the same operation for completion, including after a lost reply. Avoid retries until the receipt is known. This can briefly interrupt the website. Restart and Board grants confer no update permission. Never mount the engine socket or copy owner passwords.
 
 ## GitHub credentials
 

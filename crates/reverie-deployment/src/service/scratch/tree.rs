@@ -407,17 +407,5 @@ fn can_remove(name: &CStr, info: &Stat, kind: native::FileType, force_read_only:
         )
 }
 
-pub(super) fn is_uuid(value: &OsStr) -> bool {
-    let value = value.as_bytes();
-    value.len() == 36
-        && value.iter().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                *byte == b'-'
-            } else {
-                byte.is_ascii_digit() || (b'a'..=b'f').contains(byte)
-            }
-        })
-}
-
 #[cfg(test)]
 mod tests;
