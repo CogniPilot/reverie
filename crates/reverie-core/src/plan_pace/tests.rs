@@ -27,6 +27,33 @@ fn input(now: f64, used_percent: f64) -> ForecastInput<'static> {
 }
 
 #[test]
+fn chart_rates_match_every_prefix_across_gaps_and_imported_disorder() {
+    let window = WeeklyWindow::from_reset(Some(RESET));
+    let mut history: Vec<_> = (0..400)
+        .map(|i| Sample {
+            at: START
+                + f64::from(i - 5) * (HOUR_MS / 12.0)
+                + if i >= 200 { 8.0 * HOUR_MS } else { 0.0 },
+            weekly: f64::from(i % 120) / 4.0,
+            misattributed: i % 13 == 0,
+            reset_at: Some(if i % 11 == 0 { RESET + WEEK_MS } else { RESET }),
+        })
+        .collect();
+    history.retain(|sample| sample.at >= START && !sample.misattributed);
+    let duplicate = history[history.len() - 1];
+    let imported = history[100];
+    let ordered = history.clone();
+    history.extend([duplicate, imported]);
+    for readings in [ordered, history] {
+        let points = history_points(&readings, window);
+        assert_eq!(points.len(), readings.len());
+        for (i, point) in points.iter().enumerate() {
+            assert_eq!(point.rate, burn_rate(&readings[..=i], point.at, window));
+        }
+    }
+}
+
+#[test]
 fn forecasts_only_after_enough_time_to_establish_an_average() {
     let early = forecast(&input(START + 3.0 * HOUR_MS, 9.0));
     assert_eq!(early.burn_basis, None);

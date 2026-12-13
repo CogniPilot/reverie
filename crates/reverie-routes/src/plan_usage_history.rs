@@ -1,10 +1,13 @@
 //! Bounded private request from the plan sampler.
 use reverie_contracts::{
-    plan_forecast_v1,
+    plan_burn_v1, plan_forecast_v1,
     plan_usage_history_v1::{MAX_FILE_BYTES, MAX_REQUEST_BYTES, Reply, Request, Sample},
     subscription_profiles_v1::{Refusal, Response},
 };
-use reverie_core::plan_pace::{self, ForecastInput, UsageWindow};
+use reverie_core::{
+    plan_burn,
+    plan_pace::{self, ForecastInput, UsageWindow, WeeklyWindow},
+};
 
 pub fn refresh(raw: &[u8]) -> Result<Response, Refusal> {
     if raw.len() > MAX_REQUEST_BYTES {
@@ -66,11 +69,64 @@ fn forecast(
             .map(Into::into)
             .collect()
     });
+    let (agent_burn, burn_cache) = request.burn.as_ref().map_or((None, None), |input| {
+        let (report, cache) = agent_burn(input, &request.label, &samples, result.window, now);
+        (Some(report), Some(cache))
+    });
+    let conversion = agent_burn.as_ref().map_or_else(
+        || plan_burn::prior_conversion(&request.label).into(),
+        |report| report.conversion,
+    );
     plan_forecast_v1::Receipt {
         pace: result.into(),
         saved_reading_at: saved.map(|sample| sample.at),
         points,
+        conversion,
+        agent_burn,
+        burn_cache,
     }
+}
+
+fn agent_burn(
+    request: &plan_burn_v1::Request,
+    label: &str,
+    usage: &[plan_pace::Sample],
+    window: WeeklyWindow,
+    now: f64,
+) -> (plan_burn_v1::Report, plan_burn_v1::Cache) {
+    let samples: Vec<Vec<_>> = request
+        .sessions
+        .iter()
+        .map(|session| {
+            session
+                .costs
+                .iter()
+                .filter_map(plan_burn_v1::Cost::sample)
+                .collect()
+        })
+        .collect();
+    let sessions: Vec<_> = request
+        .sessions
+        .iter()
+        .zip(&samples)
+        .map(|(session, costs)| plan_burn::Session {
+            id: &session.id,
+            name: &session.name,
+            costs,
+        })
+        .collect();
+    let burn = plan_burn::measure(
+        &plan_burn::Input {
+            label,
+            usage,
+            sessions: &sessions,
+            window,
+            now,
+        },
+        request.cached.map(Into::into),
+    );
+    let cache = burn.check.into();
+    (burn.into(), cache)
 }
 
 fn forecast_sample(sample: &Sample) -> Option<plan_pace::Sample> {

@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PlanService } from '../src/plan-accounts.js';
-import { PlanCostTracker, burnCheck } from '../src/plan-agent-burn.js';
+import { PlanCostTracker } from '../src/plan-agent-burn.js';
 import { WEEK_MS } from '../src/plan-pace.js';
 
 const H = 3_600_000;
@@ -51,8 +51,6 @@ it('does not reuse another PlanService instance accuracy history for the same ac
   const second = make('second', false);
   const firstRow = (await first.rows()).accounts.find(row => row.id === 'acct-anthropic-cache-review')!;
   expect(firstRow.agentBurn?.burnCheck?.n).toBeGreaterThan(0);
-  expect(burnCheck({ provider: 'anthropic', label: 'cache-review', usage: [{ at: NOW, weekly: 0, resetAt: RESET }],
-    sessionCosts: [[]], weekReset: RESET, now: NOW })).toBeNull();
   const secondRow = (await second.rows()).accounts.find(row => row.id === 'acct-anthropic-cache-review')!;
   expect(secondRow.agentBurn?.burnCheck).toBeNull();
 });

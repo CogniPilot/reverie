@@ -37,6 +37,7 @@ pub mod office_plan;
 pub mod operations_v1;
 pub mod ops_command;
 pub mod perf_transition;
+pub mod plan_burn_v1;
 pub mod plan_forecast_v1;
 pub mod plan_usage_history_v1;
 pub mod profiles_v1;

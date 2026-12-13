@@ -5,7 +5,7 @@ mod history;
 
 pub use history::{Point, Sample, WeeklyWindow, burn_rate, history_points};
 
-const HOUR_MS: f64 = 3_600_000.0;
+pub(crate) const HOUR_MS: f64 = 3_600_000.0;
 pub const WEEK_MS: f64 = 7.0 * 24.0 * HOUR_MS;
 pub const BURN_WINDOW_MS: f64 = 6.0 * HOUR_MS;
 const MIN_AVERAGE_HOURS: f64 = 6.0;
@@ -169,14 +169,46 @@ pub fn recommend(
 }
 
 fn round1(value: f64) -> f64 {
+    round(value, 1)
+}
+
+pub(crate) fn round(value: f64, places: i32) -> f64 {
     // Keep the historical API's rounding toward positive infinity at a tie.
-    let scaled = value * 10.0;
+    let scale = 10.0_f64.powi(places);
+    let scaled = value * scale;
     let lower = scaled.floor();
     (if scaled - lower >= 0.5 {
         lower + 1.0
     } else {
         lower
-    }) / 10.0
+    }) / scale
+}
+
+pub(crate) fn hourly_slope<T>(
+    samples: &[T],
+    point: impl Fn(&T) -> (f64, f64),
+    min_span: f64,
+) -> Option<f64> {
+    let first = point(samples.first()?).0;
+    if point(samples.last()?).0 - first < min_span {
+        return None;
+    }
+    let count = samples.len() as f64;
+    let mean_x = samples
+        .iter()
+        .map(|sample| point(sample).0 - first)
+        .sum::<f64>()
+        / count;
+    let mean_y = samples.iter().map(|sample| point(sample).1).sum::<f64>() / count;
+    let mut cross = 0.0;
+    let mut squares = 0.0;
+    for sample in samples {
+        let (at, value) = point(sample);
+        let offset = at - first - mean_x;
+        cross += offset * (value - mean_y);
+        squares += offset * offset;
+    }
+    (squares != 0.0).then(|| ((cross / squares) * HOUR_MS).max(0.0))
 }
 
 #[cfg(test)]

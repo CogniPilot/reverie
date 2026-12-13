@@ -37,15 +37,7 @@ import type { BankedResets } from './usage-telemetry.js';
 import type { PlanBurn } from './board-types.js';
 import { suggestAccount, toMs, type PlanPace, type UsageWindow } from './plan-pace.js';
 import { PlanUsageHistory, type PlanForecastRequest, type UsageHistory, type UsageObservation } from './plan-usage-history.js';
-import {
-  cachedBurnCheck,
-  moveImpact,
-  planAgentBurn,
-  planConversion,
-  type BurnCheck,
-  type PlanAgentBurn,
-  type PlanCostTracker,
-} from './plan-agent-burn.js';
+import { moveImpact, type CostSample, type PlanAgentBurn, type PlanConversion, type PlanCostTracker } from './plan-agent-burn.js';
 
 export interface PlanAccount {
   /** The profile id when there is one, else `acct-<provider>-<name>`. */
@@ -274,10 +266,13 @@ function forecastWindow(window: UsageWindow | undefined) {
   return window && { usedPercent: window.usedPercentage, resetAt: toMs(window.resetAt) };
 }
 
+function costSessions(sessions: PlanSession[], costs: Record<string, CostSample[]>) {
+  return sessions.map(({ id, name }) => ({ id, name, costs: costs[id] ?? [] }))
+    .sort((a, b) => a.name.localeCompare(b.name));
+}
+
 export class PlanService {
   private readonly usage: PlanUsageHistory;
-  /** Each plan's last `burnCheck` from this service's own history, by account id (see `cachedBurnCheck`). */
-  private readonly burnChecks = new Map<string, { at: number; weekReset: number | null; check: BurnCheck | null }>();
 
   constructor(private readonly deps: PlanServiceDeps) {
     this.usage = new PlanUsageHistory(deps.historyRoot);
@@ -334,7 +329,7 @@ export class PlanService {
   async rows(includePoints = false) {
     const { catalogue, assigned: sessionsByAccount } = await this.assignedCatalogue();
     const now = this.now();
-    const readings = await Promise.all(
+    const providerReadings = Promise.all(
       catalogue.map((a) =>
         this.deps.reader.read(a.profile).catch(
           (): SubscriptionUsage => ({
@@ -348,6 +343,7 @@ export class PlanService {
         )
       )
     );
+    const [readings, costs] = await Promise.all([providerReadings, this.deps.costs?.snapshot() ?? null]);
     const observed = catalogue.map((account, i) => planReading(account, readings[i]));
     const observations = observed.flatMap(({ reading, source, asOf }, index): UsageObservation[] => {
       const weekly = reading.usage?.sevenDay?.usedPercentage;
@@ -355,49 +351,35 @@ export class PlanService {
       const sample = { account: catalogue[index].id, weekly, resetAt: toMs(reading.usage?.sevenDay?.resetAt) ?? undefined };
       return [source === 'provider' ? { ...sample, source } : { ...sample, source, asOf }];
     });
-    const forecasts = observed.map(({ reading, source }, index): PlanForecastRequest => ({
-      account: catalogue[index].id,
-      signedIn: signedIn(reading),
-      fiveHour: forecastWindow(reading.usage?.fiveHour),
-      sevenDay: forecastWindow(reading.usage?.sevenDay),
-      bankedExpiry: reading.usage?.bankedResets?.availableCount ? reading.usage.bankedResets.earliestExpiresAt : undefined,
-      allowSavedReading: catalogue[index].provider === 'anthropic' && source === null
-        && (reading.authState === 'signed-in' || reading.status === 'ready'),
-      includePoints,
-    }));
-    const [{ history, staleBefore, error, savedAt, projections }, costs] = await Promise.all([
-      this.usage.refresh(now, observations, forecasts),
-      this.deps.costs?.snapshot() ?? null,
-    ]);
+    const forecasts = observed.map(({ reading, source }, index): PlanForecastRequest => {
+      const { id, label, provider } = catalogue[index];
+      const anthropic = provider === 'anthropic';
+      return {
+        account: id,
+        label,
+        signedIn: signedIn(reading),
+        fiveHour: forecastWindow(reading.usage?.fiveHour),
+        sevenDay: forecastWindow(reading.usage?.sevenDay),
+        bankedExpiry: reading.usage?.bankedResets?.availableCount ? reading.usage.bankedResets.earliestExpiresAt : undefined,
+        allowSavedReading: anthropic && source === null
+          && (reading.authState === 'signed-in' || reading.status === 'ready'),
+        includePoints,
+        burn: anthropic && costs ? { sessions: costSessions(sessionsByAccount.get(id) ?? [], costs) } : undefined,
+      };
+    });
+    const { staleBefore, error, savedAt, projections } = await this.usage.refresh(now, observations, forecasts);
     const coordinators = new Set(this.deps.coordinatorIds());
     const points: Record<string, PlanBurn['points']> = Object.fromEntries(
       Object.entries(projections).flatMap(([account, receipt]) => receipt.points ? [[account, receipt.points]] : [])
     );
     const accounts = catalogue.map((a, i): PlanRow => {
       const { reading, source, asOf } = observed[i];
-      const samples = history[a.id] ?? [];
       const projected = projections[a.id];
       if (!projected) throw Error('The native plan forecast is unavailable');
       const { savedReadingAt, pace } = projected;
       const usageSource: PlanRow['usageSource'] = savedReadingAt === null ? source : 'history';
       const usageAsOf = savedReadingAt ?? asOf;
       const sessions = sessionsByAccount.get(a.id) ?? [];
-      const burnInput = costs && a.provider === 'anthropic'
-        ? {
-            provider: a.provider,
-            label: a.label,
-            usage: samples,
-            sessions: sessions.map((s) => ({ id: s.id, name: s.name, costs: costs[s.id] ?? [] })),
-            weekReset: pace.weekReset,
-            now,
-          }
-        : null;
-      const agentBurn = burnInput
-        ? planAgentBurn({
-            ...burnInput,
-            check: cachedBurnCheck(this.burnChecks, a.id, { ...burnInput, sessionCosts: burnInput.sessions.map((s) => s.costs) }),
-          })
-        : null;
       return {
         id: a.id,
         label: a.label,
@@ -419,10 +401,13 @@ export class PlanService {
         bankedResets: reading.usage?.bankedResets ?? null,
         sessions,
         orchestrator: sessions.some((s) => coordinators.has(s.id)),
-        agentBurn,
+        agentBurn: projected.agentBurn ?? null,
       };
     });
-    return { accounts, catalogue, points };
+    const conversions: Record<string, PlanConversion> = Object.fromEntries(
+      Object.entries(projections).map(([account, receipt]) => [account, receipt.conversion])
+    );
+    return { accounts, catalogue, points, conversions };
   }
 
   /** A copy of the per-account weekly usage samples. */
@@ -446,7 +431,7 @@ export class PlanService {
    * target plan is unknown, or the session has no work rate yet.
    */
   async moveImpact(sessionId: string, toId: string) {
-    const { accounts } = await this.rows();
+    const { accounts, conversions } = await this.rows();
     const from = accounts.find((r) => r.sessions.some((s) => s.id === sessionId));
     const to = accounts.find((r) => r.id === toId);
     const usdPerHour = from?.agentBurn?.agents.find((a) => a.sessionId === sessionId)?.usdPerHour ?? null;
@@ -459,17 +444,15 @@ export class PlanService {
     const side = (row: PlanRow) => ({
       used: row.pace.weekly,
       rate: rated(row) ? row.agentBurn!.realtimePerHour : (row.pace.burnPerHour ?? 0),
-      conversion:
-        row.agentBurn?.conversion ??
-        planConversion({ provider: row.provider, label: row.label, usage: [], sessionCosts: [], now, weekReset: row.pace.weekReset }),
+      conversion: conversions[row.id],
       budgetStop: row.pace.budgetStop,
     });
     const impact = moveImpact({ usdPerHour, from: side(from), to: side(to), now });
     return {
       sessionId,
       usdPerHour,
-      from: { id: from.id, label: from.label, rateBasis: rateBasis(from), conversion: side(from).conversion, ...impact.left },
-      to: { id: to.id, label: to.label, rateBasis: rateBasis(to), conversion: side(to).conversion, ...impact.joined },
+      from: { id: from.id, label: from.label, rateBasis: rateBasis(from), conversion: conversions[from.id], ...impact.left },
+      to: { id: to.id, label: to.label, rateBasis: rateBasis(to), conversion: conversions[to.id], ...impact.joined },
     };
   }
 

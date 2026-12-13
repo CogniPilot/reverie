@@ -1,6 +1,7 @@
 import { resolve } from 'node:path';
 import { nativeRequest } from './native-request.js';
 import type { PlanBurn } from './board-types.js';
+import type { BurnCheck, CostSample, PlanAgentBurn, PlanConversion } from './plan-agent-burn.js';
 import type { PlanPace, UsageSample } from './plan-pace.js';
 import { handlerPath } from './rust-routes/config.js';
 
@@ -12,18 +13,25 @@ export type UsageObservation = Reading & ({ source: 'provider' } | { source: 'st
 type Window = { usedPercent: number; resetAt: number | null };
 export interface PlanForecastRequest {
   account: string;
+  label: string;
   signedIn: boolean;
   fiveHour?: Window;
   sevenDay?: Window;
   bankedExpiry?: number | null;
   allowSavedReading: boolean;
   includePoints: boolean;
+  burn?: { sessions: { id: string; name: string; costs: CostSample[] }[] };
 }
+
+type BurnCache = { at: number; weekReset: number | null; check: BurnCheck | null };
 
 interface ForecastReceipt {
   pace: PlanPace;
   savedReadingAt: number | null;
   points?: PlanBurn['points'];
+  conversion: PlanConversion;
+  agentBurn?: PlanAgentBurn;
+  burnCache?: BurnCache;
 }
 
 interface Reply {
@@ -40,6 +48,7 @@ export class PlanUsageHistory {
   private chain: Promise<unknown> = Promise.resolve();
   private history: UsageHistory = {};
   private pending: UsageHistory = {};
+  private readonly checks = new Map<string, BurnCache>();
   private readonly root: string;
   savedAt: number | null = null;
   error: string | null = null;
@@ -62,7 +71,11 @@ export class PlanUsageHistory {
     let staleBefore: number | null = null;
     let projections: Reply['forecasts'] = {};
     try {
-      const input = JSON.stringify({ root: this.root, at, observations, pending: this.pending, forecasts });
+      const requests = forecasts.map((forecast) => ({
+        ...forecast,
+        burn: forecast.burn && { ...forecast.burn, cached: this.checks.get(forecast.account) },
+      }));
+      const input = JSON.stringify({ root: this.root, at, observations, pending: this.pending, forecasts: requests });
       const output = await nativeRequest(
         handlerPath(process.env), ['--plan-usage-history'], input, 32 * 1024 * 1024 + 1024
       );
@@ -72,6 +85,9 @@ export class PlanUsageHistory {
       if (reply.saved) this.savedAt = Date.now();
       staleBefore = reply.staleBefore;
       projections = reply.forecasts;
+      for (const [account, receipt] of Object.entries(projections)) {
+        if (receipt.burnCache) this.checks.set(account, receipt.burnCache);
+      }
       this.noteError(reply.errorCode);
     } catch {
       this.noteError('NATIVE_UNAVAILABLE');

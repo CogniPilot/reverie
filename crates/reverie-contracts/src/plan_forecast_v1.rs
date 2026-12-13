@@ -1,5 +1,6 @@
 //! Usage forecast input from the provider adapters and the existing Plans API
 //! projection. Reset and observation times are already in epoch milliseconds.
+use crate::plan_burn_v1;
 use reverie_core::plan_pace::{BurnBasis, Forecast, Point, Recommendation, UsageWindow};
 use serde::{Deserialize, Serialize};
 
@@ -23,12 +24,15 @@ impl From<&Window> for UsageWindow {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Request {
     pub account: String,
+    #[serde(default)]
+    pub label: String,
     pub signed_in: bool,
     pub five_hour: Option<Window>,
     pub seven_day: Option<Window>,
     pub banked_expiry: Option<f64>,
     pub allow_saved_reading: bool,
     pub include_points: bool,
+    pub burn: Option<plan_burn_v1::Request>,
 }
 
 #[derive(Serialize)]
@@ -38,6 +42,11 @@ pub struct Receipt {
     pub saved_reading_at: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub points: Option<Vec<PlotPoint>>,
+    pub conversion: plan_burn_v1::Conversion,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_burn: Option<plan_burn_v1::Report>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub burn_cache: Option<plan_burn_v1::Cache>,
 }
 
 #[derive(Serialize)]

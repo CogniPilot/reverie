@@ -8,7 +8,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { PlanBurn } from '../src/board-types.js';
-import { burnRate, suggestAccount, toMs, WEEK_MS, type PlanPace, type UsageSample, type UsageWindow } from '../src/plan-pace.js';
+import { suggestAccount, toMs, WEEK_MS, type PlanPace, type UsageSample, type UsageWindow } from '../src/plan-pace.js';
 import { handlerPath } from '../src/rust-routes/config.js';
 
 const H = 3600 * 1000;
@@ -50,6 +50,10 @@ function forecast(input: {
 }
 
 const planPace = (input: Parameters<typeof forecast>[0]) => forecast(input).pace;
+
+function burnRate(samples: UsageSample[], now: number, start: number, resetAt = start + WEEK_MS) {
+  return planPace({ signedIn: true, samples, now, sevenDay: { usedPercentage: 0, resetAt } }).burnPerHour;
+}
 
 describe('planPace', () => {
   it('computes elapsed, pace, burn and projection for an account half way through its week', () => {
@@ -114,24 +118,6 @@ describe('planPace', () => {
 });
 
 describe('burnRate', () => {
-  it('matches every prefix across window boundaries, mixed periods, gaps, duplicates and imported disorder', () => {
-    const history = Array.from({ length: 400 }, (_, i) => ({
-      at: START + (i - 5) * (H / 12) + (i >= 200 ? 8 * H : 0),
-      weekly: (i % 120) / 4,
-      misattributed: i % 13 === 0,
-      resetAt: i % 11 === 0 ? RESET + WEEK_MS : RESET,
-    }));
-    for (const samples of [history, [...history, history[399], history[100]]]) {
-      const visible = samples.filter((s) => !s.misattributed && s.at >= START);
-      const expected = visible.map((s, i) => burnRate(visible.slice(0, i + 1), s.at, START, RESET));
-      const result = forecast({
-        samples, signedIn: true, now: history[399].at,
-        sevenDay: { usedPercentage: history[399].weekly, resetAt: RESET },
-      });
-      expect(result.points.map((point) => point.rate)).toEqual(expected);
-    }
-  });
-
   it('ignores samples from before the window started (a reset) and too-short spans', () => {
     const now = START + 2 * H;
     expect(
