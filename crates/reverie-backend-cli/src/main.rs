@@ -6,7 +6,7 @@ mod mention_page;
 mod office;
 mod office_access;
 mod owner_account;
-mod owner_factor;
+mod owner_credential;
 mod password;
 mod persistent_ids;
 mod plan_report;
@@ -165,7 +165,7 @@ fn main() -> ExitCode {
         Some("--plan-report") if raw.next().is_none() => return plan_report::entry(),
         Some("--chat-cursors") => return chat_cursors::entry(raw.collect()),
         Some("--owner-account") => return owner_account::entry(raw.collect()),
-        Some("--owner-factor") => return owner_factor::entry(&raw.collect::<Vec<_>>()),
+        Some("--owner-credential") => return owner_credential::entry(&raw.collect::<Vec<_>>()),
         Some("--password-scrypt") if raw.next().is_none() => return password::entry(),
         Some("--office-route-policy") if raw.next().is_none() => return office_access::export(),
         Some("--mention-page") if raw.next().is_none() => return mention_page::entry(),

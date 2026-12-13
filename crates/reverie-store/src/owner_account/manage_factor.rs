@@ -2,12 +2,11 @@
 use super::{
     Operation,
     factor::{Authenticator, Step},
+    fields::{Fields, encode, read_fields, set},
     invalid, recovery, totp, transact,
 };
 use crate::error::Result;
-use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use serde_json::value::{RawValue, to_raw_value};
 use std::{borrow::Cow, path::Path, time::Duration};
 
 const ENROLLMENT_TTL_MS: u64 = 10 * 60 * 1_000;
@@ -105,21 +104,10 @@ struct RecoveryHash<'a> {
     hash: &'a str,
 }
 
-type Fields = IndexMap<String, Box<RawValue>>;
 type Edit = (Outcome, Option<Vec<u8>>);
 
-fn set(fields: &mut Fields, name: &str, value: &impl Serialize) -> Result<()> {
-    fields.insert(name.to_owned(), to_raw_value(value).map_err(|_| invalid())?);
-    Ok(())
-}
-
-fn read_fields(input: &[u8]) -> Result<Fields> {
-    serde_json::from_slice(input).map_err(|_| invalid())
-}
-
 fn commit(outcome: Outcome, fields: &Fields) -> Result<Edit> {
-    let bytes = serde_json::to_vec(fields).map_err(|_| invalid())?;
-    Ok((outcome, Some(bytes)))
+    Ok((outcome, Some(encode(fields)?)))
 }
 
 fn set_step(fields: &mut Fields, step: u64) -> Result<()> {

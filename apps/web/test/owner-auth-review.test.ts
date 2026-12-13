@@ -16,7 +16,7 @@ import { join } from 'node:path';
 import type { Socket } from 'node:net';
 import { base32Decode, hotp, totpStep } from './helpers/authenticator.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
-import { OwnerAuthService, current, ONE_TIME_TTL_MS, DECAY_MS } from '../src/owner-auth/service.js';
+import { OwnerAuthService, ONE_TIME_TTL_MS } from '../src/owner-auth/service.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
 import { classify, registerOwnerPolicy, OWNER_COOKIE, DEVICE_COOKIE } from '../src/owner-auth/policy.js';
 import { relations, runtimeLineage, type RelationSources } from '../src/owner-auth/relations.js';
@@ -248,14 +248,6 @@ describe('owner sign-in review fixes', () => {
       expect((await login(PASSWORD, '192.168.4.28')).json().data.next).toBe('second-factor');
     });
 
-    it('escalation decays: a success or a quiet day starts the bucket over', () => {
-      const locked = { failures: 0, lastFailureAt: 0, lockedUntil: 1000, lockouts: 5 };
-      expect(current(locked, 1000 + DECAY_MS).lockouts ?? 0).toBe(0);
-      expect(current({ failures: 4, lastFailureAt: 5, lockedUntil: 0, lockouts: 2 }, 5 + DECAY_MS).failures).toBe(0);
-      expect(current({ failures: 4, lastFailureAt: 5, lockedUntil: 0, lockouts: 2 }, 5 + DECAY_MS - 1).failures).toBe(
-        4
-      );
-    });
   });
 
   describe('H3: owner cookie writes from the console origin only; sandboxed web tabs', () => {

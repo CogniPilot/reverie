@@ -20,6 +20,7 @@ import { basename, dirname, join } from 'node:path';
 import type { PasswordHash } from '../types.js';
 import { OwnerAccountTransaction, type OwnerAccountAction } from './native-store.js';
 import { consumeOwnerFactor, manageOwnerFactor, type FactorAction, type OwnerFactor } from './native-factor.js';
+import { ownerRetry, type RetryAction } from './native-retry.js';
 
 const LOCK_WAIT_SECONDS = 10;
 
@@ -159,6 +160,11 @@ export class OwnerAuthStore {
 
   manageFactor(expected: Pick<OwnerAccount, 'accountId' | 'epoch' | 'totp'>, action: FactorAction, nowMs: number) {
     return this.enqueue(async () => manageOwnerFactor(await this.nativeAccountPath(false), this.lockWaitSeconds, expected, action, nowMs));
+  }
+
+  retry(expected: Pick<OwnerAccount, 'accountId' | 'epoch'>, action: RetryAction, bucket: string, nowMs: number) {
+    const invoke = async () => ownerRetry(await this.nativeAccountPath(false), this.lockWaitSeconds, expected, action, bucket, nowMs);
+    return action === 'admit' ? invoke() : this.enqueue(invoke);
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {

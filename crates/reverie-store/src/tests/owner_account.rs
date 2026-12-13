@@ -5,7 +5,7 @@ use crate::{
     owner_account::{
         Operation, Policy,
         factor::{self, Attempt, Factor, Outcome},
-        transact, verify_service,
+        retry, transact, verify_service,
     },
     private_fs::{CloseRole, Directory},
 };
@@ -330,4 +330,41 @@ fn concurrent_recovery_checks_consume_once_without_rewriting_other_state() {
         &format!(r#""{hash}","usedAt":30000}}"#),
     );
     assert_eq!(fs::read(&account).unwrap(), acknowledged.as_bytes());
+}
+
+#[test]
+fn retry_receipts_use_the_current_generation_without_rewriting_unrelated_fields() {
+    let tree = Tree::new();
+    let account = tree.root.join("owner-auth.json");
+    let initial = r#"{"policy":"enforce","epoch":3,"fallback":"\ud800","throttles":{"src:loopback":{"failures":2,"lastFailureAt":500,"lockedUntil":0}}}"#;
+    let _ = transact(&account, Operation::Claim, Duration::ZERO, |_| {
+        Ok(Some(initial.as_bytes().to_vec()))
+    })
+    .unwrap();
+    let call = |epoch, action, now| {
+        let request = serde_json::from_value(serde_json::json!({
+            "epoch": epoch, "action": action, "bucket": "src:loopback", "nowMs": now
+        }))
+        .unwrap();
+        retry::dispatch(&account, Duration::ZERO, &request).unwrap()
+    };
+    assert!(matches!(call(3, "admit", 1_000), retry::Receipt::Admitted));
+    assert!(matches!(
+        call(3, "failure", 1_000),
+        retry::Receipt::Failed { lockout: None }
+    ));
+    let saved = fs::read(&account).unwrap();
+    assert!(matches!(
+        call(3, "admit", 1_001),
+        retry::Receipt::Deferred {
+            retry_after_seconds: 1,
+            locked: false
+        }
+    ));
+    assert!(matches!(call(4, "success", 2_000), retry::Receipt::Changed));
+    assert_eq!(fs::read(&account).unwrap(), saved);
+    assert!(matches!(call(3, "success", 2_000), retry::Receipt::Cleared));
+    let cleared = fs::read_to_string(&account).unwrap();
+    assert!(cleared.contains(r#""fallback":"\ud800""#));
+    assert!(cleared.contains(r#""throttles":{}"#));
 }

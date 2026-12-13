@@ -1,7 +1,7 @@
-//! Private credential commands for the owner authenticator.
+//! Private owner credential operations.
 use reverie_store::{
     StoreError, StoreFault,
-    owner_account::{factor, manage_factor},
+    owner_account::{factor, manage_factor, retry},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
@@ -54,6 +54,7 @@ fn command(args: &[OsString]) -> Result<()> {
         .ok_or_else(|| ExitCode::from(2))?;
     let wait = Duration::from_millis(wait);
     let selected = match mode.to_str() {
+        Some("retry") => return send(retry::dispatch(path, wait, &read()?).map_err(store_error)?),
         Some("manage") => {
             return send(manage_factor::manage(path, wait, &read()?).map_err(store_error)?);
         }

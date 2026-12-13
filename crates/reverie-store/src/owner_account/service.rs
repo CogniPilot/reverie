@@ -1,6 +1,6 @@
 //! Authenticate a named service against the current owner account generation.
-use super::{Files, account_location, invalid};
-use crate::{error::Result, private_fs::Directory};
+use super::{invalid, read_account};
+use crate::error::Result;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -44,11 +44,7 @@ pub fn verify_service(path: &Path, token: &str) -> Result<Option<ServicePrincipa
     if token.is_empty() || token.len() > MAX_TOKEN_BYTES {
         return Ok(None);
     }
-    let (name, root) = account_location(path)?;
-    let lock = format!("{name}.lock");
-    let current = Files::new(name, &lock)
-        .account
-        .read_from(Directory::open_owner_writable(root)?)?;
+    let current = read_account(path)?;
     let Some(stamp) = current.stamp() else {
         return Ok(None);
     };

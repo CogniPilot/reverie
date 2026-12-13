@@ -6,8 +6,10 @@ use serde::Deserialize;
 use std::{fs::File, io, path::Path, time::Duration};
 
 pub mod factor;
+mod fields;
 pub mod manage_factor;
 mod recovery;
+pub mod retry;
 mod service;
 mod totp;
 pub use service::{ServicePrincipal, verify_service};
@@ -178,4 +180,12 @@ fn account_location(path: &Path) -> Result<(&str, &Path)> {
         .ok_or_else(invalid)?;
     need(name != MARKER, StoreFault::InvalidPath)?;
     Ok((name, path.parent().ok_or_else(invalid)?))
+}
+
+fn read_account(path: &Path) -> Result<Snapshot> {
+    let (name, root) = account_location(path)?;
+    let lock = format!("{name}.lock");
+    Files::new(name, &lock)
+        .account
+        .read_from(Directory::open_owner_writable(root)?)
 }

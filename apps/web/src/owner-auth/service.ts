@@ -33,7 +33,7 @@ import {
   sha256,
 } from './crypto.js';
 import type { FactorAction } from './native-factor.js';
-import type { OwnerAccount, OwnerAuthStore, OwnerPolicy, Throttle } from './store.js';
+import type { OwnerAccount, OwnerAuthStore, OwnerPolicy } from './store.js';
 
 const MessageOwnerAccountSchema = z.object({
   version: z.literal(1),
@@ -61,14 +61,6 @@ export const SESSION_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 export const CHALLENGE_TTL_MS = 5 * 60 * 1000;
 export const DEVICE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const ONE_TIME_TTL_MS = 30 * 60 * 1000;
-export const FREE_ATTEMPTS = 3;
-export const MAX_DELAY_MS = 5 * 60 * 1000;
-export const LOCKOUT_AFTER = 10;
-export const LOCKOUT_MS = 15 * 60 * 1000;
-export const MAX_LOCKOUT_MS = 24 * 60 * 60 * 1000;
-/** A bucket with no failure for this long starts over, escalation included. */
-export const DECAY_MS = 24 * 60 * 60 * 1000;
-export const MAX_BUCKETS = 200;
 export const MAX_CONCURRENT_VERIFICATIONS = 2;
 export const MIN_PASSWORD = 12;
 
@@ -110,41 +102,6 @@ export function sourceOf(ip: string): string {
   const address = ip.startsWith('::ffff:') ? ip.slice(7) : ip;
   if (address === '::1' || /^127\./.test(address)) return 'src:loopback';
   return `src:${address}`;
-}
-
-const EMPTY: Throttle = { failures: 0, lastFailureAt: 0, lockedUntil: 0, lockouts: 0 };
-
-/** When the next attempt may be checked, under the backoff and lockout rules (0 = now). */
-export function nextAttemptAt(state: Throttle): number {
-  if (state.lockedUntil) return state.lockedUntil;
-  if (state.failures < FREE_ATTEMPTS) return 0;
-  return state.lastFailureAt + Math.min(1000 * 2 ** (state.failures - FREE_ATTEMPTS), MAX_DELAY_MS);
-}
-
-/** An expired lockout is cleared; a bucket quiet for DECAY_MS starts over, escalation included. */
-export function current(state: Throttle | undefined, now: number): Throttle {
-  if (!state) return EMPTY;
-  if (!state.lockedUntil && state.lastFailureAt && now - state.lastFailureAt >= DECAY_MS) return EMPTY;
-  if (state.lockedUntil && now >= state.lockedUntil) {
-    return now - state.lockedUntil >= DECAY_MS ? EMPTY : { ...state, lockedUntil: 0, failures: 0 };
-  }
-  return state;
-}
-
-/** The state after one more failure at `now`. */
-export function afterFailure(state: Throttle | undefined, now: number): Throttle {
-  const base = current(state, now);
-  const failures = base.failures + 1;
-  if (failures >= LOCKOUT_AFTER) {
-    const lockouts = (base.lockouts ?? 0) + 1;
-    return {
-      failures: 0,
-      lastFailureAt: now,
-      lockedUntil: now + Math.min(LOCKOUT_MS * 2 ** (lockouts - 1), MAX_LOCKOUT_MS),
-      lockouts,
-    };
-  }
-  return { failures, lastFailureAt: now, lockedUntil: 0, lockouts: base.lockouts ?? 0 };
 }
 
 interface Session {
@@ -483,36 +440,22 @@ export class OwnerAuthService {
 
   // ── retry protection ────────────────────────────────────────────────────────
 
-  private bucketOf(account: OwnerAccount, bucket: string): Throttle {
-    return current(account.throttles?.[bucket], this.now());
-  }
-
-  private assertAllowed(account: OwnerAccount, bucket: string): void {
-    const now = this.now();
-    const state = this.bucketOf(account, bucket);
-    const until = nextAttemptAt(state);
-    if (until > now) {
-      throw new OwnerAuthError(
-        state.lockedUntil > now ? 'Too many failed attempts; try again later' : 'Wait before trying again',
-        429,
-        Math.ceil((until - now) / 1000)
-      );
-    }
-  }
-
-  /**
-   * Run one attempt for a bucket: refused at once if the bucket is throttled, already has an
-   * attempt in flight, or two password checks are already running. The reservation is taken
-   * before any await, so concurrent requests cannot all slip past the count.
-   */
   private async attempt<T>(bucket: string, scrypt: boolean, work: (account: OwnerAccount) => Promise<T>): Promise<T> {
     const account = this.requireAccount();
-    this.assertAllowed(account, bucket);
     if (this.busy.has(bucket)) throw new OwnerAuthError('Another attempt is in progress', 429, 1);
     if (scrypt && this.verifying >= MAX_CONCURRENT_VERIFICATIONS) throw new OwnerAuthError('Busy; try again', 429, 1);
     this.busy.add(bucket);
     if (scrypt) this.verifying++;
     try {
+      const receipt = await this.deps.store.retry(account, 'admit', bucket, this.now());
+      if (receipt.outcome === 'deferred') {
+        throw new OwnerAuthError(
+          receipt.locked ? 'Too many failed attempts; try again later' : 'Wait before trying again',
+          429, receipt.retryAfterSeconds,
+        );
+      }
+      if (receipt.outcome === 'changed') throw new OwnerAuthError('The owner account changed; try again', 409);
+      if (receipt.outcome !== 'admitted') throw new Error('Unexpected owner retry admission response');
       return await work(account);
     } finally {
       this.busy.delete(bucket);
@@ -520,34 +463,26 @@ export class OwnerAuthService {
     }
   }
 
-  private async fail(bucket: string, event: string, reason: string, ip?: string): Promise<never> {
-    const now = this.now();
-    const state = await this.deps.store.update((account) => {
-      const throttles = { ...(account.throttles ?? {}) };
-      throttles[bucket] = afterFailure(throttles[bucket], now);
-      account.throttles = prune(throttles, now);
-      return throttles[bucket];
-    });
+  private async fail(account: OwnerAccount, bucket: string, event: string, reason: string, ip?: string): Promise<never> {
+    const receipt = await this.deps.store.retry(account, 'failure', bucket, this.now());
+    if (receipt.outcome === 'changed') throw new OwnerAuthError('The owner account changed; try again', 409);
+    if (receipt.outcome !== 'failed') throw new Error('Unexpected owner retry failure response');
     await this.audit(event, { ip, bucket: bucketKind(bucket), reason });
-    if (state.lockedUntil > now && state.failures === 0) {
+    if (receipt.lockout) {
       await this.audit('lockout_started', {
         ip,
         bucket: bucketKind(bucket),
-        until: new Date(state.lockedUntil).toISOString(),
-        lockouts: state.lockouts,
+        until: new Date(receipt.lockout.until).toISOString(),
+        lockouts: receipt.lockout.count,
       });
     }
     throw new OwnerAuthError('Wrong credentials', 401);
   }
 
-  /** A success clears the bucket, escalation included. */
-  private async succeed(bucket: string): Promise<void> {
-    if (!this.account()?.throttles?.[bucket]) return;
-    await this.deps.store.update((account) => {
-      const throttles = { ...(account.throttles ?? {}) };
-      delete throttles[bucket];
-      account.throttles = throttles;
-    });
+  private async succeed(account: OwnerAccount, bucket: string): Promise<void> {
+    const receipt = await this.deps.store.retry(account, 'success', bucket, this.now());
+    if (receipt.outcome === 'changed') throw new OwnerAuthError('The owner account changed; try again', 409);
+    if (receipt.outcome !== 'cleared') throw new Error('Unexpected owner retry success response');
   }
 
   // ── login ───────────────────────────────────────────────────────────────────
@@ -580,7 +515,7 @@ export class OwnerAuthService {
         String(password ?? ''),
         userOk ? account.password : await this.dummyHash
       );
-      if (!userOk || !passwordOk) return this.fail(bucket, 'login_failed', 'bad_credentials', ip);
+      if (!userOk || !passwordOk) return this.fail(account, bucket, 'login_failed', 'bad_credentials', ip);
       if (account.mustChange && account.oneTimeExpiresAt && this.now() > account.oneTimeExpiresAt) {
         await this.audit('one_time_password_expired', { ip });
         throw new OwnerAuthError('The one-time password expired; ask the host for a new one', 401);
@@ -599,7 +534,7 @@ export class OwnerAuthService {
         return { next: 'second-factor', challenge };
       }
       if (device) await this.touchDevice(device);
-      await this.succeed(bucket);
+      await this.succeed(account, bucket);
       await this.audit('login_ok', { ip, restricted: account.mustChange, device: !!device });
       return { next: account.mustChange ? 'change-password' : 'done', session: this.newSession(account) };
     });
@@ -628,13 +563,13 @@ export class OwnerAuthService {
       } else if (input.recoveryCode !== undefined) {
         const outcome = await this.deps.store.consumeFactor(acc, 'recovery', String(input.recoveryCode), this.now());
         if (outcome === 'changed') throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
-        if (outcome !== 'accepted') return this.fail(pending.bucket, 'second_factor_failed', 'bad_recovery_code', ip);
+        if (outcome !== 'accepted') return this.fail(acc, pending.bucket, 'second_factor_failed', 'bad_recovery_code', ip);
         method = 'recovery';
       } else {
         throw new OwnerAuthError('Give a code from the authenticator app or a recovery code', 400);
       }
       this.challenges.delete(key);
-      await this.succeed(pending.bucket);
+      await this.succeed(acc, pending.bucket);
       const fresh = this.requireAccount();
       requireCurrentAuthenticator(acc, fresh);
       // A reset password (one-time) still has to be changed, even when two-step is on.
@@ -767,7 +702,7 @@ export class OwnerAuthService {
     return this.attempt(bucket, true, async (account) => {
       const currentPassword = String(input.current ?? '');
       if (!(await verifyPasswordHash(currentPassword, account.password))) {
-        return this.fail(bucket, 'password_change_failed', 'bad_current_password', ip);
+        return this.fail(account, bucket, 'password_change_failed', 'bad_current_password', ip);
       }
       // Username and password commit together; invalid choices consume no authenticator code.
       if (input.username !== undefined && typeof input.username !== 'string')
@@ -799,7 +734,7 @@ export class OwnerAuthService {
       this.sessions.clear();
       this.challenges.clear();
       this.closeEnded();
-      await this.succeed(bucket);
+      await this.succeed(updated, bucket);
       await this.audit('password_changed', { ip, kept_device: !!keepDevice });
       return this.newSession(updated);
     });
@@ -816,7 +751,7 @@ export class OwnerAuthService {
     switch (receipt.outcome) {
       case 'bad_code':
       case 'reused_code':
-        return this.fail(bucket, event, receipt.outcome, ip);
+        return this.fail(account, bucket, event, receipt.outcome, ip);
       case 'changed':
         throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
       case 'needs_code':
@@ -835,7 +770,7 @@ export class OwnerAuthService {
     return this.attempt(bucket, false, async (account) => {
       const receipt = await this.manageFactor(account, { kind: 'begin', code: code || undefined }, bucket, 'totp_replace_failed', ip);
       if (receipt.outcome !== 'begun') throw new Error('Unexpected authenticator enrollment response');
-      await this.succeed(bucket);
+      await this.succeed(account, bucket);
       return { secret: receipt.secret, url: otpauthUrl(receipt.secret, account.username) };
     });
   }
@@ -846,7 +781,7 @@ export class OwnerAuthService {
       const action = { kind: 'confirm', code, pending: account.totpPending } as const;
       const receipt = await this.manageFactor(account, action, bucket, 'totp_enrol_failed', ip);
       if (receipt.outcome !== 'confirmed') throw new Error('Unexpected authenticator confirmation response');
-      await this.succeed(bucket);
+      await this.succeed(account, bucket);
       await this.audit(receipt.replaced ? 'totp_replaced' : 'totp_enabled', { ip });
       return receipt.codes;
     });
@@ -857,7 +792,7 @@ export class OwnerAuthService {
     return this.attempt(bucket, false, async (account) => {
       const receipt = await this.manageFactor(account, { kind: 'rotate', code }, bucket, 'recovery_regenerate_failed', ip);
       if (receipt.outcome !== 'rotated') throw new Error('Unexpected recovery code rotation response');
-      await this.succeed(bucket);
+      await this.succeed(account, bucket);
       await this.audit('recovery_regenerated', { ip });
       return receipt.codes;
     });
@@ -867,11 +802,11 @@ export class OwnerAuthService {
     const bucket = this.sessionBucket(token);
     return this.attempt(bucket, true, async (account) => {
       if (!(await verifyPasswordHash(String(password ?? ''), account.password))) {
-        return this.fail(bucket, 'totp_disable_failed', 'bad_password', ip);
+        return this.fail(account, bucket, 'totp_disable_failed', 'bad_password', ip);
       }
       const receipt = await this.manageFactor(account, { kind: 'disable', code }, bucket, 'totp_disable_failed', ip);
       if (receipt.outcome !== 'disabled') throw new Error('Unexpected authenticator removal response');
-      await this.succeed(bucket);
+      await this.succeed(account, bucket);
       await this.audit('totp_disabled', { ip });
     });
   }
@@ -880,7 +815,7 @@ export class OwnerAuthService {
   private async useTotpCode(account: OwnerAccount, code: string, bucket: string, event: string, ip?: string): Promise<void> {
     if (!account.totp) throw new OwnerAuthError('Two-factor is not enabled', 400);
     const outcome = await this.deps.store.consumeFactor(account, 'totp', String(code ?? '').trim(), this.now());
-    if (outcome === 'bad_code' || outcome === 'reused_code') return this.fail(bucket, event, outcome, ip);
+    if (outcome === 'bad_code' || outcome === 'reused_code') return this.fail(account, bucket, event, outcome, ip);
     if (outcome === 'changed') throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
   }
 
@@ -958,11 +893,4 @@ export class OwnerAuthService {
 
 function bucketKind(bucket: string): string {
   return bucket.startsWith('src:') ? bucket : bucket.split(':')[0]; // never a device or session id
-}
-
-/** Drop quiet buckets and keep at most MAX_BUCKETS (the most recent). */
-function prune(throttles: Record<string, Throttle>, now: number): Record<string, Throttle> {
-  const live = Object.entries(throttles).filter(([, t]) => current(t, now) !== EMPTY);
-  live.sort((a, b) => b[1].lastFailureAt - a[1].lastFailureAt);
-  return Object.fromEntries(live.slice(0, MAX_BUCKETS));
 }

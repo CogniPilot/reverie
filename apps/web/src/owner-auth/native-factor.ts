@@ -26,7 +26,7 @@ export async function manageOwnerFactor(
 ) {
   const active = expected.totp && { secret: expected.totp.secret, enabledAt: expected.totp.enabledAt };
   const result = await runNativeCredential(
-    '--owner-factor',
+    '--owner-credential',
     ['manage', accountPath, String(Math.round(waitSeconds * 1000))],
     {
       expected: { accountId: expected.accountId, epoch: expected.epoch, active },
@@ -44,7 +44,7 @@ export async function consumeOwnerFactor(
   attempt: { accountId?: string; epoch: number; enabledAt: number; secret: string; code: string; nowMs: number },
 ) {
   const result = await runNativeCredential(
-    '--owner-factor',
+    '--owner-credential',
     [`consume-${factor}`, accountPath, String(Math.round(waitSeconds * 1000))],
     { ...attempt, code: Buffer.from(attempt.code, 'utf8').toString('utf8') },
   );

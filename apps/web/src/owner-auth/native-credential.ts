@@ -3,17 +3,17 @@ import { ownerNativeBinary } from './native-store.js';
 
 /** Credential material goes through anonymous stdin, outside arguments and environment. */
 export function runNativeCredential(
-  command: '--owner-factor' | '--password-scrypt',
+  command: '--owner-credential' | '--password-scrypt',
   args: readonly string[],
   input?: object,
 ): Promise<unknown> {
-  const unavailable = command === '--owner-factor'
-    ? 'The native owner authenticator is unavailable'
+  const unavailable = command === '--owner-credential'
+    ? 'The native owner credential service is unavailable'
     : 'The native password service is unavailable';
   return new Promise((resolve, reject) => {
     const child = execFile(ownerNativeBinary(), [command, ...args], {
       env: { PATH: process.env.PATH },
-      timeout: command === '--owner-factor' ? 15_000 : undefined,
+      timeout: command === '--owner-credential' ? 15_000 : undefined,
       maxBuffer: 2048,
     }, (error, stdout) => {
       if (error) {

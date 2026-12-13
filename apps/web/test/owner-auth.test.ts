@@ -13,10 +13,7 @@ import { base32Decode, hotp, totpStep } from './helpers/authenticator.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import {
   OwnerAuthService,
-  afterFailure,
-  nextAttemptAt,
   passwordProblem,
-  LOCKOUT_MS,
   SESSION_IDLE_MS,
   SESSION_MAX_MS,
 } from '../src/owner-auth/service.js';
@@ -33,22 +30,8 @@ import type { SessionPort } from '../src/web/ports/session-port.js';
 
 const USER = 'owner-test';
 const NEW_PASSWORD = 'synthetic-correct-horse-42';
+const LOCKOUT_MS = 15 * 60 * 1000;
 const AGENT = '0000002d-0035-4000-8000-000000000047';
-
-describe('backoff and lockout rules', () => {
-  it('allows three free attempts, then doubles the wait, then locks for 15 min and escalates', () => {
-    let state = { failures: 0, lastFailureAt: 0, lockedUntil: 0 } as Parameters<typeof afterFailure>[0];
-    const t = 1_000_000;
-    for (let i = 0; i < 3; i++) state = afterFailure(state, t);
-    expect(nextAttemptAt(state)).toBe(t + 1000);
-    state = afterFailure(state, t);
-    expect(nextAttemptAt(state)).toBe(t + 2000);
-    for (let i = 0; i < 6; i++) state = afterFailure(state, t);
-    expect(state.lockedUntil).toBe(t + LOCKOUT_MS);
-    for (let i = 0; i < 10; i++) state = afterFailure(state, t + LOCKOUT_MS + 1);
-    expect(state.lockedUntil).toBe(t + LOCKOUT_MS + 1 + 2 * LOCKOUT_MS); // the second lockout doubles
-  });
-});
 
 describe('owner sign-in', () => {
   let dir: string;
