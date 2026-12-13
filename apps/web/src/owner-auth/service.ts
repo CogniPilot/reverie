@@ -25,11 +25,9 @@ import type { BrowserInputIdentity } from '../browser-input-identity.js';
 import { z } from 'zod';
 import type { Socket } from 'node:net';
 import { hashPassword, verifyPasswordHash, normalizeUsername, isValidUsername } from '../user-store.js';
-import type { PasswordHash } from '../types.js';
 import {
   otpauthUrl,
   randomToken,
-  safeEqualText,
   sha256,
 } from './crypto.js';
 import type { FactorAction } from './native-factor.js';
@@ -193,8 +191,6 @@ export class OwnerAuthService {
   private lastGood: OwnerAccount | undefined;
   private warned = { missing: false, corrupt: false };
   private markerSynced: OwnerPolicy | undefined;
-  /** A wrong username costs the same as a wrong password. */
-  private dummyHash: Promise<PasswordHash> | undefined;
 
   constructor(private readonly deps: OwnerAuthDeps) {}
 
@@ -440,27 +436,30 @@ export class OwnerAuthService {
 
   // ── retry protection ────────────────────────────────────────────────────────
 
+  private async inBucket<T>(bucket: string, work: () => Promise<T>): Promise<T> {
+    if (this.busy.has(bucket)) throw new OwnerAuthError('Another attempt is in progress', 429, 1);
+    this.busy.add(bucket);
+    try { return await work(); }
+    finally { this.busy.delete(bucket); }
+  }
+
+  private async withVerification<T>(scrypt: boolean, work: () => Promise<T>): Promise<T> {
+    if (!scrypt) return work();
+    if (this.verifying >= MAX_CONCURRENT_VERIFICATIONS) throw new OwnerAuthError('Busy; try again', 429, 1);
+    this.verifying++;
+    try { return await work(); }
+    finally { this.verifying--; }
+  }
+
   private async attempt<T>(bucket: string, scrypt: boolean, work: (account: OwnerAccount) => Promise<T>): Promise<T> {
     const account = this.requireAccount();
-    if (this.busy.has(bucket)) throw new OwnerAuthError('Another attempt is in progress', 429, 1);
-    if (scrypt && this.verifying >= MAX_CONCURRENT_VERIFICATIONS) throw new OwnerAuthError('Busy; try again', 429, 1);
-    this.busy.add(bucket);
-    if (scrypt) this.verifying++;
-    try {
+    return this.inBucket(bucket, () => this.withVerification(scrypt, async () => {
       const receipt = await this.deps.store.retry(account, 'admit', bucket, this.now());
-      if (receipt.outcome === 'deferred') {
-        throw new OwnerAuthError(
-          receipt.locked ? 'Too many failed attempts; try again later' : 'Wait before trying again',
-          429, receipt.retryAfterSeconds,
-        );
-      }
+      if (receipt.outcome === 'deferred') throw retryError(receipt);
       if (receipt.outcome === 'changed') throw new OwnerAuthError('The owner account changed; try again', 409);
       if (receipt.outcome !== 'admitted') throw new Error('Unexpected owner retry admission response');
-      return await work(account);
-    } finally {
-      this.busy.delete(bucket);
-      if (scrypt) this.verifying--;
-    }
+      return work(account);
+    }));
   }
 
   private async fail(account: OwnerAccount, bucket: string, event: string, reason: string, ip?: string): Promise<never> {
@@ -505,39 +504,39 @@ export class OwnerAuthService {
   }
 
   async login(username: string, password: string, ip: string, deviceCookie?: string): Promise<LoginResult> {
-    const device = this.deviceId(deviceCookie);
-    // A remembered device has its own bucket, so a locked network source cannot lock it out.
-    const bucket = device ? `dev:${device}` : sourceOf(ip);
-    return this.attempt(bucket, true, async (account) => {
-      const userOk = safeEqualText(normalizeUsername(username), account.username);
-      this.dummyHash ??= hashPassword('not-a-real-password', OWNER_SCRYPT_PARAMS);
-      const passwordOk = await verifyPasswordHash(
-        String(password ?? ''),
-        userOk ? account.password : await this.dummyHash
-      );
-      if (!userOk || !passwordOk) return this.fail(account, bucket, 'login_failed', 'bad_credentials', ip);
-      if (account.mustChange && account.oneTimeExpiresAt && this.now() > account.oneTimeExpiresAt) {
-        await this.audit('one_time_password_expired', { ip });
-        throw new OwnerAuthError('The one-time password expired; ask the host for a new one', 401);
-      }
-      // A host-issued one-time password does not skip 2FA: only `reverie owner reset-2fa` removes it.
-      if (account.totp && !device) {
-        for (const [key, value] of this.challenges) if (value.expiresAt <= this.now()) this.challenges.delete(key);
-        if (this.challenges.size >= 256) throw new OwnerAuthError('Too many pending sign-ins; try again later', 429);
-        const challenge = randomToken();
-        this.challenges.set(sha256(challenge), {
-          expiresAt: this.now() + CHALLENGE_TTL_MS,
-          epoch: account.epoch,
-          bucket,
-        });
-        await this.audit('password_ok_second_factor_required', { ip });
-        return { next: 'second-factor', challenge };
-      }
-      if (device) await this.touchDevice(device);
-      await this.succeed(account, bucket);
-      await this.audit('login_ok', { ip, restricted: account.mustChange, device: !!device });
-      return { next: account.mustChange ? 'change-password' : 'done', session: this.newSession(account) };
+    const account = this.requireAccount();
+    return this.withVerification(true, async () => {
+      const device = await this.deps.store.loginDevice(account, deviceCookie, this.now());
+      const bucket = device ? `dev:${device}` : sourceOf(ip);
+      return this.inBucket<LoginResult>(bucket, async () => {
+        const decision = await this.deps.store.verifyLogin(account, {
+          username: normalizeUsername(username), password: String(password ?? ''), cookie: deviceCookie, bucket,
+        }, () => this.now());
+        switch (decision.outcome) {
+          case 'deferred': throw retryError(decision);
+          case 'changed': throw new OwnerAuthError('The owner account or remembered device changed; try again', 409);
+          case 'invalid': return this.fail(account, bucket, 'login_failed', 'bad_credentials', ip);
+          case 'expired':
+            await this.audit('one_time_password_expired', { ip });
+            throw new OwnerAuthError('The one-time password expired; ask the host for a new one', 401);
+          case 'second_factor': return this.beginSignInChallenge(account, bucket, ip);
+          case 'verified':
+            await this.succeed(account, bucket);
+            await this.audit('login_ok', { ip, restricted: decision.restricted, device: decision.remembered });
+            return { next: decision.restricted ? 'change-password' : 'done', session: this.newSession(account) };
+        }
+      });
     });
+  }
+
+  private async beginSignInChallenge(account: OwnerAccount, bucket: string, ip: string): Promise<LoginResult> {
+    const now = this.now();
+    for (const [key, value] of this.challenges) if (value.expiresAt <= now) this.challenges.delete(key);
+    if (this.challenges.size >= 256) throw new OwnerAuthError('Too many pending sign-ins; try again later', 429);
+    const challenge = randomToken();
+    this.challenges.set(sha256(challenge), { expiresAt: now + CHALLENGE_TTL_MS, epoch: account.epoch, bucket });
+    await this.audit('password_ok_second_factor_required', { ip });
+    return { next: 'second-factor', challenge };
   }
 
   /** Second step: a TOTP code (never the same step twice) or an unused recovery code. */
@@ -719,7 +718,7 @@ export class OwnerAuthService {
         await this.useTotpCode(account, input.code, bucket, 'password_change_failed', ip);
       }
       const hash = await hashPassword(text, OWNER_SCRYPT_PARAMS);
-      const keepDevice = this.deviceId(input.deviceCookie);
+      const keepDevice = await this.deps.store.loginDevice(account, input.deviceCookie, this.now());
       const updated = await this.deps.store.update((a) => {
         requireCurrentAuthenticator(account, a);
         a.username = username;
@@ -840,21 +839,6 @@ export class OwnerAuthService {
     return `${id}.${secret}`;
   }
 
-  /** The id of the remembered device behind a cookie, if the cookie is genuine and unexpired. */
-  private deviceId(cookie: string | undefined): string | undefined {
-    if (!cookie || !cookie.includes('.')) return undefined;
-    const [id, secret] = cookie.split('.', 2);
-    const device = this.account()?.devices.find((d) => d.id === id);
-    return device && device.expiresAt > this.now() && safeEqualText(device.hash, sha256(secret)) ? id : undefined;
-  }
-
-  private async touchDevice(id: string): Promise<void> {
-    await this.deps.store.update((a) => {
-      const d = a.devices.find((x) => x.id === id);
-      if (d) d.lastSeenAt = this.now();
-    });
-  }
-
   devices(): Array<Omit<OwnerAccount['devices'][number], 'hash'>> {
     const now = this.now();
     return (this.account()?.devices ?? []).filter((d) => d.expiresAt > now).map(({ hash: _hash, ...rest }) => rest);
@@ -889,6 +873,13 @@ export class OwnerAuthService {
         : {}),
     };
   }
+}
+
+function retryError(receipt: { locked: boolean; retryAfterSeconds: number }): OwnerAuthError {
+  return new OwnerAuthError(
+    receipt.locked ? 'Too many failed attempts; try again later' : 'Wait before trying again',
+    429, receipt.retryAfterSeconds,
+  );
 }
 
 function bucketKind(bucket: string): string {

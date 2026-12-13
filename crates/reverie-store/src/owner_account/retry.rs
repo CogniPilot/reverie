@@ -145,8 +145,8 @@ fn current_account<'a>(input: Option<&'a [u8]>, request: &Request) -> Result<Opt
     )
 }
 
-fn buckets(account: &Account<'_>) -> Result<Fields> {
-    account.throttles.map_or_else(
+fn buckets(throttles: Option<&RawValue>) -> Result<Fields> {
+    throttles.map_or_else(
         || Ok(Fields::new()),
         |raw| read_fields(raw.get().as_bytes()),
     )
@@ -170,15 +170,29 @@ fn admit(path: &Path, request: &Request) -> Result<Receipt> {
     let Some(account) = current_account(snapshot.existing(), request)? else {
         return Ok(Receipt::Changed);
     };
-    let state = state(&buckets(&account)?, &request.bucket, request.now_ms)?;
+    Ok(
+        match delay(account.throttles, &request.bucket, request.now_ms)? {
+            Some((retry_after_seconds, locked)) => Receipt::Deferred {
+                retry_after_seconds,
+                locked,
+            },
+            None => Receipt::Admitted,
+        },
+    )
+}
+
+pub(super) fn delay(
+    throttles: Option<&RawValue>,
+    bucket: &str,
+    now: u64,
+) -> Result<Option<(u64, bool)>> {
+    let buckets = throttles.map_or_else(
+        || Ok(Fields::new()),
+        |raw| read_fields(raw.get().as_bytes()),
+    )?;
+    let state = state(&buckets, bucket, now)?;
     let until = state.next_at();
-    if until <= request.now_ms {
-        return Ok(Receipt::Admitted);
-    }
-    Ok(Receipt::Deferred {
-        retry_after_seconds: (until - request.now_ms).div_ceil(SECOND_MS),
-        locked: state.locked_until > request.now_ms,
-    })
+    Ok((until > now).then(|| ((until - now).div_ceil(SECOND_MS), state.locked_until > now)))
 }
 
 fn prune(buckets: Fields, now: u64) -> Result<Fields> {
@@ -202,7 +216,7 @@ fn settle(
     account: &Account<'_>,
     request: &Request,
 ) -> Result<(Receipt, Option<Vec<u8>>)> {
-    let mut buckets = buckets(account)?;
+    let mut buckets = buckets(account.throttles)?;
     let (receipt, next) = match request.action {
         Action::Failure => {
             let now = request.now_ms;

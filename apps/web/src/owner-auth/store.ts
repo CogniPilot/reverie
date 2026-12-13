@@ -21,6 +21,7 @@ import type { PasswordHash } from '../types.js';
 import { OwnerAccountTransaction, type OwnerAccountAction } from './native-store.js';
 import { consumeOwnerFactor, manageOwnerFactor, type FactorAction, type OwnerFactor } from './native-factor.js';
 import { ownerRetry, type RetryAction } from './native-retry.js';
+import { lookupLoginDevice, verifyOwnerLogin, type PasswordAttempt } from './native-login.js';
 
 const LOCK_WAIT_SECONDS = 10;
 
@@ -160,6 +161,15 @@ export class OwnerAuthStore {
 
   manageFactor(expected: Pick<OwnerAccount, 'accountId' | 'epoch' | 'totp'>, action: FactorAction, nowMs: number) {
     return this.enqueue(async () => manageOwnerFactor(await this.nativeAccountPath(false), this.lockWaitSeconds, expected, action, nowMs));
+  }
+
+  async loginDevice(expected: Pick<OwnerAccount, 'accountId' | 'epoch'>, cookie: string | undefined, nowMs: number) {
+    if (!cookie) return undefined;
+    return lookupLoginDevice(await this.nativeAccountPath(false), expected, cookie, nowMs);
+  }
+
+  async verifyLogin(expected: Pick<OwnerAccount, 'accountId' | 'epoch'>, attempt: PasswordAttempt, now: () => number) {
+    return verifyOwnerLogin(await this.nativeAccountPath(false), this.lockWaitSeconds, expected, attempt, now);
   }
 
   retry(expected: Pick<OwnerAccount, 'accountId' | 'epoch'>, action: RetryAction, bucket: string, nowMs: number) {

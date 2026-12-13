@@ -1,9 +1,10 @@
 //! Private owner credential operations.
+use super::password;
 use reverie_store::{
     StoreError, StoreFault,
-    owner_account::{factor, manage_factor, retry},
+    owner_account::{factor, login, manage_factor, retry},
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
     ffi::OsString,
     io::{self, Read, Write},
@@ -13,7 +14,14 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const MAX_INPUT: usize = 4096;
+const MAX_INPUT: usize = 32 * 1024;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OwnerLogin {
+    request: login::Request,
+    password: String,
+}
 type Result<T> = std::result::Result<T, ExitCode>;
 
 fn read<T: DeserializeOwned>() -> Result<T> {
@@ -54,6 +62,19 @@ fn command(args: &[OsString]) -> Result<()> {
         .ok_or_else(|| ExitCode::from(2))?;
     let wait = Duration::from_millis(wait);
     let selected = match mode.to_str() {
+        Some("login-device") => {
+            return send(login::lookup_device(path, &read()?).map_err(store_error)?);
+        }
+        Some("login") => {
+            let input: OwnerLogin = read()?;
+            let password = Zeroizing::new(input.password);
+            return send(
+                login::authenticate(path, wait, &input.request, |record| {
+                    password::verify_installed(&password, record)
+                })
+                .map_err(store_error)?,
+            );
+        }
         Some("retry") => return send(retry::dispatch(path, wait, &read()?).map_err(store_error)?),
         Some("manage") => {
             return send(manage_factor::manage(path, wait, &read()?).map_err(store_error)?);

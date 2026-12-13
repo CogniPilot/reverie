@@ -15,7 +15,7 @@ const passwordRecord = z.strictObject({
 
 // The original scrypt calls shared libuv's bounded worker pool.
 const poolSize = Number.parseInt(process.env.UV_THREADPOOL_SIZE ?? '', 10);
-const passwordWorkers = createConcurrencyLimiter(Math.min(1024, poolSize > 0 ? poolSize : 4));
+export const passwordWorkers = createConcurrencyLimiter(Math.min(1024, poolSize > 0 ? poolSize : 4));
 
 export function derivePasswordHash(
   password: string,

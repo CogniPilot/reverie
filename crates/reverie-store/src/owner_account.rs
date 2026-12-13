@@ -7,6 +7,7 @@ use std::{fs::File, io, path::Path, time::Duration};
 
 pub mod factor;
 mod fields;
+pub mod login;
 pub mod manage_factor;
 mod recovery;
 pub mod retry;

@@ -2,7 +2,7 @@
 use base64::{Engine, prelude::BASE64_STANDARD};
 use scrypt::{Params, scrypt};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{
     io::{self, Read, Write},
     process::ExitCode,
@@ -101,6 +101,20 @@ fn verify(password: &[u8], record: Record<'_>) -> Option<bool> {
     Some(bool::from(derived.as_slice().ct_eq(expected.as_slice())))
 }
 
+pub(super) fn verify_installed(encoded: &str, record: &RawValue) -> bool {
+    let record = serde_json::from_str(record.get()).ok();
+    verify_encoded(encoded, record)
+}
+
+fn verify_encoded(encoded: &str, record: Option<Record<'_>>) -> bool {
+    BASE64_STANDARD
+        .decode(encoded)
+        .ok()
+        .zip(record)
+        .and_then(|(bytes, record)| verify(&Zeroizing::new(bytes), record))
+        .unwrap_or(false)
+}
+
 fn run(input: Request<'_>) -> Option<Value> {
     match input {
         Request::Derive { password, cost } => {
@@ -112,14 +126,7 @@ fn run(input: Request<'_>) -> Option<Value> {
                 json!({ "algo": "scrypt", "N": cost.n, "r": cost.r, "p": cost.p, "salt": hex(&salt), "hash": hex(&hash) }),
             )
         }
-        Request::Verify { password, record } => {
-            let result = BASE64_STANDARD
-                .decode(password)
-                .ok()
-                .and_then(|bytes| verify(&Zeroizing::new(bytes), record))
-                .unwrap_or(false);
-            Some(json!(result))
-        }
+        Request::Verify { password, record } => Some(json!(verify_encoded(password, Some(record)))),
     }
 }
 

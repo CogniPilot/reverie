@@ -368,3 +368,115 @@ fn retry_receipts_use_the_current_generation_without_rewriting_unrelated_fields(
     assert!(cleared.contains(r#""fallback":"\ud800""#));
     assert!(cleared.contains(r#""throttles":{}"#));
 }
+
+#[test]
+fn native_login_checks_current_device_after_password_work() {
+    use crate::owner_account::login::{self, Receipt};
+
+    let tree = Tree::new();
+    let account = tree.root.join("owner-auth.json");
+    let digest = Sha256::digest(b"synthetic-cookie");
+    let raw = format!(
+        r#"{{"policy":"enforce","epoch":3,"username":"owner","passwordChangedAt":5,"mustChange":false,
+        "password":{{"record":"synthetic"}}, "totp":{{"enabledAt":10,"lastStep":0,"secret":"test"}},
+        "devices":[{{"id":"device","hash":"{digest:x}","expiresAt":9000000,"lastSeenAt":0}}]}}"#
+    );
+    assert!(
+        transact(&account, Operation::Claim, Duration::ZERO, |_| Ok(Some(
+            raw.into_bytes()
+        )))
+        .unwrap()
+    );
+    let lookup = serde_json::from_value(serde_json::json!({
+        "expected":{"epoch":3},"cookie":"device.synthetic-cookie","nowMs":1000
+    }))
+    .unwrap();
+    assert_eq!(
+        login::lookup_device(&account, &lookup).unwrap().as_deref(),
+        Some("device")
+    );
+    let request = serde_json::from_value(serde_json::json!({
+        "expected":{"epoch":3},"username":"owner","cookie":"device.synthetic-cookie","bucket":"dev:device","nowMs":1000
+    })).unwrap();
+    assert!(matches!(
+        login::authenticate(&account, Duration::ZERO, &request, |_| true).unwrap(),
+        Receipt::Verified {
+            remembered: true,
+            restricted: false
+        }
+    ));
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&account).unwrap()).unwrap();
+    assert!(stored["devices"][0]["lastSeenAt"].as_u64().unwrap() >= 1000);
+    let outcome = login::authenticate(&account, Duration::ZERO, &request, |_| {
+        transact(&account, Operation::Edit, Duration::ZERO, |current| {
+            let mut data: serde_json::Value = serde_json::from_slice(current.unwrap()).unwrap();
+            data["devices"] = serde_json::json!([]);
+            Ok(Some(serde_json::to_vec(&data).unwrap()))
+        })
+        .unwrap()
+    })
+    .unwrap();
+    assert!(matches!(outcome, Receipt::Changed));
+}
+
+#[test]
+fn native_login_uses_the_same_record_for_every_username_and_checks_retry_first() {
+    use crate::owner_account::login::{self, Receipt};
+
+    let tree = Tree::new();
+    let account = tree.root.join("owner-auth.json");
+    let data = br#"{"policy":"enforce","epoch":3,"username":"owner","passwordChangedAt":5,"mustChange":true,
+        "password":{"record":"synthetic"}, "totp":{"enabledAt":10,"lastStep":0,"secret":"test"},
+        "throttles":{"src:locked":{"failures":0,"lockedUntil":2000,"lastFailureAt":1000,"lockouts":1}}}"#;
+    assert!(
+        transact(&account, Operation::Claim, Duration::ZERO, |_| Ok(Some(
+            data.to_vec()
+        )))
+        .unwrap()
+    );
+    let request = |user, bucket| {
+        serde_json::from_value(serde_json::json!({
+            "expected":{"epoch":3},"username":user,"bucket":bucket,"nowMs":1000
+        }))
+        .unwrap()
+    };
+    let verify = |record: &serde_json::value::RawValue| {
+        assert_eq!(record.get(), r#"{"record":"synthetic"}"#);
+        true
+    };
+    assert!(matches!(
+        login::authenticate(
+            &account,
+            Duration::ZERO,
+            &request("wrong", "src:free"),
+            verify
+        )
+        .unwrap(),
+        Receipt::Invalid
+    ));
+    assert!(matches!(
+        login::authenticate(
+            &account,
+            Duration::ZERO,
+            &request("owner", "src:free"),
+            verify
+        )
+        .unwrap(),
+        Receipt::SecondFactor
+    ));
+    let deferred = login::authenticate(
+        &account,
+        Duration::ZERO,
+        &request("owner", "src:locked"),
+        |_| panic!("retry checked first"),
+    )
+    .unwrap();
+    assert!(matches!(
+        deferred,
+        Receipt::Deferred {
+            retry_after_seconds: 1,
+            locked: true
+        }
+    ));
+    assert_eq!(fs::read(&account).unwrap(), data);
+}
