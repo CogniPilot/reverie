@@ -15,6 +15,7 @@
  * @module worker-client-refresh
  */
 import {
+  REBUILD_EFFECT,
   requestedRebuildWait,
   sightEmployee,
   SUPERVISOR_POLICY,
@@ -37,7 +38,8 @@ export const WORKER_CLIENT_REFRESH_PROOFS: readonly SupervisorPrecondition[] = [
 /** The sentence the step is recorded with. */
 export const WORKER_CLIENT_REFRESH_SENTENCE =
   "{name}'s laptop runs a reverie client from before laptops followed the office's own; the office rebuilds it " +
-  'between turns onto its laptop image, keeping the home directory and the conversation.';
+  'between turns onto its laptop image. ' +
+  REBUILD_EFFECT;
 
 /**
  * Why the laptop is not rebuilt for its client now, or undefined when it may be. `healthySince`: since when the

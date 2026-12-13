@@ -1482,8 +1482,8 @@ whose bound digest is not there is rebuilt for its client by the supervisor
 - that the client still cannot follow is read again immediately before the
   step and once more by the step itself (`client-behind`).
 
-The home directory and the conversation are kept, and the agent is started
-again in its conversation. Each rebuild is recorded in the audit trail as
+The home directory survives. A rebuild ends the live terminal and the agent
+can resume a conversation only from a saved transcript. Each rebuild is recorded in the audit trail as
 `supervisor_rebuild_laptop` with condition `healthy` and the proofs
 `agent-between-turns` and `client-behind`; each look that waits writes one log
 line with the reason. A lost or unreadable record of digests holds only the

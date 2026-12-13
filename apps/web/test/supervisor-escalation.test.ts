@@ -1027,6 +1027,8 @@ describe('the brief', () => {
       `PUT /api/company/employees/${STUCK}/model`,
       '/input {key: "compact" | "escape"}',
       '/rebuild',
+      'ends the live terminal',
+      'requires a saved transcript',
       '/plan-choice',
       '/plan-move {accountId, reason}',
       'BILLED PER USE',

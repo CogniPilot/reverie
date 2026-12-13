@@ -2018,6 +2018,8 @@ const FIRST_LAPTOP_BY_HAND =
   'Create the first laptop of this office once with the host set-up; the office starts it by itself, and builds ' +
   'the laptops of later hires from what is approved for it.';
 
+export const REBUILD_EFFECT =
+  'A rebuild keeps the home directory and ends the live terminal. Resuming the conversation requires a saved transcript.';
 const REBUILD_BY_HAND =
   'Rebuild the laptop: POST /api/company/employees/:id/docker-rebuild/preview, then /apply, then continue it.';
 /** The same calls for a laptop whose agent is still running, as it is while only the terminal's input is held. */
@@ -2248,7 +2250,8 @@ function heldInputRebuildGate(
   const limit = rebuildLimit(observed, history, now, policy, REBUILD_RUNNING_BY_HAND);
   if (limit) return limit;
   // A terminal whose input is held proves that hold again; an attach given up, with no terminal, proves the turn.
-  const proof: SupervisorPrecondition = observed.session.inputHeld === true ? 'terminal-input-held' : 'agent-between-turns';
+  const proof: SupervisorPrecondition =
+    observed.session.inputHeld === true ? 'terminal-input-held' : 'agent-between-turns';
   return betweenTurnsGate(observed, history, now, policy, [proof]);
 }
 
