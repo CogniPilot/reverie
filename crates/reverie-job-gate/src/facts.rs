@@ -229,6 +229,10 @@ mod tests {
     /// A temporary directory removed on drop, without a test-only dependency.
     mod tempdir {
         use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+
         pub(super) struct Dir(PathBuf);
         impl Dir {
             pub(super) fn new() -> Self {
@@ -236,9 +240,10 @@ mod tests {
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap()
                     .as_nanos();
-                let path =
-                    std::env::temp_dir().join(format!("job-gate-{}-{n}", std::process::id()));
-                std::fs::create_dir_all(&path).unwrap();
+                let sequence = NEXT.fetch_add(1, Ordering::Relaxed);
+                let path = std::env::temp_dir()
+                    .join(format!("job-gate-{}-{n}-{sequence}", std::process::id()));
+                std::fs::create_dir(&path).unwrap();
                 Self(path)
             }
             pub(super) fn path(&self) -> &Path {
