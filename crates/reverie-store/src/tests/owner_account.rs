@@ -4,7 +4,7 @@ use crate::{
     faults::{self, Point},
     owner_account::{
         Operation, Policy,
-        totp::{self, Attempt, Outcome},
+        factor::{self, Attempt, Factor, Outcome},
         transact, verify_service,
     },
     private_fs::{CloseRole, Directory},
@@ -37,7 +37,8 @@ fn concurrent_totp_checks_persist_one_step_and_preserve_the_rest_of_the_document
         code: "287082".to_owned(),
         now_ms: 30_000,
     };
-    let submit = || totp::consume(&account, Duration::from_secs(2), &attempt).unwrap();
+    let submit =
+        || factor::consume(&account, Duration::from_secs(2), Factor::Totp, &attempt).unwrap();
     let (a, b) = std::thread::scope(|scope| {
         let one = scope.spawn(submit);
         let two = submit();
@@ -288,4 +289,45 @@ fn lost_acknowledgment_after_account_publication_remains_uncertain() {
         assert_eq!(fs::read_dir(&tree.root).unwrap().count(), 3);
         assert_eq!(tree.fd_count(), 0);
     }
+}
+
+#[test]
+fn concurrent_recovery_checks_consume_once_without_rewriting_other_state() {
+    let tree = Tree::new();
+    let account = tree.root.join("owner-auth.json");
+    let secret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+    let hash = format!("{:x}", Sha256::digest(b"k7qm2xfa9d3p"));
+    let raw = format!(
+        r#"{{"policy":"enforce","epoch":3,"future":"\ud800","totp":{{"secret":"{secret}","enabledAt":0,"lastStep":0}},"recovery":[{{"hash":"{hash}"}}]}}"#
+    );
+    assert!(
+        transact(&account, Operation::Claim, Duration::ZERO, |_| Ok(Some(
+            raw.as_bytes().to_vec()
+        )))
+        .unwrap()
+    );
+    let attempt = Attempt {
+        account_id: None,
+        epoch: 3,
+        enabled_at: 0.0,
+        secret: secret.to_owned(),
+        code: "K7QM-2XFA-9D3P".to_owned(),
+        now_ms: 30_000,
+    };
+    let submit =
+        || factor::consume(&account, Duration::from_secs(2), Factor::Recovery, &attempt).unwrap();
+    let (a, b) = std::thread::scope(|scope| {
+        let one = scope.spawn(submit);
+        let two = submit();
+        (one.join().unwrap(), two)
+    });
+    assert!(matches!(
+        (a, b),
+        (Outcome::Accepted, Outcome::BadCode) | (Outcome::BadCode, Outcome::Accepted)
+    ));
+    let acknowledged = raw.replace(
+        &format!(r#""{hash}"}}"#),
+        &format!(r#""{hash}","usedAt":30000}}"#),
+    );
+    assert_eq!(fs::read(&account).unwrap(), acknowledged.as_bytes());
 }

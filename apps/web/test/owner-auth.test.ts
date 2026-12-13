@@ -9,8 +9,7 @@ import fastifyCookie from '@fastify/cookie';
 import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { newRecoveryCodes } from '../src/owner-auth/crypto.js';
-import { matchPendingTotp } from '../src/owner-auth/native-totp.js';
+import { generateRecoveryCodes, matchPendingTotp } from '../src/owner-auth/native-factor.js';
 import { base32Decode, hotp, totpStep } from './helpers/authenticator.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import {
@@ -50,8 +49,8 @@ describe('TOTP primitives', () => {
     expect(await matchPendingTotp(key, '12345', now)).toBeUndefined();
   });
 
-  it('makes ten distinct recovery codes', () => {
-    const codes = newRecoveryCodes();
+  it('makes ten distinct recovery codes', async () => {
+    const codes = (await generateRecoveryCodes()).map(({ code }) => code);
     expect(new Set(codes).size).toBe(10);
     for (const code of codes) expect(code).toMatch(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/);
   });

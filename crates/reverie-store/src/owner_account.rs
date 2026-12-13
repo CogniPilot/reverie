@@ -5,6 +5,8 @@ use crate::private_fs::{Directory, owned_stamp};
 use serde::Deserialize;
 use std::{fs::File, io, path::Path, time::Duration};
 
+pub mod factor;
+pub mod recovery;
 mod service;
 pub mod totp;
 pub use service::{ServicePrincipal, verify_service};

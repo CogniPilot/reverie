@@ -1,11 +1,8 @@
 //! Owner TOTP verification and replay protection under the account transaction.
-use super::{Operation, invalid, transact};
+use super::invalid;
 use crate::error::Result;
 use hmac::{Hmac, Mac};
-use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use sha1::Sha1;
-use std::{borrow::Cow, path::Path, time::Duration};
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
@@ -111,96 +108,6 @@ pub fn match_step(secret: &str, code: &str, now_ms: u64) -> Option<u64> {
         }
     }
     accepted
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub struct Attempt {
-    pub account_id: Option<String>,
-    pub epoch: u64,
-    pub enabled_at: f64,
-    pub secret: String,
-    pub code: String,
-    pub now_ms: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Outcome {
-    Accepted,
-    BadCode,
-    ReusedCode,
-    Changed,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Account<'a> {
-    account_id: Option<String>,
-    epoch: u64,
-    #[serde(borrow)]
-    totp: Option<Authenticator<'a>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Authenticator<'a> {
-    enabled_at: f64,
-    #[serde(borrow)]
-    secret: Cow<'a, str>,
-    #[serde(borrow)]
-    last_step: &'a RawValue,
-}
-
-fn replace_step(input: &[u8], old_step: &RawValue, step: u64) -> Result<Vec<u8>> {
-    let number = old_step.get();
-    // The serde decoder borrows the numeric token from this exact input.
-    let start = number
-        .as_ptr()
-        .addr()
-        .checked_sub(input.as_ptr().addr())
-        .ok_or_else(invalid)?;
-    let end = start.checked_add(number.len()).ok_or_else(invalid)?;
-    let prefix = input.get(..start).ok_or_else(invalid)?;
-    let suffix = input.get(end..).ok_or_else(invalid)?;
-    Ok([prefix, step.to_string().as_bytes(), suffix].concat())
-}
-
-fn next(input: Option<&[u8]>, attempt: &Attempt) -> Result<(Outcome, Option<Vec<u8>>)> {
-    let Some(input) = input else {
-        return Ok((Outcome::Changed, None));
-    };
-    let account: Account<'_> = serde_json::from_slice(input).map_err(|_| invalid())?;
-    let Some(totp) = account.totp.filter(|active| {
-        active.secret == attempt.secret && active.enabled_at == attempt.enabled_at
-    }) else {
-        return Ok((Outcome::Changed, None));
-    };
-    if account.account_id != attempt.account_id || account.epoch != attempt.epoch {
-        return Ok((Outcome::Changed, None));
-    }
-    let Some(step) = match_step(&totp.secret, &attempt.code, attempt.now_ms) else {
-        return Ok((Outcome::BadCode, None));
-    };
-    let last: i64 = serde_json::from_str(totp.last_step.get()).map_err(|_| invalid())?;
-    if i128::from(step) <= i128::from(last) {
-        return Ok((Outcome::ReusedCode, None));
-    }
-    Ok((
-        Outcome::Accepted,
-        Some(replace_step(input, totp.last_step, step)?),
-    ))
-}
-
-/// Verify the currently selected authenticator and persist its step before reporting acceptance.
-pub fn consume(path: &Path, wait: Duration, attempt: &Attempt) -> Result<Outcome> {
-    let mut outcome = Outcome::Changed;
-    transact(path, Operation::Edit, wait, |account| {
-        let (observed, updated) = next(account, attempt)?;
-        outcome = observed;
-        Ok(updated)
-    })?;
-    Ok(outcome)
 }
 
 #[cfg(test)]

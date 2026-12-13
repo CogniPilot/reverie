@@ -1,0 +1,123 @@
+//! Verify a second factor and commit its use under the owner account flock.
+use super::{Operation, invalid, recovery, totp, transact};
+use crate::error::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::{borrow::Cow, path::Path, time::Duration};
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Attempt {
+    pub account_id: Option<String>,
+    pub epoch: u64,
+    pub enabled_at: f64,
+    pub secret: String,
+    pub code: String,
+    pub now_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    Accepted,
+    BadCode,
+    ReusedCode,
+    Changed,
+}
+
+pub enum Factor {
+    Totp,
+    Recovery,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Account<'a> {
+    account_id: Option<String>,
+    epoch: u64,
+    #[serde(borrow)]
+    totp: Option<Authenticator<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Authenticator<'a> {
+    enabled_at: f64,
+    #[serde(borrow)]
+    secret: Cow<'a, str>,
+    #[serde(borrow)]
+    last_step: Option<&'a RawValue>,
+}
+
+/// Replace one borrowed JSON token, preserving the surrounding account bytes.
+pub(super) fn replace_token(input: &[u8], old: &RawValue, replacement: &str) -> Result<Vec<u8>> {
+    let token = old.get();
+    let start = token
+        .as_ptr()
+        .addr()
+        .checked_sub(input.as_ptr().addr())
+        .ok_or_else(invalid)?;
+    let end = start.checked_add(token.len()).ok_or_else(invalid)?;
+    let prefix = input.get(..start).ok_or_else(invalid)?;
+    let suffix = input.get(end..).ok_or_else(invalid)?;
+    Ok([prefix, replacement.as_bytes(), suffix].concat())
+}
+
+fn advance_totp(
+    input: &[u8],
+    authenticator: Authenticator<'_>,
+    attempt: &Attempt,
+) -> Result<(Outcome, Option<Vec<u8>>)> {
+    let Some(step) = totp::match_step(&authenticator.secret, &attempt.code, attempt.now_ms) else {
+        return Ok((Outcome::BadCode, None));
+    };
+    let old_step = authenticator.last_step.ok_or_else(invalid)?;
+    let last: i64 = serde_json::from_str(old_step.get()).map_err(|_| invalid())?;
+    if i128::from(step) <= i128::from(last) {
+        return Ok((Outcome::ReusedCode, None));
+    }
+    let updated = replace_token(input, old_step, &step.to_string())?;
+    Ok((Outcome::Accepted, Some(updated)))
+}
+
+fn next(
+    input: Option<&[u8]>,
+    factor: Factor,
+    attempt: &Attempt,
+) -> Result<(Outcome, Option<Vec<u8>>)> {
+    let Some(input) = input else {
+        return Ok((Outcome::Changed, None));
+    };
+    let account: Account<'_> = serde_json::from_slice(input).map_err(|_| invalid())?;
+    let Some(totp) = account.totp.filter(|active| {
+        active.secret == attempt.secret && active.enabled_at == attempt.enabled_at
+    }) else {
+        return Ok((Outcome::Changed, None));
+    };
+    if account.account_id != attempt.account_id || account.epoch != attempt.epoch {
+        return Ok((Outcome::Changed, None));
+    }
+    match factor {
+        Factor::Totp => advance_totp(input, totp, attempt),
+        Factor::Recovery => {
+            let updated = recovery::advance(input, &attempt.code, attempt.now_ms)?;
+            let outcome = if updated.is_some() {
+                Outcome::Accepted
+            } else {
+                Outcome::BadCode
+            };
+            Ok((outcome, updated))
+        }
+    }
+}
+
+/// An accepted response means the currently selected factor was used and durably recorded.
+pub fn consume(path: &Path, wait: Duration, factor: Factor, attempt: &Attempt) -> Result<Outcome> {
+    let mut outcome = Outcome::Changed;
+    transact(path, Operation::Edit, wait, |account| {
+        let (observed, updated) = next(account, factor, attempt)?;
+        outcome = observed;
+        Ok(updated)
+    })?;
+    Ok(outcome)
+}

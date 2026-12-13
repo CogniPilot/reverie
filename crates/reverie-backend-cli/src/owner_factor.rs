@@ -1,5 +1,8 @@
-//! Private credential input for owner authenticator operations.
-use reverie_store::{StoreFault, owner_account::totp};
+//! Private credential input for owner second-factor operations.
+use reverie_store::{
+    StoreFault,
+    owner_account::{factor, recovery, totp},
+};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -9,6 +12,7 @@ use std::{
     process::ExitCode,
     time::Duration,
 };
+use zeroize::Zeroizing;
 
 const MAX_INPUT: usize = 4096;
 type Result<T> = std::result::Result<T, ExitCode>;
@@ -22,7 +26,7 @@ struct Verification {
 }
 
 fn read<T: DeserializeOwned>() -> Result<T> {
-    let mut bytes = Vec::new();
+    let mut bytes = Zeroizing::new(Vec::new());
     io::stdin()
         .lock()
         .take((MAX_INPUT + 1) as u64)
@@ -32,6 +36,28 @@ fn read<T: DeserializeOwned>() -> Result<T> {
         return Err(ExitCode::from(2));
     }
     serde_json::from_slice(&bytes).map_err(|_| ExitCode::from(2))
+}
+
+fn consume(selected: factor::Factor, path: &OsString, wait: &OsString) -> Result<Value> {
+    let wait = wait
+        .to_str()
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| ExitCode::from(2))?;
+    let input = read()?;
+    let outcome = factor::consume(
+        Path::new(path),
+        Duration::from_millis(wait),
+        selected,
+        &input,
+    )
+    .map_err(|error| {
+        if error.code() == StoreFault::LockBusy.code() {
+            ExitCode::from(75)
+        } else {
+            ExitCode::FAILURE
+        }
+    })?;
+    Ok(json!(outcome))
 }
 
 fn command(args: &[OsString]) -> Result<Value> {
@@ -47,21 +73,13 @@ fn command(args: &[OsString]) -> Result<Value> {
                 input.now_ms
             )))
         }
-        [mode, path, wait] if mode == "consume" => {
-            let wait = wait
-                .to_str()
-                .and_then(|value| value.parse().ok())
-                .ok_or_else(|| ExitCode::from(2))?;
-            let input = read()?;
-            totp::consume(Path::new(path), Duration::from_millis(wait), &input)
-                .map(|outcome| json!(outcome))
-                .map_err(|error| {
-                    if error.code() == StoreFault::LockBusy.code() {
-                        ExitCode::from(75)
-                    } else {
-                        ExitCode::FAILURE
-                    }
-                })
+        [mode] if mode == "new-recovery" => {
+            serde_json::to_value(recovery::issue().map_err(|_| ExitCode::FAILURE)?)
+                .map_err(|_| ExitCode::FAILURE)
+        }
+        [mode, path, wait] if mode == "consume-totp" => consume(factor::Factor::Totp, path, wait),
+        [mode, path, wait] if mode == "consume-recovery" => {
+            consume(factor::Factor::Recovery, path, wait)
         }
         _ => Err(ExitCode::from(2)),
     }

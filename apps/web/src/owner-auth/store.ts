@@ -19,7 +19,7 @@ import { promises as fs, statSync, lstatSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { PasswordHash } from '../types.js';
 import { OwnerAccountTransaction, type OwnerAccountAction } from './native-store.js';
-import { consumeTotp } from './native-totp.js';
+import { consumeOwnerFactor, type OwnerFactor } from './native-factor.js';
 
 const LOCK_WAIT_SECONDS = 10;
 
@@ -148,11 +148,11 @@ export class OwnerAuthStore {
     return new OwnerAccountTransaction(file, this.lockWaitSeconds, action, marker);
   }
 
-  consumeTotp(expected: Pick<OwnerAccount, 'accountId' | 'epoch' | 'totp'>, code: string, nowMs: number) {
+  consumeFactor(expected: Pick<OwnerAccount, 'accountId' | 'epoch' | 'totp'>, factor: OwnerFactor, code: string, nowMs: number) {
     const { accountId, epoch, totp } = expected;
     if (!totp) return Promise.resolve('changed' as const);
     const { enabledAt, secret } = totp;
-    return this.enqueue(async () => consumeTotp(await this.nativeAccountPath(false), this.lockWaitSeconds, {
+    return this.enqueue(async () => consumeOwnerFactor(await this.nativeAccountPath(false), this.lockWaitSeconds, factor, {
       accountId, epoch, enabledAt, secret, code, nowMs,
     }));
   }
