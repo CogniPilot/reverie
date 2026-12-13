@@ -9,7 +9,7 @@ import { randomBytes, randomUUID, createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { requirePlanOfficeViewerAcceptance } from './plan-office-viewer-acceptance.mts';
-import { isDockerRefusalCode } from '../src/plan-move-error-code.ts';
+import { isDockerRefusalCode } from '../src/docker-refusal-code.ts';
 // The hosted command executes this source with Node --experimental-strip-types.
 import {
   readPlanOfficeStartupDiagnostic,

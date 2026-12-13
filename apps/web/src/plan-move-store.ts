@@ -1,5 +1,5 @@
 import { dockerPlanMaximumRecord } from './docker-plan-move-capacity.js';
-import { DOCKER_REFUSAL_CODE_MAX, dockerRefusalCode } from './plan-move-error-code.js';
+import { DOCKER_REFUSAL_CODE_MAX, dockerRefusalCode } from './docker-refusal-code.js';
 import { requireDockerPlanDisjointReservation } from './docker-plan-disjoint-generation.js';
 import type { DockerEmployeePlanReplacementWorkRecord } from './docker-employee-continuation-data.js';
 import { DockerPlanMoveJournalState, assertDockerPlanMoveTransition } from './docker-plan-move-data.js';
