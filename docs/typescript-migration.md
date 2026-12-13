@@ -93,7 +93,8 @@ effect to its owner before retiring a service.
 | Path | Rust owns now on the integration branch | Remaining work |
 | --- | --- | --- |
 | Office reads | Clap commands for identity, channels, human inbox and employee lookup use the existing authenticated transport | Port server identity and visibility checks. Exercise an installed employee capsule |
-| Settings and subscription profiles | Read handlers and response mapping | Move the remaining Node request adapters and writers |
+| Settings and subscription profiles | Read handlers, response mapping, and the stored profiles read by allocation, launch and account mutations | Move the Node writers, CLI mode registry observations and request authorization |
+| Plan catalogue | Discovery, canonical login paths, account aliases and the explicit catalogue's discovery boundary | Move session assignment, usage sampling, owner operations and provider observations |
 | Mentions | Page order, bounds and next cursor | Move membership, matching and message projection |
 | Last seen and digest positions | Reading, validating, locking, committing and replaying the two existing JSON documents | Move the in-memory advance rules, eviction and batching into the Rust service. Retire the subprocess adapter |
 

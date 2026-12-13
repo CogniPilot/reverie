@@ -6,7 +6,7 @@ mod parse;
 mod stringify;
 
 pub use parse::{InvalidFile, parse_file};
-pub use stringify::{invalid_file, profiles_response};
+pub use stringify::{catalogue_response, invalid_file, plan_catalogue_response, profiles_response};
 
 use serde::Deserialize;
 use std::fmt;
@@ -151,6 +151,23 @@ pub struct Request {
     pub platform: String,
     pub data_dir: String,
 }
+
+/// Plan readers can point the account-directory scan at a different home.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct PlanRequest {
+    pub request: Request,
+    pub accounts_home: String,
+}
+
+pub struct PlanAccount {
+    pub profile: Profile,
+    pub registered: bool,
+    pub label: JsString,
+    pub real_dir: String,
+    pub acct_name: Option<String>,
+    pub is_default: bool,
+}
 /// The TS `subscriptionModes` lists; a provider that was not observed has none.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Modes {
@@ -190,6 +207,14 @@ pub struct Environment {
 }
 
 pub fn decode_request(raw: &[u8]) -> Result<Request, Refusal> {
+    decode_bounded(raw)
+}
+
+pub fn decode_plan_request(raw: &[u8]) -> Result<PlanRequest, Refusal> {
+    decode_bounded(raw)
+}
+
+fn decode_bounded<T: serde::de::DeserializeOwned>(raw: &[u8]) -> Result<T, Refusal> {
     if raw.len() > MAX_REQUEST_BYTES {
         return Err(Refusal::RequestBound);
     }

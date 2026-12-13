@@ -12,6 +12,7 @@ import {
   renameSubscriptionProfile,
   selectedSubscription,
   subscriptionModes,
+  subscriptionProfileRequest,
   type SubscriptionSelection,
 } from '../../subscription-profiles.js';
 import { SubscriptionUsageReader } from '../../subscription-usage.js';
@@ -19,8 +20,6 @@ import { routeChannel } from '../../rust-routes/config.js';
 import type { RouteChannel } from '../../rust-routes/channel.js';
 import { publishOutcome } from '../../rust-routes/publish.js';
 import { SUBSCRIPTION_PROFILES } from '../../rust-routes/frames.js';
-import { getDataDir } from '../../config/instance.js';
-import { homedir } from 'node:os';
 import type { SessionMode } from '../../types.js';
 import { ApiErrorCode, createErrorResponse } from '../../types.js';
 import { getAuthUser, isAdmin, ownerFor, parseBody } from '../route-helpers.js';
@@ -189,7 +188,6 @@ export function registerSubscriptionProfileRoutes(
 }
 
 const RUST_CONTENT_TYPE = 'application/json; charset=utf-8';
-const FORWARDED_ENV = ['CLAUDE_CONFIG_DIR', 'CODEX_HOME', 'XDG_DATA_HOME'] as const;
 
 /**
  * The moved GET: the Rust handler reads the profiles, and this route keeps everything only TS owns.
@@ -204,11 +202,7 @@ async function forwardSubscriptionProfiles(
   authorized: () => boolean,
   forbidden: () => unknown
 ): Promise<unknown> {
-  const env = Object.fromEntries(
-    FORWARDED_ENV.filter((key) => process.env[key] !== undefined).map((key) => [key, process.env[key]])
-  );
-  const request = { env, home: homedir(), cwd: process.cwd(), platform: process.platform, dataDir: getDataDir() };
-  const ticket = channel.admit(SUBSCRIPTION_PROFILES, Buffer.from(JSON.stringify(request)));
+  const ticket = channel.admit(SUBSCRIPTION_PROFILES, Buffer.from(JSON.stringify(subscriptionProfileRequest())));
   const gone = () => {
     if (!reply.raw.writableFinished) ticket.abandon();
   };

@@ -67,6 +67,25 @@ describe('named subscription profiles', () => {
     await expect(addSubscriptionProfile({ label: 'Other', provider: 'openai' })).rejects.toThrow('invalid');
     expect(await fs.readFile(path, 'utf8')).toBe('{broken');
   });
+  it('recognizes a long account-directory name until an explicit catalogue unlists it', async () => {
+    const home = await fs.mkdtemp(join(tmpdir(), 'long-plan-alias-'));
+    const name = 'x'.repeat(49);
+    const account = join(home, '.codex-accounts', name);
+    const catalogue = join(getDataDir(), 'subscription-profiles.json');
+    try {
+      await fs.mkdir(account, { recursive: true });
+      await fs.writeFile(join(account, 'auth.json'), 'fixture');
+      await fs.rm(catalogue);
+      const discovered = (await planCatalogue(home)).find(p => p.acctName === name);
+      expect(discovered).toMatchObject({ id: `acct-openai-${name}`, label: name, provider: 'openai' });
+      expect(discovered).not.toHaveProperty('profileId');
+      await fs.writeFile(catalogue, '[]');
+      expect(await planCatalogue(home)).toEqual([]);
+      expect(await fs.readFile(join(account, 'auth.json'), 'utf8')).toBe('fixture');
+    } finally {
+      await fs.rm(home, { recursive: true, force: true });
+    }
+  });
   it('binds each native and OpenCode launch to its selected login directory', async () => {
     const first = await addSubscriptionProfile({ label: 'First', provider: 'anthropic' });
     const second = await addSubscriptionProfile({ label: 'Second', provider: 'anthropic' });

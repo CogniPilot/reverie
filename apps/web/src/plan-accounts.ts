@@ -19,13 +19,12 @@ import type{SessionState}from'./types.js';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { getDataDir } from './config/instance.js';
 import { basename, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import {
-  defaultSubscriptionProfiles,
   subscriptionBinding,
-  readSubscriptionProfiles,
+  subscriptionCatalogue,
+  subscriptionProfileRequest,
   type SubscriptionProfile,
   type SubscriptionProvider,
 } from './subscription-profiles.js';
@@ -115,11 +114,6 @@ export interface PlanSessionLike {
   getEnvOverridesForPersist(): Record<string, string> | undefined;
 }
 
-const ACCT_DIRS: Array<[SubscriptionProvider, string]> = [
-  ['anthropic', '.claude-accounts'],
-  ['openai', '.codex-accounts'],
-];
-
 async function real(path: string): Promise<string> {
   try {
     return await fs.realpath(path);
@@ -130,63 +124,10 @@ async function real(path: string): Promise<string> {
 
 /** Reverie profiles plus `acct` accounts, one entry per real login directory. */
 export async function planCatalogue(home = homedir()): Promise<PlanAccount[]> {
-  const profiles = await readSubscriptionProfiles();
-  const configured = await fs.access(join(getDataDir(), 'subscription-profiles.json')).then(() => true, () => false);
-  const defaults = new Map<SubscriptionProvider, string>();
-  for (const d of defaultSubscriptionProfiles()) defaults.set(d.provider, await real(d.configDir));
-  const accounts: PlanAccount[] = [];
-  for (const p of profiles) {
-    const realDir = await real(p.configDir);
-    accounts.push({
-      id: p.id,
-      label: p.label,
-      provider: p.provider,
-      configDir: p.configDir,
-      realDir,
-      profileId: p.id,
-      isDefault: defaults.get(p.provider) === realDir,
-      profile: p,
-    });
-  }
-  const openCodeDataDir = process.env.XDG_DATA_HOME || join(home, '.local/share');
-  for (const [provider, dirName] of ACCT_DIRS) {
-    let names: string[] = [];
-    try {
-      names = (await fs.readdir(join(home, dirName))).sort();
-    } catch {
-      continue;
-    }
-    for (const name of names) {
-      if (!/^[A-Za-z0-9._-]{1,64}$/.test(name)) continue;
-      const configDir = join(home, dirName, name);
-      const realDir = await real(configDir);
-      const same = accounts.find((a) => a.provider === provider && a.realDir === realDir);
-      if (same) {
-        // A label the owner set on the profile wins; the built-in default label and a missing profile
-        // take the directory name, as before.
-        same.acctName = name;
-        const builtIn = defaultSubscriptionProfiles().some((d) => d.id === same.profileId && d.label === same.label);
-        if (!same.profileId || builtIn) same.label = name;
-        continue;
-      }
-      if (configured) continue; // An explicit registry, even [], suppresses rediscovery.
-      try {
-        const credential = await fs.stat(join(configDir, provider === 'anthropic' ? '.credentials.json' : 'auth.json'));
-        if (!credential.isFile() || !credential.size) continue;
-      } catch { continue; }
-      const id = `acct-${provider}-${name}`.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
-      accounts.push({
-        id,
-        label: name,
-        provider,
-        configDir,
-        realDir,
-        acctName: name,
-        isDefault: defaults.get(provider) === realDir,
-        profile: { id, label: name, provider, configDir, openCodeDataDir },
-      });
-    }
-  }
+  const { accounts } = await subscriptionCatalogue('--plan-catalogue', {
+    request: subscriptionProfileRequest(),
+    accountsHome: home,
+  });
   return accounts;
 }
 

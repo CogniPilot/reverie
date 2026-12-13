@@ -1,5 +1,5 @@
 //! `JSON.stringify` of the route's reply objects, in their construction order: schema keys, then `modes`.
-use super::{MAX_RESPONSE_BYTES, Modes, Profile, Refusal, Response};
+use super::{MAX_RESPONSE_BYTES, Modes, PlanAccount, Profile, Refusal, Response};
 use crate::js_json::quote;
 
 const INVALID_FILE: &str = r#"{"success":false,"error":"Subscription profile file is invalid; it has not been changed","errorCode":"OPERATION_FAILED"}"#;
@@ -14,30 +14,80 @@ pub fn invalid_file() -> Response {
 
 /// `{ success: true, data: { profiles: profiles.map((p) => ({ ...p, modes })) } }`.
 pub fn profiles_response(profiles: &[Profile], modes: &Modes) -> Result<Response, Refusal> {
+    response(profiles, Some(modes))
+}
+
+pub fn catalogue_response(profiles: &[Profile]) -> Result<Response, Refusal> {
+    response(profiles, None)
+}
+
+fn response(profiles: &[Profile], modes: Option<&Modes>) -> Result<Response, Refusal> {
+    list_response("profiles", profiles, |body, profile| {
+        append_profile_fields(body, profile);
+        if let Some(modes) = modes {
+            append_modes(body, modes.of(profile.provider));
+        }
+    })
+}
+
+pub fn plan_catalogue_response(accounts: &[PlanAccount]) -> Result<Response, Refusal> {
+    list_response("accounts", accounts, append_plan_fields)
+}
+
+fn append_plan_fields(body: &mut String, account: &PlanAccount) {
+    let profile = &account.profile;
+    body.push_str(r#""id":"#);
+    quote(body, profile.id.units());
+    body.push_str(r#","label":"#);
+    quote(body, account.label.units());
+    body.push_str(r#","provider":""#);
+    body.push_str(profile.provider.as_str());
+    body.push_str(r#"","configDir":"#);
+    quote(body, profile.config_dir.units());
+    body.push_str(r#","realDir":"#);
+    quote(body, &account.real_dir.encode_utf16().collect::<Vec<_>>());
+    if account.registered {
+        body.push_str(r#","profileId":"#);
+        quote(body, profile.id.units());
+    }
+    if let Some(name) = &account.acct_name {
+        body.push_str(r#","acctName":"#);
+        quote(body, &name.encode_utf16().collect::<Vec<_>>());
+    }
+    body.push_str(r#","isDefault":"#);
+    body.push_str(if account.is_default { "true" } else { "false" });
+    body.push_str(r#","profile":{"#);
+    append_profile_fields(body, profile);
+    body.push('}');
+}
+
+fn append_profile_fields(body: &mut String, profile: &Profile) {
+    body.push_str(r#""id":"#);
+    quote(body, profile.id.units());
+    body.push_str(r#","label":"#);
+    quote(body, profile.label.units());
+    body.push_str(r#","provider":""#);
+    body.push_str(profile.provider.as_str());
+    body.push_str(r#"","configDir":"#);
+    quote(body, profile.config_dir.units());
+    body.push_str(r#","openCodeDataDir":"#);
+    quote(body, profile.open_code_data_dir.units());
+}
+
+fn list_response<T>(
+    name: &str,
+    items: &[T],
+    append_fields: impl Fn(&mut String, &T),
+) -> Result<Response, Refusal> {
     const CLOSE: &str = "]}}";
-    let mut body = String::from(r#"{"success":true,"data":{"profiles":["#);
-    for (index, profile) in profiles.iter().enumerate() {
+    let mut body = format!(r#"{{"success":true,"data":{{"{name}":["#);
+    for (index, item) in items.iter().enumerate() {
         if index > 0 {
             body.push(',');
         }
-        body.push_str(r#"{"id":"#);
-        quote(&mut body, profile.id.units());
-        body.push_str(r#","label":"#);
-        quote(&mut body, profile.label.units());
-        body.push_str(r#","provider":""#);
-        body.push_str(profile.provider.as_str());
-        body.push_str(r#"","configDir":"#);
-        quote(&mut body, profile.config_dir.units());
-        body.push_str(r#","openCodeDataDir":"#);
-        quote(&mut body, profile.open_code_data_dir.units());
-        body.push_str(r#","modes":["#);
-        for (position, mode) in modes.of(profile.provider).iter().enumerate() {
-            if position > 0 {
-                body.push(',');
-            }
-            quote(&mut body, &mode.encode_utf16().collect::<Vec<_>>());
-        }
-        body.push_str("]}");
+        body.push('{');
+        append_fields(&mut body, item);
+        body.push('}');
         // The body only grows, so stop as soon as the finished reply could no longer fit.
         if body.len() + CLOSE.len() > MAX_RESPONSE_BYTES {
             return Err(Refusal::ResponseBound);
@@ -51,4 +101,15 @@ pub fn profiles_response(profiles: &[Profile], modes: &Modes) -> Result<Response
         status: 200,
         body: body.into_bytes(),
     })
+}
+
+fn append_modes(body: &mut String, modes: &[String]) {
+    body.push_str(r#","modes":["#);
+    for (position, mode) in modes.iter().enumerate() {
+        if position > 0 {
+            body.push(',');
+        }
+        quote(body, &mode.encode_utf16().collect::<Vec<_>>());
+    }
+    body.push(']');
 }

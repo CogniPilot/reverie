@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import Fastify from 'fastify';
 import { registerSubscriptionProfileRoutes } from '../../src/web/routes/subscription-profile-routes.js';
-import { subscriptionModes } from '../../src/subscription-profiles.js';
+import { readSubscriptionProfiles, subscriptionModes } from '../../src/subscription-profiles.js';
 import { SubscriptionUsageReader } from '../../src/subscription-usage.js';
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
 import { trustedFixtureOwner } from '../helpers/trusted-owner-fixture.js';
@@ -66,6 +66,13 @@ async function respond(testCase: Case): Promise<Golden> {
       installRouteErrorHandler(app);
       await app.ready();
       const reply = await app.inject('/api/subscription-profiles');
+      if (reply.statusCode === 200) {
+        const profiles = reply.json().data.profiles as Array<Record<string, unknown>>;
+        const stored = profiles.map(({ modes: _modes, ...profile }) => profile);
+        expect(await readSubscriptionProfiles(), testCase.name).toEqual(stored);
+      } else if (reply.statusCode === 500) {
+        await expect(readSubscriptionProfiles(), testCase.name).rejects.toThrow(reply.json().error);
+      }
       return {
         status: reply.statusCode,
         contentType: String(reply.headers['content-type']),

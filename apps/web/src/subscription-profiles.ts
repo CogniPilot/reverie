@@ -5,6 +5,9 @@ import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { getDataDir } from './config/instance.js';
+import { handlerPath } from './rust-routes/config.js';
+import { nativeRequest } from './native-request.js';
+import type { PlanAccount } from './plan-accounts.js';
 import { getCli, listClis } from './config/cli-registry/registry.js';
 import { ensureOpenCodeSubscriptionAuth } from './opencode-subscription-auth.js';
 
@@ -43,46 +46,48 @@ export function defaultSubscriptionProfiles(): SubscriptionProfile[] {
   ];
 }
 
+/** Environment observed by the console. Login-directory paths are sent on stdin. */
+export function subscriptionProfileRequest() {
+  return {
+    env: {
+      CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR,
+      CODEX_HOME: process.env.CODEX_HOME,
+      XDG_DATA_HOME: process.env.XDG_DATA_HOME,
+    },
+    home: homedir(),
+    cwd: process.cwd(),
+    platform: process.platform,
+    dataDir: getDataDir(),
+  };
+}
+
 export async function readSubscriptionProfiles(): Promise<SubscriptionProfile[]> {
-  try {
-    const text = await fs.readFile(join(getDataDir(), 'subscription-profiles.json'), 'utf8');
-    const profiles = z.array(subscriptionProfileSchema).max(32).parse(JSON.parse(text));
-    if (new Set(profiles.map((p) => p.id)).size !== profiles.length) throw new Error('Duplicate account profile IDs');
-    return profiles;
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      // Empty directories made by startup are not configured plans. Only discover
-      // legacy default logins with actual credential files; never inspect tokens.
-      const legacy = await Promise.all(defaultSubscriptionProfiles().map(async profile => {
-        try {
-          const file = join(profile.configDir, profile.provider === 'anthropic' ? '.credentials.json' : 'auth.json');
-          const stat = await fs.stat(file);
-          return stat.isFile() && stat.size > 0 ? profile : null;
-        } catch { return null; }
-      }));
-      const discovered = legacy.filter((profile): profile is SubscriptionProfile => profile !== null);
-      const realDirs = new Set(await Promise.all(discovered.map(async profile => `${profile.provider}:${await fs.realpath(profile.configDir).catch(() => resolve(profile.configDir))}`)));
-      for (const [provider, directory] of [['anthropic', '.claude-accounts'], ['openai', '.codex-accounts']] as const) {
-        const base = join(homedir(), directory);
-        const names = await fs.readdir(base).catch(() => [] as string[]);
-        for (const name of names.sort()) {
-          if (!/^[A-Za-z0-9._-]{1,48}$/.test(name)) continue;
-          const configDir = join(base, name);
-          try {
-            const credential = await fs.stat(join(configDir, provider === 'anthropic' ? '.credentials.json' : 'auth.json'));
-            if (!credential.isFile() || !credential.size) continue;
-            const key = `${provider}:${await fs.realpath(configDir)}`;
-            if (realDirs.has(key)) continue;
-            realDirs.add(key);
-            const id = `acct-${provider}-${name}`.toLowerCase().replace(/[^a-z0-9_-]/g, '-');
-            discovered.push(subscriptionProfileSchema.parse({ id, label: name, provider, configDir, openCodeDataDir: process.env.XDG_DATA_HOME || join(homedir(), '.local/share') }));
-          } catch { /* Missing legacy login is not a plan. */ }
-        }
-      }
-      return discovered;
-    }
-    throw new Error('Subscription profile file is invalid; it has not been changed', { cause: error });
-  }
+  return (await subscriptionCatalogue(
+    '--profile-catalogue', subscriptionProfileRequest()
+  )).profiles;
+}
+
+type ProfileRequest = ReturnType<typeof subscriptionProfileRequest>;
+interface Catalogues {
+  '--profile-catalogue': { request: ProfileRequest; data: { profiles: SubscriptionProfile[] } };
+  '--plan-catalogue': {
+    request: { request: ProfileRequest; accountsHome: string };
+    data: { accounts: PlanAccount[] };
+  };
+}
+
+export async function subscriptionCatalogue<K extends keyof Catalogues>(
+  command: K,
+  request: Catalogues[K]['request']
+): Promise<Catalogues[K]['data']> {
+  const response = await nativeRequest(
+    handlerPath(process.env), [command], JSON.stringify(request), 8 * 1024 * 1024
+  );
+  const result = JSON.parse(response) as
+    | { success: true; data: Catalogues[K]['data'] }
+    | { success: false; error: string };
+  if (!result.success) throw new Error(result.error);
+  return result.data;
 }
 
 let writing: Promise<unknown> = Promise.resolve();

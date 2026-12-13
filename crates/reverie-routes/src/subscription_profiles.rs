@@ -1,11 +1,10 @@
-//! `GET /api/subscription-profiles` after TS authorized it: `readSubscriptionProfiles()`, then each
-//! profile's modes, as the TS route answers. The route observes the modes only after a read that
-//! found profiles, so [`read`] stops there and [`finish`] takes the observed modes. Read-only; it
-//! never opens credential contents.
+//! Shared subscription profile reader for HTTP, plan allocation and session launch.
+//! The HTTP path adds the mode lists supplied by the CLI registry. Reading
+//! profiles only inspects credential metadata.
 use crate::node_path::{join, resolve};
 use reverie_contracts::subscription_profiles_v1::{
-    self as v1, JsString, MAX_FILE_BYTES, Modes, Platform, Profile, Provider, Refusal, Request,
-    Response,
+    self as v1, JsString, MAX_FILE_BYTES, Modes, PlanAccount, Platform, Profile, Provider, Refusal,
+    Request, Response,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -47,22 +46,134 @@ impl Pending {
 
 /// Only Node `path.posix` semantics are implemented; a win32 front gets a refusal, never different paths.
 pub fn read(request: &Request) -> Result<Read, Refusal> {
-    if !cfg!(unix) || Platform::from_node(&request.platform) != Platform::Posix {
-        return Err(Refusal::Platform);
-    }
-    let host = Host { cwd: &request.cwd };
-    let profiles = match host.read(&join(&[&request.data_dir, FILE]))? {
-        Contents::Found(raw) => match v1::parse_file(&raw, Platform::Posix) {
-            Ok(profiles) => profiles,
-            Err(v1::InvalidFile) => return Ok(Read::Done(v1::invalid_file())),
-        },
-        Contents::Missing => discover(request, &host),
-        Contents::Failed => return Ok(Read::Done(v1::invalid_file())),
+    let Some(loaded) = load_profiles(request)? else {
+        return Ok(Read::Done(v1::invalid_file()));
     };
+    let profiles = loaded.profiles;
     if profiles.is_empty() {
         return v1::profiles_response(&profiles, &Modes::default()).map(Read::Done);
     }
     Ok(Read::NeedModes(Pending { profiles }))
+}
+
+/// Internal callers use the same reader without requesting CLI modes.
+pub fn read_catalogue(json: &[u8]) -> Result<Response, Refusal> {
+    let request = v1::decode_request(json)?;
+    match load_profiles(&request)? {
+        Some(loaded) => v1::catalogue_response(&loaded.profiles),
+        None => Ok(v1::invalid_file()),
+    }
+}
+
+/// Build plan allocations from the same catalogue and the account directory aliases.
+pub fn read_plan_catalogue(json: &[u8]) -> Result<Response, Refusal> {
+    let input = v1::decode_plan_request(json)?;
+    let Some(loaded) = load_profiles(&input.request)? else {
+        return Ok(v1::invalid_file());
+    };
+    let accounts = plan_accounts(&input.request, &input.accounts_home, loaded);
+    v1::plan_catalogue_response(&accounts)
+}
+
+fn plan_accounts(request: &Request, home: &str, loaded: Loaded) -> Vec<PlanAccount> {
+    let host = Host { cwd: &request.cwd };
+    let defaults = default_profiles(request);
+    let default_dirs = defaults
+        .each_ref()
+        .map(|p| host.real(&String::from_utf16_lossy(p.config_dir.units())));
+    let default_dir = |provider| match provider {
+        Provider::Anthropic => &default_dirs[0],
+        Provider::Openai => &default_dirs[1],
+    };
+    let mut accounts: Vec<_> = loaded
+        .profiles
+        .into_iter()
+        .map(|profile| {
+            let real_dir = host.real(&String::from_utf16_lossy(profile.config_dir.units()));
+            let is_default = *default_dir(profile.provider) == real_dir;
+            plan_account(profile, real_dir, true, is_default)
+        })
+        .collect();
+    let data_dir = opencode_data_dir(request, home);
+    for (provider, directory) in ACCOUNT_DIRS {
+        let base = join(&[home, directory]);
+        for name in host.account_names(&base, 64) {
+            let config_dir = join(&[&base, &name]);
+            let real_dir = host.real(&config_dir);
+            let existing = accounts.iter_mut().find(|account| {
+                account.profile.provider == provider && account.real_dir == real_dir
+            });
+            if let Some(account) = existing {
+                apply_alias(account, name, &defaults);
+            } else if !loaded.configured && host.has_credential(&config_dir, provider) {
+                let profile = profile(
+                    &account_id(provider, &name),
+                    &name,
+                    provider,
+                    &config_dir,
+                    &data_dir,
+                );
+                let is_default = *default_dir(provider) == real_dir;
+                let mut account = plan_account(profile, real_dir, false, is_default);
+                account.acct_name = Some(name);
+                accounts.push(account);
+            }
+        }
+    }
+    accounts
+}
+
+fn plan_account(
+    profile: Profile,
+    real_dir: String,
+    registered: bool,
+    is_default: bool,
+) -> PlanAccount {
+    PlanAccount {
+        label: profile.label.clone(),
+        profile,
+        real_dir,
+        registered,
+        is_default,
+        acct_name: None,
+    }
+}
+
+fn apply_alias(account: &mut PlanAccount, name: String, defaults: &[Profile]) {
+    if !account.registered
+        || defaults
+            .iter()
+            .any(|p| p.id == account.profile.id && p.label == account.label)
+    {
+        account.label = JsString::from(name.as_str());
+    }
+    account.acct_name = Some(name);
+}
+
+struct Loaded {
+    profiles: Vec<Profile>,
+    configured: bool,
+}
+
+fn load_profiles(request: &Request) -> Result<Option<Loaded>, Refusal> {
+    if !cfg!(unix) || Platform::from_node(&request.platform) != Platform::Posix {
+        return Err(Refusal::Platform);
+    }
+    let host = Host { cwd: &request.cwd };
+    let loaded = match host.read(&join(&[&request.data_dir, FILE]))? {
+        Contents::Found(raw) => v1::parse_file(&raw, Platform::Posix)
+            .ok()
+            .map(|profiles| Loaded {
+                profiles,
+                configured: true,
+            }),
+        Contents::Missing => Some(Loaded {
+            profiles: discover(request, &host),
+            configured: false,
+        }),
+        Contents::Failed => None,
+    };
+    Ok(loaded)
 }
 
 pub fn finish(pending: Pending, modes: &Modes) -> Result<Response, Refusal> {
@@ -71,42 +182,23 @@ pub fn finish(pending: Pending, modes: &Modes) -> Result<Response, Refusal> {
 
 /// The ENOENT branch: default logins with a credential file, then sorted account folders.
 fn discover(request: &Request, host: &Host<'_>) -> Vec<Profile> {
-    let home = request.home.as_str();
-    let env = &request.env;
-    let data_dir = set_or(&env.xdg_data_home, || join(&[home, ".local/share"]));
-    let defaults = [
-        (
-            Provider::Anthropic,
-            "anthropic-default",
-            "Default Claude",
-            &env.claude_config_dir,
-            ".claude",
-        ),
-        (
-            Provider::Openai,
-            "openai-default",
-            "Default Codex",
-            &env.codex_home,
-            ".codex",
-        ),
-    ];
     let mut profiles = Vec::new();
     let mut seen = HashSet::new();
-    for (provider, id, label, configured, fallback) in defaults {
-        let config_dir = set_or(configured, || join(&[home, fallback]));
+    for default in default_profiles(request) {
+        let provider = default.provider;
+        let config_dir = String::from_utf16_lossy(default.config_dir.units());
         if !host.has_credential(&config_dir, provider) {
             continue;
         }
-        let real = host
-            .realpath(&config_dir)
-            .unwrap_or_else(|| resolve(&request.cwd, &config_dir));
+        let real = host.real(&config_dir);
         seen.insert(format!("{}:{real}", provider.as_str()));
         // Built-in defaults are returned without the schema parse, as in TS.
-        profiles.push(profile(id, label, provider, &config_dir, &data_dir));
+        profiles.push(default);
     }
+    let data_dir = opencode_data_dir(request, &request.home);
     for (provider, directory) in ACCOUNT_DIRS {
-        let base = join(&[home, directory]);
-        for name in host.account_names(&base) {
+        let base = join(&[&request.home, directory]);
+        for name in host.account_names(&base, 48) {
             let config_dir = join(&[&base, &name]);
             if !host.has_credential(&config_dir, provider) {
                 continue;
@@ -125,6 +217,31 @@ fn discover(request: &Request, host: &Host<'_>) -> Vec<Profile> {
         }
     }
     profiles
+}
+
+fn opencode_data_dir(request: &Request, home: &str) -> String {
+    set_or(&request.env.xdg_data_home, || join(&[home, ".local/share"]))
+}
+
+fn default_profiles(request: &Request) -> [Profile; 2] {
+    let home = &request.home;
+    let data_dir = opencode_data_dir(request, home);
+    [
+        profile(
+            "anthropic-default",
+            "Default Claude",
+            Provider::Anthropic,
+            &set_or(&request.env.claude_config_dir, || join(&[home, ".claude"])),
+            &data_dir,
+        ),
+        profile(
+            "openai-default",
+            "Default Codex",
+            Provider::Openai,
+            &set_or(&request.env.codex_home, || join(&[home, ".codex"])),
+            &data_dir,
+        ),
+    ]
 }
 
 fn profile(id: &str, label: &str, provider: Provider, config_dir: &str, data_dir: &str) -> Profile {
@@ -160,9 +277,8 @@ fn set_or(value: &Option<String>, fallback: impl FnOnce() -> String) -> String {
         .map_or_else(fallback, str::to_owned)
 }
 
-/// `^[A-Za-z0-9._-]{1,48}$`.
-fn account_name(name: &str) -> bool {
-    (1..=48).contains(&name.len())
+fn account_name(name: &str, max_len: usize) -> bool {
+    (1..=max_len).contains(&name.len())
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
@@ -217,9 +333,13 @@ impl Host<'_> {
         let real = fs::canonicalize(self.path(path)?).ok()?;
         Some(real.to_string_lossy().into_owned())
     }
+    fn real(&self, path: &str) -> String {
+        self.realpath(path)
+            .unwrap_or_else(|| resolve(self.cwd, path))
+    }
     /// `fs.readdir(base).catch(() => [])`, sorted, keeping only valid account names. Sorting the ASCII
     /// survivors by byte equals the JS default sort, which compares UTF-16 code units.
-    fn account_names(&self, base: &str) -> Vec<String> {
+    fn account_names(&self, base: &str, max_len: usize) -> Vec<String> {
         let Some(entries) = self.path(base).and_then(|path| fs::read_dir(path).ok()) else {
             return Vec::new();
         };
@@ -229,7 +349,7 @@ impl Host<'_> {
         let mut names: Vec<String> = entries
             .into_iter()
             .filter_map(|entry| entry.file_name().into_string().ok())
-            .filter(|name| account_name(name))
+            .filter(|name| account_name(name, max_len))
             .collect();
         names.sort_unstable();
         names
