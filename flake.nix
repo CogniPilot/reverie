@@ -180,6 +180,7 @@
         laptopTaskPerfPolicy ? (selectPackages system runChecks).laptopTaskPerfPolicy }:
         import ./nix/boxed-website-image.nix {
           pkgs = recipePkgsFor system runChecks;
+          sourceRevision = self.rev or null;
           inherit baseImage baseConfig runtimeConfiguration privateAccessRuntime clientCapsule laptopTaskPerfPolicy compatibleRollbackSource;
           gpuProjectionCompiler = (selectPackages system runChecks).containerRuntime;
         };
@@ -395,7 +396,7 @@
               pkgs.cargo-nextest pkgs.hyperfine
               # getfattr and getfacl: deployment snapshot tests read extended attributes and ACLs.
               pkgs.gnutar pkgs.attr pkgs.acl pkgs.which pkgs.bash (pkgs.lib.getBin pkgs.util-linux)
-            ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.iproute2 pkgs.bubblewrap ];
+            ] ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.iproute2 pkgs.bubblewrap pkgs.sccache pkgs.samply ];
             SHELL = "${pkgs.bash}/bin/bash";
             npm_config_nodedir = "${pkgs.nodejs_22}";
             LOCALE_ARCHIVE = pkgs.lib.optionalString pkgs.stdenv.isLinux "${pkgs.glibcLocales}/lib/locale/locale-archive";

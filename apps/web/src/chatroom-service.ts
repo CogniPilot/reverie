@@ -32,6 +32,7 @@ import { dirname, join } from 'node:path';
 import {
   ChatroomError,
   ChatroomStore,
+  replyTargets,
   MAX_POLL_LABEL,
   MAX_POLL_OPTIONS,
   MAX_MESSAGES_PER_ROOM,
@@ -134,6 +135,7 @@ function phoneAlertAllows(
 }
 
 export interface ChatroomServiceDeps {
+  wakeReferences?: boolean;
   file: string;
   employeeOf?: (sessionId: string) => string | undefined;
   /** The pronouns on a member's employee record (owner-set), shown with the member in every room view. */
@@ -418,6 +420,7 @@ export class ChatroomService {
     this.seen = new LastSeenStore(deps.file ? join(dirname(deps.file), 'chat-last-seen.json') : undefined);
     this.digestCursors = new LastSeenStore(deps.file ? join(dirname(deps.file), 'chat-digest-cursor.json') : undefined);
     this.delivery = new ChatroomDelivery({
+      wakeReferences: deps.wakeReferences,
       getSession: deps.getSession,
       // A session whose deliveries from before the restart still wait for its terminal is not gone either: what is
       // posted to it meanwhile is kept, not forgotten with everything it is owed.
@@ -497,7 +500,11 @@ export class ChatroomService {
     const room = this.store?.get(roomId);
     const message = room?.messages.find((m) => m.id === messageId);
     if (!room || !message) return;
-    this.seen.advance(sessionId, roomId, { messageId, at: message.at });
+    this.seen.advanceWhen(sessionId, roomId, { messageId, at: message.at }, current => {
+      if (!current || current.at !== message.at) return !current || current.at < message.at;
+      const previous = room.messages.findIndex(m => m.id === current.messageId);
+      return previous >= 0 && previous < room.messages.indexOf(message);
+    });
   }
 
   /** The newest message of this room the session is known to have seen (submitted to its prompt or read via the API). */
@@ -629,7 +636,7 @@ export class ChatroomService {
    * returned as sourceReferences (for an explicit bulk "handle before"); owner and other human messages are never selected.
    */
   turnSummary(sessionId: string, historyPage?: { roomId: string; before?: { at: number; id: string }; stale?: boolean },
-    select?: { roomId: string; before: number; humans?: boolean }, scan?: DigestScan, maxChars?: number): TurnSummary {
+    select?: { roomId: string; before: number; humans?: boolean; cursor?: { at: number; id: string } }, scan?: DigestScan, maxChars?: number): TurnSummary {
     // Human senders are only ever selected to be set aside as stale, and only past the stale age.
     if (select?.humans && select.before > this.now() - STALE_MIN_AGE_MS)
       throw new ChatroomError('Human notices can be set aside only when older than 72 hours', 'INVALID_INPUT');
@@ -674,7 +681,8 @@ export class ChatroomService {
       const name = this.nameOf(sessionId);
       const uniquelyNamed =
         room.members.filter((m) => this.nameOf(m.sessionId).toLowerCase() === name.toLowerCase()).length === 1;
-      const history = select ? undefined : this.db?.noticeHistory(room.id, budget, historyPage?.before);
+      const history = select && !select.humans ? undefined : this.db?.noticeHistory(room.id, budget,
+        select ? select.cursor ?? { at: select.before, id: '' } : historyPage?.before);
       if (history && !history.complete) {
         coverage.state = 'bounded';
         coverage.rooms.push({ roomId: room.id, ...(history.before ? { before: history.before } : {}) });
@@ -683,7 +691,7 @@ export class ChatroomService {
       const ownerHistoryIds = new Set(history?.messages.map(m => m.id) ?? []);
       const merged = new Map((history ? [...history.messages, ...history.replies] : []).map(m => [m.id, m]));
       for (const message of room.messages) {
-        if (!historyPage || merged.has(message.id)) merged.set(message.id, message);
+        if ((!historyPage && !select?.cursor) || merged.has(message.id)) merged.set(message.id, message);
       }
       const messages = [...merged.values()].sort((a, b) => a.at - b.at || a.id.localeCompare(b.id))
         .map((m) => messageWithEmployeeIdentity(m, room.owner, identity));
@@ -710,9 +718,11 @@ export class ChatroomService {
       const ownReplies = new Map<string, ChatMessage[]>();
       for (const reply of messages) {
         if (!reply.replyTo || !this.ownNoticeReply(reply, sessionId, room.owner, identity, employeeId)) continue;
-        const replies = ownReplies.get(reply.replyTo) ?? [];
-        replies.push(reply);
-        ownReplies.set(reply.replyTo, replies);
+        for (const id of replyTargets(reply)) {
+          const replies = ownReplies.get(id) ?? [];
+          replies.push(reply);
+          ownReplies.set(id, replies);
+        }
       }
       for (const [index, message] of messages.entries()) {
         if ((!recentIds.has(message.id) && !ownerHistoryIds.has(message.id)) ||
@@ -2300,6 +2310,7 @@ export class ChatroomService {
       spoken?: true;
       attachments?: import('./chatroom-store.js').ChatAttachment[];
       replyTo?: string;
+      alsoAnswers?: string[];
       poll?: import('./chatroom-store.js').ChatPoll;
     } = {}
   ): ChatMessage {
@@ -2322,10 +2333,9 @@ export class ChatroomService {
     // Persisted before it is shown or delivered: with the database, committed before anyone sees it.
     this.schedulePersist(room.id);
     if (message.from.kind === 'agent' && message.replyTo) {
-      const asked = deliveryRoom.messages.find(item => item.id === message.replyTo);
       // The member answered it, so it reached the member: no redundant wake remains, and a hold on it (a line the pane
       // could not confirm) is released, or the pointer to it repeats and new lines keep waiting on it.
-      if (asked) this.delivery.acknowledgeRead(message.from.sessionId, roomId, [asked.id]);
+      this.delivery.acknowledgeRead(message.from.sessionId, roomId, replyTargets(message));
     }
     this.deps.broadcast(ChatroomMessage, { owner: room.owner ?? '@single', roomId: room.id, message: this.messageIdentity(room, message) });
     // A spoken turn was already answered by the voice service: show it, never type it into a pane.
@@ -2362,12 +2372,13 @@ export class ChatroomService {
    */
   private trackOwedReplies(room: ChatRoom, message: ChatMessage, delivered: boolean): void {
     if (message.from.kind === 'agent') {
-      if (!message.replyTo) return;
-      const key = `${message.from.sessionId}\u0000${room.id}\u0000${message.replyTo}`;
-      const owed = this.owedReplies.get(key);
-      if (owed) {
-        clearTimeout(owed.timer);
-        this.owedReplies.delete(key);
+      for (const target of replyTargets(message)) {
+        const key = `${message.from.sessionId}\u0000${room.id}\u0000${target}`;
+        const owed = this.owedReplies.get(key);
+        if (owed) {
+          clearTimeout(owed.timer);
+          this.owedReplies.delete(key);
+        }
       }
       return;
     }

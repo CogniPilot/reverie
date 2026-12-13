@@ -134,6 +134,7 @@ import { SupervisorEscalations } from '../supervisor-escalation.js';
 import { officeEscalationPorts } from '../supervisor-escalation-office.js';
 import { SupervisorEscalationStore } from '../supervisor-escalation-store.js';
 import { registerOfficeUpdateRoutes } from './routes/office-update-routes.js';
+import { registerJobRoutes } from './routes/job-routes.js';
 import { registerSupervisorEscalationRoutes } from './routes/supervisor-escalation-routes.js';
 import { OfficeSignInCopy, type SignInProvider } from '../plan-signin-office-copy.js';
 import {
@@ -1672,6 +1673,7 @@ export class WebServer extends EventEmitter {
       modelContainerDown(this.modelContainer?.view())
     );
     registerOfficeUpdateRoutes(this.app);
+    registerJobRoutes(this.app);
     registerLaptopPowerRoutes(this.app, {
       verifiedOwner,
       stopIntent: async () => {
@@ -1738,6 +1740,7 @@ export class WebServer extends EventEmitter {
       try { return openJournal().highlights(employee.owner ?? '', employee.id); } catch { return 'unreadable'; }
     };
     this.chatroomService = new ChatroomService({
+      wakeReferences: true,
       file: dataPath('chatrooms.json'),
       employeeOf: (sessionId) => {
         return this.companyService?.employeeForSession(sessionId, this.sessions.get(sessionId)?.owner)?.id;
@@ -2107,6 +2110,21 @@ export class WebServer extends EventEmitter {
       agentSession: currentAgentSession,
       company: owner => this.companyService.view(owner),
       journal: openJournal,
+      resume: (sessionId, employeeId) => {
+        const board = this.boardStore;
+        const issues = board && !board.held ? board.committed().issues.filter(i => i.owner === employeeId) : undefined;
+        const latest = (status: string) => issues?.filter(i => i.status === status).sort((a,b) => b.updatedAt - a.updatedAt)[0];
+        const card = latest('doing') ?? latest('blocked');
+        const completed = latest('done');
+        const summary = this.chatroomService.turnSummary(sessionId);
+        return {
+          activeCard: card ? { id: card.id, title: card.title.slice(0, 100), status: card.status } : null,
+          lastRecordedCompletion: completed ? { id: completed.id, at: completed.doneAt ?? completed.updatedAt } : null,
+          boardAvailable: !!issues,
+          requests: summary.messages.filter(m => m.transport !== 'unknown').slice(0, 3).map(m => ({ roomId: m.roomId, messageId: m.messageId, state: m.state })),
+          pending: summary.total,
+        };
+      },
       visibleMessage: (sessionId, roomId, messageId) => this.chatroomService.agentVisibleMessage(sessionId, roomId, messageId),
       // A CLI without office hooks reads its memory brief at each session start: the only sign of its new context.
       sessionStarted: (sessionId) => {
@@ -2318,6 +2336,7 @@ export class WebServer extends EventEmitter {
     assignmentGoals.start();
     this.app.addHook('onClose', async () => assignmentGoals.stop());
     registerBoardRoutes(this.app, ctx, {
+      build: { version: APP_VERSION, revision: /^[0-9a-f]{40}$/.test(process.env.REVERIE_BUILD_REVISION ?? '') ? process.env.REVERIE_BUILD_REVISION! : null },
       verifiedOwner,
       store: boardStore,
       // Persistent Reverie setting, captured once. Saving a change requires a website restart;

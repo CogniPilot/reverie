@@ -47,6 +47,7 @@ import type { EventPort } from '../ports/event-port.js';
 import { isAdmin, ownerFor, resolveParentSessionId } from '../route-helpers.js';
 
 interface Employee {
+  onVacation?: boolean;
   id: string;
   name: string;
   icon?: string;
@@ -57,6 +58,7 @@ interface Employee {
 }
 
 export interface BoardDeps {
+  build?: AgentCapabilities['build'];
   verifiedOwner?: OwnerVerifier;
   /** Schema-compatible fallback: only explicit true enables new choice writes. */
   structuredDecisionWrites?: boolean;
@@ -78,6 +80,8 @@ const IfRev = z.object({ ifRev: z.number().int().nonnegative().optional() });
 
 const IssueInput = IssueSchema.pick({
   title: true,
+  description: true,
+  acceptance: true,
   owner: true,
   status: true,
   reason: true,
@@ -347,6 +351,7 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
     const grants = employee?.permissions;
     return {
       officeUpdate: 'prepared-v1',
+      build: deps.build,
       checkedAt: at,
       // The agent commands of the CLI built from this server's source, so a seat CLI can name what it lacks.
       cli: { commands: await agentCommandPaths().catch(() => [] as string[]) },
@@ -397,6 +402,13 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       const state = deps.store.committed();
       const at = now();
       const rooms = visibleRooms(c);
+      const assignments = new Map<string, string[]>();
+      for (const issue of state.issues) {
+        if (issue.status !== 'doing' || !issue.owner) continue;
+        const cards = assignments.get(issue.owner) ?? [];
+        cards.push(issue.id);
+        assignments.set(issue.owner, cards);
+      }
       const roster: RosterRow[] = company.employees.map((e) => {
         const s = e.sessionId ? ctx.sessions.get(e.sessionId) : undefined;
         const alive = !!s && s.pid !== null;
@@ -408,6 +420,10 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
           position: e.position,
           sessionId: e.sessionId,
           state: !alive ? 'gone' : s?.isWorking ? 'running' : 'idle',
+          lastOutputAt: s?.lastOutputAt,
+          inputHeld: alive && !!(s?.terminalInputHeld || s?.viewerInputHeld || s?.providerInputHeld),
+          onVacation: !!e.onVacation,
+          activeCards: assignments.get(e.id) ?? [],
           coordinator: !!e.sessionId && isCoordinator(e.sessionId),
         };
       });
@@ -573,6 +589,8 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
         const issue: Issue = {
           id,
           title: body.title,
+          ...(body.description !== undefined ? { description: body.description } : {}),
+          ...(body.acceptance !== undefined ? { acceptance: body.acceptance } : {}),
           ...(body.owner ? { owner: body.owner } : {}),
           requester: c.by,
           ...(body.source ? { source: body.source } : {}),

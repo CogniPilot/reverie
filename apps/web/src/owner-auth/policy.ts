@@ -148,6 +148,7 @@ const AGENT_ROUTES = new Set([
   'POST /api/plans/agent-requests/:id/reauthorize',
   'POST /api/company/self',
   'POST /api/company/office-update', // Machine identity and a one-use host grant are both required.
+  'POST /api/company/jobs', // Current laptop binding only, cooperative reservations.
   'POST /api/company/self/avatar',
   'DELETE /api/company/self/avatar',
   // Experts: reading is open; hire and retire decide owner/delegate themselves (expert-routes.ts).

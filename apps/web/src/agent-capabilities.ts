@@ -1,6 +1,7 @@
 /** Caller-specific facts, produced by the same Board caller/lead gates as writes. */
 export interface AgentCapabilities {
   /** Protocol support alone conveys no deployment permission. */
+  build?: { version: string; revision: string | null };
   officeUpdate?: 'prepared-v1';
   /** The agent command paths of the CLI built from this server's source; absent on servers older than this check. */
   cli?: { commands: string[] };

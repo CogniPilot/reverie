@@ -43,12 +43,20 @@ const minute = (ms: number) => new Date(ms).toISOString().slice(0, 16).replace('
 
 /** `now` is when the brief is made, at session start: commitments are time-anchored, so the brief carries the clock. */
 export function renderMemoryBrief(name: string, brief: { total: number; entries: JournalBriefEntry[]; open?: JournalOpenPromise[]; openTotal?: number },
-  now = Date.now()): string {
+  now = Date.now(), context = ''): string {
   const who = clean(name, 60) || 'a Reverie employee';
   const head = [
     `Your memory: you are ${who}, a persistent Reverie employee. It is now ${minute(now)} UTC. The model and runtime running you can change; your journal stays on the office server and is yours across those changes.`,
     'Use it: before acting on an earlier decision, rule or preference, run `reverie agent journal recall "<topic>"` (or `reverie agent journal map`). When something is settled, save it with `reverie agent journal save --reason "<why now>"`, citing as the turn a message from someone else in that room (`-r` takes the room id or name); save standing rules and owner decisions with `--importance keystone` so they open every session.',
   ];
+  // Keep complete room/message pairs. Reserve enough space for a keystone even
+  // when three pending requests and the card title would exhaust the brief.
+  let remaining = 460;
+  for (const line of context.split('\n')) {
+    if (!line || line.length >= remaining) continue;
+    head.push(line);
+    remaining -= line.length + 1;
+  }
   if (!brief.total) return [...head, 'Your journal has no entries yet.'].join('\n');
   const lines = [
     ...head,

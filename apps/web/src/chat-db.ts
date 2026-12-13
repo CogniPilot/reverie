@@ -157,6 +157,8 @@ CREATE INDEX IF NOT EXISTS messages_owner_notice ON messages(room_id, at DESC, i
     AND json_extract(data, '$.from.mark') IN ('owner_typed', 'owner_spoken');
 CREATE INDEX IF NOT EXISTS messages_notice_reply ON messages(room_id, json_extract(data, '$.replyTo'), at, id)
   WHERE json_extract(data, '$.from.kind') = 'agent' AND json_extract(data, '$.replyTo') IS NOT NULL;
+CREATE INDEX IF NOT EXISTS messages_multiple_answers ON messages(room_id, at, id)
+  WHERE json_extract(data, '$.from.kind') = 'agent' AND json_extract(data, '$.alsoAnswers') IS NOT NULL;
 CREATE TABLE IF NOT EXISTS txns(id TEXT PRIMARY KEY);
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(text, sender, tokenize = 'unicode61 remove_diacritics 2');
 `;
@@ -323,14 +325,25 @@ export class ChatDb {
         into.push(JSON.parse(raw) as ChatMessage);
       }
     };
+    // Leave room for proof of replies. Previously a busy room could spend the
+    // entire budget on questions and report all their answers as missing.
+    const reserved = Math.floor(budget.rows / 2);
+    budget.rows -= reserved;
     const ownerLimit = Math.min(1000, Math.max(0, budget.rows));
     take(owner.iterate(roomId, ...(before ? [before.at, before.id] : []), ownerLimit + 1), messages);
+    budget.rows += reserved;
     const next = !complete ? (messages.length ? { at: messages.at(-1)!.at, id: messages.at(-1)!.id } : before) : undefined;
     if (messages.length) {
       const answers = this.db.prepare(`SELECT data FROM messages INDEXED BY messages_notice_reply WHERE room_id = ?
         AND json_extract(data, '$.from.kind') = 'agent' AND json_extract(data, '$.replyTo') IS NOT NULL
         AND json_extract(data, '$.replyTo') IN (SELECT value FROM json_each(?)) LIMIT ?`);
-      take(answers.iterate(roomId, JSON.stringify(messages.map(m => m.id)), Math.min(1000, Math.max(0, budget.rows)) + 1), replies);
+      const ids = JSON.stringify(messages.map(m => m.id));
+      take(answers.iterate(roomId, ids, Math.min(1000, Math.max(0, budget.rows)) + 1), replies);
+      const extra = this.db.prepare(`SELECT data FROM messages INDEXED BY messages_multiple_answers WHERE room_id = ?
+        AND json_extract(data, '$.from.kind') = 'agent' AND json_extract(data, '$.alsoAnswers') IS NOT NULL
+        AND EXISTS (SELECT 1 FROM json_each(data, '$.alsoAnswers') WHERE value IN (SELECT value FROM json_each(?)))
+        AND json_extract(data, '$.replyTo') NOT IN (SELECT value FROM json_each(?)) LIMIT ?`);
+      take(extra.iterate(roomId, ids, ids, Math.min(1000, Math.max(0, budget.rows)) + 1), replies);
     }
     return { messages, replies, complete, ...(next ? { before: next } : {}) };
   }

@@ -22,7 +22,7 @@ function deps(json = false, warnings?: unknown[]) {
     request: async (_ctx, options) => {
       calls.push(options);
       if (options.method === 'GET') return { status: 200, text: '', json: { success: true, data: { rooms: ROOMS } } };
-      return { status: 200, text: '', json: { success: true, data: { message: {}, ...(warnings ? { warnings } : {}) } } };
+      return { status: 200, text: '', json: { success: true, data: { message: {id: '00000047-005b-4000-8000-00000000008c', at: Date.UTC(2026, 11, 13, 4, 57)}, timeZone: 'America/New_York', ...(warnings ? { warnings } : {}) } } };
     },
   };
   return { d, calls, err, out };
@@ -36,6 +36,8 @@ describe('agent chat say', () => {
     expect(await agentChatSay(d, { room: 'Platform', text: 'hi @Linus' })).toBe(0);
     expect(calls.some((c) => c.method === 'POST' && c.path.endsWith('/messages'))).toBe(true);
     expect(plain(out)).toContain('posted to "Platform"');
+    expect(plain(out)).toContain('[00000047-005b-4000-8000-00000000008c]');
+    expect(plain(out)).toContain('11:57:00 PM EST');
     expect(plain(err)).toContain('@Linus is not in "Platform"');
     expect(plain(err)).toContain('second line');
   });

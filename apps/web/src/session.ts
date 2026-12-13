@@ -623,6 +623,8 @@ export class Session extends EventEmitter {
   private _textOutput = new BufferAccumulator(MAX_TEXT_OUTPUT_SIZE, TEXT_OUTPUT_TRIM_SIZE);
   private _errorBuffer: string = '';
   private _lastActivityAt: number;
+  private _lastOutputAt?: number;
+  get lastOutputAt(): number | undefined { return this._lastOutputAt; }
   // Display twin of _lastActivityAt, reported by toState()/the getter. It can
   // lag behind on recovery: the restored previous-run stamp survives the attach
   // repaint (see _markActivity), so a restart does not flatten the home
@@ -4430,6 +4432,7 @@ export class Session extends EventEmitter {
   }
 
   private _handleTerminalOutput(data: string): void {
+    if (data.length) this._lastOutputAt = Date.now();
     // Codex AND Claude Code emit sequences that wipe xterm.js scrollback, plus
     // mouse-tracking enables that hijack the scroll wheel so the user can't reach
     // scrollback. Claude Code does this intermittently (e.g. full-screen pickers /
@@ -6366,6 +6369,7 @@ export class Session extends EventEmitter {
   private processOutput(data: string): void {
     // Early return if session is stopped to prevent any processing or timer creation
     if (this._isStopped) return;
+    if (data.length) this._lastOutputAt = Date.now();
 
     // Try to extract JSON from output (Claude may output JSON in stream mode)
     this._lineBuffer += data;

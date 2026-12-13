@@ -42,6 +42,13 @@
         </details>
       </section>
 
+      <details class="panel" id="activityPanel">
+        <summary id="activitySummary">Employee activity</summary>
+        <ul id="activityList"></ul>
+        <small id="officeVersion"></small>
+        <div role="status" id="activityStatus"></div>
+      </details>
+
       <section class="panel" id="sec-issues">
         <div class="phead">
           <div class="tools" id="tabs">
@@ -423,7 +430,7 @@
             next.rev,
             next.timeZone,
             next.company,
-            next.roster,
+            next.roster?.map(({ lastOutputAt, inputHeld, activeCards, onVacation, ...row }) => row),
             next.ownerIds,
             next.polls,
             next.pins,
@@ -440,6 +447,7 @@
           if ((first || previousPlan !== latestPlanTag()) && latestPlanTag() && workChoice === 'latest') preset = 'fit';
           if (first || preset === 'fit') view = presetView(preset);
           if (renderKey === nextKey) {
+            activityPanel();
             kpis();
             return;
           }
@@ -493,6 +501,7 @@
         document.getElementById('built').textContent =
           'Data built ' + dayLbl(B.built) + ' ' + hm(B.built) + ' ' + zoneShort();
         workScope();
+        activityPanel();
         kpis();
         drawTimeline();
         kanban();
@@ -500,6 +509,41 @@
         lists();
         cards();
         tick();
+      }
+
+      const waking = new Set();
+      function activityPanel() {
+        const list = document.getElementById('activityList');
+        if (!list) return;
+        const build = B.capabilities?.build;
+        document.getElementById('officeVersion').textContent = build ? 'Office ' + build.version + ' · ' + (build.revision?.slice(0, 12) || 'revision unavailable') : '';
+        const rows = roster().filter(r => !r.onVacation);
+        const needsHelp = r => r.inputHeld || r.state === 'gone' || (r.state === 'idle' && r.activeCards?.length === 0);
+        const flagged = rows.filter(needsHelp).length;
+        document.getElementById('activitySummary').textContent = `Employee activity · ${flagged} to check`;
+        const contents = rows.sort((a,b) => Number(needsHelp(b)) - Number(needsHelp(a))).map(r => {
+          const cards = r.activeCards?.length ? r.activeCards.join(', ') : 'No card in progress';
+          const output = r.lastOutputAt ? when(r.lastOutputAt) : 'unobserved';
+          const wake = r.state === 'gone' && B.capabilities?.company?.recoverEmployees;
+          return `<li><b>${esc(r.name)}</b> · ${esc(r.state)} · last output ${esc(output)} · ${esc(cards)}
+            ${r.inputHeld ? '<b>Input on hold</b>' : ''}
+            ${wake ? `<button class="btn" data-wake="${esc(r.id)}" ${waking.has(r.id) ? 'disabled' : ''}>Wake</button>` : ''}</li>`;
+        }).join('');
+        if (list.dataset.last === contents) return;
+        list.dataset.last = contents;
+        list.innerHTML = contents;
+        for (const button of list.querySelectorAll('[data-wake]')) button.onclick = async () => {
+          const id = button.dataset.wake, status = document.getElementById('activityStatus');
+          if (waking.has(id)) return;
+          waking.add(id);
+          button.disabled = true;
+          try {
+            const result = await post('/api/company/employees/' + encodeURIComponent(id) + '/wake', {});
+            const recovery = result.data?.recovery;
+            status.textContent = recovery?.awakened?.length ? 'Wake acknowledged.' : 'Wake unconfirmed. Check People for the current state.';
+          } catch (error) { status.textContent = 'Wake unconfirmed. ' + error.message; }
+          finally { waking.delete(id); button.disabled = false; await load(false, true); }
+        };
       }
 
       /* ---------- KPIs ---------- */
@@ -972,6 +1016,10 @@
           ms = i.milestoneId ? msTitle(i.milestoneId) : '';
         const late = overdue(i, now);
         return `<div class="card"><div>${esc(i.title)}</div>
+    ${i.description || i.acceptance?.length ? `<details><summary>Details</summary>
+      ${i.description ? `<div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(i.description)}</div>` : ''}
+      ${i.acceptance?.length ? `<b>Acceptance checks</b><ul>${i.acceptance.map(check => `<li>${esc(check)}</li>`).join('')}</ul>` : ''}
+    </details>` : ''}
     <div class="meta2"><span class="chip">${esc(ownerName(i))}</span>${late ? `<span class="chip" style="color:var(--bad);border-color:var(--bad)">overdue ${Math.max(1, Math.round((now - i.end) / H))}h</span>` : ''}
     ${Number.isFinite(i.end) ? `<span class="chip">due ${esc(dayLbl(i.end))}</span>` : ''}${ms ? `<span class="chip">◆ ${esc(ms)}</span>` : ''}
     ${(i.tags || []).map((t) => `<span class="chip">#${esc(t)}</span>`).join('')}</div>

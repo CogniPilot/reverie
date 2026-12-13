@@ -31,6 +31,8 @@ export const IssueSchema = z
   .object({
     id,
     title: text(ISSUE_TITLE_MAX),
+    description: z.string().trim().max(8000).optional(),
+    acceptance: z.array(text(500)).max(24).optional(),
     /** Member (employee) id; unset while the issue waits in triage. */
     owner: z.string().max(100).optional(),
     /** Set only by an import when no employee matched the name. */
@@ -192,6 +194,10 @@ export interface RosterRow {
   position?: string;
   sessionId?: string;
   state: 'running' | 'idle' | 'gone';
+  lastOutputAt?: number;
+  inputHeld?: boolean;
+  onVacation?: boolean;
+  activeCards?: string[];
   coordinator: boolean;
 }
 

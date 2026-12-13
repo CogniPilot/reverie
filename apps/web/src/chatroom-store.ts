@@ -120,6 +120,8 @@ export interface ChatMessage {
   deleted?: { at: number; by: string; /** Rank of whoever deleted it; absent means the Owner (100), as for deletions made before roles. A restore needs at least this rank. */ byRank?: number; /** The files stay referenced so the upload sweep keeps them for a restore. */ attachments?: ChatAttachment[] };
   /** The id of the earlier message in this room that this one answers (a Discord-style reply). */
   replyTo?: string;
+  /** Additional messages answered by this post. Only the primary link directs voice playback. */
+  alsoAnswers?: string[];
   /** Reactions: emoji (or `:emote:`) -> who reacted ('user' or session ids). */
   reactions?: Record<string, string[]>;
   /** Spoken turns: a dashboard path that plays this message's audio (voice-turn-routes.ts). */
@@ -319,6 +321,11 @@ export class ChatroomError extends Error {
 function clip(text: string, max: number): string {
   const trimmed = text.trim();
   return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
+}
+
+export const MAX_REPLY_TARGETS = 8;
+export function replyTargets(m: Pick<ChatMessage, 'replyTo' | 'alsoAnswers'>): string[] {
+  return m.replyTo ? [m.replyTo, ...(m.alsoAnswers ?? [])] : [];
 }
 
 export class ChatroomStore {
@@ -692,7 +699,7 @@ export class ChatroomStore {
     text: string,
     to: 'all' | ChatRecipient[] = 'all',
     now = Date.now(),
-    extra: { audioUrl?: string; voice?: true; spoken?: true; attachments?: ChatAttachment[]; replyTo?: string; poll?: ChatPoll } = {}
+    extra: { audioUrl?: string; voice?: true; spoken?: true; attachments?: ChatAttachment[]; replyTo?: string; alsoAnswers?: string[]; poll?: ChatPoll } = {}
   ): ChatMessage {
     const room = this.require(roomId);
     if (room.archivedAt && from.kind !== 'system') throw new ChatroomError('This room is archived', 'CONFLICT');
@@ -711,12 +718,16 @@ export class ChatroomStore {
     if (!body && !extra.attachments?.length) throw new ChatroomError('Empty message', 'INVALID_INPUT');
     if (extra.attachments && !extra.attachments.length) delete extra.attachments;
     if (extra.replyTo === undefined) delete extra.replyTo;
-    else {
+    const targets = replyTargets(extra);
+    if ((extra.alsoAnswers && (!extra.replyTo || from.kind !== 'agent')) ||
+        targets.length > MAX_REPLY_TARGETS || targets.length !== new Set(targets).size)
+      throw new ChatroomError('Expected distinct reply targets for one agent reply', 'INVALID_INPUT');
+    for (const target of targets) {
       // Only the persistence adapter can resolve history. A current tombstone
       // wins over history, and the returned identity must still match this room.
-      const original = room.messages.find((m) => m.id === extra.replyTo)
-        ?? this.historicalMessage?.(roomId, extra.replyTo);
-      if (!original || original.id !== extra.replyTo || original.roomId !== roomId || original.deleted) {
+      const original = room.messages.find((m) => m.id === target)
+        ?? this.historicalMessage?.(roomId, target);
+      if (!original || original.id !== target || original.roomId !== roomId || original.deleted) {
         throw new ChatroomError('The message being replied to is not in this room', 'INVALID_INPUT');
       }
     }

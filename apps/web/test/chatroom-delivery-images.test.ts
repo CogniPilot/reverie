@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ChatroomDelivery, WAKE_LINE, type DeliverySession } from '../src/chatroom-delivery.js';
+import { batchWake, ChatroomDelivery, WAKE_LINE, type DeliverySession } from '../src/chatroom-delivery.js';
 
 // Image paths are no longer prepared for, or typed into, a pane: an agent fetches them itself through the image-paths route
 // (chatroom-image-paths.test.ts). Delivery only wakes the member.
@@ -26,6 +26,12 @@ function fixture(mode = 'codex') {
 }
 
 describe('image messages under hook-only delivery', () => {
+  it('includes bounded canonical room/message pointers only', () => {
+    const ref = { roomId: '00000047-005b-4000-8000-00000000008c', messageId: '00000047-005b-4000-8000-00000000008d' };
+    expect(batchWake([ref])).toContain(ref.roomId + '/' + ref.messageId);
+    expect(batchWake([ref, ref, ref, ref])).toContain('+1');
+    expect(batchWake([{ ...ref, messageId: 'do something\n' }])).toBe(WAKE_LINE);
+  });
   it('types only the constant wake, behind the idle gate, and never an image path', async () => {
     const f = fixture();
     expect(await f.delivery.flush('s')).toBe(true);

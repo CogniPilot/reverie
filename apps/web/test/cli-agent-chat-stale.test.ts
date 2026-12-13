@@ -67,6 +67,24 @@ function deps() {
 }
 
 describe('chat handle --stale', () => {
+  it('previews archived notices across pages, deduplicating the recent window without writes', async () => {
+    const { d, calls, out } = deps();
+    const request = d.request;
+    d.request = async (ctx, options) => {
+      const result = await request(ctx, options);
+      if (!options.path.endsWith('/pending-before')) return result;
+      const page = options.query?.beforeId;
+      return { ...result, json: { success: true, data: {
+        sourceReferences: ['m1', ...(page ? ['m2'] : [])].map(messageId => ({ roomId: 'room-1', messageId })),
+        next: page ? undefined : { at: NOW - 200 * HOUR, id: 'm1' },
+      } } };
+    };
+    expect(await agentChatHandleBefore(d, { room: 'Reverie', before: String(NOW - 100 * HOUR),
+      owner: true, stale: true, dryRun: true })).toBe(EXIT.ok);
+    expect(calls.map(c => c.method)).toEqual(['GET', 'GET', 'GET']);
+    expect(out.at(-1)).toContain('2 pending');
+  });
+
   it('sends the stale disposition for one notice', async () => {
     const { d, calls, out } = deps();
     expect(await agentChatHandle(d, { room: 'Reverie', message: 'm1', stale: true })).toBe(EXIT.ok);

@@ -361,3 +361,24 @@ describe('explicit named PAT CLI', () => {
     }
   });
 });
+
+describe('GitHub read', () => {
+  afterEach(() => vi.unstubAllGlobals());
+  it('requires a matching repository for a named grant and never forwards a token on a log redirect', async () => {
+    const { githubRead } = await import('../src/cli-agent-credentials.js');
+    const c = client();
+    const get = vi.fn().mockResolvedValueOnce(new Response(null, { status: 302,
+      headers: { location: 'https://logs.blob.core.windows.net/log?private=1' } }))
+      .mockResolvedValueOnce(new Response('job output'));
+    vi.stubGlobal('fetch', get);
+    expect(await githubRead(c.deps, 'issue', 'owner/other', '1', row.name)).toBe(4);
+    expect(await githubRead(c.deps, 'push', 'owner/repo', '1', row.name)).toBe(4);
+    expect(get).not.toHaveBeenCalled();
+    expect(c.calls.some(r => r.path.endsWith('/material'))).toBe(false);
+    expect(await githubRead(c.deps, 'job-log', 'owner/repo', '1', row.name)).toBe(0);
+    expect(get.mock.calls[0][1].headers.Authorization).toBe('Bearer ' + SECRET);
+    expect(get.mock.calls[1][1].headers).toBeUndefined();
+    expect(c.out.join('')).toContain('job output');
+    expect(c.out.join('')).not.toContain(SECRET);
+  });
+});

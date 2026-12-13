@@ -42,20 +42,27 @@ export function strayMentions(text: string, memberNames: readonly string[], owne
  * no longer there (trimmed or removed), its time does, so older messages are never counted. Own posts, system lines and deleted
  * messages never count, and neither does anything outside this room.
  */
+type ReadableMessage = Pick<ChatMessage, 'id' | 'at' | 'from' | 'deleted'>;
+export function unreadMessages<T extends ReadableMessage>(
+  messages: readonly T[], selfId: string, seen?: { messageId: string; at: number }
+): T[] {
+  const index = seen ? messages.findIndex((m) => m.id === seen.messageId) : -1;
+  return messages.filter((m, i) =>
+    (!seen || (index >= 0 ? i > index : m.at > seen.at)) &&
+    !m.deleted && m.from.kind !== 'system' && !(m.from.kind === 'agent' && m.from.sessionId === selfId));
+}
+
 export function newerUnread(
-  messages: readonly Pick<ChatMessage, 'id' | 'at' | 'from' | 'deleted'>[],
+  messages: readonly ReadableMessage[],
   selfId: string,
   seen: { messageId: string; at: number } | undefined,
   ownerName?: string
 ): { count: number; names: string[] } | null {
   if (!seen) return null;
-  const index = messages.findIndex((m) => m.id === seen.messageId);
-  const later = index >= 0 ? messages.slice(index + 1) : messages.filter((m) => m.at > seen.at);
+  const later = unreadMessages(messages, selfId, seen);
   const names = new Set<string>();
   let count = 0;
   for (const m of later) {
-    if (m.deleted || m.from.kind === 'system') continue;
-    if (m.from.kind === 'agent' && m.from.sessionId === selfId) continue;
     count++;
     // The owner's posts are stored as plain "user"; say what the room calls them.
     names.add(m.from.kind === 'user' && ownerName ? ownerName : m.from.name);
@@ -95,7 +102,7 @@ export function postWarnings(
     warnings.push({
       code: 'newer-unread',
       names: unread.names,
-      text: `${n} newer message${n === 1 ? '' : 's'} from ${unread.names.join(', ')} in "${roomLabel(room as { name: string; kind?: 'dm'; dm?: string[] })}" came in before this was posted; run: reverie agent chat read`,
+      text: `Your message was posted. ${n} newer message${n === 1 ? '' : 's'} from ${unread.names.join(', ')} in "${roomLabel(room as { name: string; kind?: 'dm'; dm?: string[] })}" arrived before it. Run reverie agent chat read --unread to catch up.`,
     });
   }
   return warnings;

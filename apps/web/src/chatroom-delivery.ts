@@ -96,6 +96,8 @@ export interface DeliveredMessage {
 }
 
 export interface DeliveryDeps {
+  /** Only canonical room and message UUIDs may enter a wake prompt. */
+  wakeReferences?: boolean;
   /** Called at the start of every pass over the queues (`flushAll`): the owner of delivery looks at what waits. */
   beforeFlushAll?: () => void;
   /** A seat's waking lines have waited STALLED_ALERT_MS for a reason other than a busy turn (checkStalled). */
@@ -205,6 +207,13 @@ export const DELIVERY_SPACING_MS = 8000;
  * composer carries no message and is safe to clear.
  */
 export const WAKE_LINE = 'Reverie: new chat messages are waiting. Read them with reverie agent chat read.';
+const wakeUuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
+export function batchWake(messages: DeliveredMessage[]): string {
+  const refs = messages.slice(0, 3);
+  if (!refs.length || !refs.every(m => wakeUuid.test(m.roomId) && wakeUuid.test(m.messageId))) return WAKE_LINE;
+  const extra = messages.length - refs.length;
+  return `Reverie: ${messages.length} new. Room/message ${refs.map(m => m.roomId + '/' + m.messageId).join(' ')}${extra ? ' +' + extra : ''}. Run reverie agent chat read --unread -r ${refs[0].roomId}`;
+}
 
 /** Collapse newlines and control characters: the pane takes one printable line. For trusted, fixed text only: anything that comes from outside goes through `quoteForPane`. */
 export function flattenForPane(text: string): string {
@@ -648,6 +657,7 @@ export class ChatroomDelivery {
   private unsentWakeTaken = new Map<string, number>();
   /** Wakes in a row whose turns ended at once on a provider error, the time the next may go in, and whether the newest is counted. */
   private wakeBackoff = new Map<string, { failures: number; until: number; counted: boolean }>();
+  private lastWake = new Map<string, string>();
 
   /** When the oldest line that would wake the session was queued; undefined when none is queued. */
   private oldestWaking(sessionId: string): number | undefined {
@@ -761,7 +771,7 @@ export class ChatroomDelivery {
     if (before !== undefined && now - before < UNSENT_WAKE_RETRY_MS) return false;
     let taken = false;
     try {
-      taken = session.resubmitStranded(WAKE_LINE) === true;
+      taken = session.resubmitStranded(this.lastWake.get(sessionId) ?? WAKE_LINE) === true;
     } catch {
       taken = false;
     }
@@ -784,7 +794,7 @@ export class ChatroomDelivery {
   private failedWakeWait(sessionId: string, session: DeliverySession, now: number, screen?: string | null): boolean {
     const glyph = getCli(session.mode)?.capabilities.workDetect?.promptGlyph ?? '';
     const turn = lastPaneTurn((screen !== undefined ? screen : session.readScreen?.()) ?? null, glyph);
-    if (!failedAtOnce(turn) || turn?.prompt !== WAKE_LINE) {
+    if (!failedAtOnce(turn) || turn?.prompt !== (this.lastWake.get(sessionId) ?? WAKE_LINE)) {
       this.wakeBackoff.delete(sessionId);
       return false;
     }
@@ -1008,6 +1018,7 @@ export class ChatroomDelivery {
     this.queues.delete(sessionId);
     this.preparing.get(sessionId)?.splice(0);
     this.lastDelivered.delete(sessionId);
+    this.lastWake.delete(sessionId);
     this.lastRooms.delete(sessionId);
     this.omitted.delete(sessionId);
     this.waits.delete(sessionId);
@@ -1419,7 +1430,8 @@ export class ChatroomDelivery {
       attempted = taken;
       let refused = false;
       // Only into an idle pane whose composer is provably empty; otherwise nothing is typed and the batch waits.
-      const ok = await session.writeViaMux(`${WAKE_LINE}\r`, {
+      const wake = this.deps.wakeReferences ? batchWake(carried) : WAKE_LINE;
+      const ok = await session.writeViaMux(`${wake}\r`, {
         opencodeGuard: true,
         requireEmptyComposer: true,
         requireIdle: true,
@@ -1439,7 +1451,7 @@ export class ChatroomDelivery {
           else if (carried.length) {
             this.deps.onUncertain?.(sessionId, carried);
           }
-          if (outcome !== 'submitted' && mark && carried.length) this.watchTranscript(sessionId, mark, WAKE_LINE, carried, ids);
+          if (outcome !== 'submitted' && mark && carried.length) this.watchTranscript(sessionId, mark, wake, carried, ids);
           finishWrite();
         },
       });
@@ -1452,7 +1464,10 @@ export class ChatroomDelivery {
       if (ok && chat.length) this.lastRooms.set(sessionId, { roomIds: [...new Set(chat.map((p) => p.roomId))], at: now });
       // Each room whose message was in the line has a turn starting for this member (the page shows "is thinking" there).
       if (ok) for (const roomId of new Set(chat.map((p) => p.roomId))) this.deps.onWoken?.(sessionId, roomId, now);
-      if (ok) this.noteReceived(sessionId, batch.slice(0, taken));
+      if (ok) {
+        this.lastWake.set(sessionId, wake);
+        this.noteReceived(sessionId, batch.slice(0, taken));
+      }
       if (ok) this.waits.delete(sessionId);
       if (ok) this.wakeWent(sessionId);
       if (ok) for (const b of hookItems) b.woken = true;
@@ -1478,7 +1493,7 @@ export class ChatroomDelivery {
         // proves submission; no existing boolean return proves that the pane received no text.
         if (!submitted) {
           this.deps.onUncertain?.(sessionId, carried);
-          if (mark && carried.length && !outcomeSeen) this.watchTranscript(sessionId, mark, WAKE_LINE, carried, ids);
+          if (mark && carried.length && !outcomeSeen) this.watchTranscript(sessionId, mark, wake, carried, ids);
         }
         if (taken < batch.length) this.requeue(sessionId, batch.slice(taken));
       }

@@ -49,6 +49,8 @@ const pendingBeforeQuery = z
     roomId: z.string().min(1).max(200),
     before: z.string().regex(/^\d{1,16}$/),
     humans: z.literal('1').optional(),
+    beforeId: historyQuery.shape.beforeId,
+    beforeAt: historyQuery.shape.beforeAt,
   })
   .strict();
 
@@ -192,7 +194,9 @@ export function registerChatTurnSummary(app: FastifyInstance, ctx: SessionPort, 
     )
       return reply.code(403).send({ success: false, error: 'Exact agent caller required' });
     const parsed = pendingBeforeQuery.safeParse(req.query);
-    if (!parsed.success || !Number.isSafeInteger(Number(parsed.data.before)))
+    if (!parsed.success || !Number.isSafeInteger(Number(parsed.data.before)) ||
+      (parsed.data.beforeAt === undefined) !== (parsed.data.beforeId === undefined) ||
+      (parsed.data.beforeAt !== undefined && (!parsed.data.humans || !(Number(parsed.data.beforeAt) < Number(parsed.data.before)))))
       return reply.code(400).send({ success: false, error: 'Expected own roomId and before (epoch milliseconds)' });
     reply.header('Cache-Control', 'no-store');
     try {
@@ -200,8 +204,9 @@ export function registerChatTurnSummary(app: FastifyInstance, ctx: SessionPort, 
         roomId: parsed.data.roomId,
         before: Number(parsed.data.before),
         humans: parsed.data.humans === '1',
+        cursor: parsed.data.beforeAt ? { at: Number(parsed.data.beforeAt), id: parsed.data.beforeId! } : undefined,
       });
-      return { success: true, data: { sourceReferences: summary.sourceReferences ?? [] } };
+      return { success: true, data: { sourceReferences: summary.sourceReferences ?? [], next: summary.historyCoverage?.rooms[0]?.before } };
     } catch (error) {
       if (!(error instanceof ChatroomError)) throw error;
       const code = error.code === 'NOT_FOUND' ? 404 : error.code === 'INVALID_INPUT' ? 400 : 503;

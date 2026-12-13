@@ -150,6 +150,7 @@ export async function agentCapabilities(deps: AgentDeps, references = githubCred
   if (deps.json) deps.io.out(JSON.stringify(report, null, 2));
   else {
     deps.io.out(`${capabilities.identity.name} · current session ${capabilities.identity.sessionId}`);
+    if (capabilities.build) deps.io.out(`Office ${capabilities.build.version} · ${capabilities.build.revision ?? 'revision unavailable'}`);
     if (missing.length)
       deps.io.out(`! This CLI is older than the server and lacks ${missing.length} command${missing.length === 1 ? '' : 's'}: ${missing.slice(0, 12).join(', ')}${missing.length > 12 ? ', ...' : ''}. reverie agent api <METHOD> <route> calls the route a missing command would.`);
     deps.io.out(

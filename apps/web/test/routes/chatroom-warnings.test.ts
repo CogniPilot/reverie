@@ -240,7 +240,7 @@ describe('post warnings', () => {
       {
         code: 'newer-unread',
         names: ['lead', 'bravo'],
-        text: '2 newer messages from lead, bravo in "Reverie" came in before this was posted; run: reverie agent chat read',
+        text: 'Your message was posted. 2 newer messages from lead, bravo in "Reverie" arrived before it. Run reverie agent chat read --unread to catch up.',
       },
     ]);
   });

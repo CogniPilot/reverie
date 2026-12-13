@@ -73,7 +73,7 @@ function isReactionEmoji(raw: string): boolean {
   );
 }
 import type { ChatroomService } from '../../chatroom-service.js';
-import { messagesSince, newerUnread, postWarnings } from '../../chatroom-warnings.js';
+import { messagesSince, newerUnread, postWarnings, unreadMessages } from '../../chatroom-warnings.js';
 import type { SessionPort } from '../ports/session-port.js';
 import {
   canAccessOwned,
@@ -1383,21 +1383,37 @@ export function registerChatroomRoutes(
     } catch (error) { return sendError(reply, error); }
   });
 
-  app.get('/api/chatrooms/:id/messages', async (req, reply) => {
+  // A separate path makes old servers refuse instead of silently reading the newest page.
+  const readRoom = (unread: boolean) => async (req: FastifyRequest, reply: FastifyReply) => {
     const { id } = req.params as { id: string };
     const q = req.query as { since?: string; limit?: string };
     try {
       const room = roomOrFail(req, id);
-      const view = ownedView(req, room, { since: parseNumber(q.since), limit: parseNumber(q.limit) ?? 50 });
-      // An agent that reads the room has seen what it was given: its seen-marker moves to the newest message returned.
       const self = caller(req);
-      if (self && room.members.some((m) => m.sessionId === self)) service.acknowledgeAgentRead(self, room.id, view.messages);
-      const messages = self ? view.messages.map(message => agentMessage(message, service.phoneAccepts(self, id, message.id), host.messageOwner ?? (() => false))) : view.messages;
-      return { success: true, data: { messages, members: view.members, timeZone: service.displayTimeZone(room.owner) } };
+      if (unread && (!self || req.headers['x-reverie-parent-session'] !== self))
+        return forbid(reply, 'Exact agent session required');
+      const limit = parseNumber(q.limit) ?? 50;
+      if (unread && (q.since !== undefined || !Number.isSafeInteger(limit) || limit < 1))
+        return reply.code(400).send({ success: false, error: 'Use a positive limit with the current room cursor.' });
+      const previous = self ? service.lastSeen(self, id) : undefined;
+      const view = ownedView(req, room, unread
+        ? { since: previous ? previous.at - 1 : undefined, limit: room.messages.length }
+        : { since: parseNumber(q.since), limit });
+      const list = unread && self ? unreadMessages(view.messages, self, previous) : view.messages;
+      const page = unread ? list.slice(0, Math.min(limit, 200)) : list;
+      // An agent that reads the room has seen what it was given: its seen-marker moves to the newest message returned.
+      if (self) service.acknowledgeAgentRead(self, room.id, page);
+      const messages = self ? page.map(message => agentMessage(message, service.phoneAccepts(self, id, message.id), host.messageOwner ?? (() => false))) : page;
+      if (self) reply.header('Cache-Control', 'no-store');
+      return { success: true, data: { messages, members: view.members, timeZone: service.displayTimeZone(room.owner),
+        ...(self ? { cursor: service.lastSeen(self, id) ?? null, previousCursor: previous ?? null } : {}),
+        ...(unread ? { more: list.length > page.length, source: 'recent-only' } : {}) } };
     } catch (err) {
       return sendError(reply, err);
     }
-  });
+  };
+  app.get('/api/chatrooms/:id/messages', readRoom(false));
+  app.get('/api/chatrooms/:id/unread', readRoom(true));
 
   app.post('/api/chatrooms/:id/messages', async (req, reply) => {
     const { id } = req.params as { id: string };
@@ -1472,6 +1488,7 @@ export function registerChatroomRoutes(
         ...spoken,
         attachments,
         ...(body.replyTo ? { replyTo: body.replyTo } : {}),
+        ...(body.alsoAnswers ? { alsoAnswers: body.alsoAnswers } : {}),
       });
       // The post stands; a name nobody in the room goes by only earns a heads-up the caller shows.
       const warnings = postWarnings(
@@ -1483,7 +1500,7 @@ export function registerChatroomRoutes(
         // Only an agent has a "last seen"; the service knows the newest message that member has seen here.
         self ? newerUnread(room.messages, self, service.lastSeen(self, id), service.ownerNames(room.owner)[0]) : null
       );
-      return { success: true, data: { message, ...(toIgnored ? { toIgnored: true } : {}), ...(warnings.length ? { warnings } : {}) } };
+      return { success: true, data: { message, ...(self ? { timeZone: service.displayTimeZone(room.owner) } : {}), ...(toIgnored ? { toIgnored: true } : {}), ...(warnings.length ? { warnings } : {}) } };
     } catch (err) {
       return sendError(reply, err);
     }

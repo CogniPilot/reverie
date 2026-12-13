@@ -98,9 +98,11 @@ export function renderTurnSummary(
 ): TurnSummary {
   const zone = timeZone === undefined ? undefined : displayTimeZone(timeZone);
   const clock = zone ? `Display timezone: ${zone}. Use this timezone and include its abbreviation for human-facing chat/deadline/reset times; retain explicit offsets for machine timestamps.\n` : '';
-  // Owners first, then directed/owed traffic before passive chatter, newest within a class.
+  // Unread traffic and delivery gaps precede previously seen, unresolved work.
+  // Keep the latter in the counts and the history until it has a real resolution.
   const sorted = candidates.sort(
     (a, b) =>
+      Number(a.transport === 'unknown') - Number(b.transport === 'unknown') ||
       b.priority - a.priority ||
       Number(b.state === 'reply-pending') - Number(a.state === 'reply-pending') ||
       b.at - a.at ||

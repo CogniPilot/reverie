@@ -156,8 +156,10 @@ describe('board routes', () => {
   });
 
   it('reads one full card with its committed revision without copying Board state or messages', async () => {
-    const created=await post('/api/board/issues',{title:'Exact card',owner:'e-builder',reason:'Keep the reason',tags:['important'],start:100,end:200},COORD);
+    const details = { description:'Reproduce using the attached fixture.', acceptance:['One click saves once', 'History survives reload'] };
+    const created=await post('/api/board/issues',{title:'Exact card',owner:'e-builder',reason:'Keep the reason',tags:['important'],start:100,end:200,...details},COORD);
     const expected=created.json().data.item;
+    expect(expected).toMatchObject(details);
     const auditCount=audit.length;
     const snapshot=vi.spyOn(store,'snapshot').mockImplementation(()=>{throw new Error('Whole Board must not be copied');});
     for(const r of rooms) Object.defineProperty(r,'messages',{get:()=>{throw new Error('Messages must not be read');}});

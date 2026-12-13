@@ -35,15 +35,16 @@ import { isChatRaster, localImageFiles } from './chat-image-paths.js';
  */
 import http from 'node:http';
 import { displayTime, displayTimeZone } from './display-time.js';
-import { TURN_SUMMARY_MAX_CHARS } from './chatroom-turn-summary.js';
+import { TURN_SUMMARY_MAX_CHARS, type TurnSummary } from './chatroom-turn-summary.js';
 import { agentCapabilities } from './cli-agent-capabilities.js';
+import { registerJobCommands } from './cli-job.js';
 import { agentEmployeeOffice } from './cli-agent-office.js';
 import { agentEmployeeModel } from './cli-agent-model.js';
 import { registerEscalationCommands } from './cli-agent-escalation.js';
 import { registerApiCommand } from './cli-agent-api.js';
 import { agentViewerRecovery } from './cli-agent-viewer.js';
 import { agentForcePlanMove, agentMoveJournal } from './cli-agent-force.js';
-import { agentCredentialsInstall, agentCredentialsList } from './cli-agent-credentials.js';
+import { agentCredentialsInstall, agentCredentialsList, githubRead } from './cli-agent-credentials.js';
 import { agentCredentialStatus } from './cli-agent-credential-status.js';
 import { agentContext, agentContextReceipt } from './cli-agent-context.js';
 import { readDockerWorkerIdentity } from './docker-worker-identity-client.js';
@@ -53,7 +54,7 @@ import https from 'node:https';
 import { readFileSync } from 'node:fs';
 import { DIGEST_CURSOR_MAX } from './chatroom-digest.js';
 import { StringDecoder } from 'node:string_decoder';
-import { MAX_MESSAGE_CHARS } from './chatroom-store.js';
+import { MAX_MESSAGE_CHARS, MAX_REPLY_TARGETS } from './chatroom-store.js';
 import { saveChatAttachment, chatAttachmentDestinationRefusal } from './cli-chat-attachment.js';
 import type { Command } from 'commander';
 import type { CompanyWakeReport } from './company-wake.js';
@@ -544,11 +545,21 @@ export async function agentChatSummary(deps: AgentDeps, hookEvent?: string): Pro
   if (hookEvent && !['SessionStart', 'UserPromptSubmit', 'PostToolUse'].includes(hookEvent))
     return fail(deps, 'Unsupported summary hook event');
   const result = await deps.request(deps.ctx, { method: 'GET', path: '/api/chatrooms/turn-summary', timeoutMs: 2000 });
-  const data = result.json?.data as { text?: unknown } | undefined;
+  const data = result.json?.data as TurnSummary | undefined;
   if (!result.json?.success || typeof data?.text !== 'string' || data.text.length > TURN_SUMMARY_MAX_CHARS)
     return fail(deps, 'Pending message summary unavailable');
   if (hookEvent) {
-    deps.io.out(JSON.stringify({ hookSpecificOutput: { hookEventName: hookEvent, additionalContext: data.text } }));
+    // A command boundary is a nudge. Preserve complete briefing/notice fragments,
+    // and leave full pending history available via SessionStart and chat summary.
+    let additionalContext = data.text;
+    if (hookEvent === 'PostToolUse' && !data.briefings?.length && !data.notices?.length && Array.isArray(data.messages)) {
+      const fresh = data.messages.filter(m => m.transport !== 'unknown').slice(0, 3);
+      const refs = fresh.map(m => `${m.roomId}/${m.messageId}`);
+      if (refs.every(ref => /^[a-f0-9-]{36}\/[a-f0-9-]{36}$/i.test(ref))) {
+        additionalContext = refs.length ? 'Reverie chat updates (room/message). Read with agent chat summary. ' + refs.join(' ') : data.total ? 'Earlier requests remain in agent chat summary.' : '';
+      }
+    }
+    deps.io.out(JSON.stringify({ hookSpecificOutput: { hookEventName: hookEvent, additionalContext } }));
   } else if (deps.json) emitJson(deps, data);
   else if (data.text) deps.io.out(data.text);
   return 0;
@@ -1311,7 +1322,8 @@ export function formatChatMessage(m: ChatMessageRow, members: ChatMemberRow[], r
     id === 'user' ? 'user' : quoteForPane(members.find((x) => x.sessionId === id)?.name ?? id.slice(0, 8), 80);
   // A post to the whole room names no recipient (as in the delivered line); only an addressed message shows `-> who`.
   const to = m.to === 'all' ? '' : ` -> ${m.to.map(nameOf).join(', ')}`;
-  const time = displayTime(m.at, timeZone);
+  // --reply-to requires the exact identifier. Never print an unvalidated id outside the quoted body.
+  const time = displayTime(m.at, timeZone) + (UUID_RE.test(m.id) ? ` [${m.id}]` : '');
   const from =
     m.from.kind === 'user'
       ? 'USER'
@@ -1591,7 +1603,7 @@ const TO_IGNORED_NOTE = '--to is ignored: everyone in a channel reads every mess
 export async function agentChatSayInput(
   deps: AgentDeps,
   words: string[],
-  options: { stdin?: boolean; room?: string; to?: string; file?: string[]; linkFile?: string[]; replyTo?: string; ifLatest?: boolean; ifNoNewerThan?: string },
+  options: { stdin?: boolean; room?: string; to?: string; file?: string[]; linkFile?: string[]; replyTo?: string | string[]; ifLatest?: boolean; ifNoNewerThan?: string },
   input: AsyncIterable<Buffer | string> = process.stdin
 ): Promise<number> {
   if (options.stdin && words.length)
@@ -1621,7 +1633,8 @@ export async function agentChatSayInput(
     text,
     files: options.file,
     links: options.linkFile,
-    replyTo: options.replyTo,
+    replyTo: Array.isArray(options.replyTo) ? options.replyTo[0] : options.replyTo,
+    alsoAnswers: Array.isArray(options.replyTo) ? options.replyTo.slice(1) : undefined,
     ifLatest: options.ifLatest,
     ifNoNewerThan: options.ifNoNewerThan,
   });
@@ -1639,6 +1652,7 @@ export async function agentChatSay(
     links?: string[];
     /** The id of the message this post answers (a spoken turn waits for exactly this link). */
     replyTo?: string;
+    alsoAnswers?: string[];
     /** Refuse instead of posting when someone else posted after the last message this session saw here. */
     ifLatest?: boolean;
     /** Refuse instead of posting when someone else posted after this message id. */
@@ -1649,6 +1663,9 @@ export async function agentChatSay(
   // Refused before anything is uploaded or posted, so a bad id never turns into an unlinked answer.
   if (options.replyTo !== undefined && !UUID_RE.test(options.replyTo))
     return fail(deps, `refusing: --reply-to needs a message id, got ${JSON.stringify(options.replyTo).slice(0, 80)}`, EXIT.refused);
+  if (options.alsoAnswers?.length && (!options.replyTo || options.alsoAnswers.length >= MAX_REPLY_TARGETS ||
+      options.alsoAnswers.some(id => !UUID_RE.test(id)) || new Set([options.replyTo, ...options.alsoAnswers]).size !== options.alsoAnswers.length + 1))
+    return fail(deps, `Use up to ${MAX_REPLY_TARGETS} distinct message ids with --reply-to`, EXIT.refused);
   if (options.ifNoNewerThan !== undefined && !UUID_RE.test(options.ifNoNewerThan))
     return fail(deps, `refusing: --if-no-newer-than needs a message id, got ${JSON.stringify(options.ifNoNewerThan).slice(0, 80)}`, EXIT.refused);
   if (options.ifLatest && options.ifNoNewerThan !== undefined)
@@ -1692,6 +1709,7 @@ export async function agentChatSay(
       text: options.text,
       ...(attachments.length ? { attachments } : {}),
       ...(options.replyTo !== undefined ? { replyTo: options.replyTo } : {}),
+      ...(options.alsoAnswers?.length ? { alsoAnswers: options.alsoAnswers } : {}),
       ...(options.ifLatest ? { ifLatest: true } : {}),
       ...(options.ifNoNewerThan !== undefined ? { ifNoNewerThan: options.ifNoNewerThan } : {}),
     },
@@ -1710,9 +1728,15 @@ export async function agentChatSay(
     return EXIT.refused;
   }
   if (!res.json?.success) return fail(deps, describeFailure(res));
+  const receipt = res.json.data as { message?: { id?: string; at?: number }; timeZone?: string } | undefined;
   if (deps.json) emitJson(deps, res.json.data ?? {});
-  else
-    deps.io.out(palette.ok(`${GLYPH.ok} posted to "${chatRoomLabel(target.room)}"`));
+  else {
+    const id = receipt?.message?.id;
+    const at = receipt?.message?.at;
+    const ref = typeof id === 'string' && UUID_RE.test(id) ? ` [${id}]` : '';
+    const stamp = typeof at === 'number' ? ` at ${displayTime(at, receipt?.timeZone)}` : '';
+    deps.io.out(palette.ok(`${GLYPH.ok} posted to "${chatRoomLabel(target.room)}"${ref}${stamp}`));
+  }
   if (options.to && !deps.json) deps.io.err(palette.muted(TO_IGNORED_NOTE));
   // The post went out; the server's heads-ups (a name that is not in the room, ...) are printed, never a block. --json carries them in the data.
   const warnings = (res.json.data as { warnings?: { text?: string }[] } | undefined)?.warnings;
@@ -1784,7 +1808,8 @@ async function withLocalImages(deps: AgentDeps, roomId: string, messages: ChatMe
 }
 
 /** `agent chat read` — recent history. */
-export async function agentChatRead(deps: AgentDeps, options: { room?: string; limit: number; message?: string; part?: number; acknowledge?: boolean }): Promise<number> {
+export async function agentChatRead(deps: AgentDeps, options: { room?: string; limit: number; message?: string; part?: number; acknowledge?: boolean; unread?: boolean }): Promise<number> {
+  if (options.unread && options.message) return fail(deps, 'Choose either --unread or --message');
   if (options.acknowledge && !options.message) return fail(deps, '--acknowledge requires --message');
   if (options.part !== undefined) {
     if (!options.message) return fail(deps, '--part requires --message');
@@ -1817,19 +1842,20 @@ export async function agentChatRead(deps: AgentDeps, options: { room?: string; l
   }
   const res = await deps.request(deps.ctx, {
     method: 'GET',
-    path: `/api/v1/chatrooms/${encodeURIComponent(target.room.id)}/messages`,
+    path: `/api/v1/chatrooms/${encodeURIComponent(target.room.id)}/${options.unread ? 'unread' : 'messages'}`,
     query: { limit: options.limit },
   });
   if (!res.json?.success) return fail(deps, describeFailure(res));
-  const data = (res.json.data ?? {}) as { messages?: ChatMessageRow[]; members?: ChatMemberRow[]; timeZone?: string };
+  const data = (res.json.data ?? {}) as { messages?: ChatMessageRow[]; members?: ChatMemberRow[]; timeZone?: string; more?: boolean };
   data.messages = await withLocalImages(deps, target.room.id, data.messages ?? []);
   if (deps.json) {
     emitJson(deps, data);
     return EXIT.ok;
   }
   const messages = data.messages;
-  if (messages.length === 0) deps.io.out(palette.muted('(no messages yet)'));
+  if (messages.length === 0) deps.io.out(palette.muted(options.unread ? '(no unread messages in recent history)' : '(no messages yet)'));
   for (const m of messages) deps.io.out(formatChatMessage(m, data.members ?? [], target.room.id, data.timeZone));
+  if (data.more) deps.io.out('More unread messages remain. Run the same command for the next page.');
   return EXIT.ok;
 }
 
@@ -1897,10 +1923,10 @@ const STALE_AGE_MS = 72 * 60 * 60 * 1000;
 /** Explicit own attention resolution; exact reads support intent but never ACK delivery here. */
 /**
  * Explicit bulk resolution of your own notices from agents and bots in one room posted before a time (epoch ms, or ISO 8601
- * with Z or an offset). Owner and other human messages are never included. Each is resolved like `handle <id>`: an exact
+ * with Z or an offset). Owner and human messages require explicit --owner --stale. Each is resolved like `handle <id>`: an exact
  * read, then the same checked resolution; delivery and task state are unchanged.
  */
-export async function agentChatHandleBefore(deps: AgentDeps, options: { room?: string; before: string; stale?: boolean; owner?: boolean }): Promise<number> {
+export async function agentChatHandleBefore(deps: AgentDeps, options: { room?: string; before: string; stale?: boolean; owner?: boolean; dryRun?: boolean }): Promise<number> {
   const raw = options.before.trim();
   const before = /^\d{1,16}$/.test(raw) ? Number(raw)
     : /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})$/.test(raw) ? Date.parse(raw) : NaN;
@@ -1912,12 +1938,31 @@ export async function agentChatHandleBefore(deps: AgentDeps, options: { room?: s
     return fail(deps, '--owner --stale needs a --before at least 72 hours ago');
   const target = await resolveChatRoom(deps, options.room);
   if ('error' in target) return fail(deps, target.error, target.code);
-  const listing = await deps.request(deps.ctx, { method: 'GET', path: '/api/v1/chatrooms/notices/pending-before',
-    query: { roomId: target.room.id, before: String(before), ...(options.owner ? { humans: '1' } : {}) } });
-  const refs = (listing.json?.data as { sourceReferences?: Array<{ roomId?: string; messageId?: string }> } | undefined)?.sourceReferences;
-  if (!listing.json?.success || !Array.isArray(refs) || refs.length > 1000 ||
-      refs.some(ref => ref.roomId !== target.room.id || typeof ref.messageId !== 'string'))
-    return fail(deps, 'Pending notice list not confirmed; nothing was handled');
+  const unique = new Map<string, { messageId: string }>();
+  let cursor: { at: number; id: string } | undefined;
+  for (let page = 0; ; page++) {
+    const listing = await deps.request(deps.ctx, { method: 'GET', path: '/api/v1/chatrooms/notices/pending-before',
+      query: { roomId: target.room.id, before: String(before), ...(options.owner ? { humans: '1' } : {}),
+        ...(cursor ? { beforeAt: String(cursor.at), beforeId: cursor.id } : {}) } });
+    const data = listing.json?.data as { sourceReferences?: Array<{ roomId: string; messageId: string }>; next?: { at: number; id: string } } | undefined;
+    const refs = data?.sourceReferences;
+    if (!listing.json?.success || !Array.isArray(refs) || refs.length > 2000 ||
+        refs.some(ref => ref.roomId !== target.room.id || typeof ref.messageId !== 'string'))
+      return fail(deps, 'Pending notice list not confirmed; nothing was handled');
+    for (const ref of refs) unique.set(ref.messageId, ref);
+    const next = data?.next;
+    if (!next) break;
+    if (!options.owner || page >= 99 || !Number.isSafeInteger(next.at) || next.at >= before || typeof next.id !== 'string' ||
+        (cursor && (next.at > cursor.at || (next.at === cursor.at && next.id >= cursor.id))))
+      return fail(deps, 'Incomplete notice history. Nothing was handled.');
+    cursor = next;
+  }
+  const refs = [...unique.values()];
+  if (options.dryRun) {
+    if (deps.json) emitJson(deps, { roomId: target.room.id, before, dryRun: true, messages: [...unique.keys()] });
+    else deps.io.out(`Preview only. ${refs.length} pending notices before ${new Date(before).toISOString()}.`);
+    return EXIT.ok;
+  }
   const quiet: AgentDeps = { ...deps, json: true, io: { ...deps.io, out: () => {}, err: () => {} } };
   const handled: string[] = [], failed: string[] = [];
   for (const ref of refs) {
@@ -2867,6 +2912,7 @@ export function registerAgentCommands(program: Command): Command {
     .description('Talk to other sessions from inside one (any CLI mode): list, spawn, send, wait, read, interrupt, rm');
 
   const run = runAgentVerb;
+  registerJobCommands(program, run);
   registerDockerEmployeeContinuationCommands(agent,run);
   const context = agent.command('context').description('Read current self profile/core context; old startup is unknown without a harness receipt');
   context.option('--json', 'Machine-readable current context and capture availability')
@@ -2878,6 +2924,10 @@ export function registerAgentCommands(program: Command): Command {
   agent.command('capabilities').description('Read current authenticated grants, supported commands and credential references; writes nothing')
     .option('--json', 'Machine-readable current capability report')
     .action((options: { json?: boolean }) => run(Boolean(options.json), agentCapabilities));
+  agent.command('github <kind> <repo> <number>').description('Read issue, comments (first 100), or job-log from GitHub as JSON')
+    .option('--credential <name>', 'Use a named owner-granted credential for this repository. Default is anonymous.')
+    .action((kind: string, repo: string, number: string, options: { credential?: string }) =>
+      run(true, deps => githubRead(deps, kind, repo, number, options.credential)));
   const credentials = agent.command('credentials').description('List granted named PATs or explicitly install one private local copy; never prints material');
   credentials.command('list').description('List current named publication credential grants without secret values').option('--json', 'Machine-readable granted credential metadata')
     .action((options: { json?: boolean }) => run(Boolean(options.json), agentCredentialsList));
@@ -3296,7 +3346,8 @@ export function registerAgentCommands(program: Command): Command {
       (v: string, prev: string[] = []) => [...prev, v]
     )
     .option('-r, --room <room>', 'Room id or name (default: the one room this session is in)')
-    .option('--reply-to <id>', 'Answer the message with this id (a spoken turn is read back only when its answer names it)')
+    .option('--reply-to <id>', `Answer up to ${MAX_REPLY_TARGETS} messages in this room (repeatable, first id controls voice playback)`,
+      (id: string, previous?: string | string[]) => previous === undefined ? id : [...[previous].flat(), id])
     .option('--if-latest', 'Post only if nobody else has posted since you last read this room; otherwise list the newer messages')
     .option('--if-no-newer-than <id>', 'Post only if nobody else has posted after this message id')
     .option('--json', 'Machine-readable output')
@@ -3387,15 +3438,16 @@ export function registerAgentCommands(program: Command): Command {
   chat
     .command('read')
     .description('Print recent room history, or one exact message without the history-window cap')
+    .option('--unread', 'Read the next page after your own room cursor, oldest first within recent history')
     .option('-n, --limit <n>', 'How many messages', '30')
     .option('-r, --room <room>', 'Room id or name')
     .option('--json', 'Machine-readable output')
     .option('--message <id>', 'Read exactly this message, including archived history; no automatic acknowledgement')
     .option('--part <n>', 'Read a 2400-character part of --message (whole Unicode code points); exact reads otherwise print the full body')
     .option('--acknowledge', 'Explicitly acknowledge only the exact message after receiving it')
-    .action((options: { limit?: string; room?: string; json?: boolean; message?: string; part?: string; acknowledge?: boolean }) =>
+    .action((options: { limit?: string; room?: string; json?: boolean; message?: string; part?: string; acknowledge?: boolean; unread?: boolean }) =>
       run(Boolean(options.json), (deps) =>
-        agentChatRead(deps, { room: options.room, limit: parsePositiveInt(options.limit, 30, '--limit'), message: options.message, part: options.part === undefined ? undefined : Number(options.part), acknowledge: options.acknowledge })
+        agentChatRead(deps, { room: options.room, limit: parsePositiveInt(options.limit, 30, '--limit'), unread: options.unread, message: options.message, part: options.part === undefined ? undefined : Number(options.part), acknowledge: options.acknowledge })
       )
     );
 
@@ -3432,14 +3484,16 @@ export function registerAgentCommands(program: Command): Command {
     .option('--superseded-by <id>', 'Visible replacement message in the same room')
     .option('--before <time>', 'Bulk: your pending notices from agents and bots in --room before this time (epoch ms or ISO 8601 with offset); never the owner\'s')
     .option('--stale', 'Set aside as stale instead of handled: too old to act on, never marked done, listed by chat pending --stale (notices older than 72 h)')
+    .option('--dry-run', 'Preview the --before selection without changing notices')
     .option('--owner', 'With --stale --before: include owner and other human notices (the --before time must be at least 72 h ago)')
     .option('--json', 'Machine-readable output')
-    .action((message: string | undefined, options: { room?: string; supersededBy?: string; before?: string; stale?: boolean; owner?: boolean; json?: boolean }) =>
+    .action((message: string | undefined, options: { room?: string; supersededBy?: string; before?: string; stale?: boolean; owner?: boolean; dryRun?: boolean; json?: boolean }) =>
       run(Boolean(options.json), async deps => {
+        if (options.dryRun && !options.before) return fail(deps, '--dry-run requires --before');
         if ((message === undefined) === (options.before === undefined) || (options.before !== undefined && options.supersededBy !== undefined))
           return fail(deps, 'Give either an exact message id or --before <time> (not both, and --superseded-by only with an id)');
         return options.before !== undefined
-          ? agentChatHandleBefore(deps, { room: options.room, before: options.before, stale: options.stale, owner: options.owner })
+          ? agentChatHandleBefore(deps, { room: options.room, before: options.before, stale: options.stale, owner: options.owner, dryRun: options.dryRun })
           : agentChatHandle(deps, { message: message!, room: options.room, supersededBy: options.supersededBy, stale: options.stale });
       })
     );

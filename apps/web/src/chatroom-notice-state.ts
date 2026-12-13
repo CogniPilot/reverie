@@ -77,6 +77,7 @@ export function noticeDigest(message: ChatMessage): string {
         edited,
         deleted,
         replyTo,
+        alsoAnswers: message.alsoAnswers,
         attachments,
         audioUrl,
         voice,

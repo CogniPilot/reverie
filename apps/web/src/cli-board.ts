@@ -58,14 +58,27 @@ export function wallTime(value: string, edge: 'start' | 'end', timeZone: string)
   return /^\d{4}-\d{2}-\d{2}$/.test(value) ? zonedMs(value, edge === 'start' ? 7 : 22, timeZone) : zonedStamp(value, timeZone);
 }
 
-export interface IssueAddOptions {
+interface CardDetails {
+  description?: string;
+  accept?: string[];
+  link?: string[];
+}
+
+function cardDetails(options: CardDetails) {
+  return {
+    ...(options.description !== undefined ? { description: options.description } : {}),
+    ...(options.accept ? { acceptance: options.accept } : {}),
+    ...(options.link ? { links: options.link.map(url => ({ url })) } : {}),
+  };
+}
+
+export interface IssueAddOptions extends CardDetails {
   title: string;
   owner?: string;
   status?: string;
   reason?: string;
   tag?: string[];
   milestone?: string;
-  link?: string[];
   start?: string;
   end?: string;
   scale?: 'hour' | 'day';
@@ -83,12 +96,11 @@ function titleProblem(title: string): string | undefined {
 export async function boardIssueAdd(deps: AgentDeps, options: IssueAddOptions): Promise<number> {
   const problem = titleProblem(options.title);
   if (problem) return fail(deps, problem);
-  const body: Record<string, unknown> = { title: options.title };
+  const body: Record<string, unknown> = { title: options.title, ...cardDetails(options) };
   if (options.status) body.status = options.status;
   if (options.reason) body.reason = options.reason;
   if (options.tag?.length) body.tags = options.tag;
   if (options.milestone) body.milestoneId = options.milestone;
-  if (options.link?.length) body.links = options.link.map((url) => ({ url }));
   if (options.scale) body.scale = options.scale;
   if (options.owner || options.start || options.end) {
     const board = await view(deps);
@@ -126,7 +138,7 @@ export async function boardIssueMove(deps: AgentDeps, options: { id: string; sta
   return done(deps, result, (i) => `${i.id} is now ${i.status}`);
 }
 
-export interface IssueSetOptions {
+export interface IssueSetOptions extends CardDetails {
   id: string;
   status?: string;
   reason?: string;
@@ -141,7 +153,7 @@ export interface IssueSetOptions {
  * reason, say). Only the fields given are sent; the server keeps every other field as it is.
  */
 export async function boardIssueSet(deps: AgentDeps, options: IssueSetOptions): Promise<number> {
-  const body: Record<string, unknown> = {};
+  const body: Record<string, unknown> = cardDetails(options);
   if (options.status !== undefined) {
     if (!(ISSUE_STATUSES as readonly string[]).includes(options.status)) return fail(deps, `status is one of ${ISSUE_STATUSES.join('|')}`);
     body.status = options.status;
@@ -563,6 +575,8 @@ Examples:
     .command('add')
     .description('File an issue (a non-coordinator always files into triage)')
     .requiredOption('--title <text>', 'Title')
+    .option('--description <text>', 'Card body')
+    .option('--accept <check>', 'Acceptance check (repeatable)', collect)
     .option('--owner <member>', 'Owner: member id or name')
     .option('--status <status>', ISSUE_STATUSES.join('|'))
     .option('--reason <text>', 'Required for blocked and wontdo; an empty string clears it for other statuses')
@@ -589,6 +603,9 @@ Examples:
     .option('--status <status>', ISSUE_STATUSES.join('|'))
     .option('--reason <text>', 'Reason (required with blocked and wontdo); an empty string clears it')
     .option('--title <text>', `Title, at most ${ISSUE_TITLE_MAX} characters`)
+    .option('--description <text>', 'Replace card body')
+    .option('--accept <check>', 'Replace acceptance checks (repeatable)', collect)
+    .option('--link <url>', 'Replace links (repeatable)', collect)
     .option('--owner <member>', 'Owner: member id or name (coordinators)')
     .option('--start <when>', 'YYYY-MM-DD or YYYY-MM-DDTHH:MM, company time')
     .option('--end <when>', 'YYYY-MM-DD or YYYY-MM-DDTHH:MM, company time')

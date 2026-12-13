@@ -46,6 +46,23 @@ describe('what an agent has seen of a room', () => {
     await app.close();
   });
 
+  it('pages unread oldest first even within a millisecond, for this member only', async () => {
+    const res = await app.inject({ method: 'POST', url: '/api/chatrooms', payload: { name: 'Reverie', members: [{ sessionId: A }, { sessionId: B }] } });
+    const room = res.json().data.id;
+    const url = `/api/chatrooms/${room}`;
+    for (const text of ['one', 'two']) await app.inject({ method: 'POST', url: url + '/messages', payload: { text } });
+    const read = async () => (await app.inject({ method: 'GET', url: url + '/unread?limit=1', headers: AS(A) })).json().data;
+    const first = await read();
+    expect(first).toMatchObject({ previousCursor: null, messages: [{ text: 'one' }], more: true });
+    expect(first.cursor.messageId).toBe(first.messages[0].id);
+    const second = await read();
+    expect(second).toMatchObject({ previousCursor: first.cursor, messages: [{ text: 'two' }], more: false });
+    expect(await read()).toMatchObject({ cursor: second.cursor, messages: [] });
+    expect(service.lastSeen(B, room)).toBeUndefined();
+    expect((await app.inject({ method: 'GET', url: url + '/unread', headers: AS(C) })).statusCode).toBe(404);
+    expect((await app.inject({ method: 'GET', url: url + '/unread' })).statusCode).toBe(403);
+  });
+
   it('typed is not seen; an agent read moves only its own marker, to the newest message it got', async () => {
     const res = await app.inject({ method: 'POST', url: '/api/chatrooms', payload: { name: 'Reverie', members: [{ sessionId: A }, { sessionId: B }] } });
     const room = res.json().data.id as string;

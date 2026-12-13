@@ -280,6 +280,31 @@ async function existingPair(parent: FileHandle, names: readonly [string, string]
   }
 }
 
+async function grantedMaterial(deps: AgentDeps, list: GrantedCredentials, selected: GrantedCredentialMetadata): Promise<Buffer> {
+    const result = await deps.request(deps.ctx, {
+      method: 'POST',
+      path: `/api/publication/credentials/${encodeURIComponent(selected.id)}/material`,
+      binary: { maxBytes: 4096, deadlineMs: 10000 },
+      headers: { Accept: 'application/octet-stream' },
+    });
+    const material = result.bytes;
+    const h = result.headers;
+    if (
+      result.status !== 200 ||
+      !material ||
+      material.length < 1 ||
+      material.length > 4096 ||
+      material.some((byte) => byte < 0x21 || byte > 0x7e) ||
+      h?.['content-type']?.split(';')[0] !== 'application/octet-stream' ||
+      h?.['cache-control'] !== 'no-store' ||
+      h?.['x-reverie-employee-id'] !== list.employeeId ||
+      h?.['x-reverie-session-id'] !== list.sessionId ||
+      h?.['x-reverie-credential-id'] !== selected.id
+    )
+      { material?.fill(0); throw Error(); }
+    return material;
+}
+
 /** Exported only to support owned-file fixtures; the CLI never accepts a destination option. */
 export async function agentCredentialsInstall(deps: AgentDeps, reference: string, home = homedir()): Promise<number> {
   let anchor: Awaited<ReturnType<typeof destination>> | undefined;
@@ -296,27 +321,7 @@ export async function agentCredentialsInstall(deps: AgentDeps, reference: string
     const tokenName = selected.name + '.token',
       metadataName = selected.name + '.json';
     lock = await localLock(anchor.handle, '.' + selected.name + '.install.lock');
-    const result = await deps.request(deps.ctx, {
-      method: 'POST',
-      path: `/api/publication/credentials/${encodeURIComponent(selected.id)}/material`,
-      binary: { maxBytes: 4096, deadlineMs: 10000 },
-      headers: { Accept: 'application/octet-stream' },
-    });
-    material = result.bytes;
-    const h = result.headers;
-    if (
-      result.status !== 200 ||
-      !material ||
-      material.length < 1 ||
-      material.length > 4096 ||
-      material.some((byte) => byte < 0x21 || byte > 0x7e) ||
-      h?.['content-type']?.split(';')[0] !== 'application/octet-stream' ||
-      h?.['cache-control'] !== 'no-store' ||
-      h?.['x-reverie-employee-id'] !== list.employeeId ||
-      h?.['x-reverie-session-id'] !== list.sessionId ||
-      h?.['x-reverie-credential-id'] !== selected.id
-    )
-      throw Error();
+    material = await grantedMaterial(deps, list, selected);
     await anchor.check();
     const names = [metadataName, tokenName] as const;
     const bytes = [
@@ -383,4 +388,55 @@ export async function agentCredentialsInstall(deps: AgentDeps, reference: string
       /* Outcome already classified above. */
     }
   }
+}
+
+/** GET-only GitHub client. No fallback to the user's gh, git credentials or environment. */
+export async function githubRead(deps: AgentDeps, kind: string, repo: string, number: string, grant?: string): Promise<number> {
+  let token: Buffer | undefined;
+  try {
+    if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]{1,100}$/.test(repo) ||
+        /\/\.{1,2}$/.test(repo) || !/^[1-9]\d{0,17}$/.test(number)) throw Error();
+    const path = kind === 'issue' ? 'issues/' + number : kind === 'comments' ? 'issues/' + number + '/comments?per_page=100'
+      : kind === 'job-log' ? 'actions/jobs/' + number + '/logs' : undefined;
+    if (!path) throw Error();
+    if (grant) {
+      const list = await fetchGrantedCredentials(deps);
+      const selected = list.credentials.find(c => c.name === grant && c.repositories.includes(repo));
+      if (!selected) throw Error();
+      token = await grantedMaterial(deps, list, selected);
+    }
+    const signal = AbortSignal.timeout(20000);
+    const headers: Record<string, string> = { Accept: 'application/vnd.github+json', 'User-Agent': 'reverie-agent' };
+    if (token) headers.Authorization = 'Bearer ' + token.toString('ascii');
+    let response = await fetch('https://api.github.com/repos/' + repo + '/' + path, { headers, redirect: 'manual', signal });
+    if (kind === 'job-log' && response.status === 302) {
+      const link = new URL(response.headers.get('location') ?? '');
+      await response.body?.cancel();
+      if (link.protocol !== 'https:' || link.username || link.password || link.port ||
+          !(/\.(blob\.core\.windows\.net|actions\.githubusercontent\.com|githubusercontent\.com)$/.test(link.hostname))) throw Error();
+      response = await fetch(link, { redirect: 'error', signal });
+    }
+    if (!response.ok || !response.body) { await response.body?.cancel(); throw Error(); }
+    const reader = response.body.getReader();
+    const chunks: Buffer[] = [];
+    let size = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      size += value.length;
+      if (size > 4 * 1024 * 1024) { await reader.cancel(); throw Error(); }
+      chunks.push(Buffer.from(value));
+    }
+    const bytes = Buffer.concat(chunks);
+    if (token && bytes.includes(token)) throw Error();
+    const text = bytes.toString('utf8');
+    const output = JSON.stringify({ repo, kind, number, data: kind === 'job-log' ? text : JSON.parse(text),
+      more: response.headers.get('link')?.includes('rel="next"') ?? false });
+    if (token && output.includes(token.toString('ascii'))) throw Error();
+    deps.io.out(output);
+    return AGENT_EXIT.ok;
+  } catch {
+    deps.io.err('GitHub read unavailable. Check the repository, issue or job number, grant, network and 4 MiB limit.');
+    return AGENT_EXIT.refused;
+  } finally { token?.fill(0); }
 }

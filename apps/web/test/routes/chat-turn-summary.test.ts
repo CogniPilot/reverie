@@ -336,6 +336,25 @@ it('provides source metadata and a bounded excerpt without exposing internal del
   }
 });
 
+it('resolves only the exact questions linked to one answer and rejects bad secondary references atomically', async () => {
+  const f = await fixture();
+  try {
+    const ask = (text: string) => f.service.post(f.room.id, { kind: 'user', name: 'Owner', mark: 'owner_typed' }, '@Reviewer ' + text);
+    const first = ask('first'), second = ask('second'), third = ask('third');
+    const answer = (id: string) => f.service.post(f.room.id, { kind: 'agent', sessionId: A, name: 'Reviewer' },
+      'one answer', 'all', { replyTo: first.id, alsoAnswers: [id], deliver: false });
+    const before = f.room.messages.length;
+    expect(() => answer(first.id)).toThrow();
+    expect(() => answer('missing')).toThrow();
+    expect(f.room.messages.length).toBe(before);
+    answer(second.id);
+    const pending = f.service.turnSummary(A).messages.map(m => m.messageId);
+    expect(pending).toContain(third.id);
+    expect(pending).not.toContain(first.id);
+    expect(pending).not.toContain(second.id);
+  } finally { await f.app.close(); }
+});
+
 it('retains an owed reply after reading until this agent links its answer to the exact request', async () => {
   const f = await fixture();
   try {

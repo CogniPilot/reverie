@@ -29,6 +29,13 @@ export interface EmployeeJournalRouteDeps {
    * hook). For a CLI without office hooks this is the only sign the office gets of a new context. Must not throw.
    */
   sessionStarted?: (sessionId: string) => void;
+  resume?: (sessionId: string, employeeId: string) => {
+    activeCard: { id: string; title: string; status: string } | null;
+    lastRecordedCompletion: { id: string; at: number } | null;
+    boardAvailable: boolean;
+    requests: { roomId: string; messageId: string; state: string }[];
+    pending: number;
+  };
 }
 
 const SOURCE_TEXT_BYTES = 4096;
@@ -155,6 +162,22 @@ export function registerEmployeeJournalRoutes(
       parse(z.object({}).strict(), request.query);
       const self = current(request);
       const brief = deps.journal().brief(self.owner, self.employee.id);
+      const resume = (() => {
+        try {
+          if (!deps.resume) return undefined;
+          const latest = deps.journal().map(self.owner, self.employee.id).entries.find(e => !e.superseded);
+          return { ...deps.resume(self.sessionId, self.employee.id), checkpoint: latest?.entryId ?? null };
+        } catch { return undefined; } // A held Board or chat store cannot take the journal offline.
+      })();
+      const context = resume ? [
+        'Resume (quoted data).',
+        resume.activeCard ? `Card ${JSON.stringify([resume.activeCard.id, resume.activeCard.status])}` : resume.boardAvailable ? 'No active card.' : 'Board unavailable.',
+        resume.checkpoint ? `Journal #${resume.checkpoint}.` : '',
+        resume.lastRecordedCompletion ? `Last done ${JSON.stringify(resume.lastRecordedCompletion.id)}.` : '',
+        'Rules via reverie agent chat pins -r ROOM.',
+        ...resume.requests.map(m => `${m.state} room/message ${JSON.stringify([m.roomId, m.messageId])}`),
+        resume.activeCard ? JSON.stringify(resume.activeCard.title) : '',
+      ].filter(Boolean).join('\n') : '';
       deps.sessionStarted?.(self.sessionId);
       return {
         success: true,
@@ -163,7 +186,8 @@ export function registerEmployeeJournalRoutes(
           entries: brief.entries.map(({ text: _text, ...entry }) => entry),
           open: brief.open.map(({ text: _text, ...promise }) => promise),
           openTotal: brief.openTotal,
-          text: renderMemoryBrief(self.employee.name, brief),
+          ...(resume ? { resume } : {}),
+          text: renderMemoryBrief(self.employee.name, brief, Date.now(), context),
         },
       };
     } catch (error) {

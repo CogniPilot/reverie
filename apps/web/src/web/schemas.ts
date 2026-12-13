@@ -2409,6 +2409,7 @@ export const ChatroomStatusSchema = z
     'Give a goal, a progress note, an away note, an icon, or any of them'
   );
 
+import { MAX_REPLY_TARGETS } from '../chatroom-store.js';
 export const ChatroomMessageSchema = z
   .object({
     text: z.string().max(8000),
@@ -2420,6 +2421,7 @@ export const ChatroomMessageSchema = z
     attachments: z.array(z.string().uuid()).max(10).optional(),
     /** Id of an earlier message in this room that this one replies to. */
     replyTo: z.string().uuid().optional(),
+    alsoAnswers: z.array(z.string().uuid()).min(1).max(MAX_REPLY_TARGETS - 1).optional(),
     /** Refuse rather than post as the user when the caller's agent session does not resolve. */
     requireAgent: z.boolean().optional(),
     /** Opt-in crossing guard: refuse (409) instead of posting when someone else has posted after this message id. */
