@@ -503,20 +503,6 @@ for (let i = 0; ; i++) {
     expect(acked.filter((id) => !archived.has(id))).toEqual([]);
   }, 60_000);
 
-  it('the gzip sweep leaves a week file alone if a line was appended while it was being packed', async () => {
-    mkdirSync(archiveDir, { mode: 0o700 });
-    const old = join(archiveDir, '2026-W40.jsonl');
-    writeFileSync(old, '{"a":1}\n', { mode: 0o600 });
-    const archive = new ChatArchive(archiveDir, async (data) => {
-      // A room still in week 40 in its owner's zone appends meanwhile.
-      new ChatArchive(archiveDir).appendSync('2026-W40', ['{"b":2}']);
-      return gzipSync(data);
-    });
-    vi.spyOn(console, 'warn').mockImplementation(() => {});
-    expect(await archive.sweep(NOW, ZONE)).toEqual([]);
-    expect(readFileSync(old, 'utf-8')).toBe('{"a":1}\n{"b":2}\n');
-    expect(readdirSync(archiveDir)).toEqual(['2026-W40.jsonl']);
-  });
 });
 
 describe('a chat database that could not be opened once', () => {

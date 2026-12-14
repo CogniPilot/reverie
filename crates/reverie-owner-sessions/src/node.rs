@@ -1,5 +1,6 @@
 //! Synchronous Node-API adapter for the Rust session registry.
 use crate::Sessions;
+pub mod chat_archive;
 pub mod chat_database;
 pub mod chat_pending_delivery;
 pub mod chat_window;

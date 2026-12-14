@@ -19,8 +19,6 @@
  */
 
 import fs from 'node:fs';
-import { gunzipSync } from 'node:zlib';
-import { join } from 'node:path';
 import { nativeOffice, type NativeChatDatabase } from './owner-auth/native-module.js';
 import { shownMessage, type ChatMessage, type ChatRoom } from './chatroom-store.js';
 
@@ -331,43 +329,37 @@ export class ChatDb {
 
 // ─── Archive files ───────────────────────────────────────────────────────────
 
-const ARCHIVE_FILE = /^\d{4}-W\d{2}\.jsonl(\.gz)?$/;
-
 /**
  * Every line of the archive files, in the order the changes happened (archivedAt, then file order);
  * unreadable lines are counted, not fatal. `plainOnly`: only the weeks not yet gzipped.
  */
 export function readArchive(dir: string, opts: { plainOnly?: boolean } = {}): { lines: JournalLine[]; torn: number } {
-  let names: string[];
-  try {
-    names = fs.readdirSync(dir).filter((n) => ARCHIVE_FILE.test(n) && !(opts.plainOnly && n.endsWith('.gz'))).sort();
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return { lines: [], torn: 0 };
-    throw err;
-  }
   const lines: JournalLine[] = [];
   let torn = 0;
-  for (const name of names) {
-    const raw = fs.readFileSync(join(dir, name));
-    const text = (name.endsWith('.gz') ? gunzipSync(raw) : raw).toString('utf-8');
-    for (const line of text.split('\n')) {
-      if (!line.trim()) continue;
-      try {
-        const entry = JSON.parse(line) as JournalLine;
-        if (typeof entry?.archivedAt !== 'number') throw new Error('not an archive line');
-        if (entry.kind === 'void') {
-          if (typeof entry.txn !== 'string') throw new Error('no txn');
+  const archive = nativeOffice().OfficeChatArchiveReader.open(dir, opts.plainOnly ?? false);
+  try {
+    for (let text = archive.readFile(); text != null; text = archive.readFile()) {
+      for (const line of text.split('\n')) {
+        if (!line.trim()) continue;
+        try {
+          const entry = JSON.parse(line) as JournalLine;
+          if (typeof entry?.archivedAt !== 'number') throw new Error('not an archive line');
+          if (entry.kind === 'void') {
+            if (typeof entry.txn !== 'string') throw new Error('no txn');
+            lines.push(entry);
+            continue;
+          }
+          if (typeof entry.roomId !== 'string') throw new Error('not an archive line');
+          if ((entry.kind === undefined || entry.kind === 'message') && typeof entry.message?.id !== 'string') throw new Error('no message');
+          if (entry.kind === 'room' && typeof entry.data?.id !== 'string') throw new Error('no room');
           lines.push(entry);
-          continue;
+        } catch {
+          torn++;
         }
-        if (typeof entry.roomId !== 'string') throw new Error('not an archive line');
-        if ((entry.kind === undefined || entry.kind === 'message') && typeof entry.message?.id !== 'string') throw new Error('no message');
-        if (entry.kind === 'room' && typeof entry.data?.id !== 'string') throw new Error('no room');
-        lines.push(entry);
-      } catch {
-        torn++;
       }
     }
+  } finally {
+    archive.close();
   }
   // Stable: lines written at the same moment keep their file order.
   lines.sort((a, b) => a.archivedAt - b.archivedAt);
