@@ -158,12 +158,10 @@ jobs:
             max-jobs = 2
             cores = 2
 
-      - name: Restore and save the Nix store
+      - name: Restore the Nix store
         id: nix-cache
-        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        uses: nix-community/cache-nix-action/restore@7df957e333c1e5da7721f60227dbba6d06080569 # v7
         with:
-          save: ${{ github.ref == 'refs/heads/main' }}
-          gc-max-store-size-linux: 8G
           primary-key: nix-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-${{ github.sha }}
           restore-prefixes-first-match: |
             nix-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-
@@ -215,6 +213,14 @@ jobs:
       - name: Retain the checked native clients for coverage runners
         if: github.ref == 'refs/heads/main' && steps.nix-cache.outputs.hit-primary-key != 'true'
         run: nix build .#checks.x86_64-linux.webTestClients --out-link "$HOME/scratch/reverie/build/web-test-clients"
+
+      - name: Save checked Nix inputs before Docker acceptance
+        if: github.ref == 'refs/heads/main' && steps.nix-cache.outputs.hit-primary-key != 'true'
+        continue-on-error: true
+        uses: nix-community/cache-nix-action/save@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          primary-key: ${{ steps.nix-cache.outputs.primary-key }}
+          gc-max-store-size-linux: 8G
 
       - name: Prove all plan move scenarios in fresh Docker offices
         timeout-minutes: 120
@@ -891,24 +897,7 @@ jobs:
         with:
           persist-credentials: false
       - uses: cachix/install-nix-action@448cde739abec1eaf0646249e3d25bb8d9bc7702 # v31
-      - name: Resolve the native client cache key
-        id: web-test-clients
-        run: |
-          derivation=$(nix eval --raw .#checks.x86_64-linux.webTestClients.drvPath)
-          echo "derivation=$(basename "$derivation" .drv)" >> "$GITHUB_OUTPUT"
-      - name: Restore and save the native web inputs
-        uses: nix-community/cache-nix-action@7df957e333c1e5da7721f60227dbba6d06080569 # v7
-        with:
-          save: ${{ github.ref == 'refs/heads/main' }}
-          primary-key: nix-web-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-${{ steps.web-test-clients.outputs.derivation }}
-          restore-prefixes-first-match: |
-            nix-image-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-
-            nix-web-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-
-            nix-hooks-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-
-            nix-image-${{ runner.os }}-${{ runner.arch }}-
-            nix-web-tools-${{ runner.os }}-${{ runner.arch }}-
-            nix-hooks-${{ runner.os }}-${{ runner.arch }}-
-          gc-max-store-size-linux: 4G
+      - *restore-native
       - name: Allow isolated fixture namespaces on this ephemeral runner
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Install locked test dependencies
@@ -921,11 +910,21 @@ jobs:
         working-directory: apps/web
         run: nix develop --command node scripts/fix-node-pty.mjs
       - name: Build native web test clients
+        id: web-test-clients
         run: |
-          nix build .#checks.x86_64-linux.webTestClients --max-jobs 2 --cores 2 --out-link "$RUNNER_TEMP/clients"
+          result=$(nix build .#checks.x86_64-linux.webTestClients --max-jobs 2 --cores 2 --out-link "$RUNNER_TEMP/clients" --json)
+          derivation=$(jq -er '.[0].drvPath' <<< "$result")
+          echo "derivation=$(basename "$derivation" .drv)" >> "$GITHUB_OUTPUT"
           echo "$RUNNER_TEMP/clients/reverie-backend/bin" >> "$GITHUB_PATH"
           echo "NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=$RUNNER_TEMP/clients/route-handler/bin/reverie-route-handler" >> "$GITHUB_ENV"
           echo "NIX_REVERIE_TEST_OWNER_STORE=$RUNNER_TEMP/clients/reverie-backend/bin/reverie-backend" >> "$GITHUB_ENV"
+      - name: Save the native clients before the web coverage run
+        if: github.ref == 'refs/heads/main'
+        continue-on-error: true
+        uses: nix-community/cache-nix-action/save@7df957e333c1e5da7721f60227dbba6d06080569 # v7
+        with:
+          primary-key: nix-web-tools-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('flake.lock', '**/*.nix') }}-${{ steps.web-test-clients.outputs.derivation }}
+          gc-max-store-size-linux: 4G
       - name: Run every default web test and enforce source coverage
         working-directory: apps/web
         env:
