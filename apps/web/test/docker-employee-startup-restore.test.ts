@@ -1019,10 +1019,14 @@ async function startup(scenario: string) {
         'ram-offline',
         'ram-unsupported',
       ].includes(scenario) || scenario.startsWith('codex-');
-    if (shouldAttach) {
+    if (shouldAttach || scenario === 'ram-attach-failed') {
       const deadline = performance.now() + 15_000;
       const ready = () => {
         const session = internal.sessions.get(sid);
+        if (scenario === 'ram-attach-failed')
+          return !!session && internal.dockerEmployeeRuntime.restorationReports.some(
+            (report) => report.sessionId === sid && report.state === 'held'
+          );
         return !!session && session.pid !== null && session.dockerContinuationViewCurrent && ptys === 1 &&
           (scenario === 'ram-offline' || scenario === 'retained-ready-missing-installer' ||
             internal.dockerEmployeeRuntime.restorationReports.some(
@@ -1030,7 +1034,7 @@ async function startup(scenario: string) {
             ));
       };
       while (!ready() && performance.now() < deadline) await new Promise<void>((resolve) => setTimeout(resolve, 50));
-      assert(ready(), 'The current provider viewer must finish publication before inspecting its startup state');
+      assert(ready(), 'The provider viewer must settle before inspecting its startup state');
     }
     if (scenario.startsWith('ram-')) {
       const observation = await app.inject({

@@ -135,6 +135,7 @@ function load<T>(filename: string, f: ReturnType<typeof fixture>, physical: type
     bundle: true,
     platform: 'node',
     format: 'cjs',
+    define: { 'import.meta.url': JSON.stringify(import.meta.url) },
     write: false,
     logLevel: 'silent',
   }).outputFiles[0]!.text.replaceAll('var ROOT = "/scratch";', 'var ROOT = ' + JSON.stringify(f.root) + ';');

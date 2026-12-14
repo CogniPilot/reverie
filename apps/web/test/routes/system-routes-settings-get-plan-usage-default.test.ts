@@ -20,11 +20,13 @@ describe('GET /api/settings never writes settings.json', () => {
 
   it.each([
     ['unrelated', '{"someOtherSetting":true}', { someOtherSetting: true }],
+    ['settings without plan usage', '{"subagentTrackingEnabled":true,"showSystemStats":false}', { subagentTrackingEnabled: true, showSystemStats: false }],
     ['missing', undefined, {}],
     ['unreadable', '{"private":true}', {}],
     ['malformed', '{"showPlanUsageLimits":tru', {}],
     ['explicit true', '{"showPlanUsageLimits":true}', { showPlanUsageLimits: true }],
     ['explicit false', '{"showPlanUsageLimits":false}', { showPlanUsageLimits: false }],
+    ['explicit false with unrelated settings', '{"subagentTrackingEnabled":true,"showPlanUsageLimits":false}', { subagentTrackingEnabled: true, showPlanUsageLimits: false }],
   ] as const)('preserves the %s case', async (kind, text, expected) => {
     if (text) writeFileSync(SETTINGS_PATH, text, { mode: 0o600, flag: 'wx' });
     if (kind === 'unreadable') chmodSync(SETTINGS_PATH, 0o000);

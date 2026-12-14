@@ -245,6 +245,9 @@ it('imports the actual unbundled canary graph without Driver and closes startup 
     fs.symlinkSync('dist', path.join(runtime, 'src'));
     const entry = path.join(runtime, 'test/fixtures/plan-office-canary.mjs');
     fs.renameSync(entry.replace(/\.mjs$/, '.js'), entry);
+    const backend = process.env.REVERIE_OWNER_STORE_BIN;
+    if (!backend || !path.isAbsolute(backend)) throw Error('The canary import check requires the packaged Rust backend');
+    const executablePath = [path.dirname(process.execPath), path.dirname(backend)].join(path.delimiter);
     let serial = 0;
     const run = (text: string, extra: string[] = [], correlation = instance, mode = '--check-import') => {
       const parent = path.join(root, 'case-' + serial++);
@@ -256,7 +259,12 @@ it('imports the actual unbundled canary graph without Driver and closes startup 
         [entry, '--contract', contract, mode, ...extra, '--diagnostic-instance', correlation],
         {
           cwd: parent,
-          env: { HOME: parent, TMPDIR: parent, PATH: path.dirname(process.execPath), LANG: 'C.UTF-8' },
+          env: {
+            HOME: parent,
+            TMPDIR: parent,
+            PATH: executablePath,
+            LANG: 'C.UTF-8',
+          },
           encoding: 'utf8',
           timeout: 10000,
           maxBuffer: 65536,
@@ -270,7 +278,7 @@ it('imports the actual unbundled canary graph without Driver and closes startup 
       return { ...result, parent };
     };
     const valid = run(JSON.stringify({ instance }));
-    expect(valid.status).toBe(0);
+    expect(valid.status, valid.stdout + valid.stderr).toBe(0);
     expect(JSON.parse(valid.stdout)).toEqual({
       version: 1,
       purpose: 'reverie-ci-plan-office-import-smoke-v1',

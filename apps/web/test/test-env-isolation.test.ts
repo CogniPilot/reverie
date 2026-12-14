@@ -76,7 +76,12 @@ describe('test environment isolation', () => {
     expect(Object.keys(process.env).filter((key) => key.endsWith('_API_KEY'))).toEqual([]);
   });
   it('removes every inherited REVERIE_* environment variable', () => {
-    expect(Object.keys(process.env).filter((key) => key.startsWith('REVERIE_'))).toEqual([]);
+    const fixtures = {
+      REVERIE_RUST_ROUTE_HANDLER: process.env.NIX_REVERIE_TEST_RUST_ROUTE_HANDLER,
+      REVERIE_OWNER_STORE_BIN: process.env.NIX_REVERIE_TEST_OWNER_STORE,
+    };
+    const actual = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('REVERIE_')));
+    expect(actual).toEqual(Object.fromEntries(Object.entries(fixtures).filter(([, path]) => path)));
   });
 
   it.each(STRIPPED_ENV_VARS)('%s is unset while the suite runs', (name) => {
@@ -148,7 +153,8 @@ describe('test environment isolation', () => {
               assert.ok(profile.openCodeDataDir.startsWith(process.env.HOME + '/'));
             }
             for (const key of ${JSON.stringify(STRIPPED_ENV_VARS.map(([key]) => key))}) assert.equal(process.env[key], undefined);
-            assert.equal(Object.keys(process.env).filter(key => key.startsWith('REVERIE_')).length, 0);
+            const reverieEnvironment = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('REVERIE_')));
+            assert.deepEqual(reverieEnvironment, { REVERIE_RUST_ROUTE_HANDLER: process.env.NIX_REVERIE_TEST_RUST_ROUTE_HANDLER });
             assert.equal(Object.keys(process.env).filter(key => key.endsWith('_API_KEY')).length, 0);
             assert.equal(reads, 0);
             assert.equal(process.env.PLAYWRIGHT_BROWSERS_PATH, 'synthetic-browser-installation');
@@ -198,6 +204,7 @@ describe('test environment isolation', () => {
             CUSTOM_PROVIDER_API_KEY: 'synthetic-custom-key',
             PLAYWRIGHT_BROWSERS_PATH: 'synthetic-browser-installation',
             NIX_REVERIE_TEST_ROOT_CUSTODY: '1',
+            NIX_REVERIE_TEST_RUST_ROUTE_HANDLER: process.env.NIX_REVERIE_TEST_RUST_ROUTE_HANDLER,
             NIX_VIEWER_FIXTURE_IMAGE: 'synthetic-native-opt-in',
             REVERIE_UNKNOWN_FUTURE_FLAG: 'synthetic-instance-override',
             FIXTURE_EXTERNAL: external,

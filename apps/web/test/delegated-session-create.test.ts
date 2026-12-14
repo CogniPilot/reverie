@@ -394,7 +394,7 @@ describe('private delegated session-create authority', () => {
     sessions = new Map([[id, { id }], [other, { id: other }]]);
     recordedCandidate = false;
     registerOwnerPolicy(app, {
-      service: { policy: () => 'enforce', session: () => undefined, service: () => false, audit: vi.fn(), closeEnded() {} } as any,
+      service: { policy: () => 'enforce', browserAdmission: () => ({}), session: () => undefined, service: () => false, audit: vi.fn(), closeEnded() {} } as any,
       ctx: { sessions } as any,
       isCapabilityRequest: () => false,
       relations: { known: () => true, related: (a: string, b: string) => a === b || (recordedCandidate && a === id && b === other), upward: () => false, keeper: () => false, admin: () => false, coordinated: () => false },
