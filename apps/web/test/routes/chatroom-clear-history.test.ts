@@ -7,7 +7,7 @@ import { createMockSession } from '../mocks/index.js';
 import { ChatroomService } from '../../src/chatroom-service.js';
 import { ChatFileStore } from '../../src/chatroom-files.js';
 import { registerChatroomRoutes } from '../../src/web/routes/chatroom-routes.js';
-import { type ChatDb, readArchive, standingLines } from '../../src/chat-db.js';
+import { type ChatDb, readArchive } from '../../src/chat-db.js';
 import { OwnerAuthStore } from '../../src/owner-auth/store.js';
 import { OwnerAuthService } from '../../src/owner-auth/service.js';
 import { OWNER_COOKIE } from '../../src/owner-auth/policy.js';
@@ -331,7 +331,7 @@ describe('owner view boundary', () => {
   it('archives only room metadata on clear; the message journal remains identical', async () => {
     const f = await fixture();
     const messages = () =>
-      standingLines(readArchive(f.archiveDir).lines).filter(
+      readArchive(f.archiveDir, { standingOnly: true }).lines.filter(
         (line) => line.kind === undefined || line.kind === 'message'
       );
     const before = messages();

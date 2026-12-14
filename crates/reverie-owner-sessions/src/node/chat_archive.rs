@@ -1,11 +1,9 @@
 //! Temporary Node transport for the native weekly chat archive.
 use napi::{Env, Task, bindgen_prelude::AsyncTask};
 use napi_derive::napi;
-use reverie_store::chat_archive::{
-    self, Archive, ArchiveReader, ArchivedMessage, LegacyBatch, Week,
-};
+use reverie_store::chat_archive::{Archive, ArchivedMessage, LegacyBatch, Week};
 use serde::Deserialize;
-use std::{fmt::Display, path::Path, sync::Arc};
+use std::{fmt::Display, sync::Arc};
 
 #[napi]
 pub struct OfficeChatArchive {
@@ -59,37 +57,6 @@ impl OfficeChatArchive {
             day,
             week,
         }))
-    }
-}
-
-#[napi]
-pub struct OfficeChatArchiveReader {
-    contents: Option<ArchiveReader>,
-}
-
-#[napi]
-impl OfficeChatArchiveReader {
-    #[napi(factory)]
-    pub fn open(directory: String, plain_only: bool) -> napi::Result<Self> {
-        let contents =
-            chat_archive::read_files(Path::new(&directory), plain_only).map_err(native_error)?;
-        Ok(Self {
-            contents: Some(contents),
-        })
-    }
-
-    #[napi]
-    pub fn read_file(&mut self) -> napi::Result<Option<String>> {
-        self.contents
-            .as_mut()
-            .and_then(Iterator::next)
-            .transpose()
-            .map_err(native_error)
-    }
-
-    #[napi]
-    pub fn close(&mut self) {
-        self.contents = None;
     }
 }
 

@@ -57,7 +57,7 @@ import {
 import { LastSeenStore, type SeenMark } from './chatroom-last-seen.js';
 import { PendingDeliveryStore } from './chatroom-pending-delivery.js';
 import { ChatArchive, zoneWeek } from './chat-archive.js';
-import { ChatDb, ChatDbRefusal, ChatDbSyncError, importLegacy, readArchive, standingLines, type JournalLine, type SyncChanges } from './chat-db.js';
+import { ChatDb, ChatDbRefusal, ChatDbSyncError, importLegacy, readArchive, type JournalLine, type SyncChanges } from './chat-db.js';
 import { sharedAttachmentPath } from './shared-attachments.js';
 import { ChatroomDelivery, buildBriefing, paneAcceptsChat, modePollsChat, roomLabel, senderLabel, wakeRecipients, isAddressedVoiceTurn, renderForRecipient, DELIVERY_WAIT_TEXT, replyHintFor, pollSummary, attachmentLabels, type DeliverySession, type DeliveryWaitReason } from './chatroom-delivery.js';
 import { quoteForPane, quotedCutPoint, QUOTE_CLOSE } from './pane-quote.js';
@@ -1241,7 +1241,7 @@ export class ChatroomService {
     try {
       if (this.reopen.delivery) await this.reopenDelivery();
       if (this.reopen.archive) {
-        this.voidOrphanTxns();
+        await this.voidOrphanTxns();
         this.reopen.archive = false;
       }
     } catch (error) {
@@ -1250,7 +1250,7 @@ export class ChatroomService {
       return;
     }
     // A new failure while this try ran holds writes again; its own timer is set.
-    if (this.reopen.delivery || this.reopen.archive) return;
+    if (this.stopping || this.reopen.delivery || this.reopen.archive) return;
     this.writesClosed = undefined;
     this.reopen.delayMs = 0;
     console.log('[chatroom] chat writes and delivery reopened by themselves');
@@ -1499,17 +1499,10 @@ export class ChatroomService {
       await this.raiseAlert('Chat is held: its database failed a check. Nothing was changed and the rest of the office runs. The console log has the recovery steps.');
       throw err;
     }
-    this.voidOrphans();
-    return this.db.loadRooms(MAX_MESSAGES_PER_ROOM);
+    await this.voidOrphans();
+    return this.stopping ? [] : this.db.loadRooms(MAX_MESSAGES_PER_ROOM);
   }
 
-  /**
-   * A txn in the archive that the database never committed and nothing voided: left by writes closed
-   * (its void could not be written) or by a crash between the archive append and the commit. Its void
-   * goes in now, so a rebuild does not bring it back. Only the plain (current) weeks can hold one: a
-   * week is gzipped on an append, and the first append of a run comes after this. If the void still
-   * cannot be written, writes stay closed.
-   */
   /** The owner alert; never throws (an alert must not change what happens next). */
   private async raiseAlert(text: string): Promise<void> {
     try {
@@ -1519,29 +1512,23 @@ export class ChatroomService {
     }
   }
 
-  private voidOrphans(): void {
+  private async voidOrphans(): Promise<void> {
     try {
-      this.voidOrphanTxns();
+      await this.voidOrphanTxns();
     } catch (err) {
+      if (this.stopping) return;
       const reason = 'the archive has txn(s) the database did not commit, and they could not be voided';
       console.error(`[chatroom] WRITES CLOSED: ${reason}. Chat stays readable; the office tries again by itself.`, err);
       this.holdWrites(reason, 'archive', CLOSED_ALERT);
     }
   }
 
-  /** Void every archive txn the database never committed. Throws, nothing voided, when the void line cannot be written. */
-  private voidOrphanTxns(): void {
-    const lines = readArchive(this.archive.dir, { plainOnly: true }).lines;
-    const voided = new Set<string>();
-    const txns = new Set<string>();
-    for (const line of lines) {
-      if (line.kind === 'void') voided.add(line.txn);
-      else if (line.txn) txns.add(line.txn);
-    }
-    const open = [...txns].filter((t) => !voided.has(t));
-    if (!open.length) return;
-    const committed = this.db!.committedTxns(open);
-    const orphans = open.filter((t) => !committed.has(t));
+  /** Reconcile the active journals before accepting another database write. */
+  private async voidOrphanTxns(): Promise<void> {
+    const db = this.db!;
+    const orphans = await db.orphanTransactions(this.archive.dir);
+    if (this.stopping) return;
+    if (this.db !== db || !db.historyCurrent()) throw new Error('Chat database changed during journal recovery');
     if (!orphans.length) return;
     const now = this.now();
     this.appendJournal(orphans.map((txn) => ({ kind: 'void', txn, archivedAt: now })), now);
@@ -1570,7 +1557,7 @@ export class ChatroomService {
     // archive does not already hold as imported (the archived ones are there), then every change after it.
     const now = this.now();
     const archived = new Map<string, string>();
-    for (const line of standingLines(readArchive(this.archive.dir).lines)) {
+    for (const line of readArchive(this.archive.dir, { standingOnly: true }).lines) {
       if (line.kind === undefined || line.kind === 'message') archived.set(`${line.roomId}/${line.message.id}`, JSON.stringify(line.message));
     }
     const lines: JournalLine[] = [];

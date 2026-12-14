@@ -36,7 +36,7 @@ impl From<rusqlite::Error> for Error {
 }
 
 /// The database already selected by the application. The HTTP request supplies no path.
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Source {
     pub path: PathBuf,
     pub device: u64,

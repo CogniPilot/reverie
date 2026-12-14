@@ -1,12 +1,16 @@
 //! The installed chat database, shared by Office transport and maintenance.
 mod backup;
 mod read;
+mod recovery;
 #[cfg(test)]
 mod tests;
 
 pub use backup::{backup, check_file};
 pub use read::{
     Contents, Cursor, HistoryWindow, NoticeBudget, NoticePage, SearchCursor, SearchPage, StoredRoom,
+};
+pub use recovery::{
+    ImportReport, RebuildReport, import_legacy, orphan_transactions, rebuild_from_archive,
 };
 
 use crate::chat_history::{self, Source};
@@ -141,6 +145,10 @@ impl Store {
         {
             return Err(error.into());
         }
+        Self::initialize(path)
+    }
+
+    fn initialize(path: &Path) -> Result<Self, Error> {
         let (mut db, source) = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         require_integrity(&db, path)?;
         check_version(&db, path)?;
@@ -170,15 +178,10 @@ impl Store {
     }
 
     pub fn commit(&mut self, batch: &Batch) -> Result<(), Error> {
-        self.write(batch, WriteMode::Live)
+        self.write(batch, WriteMode::Live, &[])
     }
 
-    /// Import or recover a database from already selected archive records.
-    pub fn seed(&mut self, batch: &Batch) -> Result<(), Error> {
-        self.write(batch, WriteMode::Seed)
-    }
-
-    fn write(&mut self, batch: &Batch, mode: WriteMode) -> Result<(), Error> {
+    fn write(&mut self, batch: &Batch, mode: WriteMode, receipts: &[String]) -> Result<(), Error> {
         check_current(&self.path, &self.source, &self.db)?;
         let transaction = self
             .db
@@ -190,7 +193,7 @@ impl Store {
             // Messages outlive removal of their room.
             remove.execute([id])?;
         }
-        if let Some(id) = &batch.txn {
+        for id in batch.txn.iter().chain(receipts) {
             transaction.execute("INSERT INTO txns(id) VALUES (?)", [id])?;
         }
         drop(remove);
@@ -200,14 +203,7 @@ impl Store {
     }
 
     pub fn committed_txns(&self, ids: &[String]) -> Result<Vec<String>, Error> {
-        let mut statement = self.db.prepare_cached("SELECT 1 FROM txns WHERE id = ?")?;
-        let mut committed = Vec::new();
-        for id in ids {
-            if statement.exists([id])? {
-                committed.push(id.clone());
-            }
-        }
-        Ok(committed)
+        observed_txns(&self.db, ids, true)
     }
 
     pub fn counts(&self) -> Result<Counts, Error> {
@@ -347,4 +343,15 @@ fn counts(db: &Connection) -> Result<Counts, Error> {
             })
         },
     )?)
+}
+
+fn observed_txns(db: &Connection, ids: &[String], committed: bool) -> Result<Vec<String>, Error> {
+    let mut statement = db.prepare_cached("SELECT 1 FROM txns WHERE id = ?")?;
+    let mut outcome = Vec::new();
+    for id in ids {
+        if statement.exists([id])? == committed {
+            outcome.push(id.clone());
+        }
+    }
+    Ok(outcome)
 }

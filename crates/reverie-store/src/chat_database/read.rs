@@ -87,16 +87,16 @@ pub struct StoredRoom {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StoredMessage {
-    room_id: String,
-    id: String,
+pub(super) struct StoredMessage {
+    pub(super) room_id: String,
+    pub(super) id: String,
     data: String,
 }
 
 #[derive(Serialize)]
 pub struct Contents {
-    rooms: Vec<RoomRecord>,
-    messages: Vec<StoredMessage>,
+    pub(super) rooms: Vec<RoomRecord>,
+    pub(super) messages: Vec<StoredMessage>,
 }
 
 impl Store {

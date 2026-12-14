@@ -2,6 +2,7 @@
 use napi::{Env, Status, Task, bindgen_prelude::AsyncTask};
 use napi_derive::napi;
 use reverie_store::chat_database::{self, Batch, Cursor, NoticeBudget, SearchCursor, Store};
+use reverie_store::chat_history::Source;
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, path::Path};
 
@@ -43,9 +44,6 @@ enum Request {
     Commit {
         batch: Batch,
     },
-    Seed {
-        batch: Batch,
-    },
 }
 
 #[napi]
@@ -74,6 +72,18 @@ impl OfficeChatDatabase {
     #[napi]
     pub fn close(&mut self) {
         self.store = None;
+    }
+
+    #[napi]
+    pub fn orphan_transactions(&self, directory: String) -> napi::Result<AsyncTask<Maintenance>> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| native_error("Chat database is closed"))?;
+        Ok(AsyncTask::new(Maintenance::Orphans {
+            source: store.history_source().clone(),
+            directory,
+        }))
     }
 }
 
@@ -112,7 +122,6 @@ fn dispatch(store: &mut Store, request: Request) -> napi::Result<String> {
             before,
         } => reply(store.notice_history(&room, budget, before)),
         Request::Commit { batch } => reply(store.commit(&batch)),
-        Request::Seed { batch } => reply(store.seed(&batch)),
     }
 }
 
@@ -149,9 +158,41 @@ pub fn office_chat_database_backup(source: String, destination: String) -> Async
     })
 }
 
+#[napi]
+pub fn office_chat_database_import(
+    json: String,
+    archive: String,
+    destination: String,
+) -> napi::Result<String> {
+    reply(chat_database::import_legacy(
+        Path::new(&json),
+        Path::new(&archive),
+        Path::new(&destination),
+    ))
+}
+
+#[napi]
+pub fn office_chat_database_rebuild(archive: String, destination: String) -> napi::Result<String> {
+    reply(chat_database::rebuild_from_archive(
+        Path::new(&archive),
+        Path::new(&destination),
+    ))
+}
+
+#[napi]
+pub fn office_chat_journal_audit(
+    directory: String,
+    plain_only: bool,
+    standing_only: bool,
+) -> napi::Result<String> {
+    reverie_store::chat_journal::audit_json(Path::new(&directory), plain_only, standing_only)
+        .map_err(store_error)
+}
+
 pub enum Maintenance {
     Check { file: String },
     Backup { source: String, destination: String },
+    Orphans { source: Source, directory: String },
 }
 
 impl Task for Maintenance {
@@ -167,6 +208,10 @@ impl Task for Maintenance {
             } => reply(chat_database::backup(
                 Path::new(source),
                 Path::new(destination),
+            )),
+            Self::Orphans { source, directory } => reply(chat_database::orphan_transactions(
+                source,
+                Path::new(directory),
             )),
         }
     }

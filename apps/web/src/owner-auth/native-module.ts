@@ -67,6 +67,7 @@ export interface OfficeHistoryFacts {
 
 export interface NativeChatDatabase {
   dispatch(request: string): string;
+  orphanTransactions(directory: string): Promise<string>;
   close(): void;
 }
 
@@ -79,11 +80,10 @@ export interface NativeChatArchive {
 interface OfficeModule {
   OwnerSessions: new () => { dispatch(request: string): string };
   OfficeChatArchive: new (directory: string) => NativeChatArchive;
-  OfficeChatArchiveReader: { open(directory: string, plainOnly: boolean): {
-    readFile(): string | null | undefined;
-    close(): void;
-  } };
   OfficeChatDatabase: { open(file: string): NativeChatDatabase };
+  officeChatDatabaseImport(json: string, archive: string, destination: string): string;
+  officeChatDatabaseRebuild(archive: string, destination: string): string;
+  officeChatJournalAudit(directory: string, plainOnly: boolean, standingOnly: boolean): string;
   officeChatDatabaseCheck(file: string): Promise<string>;
   officeChatDatabaseBackup(source: string, destination: string): Promise<string>;
   OfficePendingDeliveries: { open(file: string, recover: boolean): NativePendingDeliveries };
@@ -141,7 +141,8 @@ export function nativeOffice(): OfficeModule {
     'officeChatRecent', 'officeChatUnread', 'officeChatCrossing',
     'OfficePendingDeliveries',
     'OfficeChatDatabase', 'officeChatDatabaseCheck', 'officeChatDatabaseBackup',
-    'OfficeChatArchive', 'OfficeChatArchiveReader',
+    'officeChatDatabaseImport', 'officeChatDatabaseRebuild', 'officeChatJournalAudit',
+    'OfficeChatArchive',
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }

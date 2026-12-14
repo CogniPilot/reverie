@@ -12,7 +12,7 @@ import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { ChatroomService } from '../src/chatroom-service.js';
 import { MAX_MESSAGES_PER_ROOM, type ChatMessage, type ChatRoom } from '../src/chatroom-store.js';
-import { ChatDb, backupChatDb, compareDbs, importLegacy, readArchive, rebuildFromArchive, standingLines } from '../src/chat-db.js';
+import { ChatDb, backupChatDb, compareDbs, importLegacy, readArchive, rebuildFromArchive } from '../src/chat-db.js';
 import { ChatArchive } from '../src/chat-archive.js';
 import { chatFixtureSql } from './helpers/chat-fixture-sql.js';
 import { ChatFileStore } from '../src/chatroom-files.js';
@@ -329,7 +329,7 @@ describe('chat database', () => {
     const voided = lines.flatMap((l) => (l.kind === 'void' ? [l.txn] : []));
     expect(voided).toHaveLength(2);
     expect(lines.some((l) => l.kind === undefined && l.message.text === 'lost' && l.txn === voided[0])).toBe(true);
-    expect(standingLines(lines).some((l) => l.kind === undefined && l.message.text === 'lost')).toBe(false);
+    expect(readArchive(archiveDir, { standingOnly: true }).lines.some((l) => l.kind === undefined && l.message.text === 'lost')).toBe(false);
     rebuildFromArchive(archiveDir, join(dir, 'rebuilt.db'));
     expect(open(dbFile, (live) => open(join(dir, 'rebuilt.db'), (rebuilt) => compareDbs(live, rebuilt)))).toEqual({ rooms: [], messages: [] });
   });
@@ -354,7 +354,7 @@ describe('chat database', () => {
     // Until a retry has voided it, the archive holds a txn the database never committed: a rebuild would bring back
     // the lost post, so no write is taken.
     const lost = readArchive(archiveDir).lines.find((l) => l.kind === undefined && l.message.text === 'lost')!;
-    expect(standingLines(readArchive(archiveDir).lines)).toContainEqual(lost);
+    expect(readArchive(archiveDir, { standingOnly: true }).lines).toContainEqual(lost);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(console, 'log').mockImplementation(() => {});
     await new Promise((resolve) => setTimeout(resolve, 120));
@@ -373,7 +373,7 @@ describe('chat database', () => {
     await s.stop();
     const lines = readArchive(archiveDir).lines;
     expect(lines.filter((l) => l.kind === 'void').map((l) => l.txn)).toEqual([lost.txn]);
-    expect(standingLines(lines)).not.toContainEqual(lost);
+    expect(readArchive(archiveDir, { standingOnly: true }).lines).not.toContainEqual(lost);
     rebuildFromArchive(archiveDir, join(dir, 'rebuilt.db'));
     expect(open(dbFile, (live) => open(join(dir, 'rebuilt.db'), (rebuilt) => compareDbs(live, rebuilt)))).toEqual({ rooms: [], messages: [] });
     expect(open(join(dir, 'rebuilt.db'), (d) => d.counts().messages)).toBe(2);
@@ -385,6 +385,58 @@ describe('chat database', () => {
     await third.stop();
     expect(errors).not.toHaveBeenCalledWith(expect.stringContaining('voided'));
     expect(readArchive(archiveDir).lines.filter((l) => l.kind === 'void')).toHaveLength(1);
+  });
+
+  it('keeps replayed receipts when a rebuilt database is reopened', async () => {
+    const s = service();
+    await s.init();
+    const room = s.createRoom('Recovery', undefined);
+    const first = s.post(room.id, { kind: 'user', name: 'Owner' }, 'original', 'all', { deliver: false });
+    await s.stop();
+    dbFile = join(dir, 'reopened.db');
+    rebuildFromArchive(archiveDir, dbFile);
+
+    const restarted = service();
+    await restarted.init();
+    expect(restarted.rooms()[0].messages[0].id).toBe(first.id);
+    expect(readArchive(archiveDir).lines.some(line => line.kind === 'void')).toBe(false);
+    restarted.post(room.id, { kind: 'user', name: 'Owner' }, 'after recovery', 'all', { deliver: false });
+    await restarted.stop();
+
+    const second = join(dir, 'second-rebuild.db');
+    rebuildFromArchive(archiveDir, second);
+    expect(open(dbFile, current => open(second, recovered => compareDbs(current, recovered)))).toEqual({ rooms: [], messages: [] });
+  });
+
+  it('keeps packed history without receipts and voids an active uncommitted transaction', async () => {
+    const s = service();
+    await s.init();
+    const room = s.createRoom('Packed week', undefined);
+    s.post(room.id, { kind: 'user', name: 'Owner' }, 'committed', 'all', { deliver: false });
+    await s.stop();
+    const packed = 'packed-before-receipts';
+    const txn = 'plain-orphan';
+    const line = JSON.stringify({
+      roomId: room.id, room: room.name, txn: packed, archivedAt: NOW - 2_000,
+      message: msg(room.id, 'older', NOW - 2_000, 'packed history'),
+    });
+    writeFileSync(join(archiveDir, '2026-W40.jsonl.gz'), gzipSync(line + '\n'), { mode: 0o600 });
+    new ChatArchive(archiveDir).appendSync('2026-W42', [JSON.stringify({
+      roomId: room.id, room: room.name, txn, archivedAt: NOW,
+      message: msg(room.id, 'orphan', NOW, 'uncommitted'),
+    })]);
+
+    const restarted = service();
+    await restarted.init();
+    expect(readArchive(archiveDir).lines).toContainEqual(expect.objectContaining({ kind: 'void', txn }));
+    expect(readArchive(archiveDir, { standingOnly: true }).lines).not.toContainEqual(expect.objectContaining({ txn }));
+    expect(readArchive(archiveDir, { standingOnly: true }).lines).toContainEqual(expect.objectContaining({ txn: packed }));
+    await restarted.stop();
+    const rebuilt = join(dir, 'rebuilt-packed.db');
+    rebuildFromArchive(archiveDir, rebuilt);
+    const records = open(rebuilt, snapshot => snapshot.contents().messages);
+    expect(records.has(`${room.id}/orphan`)).toBe(false);
+    expect(records.has(`${room.id}/older`)).toBe(true);
   });
 
   it('a void that still cannot be written at start keeps writes closed until a retry can write it', async () => {

@@ -69,12 +69,6 @@ export type JournalLine =
   | { kind: 'room-deleted'; txn?: string; roomId: string; archivedAt: number }
   | { kind: 'void'; txn: string; archivedAt: number };
 
-/** The lines that stand: those of voided txns (and the void lines) left out. */
-export function standingLines(lines: readonly JournalLine[]): Array<Exclude<JournalLine, { kind: 'void' }>> {
-  const voided = new Set(lines.flatMap((l) => (l.kind === 'void' ? [l.txn] : [])));
-  return lines.filter((l): l is Exclude<JournalLine, { kind: 'void' }> => l.kind !== 'void' && !(l.txn && voided.has(l.txn)));
-}
-
 export interface SyncChanges {
   rooms: RoomRow[];
   messages: Array<{ room: ChatRoom; message: ChatMessage }>;
@@ -163,17 +157,6 @@ export class ChatDb {
     this.request({ op: 'commit', batch });
   }
 
-  seedArchive(rooms: Iterable<RoomRow>, messages: ReadonlyMap<string, Map<string, ChatMessage>>): void {
-    const batch: StoredBatch = { rooms: [], messages: [], deletedRooms: [] };
-    for (const room of rooms) batch.rooms.push({ id: room.id, data: JSON.stringify(room) });
-    for (const [roomId, byId] of messages) {
-      for (const message of [...byId.values()].sort((a, b) => a.at - b.at)) {
-        batch.messages.push(storedMessage(roomId, message));
-      }
-    }
-    this.request({ op: 'seed', batch });
-  }
-
   searchMessages(rooms: string[], query: string, before?: SearchCursor): SearchPage {
     return this.request({ op: 'search', rooms, query: Buffer.from(query).toString('utf8'), before });
   }
@@ -192,8 +175,12 @@ export class ChatDb {
     return { ...value, messages: value.messages.map(raw => shownMessage(JSON.parse(raw) as ChatMessage)) };
   }
 
-  committedTxns(ids: Iterable<string>): Set<string> {
-    return new Set(this.request<string[]>({ op: 'receipts', ids: [...ids] }));
+  async orphanTransactions(directory: string): Promise<string[]> {
+    try {
+      return JSON.parse(await this.storage.orphanTransactions(directory)) as string[];
+    } catch (error) {
+      throw new ChatDbError((error as Error).message, { cause: error });
+    }
   }
 
   historyCurrent(): boolean {
@@ -333,37 +320,12 @@ export class ChatDb {
  * Every line of the archive files, in the order the changes happened (archivedAt, then file order);
  * unreadable lines are counted, not fatal. `plainOnly`: only the weeks not yet gzipped.
  */
-export function readArchive(dir: string, opts: { plainOnly?: boolean } = {}): { lines: JournalLine[]; torn: number } {
-  const lines: JournalLine[] = [];
-  let torn = 0;
-  const archive = nativeOffice().OfficeChatArchiveReader.open(dir, opts.plainOnly ?? false);
+export function readArchive(dir: string, opts: { plainOnly?: boolean; standingOnly?: boolean } = {}): { lines: JournalLine[]; torn: number } {
   try {
-    for (let text = archive.readFile(); text != null; text = archive.readFile()) {
-      for (const line of text.split('\n')) {
-        if (!line.trim()) continue;
-        try {
-          const entry = JSON.parse(line) as JournalLine;
-          if (typeof entry?.archivedAt !== 'number') throw new Error('not an archive line');
-          if (entry.kind === 'void') {
-            if (typeof entry.txn !== 'string') throw new Error('no txn');
-            lines.push(entry);
-            continue;
-          }
-          if (typeof entry.roomId !== 'string') throw new Error('not an archive line');
-          if ((entry.kind === undefined || entry.kind === 'message') && typeof entry.message?.id !== 'string') throw new Error('no message');
-          if (entry.kind === 'room' && typeof entry.data?.id !== 'string') throw new Error('no room');
-          lines.push(entry);
-        } catch {
-          torn++;
-        }
-      }
-    }
-  } finally {
-    archive.close();
+    return JSON.parse(nativeOffice().officeChatJournalAudit(dir, opts.plainOnly ?? false, opts.standingOnly ?? false));
+  } catch (error) {
+    throw new ChatDbError((error as Error).message, { cause: error });
   }
-  // Stable: lines written at the same moment keep their file order.
-  lines.sort((a, b) => a.archivedAt - b.archivedAt);
-  return { lines, torn };
 }
 
 // ─── Import (first start and the dry run) ────────────────────────────────────
@@ -396,119 +358,19 @@ export interface ImportReport {
  * wins, it is the newer). The database is left at `dbFile` either way; the caller switches only on `ok`.
  */
 export function importLegacy(opts: { json: string; archiveDir: string; dbFile: string }): ImportReport {
-  const problems: string[] = [];
-  let rooms: ChatRoom[] = [];
-  let raw: string | undefined;
   try {
-    raw = fs.readFileSync(opts.json, 'utf-8');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
-  }
-  if (raw !== undefined) {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) throw new ChatDbError(`${opts.json} is not a list of rooms`);
-    rooms = parsed as ChatRoom[];
-    for (const r of rooms) {
-      if (!r || typeof r.id !== 'string' || !Array.isArray(r.members) || !Array.isArray(r.messages)) {
-        throw new ChatDbError(`${opts.json} holds a room this importer does not understand: ${JSON.stringify(r).slice(0, 120)}`);
-      }
-    }
-  }
-  if (fs.existsSync(opts.dbFile)) throw new ChatDbError(`${opts.dbFile} already exists`);
-
-  const { lines, torn } = readArchive(opts.archiveDir);
-  // What must end up in the database, per room: archive copies first, then the file's (newer) ones.
-  const expected = new Map<string, Map<string, ChatMessage>>();
-  const put = (roomId: string, m: ChatMessage) => {
-    let byId = expected.get(roomId);
-    if (!byId) expected.set(roomId, (byId = new Map()));
-    byId.set(m.id, m);
-  };
-  const archiveCount = new Map<string, Set<string>>();
-  for (const line of standingLines(lines)) {
-    if (line.kind !== undefined && line.kind !== 'message') continue;
-    put(line.roomId, line.message);
-    let ids = archiveCount.get(line.roomId);
-    if (!ids) archiveCount.set(line.roomId, (ids = new Set()));
-    ids.add(line.message.id);
-  }
-  for (const room of rooms) for (const m of room.messages) put(room.id, m);
-
-  const db = ChatDb.open(opts.dbFile);
-  try {
-    db.seedArchive(rooms.map(roomRow), expected);
-
-    // Read back and compare.
-    const { rooms: dbRooms, messages: dbMessages } = db.contents();
-    const report: ImportRoomReport[] = [];
-    const dbIdsByRoom = new Map<string, string[]>();
-    for (const key of dbMessages.keys()) {
-      const cut = key.indexOf('/');
-      const roomId = key.slice(0, cut);
-      let list = dbIdsByRoom.get(roomId);
-      if (!list) dbIdsByRoom.set(roomId, (list = []));
-      list.push(key.slice(cut + 1));
-    }
-    for (const room of rooms) {
-      const want = [...(expected.get(room.id)?.keys() ?? [])].sort();
-      const got = (dbIdsByRoom.get(room.id) ?? []).sort();
-      const sameRoom = dbRooms.get(room.id) === JSON.stringify(roomRow(room));
-      const sameIds = want.length === got.length && want.every((id, i) => id === got[i]);
-      const fileIds = new Set(room.messages.map((m) => m.id));
-      if (fileIds.size !== room.messages.length) problems.push(`room ${room.id} (${room.name}): chatrooms.json repeats a message id`);
-      if (!sameRoom) problems.push(`room ${room.id} (${room.name}): room row differs from chatrooms.json`);
-      if (!sameIds) problems.push(`room ${room.id} (${room.name}): ${got.length} message ids in the database, ${want.length} expected`);
-      report.push({
-        id: room.id,
-        name: room.name,
-        members: room.members.length,
-        json: room.messages.length,
-        archive: archiveCount.get(room.id)?.size ?? 0,
-        db: got.length,
-        ok: sameRoom && sameIds && fileIds.size === room.messages.length,
-      });
-    }
-    if (dbRooms.size !== rooms.length) problems.push(`${dbRooms.size} rooms in the database, ${rooms.length} in chatrooms.json`);
-    const roomIds = new Set(rooms.map((r) => r.id));
-    let orphanMessages = 0;
-    for (const [roomId, byId] of expected) {
-      if (roomIds.has(roomId)) continue;
-      orphanMessages += byId.size;
-      if ((dbIdsByRoom.get(roomId)?.length ?? 0) !== byId.size) problems.push(`archived messages of removed room ${roomId}: not all imported`);
-    }
-    const totals = db.counts();
-    const expectedTotal = [...expected.values()].reduce((n, byId) => n + byId.size, 0);
-    if (totals.messages !== expectedTotal) problems.push(`${totals.messages} messages in the database, ${expectedTotal} expected`);
-    return { ok: problems.length === 0, problems, rooms: report, orphanMessages, tornLines: torn, totals };
-  } finally {
-    db.close();
+    return JSON.parse(nativeOffice().officeChatDatabaseImport(opts.json, opts.archiveDir, opts.dbFile)) as ImportReport;
+  } catch (error) {
+    throw new ChatDbError((error as Error).message, { cause: error });
   }
 }
 
-/**
- * A database rebuilt from the archive files alone (the second record): rooms and messages replayed in
- * order, the last copy of each winning. Written to `dbFile` (must not exist).
- */
-export function rebuildFromArchive(archiveDir: string, dbFile: string): { rooms: number; messages: number; tornLines: number } {
-  if (fs.existsSync(dbFile)) throw new ChatDbError(`${dbFile} already exists`);
-  const { lines, torn } = readArchive(archiveDir);
-  const rooms = new Map<string, RoomRow>();
-  const messages = new Map<string, Map<string, ChatMessage>>();
-  for (const line of standingLines(lines)) {
-    if (line.kind === 'room') rooms.set(line.roomId, line.data);
-    else if (line.kind === 'room-deleted') rooms.delete(line.roomId);
-    else {
-      let byId = messages.get(line.roomId);
-      if (!byId) messages.set(line.roomId, (byId = new Map()));
-      byId.set(line.message.id, line.message);
-    }
-  }
-  const db = ChatDb.open(dbFile);
+/** Rebuild a new database from the journal, including the receipts for replayed transactions. */
+export function rebuildFromArchive(archiveDir: string, dbFile: string): Counts & { tornLines: number } {
   try {
-    db.seedArchive(rooms.values(), messages);
-    return { ...db.counts(), tornLines: torn };
-  } finally {
-    db.close();
+    return JSON.parse(nativeOffice().officeChatDatabaseRebuild(archiveDir, dbFile)) as Counts & { tornLines: number };
+  } catch (error) {
+    throw new ChatDbError((error as Error).message, { cause: error });
   }
 }
 
