@@ -14,6 +14,7 @@ reverie-contracts.workspace = true
 reverie-time-zone.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 unicode-properties.workspace = true
 uuid.workspace = true
 

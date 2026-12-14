@@ -247,7 +247,34 @@ impl RequestMethod {
 
 pub enum ReadError {
     Status(u16),
+    Api(u16, String),
     Unavailable,
+}
+
+impl ReadError {
+    pub fn from_response(status: u16, body: &str) -> Self {
+        if body.len() <= 8192
+            && let Ok(value) = serde_json::from_str::<Value>(body)
+            && let Some(message) = value["error"].as_str()
+        {
+            let message: String = message
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(500)
+                .collect();
+            if !message.is_empty() {
+                return Self::Api(status, message);
+            }
+        }
+        Self::Status(status)
+    }
+
+    fn without_message(self) -> Self {
+        match self {
+            Self::Api(status, _) => Self::Status(status),
+            error => error,
+        }
+    }
 }
 
 struct Credentials {
@@ -413,7 +440,9 @@ fn chat_command(
                 body: step.body.as_deref(),
             }) {
                 Ok(raw) => flow.received(200, &raw),
-                Err(ReadError::Status(status)) => flow.received(status, ""),
+                Err(ReadError::Status(status) | ReadError::Api(status, _)) => {
+                    flow.received(status, "")
+                }
                 Err(ReadError::Unavailable) => flow.received(0, ""),
             },
             chat::Event::Display(page) => {
@@ -480,7 +509,8 @@ fn run(
         url: &format!("{base}{path}"),
         headers: &headers,
         body: None,
-    });
+    })
+    .map_err(ReadError::without_message);
     let value = match outcome {
         Ok(text) if matches!(args.command, Action::Whoami) && session.is_none() => {
             return human_profile(&text);
@@ -631,6 +661,9 @@ pub fn entry(
     };
     if let Action::Chat(Chat::Read(options)) = args.command {
         return chat_command(options, args.json, args.session_stdin, origin, request);
+    }
+    if let Action::Board(board::Action::Track(action)) = &args.command {
+        return board::track::entry(action, args.json, args.session_stdin, origin, request);
     }
     let raw_result = matches!(args.command, Action::Plans { .. } | Action::Board(_));
     let (text, code) = match run(&args, origin, request) {

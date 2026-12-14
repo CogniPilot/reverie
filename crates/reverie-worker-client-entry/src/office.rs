@@ -41,7 +41,11 @@ fn office_arguments(args: &[OsString]) -> Option<&[OsString]> {
             Some(args)
         }
         [group, action, ..] if group == "board" && action == "show" => Some(args),
-        [group, card, ..] if group == "board" && (card == "card" || card == "issue") => Some(args),
+        [group, action, ..]
+            if group == "board" && (action == "card" || action == "issue" || action == "track") =>
+        {
+            Some(args)
+        }
         _ => None,
     }
 }
@@ -99,6 +103,17 @@ async fn exchange(input: OfficeRequest<'_>) -> Result<String, ReadError> {
                 String::from_utf8(body.to_bytes().to_vec()).map_err(|_| ReadError::Unavailable)
             })
         }
+        Ok(reply) if input.body.is_some() => {
+            let status = reply.status().as_u16();
+            let body = Limited::new(reply.into_body(), 8192).collect().await.ok();
+            let detail = body
+                .map(http_body_util::Collected::to_bytes)
+                .unwrap_or_default();
+            Err(ReadError::from_response(
+                status,
+                std::str::from_utf8(&detail).unwrap_or_default(),
+            ))
+        }
         Ok(reply) => Err(ReadError::Status(reply.status().as_u16())),
         Err(_) => Err(ReadError::Unavailable),
     };
@@ -122,6 +137,7 @@ mod tests {
             (&["board", "card", "show", "i-1"][..], true),
             (&["office", "board", "--help"][..], true),
             (&["board", "card", "--help"][..], true),
+            (&["board", "track", "review", "i-1", "abcdef0"][..], true),
             (&["board", "card", "add", "--title", "new card"][..], true),
             (
                 &["board", "issue", "set", "i-1", "--scale", "hour"][..],

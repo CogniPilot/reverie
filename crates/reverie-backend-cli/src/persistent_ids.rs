@@ -123,7 +123,7 @@ fn decode<T: DeserializeOwned>(mut value: Value) -> Result<T> {
 fn capture(base: &str) -> Result<Snapshot> {
     let [sessions, rooms, company] =
         office::continuity_snapshot(base).map_err(|error| match error {
-            FetchError::Http(status) => {
+            FetchError::Http(status, _) => {
                 format!("console rejected snapshot request (HTTP {status})")
             }
             other => other.message().to_owned(),

@@ -248,27 +248,35 @@ fn check_review(input: &Object) -> Result<()> {
     }
 }
 
-fn approved_body<'a>(reviews: &'a [Value], head: &Value) -> Option<&'a Value> {
-    let latest = reviews
+pub(super) fn approved_body<'a>(reviews: &'a [Value], head: &Value) -> Option<&'a Value> {
+    let latest = latest_review(reviews, head, "text")?;
+    latest.get("verdict").filter(|value| named(value, "GO"))?;
+    latest.get("bodySha256")
+}
+
+pub(super) fn latest_review<'a>(
+    reviews: &'a [Value],
+    head: &Value,
+    kind: &str,
+) -> Option<&'a Object> {
+    reviews
         .iter()
         .rev()
         .filter_map(|value| object(value).ok())
         .find(|review| {
             !marked(review.get("supersededAt"))
-                && review.get("kind").is_some_and(|value| named(value, "text"))
+                && review.get("kind").is_some_and(|value| named(value, kind))
                 && review
                     .get("head")
                     .is_some_and(|value| same_commit(head, value))
-        })?;
-    latest.get("verdict").filter(|value| named(value, "GO"))?;
-    latest.get("bodySha256")
+        })
 }
 
-fn same_commit(a: &Value, b: &Value) -> bool {
+pub(super) fn same_commit(a: &Value, b: &Value) -> bool {
     matches!((a, b), (Value::String(a), Value::String(b)) if a.starts_with(b) || b.starts_with(a))
 }
 
-fn marked(value: Option<&Value>) -> bool {
+pub(super) fn marked(value: Option<&Value>) -> bool {
     matches!(value, Some(Value::Number(at)) if *at != 0.0)
 }
 
@@ -276,7 +284,7 @@ fn named(value: &Value, expected: &str) -> bool {
     matches!(value, Value::String(value) if value.iter().copied().eq(expected.encode_utf16()))
 }
 
-fn display(value: &Value) -> String {
+pub(super) fn display(value: &Value) -> String {
     units(value)
         .map(String::from_utf16_lossy)
         .unwrap_or_default()
@@ -296,11 +304,11 @@ fn extend(output: &mut Object, input: &Object, names: &[&str]) {
     }
 }
 
-fn required<'a>(input: &'a Object, field: &str) -> Result<&'a Value> {
+pub(super) fn required<'a>(input: &'a Object, field: &str) -> Result<&'a Value> {
     input.get(field).ok_or_else(BoardError::unavailable)
 }
 
-fn list<'a>(object: &'a Object, field: &str) -> Result<&'a [Value]> {
+pub(super) fn list<'a>(object: &'a Object, field: &str) -> Result<&'a [Value]> {
     let Some(Value::Array(items)) = object.get(field) else {
         return Err(BoardError::unavailable());
     };
@@ -314,7 +322,7 @@ fn list_mut<'a>(object: &'a mut Object, field: &str) -> Result<&'a mut Vec<Value
     Ok(items)
 }
 
-fn object(value: &Value) -> Result<&Object> {
+pub(super) fn object(value: &Value) -> Result<&Object> {
     let Value::Object(record) = value else {
         return Err(BoardError::unavailable());
     };

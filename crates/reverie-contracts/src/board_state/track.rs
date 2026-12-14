@@ -3,9 +3,11 @@ mod command;
 mod record;
 #[cfg(test)]
 mod tests;
+mod view;
 
 pub use command::Command;
 use record::{Record, Stamp, encode, parse_object, text};
+pub use view::View;
 
 use super::{
     Checked, Invalid,
@@ -44,7 +46,11 @@ const HEAD: &[Field] = &[
     defaulted("ci", Rule::List(&Rule::Object(CI), MAX_CI), empty_list),
 ];
 const GATE_NAME: Field = required("name", label(80));
-const GATE_STATE: Field = required("state", Rule::Choice(&["open", "covered", "n/a"]));
+pub const GATE_STATES: &[&str] = &["open", "covered", "n/a"];
+pub const CI_CONCLUSIONS: &[&str] = &["success", "failure", "cancelled", "pending", "skipped"];
+pub const REVIEW_KINDS: &[&str] = &["source", "text"];
+pub const REVIEW_VERDICTS: &[&str] = &["GO", "HOLD"];
+const GATE_STATE: Field = required("state", Rule::Choice(GATE_STATES));
 const GATE_NOTE: Field = optional("note", label(300));
 const GATE: &[Field] = &[
     GATE_NAME,
@@ -53,10 +59,7 @@ const GATE: &[Field] = &[
     required("at", TIME),
     required("by", label(100)),
 ];
-const CI_CONCLUSION: Field = required(
-    "conclusion",
-    Rule::Choice(&["success", "failure", "cancelled", "pending", "skipped"]),
-);
+const CI_CONCLUSION: Field = required("conclusion", Rule::Choice(CI_CONCLUSIONS));
 const CI: &[Field] = &[
     GATE_NAME,
     CI_CONCLUSION,
@@ -69,8 +72,8 @@ const REFERENCE: &[Field] = &[
     required("messageId", label(100)),
 ];
 const HEAD_REF: Field = required("head", SHA);
-const REVIEW_KIND: Field = required("kind", Rule::Choice(&["source", "text"]));
-const VERDICT: Field = required("verdict", Rule::Choice(&["GO", "HOLD"]));
+const REVIEW_KIND: Field = required("kind", Rule::Choice(REVIEW_KINDS));
+const VERDICT: Field = required("verdict", Rule::Choice(REVIEW_VERDICTS));
 const SOURCE: Field = optional("source", Rule::Object(REFERENCE));
 const REVIEW: &[Field] = &[
     HEAD_REF,

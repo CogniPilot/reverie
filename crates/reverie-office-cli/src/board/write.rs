@@ -74,7 +74,7 @@ pub(crate) struct Tag {
 
 type SendResult = std::result::Result<String, ReadError>;
 
-struct Client<'a, Send> {
+pub(in crate::board) struct Client<'a, Send> {
     base: &'a str,
     headers: Vec<(&'static str, String)>,
     worker: bool,
@@ -98,16 +98,23 @@ pub(crate) fn run(
     worker: bool,
     send: impl FnMut(OfficeRequest<'_>) -> SendResult,
 ) -> Result<(String, String)> {
-    Client {
-        base,
-        headers,
-        worker,
-        send,
-    }
-    .execute(card)
+    Client::new(base, headers, worker, send).execute(card)
 }
 
-impl<Send: FnMut(OfficeRequest<'_>) -> SendResult> Client<'_, Send> {
+impl<'a, Send: FnMut(OfficeRequest<'_>) -> SendResult> Client<'a, Send> {
+    pub(in crate::board) fn new(
+        base: &'a str,
+        headers: Vec<(&'static str, String)>,
+        worker: bool,
+        send: Send,
+    ) -> Self {
+        Self {
+            base,
+            headers,
+            worker,
+            send,
+        }
+    }
     fn execute(&mut self, card: &Card) -> Result<(String, String)> {
         let (id, body) = match card {
             Card::Add(add) => (None, Wire::Object(self.add_body(add)?).to_string()),
@@ -165,7 +172,9 @@ impl<Send: FnMut(OfficeRequest<'_>) -> SendResult> Client<'_, Send> {
 
     fn context(&mut self) -> Result<Object> {
         let data = match self.request(RequestMethod::Get, CONTEXT, None) {
-            Err(ReadError::Status(404)) => self.request(RequestMethod::Get, "/api/board", None),
+            Err(ReadError::Status(404) | ReadError::Api(404, _)) => {
+                self.request(RequestMethod::Get, "/api/board", None)
+            }
             result => result,
         }
         .map_err(|_| {
@@ -177,7 +186,7 @@ impl<Send: FnMut(OfficeRequest<'_>) -> SendResult> Client<'_, Send> {
         Ok(board_data(&data)?.1)
     }
 
-    fn source(&mut self, source: &str) -> Result<Wire> {
+    pub(in crate::board) fn source(&mut self, source: &str) -> Result<Wire> {
         let invalid = (
             "invalid_source",
             "Use --from ROOM:MESSAGE_ID with an exact visible room or an unambiguous name",
@@ -215,7 +224,7 @@ impl<Send: FnMut(OfficeRequest<'_>) -> SendResult> Client<'_, Send> {
         Ok(wire)
     }
 
-    fn add_origin(&mut self) -> Result<()> {
+    pub(in crate::board) fn add_origin(&mut self) -> Result<()> {
         let uri: http::Uri = self.base.parse().map_err(|_| INVALID)?;
         let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
             return Err(INVALID);
@@ -225,7 +234,12 @@ impl<Send: FnMut(OfficeRequest<'_>) -> SendResult> Client<'_, Send> {
         Ok(())
     }
 
-    fn request(&mut self, method: RequestMethod, path: &str, body: Option<&str>) -> SendResult {
+    pub(in crate::board) fn request(
+        &mut self,
+        method: RequestMethod,
+        path: &str,
+        body: Option<&str>,
+    ) -> SendResult {
         (self.send)(OfficeRequest {
             method,
             url: &format!("{}{path}", self.base),
@@ -264,7 +278,7 @@ fn move_body(change: &Move) -> Map<String, Wire> {
     body
 }
 
-fn card_path(id: &str) -> Result<String> {
+pub(in crate::board) fn card_path(id: &str) -> Result<String> {
     if !valid_id(id) {
         return Err(INVALID_ID);
     }
@@ -293,7 +307,7 @@ pub(super) fn insert_nonempty<T: serde::Serialize>(
     }
 }
 
-fn board_data(raw: &str) -> Result<(String, Object)> {
+pub(in crate::board) fn board_data(raw: &str) -> Result<(String, Object)> {
     let Reply {
         success: true,
         data,
@@ -307,7 +321,7 @@ fn board_data(raw: &str) -> Result<(String, Object)> {
     Ok((data.get().to_owned(), parsed))
 }
 
-fn exact_card<'a>(data: &'a Object, id: Option<&str>) -> Result<&'a Object> {
+pub(in crate::board) fn exact_card<'a>(data: &'a Object, id: Option<&str>) -> Result<&'a Object> {
     let card = object(data.get("item").ok_or(INVALID)?).ok_or(INVALID)?;
     let actual = field(card, "id")
         .filter(|actual| valid_id(actual))
@@ -318,7 +332,7 @@ fn exact_card<'a>(data: &'a Object, id: Option<&str>) -> Result<&'a Object> {
     Ok(card)
 }
 
-fn revision(data: &Object) -> Result<u64> {
+pub(in crate::board) fn revision(data: &Object) -> Result<u64> {
     match data.get("rev") {
         Some(Value::Number(rev))
             if (0.0..=9_007_199_254_740_991.0).contains(rev) && rev.fract() == 0.0 =>
@@ -341,8 +355,8 @@ fn receipt(raw: &str, expected: Option<&str>) -> Result<(String, String)> {
     ))
 }
 
-fn write_error(error: ReadError) -> (&'static str, &'static str) {
-    match error {
+pub(in crate::board) fn write_error(error: ReadError) -> (&'static str, &'static str) {
+    match error.without_message() {
         ReadError::Status(401 | 403) => (
             "refused",
             "The Office refused this Board action for the current identity",

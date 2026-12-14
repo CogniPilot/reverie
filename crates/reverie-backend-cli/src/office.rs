@@ -132,7 +132,7 @@ enum Response {
 pub(super) enum FetchError {
     Protocol(&'static str),
     Transport,
-    Http(u16),
+    Http(u16, String),
 }
 
 impl From<&'static str> for FetchError {
@@ -146,10 +146,10 @@ impl FetchError {
         match self {
             Self::Protocol(message) => message,
             Self::Transport => "Reverie API request failed",
-            Self::Http(401 | 403) => {
+            Self::Http(401 | 403, _) => {
                 "Reverie API rejected the session lookup: the office did not accept this session's credentials"
             }
-            Self::Http(_) => "Reverie API rejected the session lookup",
+            Self::Http(_, _) => "Reverie API rejected the session lookup",
         }
     }
 }
@@ -199,9 +199,9 @@ fn request(
         {
             Ok(Response::Redirect(location.to_owned()))
         }
-        (Some(_), Some(status), Some(_)) => {
+        (Some(_), Some(status), Some(body)) => {
             let code = status.parse().map_err(|_| "invalid Reverie API status")?;
-            Err(FetchError::Http(code))
+            Err(FetchError::Http(code, body.to_owned()))
         }
         _ => Err("invalid Reverie API response".into()),
     }
@@ -216,7 +216,10 @@ pub(super) fn client_entry(raw: impl Iterator<Item = OsString>) -> ExitCode {
             .collect();
         match request(read.url, &headers, "10", read.method, read.body) {
             Ok(Response::Data(value)) => Ok(value),
-            Err(FetchError::Http(status)) => Err(ReadError::Status(status)),
+            Err(FetchError::Http(status, body)) if read.body.is_some() => {
+                Err(ReadError::from_response(status, &body))
+            }
+            Err(FetchError::Http(status, _)) => Err(ReadError::Status(status)),
             _ => Err(ReadError::Unavailable),
         }
     })

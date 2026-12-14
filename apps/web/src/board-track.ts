@@ -1,4 +1,4 @@
-// Track response types and formatting for the existing terminal client.
+// Track response types for the Board's TypeScript views.
 import { z } from 'zod';
 
 const sha = z.string().regex(/^[0-9a-f]{7,64}$/, 'A commit is 7-64 lowercase hex characters');
@@ -74,65 +74,3 @@ export const TrackRecordSchema = z
   })
   .strict();
 export type TrackRecord = z.infer<typeof TrackRecordSchema>;
-
-/** Two spellings of one commit (a short and a full id) are the same head. */
-const sameCommit = (a: string, b: string) => a.startsWith(b) || b.startsWith(a);
-
-export function latestHead(track: TrackRecord | undefined) {
-  return track?.heads.at(-1);
-}
-
-/** Reviews of the latest head that no later head superseded. */
-export function currentReviews(track: TrackRecord | undefined) {
-  const head = latestHead(track);
-  return head ? track!.reviews.filter((r) => !r.supersededAt && sameCommit(r.head, head.sha)) : [];
-}
-
-/** The body digest of the newest current text GO, if any. A text HOLD after it withdraws it. */
-export function approvedBody(track: TrackRecord | undefined): string | undefined {
-  const text = currentReviews(track).filter((r) => r.kind === 'text');
-  const last = text.at(-1);
-  return last?.verdict === 'GO' ? last.bodySha256 : undefined;
-}
-
-/**
- * The applied body on two lines: whether it was approved when applied (history), and whether it is approved now
- * (computed from the current reviews, so a later HOLD or a GO for another body shows).
- */
-function describeApplied(track: TrackRecord, applied: TrackRecord['applied'][number]): string[] {
-  const body = applied.bodySha256.slice(0, 8);
-  const current = approvedBody(track);
-  const now =
-    current === applied.bodySha256
-      ? 'approved now'
-      : current
-        ? `NOT approved now (the current text GO is for body ${current.slice(0, 8)})`
-        : 'NOT approved now (no current text GO)';
-  return [`body applied ${body}: ${applied.approved ? 'approved when applied' : 'NOT approved when applied'}`, `body ${body}: ${now}`];
-}
-
-/** Plain lines for `reverie board track show`: the latest head, its current reviews and body, and its gates. */
-export function describeTrack(track: TrackRecord | undefined): string[] {
-  const head = latestHead(track);
-  if (!track || !head) return ['No track record yet.'];
-  const lines = [
-    ...(track.pr ? [`pull request ${track.pr.repository}#${track.pr.number}`] : []),
-    `head ${head.sha}${track.branch ? ` (${track.branch})` : ''}, ${track.heads.length} head(s) so far`,
-    ...(head.base ? [`base ${head.base}`] : []),
-    ...(head.seal ? [`packet seal ${head.seal.slice(0, 8)}`] : []),
-  ];
-  const reviews = currentReviews(track);
-  for (const kind of REVIEW_KINDS) {
-    const last = reviews.filter((r) => r.kind === kind).at(-1);
-    lines.push(`${kind}: ${last ? `${last.verdict} by ${last.by}${last.bodySha256 ? ` on body ${last.bodySha256.slice(0, 8)}` : ''}` : 'no current review'}`);
-  }
-  const superseded = track.reviews.filter((r) => r.supersededAt).length;
-  if (superseded) lines.push(`${superseded} earlier review(s) superseded by a later head`);
-  const applied = track.applied.filter((a) => sameCommit(a.head, head.sha)).at(-1);
-  if (applied) lines.push(...describeApplied(track, applied));
-  for (const gate of head.gates) lines.push(`gate ${gate.name}: ${gate.state}${gate.note ? ` (${gate.note})` : ''}`);
-  // The newest observation per check, labelled as what it is.
-  const latestCi = new Map((head.ci ?? []).map((c) => [c.name, c]));
-  for (const c of latestCi.values()) lines.push(`CI ${c.name}: ${c.conclusion} (observed by ${c.by}; not merge authority)`);
-  return lines;
-}

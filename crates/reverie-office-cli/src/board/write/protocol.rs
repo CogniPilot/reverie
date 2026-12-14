@@ -1,7 +1,8 @@
 //! Use the same Clap command when the installed agent supplies the HTTP transport.
 use super::{super::Card, run};
 use crate::{
-    Action, Args, ReadError, board,
+    Action, Args, OfficeRequest, ReadError,
+    board::{self, track},
     frames::{MAX_RESPONSE, receive},
 };
 use clap::Parser;
@@ -18,6 +19,8 @@ const MAX_OPTIONS: u64 = 1024 * 1024;
 struct Invocation {
     args: Vec<String>,
     worker: bool,
+    #[serde(default)]
+    track: bool,
 }
 
 #[derive(Deserialize)]
@@ -38,6 +41,8 @@ enum Event<'a> {
     Done {
         data: String,
         text: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        warning: Option<String>,
     },
     Refused {
         error: String,
@@ -55,59 +60,73 @@ fn exchange(
     output: &mut impl Write,
     invocation: Invocation,
 ) -> io::Result<()> {
-    let args = ["reverie", "board", "card"]
+    let group = if invocation.track { "track" } else { "card" };
+    let args = ["reverie", "board", group]
         .into_iter()
         .chain(invocation.args.iter().map(String::as_str));
-    match Args::try_parse_from(args) {
+    let base = "http://reverie.local";
+    let forward = |request: OfficeRequest<'_>| request_response(input, output, base, request);
+    let result = match Args::try_parse_from(args) {
         Ok(Args {
             command: Action::Board(board::Action::Card(card)),
             ..
         }) if !matches!(card, Card::Show { .. }) => {
-            let base = "http://reverie.local";
-            let result = run(&card, base, Vec::new(), invocation.worker, |request| {
-                let path = request
-                    .url
-                    .strip_prefix(base)
-                    .ok_or(ReadError::Unavailable)?;
-                send(
-                    output,
-                    Event::Request {
-                        path,
-                        method: request.method.as_str(),
-                        body: request.body,
-                    },
-                )
-                .map_err(|_| ReadError::Unavailable)?;
-                let Response { status, raw } =
-                    receive(input, MAX_RESPONSE).ok_or(ReadError::Unavailable)?;
-                if (200..300).contains(&status) {
-                    Ok(raw)
-                } else {
-                    Err(ReadError::Status(status))
-                }
-            });
-            send(
-                output,
-                match result {
-                    Ok((data, text)) => Event::Done { data, text },
-                    Err((_, error)) => Event::Refused {
-                        error: error.into(),
-                    },
-                },
-            )
+            run(&card, base, Vec::new(), invocation.worker, forward)
+                .map(|(data, text)| track::Output {
+                    data,
+                    text,
+                    warning: None,
+                })
+                .map_err(|(_, error)| error.into())
         }
-        Ok(_) => send(
-            output,
-            Event::Refused {
-                error: "Use a Board card write command".into(),
+        Ok(Args {
+            command: Action::Board(board::Action::Track(action)),
+            ..
+        }) => track::run(&action, base, Vec::new(), invocation.worker, forward),
+        Ok(_) => Err("Use a Board card write or PR tracking command".into()),
+        Err(error) => Err(error.to_string()),
+    };
+    send(
+        output,
+        match result {
+            Ok(track::Output {
+                data,
+                text,
+                warning,
+            }) => Event::Done {
+                data,
+                text,
+                warning,
             },
-        ),
-        Err(error) => send(
-            output,
-            Event::Refused {
-                error: error.to_string(),
-            },
-        ),
+            Err(error) => Event::Refused { error },
+        },
+    )
+}
+
+fn request_response(
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+    base: &str,
+    request: OfficeRequest<'_>,
+) -> Result<String, ReadError> {
+    let path = request
+        .url
+        .strip_prefix(base)
+        .ok_or(ReadError::Unavailable)?;
+    send(
+        output,
+        Event::Request {
+            path,
+            method: request.method.as_str(),
+            body: request.body,
+        },
+    )
+    .map_err(|_| ReadError::Unavailable)?;
+    let Response { status, raw } = receive(input, MAX_RESPONSE).ok_or(ReadError::Unavailable)?;
+    if (200..300).contains(&status) {
+        Ok(raw)
+    } else {
+        Err(ReadError::from_response(status, &raw))
     }
 }
 
@@ -143,6 +162,7 @@ mod tests {
             Invocation {
                 args: ["tag", "i:card", "review"].map(str::to_owned).to_vec(),
                 worker: true,
+                track: false,
             },
         )
         .unwrap();

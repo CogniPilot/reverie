@@ -7,7 +7,7 @@ import { GLYPH, palette } from './cli-style.js';
 import { WORKER_CLIENT_ENTRY } from './worker-client-manifest.js';
 
 type Request = { kind: 'request'; path: string; method: 'GET' | 'POST' | 'PATCH'; body?: string };
-type Done = { kind: 'done'; data: string; text: string };
+type Done = { kind: 'done'; data: string; text: string; warning?: string };
 type Refused = { kind: 'refused'; error: string };
 
 async function forward(deps: AgentDeps, step: Request): Promise<{ status: number; raw: string }> {
@@ -26,10 +26,16 @@ async function forward(deps: AgentDeps, step: Request): Promise<{ status: number
   }
 }
 
-function show(deps: AgentDeps, result: Done | Refused): number {
+function show(deps: AgentDeps, result: Done | Refused, plain: boolean): number {
   if (result.kind === 'done') {
-    deps.io.out(deps.json ? result.data : palette.ok(`${GLYPH.ok} ${result.text}`));
-    return EXIT.ok;
+    if (deps.json) deps.io.out(result.data);
+    else {
+      const [first, ...lines] = result.text.split('\n');
+      deps.io.out(plain ? first : palette.ok(`${GLYPH.ok} ${first}`));
+      lines.forEach(line => deps.io.out(line));
+      if (result.warning) deps.io.err(palette.err(`${GLYPH.fail} ${result.warning}`));
+    }
+    return result.warning ? EXIT.refused : EXIT.ok;
   }
   if (deps.json) deps.io.out(JSON.stringify({ success: false, error: result.error }));
   else deps.io.err(palette.err(`${GLYPH.fail} ${result.error}`));
@@ -37,7 +43,7 @@ function show(deps: AgentDeps, result: Done | Refused): number {
 }
 
 /** Send the same Clap arguments used by the installed native client through the scoped transport. */
-export async function runBoardCardWrite(deps: AgentDeps, args: string[]): Promise<number> {
+export async function runBoardCardWrite(deps: AgentDeps, args: string[], track = false): Promise<number> {
   const installed = deps.ctx.workerIdentity !== undefined;
   const binary = installed && existsSync(WORKER_CLIENT_ENTRY) ? WORKER_CLIENT_ENTRY : ownerNativeBinary();
   const child = spawn(binary, ['--office-board-write-protocol'], {
@@ -48,13 +54,14 @@ export async function runBoardCardWrite(deps: AgentDeps, args: string[]): Promis
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const send = (frame: object) => child.stdin.write(JSON.stringify(frame) + '\n');
   let started = false;
+  const plain = track && args[0] === 'show';
   try {
-    send({ args, worker: true });
+    send({ args, worker: true, ...(track ? { track } : {}) });
     for await (const line of lines) {
       started = true;
       const step = JSON.parse(line) as Request | Done | Refused;
       if (step.kind === 'request') send(await forward(deps, step));
-      else return show(deps, step);
+      else return show(deps, step, plain);
     }
   } finally {
     lines.close();
@@ -68,5 +75,5 @@ export async function runBoardCardWrite(deps: AgentDeps, args: string[]): Promis
       if (status !== undefined) return status;
     }
   }
-  return show(deps, { kind: 'refused', error: 'Office Board write was not confirmed. Read the current Board before retrying.' });
+  return show(deps, { kind: 'refused', error: 'Office Board command was not confirmed. Read the current Board before retrying.' }, plain);
 }

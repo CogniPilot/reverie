@@ -3,13 +3,28 @@
  * supersedes every earlier review; each head's gate checklist starts open, never carried forward as covered.
  */
 import { describe, expect, it } from 'vitest';
-import { approvedBody, currentReviews, describeTrack, type TrackRecord } from '../src/board-track.js';
+import type { TrackRecord } from '../src/board-track.js';
+import { boardTrackShow } from '../src/cli-board.js';
 import { nativeOffice } from '../src/owner-auth/native-module.js';
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
 const BODY = '1'.repeat(64);
 const OTHER = '2'.repeat(64);
+
+async function describeTrack(track: TrackRecord): Promise<string[]> {
+  const lines: string[] = [];
+  const code = await boardTrackShow({
+    ctx: { apiUrl: 'http://127.0.0.1:3000', selfId: 'fixture' }, json: false,
+    io: { out: (line) => lines.push(line), err: (line) => lines.push(line) },
+    request: async (_ctx, request) => {
+      expect(request).toMatchObject({ method: 'GET', path: '/api/board/issues/i-track' });
+      return { status: 200, text: '', json: { success: true, data: { rev: 1, item: { id: 'i-track', track } } } };
+    },
+  }, { id: 'i-track' });
+  expect(code).toBe(0);
+  return lines;
+}
 function applyTrackOp(track: TrackRecord | undefined, op: Record<string, unknown>, by: string, at: number): TrackRecord {
   const command = nativeOffice().officeBoardTrack(JSON.stringify(op));
   const result = command.apply(JSON.stringify(track ?? null), JSON.stringify({by, at}));
@@ -21,7 +36,7 @@ const run = (ops: Record<string, unknown>[], start?: TrackRecord) =>
   ops.reduce<TrackRecord | undefined>((t, op, i) => applyTrackOp(t, op, 'Reviewer', 1000 + i), start)!;
 
 describe('track record', () => {
-  it('a text GO binds its body; an applied body says whether it is the approved one', () => {
+  it('a text GO binds its body; an applied body says whether it is the approved one', async () => {
     const track = run([
       { op: 'head', sha: A, branch: 'feature' },
       { op: 'review', head: A, kind: 'source', verdict: 'GO' },
@@ -29,9 +44,8 @@ describe('track record', () => {
       { op: 'applied', head: A, bodySha256: OTHER },
       { op: 'applied', head: A, bodySha256: BODY },
     ]);
-    expect(approvedBody(track)).toBe(BODY);
     expect(track.applied.map((a) => a.approved)).toEqual([false, true]);
-    expect(describeTrack(track)).toEqual(
+    expect(await describeTrack(track)).toEqual(
       expect.arrayContaining(['body applied 11111111: approved when applied', 'body 11111111: approved now'])
     );
   });
@@ -51,11 +65,10 @@ describe('track record', () => {
       { op: 'review', head: A, kind: 'text', verdict: 'HOLD', bodySha256: BODY },
       { op: 'applied', head: A, bodySha256: BODY },
     ]);
-    expect(approvedBody(track)).toBeUndefined();
     expect(track.applied[0]!.approved).toBe(false);
   });
 
-  it('a new head supersedes every earlier review, so an old GO never reads as current', () => {
+  it('a new head supersedes every earlier review, so an old GO never reads as current', async () => {
     const track = run([
       { op: 'head', sha: A },
       { op: 'review', head: A, kind: 'source', verdict: 'GO' },
@@ -64,10 +77,8 @@ describe('track record', () => {
       { op: 'applied', head: B, bodySha256: BODY },
     ]);
     expect(track.reviews.every((r) => r.supersededAt !== undefined)).toBe(true);
-    expect(currentReviews(track)).toEqual([]);
-    expect(approvedBody(track)).toBeUndefined();
     expect(track.applied[0]).toMatchObject({ head: B, approved: false });
-    expect(describeTrack(track)).toEqual(expect.arrayContaining(['source: no current review', '2 earlier review(s) superseded by a later head']));
+    expect(await describeTrack(track)).toEqual(expect.arrayContaining(['source: no current review', '2 earlier review(s) superseded by a later head']));
   });
 
   it('refuses a review of a head that is not the latest, and the same head twice', () => {
@@ -95,7 +106,7 @@ describe('track record', () => {
     expect(track.heads[1]!.gates[0]!.state).toBe('open');
   });
 
-  it('keeps approval-when-applied as history and computes current approval: a later HOLD shows', () => {
+  it('keeps approval-when-applied as history and computes current approval: a later HOLD shows', async () => {
     const track = run([
       { op: 'head', sha: A },
       { op: 'review', head: A, kind: 'text', verdict: 'GO', bodySha256: BODY },
@@ -103,20 +114,20 @@ describe('track record', () => {
       { op: 'review', head: A, kind: 'text', verdict: 'HOLD', bodySha256: BODY },
     ]);
     expect(track.applied[0]!.approved).toBe(true);
-    const lines = describeTrack(track);
+    const lines = await describeTrack(track);
     expect(lines).toContain('body applied 11111111: approved when applied');
     expect(lines).toContain('body 11111111: NOT approved now (no current text GO)');
     expect(lines.join('\n')).not.toMatch(/approved now$/m);
   });
 
-  it('a GO for another body after the old one was applied says the applied body is not approved now', () => {
+  it('a GO for another body after the old one was applied says the applied body is not approved now', async () => {
     const track = run([
       { op: 'head', sha: A },
       { op: 'review', head: A, kind: 'text', verdict: 'GO', bodySha256: BODY },
       { op: 'applied', head: A, bodySha256: BODY },
       { op: 'review', head: A, kind: 'text', verdict: 'GO', bodySha256: OTHER },
     ]);
-    expect(describeTrack(track)).toEqual(
+    expect(await describeTrack(track)).toEqual(
       expect.arrayContaining([
         'body applied 11111111: approved when applied',
         'body 11111111: NOT approved now (the current text GO is for body 22222222)',
@@ -149,19 +160,19 @@ describe('track record', () => {
     expect(() => applyTrackOp(track, { op: 'identify', repository: 'other/widgets', number: 7 }, 'R', 2)).toThrow(/already tracks/);
   });
 
-  it('keeps each head\'s base and packet seal, and shows them with the pull request', () => {
+  it('keeps each head\'s base and packet seal, and shows them with the pull request', async () => {
     const SEAL = '3'.repeat(64);
     const track = run([
       { op: 'identify', repository: 'acme/widgets', number: 7 },
       { op: 'head', sha: A, branch: 'feature', base: B, seal: SEAL },
     ]);
     expect(track.heads[0]).toMatchObject({ sha: A, base: B, seal: SEAL, ci: [] });
-    expect(describeTrack(track)).toEqual(
+    expect(await describeTrack(track)).toEqual(
       expect.arrayContaining(['pull request acme/widgets#7', `base ${B}`, 'packet seal 33333333'])
     );
   });
 
-  it('records CI as an appended observation on the latest head only, never as authority', () => {
+  it('records CI as an appended observation on the latest head only, never as authority', async () => {
     const track = run([
       { op: 'head', sha: A },
       { op: 'head', sha: B },
@@ -172,15 +183,15 @@ describe('track record', () => {
     expect(track.heads[1]!.ci.map((c) => c.conclusion)).toEqual(['failure', 'success']);
     expect(track.heads[1]!.ci[0]).toMatchObject({ url: 'https://ci.example/run/1', by: 'Reviewer' });
     expect(track.heads[0]!.ci).toEqual([]);
-    const lines = describeTrack(track);
+    const lines = await describeTrack(track);
     expect(lines).toContain('CI Test: success (observed by Reviewer; not merge authority)');
     expect(lines.filter((l) => l.startsWith('CI Test'))).toHaveLength(1);
   });
 
-  it('accepts a CI result on a head stored before CI results existed', () => {
+  it('accepts a CI result on a head stored before CI results existed', async () => {
     const track = run([{ op: 'head', sha: A }]);
     delete (track.heads[0] as { ci?: unknown }).ci;
-    expect(describeTrack(track)).toContain(`head ${A}, 1 head(s) so far`);
+    expect(await describeTrack(track)).toContain(`head ${A}, 1 head(s) so far`);
     expect(applyTrackOp(track, { op: 'ci', head: A, name: 'Test', conclusion: 'pending' }, 'R', 9).heads[0]!.ci).toHaveLength(1);
   });
 

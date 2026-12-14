@@ -1,4 +1,5 @@
 //! The Board HTTP client renders the server's cards and forwards its filters.
+pub(super) mod track;
 pub(super) mod write;
 use super::{INVALID, Result, encode_component};
 use clap::{Args, Subcommand};
@@ -25,6 +26,12 @@ pub(super) enum Action {
     /// Read, file, update or tag cards through the Board API.
     #[command(subcommand, visible_alias = "issue")]
     Card(Card),
+    /// Read or record pull request heads, reviews, applied bodies, gates and CI.
+    #[command(
+        subcommand,
+        after_help = "Examples\n  reverie board track show i-1234\n  reverie board track review i-1234 abcdef0 --kind text --verdict GO --body-file PR.md\n  reverie board track applied i-1234 abcdef0 --body-file PR.md\n\nThe Office checks grants and the latest head. Applied exits 4 if the body was saved as unapproved."
+    )]
+    Track(track::Action),
 }
 
 #[derive(Args, Default)]
@@ -119,6 +126,7 @@ pub(super) fn path(action: &Action, json: bool) -> Result<String> {
             Ok(path)
         }
         Action::Card(_) => Err(("invalid_issue", "Use an exact Board card ID")),
+        Action::Track(_) => Err(INVALID),
         Action::Show(filters) if !filters.filtered() => Ok("/api/board".into()),
         Action::Show(filters) | Action::List(filters) => filters.path(json),
     }
@@ -150,6 +158,7 @@ pub(super) fn report(action: &Action, json: bool, raw: &str) -> Result<(String, 
     let text = match action {
         Action::Card(Card::Show { id }) => card_report(&board, id, *rev)?,
         Action::Card(_) => return Err(INVALID),
+        Action::Track(_) => return Err(INVALID),
         Action::Show(_) | Action::List(_) if json => {
             array(&board, "issues").ok_or(INVALID)?;
             String::new()

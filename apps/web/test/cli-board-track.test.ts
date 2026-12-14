@@ -7,7 +7,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { boardTrackApplied, boardTrackCi, boardTrackGate, boardTrackHead, boardTrackIdentify, boardTrackReview } from '../src/cli-board.js';
+import { boardTrackApplied, boardTrackCi, boardTrackGate, boardTrackHead, boardTrackIdentify, boardTrackReview, boardTrackShow } from '../src/cli-board.js';
 import { EXIT, type AgentDeps, type RequestOptions } from '../src/cli-agent.js';
 
 const HEAD = 'a'.repeat(40);
@@ -39,6 +39,20 @@ function deps(approved = true) {
 }
 
 describe('board track', () => {
+  it('reads the exact card and keeps the JSON track shape', async () => {
+    const { d, calls, out } = deps();
+    d.json = true;
+    expect(await boardTrackShow(d, { id: 'i-1' })).toBe(EXIT.ok);
+    expect(calls).toEqual([{ method: 'GET', path: '/api/board/issues/i-1' }]);
+    expect(JSON.parse(out[0]).heads[0]).toMatchObject({ sha: HEAD, ci: [] });
+  });
+
+  it('requires an applied receipt for the exact body before reporting success', async () => {
+    const { d, calls, err } = deps(true);
+    expect(await boardTrackApplied(d, { id: 'i-1', head: HEAD, bodySha: '2'.repeat(64) })).toBe(EXIT.error);
+    expect(calls).toHaveLength(1);
+    expect(err.join('\n')).toContain('did not confirm');
+  });
   it('passes a late write refusal through as an error', async () => {
     const { d, err } = deps();
     d.request = async () => ({

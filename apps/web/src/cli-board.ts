@@ -7,14 +7,13 @@
  *
  * @module cli-board
  */
-import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import type { Command } from 'commander';
-import { EXIT, describeFailure, resolveChatRoom, runAgentVerb, type AgentDeps, type RequestOptions } from './cli-agent.js';
+import { EXIT, describeFailure, runAgentVerb, type AgentDeps, type RequestOptions } from './cli-agent.js';
 import { GLYPH, palette } from './cli-style.js';
 import { runBoardCardWrite } from './cli-board-write.js';
 import { DecisionOptionsSchema, IssueSchema, ISSUE_STATUSES, ISSUE_TITLE_MAX, type BoardView, type Issue } from './board-types.js';
-import { CI_CONCLUSIONS, describeTrack, GATE_STATES, REVIEW_KINDS, REVIEW_VERDICTS, type TrackRecord } from './board-track.js';
+import { CI_CONCLUSIONS, GATE_STATES, REVIEW_KINDS, REVIEW_VERDICTS } from './board-track.js';
 
 type Result = { ok: true; data: unknown } | { ok: false; code: number };
 
@@ -53,7 +52,7 @@ interface CardDetails {
 
 function cardFlags(options: Record<string, string | string[] | boolean | undefined>): string[] {
   return Object.entries(options).flatMap(([flag, value]) => {
-    const name = flag === 'ifRev' ? 'if-rev' : flag;
+    const name = flag.replace(/[A-Z]/g, letter => `-${letter.toLowerCase()}`);
     const values = typeof value === 'string' ? [value] : Array.isArray(value) ? value : [];
     return values.map(text => `--${name}=${text}`);
   });
@@ -101,67 +100,24 @@ export function boardIssueTag(deps: AgentDeps, { id, tags, remove }: { id: strin
   return runBoardCardWrite(deps, ['tag', ...(remove ? ['--remove'] : []), '--', id, ...tags]);
 }
 
-/** `--body-file` (hashed here) or `--body-sha`, exactly one; the digest is what a text GO and an applied body bind. */
-async function bodyDigest(o: { bodyFile?: string; bodySha?: string }): Promise<string | { error: string }> {
-  if (Boolean(o.bodyFile) === Boolean(o.bodySha)) return { error: 'give exactly one of --body-file and --body-sha' };
-  if (o.bodySha) return /^[0-9a-f]{64}$/.test(o.bodySha) ? o.bodySha : { error: '--body-sha is 64 lowercase hex characters' };
-  try {
-    return createHash('sha256').update(await readFile(o.bodyFile!)).digest('hex');
-  } catch (err) {
-    return { error: `cannot read --body-file: ${(err as Error).message}` };
-  }
+export function boardTrackShow(deps: AgentDeps, { id }: { id: string }): Promise<number> {
+  return runBoardCardWrite(deps, ['show', '--', id], true);
 }
 
-async function trackWrite(deps: AgentDeps, id: string, body: Record<string, unknown>): Promise<Result> {
-  return call(deps, { method: 'POST', path: `/api/board/issues/${encodeURIComponent(id)}/track`, body });
+interface TrackOptions {
+  ifRev?: string;
+  json?: boolean;
 }
 
-/** Print the record after a write, as JSON or as the `track show` lines. */
-function trackDone(deps: AgentDeps, result: Result): number {
-  if (!result.ok) return result.code;
-  const data = result.data as { rev: number; item: Issue };
-  if (deps.json) deps.io.out(JSON.stringify(data, null, 2));
-  else {
-    deps.io.out(palette.ok(`${GLYPH.ok} ${data.item.id} track updated (rev ${data.rev})`));
-    for (const line of describeTrack(data.item.track as TrackRecord | undefined)) deps.io.out(`  ${line}`);
-  }
-  return EXIT.ok;
+export function boardTrackIdentify(deps: AgentDeps, { id, repository, number, ...flags }: TrackOptions & { id: string; repository: string; number: string }): Promise<number> {
+  return runBoardCardWrite(deps, ['identify', ...cardFlags(flags), '--', id, repository, number], true);
 }
 
-export async function boardTrackShow(deps: AgentDeps, options: { id: string }): Promise<number> {
-  const board = await view(deps);
-  if (!board) return EXIT.error;
-  const issue = board.issues.find((i: Issue) => i.id === options.id);
-  if (!issue) return fail(deps, `no issue ${options.id}`);
-  if (deps.json) deps.io.out(JSON.stringify(issue.track ?? null, null, 2));
-  else for (const line of describeTrack(issue.track)) deps.io.out(line);
-  return EXIT.ok;
+export function boardTrackHead(deps: AgentDeps, { id, sha, ...flags }: TrackOptions & { id: string; sha: string; branch?: string; base?: string; seal?: string }): Promise<number> {
+  return runBoardCardWrite(deps, ['head', ...cardFlags(flags), '--', id, sha], true);
 }
 
-export async function boardTrackIdentify(
-  deps: AgentDeps,
-  options: { id: string; repository: string; number: string }
-): Promise<number> {
-  const number = Number(options.number.replace(/^#/, ''));
-  if (!Number.isInteger(number) || number <= 0) return fail(deps, 'the pull request number is a positive integer');
-  return trackDone(deps, await trackWrite(deps, options.id, { op: 'identify', repository: options.repository, number }));
-}
-
-export async function boardTrackHead(
-  deps: AgentDeps,
-  options: { id: string; sha: string; branch?: string; base?: string; seal?: string }
-): Promise<number> {
-  const body: Record<string, unknown> = { op: 'head', sha: options.sha.toLowerCase() };
-  if (options.branch) body.branch = options.branch;
-  if (options.base) body.base = options.base.toLowerCase();
-  if (options.seal) {
-    if (!/^[0-9a-f]{64}$/.test(options.seal)) return fail(deps, '--seal is the 64-hex sha256 of the packet SHA256SUMS');
-    body.seal = options.seal;
-  }
-  return trackDone(deps, await trackWrite(deps, options.id, body));
-}
-
-export interface TrackReviewOptions {
+export interface TrackReviewOptions extends TrackOptions {
   id: string;
   head: string;
   kind?: string;
@@ -171,72 +127,20 @@ export interface TrackReviewOptions {
   from?: string;
 }
 
-export async function boardTrackReview(deps: AgentDeps, options: TrackReviewOptions): Promise<number> {
-  if (!(REVIEW_KINDS as readonly string[]).includes(options.kind ?? '')) return fail(deps, `--kind is ${REVIEW_KINDS.join('|')}`);
-  const verdict = options.verdict?.toUpperCase();
-  if (!(REVIEW_VERDICTS as readonly string[]).includes(verdict ?? '')) return fail(deps, `--verdict is ${REVIEW_VERDICTS.join('|')}`);
-  const body: Record<string, unknown> = { op: 'review', head: options.head.toLowerCase(), kind: options.kind, verdict };
-  if (options.kind === 'text') {
-    const digest = await bodyDigest(options);
-    if (typeof digest !== 'string') return fail(deps, `a text review binds the body it read: ${digest.error}`);
-    body.bodySha256 = digest;
-  } else if (options.bodyFile || options.bodySha) return fail(deps, 'a source review takes no body');
-  if (options.from) {
-    const at = options.from.lastIndexOf(':');
-    if (at <= 0 || at === options.from.length - 1) return fail(deps, '--from takes ROOM:MESSAGE_ID');
-    const room = await resolveChatRoom(deps, options.from.slice(0, at));
-    if ('error' in room) return fail(deps, room.error);
-    body.source = { roomId: room.room.id, messageId: options.from.slice(at + 1) };
-  }
-  return trackDone(deps, await trackWrite(deps, options.id, body));
+export function boardTrackReview(deps: AgentDeps, { id, head, ...flags }: TrackReviewOptions): Promise<number> {
+  return runBoardCardWrite(deps, ['review', ...cardFlags(flags), '--', id, head], true);
 }
 
-/**
- * Record the PR body actually applied. Exits 4 (refused) when it is not the body a current text GO approved, so a
- * publish script stops there; the record keeps the mismatch either way.
- */
-export async function boardTrackApplied(
-  deps: AgentDeps,
-  options: { id: string; head: string; bodyFile?: string; bodySha?: string }
-): Promise<number> {
-  const digest = await bodyDigest(options);
-  if (typeof digest !== 'string') return fail(deps, digest.error);
-  const result = await trackWrite(deps, options.id, { op: 'applied', head: options.head.toLowerCase(), bodySha256: digest });
-  const code = trackDone(deps, result);
-  if (code !== EXIT.ok || !result.ok) return code;
-  const applied = (result.data as { item: Issue }).item.track?.applied.at(-1);
-  if (applied && !applied.approved) {
-    if (!deps.json) deps.io.err(palette.err(`${GLYPH.fail} body ${digest.slice(0, 8)} is not the body a current text GO approved`));
-    return EXIT.refused;
-  }
-  return EXIT.ok;
+export function boardTrackApplied(deps: AgentDeps, { id, head, ...flags }: TrackOptions & { id: string; head: string; bodyFile?: string; bodySha?: string }): Promise<number> {
+  return runBoardCardWrite(deps, ['applied', ...cardFlags(flags), '--', id, head], true);
 }
 
-/** Record a CI result seen for the latest head: an observation with who and when, never merge authority. */
-export async function boardTrackCi(
-  deps: AgentDeps,
-  options: { id: string; head: string; name: string; conclusion?: string; url?: string }
-): Promise<number> {
-  if (!(CI_CONCLUSIONS as readonly string[]).includes(options.conclusion ?? ''))
-    return fail(deps, `--conclusion is ${CI_CONCLUSIONS.join('|')}`);
-  const body: Record<string, unknown> = {
-    op: 'ci',
-    head: options.head.toLowerCase(),
-    name: options.name,
-    conclusion: options.conclusion,
-  };
-  if (options.url) body.url = options.url;
-  return trackDone(deps, await trackWrite(deps, options.id, body));
+export function boardTrackCi(deps: AgentDeps, { id, head, name, ...flags }: TrackOptions & { id: string; head: string; name: string; conclusion?: string; url?: string }): Promise<number> {
+  return runBoardCardWrite(deps, ['ci', ...cardFlags(flags), '--', id, head, name], true);
 }
 
-export async function boardTrackGate(
-  deps: AgentDeps,
-  options: { id: string; head: string; name: string; state?: string; note?: string }
-): Promise<number> {
-  if (!(GATE_STATES as readonly string[]).includes(options.state ?? '')) return fail(deps, `--state is ${GATE_STATES.join('|')}`);
-  const body: Record<string, unknown> = { op: 'gate', head: options.head.toLowerCase(), name: options.name, state: options.state };
-  if (options.note) body.note = options.note;
-  return trackDone(deps, await trackWrite(deps, options.id, body));
+export function boardTrackGate(deps: AgentDeps, { id, head, name, ...flags }: TrackOptions & { id: string; head: string; name: string; state?: string; note?: string }): Promise<number> {
+  return runBoardCardWrite(deps, ['gate', ...cardFlags(flags), '--', id, head, name], true);
 }
 
 export interface BoardShowOptions {
@@ -414,8 +318,8 @@ Examples:
     .command('identify <id> <repository> <number>')
     .description('Name the pull request this card tracks (owner/repo and number); set once (card owner or board lead)')
     .option('--json', 'Machine-readable output')
-    .action((id: string, repository: string, number: string, o: { json?: boolean }) =>
-      runAgentVerb(json(o), (d) => boardTrackIdentify(d, { id, repository, number }))
+    .action((id: string, repository: string, number: string, o: TrackOptions) =>
+      runAgentVerb(json(o), (d) => boardTrackIdentify(d, { id, repository, number, ...o }))
     );
   track
     .command('head <id> <sha>')
@@ -424,8 +328,8 @@ Examples:
     .option('--base <sha>', 'The commit the head was built on')
     .option('--seal <sha256>', 'sha256 of the sealed packet SHA256SUMS for this head')
     .option('--json', 'Machine-readable output')
-    .action((id: string, sha: string, o: { branch?: string; base?: string; seal?: string; json?: boolean }) =>
-      runAgentVerb(json(o), (d) => boardTrackHead(d, { id, sha, branch: o.branch, base: o.base, seal: o.seal }))
+    .action((id: string, sha: string, o: TrackOptions & { branch?: string; base?: string; seal?: string }) =>
+      runAgentVerb(json(o), (d) => boardTrackHead(d, { id, sha, ...o }))
     );
   track
     .command('ci <id> <head> <name>')
@@ -433,8 +337,8 @@ Examples:
     .option('--conclusion <conclusion>', CI_CONCLUSIONS.join('|'))
     .option('--url <url>', 'The run it was read from')
     .option('--json', 'Machine-readable output')
-    .action((id: string, head: string, name: string, o: { conclusion?: string; url?: string; json?: boolean }) =>
-      runAgentVerb(json(o), (d) => boardTrackCi(d, { id, head, name, conclusion: o.conclusion, url: o.url }))
+    .action((id: string, head: string, name: string, o: TrackOptions & { conclusion?: string; url?: string }) =>
+      runAgentVerb(json(o), (d) => boardTrackCi(d, { id, head, name, ...o }))
     );
   track
     .command('review <id> <head>')
@@ -445,7 +349,7 @@ Examples:
     .option('--body-sha <sha256>', 'Text review: the sha256 of the PR body you read')
     .option('--from <room:msg>', 'The chat message carrying the verdict')
     .option('--json', 'Machine-readable output')
-    .action((id: string, head: string, o: Omit<TrackReviewOptions, 'id' | 'head'> & { json?: boolean }) =>
+    .action((id: string, head: string, o: Omit<TrackReviewOptions, 'id' | 'head'>) =>
       runAgentVerb(json(o), (d) => boardTrackReview(d, { id, head, ...o }))
     );
   track
@@ -454,8 +358,8 @@ Examples:
     .option('--body-file <path>', 'The body applied (hashed here)')
     .option('--body-sha <sha256>', 'The sha256 of the body applied')
     .option('--json', 'Machine-readable output')
-    .action((id: string, head: string, o: { bodyFile?: string; bodySha?: string; json?: boolean }) =>
-      runAgentVerb(json(o), (d) => boardTrackApplied(d, { id, head, bodyFile: o.bodyFile, bodySha: o.bodySha }))
+    .action((id: string, head: string, o: TrackOptions & { bodyFile?: string; bodySha?: string }) =>
+      runAgentVerb(json(o), (d) => boardTrackApplied(d, { id, head, ...o }))
     );
   track
     .command('gate <id> <head> <name>')
@@ -463,9 +367,12 @@ Examples:
     .option('--state <state>', GATE_STATES.join('|'))
     .option('--note <text>', 'What showed it')
     .option('--json', 'Machine-readable output')
-    .action((id: string, head: string, name: string, o: { state?: string; note?: string; json?: boolean }) =>
-      runAgentVerb(json(o), (d) => boardTrackGate(d, { id, head, name, state: o.state, note: o.note }))
+    .action((id: string, head: string, name: string, o: TrackOptions & { state?: string; note?: string }) =>
+      runAgentVerb(json(o), (d) => boardTrackGate(d, { id, head, name, ...o }))
     );
+  for (const command of track.commands) {
+    if (command.name() !== 'show') command.option('--if-rev <revision>', 'Save only if the Board is at this revision');
+  }
 
   const issue = board.command('issue').alias('card').description('Read, file, move and tag issues');
   issue

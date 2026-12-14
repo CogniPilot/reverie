@@ -107,7 +107,7 @@ impl Launch {
     fn profile_attempt(&self, timeout: &str) -> crate::Result<Option<Value>> {
         match office::company(&self.office, &self.session, timeout) {
             Ok(body) => profile::for_session(body, &self.session),
-            Err(FetchError::Transport | FetchError::Http(502..=504)) => Ok(None),
+            Err(FetchError::Transport | FetchError::Http(502..=504, _)) => Ok(None),
             Err(error) => Err(error.message()),
         }
     }
