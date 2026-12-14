@@ -5,6 +5,7 @@ use crate::private_fs::{Directory, owned_stamp};
 use serde::{Deserialize, Serialize};
 use std::{fs::File, io, path::Path, time::Duration};
 
+pub mod audit;
 pub mod challenge;
 pub mod devices;
 pub mod factor;

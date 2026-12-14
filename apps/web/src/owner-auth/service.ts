@@ -19,7 +19,7 @@
  * The audit log (`<data>/owner-auth-audit.jsonl`, 0600) records outcomes, never a password, code
  * or token.
  */
-import { promises as fs, readFileSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import type { ServerResponse } from 'node:http';
 import type { BrowserInputIdentity } from '../browser-input-identity.js';
@@ -32,6 +32,7 @@ import {
 } from './crypto.js';
 import type { FactorAction } from './native-factor.js';
 import type { RememberedDevice } from './native-device.js';
+import { appendOwnerAudit } from './native-audit.js';
 export { passwordProblem } from './native-setup.js';
 import { resolveNativeChallenge, type ChallengeAction } from './native-challenge.js';
 import type { RouteChannel } from '../rust-routes/channel.js';
@@ -353,9 +354,8 @@ export class OwnerAuthService {
   }
 
   async audit(event: string, detail: Record<string, unknown> = {}): Promise<void> {
-    const line = JSON.stringify({ at: new Date(this.now()).toISOString(), event, ...detail }) + '\n';
     try {
-      await fs.appendFile(this.deps.auditFile, line, { mode: 0o600 });
+      await appendOwnerAudit(this.deps.auditFile, event, this.now(), detail);
     } catch {
       /* the audit log is best effort; it never decides a login */
     }

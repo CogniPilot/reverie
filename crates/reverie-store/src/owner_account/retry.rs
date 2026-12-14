@@ -127,6 +127,21 @@ pub struct Lockout {
     count: u64,
 }
 
+impl Lockout {
+    pub fn audit_event(&self, bucket: &str) -> Result<super::audit::CredentialEvent<'static>> {
+        let source = match bucket.split_once(':').map(|(kind, _)| kind) {
+            Some("dev") => "dev",
+            Some("ses") => "ses",
+            _ => "src:loopback",
+        };
+        Ok(super::audit::CredentialEvent::LockoutStarted {
+            bucket: source,
+            until: super::audit::timestamp(self.until)?,
+            lockouts: self.count,
+        })
+    }
+}
+
 #[derive(Serialize)]
 #[serde(
     tag = "outcome",

@@ -1,10 +1,10 @@
 //! Bind credential mutations and replacement cookies to the admitted browser.
-use super::{Accounts, CHANGED, LOCK_WAIT, Problem, admit, now_ms, retry, signin, store};
+use super::{Accounts, CHANGED, LOCK_WAIT, Problem, admit, now_ms, signin, store};
 use crate::owner_identity::CurrentStatus;
 use reverie_owner_sessions::{BrowserTicket, OfficeSessions};
 use reverie_store::owner_account::{
+    audit::CredentialEvent,
     credential_changes::{self, Input, Receipt, Request},
-    retry as attempts,
 };
 use tokio::sync::MutexGuard;
 
@@ -50,9 +50,18 @@ impl Accounts {
                 fence = Some(sessions);
                 true
             });
+        if !matches!(&result, Ok(Receipt::Updated { .. })) {
+            drop(fence.take());
+        }
         match store(result)? {
-            Receipt::Updated { epoch, .. } => {
-                self.replace_cookie(&browser, epoch, fence.ok_or(Problem::UNAVAILABLE)?)
+            Receipt::Updated { epoch, kept_device } => {
+                let result =
+                    self.replace_cookie(&browser, epoch, fence.ok_or(Problem::UNAVAILABLE)?);
+                self.audit(
+                    &browser.scope,
+                    CredentialEvent::PasswordChanged { kept_device },
+                );
+                result
             }
             Receipt::NeedsFactor => Err(Problem::new(
                 400,
@@ -67,12 +76,18 @@ impl Accounts {
                 400,
                 "Usernames are 2-32 of a-z 0-9 _ - and start alphanumeric",
             )),
-            Receipt::WrongPassword | Receipt::BadCode | Receipt::ReusedCode => {
-                match retry(&account, &bucket, attempts::Action::Failure)? {
-                    attempts::Receipt::Failed { .. } => Err(Problem::new(401, "Wrong credentials")),
-                    attempts::Receipt::Changed => Err(CHANGED),
-                    _ => Err(Problem::UNAVAILABLE),
-                }
+            refusal @ (Receipt::WrongPassword | Receipt::BadCode | Receipt::ReusedCode) => {
+                let reason = match refusal {
+                    Receipt::WrongPassword => "bad_current_password",
+                    Receipt::ReusedCode => "reused_code",
+                    _ => "bad_code",
+                };
+                Err(self.failed(
+                    &account,
+                    &bucket,
+                    CredentialEvent::PasswordChangeFailed { reason },
+                    Problem::new(401, "Wrong credentials"),
+                )?)
             }
             Receipt::Changed => Err(CHANGED),
         }
@@ -117,6 +132,7 @@ impl Accounts {
         self.sessions
             .blocking_lock()
             .clear_browser_scope(&browser.scope);
+        self.audit(&browser.scope, CredentialEvent::LogoutEverywhere);
         Ok(())
     }
 }

@@ -381,6 +381,7 @@ async fn password_change_and_global_signout_only_revoke_the_selected_account() {
     let sibling = running.login("new-owner", NEXT).await.cookie();
     assert_everywhere(&running, &origin, &current, &sibling, &peer).await;
     running.stop().await;
+    assert_audit(&data.0, &current, NEXT);
     let again = Running::start(&data.0).await;
     assert_eq!(again.login("new-owner", PASSWORD).await.status, 401);
     assert_eq!(again.login("new-owner", NEXT).await.status, 200);
@@ -389,6 +390,31 @@ async fn password_change_and_global_signout_only_revoke_the_selected_account() {
     assert_eq!(file["epoch"], 3);
     assert_eq!(file["devices"], json!([]));
     again.stop().await;
+}
+
+fn assert_audit(root: &Path, cookie: &str, password: &str) {
+    let log = fs::read_to_string(root.join("owner-auth-audit.jsonl")).unwrap();
+    assert!(!log.contains(password));
+    assert!(!log.contains(cookie.split_once('=').unwrap().1));
+    let entries: Vec<Value> = log
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["event"] == "password_changed" && entry["kept_device"] == true)
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|entry| entry["event"] == "logout_everywhere")
+    );
+    assert!(entries.iter().all(|entry| {
+        entry["at"]
+            .as_str()
+            .is_some_and(|value| value.ends_with('Z'))
+    }));
 }
 
 async fn assert_everywhere(

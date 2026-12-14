@@ -71,6 +71,10 @@ impl Stamp {
     pub(crate) fn owned_regular(&self) -> bool {
         self.mode & libc::S_IFMT == libc::S_IFREG && self.uid == uid() && self.links == 1
     }
+
+    pub(crate) fn allows_owner_append(&self) -> bool {
+        self.owned_regular() && self.mode & 0o022 == 0
+    }
 }
 pub(crate) fn uid() -> u32 {
     // SAFETY: geteuid has no pointer or lifetime preconditions.
@@ -176,6 +180,15 @@ impl DirectoryMode {
     }
 }
 impl Directory {
+    pub(crate) fn open_append(&self, leaf: &str) -> Result<File> {
+        open_at(
+            self.file.as_raw_fd(),
+            OsStr::new(leaf),
+            libc::O_RDWR | libc::O_APPEND | libc::O_CREAT | libc::O_NONBLOCK,
+            0o600,
+        )
+        .map_err(StoreError::io)
+    }
     pub(crate) fn open(path: &Path) -> Result<Self> {
         Self::open_mode(path, DirectoryMode::Private)
     }

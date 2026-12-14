@@ -9,6 +9,7 @@ use reverie_core::chat_message::trim;
 use reverie_owner_sessions::OfficeSessions;
 use reverie_store::owner_account::{
     Revision,
+    audit::{self, CredentialEvent},
     challenge::{self, Challenges},
     devices,
     factor::{Factor, Outcome},
@@ -154,6 +155,7 @@ impl Accounts {
         match store(setup::claim_primary(&self.root, LOCK_WAIT, &request))? {
             setup::Receipt::Claimed { account_id } => {
                 self.setup.close();
+                self.audit("owner", CredentialEvent::OwnerSetup);
                 let revision = setup::revision(account_id);
                 let account = store(signin::current(&self.root, "owner".to_owned()))?
                     .filter(|account| account.revision == revision)
@@ -185,11 +187,14 @@ impl Accounts {
             &self.root,
             &scope,
             revision,
-            id,
+            id.clone(),
             now_ms(),
             LOCK_WAIT,
         ))? {
-            devices::Receipt::Revoked => Ok(()),
+            devices::Receipt::Revoked => {
+                self.audit(&scope, CredentialEvent::DeviceRevoked { device: &id });
+                Ok(())
+            }
             devices::Receipt::Absent => Err(Problem::new(404, "No such device")),
             devices::Receipt::Changed => Err(CHANGED),
             _ => Err(Problem::UNAVAILABLE),
@@ -237,20 +242,38 @@ impl Accounts {
                 locked,
             } => Err(Problem::retry(locked, retry_after_seconds)),
             login::Receipt::Changed => Err(CHANGED),
-            login::Receipt::Invalid => Err(failed(&account, &bucket)?),
-            login::Receipt::Expired => Err(Problem::new(
-                401,
-                "The one-time password expired; ask the host for a new one",
-            )),
+            login::Receipt::Invalid => Err(self.failed(
+                &account,
+                &bucket,
+                CredentialEvent::LoginFailed {
+                    reason: "bad_credentials",
+                },
+                INVALID,
+            )?),
+            login::Receipt::Expired => {
+                self.audit(&account.scope, CredentialEvent::OneTimePasswordExpired);
+                Err(Problem::new(
+                    401,
+                    "The one-time password expired; ask the host for a new one",
+                ))
+            }
             login::Receipt::SecondFactor => self.issue_challenge(&account, bucket),
-            login::Receipt::Verified { .. } => self.finish(&account, &bucket, None),
+            login::Receipt::Verified { remembered, .. } => {
+                self.finish(&account, &bucket, None, remembered, None)
+            }
         }
     }
 
     fn issue_challenge(&mut self, account: &Candidate, bucket: String) -> Result<Login, Problem> {
         self.current(account)?;
         match self.challenge(account, challenge::Action::Issue { bucket })? {
-            challenge::Receipt::Issued { challenge } => Ok(Login::Challenge(challenge)),
+            challenge::Receipt::Issued { challenge } => {
+                self.audit(
+                    &account.scope,
+                    CredentialEvent::PasswordOkSecondFactorRequired,
+                );
+                Ok(Login::Challenge(challenge))
+            }
             challenge::Receipt::Changed => Err(CHANGED),
             challenge::Receipt::Full => Err(Problem::new(
                 429,
@@ -285,11 +308,31 @@ impl Accounts {
         )? {
             challenge::Receipt::Verified {
                 result: Outcome::Accepted,
-            } => self.finish(&account, &bucket, input.device_label()?),
+            } => self.finish(
+                &account,
+                &bucket,
+                input.device_label()?,
+                false,
+                Some(match factor {
+                    Factor::Totp => "totp",
+                    Factor::Recovery => "recovery",
+                }),
+            ),
             challenge::Receipt::Verified {
                 result: Outcome::Changed,
             } => Err(CHANGED),
-            challenge::Receipt::Verified { .. } => Err(failed(&account, &bucket)?),
+            challenge::Receipt::Verified { result } => Err(self.failed(
+                &account,
+                &bucket,
+                CredentialEvent::SecondFactorFailed {
+                    reason: if result == Outcome::ReusedCode {
+                        "reused_code"
+                    } else {
+                        "bad_code"
+                    },
+                },
+                INVALID,
+            )?),
             challenge::Receipt::Expired => Err(EXPIRED),
             _ => Err(Problem::UNAVAILABLE),
         }
@@ -321,6 +364,8 @@ impl Accounts {
         account: &Candidate,
         bucket: &str,
         label: Option<Box<RawValue>>,
+        remembered: bool,
+        method: Option<&'static str>,
     ) -> Result<Login, Problem> {
         match retry(account, bucket, retry::Action::Success)? {
             retry::Receipt::Cleared => {}
@@ -336,6 +381,14 @@ impl Accounts {
                 return Err(problem);
             }
         };
+        self.audit(
+            &current.scope,
+            CredentialEvent::LoginOk {
+                restricted: current.must_change,
+                remembered: remembered || device.is_some(),
+                method,
+            },
+        );
         Ok(Login::Session {
             token,
             restricted: current.must_change,
@@ -350,6 +403,32 @@ impl Accounts {
             account.session(),
         ))?
         .ok_or(Problem::retry(false, 1))
+    }
+
+    fn audit(&self, scope: &str, event: CredentialEvent<'_>) {
+        let _ = audit::append_credential(&self.root, scope, now_ms(), event);
+    }
+
+    fn failed(
+        &self,
+        account: &Candidate,
+        bucket: &str,
+        event: CredentialEvent<'_>,
+        problem: Problem,
+    ) -> Result<Problem, Problem> {
+        match retry(account, bucket, retry::Action::Failure)? {
+            retry::Receipt::Failed { lockout } => {
+                self.audit(&account.scope, event);
+                if let Some(lockout) = lockout
+                    && let Ok(event) = lockout.audit_event(bucket)
+                {
+                    self.audit(&account.scope, event);
+                }
+                Ok(problem)
+            }
+            retry::Receipt::Changed => Err(CHANGED),
+            _ => Err(Problem::UNAVAILABLE),
+        }
     }
 }
 
@@ -394,14 +473,6 @@ fn admit(account: &Candidate, bucket: &str) -> Result<(), Problem> {
             retry_after_seconds,
             locked,
         } => Err(Problem::retry(locked, retry_after_seconds)),
-        retry::Receipt::Changed => Err(CHANGED),
-        _ => Err(Problem::UNAVAILABLE),
-    }
-}
-
-fn failed(account: &Candidate, bucket: &str) -> Result<Problem, Problem> {
-    match retry(account, bucket, retry::Action::Failure)? {
-        retry::Receipt::Failed { .. } => Ok(INVALID),
         retry::Receipt::Changed => Err(CHANGED),
         _ => Err(Problem::UNAVAILABLE),
     }

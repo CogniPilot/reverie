@@ -4,6 +4,7 @@ use crate::{
     faults::{self, Point},
     owner_account::{
         Operation, Policy,
+        audit::{self, CredentialEvent},
         factor::{self, Attempt, Factor, Outcome},
         office_identity, retry, transact, verify_service,
     },
@@ -14,6 +15,55 @@ use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
 const FIRST: &[u8] = b"{\n  \"policy\": \"enforce\",\n  \"name\": \"synthetic\"\n}\n";
 const SECOND: &[u8] = b"{\"policy\":\"log\",\"futureField\":\"\\ud800\"}\n";
+
+#[test]
+fn owner_audit_appends_installed_records_and_refuses_untrusted_destinations() {
+    use serde_json::{Value, json};
+    let tree = Tree::new();
+    let path = tree.root.join("owner-auth-audit.jsonl");
+    audit::append_credential(&tree.root, "owner", 1, CredentialEvent::OwnerSetup).unwrap();
+    let entry = r#"{"event":"password_changed","nowMs":2,"detail":{"kept_device":true}}"#;
+    audit::append_request(&path, entry).unwrap();
+    let content = fs::read_to_string(&path).unwrap();
+    let events: Vec<Value> = content
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(
+        events,
+        [
+            json!({"at":"1970-01-01T00:00:00.001Z", "event":"owner_setup"}),
+            json!({"at":"1970-01-01T00:00:00.002Z", "event":"password_changed","kept_device":true}),
+        ]
+    );
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let forged = r#"{"event":"logout_everywhere","nowMs":3,"detail":{"at":"overridden"}}"#;
+    assert!(audit::append_request(&path, forged).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o622)).unwrap();
+    assert!(audit::append_request(&path, entry).is_err());
+    let alias = tree.root.join("alias.jsonl");
+    std::os::unix::fs::symlink(&path, &alias).unwrap();
+    assert!(audit::append_request(&alias, entry).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), content);
+}
+
+#[test]
+fn owner_audit_keeps_a_torn_predecessor_and_one_readable_new_record() {
+    let tree = Tree::new();
+    let path = tree.root.join("owner-auth-audit.jsonl");
+    audit::append_credential(&tree.root, "owner", 1, CredentialEvent::OwnerSetup).unwrap();
+    let mut previous = fs::read(&path).unwrap();
+    previous.extend_from_slice(br#"{"event":"incomplete"#);
+    fs::write(&path, &previous).unwrap();
+    audit::append_credential(&tree.root, "owner", 2, CredentialEvent::LogoutEverywhere).unwrap();
+    let next = fs::read(&path).unwrap();
+    assert!(next.starts_with(&previous));
+    let record: serde_json::Value = serde_json::from_slice(&next[previous.len()..]).unwrap();
+    assert_eq!(record["event"], "logout_everywhere");
+}
 
 #[test]
 fn office_identity_reads_current_roster_and_preserves_javascript_text() {

@@ -13,6 +13,7 @@ import { dirname, join } from 'node:path';
 import { hashPassword, isValidUsername, normalizeUsername } from '../user-store.js';
 import { randomToken, sha256 } from './crypto.js';
 import { ONE_TIME_TTL_MS, OWNER_SCRYPT_PARAMS } from './service.js';
+import { appendOwnerAudit } from './native-audit.js';
 import type { OwnerAccount, OwnerAuthStore, OwnerPolicy } from './store.js';
 
 export class OwnerAdminError extends Error {}
@@ -25,23 +26,12 @@ export async function auditAdmin(
   event: string,
   detail: Record<string, unknown> = {}
 ): Promise<boolean> {
-  const line = JSON.stringify({ at: new Date().toISOString(), event, actor: 'host-cli', ...detail }) + '\n';
-  let handle: fs.FileHandle | undefined;
   try {
-    // NONBLOCK: a FIFO in its place must not hang the command; only a regular file takes the line.
-    handle = await fs.open(
-      auditFile(store),
-      fsConstants.O_WRONLY | fsConstants.O_APPEND | fsConstants.O_CREAT | fsConstants.O_NONBLOCK | fsConstants.O_NOFOLLOW,
-      0o600
-    );
-    if (!(await handle.stat()).isFile()) return false;
-    await handle.writeFile(line);
+    await appendOwnerAudit(auditFile(store), event, Date.now(), { actor: 'host-cli', ...detail });
     return true;
   } catch {
     /* best effort; setPolicy reports a lost line */
     return false;
-  } finally {
-    await handle?.close().catch(() => undefined);
   }
 }
 

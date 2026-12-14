@@ -182,6 +182,7 @@ interface OfficeModule {
   officeChatPreparePost(request: string, text: string, observe: (encodedTarget: string) => string | undefined):
     { envelope: string; text?: string };
   officeChatAppendAudit(file: string, record: string): Promise<string>;
+  officeOwnerAppendAudit(file: string, request: string): Promise<string>;
   officeChatMutateMessage(file: string, request: string): Promise<string>;
   officeChatOwnerHistory(facts: OfficeHistoryFacts): boolean;
   officeChatRecent(times: number[], since?: number, limit?: number): number[];
@@ -218,6 +219,7 @@ export function nativeOffice(): OfficeModule {
     'officeBoardCoordinator', 'officeBoardPermissions',
     'OfficeWorkerCredentials', 'officeWorkerBindingsMatch', 'officeWorkerDigestMatches',
     'officeChatRoomAccess', 'officeChatRoomCommand', 'officeChatPreparePost', 'officeChatAppendAudit', 'officeChatMutateMessage',
+    'officeOwnerAppendAudit',
     'officeChatInteraction', 'officeChatPollOpen', 'officeChatPinnedIndices',
     'officeChatNormalizeIcon', 'officeAgentAvatarUrl',
     'officeChatOwnerHistory',
