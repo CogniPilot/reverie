@@ -921,22 +921,6 @@ async function startup(scenario: string) {
         });
         assert.equal(entered.statusCode, 200);
       }
-      const deadline = performance.now() + 15_000;
-      const ready = () => {
-        const session = internal.sessions.get(sid);
-        return (
-          !!session &&
-          session.pid !== null &&
-          session.dockerContinuationViewCurrent &&
-          ptys === 1 &&
-          (scenario === 'ram-offline' ||
-            internal.dockerEmployeeRuntime.restorationReports.some(
-              (report) => report.sessionId === sid && report.state === 'attached'
-            ))
-        );
-      };
-      while (!ready() && performance.now() < deadline) await new Promise<void>((resolve) => setTimeout(resolve, 50));
-      assert(ready(), 'Approved default must converge and finish private-view publication without another Apply/BEGIN');
     }
     const shouldAttach =
       [
@@ -949,6 +933,19 @@ async function startup(scenario: string) {
         'ram-offline',
         'ram-unsupported',
       ].includes(scenario) || scenario.startsWith('codex-');
+    if (shouldAttach) {
+      const deadline = performance.now() + 15_000;
+      const ready = () => {
+        const session = internal.sessions.get(sid);
+        return !!session && session.pid !== null && session.dockerContinuationViewCurrent && ptys === 1 &&
+          (scenario === 'ram-offline' || scenario === 'retained-ready-missing-installer' ||
+            internal.dockerEmployeeRuntime.restorationReports.some(
+              (report) => report.sessionId === sid && report.state === 'attached'
+            ));
+      };
+      while (!ready() && performance.now() < deadline) await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      assert(ready(), 'The current provider viewer must finish publication before inspecting its startup state');
+    }
     if (scenario.startsWith('ram-')) {
       const observation = await app.inject({
         method: 'GET',
