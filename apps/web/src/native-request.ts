@@ -13,7 +13,8 @@ export function nativeRequest(executable: string, args: string[], input: string 
     if (!child.stdin) return;
     if (typeof input === 'string') {
       child.stdin.on('error', reject);
-      child.stdin.end(input);
+      // Close stdin without a zero-byte write when the helper needs no input.
+      child.stdin.end(input === '' ? undefined : input);
     } else void pipeline(Readable.from(input, { objectMode: false }), child.stdin).catch(reject);
   });
 }
