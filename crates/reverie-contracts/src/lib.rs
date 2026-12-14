@@ -6,6 +6,7 @@ pub mod broker_laptop;
 pub mod broker_reply;
 pub mod broker_resources;
 pub mod chat_images;
+pub mod chat_post;
 pub mod collector;
 pub mod collector_state;
 pub mod command_telemetry;

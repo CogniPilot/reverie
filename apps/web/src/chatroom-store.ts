@@ -28,6 +28,7 @@
  */
 
 import { recentMessages } from './chat-window.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 import { AVATAR_URL } from './agent-avatars.js';
 import type { RoomOverride } from './roles.js';
 import { randomUUID } from 'node:crypto';
@@ -703,50 +704,28 @@ export class ChatroomStore {
     extra: { audioUrl?: string; voice?: true; spoken?: true; attachments?: ChatAttachment[]; replyTo?: string; alsoAnswers?: string[]; poll?: ChatPoll } = {}
   ): ChatMessage {
     const room = this.require(roomId);
-    if (room.archivedAt && from.kind !== 'system') throw new ChatroomError('This room is archived', 'CONFLICT');
-    if (from.kind === 'external' && isDm(room))
-      throw new ChatroomError('External channels cannot link direct messages', 'INVALID_INPUT');
-    if (from.kind === 'bot' && isDm(room)) throw new ChatroomError('A bot cannot post in a direct message', 'INVALID_INPUT');
-    if (isDm(room) && from.kind !== 'system') {
-      const gone = room.dm.find((p) => p !== USER_RECIPIENT && !room.members.some((m) => m.sessionId === p));
-      if (gone) throw new ChatroomError('The other participant has left this direct message', 'CONFLICT');
-      if (from.kind === 'agent' && !room.dm.includes(from.sessionId)) {
-        throw new ChatroomError('Only its participants post in a direct message', 'INVALID_INPUT');
-      }
-    }
-    from = senderWithoutForgedMark(from);
-    const body = clip(text, MAX_MESSAGE_CHARS);
-    if (!body && !extra.attachments?.length) throw new ChatroomError('Empty message', 'INVALID_INPUT');
-    if (extra.attachments && !extra.attachments.length) delete extra.attachments;
-    if (extra.replyTo === undefined) delete extra.replyTo;
-    const targets = replyTargets(extra);
-    if ((extra.alsoAnswers && (!extra.replyTo || from.kind !== 'agent')) ||
-        targets.length > MAX_REPLY_TARGETS || targets.length !== new Set(targets).size)
-      throw new ChatroomError('Expected distinct reply targets for one agent reply', 'INVALID_INPUT');
-    for (const target of targets) {
-      // Only the persistence adapter can resolve history. A current tombstone
-      // wins over history, and the returned identity must still match this room.
+    const request = JSON.stringify({
+      room: {
+        id: room.id,
+        archived: Boolean(room.archivedAt),
+        participants: isDm(room) ? room.dm : undefined,
+        members: room.members.map(member => member.sessionId),
+        lastAt: room.messages.at(-1)?.at,
+      },
+      from, to, now, extra,
+    });
+    const prepared = nativeOffice().officeChatPreparePost(request, text, encodedTarget => {
+      const target = JSON.parse(encodedTarget) as string;
+      // A current tombstone takes precedence over its durable predecessor.
       const original = room.messages.find((m) => m.id === target)
         ?? this.historicalMessage?.(roomId, target);
-      if (!original || original.id !== target || original.roomId !== roomId || original.deleted) {
-        throw new ChatroomError('The message being replied to is not in this room', 'INVALID_INPUT');
-      }
-    }
-    let recipients: 'all' | ChatRecipient[] = 'all';
-    if (to !== 'all') {
-      recipients = [...new Set(to)];
-      for (const r of recipients) {
-        if (r !== USER_RECIPIENT && !room.members.some((m) => m.sessionId === r)) {
-          throw new ChatroomError(`Recipient ${r} is not in this room`, 'INVALID_INPUT');
-        }
-      }
-      if (recipients.length === 0) throw new ChatroomError('No recipients', 'INVALID_INPUT');
-    }
-    // Strictly increasing within a room: the read cursor is a timestamp, so a message sharing the
-    // millisecond (or an earlier one, after a clock step) of the one last read must still sort after it.
-    const last = room.messages.at(-1)?.at;
-    const at = last !== undefined && now <= last ? last + 1 : now;
-    const message: ChatMessage = { id: randomUUID(), roomId, at, from, to: recipients, text: body, ...extra };
+      return original && JSON.stringify({ id: original.id, roomId: original.roomId, deleted: Boolean(original.deleted) });
+    });
+    const result = JSON.parse(prepared.envelope) as { message: ChatMessage } | { code: 'INVALID_INPUT' | 'CONFLICT'; error: string };
+    if ('error' in result) throw new ChatroomError(result.error, result.code);
+    if (prepared.text === undefined) throw new Error('Rust prepared a chat message without its body');
+    const { message } = result;
+    message.text = prepared.text;
     room.messages.push(message);
     // Past MAX_MESSAGES_PER_ROOM the oldest wait here until the service has archived them (dropArchived).
     return message;
@@ -1037,17 +1016,6 @@ export function resolveRecipient(
     if (byPrefix.length === 1) return byPrefix[0].sessionId;
   }
   return undefined;
-}
-
-/**
- * Only a user message may carry an owner mark, and only a known one: a bot, agent, system or
- * external sender (or an unknown value) loses it. Copies, so the caller's object is never changed.
- */
-export function senderWithoutForgedMark(from: ChatSender): ChatSender {
-  if (!('mark' in from)) return from;
-  const { mark, ...rest } = from as ChatSender & { mark?: unknown };
-  if (from.kind === 'user' && (mark === 'owner_typed' || mark === 'owner_spoken')) return { ...rest, mark } as ChatSender;
-  return rest as ChatSender;
 }
 
 // ─── Persistence ─────────────────────────────────────────────────────────────

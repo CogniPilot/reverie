@@ -1,9 +1,64 @@
 //! Recent chat policies over a projection of the Office's live room window.
+use napi::bindgen_prelude::{Function, Utf16String};
 use napi_derive::napi;
+use reverie_contracts::{chat_post, js_json};
 use reverie_core::chat_window::{
     Cursor, Message, OwnerHistory, ReadPlan, RoomAccess, Sender, crossing, read_plan,
     recent_indices, room_access, unread_page,
 };
+use reverie_core::ids::NativeOperationId;
+
+#[napi(object)]
+pub struct OfficePreparedPost {
+    pub envelope: String,
+    pub text: Option<Utf16String>,
+}
+
+#[napi]
+pub fn office_chat_prepare_post(
+    request: String,
+    text: Utf16String,
+    observe: Function<'_, String, Option<String>>,
+) -> napi::Result<OfficePreparedPost> {
+    chat_post::compose(
+        &request,
+        &text,
+        |target| {
+            let mut encoded = String::new();
+            js_json::quote(&mut encoded, target);
+            observe
+                .call(encoded)?
+                .map(|raw| {
+                    chat_post::reply_evidence(&raw)
+                        .map_err(|error| napi::Error::from_reason(error.to_string()))
+                })
+                .transpose()
+        },
+        || {
+            crate::random::<16>()
+                .map(|bytes| {
+                    NativeOperationId::from_random_bytes(bytes)
+                        .as_str()
+                        .to_owned()
+                })
+                .map_err(|error| napi::Error::from_reason(error.to_string()))
+        },
+    )
+    .map(|post| match post {
+        chat_post::PreparedPost::Message { envelope, text } => OfficePreparedPost {
+            envelope,
+            text: Some(Utf16String::from(text)),
+        },
+        chat_post::PreparedPost::Refused(envelope) => OfficePreparedPost {
+            envelope,
+            text: None,
+        },
+    })
+    .map_err(|error| match error {
+        chat_post::Error::Wire(error) => napi::Error::from_reason(error.to_string()),
+        chat_post::Error::Effect(error) => error,
+    })
+}
 
 #[napi]
 pub fn office_chat_room_access(

@@ -12,7 +12,7 @@ import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
 import { registerOwnerPolicy, OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { registerAuthMiddleware } from '../src/web/middleware/auth.js';
 import { registerOfficeRoutes } from '../src/web/routes/office-routes.js';
-import { ChatroomStore, senderWithoutForgedMark, type ChatSender } from '../src/chatroom-store.js';
+import { ChatroomStore, type ChatSender } from '../src/chatroom-store.js';
 import type { ChatroomService } from '../src/chatroom-service.js';
 import type { SessionPort } from '../src/web/ports/session-port.js';
 import { senderLabel } from '../src/chatroom-delivery.js';
@@ -196,10 +196,11 @@ it('invites a channel-limited human, forces an individual password, and never ma
   expect(message.from).toEqual({ kind: 'human', name: 'River', humanId: person.person.id, access: 'limited' });
   expect(senderLabel(message.from)).toContain('not the owner');
   expect(senderLabel(message.from)).not.toMatch(/^USER/);
-  expect(senderWithoutForgedMark({ ...message.from, mark: 'owner_typed' } as ChatSender)).not.toHaveProperty('mark');
   const view = (await call('GET', '/api/office/rooms/' + open, person.token)).json().data;
   expect(view).not.toHaveProperty('userReadAt');
   expect(view.messages[0]).not.toHaveProperty('attachments');
+  const forged = rooms.post(open, { ...message.from, mark: 'owner_typed' } as ChatSender, 'fixture');
+  expect(forged.from).not.toHaveProperty('mark');
 });
 
 it('rechecks the current human role for marked coding requests without trusting an old owner label', async () => {
