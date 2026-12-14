@@ -1,10 +1,12 @@
 /** Current-schema decision fallback: inject-only routes and synthetic task-owned board files. */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
+import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BoardStore } from '../src/board-store.js';
+import { DecisionSchema } from '../src/board-types.js';
 import { registerBoardRoutes, type BoardDeps } from '../src/web/routes/board-routes.js';
 import type { ChatRoom } from '../src/chatroom-store.js';
 import type { SessionPort } from '../src/web/ports/session-port.js';
@@ -90,10 +92,12 @@ it('allows unrelated Board activity but rejects changes to the displayed decisio
     method: 'POST', url: '/api/board/decisions/pending/choose', payload: { option: 'Hold', ifDecision },
   });
   const original = await read();
-  expect(original).toMatch(/^[a-f0-9]{64}$/);
+  const previousKey = () => createHash('sha256').update(JSON.stringify(DecisionSchema.parse(store.snapshot().decisions[1]))).digest('hex');
+  expect(original).toBe(previousKey());
   await store.update({}, state => { state.decisions[1].text = 'Different question'; });
   expect((await choose(original)).statusCode).toBe(409);
   const updated = await read();
+  expect(updated).toBe(previousKey());
   await store.update({}, state => { state.decisions[0].text = 'Unrelated edit'; });
   expect((await choose(updated)).statusCode).toBe(200);
   expect((await choose(updated)).statusCode).toBe(409);

@@ -20,7 +20,6 @@ import { boardPace, importContent, importSchedule, upsertById, type ContentFile,
 import { assignmentQueue } from '../../board-assignments.js';
 import {
   BlockerSchema,
-  DecisionSchema,
   DecisionOptionsSchema,
   IssueSchema,
   LinkSchema,
@@ -34,7 +33,6 @@ import {
   type BoardState,
   type BoardView,
   type Issue,
-  type Recommendation,
   type PlanBurn,
   type RosterRow,
 } from '../../board-types.js';
@@ -45,7 +43,7 @@ import type { PlanRow } from '../../plan-accounts.js';
 import type { SessionPort } from '../ports/session-port.js';
 import type { EventPort } from '../ports/event-port.js';
 import { isAdmin, ownerFor, resolveParentSessionId } from '../route-helpers.js';
-import type { NativeBoardRead } from '../../owner-auth/native-module.js';
+import { nativeOffice, type NativeBoardDecision, type NativeBoardRead } from '../../owner-auth/native-module.js';
 
 interface Employee {
   onVacation?: boolean;
@@ -117,12 +115,6 @@ const CardNote = z.object({
   tradeoff: z.string().trim().max(300).nullable().optional(),
 });
 const CardNoteInput = CardNote.merge(IfRev).strict();
-const DecisionInput = DecisionSchema.pick({ text: true, where: true })
-  .extend({ id: z.string().regex(/^[A-Za-z0-9_.:-]{1,64}$/).optional(), options: DecisionOptionsSchema })
-  .merge(CardNote)
-  .merge(IfRev)
-  .strict();
-const DecisionNoteInput = CardNoteInput.extend({ options: DecisionOptionsSchema.optional() }).strict();
 const AgentInput = z
   .object({ focus: z.string().trim().max(500).optional(), receipts: z.array(z.string().trim().min(1).max(300)).max(20).optional() })
   .merge(IfRev)
@@ -131,8 +123,6 @@ const MarksInput = z.object({ marks: z.array(MarkSchema).max(100) }).merge(IfRev
 const ImportInput = z.object({ content: z.unknown().optional(), schedule: z.unknown().optional(), dryRun: z.boolean().optional() }).merge(IfRev).strict();
 /** GET /api/board?known=: the state key the caller already holds, or empty to ask for one. */
 const BoardKnownQuerySchema = z.object({ known: z.string().max(80).optional() });
-const decisionKey = (decision: BoardState['decisions'][number]) =>
-  createHash('sha256').update(JSON.stringify(DecisionSchema.parse(decision))).digest('hex');
 /**
  * What the stored part of a Board view depends on: the board revision, and the employee ids and names the display owners
  * (`ownerIds`) are resolved against. Equal keys mean equal cards, decisions and owners.
@@ -192,19 +182,25 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
     name: nameOf(c, company),
     ...(c.kind === 'agent' ? { sessionId: c.sessionId, employeeId: c.memberId } : {}),
   });
-  /** Apply a card note to a target: a field given as null is removed, one left out is kept. */
-  const applyNote = (c: Caller, target: { summary?: string; recommendation?: Recommendation; tradeoff?: string }, note: z.infer<typeof CardNote>) => {
-    for (const key of ['summary', 'tradeoff'] as const) {
-      const v = note[key];
-      if (v === null || v === '') delete target[key];
-      else if (v !== undefined) target[key] = v;
-    }
-    if (note.recommendation === null) delete target.recommendation;
-    // An agent is always credited as itself; only the owner may name who wrote it (e.g. loading an agent's file).
-    else if (note.recommendation) {
-      const by = c.kind === 'owner' && note.recommendation.by ? note.recommendation.by : nameOf(c);
-      target.recommendation = { option: note.recommendation.option, reason: note.recommendation.reason ?? '', by };
-    }
+  const decisionActor = (c: Caller, id: string, at = now()) => JSON.stringify({
+    id, at, by: c.by, verifiedOwner: c.kind === 'owner', name: nameOf(c),
+  });
+  const decisionData = <T>({ status, body }: NativeBoardRead): T => {
+    if (status !== 200) throw new BoardError(body, status);
+    return JSON.parse(body) as T;
+  };
+  const prepareDecision = <T>(operation: 'add' | 'note' | 'choose' | 'clear', body: unknown) => {
+    const command = nativeOffice().officeBoardDecision(operation, JSON.stringify(body ?? null));
+    const fields = decisionData<T>(command.fields());
+    return { command, fields };
+  };
+  const applyDecision = (s: BoardState, c: Caller, id: string, command: NativeBoardDecision) => {
+    const { index, item } = decisionData<{ index: number | null; item: BoardState['decisions'][number] }>(
+      command.apply(JSON.stringify(s.decisions), decisionActor(c, id))
+    );
+    if (index === null) s.decisions.push(item);
+    else s.decisions[index] = item;
+    return item;
   };
   const requireLead = (c: Caller, what: string, access = permissions(c, currentEmployee(c))) => {
     if (!access.manageBoard) throw new BoardError(`Board management permission required to ${what}`, 403);
@@ -247,12 +243,6 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
     }
     if (op === 'poll-note' && !visibleRooms(c).some(room => room.id === detail.roomId))
       throw new BoardError('Current poll room membership required', 403);
-  };
-  const normalizeDecisionRecommendation = (decision: BoardState['decisions'][number]) => {
-    if (!decision.options || !decision.recommendation) return;
-    const option = decision.options.find(o => o.toLowerCase() === decision.recommendation!.option.toLowerCase());
-    if (!option) throw new BoardError('Recommendation must name one of the decision options', 400);
-    decision.recommendation.option = option;
   };
 
   const refused = (reply: FastifyReply, error: unknown) => {
@@ -468,7 +458,7 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       const stateKey = boardStateKey(state.rev, company.employees);
       if (known === stateKey) return { rev: state.rev, ...live, stateKey, unchanged: true } satisfies BoardRefresh;
       const decisionKeys = c.kind === 'owner'
-        ? Object.fromEntries(state.decisions.filter(d => !d.clearedAt).map(d => [d.id, decisionKey(d)]))
+        ? decisionData<Record<string, string>>(nativeOffice().officeBoardDecisionKeys(JSON.stringify(state.decisions)))
         : undefined;
       return { ...state, ...live, ownerIds, stateKey, decisionKeys } satisfies BoardView & { stateKey: string };
     })
@@ -681,36 +671,21 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       requireDecisionWrites();
       if (!req.body || typeof req.body !== 'object' || !('options' in req.body))
         throw new BoardError('Decision options are required: --option "Approve" --option "Hold" (optional --recommend "Approve"). Prose does not create buttons. An older laptop CLI may lack these flags; use its existing scoped API client in /handbook/operations (Older laptop CLI), or update the CLI from the project flake.', 400);
-      const body = parse(DecisionInput, req.body);
-      const id = body.id ?? newId('d');
-      return write(c, 'decision-add', body.ifRev, { id, text: body.text }, (s) => {
-        if (s.decisions.some((d) => d.id === id)) throw new BoardError(`Decision ${id} exists`, 409);
-        const decision: BoardState['decisions'][number] = { id, text: body.text, where: body.where ?? '', options: body.options, at: now() };
-        applyNote(c, decision, body);
-        normalizeDecisionRecommendation(decision);
-        s.decisions.push(decision);
-        return decision;
-      });
+      const { command, fields } = prepareDecision<{ id?: string; ifRev?: number; text: string }>('add', req.body);
+      const id = fields.id ?? newId('d');
+      return write(c, 'decision-add', fields.ifRev, { id, text: fields.text }, (s) => applyDecision(s, c, id, command));
     })
   );
   app.patch<{ Params: { id: string } }>('/api/board/decisions/:id', async (req, reply) =>
     run(reply, async () => {
       const c = caller(req);
       requireDecisionManager(c, 'annotate a decision');
-      const { ifRev, ...note } = parse(DecisionNoteInput, req.body);
+      const { command, fields: { ifRev, ...note } } = prepareDecision<z.infer<typeof CardNote> & {
+        ifRev?: number; options?: string[];
+      }>('note', req.body);
       if (note.options !== undefined) requireDecisionWrites();
-      if (Object.keys(note).length === 0) throw new BoardError('Nothing to change', 400);
-      return write(c, 'decision-note', ifRev, { id: req.params.id, ...note }, (s) => {
-        const d = s.decisions.find((x) => x.id === req.params.id);
-        if (!d) throw new BoardError(`No decision ${req.params.id}`, 404);
-        if (note.options) {
-          if (d.clearedAt) throw new BoardError('A decided or dismissed card cannot change its options', 409);
-          d.options = note.options;
-        }
-        applyNote(c, d, note);
-        normalizeDecisionRecommendation(d);
-        return d;
-      });
+      const { id } = req.params;
+      return write(c, 'decision-note', ifRev, { id, ...note }, (s) => applyDecision(s, c, id, command));
     })
   );
   app.post<{ Params: { id: string } }>('/api/board/decisions/:id/choose', async (req, reply) =>
@@ -718,23 +693,9 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       const c = caller(req);
       if (c.kind !== 'owner') throw new BoardError('Only the verified owner may choose a decision option', 403);
       requireDecisionWrites();
-      const body = parse(z.object({
-        option: z.string().trim().min(1).max(200),
-        ifDecision: z.string().regex(/^[0-9a-f]{64}$/).optional(),
-      }).merge(IfRev).strict(), req.body);
-      return write(c, 'decision-choose', body.ifRev, { id: req.params.id, option: body.option }, s => {
-        const decision = s.decisions.find(d => d.id === req.params.id);
-        if (!decision) throw new BoardError(`No decision ${req.params.id}`, 404);
-        if (decision.clearedAt) throw new BoardError('This decision is already decided or dismissed', 409);
-        if (body.ifDecision !== undefined && body.ifDecision !== decisionKey(decision))
-          throw new BoardError('This decision changed. Review the updated card before choosing.', 409);
-        const option = decision.options?.find(o => o === body.option);
-        if (!option) throw new BoardError('Choose one of the options provided by the author', 400);
-        decision.chosen = option;
-        decision.clearedAt = now();
-        decision.clearedBy = c.by;
-        return decision;
-      });
+      const { command, fields } = prepareDecision<{ option: string; ifRev?: number }>('choose', req.body);
+      const { id } = req.params;
+      return write(c, 'decision-choose', fields.ifRev, { id, option: fields.option }, (s) => applyDecision(s, c, id, command));
     })
   );
   app.put<{ Params: { roomId: string; messageId: string } }>('/api/board/polls/:roomId/:messageId/note', async (req, reply) =>
@@ -753,8 +714,10 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       return write(c, 'poll-note', ifRev, { roomId, messageId, ...note }, (s) => {
         const key = `${roomId}:${messageId}`;
         const prev = s.pollNotes[key];
-        const next = { ...(prev ?? {}), updatedAt: now(), updatedBy: c.by };
-        applyNote(c, next, note);
+        const at = now();
+        const next = decisionData<BoardState['pollNotes'][string]>(nativeOffice().officeBoardCardNote(
+          JSON.stringify({ ...(prev ?? {}), updatedAt: at, updatedBy: c.by }), JSON.stringify(note), decisionActor(c, key, at)
+        ));
         // Store the option as its id, whatever the caller typed.
         if (next.recommendation) {
           const hit = options.find((o) => o.id === next.recommendation!.option || o.label.toLowerCase() === next.recommendation!.option.toLowerCase());
@@ -765,24 +728,31 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       });
     })
   );
-  for (const kind of ['blockers', 'decisions'] as const) {
-    app.post<{ Params: { id: string } }>(`/api/board/${kind}/:id/clear`, async (req, reply) =>
-      run(reply, async () => {
-        const c = caller(req);
-        if (kind === 'decisions') requireDecisionManager(c, 'clear decisions');
-        else requireLead(c, 'clear blockers');
-        const { ifRev } = parse(IfRev.strict(), req.body);
-        return write(c, `${kind.slice(0, -1)}-clear`, ifRev, { id: req.params.id }, (s) => {
-          const item = s[kind].find((x) => x.id === req.params.id);
-          if (!item) throw new BoardError(`No ${kind.slice(0, -1)} ${req.params.id}`, 404);
-          if (item.clearedAt) throw new BoardError(`${req.params.id} is already cleared`, 409);
-          item.clearedAt = now();
-          item.clearedBy = c.by;
-          return item;
-        });
-      })
-    );
-  }
+  app.post<{ Params: { id: string } }>('/api/board/decisions/:id/clear', async (req, reply) =>
+    run(reply, async () => {
+      const c = caller(req);
+      requireDecisionManager(c, 'clear decisions');
+      const { command, fields } = prepareDecision<{ ifRev?: number }>('clear', req.body);
+      const { id } = req.params;
+      return write(c, 'decision-clear', fields.ifRev, { id }, (s) => applyDecision(s, c, id, command));
+    })
+  );
+  app.post<{ Params: { id: string } }>('/api/board/blockers/:id/clear', async (req, reply) =>
+    run(reply, async () => {
+      const c = caller(req);
+      requireLead(c, 'clear blockers');
+      const { ifRev } = parse(IfRev.strict(), req.body);
+      const { id } = req.params;
+      return write(c, 'blocker-clear', ifRev, { id }, (s) => {
+        const item = s.blockers.find((x) => x.id === id);
+        if (!item) throw new BoardError(`No blocker ${id}`, 404);
+        if (item.clearedAt) throw new BoardError(`${id} is already cleared`, 409);
+        item.clearedAt = now();
+        item.clearedBy = c.by;
+        return item;
+      });
+    })
+  );
 
   // ---- focus / receipts, marks ----
   app.put<{ Params: { memberId: string } }>('/api/board/agents/:memberId', async (req, reply) =>
