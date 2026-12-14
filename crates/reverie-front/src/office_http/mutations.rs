@@ -6,12 +6,13 @@ use super::{
         login::{Login, Password, SecondFactor},
         roster::{EditCommand, InviteCommand, Invited, Reset},
     },
+    people::{self, Rooms, Roster},
     run_account,
     setup::Gate,
     valid_device_id,
 };
 use crate::{
-    owner_identity::{self, Reader, browser_token, now_ms},
+    owner_identity::{self, CurrentStatus, Reader, browser_token, now_ms},
     owner_sessions::SessionRegistry,
     owner_streams::OwnerStreams,
 };
@@ -34,6 +35,7 @@ use tokio::{
 
 const MAX_REQUEST: usize = 24 * 1024;
 const MAX_REPLY: usize = 64 * 1024;
+const MAX_CATALOG_REPLY: usize = 2 * 1024 * 1024;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct MutationLane(JoinHandle<()>);
@@ -55,6 +57,8 @@ enum Operation {
     LogoutEverywhere,
     ChangeAuthenticator,
     RevokeDevice,
+    ListOfficeRoster,
+    ListOfficeRooms,
     InvitePerson,
     EditPerson,
     ResetPerson,
@@ -65,7 +69,13 @@ enum Command {
     Setup(setup::Input),
     SignIn(Password, Option<String>),
     CompleteSignIn(SecondFactor),
+    Observe(Observation),
     Browser(BrowserCommand),
+}
+
+enum Observation {
+    Roster,
+    Rooms,
 }
 
 enum BrowserCommand {
@@ -112,6 +122,8 @@ enum Receipt {
         session: String,
     },
     Login(Login),
+    Roster(Roster),
+    Rooms(Rooms),
     Invited(Invited),
     Reset(Reset),
     RosterSaved {
@@ -142,7 +154,14 @@ impl Operation {
             return Err(Problem::ORIGIN);
         }
         match (self, same_origin) {
-            (_, true) | (Self::SignIn | Self::CompleteSignIn, false) => Ok(()),
+            (_, true)
+            | (
+                Self::SignIn
+                | Self::CompleteSignIn
+                | Self::ListOfficeRoster
+                | Self::ListOfficeRooms,
+                false,
+            ) => Ok(()),
             (Self::FirstSetup, false) => Err(Problem::new(
                 403,
                 "Setup must come from this console in your browser",
@@ -160,6 +179,8 @@ impl Operation {
             (Self::FirstSetup, Some(input), None) => decode(input).map(Command::Setup),
             (Self::SignIn, Some(input), cookie) => Ok(Command::SignIn(decode(input)?, cookie)),
             (Self::CompleteSignIn, Some(input), None) => decode(input).map(Command::CompleteSignIn),
+            (Self::ListOfficeRoster, None, None) => Ok(Command::Observe(Observation::Roster)),
+            (Self::ListOfficeRooms, None, None) => Ok(Command::Observe(Observation::Rooms)),
             (Self::InvitePerson, Some(input), None) => Ok(Command::Browser(
                 BrowserCommand::InvitePerson(decode(input)?),
             )),
@@ -245,33 +266,60 @@ impl Service {
             })
             .await
             .map(Receipt::Login),
+            Command::Observe(observation) => {
+                let browser = self
+                    .browser(request.token.as_deref(), &request.blocked_scopes)
+                    .await?;
+                self.observe(browser, observation).await
+            }
             Command::Browser(command) => {
-                self.dispatch_browser(
-                    request.token.as_deref(),
-                    &request.blocked_scopes,
-                    command,
-                    source,
-                )
-                .await
+                let browser = self
+                    .browser(request.token.as_deref(), &request.blocked_scopes)
+                    .await?;
+                self.dispatch_browser(browser, command, source).await
             }
         }
     }
 
-    async fn dispatch_browser(
+    async fn browser(
         &self,
         token: Option<&RawValue>,
         blocked_scopes: &[String],
-        command: BrowserCommand,
-        source: Option<IpAddr>,
-    ) -> Result<Receipt, Problem> {
+    ) -> Result<CurrentStatus, Problem> {
         let token = token.and_then(browser_token);
-        let browser = owner_identity::mutation_status(
+        Ok(owner_identity::mutation_status(
             &self.reader,
             &self.sessions,
             token.as_deref(),
             blocked_scopes,
         )
-        .await?;
+        .await?)
+    }
+
+    async fn observe(
+        &self,
+        browser: CurrentStatus,
+        observation: Observation,
+    ) -> Result<Receipt, Problem> {
+        if browser.restricted {
+            return Err(owner_identity::ReadRefusal::Restricted.into());
+        }
+        match observation {
+            Observation::Roster => people::roster_view(&self.reader, &self.sessions, browser)
+                .await
+                .map(Receipt::Roster),
+            Observation::Rooms => people::room_view(&self.reader, &self.sessions, browser)
+                .await
+                .map(Receipt::Rooms),
+        }
+    }
+
+    async fn dispatch_browser(
+        &self,
+        browser: CurrentStatus,
+        command: BrowserCommand,
+        source: Option<IpAddr>,
+    ) -> Result<Receipt, Problem> {
         if browser.restricted && !matches!(&command, BrowserCommand::Password { .. }) {
             return Err(owner_identity::ReadRefusal::Restricted.into());
         }
@@ -387,7 +435,11 @@ async fn serve(socket: &mut UnixStream, service: &Service) -> io::Result<()> {
 
 fn serialize_reply(receipt: &Receipt) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
     let encoded = zeroize::Zeroizing::new(serde_json::to_vec(receipt).map_err(io::Error::other)?);
-    if encoded.len() <= MAX_REPLY {
+    let limit = match receipt {
+        Receipt::Roster(_) | Receipt::Rooms(_) => MAX_CATALOG_REPLY,
+        _ => MAX_REPLY,
+    };
+    if encoded.len() <= limit {
         return Ok(encoded);
     }
     serde_json::to_vec(&Receipt::from(Problem::UNAVAILABLE))

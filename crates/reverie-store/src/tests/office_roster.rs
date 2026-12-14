@@ -81,6 +81,7 @@ fn office_roster_invitation_and_reset_share_installed_password_records() {
         id,
         username,
         one_time_password,
+        ..
     } = administration::invite(&tree.root, WAIT, request(), 100, || true).unwrap()
     else {
         panic!("invitation was not published");

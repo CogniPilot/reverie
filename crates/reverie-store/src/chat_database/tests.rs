@@ -23,6 +23,40 @@ impl Drop for Fixture {
     }
 }
 
+#[test]
+fn office_catalog_refuses_unimported_future_and_linked_room_stores() {
+    let fixture = Fixture::new();
+    let root = &fixture.0;
+    let file = root.join("chat.db");
+    assert!(super::office_rooms::list(root).unwrap().is_empty());
+    fs::write(root.join("chatrooms.json"), "{}").unwrap();
+    assert!(super::office_rooms::list(root).is_err());
+
+    let store = Store::open(&file).unwrap();
+    assert!(super::office_rooms::list(root).unwrap().is_empty());
+    store
+        .db
+        .execute(
+            "UPDATE meta SET value = '99' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    assert!(super::office_rooms::list(root).is_err());
+    store
+        .db
+        .execute(
+            "UPDATE meta SET value = '1' WHERE key = 'schema_version'",
+            [],
+        )
+        .unwrap();
+    drop(store);
+
+    let target = root.join("moved.db");
+    fs::rename(&file, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &file).unwrap();
+    assert!(super::office_rooms::list(root).is_err());
+}
+
 fn change(text: &str, txn: &str) -> Batch {
     let data = format!(
         r#"{{"id":"post","roomId":"room","at":1.5,"text":"{text}","from":{{"name":"Owner"}}}}"#

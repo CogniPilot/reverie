@@ -5,7 +5,7 @@ import { z } from 'zod';
 import type { ChatroomService } from '../../chatroom-service.js';
 import type { ChatRoom } from '../../chatroom-store.js';
 import { OfficeAuthService } from '../../owner-auth/office.js';
-import { ownerMutationProof } from '../../owner-auth/native-account.js';
+import { ownerMutationProof, sendRosterCommand } from '../../owner-auth/native-account.js';
 import { OwnerAuthError } from '../../owner-auth/service.js';
 import { OWNER_COOKIE, SERVICE_HEADER, sameOrigin } from '../../owner-auth/policy.js';
 import { dispatchOfficeIdentity, ownerIdentityInFront } from '../../rust-front/owner-sessions.js';
@@ -29,6 +29,19 @@ const Update = z
   })
   .strict();
 const Profile = z.object({ name: z.string().trim().min(1).max(80), avatar: Avatar.nullable() }).strict();
+const RoomName = z.strictObject({ id: z.string(), name: z.string() });
+const RoomList = z.strictObject({ rooms: z.array(RoomName.extend({ topic: z.string() })) });
+const RosterList = z.strictObject({
+  self: z.strictObject({
+    id: z.string(), name: z.string(), username: z.string(), role: z.literal('owner'), primary: z.boolean(),
+    avatar: z.string().optional(),
+  }),
+  people: z.array(z.strictObject({
+    id: z.string(), name: z.string(), username: z.string(), role: z.enum(['owner', 'limited']),
+    rooms: z.array(z.string()), disabled: z.boolean(), avatar: z.string().optional(),
+  })),
+  rooms: z.array(RoomName),
+});
 
 export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthService, chat: ChatroomService): void {
   const token = (req: FastifyRequest) => req.cookies?.[OWNER_COOKIE];
@@ -125,6 +138,8 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
   app.get(
     '/api/office/accounts',
     handle((req) => {
+      const native = auth.nativeAccountCommands();
+      if (native) return sendRosterCommand(native, ownerMutationProof(req, auth), 'listOfficeRoster', undefined, RosterList);
       const self = person(req, true);
       return {
         self,
@@ -141,7 +156,7 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
     handle(async (req) => {
       const self = person(req, true),
         input = Create.parse(req.body);
-      validateRooms(input.rooms);
+      if (!auth.nativeAccountCommands()) validateRooms(input.rooms);
       const result = await auth.create(input, self.id, ownerMutationProof(req, auth));
       if (!auth.nativeAccountCommands()) await auth.audit('office_account_created', {
         actor: self.id,
@@ -158,7 +173,7 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
         patch = Update.parse(req.body),
         id = (req.params as { id: string }).id;
       if (!Object.keys(patch).length) throw new OwnerAuthError('Choose a change', 400);
-      if (patch.rooms) validateRooms(patch.rooms);
+      if (patch.rooms && !auth.nativeAccountCommands()) validateRooms(patch.rooms);
       const changed = await auth.update(id, patch, ownerMutationProof(req, auth));
       if (!auth.nativeAccountCommands()) await auth.audit('office_account_updated', { actor: self.id, person: id, fields: Object.keys(patch) });
       return { person: changed };
@@ -177,6 +192,8 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
   app.get(
     '/api/office/rooms',
     handle((req) => {
+      const native = auth.nativeAccountCommands();
+      if (native) return sendRosterCommand(native, ownerMutationProof(req, auth), 'listOfficeRooms', undefined, RoomList);
       const self = person(req);
       return {
         rooms: chat

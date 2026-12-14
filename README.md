@@ -72,6 +72,7 @@ reverie chat read "Office" --limit 10
 reverie employees list
 reverie employees show "Casey Lee"
 reverie office plans show "Codex Gmail"
+reverie office people list --session-stdin --json
 ```
 
 Use `REVERIE_API_URL` with HTTPS or loopback HTTP. The native commands can use
@@ -84,6 +85,8 @@ The terminal may still be starting or waiting for recovery.
 Plans reads use the same visibility checks as the Plans page. With `--json`,
 `plans` returns the array of visible accounts and `plans show` returns one
 account by exact label or ID. Quote labels with spaces.
+The People command uses an owner session and lists invited human accounts
+and the channels eligible for grants.
 On a boxed employee laptop, use `reverie plans` or
 `reverie plans show "Codex Gmail"`. The installed HTTP Office connection uses
 the native command and the laptop's bound identity.

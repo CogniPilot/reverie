@@ -1,13 +1,14 @@
 //! Transactional updates of the installed invited-human roster.
 use super::{
-    PEOPLE_LIMIT, Person, RawPeople, Role, parse_people, parse_person, present, roster_file,
+    PEOPLE_LIMIT, Person, RawPeople, Role, account_path, parse_people, parse_person, present,
+    read_people, read_person, roster_file,
 };
 use crate::error::{Result, StoreFault, need};
-use crate::owner_account::{fields, invalid};
+use crate::owner_account::{fields, invalid, read_account};
 use crate::private_fs::Directory;
 use reverie_contracts::js_json::{self, Object, Value};
 use reverie_core::chat_message::trim;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::{RawValue, to_raw_value};
 use std::{collections::HashSet, path::Path, time::Duration};
 use uuid::Uuid;
@@ -42,12 +43,139 @@ pub struct Cursor {
 }
 
 impl Invitation {
+    pub fn new(name: Box<RawValue>, role: Role, rooms: Vec<Box<RawValue>>) -> Self {
+        Self { name, role, rooms }
+    }
+
     pub fn room_grants(&self) -> &[Box<RawValue>] {
         &self.rooms
+    }
+
+    pub(super) fn public(&self, id: &str, username: &str) -> Option<PublicPerson> {
+        Some(PublicPerson {
+            id: id.to_owned(),
+            username: username.to_owned(),
+            name: normalized_name(&self.name)?,
+            role: self.role,
+            rooms: self.rooms.clone(),
+            disabled: false,
+            avatar: None,
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub struct PublicPerson {
+    pub id: String,
+    username: String,
+    name: Box<RawValue>,
+    role: Role,
+    rooms: Vec<Box<RawValue>>,
+    disabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avatar: Option<String>,
+}
+
+pub fn list_for_owner(root: &Path, scope: &str) -> Result<Option<Vec<PublicPerson>>> {
+    let people = read_people(root)?;
+    if scope != "owner"
+        && find(&people, scope)?
+            .is_none_or(|index| people[index].disabled || people[index].role != Role::Owner)
+    {
+        return Ok(None);
+    }
+    people
+        .into_iter()
+        .map(|person| public(root, person))
+        .collect::<Result<_>>()
+        .map(Some)
+}
+
+pub fn person(root: &Path, scope: &str) -> Result<Option<PublicPerson>> {
+    let people = read_people(root)?;
+    find(&people, scope)?
+        .and_then(|index| people.into_iter().nth(index))
+        .map(|person| public(root, person))
+        .transpose()
+}
+
+fn public(root: &Path, person: Person) -> Result<PublicPerson> {
+    #[derive(Deserialize)]
+    struct Login {
+        username: String,
+    }
+    let account = read_account(&account_path(root, &person.id))?;
+    let username = account
+        .existing()
+        .map(serde_json::from_slice::<Login>)
+        .transpose()
+        .map_err(|_| invalid())?
+        .map_or_else(String::new, |login| login.username);
+    let mut name = String::new();
+    js_json::quote(&mut name, &person.name);
+    Ok(PublicPerson {
+        id: person.id,
+        username,
+        name: RawValue::from_string(name).map_err(|_| invalid())?,
+        role: person.role,
+        rooms: person.rooms,
+        disabled: person.disabled,
+        avatar: person.avatar,
+    })
+}
+
+pub enum RoomAccess {
+    All,
+    Granted(HashSet<Vec<u16>>),
+}
+
+impl RoomAccess {
+    pub fn allows(&self, room: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Granted(rooms) => rooms.contains(&room.encode_utf16().collect::<Vec<_>>()),
+        }
+    }
+}
+
+pub fn room_access(root: &Path, scope: &str) -> Result<Option<RoomAccess>> {
+    if scope == "owner" {
+        return Ok(Some(RoomAccess::All));
+    }
+    Ok(read_person(root, scope)?.map(|person| match person.role {
+        Role::Owner => RoomAccess::All,
+        Role::Limited => RoomAccess::Granted(
+            person
+                .rooms
+                .iter()
+                .filter_map(|raw| string_units(raw))
+                .collect(),
+        ),
+    }))
+}
+
+fn string_units(raw: &RawValue) -> Option<Vec<u16>> {
+    match js_json::parse(raw.get(), 1).ok()? {
+        Value::String(units) => Some(units),
+        _ => None,
     }
 }
 
 impl Patch {
+    pub fn profile(name: Box<RawValue>, avatar: Box<RawValue>) -> Self {
+        Self {
+            name: Some(name),
+            avatar: Some(avatar),
+            role: None,
+            rooms: None,
+            disabled: None,
+        }
+    }
+
+    pub fn has_avatar(&self) -> bool {
+        self.avatar.is_some()
+    }
+
     pub fn changes_access(&self) -> bool {
         self.role.is_some() || self.rooms.is_some() || self.disabled.is_some()
     }

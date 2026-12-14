@@ -2,6 +2,7 @@
 mod account;
 mod headers;
 pub(crate) mod mutations;
+mod people;
 mod setup;
 
 use self::{
@@ -122,6 +123,9 @@ impl Office {
     async fn route(&self, request: Request<Incoming>) -> Result<Reply, Problem> {
         if request.uri().scheme().is_some() || request.uri().authority().is_some() {
             return Err(Problem::new(400, "Use an Office request path"));
+        }
+        if let Some(route) = people::Route::at(request.method(), request.uri().path()) {
+            return self.people(route, request).await;
         }
         let proof = self.site.admit(request.headers())?;
         if let (&Method::POST, Some(change)) =

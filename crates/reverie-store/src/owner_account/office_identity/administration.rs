@@ -21,10 +21,17 @@ pub struct Invite {
     pub profile: roster::Invitation,
 }
 
+impl Invite {
+    pub fn new(username: Box<RawValue>, profile: roster::Invitation) -> Self {
+        Self { username, profile }
+    }
+}
+
 pub enum Invitation {
     Created {
         id: String,
         username: String,
+        person: roster::PublicPerson,
         one_time_password: String,
     },
     UsernameTaken,
@@ -44,6 +51,9 @@ pub fn invite(
         return Ok(Invitation::InvalidUsername);
     };
     let id = random_uuid()?;
+    let Some(person) = input.profile.public(&id, &username) else {
+        return Ok(Invitation::Roster(roster::Receipt::Invalid));
+    };
     let secret = OneTime::new(now)?;
     let prepared = secret.account_bytes(&username)?;
     let mut refusal = None;
@@ -74,6 +84,7 @@ pub fn invite(
         roster::Receipt::Saved => Ok(Invitation::Created {
             id,
             username,
+            person,
             one_time_password: secret.token.to_string(),
         }),
         receipt => Ok(refusal.unwrap_or(Invitation::Roster(receipt))),

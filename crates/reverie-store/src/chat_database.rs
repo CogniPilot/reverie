@@ -1,6 +1,7 @@
 //! The installed chat database, shared by Office transport and maintenance.
 mod backup;
 mod journaled;
+pub mod office_rooms;
 mod read;
 mod recovery;
 #[cfg(test)]

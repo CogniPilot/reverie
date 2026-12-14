@@ -39,10 +39,10 @@ export function mutationResult<T extends z.ZodType>(codec: T, reply: unknown): z
   return receipt.data;
 }
 
-export async function sendRosterChange<T extends z.ZodType>(
+export async function sendRosterCommand<T extends z.ZodType>(
   channel: OwnerMutationChannel,
   proof: OwnerMutationProof | undefined,
-  operation: 'invitePerson' | 'editPerson' | 'resetPerson' | 'advanceRosterCursor',
+  operation: 'listOfficeRoster' | 'listOfficeRooms' | 'invitePerson' | 'editPerson' | 'resetPerson' | 'advanceRosterCursor',
   input: unknown,
   codec: T,
 ): Promise<z.infer<T>> {

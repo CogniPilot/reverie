@@ -2,6 +2,7 @@
 pub mod chat;
 mod employee;
 mod identity;
+mod people;
 use clap::{Parser, Subcommand};
 use http::Uri;
 pub use identity::selected_worker_identity;
@@ -44,6 +45,12 @@ enum Action {
         after_help = "Use an exact name or full employee ID. Quote names with spaces.\nExample  reverie employees show 'Casey Lee' --json\nA directory entry does not establish terminal readiness."
     )]
     Employees(employee::Action),
+    /// Inspect the human roster and its eligible channels using an owner session.
+    #[command(
+        subcommand,
+        after_help = "Example  reverie office people list --session-stdin --json\nPipe your owner session to stdin. An employee token cannot list human accounts."
+    )]
+    People(people::Action),
     /// Discover channels visible to this identity.
     Channels {
         #[command(subcommand)]
@@ -402,6 +409,12 @@ fn run(
     origin: Origin<'_>,
     request: impl FnOnce(OfficeRequest<'_>) -> std::result::Result<String, ReadError>,
 ) -> Result<(String, String)> {
+    if matches!(args.command, Action::People(_)) && !args.session_stdin {
+        return Err((
+            "human_required",
+            "Pipe an owner session with --session-stdin",
+        ));
+    }
     let (base, Credentials { session, headers }) = connection(args.session_stdin, origin)?;
     let plans_path;
     let path: &str = match (&args.command, &session) {
@@ -410,6 +423,7 @@ fn run(
             &plans_path
         }
         (Action::Employees(_), _) => "/api/company",
+        (Action::People(people::Action::List), _) => "/api/office/accounts",
         (Action::Whoami, None) => "/api/office/me",
         (Action::Inbox, Some(_)) => {
             return Err((
@@ -430,6 +444,7 @@ fn run(
         Ok(text) if matches!(args.command, Action::Whoami) && session.is_none() => {
             return human_profile(&text);
         }
+        Ok(text) if matches!(args.command, Action::People(_)) => return people::report(&text),
         Ok(text) => {
             let value: Value = serde_json::from_str(&text).map_err(|_| INVALID)?;
             if value["success"] != true {

@@ -27,7 +27,7 @@ pub(super) mod login;
 pub(super) mod roster;
 
 pub(super) struct Accounts {
-    root: PathBuf,
+    pub(super) root: PathBuf,
     sessions: Arc<Mutex<OfficeSessions>>,
     challenges: Challenges,
     setup: Gate,

@@ -3,6 +3,8 @@
 
 #[path = "office_http/factors.rs"]
 mod factors;
+#[path = "office_http/people.rs"]
+mod people;
 
 use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Request, body::Bytes, client::conn::http1};

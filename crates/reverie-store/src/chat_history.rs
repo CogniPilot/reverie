@@ -82,21 +82,33 @@ impl Source {
     }
 
     pub fn read<T>(&self, run: impl FnOnce(&Snapshot<'_>) -> Result<T, Error>) -> Result<T, Error> {
+        self.read_snapshot(run)
+    }
+
+    pub(crate) fn read_snapshot<T, E: From<Error>>(
+        &self,
+        run: impl FnOnce(&Snapshot<'_>) -> Result<T, E>,
+    ) -> Result<T, E> {
         self.check_path()?;
         let mut connection = Connection::open_with_flags(
             &self.path,
             OpenFlags::SQLITE_OPEN_READ_ONLY
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        connection.busy_timeout(Duration::from_secs(2))?;
-        connection.pragma_update(None, "trusted_schema", "OFF")?;
+        )
+        .map_err(Error::from)?;
+        connection
+            .busy_timeout(Duration::from_secs(2))
+            .map_err(Error::from)?;
+        connection
+            .pragma_update(None, "trusted_schema", "OFF")
+            .map_err(Error::from)?;
         self.check_connection(&connection)?;
         let result = {
-            let snapshot = Snapshot(connection.transaction()?);
+            let snapshot = Snapshot(connection.transaction().map_err(Error::from)?);
             let result = run(&snapshot)?;
             self.check_connection(&snapshot.0)?;
-            snapshot.0.rollback()?;
+            snapshot.0.rollback().map_err(Error::from)?;
             result
         };
         self.check_connection(&connection)?;
@@ -107,6 +119,10 @@ impl Source {
 pub struct Snapshot<'connection>(Transaction<'connection>);
 
 impl Snapshot<'_> {
+    pub(crate) fn connection(&self) -> &Connection {
+        &self.0
+    }
+
     /// Visit one authorized room in index order. The first omitted row marks a capped scan.
     pub fn room(
         &self,

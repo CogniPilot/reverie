@@ -1,5 +1,6 @@
 //! Admit roster writes through the current native browser authority.
 use super::{ACCESS_CHANGING, Accounts, CHANGED, LOCK_WAIT, Problem, now_ms, signin};
+use crate::office_http::people::validate_grants;
 use crate::owner_identity::CurrentStatus;
 use reverie_owner_sessions::OfficeSessions;
 use reverie_store::{
@@ -16,23 +17,24 @@ use tokio::sync::{Mutex, MutexGuard};
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(in crate::office_http) struct InviteCommand {
-    input: administration::Invite,
-    shared_office: bool,
+    pub(in crate::office_http) input: administration::Invite,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub(in crate::office_http) struct EditCommand {
-    scope: String,
-    patch: roster::Patch,
-    own_profile: bool,
+    pub(in crate::office_http) scope: String,
+    pub(in crate::office_http) patch: roster::Patch,
+    pub(in crate::office_http) own_profile: bool,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(in crate::office_http) struct Invited {
     id: String,
-    one_time_password: String,
+    pub(in crate::office_http) one_time_password: String,
+    #[serde(skip)]
+    pub(in crate::office_http) person: roster::PublicPerson,
 }
 
 #[derive(Serialize)]
@@ -48,12 +50,16 @@ impl Accounts {
         command: InviteCommand,
     ) -> Result<Invited, Problem> {
         require_owner(&browser)?;
-        if !command.shared_office {
+        if matches!(
+            std::env::var("REVERIE_MULTIUSER").as_deref(),
+            Ok("1" | "true")
+        ) {
             return Err(Problem::new(
                 409,
                 "Shared-office accounts are unavailable in separate-workspace mode",
             ));
         }
+        validate_grants(&self.root, command.input.profile.room_grants())?;
         let actor = self.roster_actor(&browser)?;
         let role = command.input.profile.role.name();
         let mut fence = None;
@@ -67,6 +73,7 @@ impl Accounts {
         let administration::Invitation::Created {
             id,
             username,
+            person,
             one_time_password,
         } = receipt
         else {
@@ -91,6 +98,7 @@ impl Accounts {
         );
         Ok(Invited {
             id,
+            person,
             one_time_password,
         })
     }
@@ -112,6 +120,9 @@ impl Accounts {
             }
         } else {
             require_owner(&browser)?;
+            if let Some(rooms) = command.patch.room_grants() {
+                validate_grants(&self.root, rooms)?;
+            }
         }
         let fields = command.patch.fields();
         let changes_access = command.patch.changes_access();
@@ -272,7 +283,7 @@ impl Drop for AccessPause<'_> {
     }
 }
 
-fn require_owner(browser: &CurrentStatus) -> Result<(), Problem> {
+pub(in crate::office_http) fn require_owner(browser: &CurrentStatus) -> Result<(), Problem> {
     if browser.account.identity.role == Role::Owner {
         Ok(())
     } else {

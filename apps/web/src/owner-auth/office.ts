@@ -15,7 +15,7 @@ import { OwnerAuthStore } from './store.js';
 import { sha256 } from './crypto.js';
 import { changeOfficeBrowserAccess, dispatchAccountDevices, dispatchAccountStatus, dispatchOfficeBrowser, ownerIdentityInFront, releaseOfficeBrowserResponse, revokeOfficeBrowser, trackOfficeBrowserStream, type AccountReadProof, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
 import { ChannelSocket } from '../rust-front/channel-socket.js';
-import { sendRosterChange, type OwnerMutationProof } from './native-account.js';
+import { sendRosterCommand, type OwnerMutationProof } from './native-account.js';
 import type { BrowserRouteObservation } from './route-policy.js';
 import {
   OwnerAuthService,
@@ -456,8 +456,8 @@ export class OfficeAuthService extends OwnerAuthService {
     const native = this.nativeAccountCommands();
     if (native) {
       const { username, ...profile } = input;
-      const result = await sendRosterChange(native, proof, 'invitePerson', {
-        input: { username, profile }, sharedOffice: !isMultiUserMode(),
+      const result = await sendRosterCommand(native, proof, 'invitePerson', {
+        input: { username, profile },
       }, invitedReceipt);
       return { person: await this.acceptNativePerson(result.id), oneTimePassword: result.oneTimePassword };
     }
@@ -502,7 +502,7 @@ export class OfficeAuthService extends OwnerAuthService {
   ) {
     const native = this.nativeAccountCommands();
     if (native) {
-      await sendRosterChange(native, proof, 'editPerson', { scope: id, patch, ownProfile }, rosterSaved);
+      await sendRosterCommand(native, proof, 'editPerson', { scope: id, patch, ownProfile }, rosterSaved);
       if (patch.role !== undefined || patch.rooms !== undefined || patch.disabled !== undefined) this.clearPresence(id);
       return this.acceptNativePerson(id);
     }
@@ -541,7 +541,7 @@ export class OfficeAuthService extends OwnerAuthService {
   async reset(id: string, actor = 'office-owner', proof?: OwnerMutationProof) {
     const native = this.nativeAccountCommands();
     if (native) {
-      const result = await sendRosterChange(native, proof, 'resetPerson', id, resetReceipt);
+      const result = await sendRosterCommand(native, proof, 'resetPerson', id, resetReceipt);
       this.clearPresence(id);
       return result;
     }
@@ -574,7 +574,7 @@ export class OfficeAuthService extends OwnerAuthService {
   async markRead(id: string, roomId: string, at?: number, proof?: OwnerMutationProof): Promise<number> {
     const native = this.nativeAccountCommands();
     if (native) {
-      const result = await sendRosterChange(native, proof, 'advanceRosterCursor', { roomId, at }, cursorReceipt);
+      const result = await sendRosterCommand(native, proof, 'advanceRosterCursor', { roomId, at }, cursorReceipt);
       await this.refreshNativePeople();
       return result.at;
     }

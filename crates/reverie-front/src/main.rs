@@ -17,7 +17,7 @@ struct Arguments {
     /// Installed JavaScript entrypoint for the TypeScript service
     #[arg(long, value_name = "PATH", required_unless_present = "office_listen")]
     entrypoint: Option<PathBuf>,
-    /// Serve the native Office sign-in and identity API on this loopback address
+    /// Serve native Office sign-in, identity, roster and channel listing on loopback
     #[arg(long, value_name = "ADDRESS:PORT", requires = "data_dir", conflicts_with_all = ["node", "entrypoint", "arguments"])]
     office_listen: Option<SocketAddr>,
     /// Absolute Office data directory selected by the installing service

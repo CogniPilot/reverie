@@ -348,7 +348,7 @@ impl LiveBrowser {
 }
 
 #[derive(Serialize)]
-struct Person {
+pub(super) struct Person {
     id: String,
     username: String,
     #[serde(serialize_with = "write_name")]
@@ -360,7 +360,7 @@ struct Person {
 }
 
 impl Person {
-    fn project(
+    pub(super) fn project(
         scope: &str,
         identity: office_identity::OfficeIdentity,
         profile: PrimaryProfile,
