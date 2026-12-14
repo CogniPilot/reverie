@@ -145,6 +145,23 @@ interface NativeChatReads {
   clear(): void;
 }
 
+interface NativeJournalSource {
+  quote?: string;
+  message?: string;
+  at?: number;
+}
+
+interface NativeJournalReview {
+  sources: {
+    status: 'checked' | 'unverified';
+    detail: string;
+    quote?: string;
+    quoteWithheld?: true;
+  }[];
+  windowFailure?: number;
+  quoteFailure?: number;
+}
+
 interface OfficeModule {
   OwnerSessions: new () => { dispatch(request: string): string };
   OfficeChatRegistry: new () => NativeChatRegistry;
@@ -155,6 +172,8 @@ interface OfficeModule {
   officeChatDatabaseImport(json: string, archive: string, destination: string): string;
   officeChatDatabaseRebuild(archive: string, destination: string): string;
   officeChatJournalAudit(directory: string, plainOnly: boolean, standingOnly: boolean): string;
+  officeJournalSources(sources: NativeJournalSource[], read: boolean, turnAt: number | undefined,
+    sharedWithAnother: boolean): NativeJournalReview;
   officeChatDatabaseCheck(file: string): Promise<string>;
   officeChatDatabaseBackup(source: string, destination: string): Promise<string>;
   OfficePendingDeliveries: { open(file: string, recover: boolean): NativePendingDeliveries };
@@ -226,7 +245,7 @@ export function nativeOffice(): OfficeModule {
     'officeChatRecent', 'officeChatUnread', 'officeChatCrossing',
     'OfficePendingDeliveries',
     'OfficeChatDatabase', 'officeChatDatabaseCheck', 'officeChatDatabaseBackup',
-    'officeChatDatabaseImport', 'officeChatDatabaseRebuild', 'officeChatJournalAudit',
+    'officeChatDatabaseImport', 'officeChatDatabaseRebuild', 'officeChatJournalAudit', 'officeJournalSources',
     'OfficeChatArchive', 'OfficeChatRegistry', 'OfficeChatReads', 'OfficeChatCursors',
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');

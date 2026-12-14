@@ -13,6 +13,7 @@ pub mod device_policy;
 pub mod gpu_access;
 pub mod host_scope;
 pub mod ids;
+pub mod journal_source;
 pub mod lease_policy;
 pub mod memory;
 pub mod memory_configuration;

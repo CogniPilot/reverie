@@ -28,6 +28,15 @@ describe('employee journal store', () => {
   });
   afterEach(() => store.close());
 
+  it('compares source quotes as JavaScript code units across the Rust boundary', () => {
+    message('m-source', 'The release marker is 😀.', 100);
+    const quote = '\ud83d';
+    const saved = store.save(OWNER, SELF, {
+      roomId: ROOM, turnId: 'm-turn', draft: draft({ sources: [{ roomId: ROOM, id: 'm-source', quote }] }),
+    }, read);
+    expect(saved.sources).toEqual([{ roomId: ROOM, id: 'm-source', quote, status: 'checked', detail: 'quote matches' }]);
+  });
+
   it('saves non-chat references as unverified, never as checked quotes, while chat quotes are still checked', () => {
     message('m-t2', 'Remember this: the compiler baseline is green.', 300);
     // A reference written to look like a checked chat quote stays an unverified reference.

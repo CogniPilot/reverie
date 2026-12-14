@@ -8,6 +8,7 @@
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { sqlite, type SqlDatabase } from './node-sqlite.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 export const JOURNAL_TEXT_BYTES = 1024;
 export const JOURNAL_QUOTE_BYTES = 256;
@@ -227,25 +228,18 @@ function canonical(value: unknown): string {
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const iso = (ms: number) => new Date(ms).toISOString();
 
-/** Check each cited quote against the message as the employee can read it now. */
-export function checkSources(sources: readonly JournalSource[], read: ReadVisibleMessage, notAfter?: number): JournalSourceCheck[] {
-  return sources.map(source => {
-    if (isRefSource(source)) return { ...source, status: 'unverified', detail: 'a reference, not a chat message; not checked' };
-    const message = read(source.roomId, source.id);
-    if (!message) return { ...source, status: 'unverified', detail: 'message unavailable' };
-    if (notAfter !== undefined && message.at > notAfter) return { ...source, status: 'unverified', detail: 'message is later than the turn' };
-    if (!message.text.includes(source.quote)) return { ...source, status: 'unverified', detail: 'quote no longer matches' };
-    return { ...source, status: 'checked', detail: 'quote matches' };
+/** Send only current, visible message observations to the citation service. */
+function reviewSources(sources: readonly JournalSource[], read?: ReadVisibleMessage, notAfter?: number, shared = false) {
+  const observations = sources.map(source => {
+    if (isRefSource(source)) return {};
+    const message = read?.(source.roomId, source.id);
+    return { quote: source.quote, message: message?.text, at: message?.at };
   });
+  const review = nativeOffice().officeJournalSources(observations, read !== undefined, notAfter, shared);
+  if (review.sources.length !== sources.length) throw new EmployeeJournalError(503, 'Journal source review is unavailable');
+  const checks: JournalSourceCheck[] = sources.map((source, index) => ({ ...source, ...review.sources[index]! }));
+  return { checks, windowFailure: review.windowFailure, quoteFailure: review.quoteFailure };
 }
-
-/**
- * Another employee's project entry may cite a room the reader cannot read. Its stored quote is then the author's copy of
- * text the reader has no access to, so only quotes the reader's own check confirms are shown; the author sees every quote.
- */
-export const withholdUnreadableQuotes = (checks: JournalSourceCheck[]): JournalSourceCheck[] =>
-  checks.map(check => check.status === 'checked' || isRefSource(check) ? check
-    : { ...check, quote: '', quoteWithheld: true, detail: `${check.detail}; the author's quote is withheld because you cannot confirm it` });
 
 /** Porter stemming, so "decide" finds "Decided" and "decisions". */
 const FTS_TOKENIZE = "tokenize = 'porter unicode61'";
@@ -425,14 +419,12 @@ export class EmployeeJournalStore {
     if (draft.annotations?.reason === undefined && !asksToRemember(turn.text))
       return refuse(403, 'save_needs_reason_this_turn', 'JOURNAL_NEEDS_REASON');
     pass();
-    const checks = checkSources(draft.sources, read, turn.at);
-    // The window and quote gates apply to chat sources; a reference is saved as unverified.
-    const chat = checks.filter((check): check is JournalChatSource & { status: 'checked' | 'unverified'; detail: string } => !('ref' in check));
-    const late = chat.find(check => check.detail !== 'quote matches' && check.detail !== 'quote no longer matches');
-    if (late) return refuse(403, `source ${late.id}: ${late.detail}`, 'JOURNAL_SOURCE_WINDOW');
+    const { checks, windowFailure, quoteFailure } = reviewSources(draft.sources, read, turn.at);
+    const late = windowFailure == null ? undefined : checks[windowFailure];
+    if (late && !isRefSource(late)) return refuse(403, `source ${late.id}: ${late.detail}`, 'JOURNAL_SOURCE_WINDOW');
     pass();
-    const misquoted = chat.find(check => check.status !== 'checked');
-    if (misquoted) return refuse(400, `source ${misquoted.id}: quote is not an exact substring of the message`, 'JOURNAL_SOURCE_QUOTE');
+    const misquoted = quoteFailure == null ? undefined : checks[quoteFailure];
+    if (misquoted && !isRefSource(misquoted)) return refuse(400, `source ${misquoted.id}: quote is not an exact substring of the message`, 'JOURNAL_SOURCE_QUOTE');
     pass();
     const supersedes = draft.annotations?.supersedes ?? [];
     const related = draft.annotations?.related ?? [];
@@ -615,9 +607,8 @@ export class EmployeeJournalStore {
     const payload = JSON.parse(String(row.payload)) as { draft: JournalDraft; imported?: JournalEntryView['imported'] };
     const id = Number(row.id);
     const supersededBy = this.db.prepare("SELECT entry_id FROM journal_links WHERE target_id = ? AND kind = 'supersedes' ORDER BY entry_id").all(id).map(link => Number(link.entry_id));
-    const checked = read ? checkSources(payload.draft.sources, read)
-      : payload.draft.sources.map(source => ({ ...source, status: 'unverified' as const, detail: 'not re-checked in this view' }));
-    const sources = readerId !== undefined && readerId !== String(row.employee_id) ? withholdUnreadableQuotes(checked) : checked;
+    const { checks: sources } = reviewSources(payload.draft.sources, read, undefined,
+      readerId !== undefined && readerId !== String(row.employee_id));
     const outcome = scope ? this.outcomeState(row, payload.draft, scope) : undefined;
     return { entryId: id, turnId: String(row.turn_id).split(':')[0]!, roomId: String(row.room_id), committedAt: iso(Number(row.committed_ms)),
       text: payload.draft.text, tags: payload.draft.tags, ...(payload.draft.annotations ? { annotations: payload.draft.annotations } : {}),

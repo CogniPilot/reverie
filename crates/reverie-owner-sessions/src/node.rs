@@ -8,6 +8,7 @@ pub mod chat_pending_delivery;
 pub mod chat_read;
 pub mod chat_registry;
 pub mod chat_window;
+pub mod journal;
 pub mod office;
 pub mod relations;
 pub mod worker_credential;
