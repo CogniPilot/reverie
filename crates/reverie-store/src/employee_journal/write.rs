@@ -75,6 +75,28 @@ impl Refused {
     pub(super) fn invalid(message: impl Into<String>) -> Self {
         Self::new(400, message, "JOURNAL_INVALID")
     }
+
+    pub fn agent_reply(&self) -> Result<super::AgentReply, Error> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Failure<'a> {
+            success: bool,
+            error: &'a str,
+            error_code: &'static str,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            gates: Option<&'a [Gate]>,
+        }
+        let body = serde_json::to_string(&Failure {
+            success: false,
+            error: &self.message,
+            error_code: self.code,
+            gates: self.gates.as_deref(),
+        })?;
+        Ok(super::AgentReply {
+            status: self.status,
+            body,
+        })
+    }
 }
 
 #[derive(Serialize)]

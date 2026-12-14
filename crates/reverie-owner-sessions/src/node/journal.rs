@@ -1,7 +1,47 @@
 //! Adapt observations from the Office chat reader to native citation policy.
+use super::employee::OfficeEmployeeCaller;
 use napi::bindgen_prelude::Function;
 use napi_derive::napi;
 use reverie_store::employee_journal;
+
+#[napi(object)]
+pub struct OfficeJournalReply {
+    pub status: u16,
+    pub body: String,
+}
+
+impl From<employee_journal::AgentReply> for OfficeJournalReply {
+    fn from(reply: employee_journal::AgentReply) -> Self {
+        Self {
+            status: reply.status,
+            body: reply.body,
+        }
+    }
+}
+
+#[napi]
+pub struct OfficeJournalRequest {
+    request: Result<employee_journal::AgentRequest, employee_journal::Refused>,
+}
+
+#[napi]
+impl OfficeJournalRequest {
+    #[napi]
+    pub fn refusal(&self) -> napi::Result<Option<OfficeJournalReply>> {
+        self.request
+            .as_ref()
+            .err()
+            .map(|refusal| refusal.agent_reply().map(Into::into).map_err(store_error))
+            .transpose()
+    }
+}
+
+#[napi]
+pub fn office_journal_request(wire: String) -> OfficeJournalRequest {
+    OfficeJournalRequest {
+        request: employee_journal::AgentRequest::decode(&wire),
+    }
+}
 
 #[napi]
 pub fn office_journal_draft(encoded: String) -> Option<String> {
@@ -27,6 +67,27 @@ impl OfficeEmployeeJournal {
     #[napi]
     pub fn close(&mut self) {
         self.store = None;
+    }
+
+    #[napi]
+    pub fn agent(
+        &self,
+        caller: &OfficeEmployeeCaller,
+        command: &OfficeJournalRequest,
+        now: f64,
+        read: Function<'_, String, Option<String>>,
+    ) -> napi::Result<OfficeJournalReply> {
+        let request = match &command.request {
+            Ok(request) => request,
+            Err(refused) => return refused.agent_reply().map(Into::into).map_err(store_error),
+        };
+        let reply = self
+            .store()?
+            .agent(&caller.selected, request, now as i64, |room, id| {
+                raw_observation(&read, room, id)
+            })
+            .map_err(store_error)?;
+        Ok(reply.into())
     }
 
     #[napi]
@@ -88,12 +149,18 @@ fn observe(
     room: &str,
     id: &str,
 ) -> Result<Option<employee_journal::VisibleMessage>, employee_journal::Error> {
-    let target = serde_json::to_string(&[room, id])?;
-    let message = read
-        .call(target)
-        .map_err(|_| employee_journal::Error::InvalidObservation)?;
-    message
+    raw_observation(read, room, id)?
         .as_deref()
         .map(employee_journal::decode_observation)
         .transpose()
+}
+
+fn raw_observation(
+    read: &Function<'_, String, Option<String>>,
+    room: &str,
+    id: &str,
+) -> Result<Option<String>, employee_journal::Error> {
+    let target = serde_json::to_string(&[room, id])?;
+    read.call(target)
+        .map_err(|_| employee_journal::Error::InvalidObservation)
 }

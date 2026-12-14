@@ -145,11 +145,26 @@ interface NativeChatReads {
   clear(): void;
 }
 
+export interface NativeEmployeeCaller { readonly index: number }
+export interface NativeJournalReply { status: number; body: string }
+export interface NativeJournalRequest { refusal(): NativeJournalReply | null | undefined }
+
+interface EmployeeObservation {
+  id: string;
+  session: string;
+  owner?: string;
+  stopped: boolean;
+  vacation: boolean;
+  migrating: boolean;
+}
+
 export interface NativeEmployeeJournal {
   close(): void;
   save(encoded: string, read: (encodedTarget: string) => string | undefined): string;
   importLegacy(encoded: string): string;
   read(encoded: string, observe: (encodedTarget: string) => string | undefined): string;
+  agent(caller: NativeEmployeeCaller, request: NativeJournalRequest, now: number,
+    observe: (encodedTarget: string) => string | undefined): NativeJournalReply;
 }
 
 interface OfficeModule {
@@ -163,6 +178,12 @@ interface OfficeModule {
   officeChatDatabaseRebuild(archive: string, destination: string): string;
   officeChatJournalAudit(directory: string, plainOnly: boolean, standingOnly: boolean): string;
   officeJournalDraft(encoded: string): string | undefined;
+  officeJournalRequest(encoded: string): NativeJournalRequest;
+  officeAdmitEmployee(request: {
+    session?: string; parent?: string; servicePresent: boolean; owner?: string;
+    separateWorkspace: boolean; username: string; admin: boolean;
+  }, terminal: { id: string; owner?: string; pid?: number; exited: boolean },
+    company: readonly EmployeeObservation[]): NativeEmployeeCaller | null | undefined;
   OfficeEmployeeJournal: { open(file: string): NativeEmployeeJournal };
   officeChatDatabaseCheck(file: string): Promise<string>;
   officeChatDatabaseBackup(source: string, destination: string): Promise<string>;
@@ -236,7 +257,7 @@ export function nativeOffice(): OfficeModule {
     'OfficePendingDeliveries',
     'OfficeChatDatabase', 'officeChatDatabaseCheck', 'officeChatDatabaseBackup',
     'officeChatDatabaseImport', 'officeChatDatabaseRebuild', 'officeChatJournalAudit',
-    'officeJournalDraft', 'OfficeEmployeeJournal',
+    'officeJournalDraft', 'officeJournalRequest', 'officeAdmitEmployee', 'OfficeEmployeeJournal',
     'OfficeChatArchive', 'OfficeChatRegistry', 'OfficeChatReads', 'OfficeChatCursors',
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');

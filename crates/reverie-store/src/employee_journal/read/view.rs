@@ -1,7 +1,6 @@
 //! Journal API response assembly. Stored text is JSON-encoded without replacing UTF-16 surrogates.
 use super::{Attempt, Entry, Error, OUTCOMES_SHOWN, OutcomeRow, PAGE, Read};
-use crate::employee_journal::{citation, draft, payload};
-use chrono::{DateTime, SecondsFormat, Utc};
+use crate::employee_journal::{citation, draft, payload, timestamp};
 use reverie_contracts::js_json::{self, Object, Value};
 use serde::Serialize;
 use serde_json::value::RawValue;
@@ -544,12 +543,6 @@ fn overdue(draft: &Draft<'_>, now: i64) -> Result<bool, Error> {
         return Ok(false);
     };
     Ok(due < timestamp(now)?)
-}
-
-fn timestamp(ms: i64) -> Result<String, Error> {
-    DateTime::<Utc>::from_timestamp_millis(ms)
-        .ok_or(Error::InvalidStoredPayload)
-        .map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 fn raw_array() -> Result<Box<RawValue>, Error> {

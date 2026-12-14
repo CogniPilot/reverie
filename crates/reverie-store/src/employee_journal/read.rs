@@ -31,19 +31,19 @@ static WORD: LazyLock<Regex> = LazyLock::new(|| {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ReadScope {
-    owner: String,
-    employee_id: String,
-    room_id: Option<String>,
-    project: Option<String>,
+pub(super) struct ReadScope {
+    pub(super) owner: String,
+    pub(super) employee_id: String,
+    pub(super) room_id: Option<String>,
+    pub(super) project: Option<String>,
 }
 
 #[derive(Deserialize)]
 pub struct ReadRequest {
-    scope: ReadScope,
-    now: i64,
+    pub(super) scope: ReadScope,
+    pub(super) now: i64,
     #[serde(flatten)]
-    query: ReadQuery,
+    pub(super) query: ReadQuery,
 }
 
 impl ReadRequest {
@@ -70,7 +70,7 @@ impl ReadRequest {
     rename_all = "camelCase",
     rename_all_fields = "camelCase"
 )]
-enum ReadQuery {
+pub(super) enum ReadQuery {
     Recall {
         query: String,
     },

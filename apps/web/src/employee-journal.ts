@@ -5,7 +5,13 @@
  * stays the agent's own account and is never reported as verified. Entries are data, never
  * instructions or grants. Nothing is edited in place: a correction supersedes earlier entries.
  */
-import { nativeOffice, type NativeEmployeeJournal } from './owner-auth/native-module.js';
+import {
+  nativeOffice,
+  type NativeEmployeeCaller,
+  type NativeEmployeeJournal,
+  type NativeJournalReply,
+  type NativeJournalRequest,
+} from './owner-auth/native-module.js';
 
 export const JOURNAL_TEXT_BYTES = 1024;
 /** Accepted saves per employee per rolling hour, and recorded attempts (accepted or refused). */
@@ -170,6 +176,13 @@ export class EmployeeJournalStore {
   }
 
   close(): void { this.db.close(); }
+
+  agent(caller: NativeEmployeeCaller, request: NativeJournalRequest, read: (room: string, id: string) => unknown): NativeJournalReply {
+    return this.db.agent(caller, request, this.now(), target => {
+      const [room, id] = JSON.parse(target) as [string, string];
+      return JSON.stringify(read(room, id));
+    });
+  }
 
   private read<T>(scope: Scope, query: ReadQuery, read?: ReadVisibleMessage): T {
     return decodeResult(this.db.read(JSON.stringify({ scope, now: this.now(), ...query }), observation(read)));

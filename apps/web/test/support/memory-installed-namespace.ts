@@ -162,12 +162,11 @@ export class InstalledMemoryNamespace {
     // Zero vectors are accepted legacy BLOB values and must remain untouched.
     const database = new DatabaseSync(join(this.root, dirname(this.guestConfiguration), 'state/memory.sqlite'));
     try {
-      const model = database.prepare("SELECT value FROM state WHERE key='native_memory_embed_model_v1'").get() as {
-        value: string;
-      };
+      const ready = database.prepare('SELECT model FROM reverie_native_memory_v1 WHERE singleton = 1 AND format = 1').get();
+      if (typeof ready?.model !== 'string') throw new Error('Native fixture did not initialize an embedding model');
       database
         .prepare('INSERT INTO memories(kind,created_at,text,importance,embed_model,embedding) VALUES (?,?,?,?,?,?)')
-        .run('episode', Date.now() / 1000, NAMESPACE_HISTORY, 3, model.value, Buffer.alloc(8 * 4));
+        .run('episode', Date.now() / 1000, NAMESPACE_HISTORY, 3, ready.model, Buffer.alloc(8 * 4));
     } finally {
       database.close();
     }

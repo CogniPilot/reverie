@@ -1,4 +1,5 @@
 //! Employee journal records and the installed SQLite contract.
+mod agent;
 mod citation;
 mod draft;
 mod import;
@@ -10,16 +11,24 @@ mod schema;
 mod tests;
 mod write;
 
+pub use agent::{AgentReply, AgentRequest};
 pub use draft::validate_draft;
 pub use import::{ImportOutcome, ImportReply, ImportRequest};
 pub use read::ReadRequest;
 pub use write::{Committed, Refused, SaveReply, SaveRequest, VisibleMessage, decode_observation};
 
+use chrono::{DateTime, SecondsFormat, Utc};
 use rusqlite::Connection;
 use std::{fmt, io, path::Path};
 
 pub struct Journal {
     db: Connection,
+}
+
+fn timestamp(ms: i64) -> Result<String, Error> {
+    DateTime::<Utc>::from_timestamp_millis(ms)
+        .ok_or(Error::InvalidStoredPayload)
+        .map(|at| at.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
 impl Journal {

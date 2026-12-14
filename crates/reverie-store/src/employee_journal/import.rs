@@ -21,6 +21,22 @@ pub struct ImportRequest {
     items: Box<RawValue>,
 }
 
+impl ImportRequest {
+    pub(super) fn new(owner: &str, employee_id: &str, now: i64, items: Box<RawValue>) -> Self {
+        Self {
+            owner: owner.to_owned(),
+            employee_id: employee_id.to_owned(),
+            now,
+            items,
+        }
+    }
+}
+
+pub(super) fn valid_batch(wire: &str) -> bool {
+    serde_json::from_str::<Vec<Box<RawValue>>>(wire)
+        .is_ok_and(|items| (1..=IMPORT_BATCH).contains(&items.len()))
+}
+
 #[derive(Serialize)]
 #[serde(untagged)]
 pub enum ImportReply {
