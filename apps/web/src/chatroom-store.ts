@@ -28,7 +28,7 @@
  */
 
 import { recentMessages } from './chat-window.js';
-import { nativeOffice } from './owner-auth/native-module.js';
+import { nativeOffice, type ExactReadKey } from './owner-auth/native-module.js';
 import type { RoomOverride } from './roles.js';
 import fs from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -571,6 +571,12 @@ export class ChatroomStore {
     const message = this.require(roomId).messages.find((m) => m.id === messageId);
     if (!message) throw new ChatroomError('No such message', 'NOT_FOUND');
     return message;
+  }
+
+  exactMessage(key: ExactReadKey, session: object | undefined): ChatMessage {
+    return roomResult<ChatMessage>(this.rooms.exact(
+      key, session, () => this.historicalMessage?.(key.roomId, key.messageId),
+    ));
   }
 
   /** Hold the observed message while Rust validates, audits and prepares its replacement. */

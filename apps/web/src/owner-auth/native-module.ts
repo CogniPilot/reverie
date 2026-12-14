@@ -5,7 +5,7 @@ import { isExecutableRegularFile } from '../utils/cli-executable-resolver.js';
 import { ownerNativeBinary } from './native-store.js';
 import type { BoardPermissionFlags, EffectiveBoardPermissions } from '../board-permissions.js';
 import type { NativePendingDeliveries } from '../chatroom-pending-delivery.js';
-import type { ChatRoom } from '../chatroom-store.js';
+import type { ChatMessage, ChatRoom } from '../chatroom-store.js';
 
 export interface OfficeRoute {
   method: string;
@@ -93,11 +93,35 @@ export interface NativeChatRegistry {
   remove(id: string): boolean;
   reconcile(rooms: ChatRoom[]): Array<[ChatRoom, ChatRoom]>;
   directory(request: string): unknown;
+  exact(key: ExactReadKey, session: object | undefined, history: () => ChatMessage | undefined): unknown;
+}
+
+export interface ExactReadKey {
+  sessionId: string;
+  roomId: string;
+  messageId: string;
+}
+
+export interface ExactReadBinding {
+  session?: object;
+  employeeId?: string;
+}
+
+type ExactReadPurpose = 'notice' | 'begin' | 'finish';
+type ExactReadVerdict = 'verified' | 'missing' | 'binding' | 'changed';
+
+interface NativeChatReads {
+  issue(key: ExactReadKey, binding: ExactReadBinding, content: string, now: number): string | null | undefined;
+  check(request: { key: ExactReadKey; token: string; purpose: ExactReadPurpose; now: number },
+    binding: ExactReadBinding, snapshot: () => string, clock: () => number): ExactReadVerdict;
+  releaseAck(token: string): void;
+  clear(): void;
 }
 
 interface OfficeModule {
   OwnerSessions: new () => { dispatch(request: string): string };
   OfficeChatRegistry: new () => NativeChatRegistry;
+  OfficeChatReads: new () => NativeChatReads;
   OfficeChatArchive: new (directory: string) => NativeChatArchive;
   OfficeChatDatabase: { open(file: string): NativeChatDatabase };
   officeChatDatabaseImport(json: string, archive: string, destination: string): string;
@@ -174,7 +198,7 @@ export function nativeOffice(): OfficeModule {
     'OfficePendingDeliveries',
     'OfficeChatDatabase', 'officeChatDatabaseCheck', 'officeChatDatabaseBackup',
     'officeChatDatabaseImport', 'officeChatDatabaseRebuild', 'officeChatJournalAudit',
-    'OfficeChatArchive', 'OfficeChatRegistry',
+    'OfficeChatArchive', 'OfficeChatRegistry', 'OfficeChatReads',
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }

@@ -14,7 +14,7 @@ it('exact-read routes preserve membership scope, require an agent and never ackn
   const b = '00000038-0043-4000-8000-000000000060';
   const dir = mkdtempSync(join(tmpdir(), 'exact-api-'));
   let service!: ChatroomService;
-  const { app } = await createRouteTestHarness((fastify, c) => {
+  const { app, ctx } = await createRouteTestHarness((fastify, c) => {
     c.sessions.set(a, createMockSession(a));
     c.sessions.set(b, createMockSession(b));
     service = new ChatroomService({ file: join(dir, 'rooms.json'), getSession: (id) => c.sessions.get(id), broadcast: () => {} });
@@ -41,8 +41,23 @@ it('exact-read routes preserve membership scope, require an agent and never ackn
     expect(read.statusCode).toBe(200);
     expect((await app.inject({ method: 'GET', url: '/api/chatrooms/delivery-status', headers })).json().data.blocked).toBe(true);
     expect((await app.inject({ method: 'POST', url: url + '/read-ack', headers, payload: { readToken: 'guessed' } })).statusCode).toBe(409);
-    expect((await app.inject({ method: 'POST', url: url + '/read-ack', headers, payload: { readToken: read.json().data.readToken } })).statusCode).toBe(200);
+    const ack = (readToken: string) => app.inject({ method: 'POST', url: url + '/read-ack', headers, payload: { readToken } });
+    // The same public session ID can belong to a different live object.
+    ctx.sessions.set(a, createMockSession(a));
+    expect((await ack(read.json().data.readToken)).statusCode).toBe(409);
+    expect(service.deliveryStatus(a).blocked).toBe(true);
+
+    const beforeEdit = (await app.inject({ url, headers })).json().data.readToken;
+    await service.editMessage(room.id, message.id, 'revised', 'owner');
+    expect((await ack(beforeEdit)).statusCode).toBe(409);
+    const current = (await app.inject({ url, headers })).json().data.readToken;
+    const attempts = await Promise.all([ack(current), ack(current)]);
+    expect(attempts.map(result => result.statusCode).sort()).toEqual([200, 409]);
     expect(service.deliveryStatus(a).blocked).toBe(false);
     expect(service.room(room.id)?.messages.some((m) => m.id === message.id)).toBe(true);
+
+    const beforeDelete = (await app.inject({ url, headers })).json().data.readToken;
+    await service.deleteMessage(room.id, message.id, 'owner');
+    expect((await ack(beforeDelete)).statusCode).toBe(409);
   } finally { await service.stop(); await app.close(); }
 });

@@ -4,6 +4,7 @@ pub mod chat_images;
 pub mod chat_interaction;
 pub mod chat_message;
 pub mod chat_post;
+pub mod chat_read;
 pub mod chat_room;
 pub mod chat_window;
 pub mod command_telemetry;

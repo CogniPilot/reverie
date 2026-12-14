@@ -1,8 +1,11 @@
 //! Own the live room index while the web transport still holds room projections.
+mod exact;
+
+use super::chat_read::OfficeExactReadKey;
 use super::chat_window::new_chat_id;
 use indexmap::IndexMap;
 use napi::bindgen_prelude::{
-    Array, Either6, Env, Null, Object, ObjectFinalize, ObjectRef, Utf16String,
+    Array, Either6, Env, Function, Null, Object, ObjectFinalize, ObjectRef, Utf16String,
 };
 use napi::{Error, Result};
 use napi_derive::napi;
@@ -33,6 +36,17 @@ impl OfficeChatRegistry {
     #[napi]
     pub fn get<'env>(&self, env: &'env Env, id: Utf16String) -> Result<Option<Object<'env>>> {
         self.lookup(env, &id)
+    }
+
+    #[napi]
+    pub fn exact<'env>(
+        &self,
+        env: &'env Env,
+        key: OfficeExactReadKey,
+        session: Option<Object<'env>>,
+        history: Function<'env, (), Option<Object<'env>>>,
+    ) -> Result<Object<'env>> {
+        exact::read(env, self.lookup(env, &key.room_id)?, &key, session, history)
     }
 
     #[napi]

@@ -13,7 +13,7 @@ import { boardChanged, buildChatDigest, decodeDigestCursor, DIGEST_CARD_LIMIT, t
  * client re-fetches. Both carry the room's `owner` for multi-user routing.
  */
 
-import { randomUUID, createHash } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import { displayTime, displayTimeZone } from './display-time.js';
 import { renderTurnSummary, TURN_SUMMARY_MAX_CHARS, type TurnSummary, type TurnSummaryCandidate, type NoticeHistoryCoverage } from './chatroom-turn-summary.js';
 import { buildMentionFeed, readMentionHistory, type MentionCursor, type MentionFeed } from './chatroom-mentions.js';
@@ -22,7 +22,7 @@ import { buildMentionFeed, readMentionHistory, type MentionCursor, type MentionF
 export const STALE_MIN_AGE_MS = 72 * 60 * 60 * 1000;
 
 import { ChatroomNoticeState, noticeDigest, type NoticeAttention, type NoticeRecipient, type NoticeSource } from './chatroom-notice-state.js';
-import { nativeOffice } from './owner-auth/native-module.js';
+import { nativeOffice, type ExactReadBinding } from './owner-auth/native-module.js';
 import { DEFAULT_EMPLOYEE_ALERT_MODE, EmployeeAlertModes, type AlertMode, type AlertState } from './employee-alert-mode.js';
 import { isOwnerMark } from './owner-auth/marks.js';
 import { chmodSync, constants as fsConstants, copyFileSync, existsSync, promises as fs, renameSync, statSync } from 'node:fs';
@@ -344,7 +344,7 @@ export class ChatroomService {
   readonly delivery: ChatroomDelivery;
   private readonly alertModes: EmployeeAlertModes;
   private readonly notices: ChatroomNoticeState;
-  private exactReadReceipts = new Map<string, { sessionId: string; roomId: string; messageId: string; hash: string; until: number; session: ChatSessionLike; pid: number | null; employeeId?: string }>();
+  private readonly exactReads = new (nativeOffice().OfficeChatReads)();
   private persistTimer: ReturnType<typeof setTimeout> | undefined;
   private persistChain: Promise<void> = Promise.resolve();
   private messageListeners = new Set<(room: ChatRoom, message: ChatMessage) => void>();
@@ -885,16 +885,18 @@ export class ChatroomService {
       throw new ChatroomError('Only a notice older than 72 hours can be set aside as stale', 'INVALID_INPUT');
     const recipient = this.noticeRecipient(sessionId);
     const checkRead = (ref: { roomId: string; messageId: string; readToken: string }): NoticeSource => {
-      const receipt = this.exactReadReceipts.get(ref.readToken);
-      const session = this.deps.getSession(sessionId);
-      if (!receipt || receipt.until <= this.now() || receipt.sessionId !== sessionId || receipt.roomId !== ref.roomId ||
-          receipt.messageId !== ref.messageId || session !== receipt.session || session?.pid !== receipt.pid ||
-          this.deps.employeeOf?.(sessionId) !== receipt.employeeId) {
-        throw new ChatroomError('Exact-read binding changed; read this notice again', 'CONFLICT');
-      }
-      const message = this.noticeSource(sessionId, ref.roomId, ref.messageId);
-      if (createHash('sha256').update(JSON.stringify(message)).digest('hex') !== receipt.hash)
+      const key = { sessionId, roomId: ref.roomId, messageId: ref.messageId };
+      let message: ChatMessage | undefined;
+      const verdict = this.exactReads.check(
+        { key, token: ref.readToken, purpose: 'notice', now: this.now() },
+        this.exactReadBinding(sessionId),
+        () => JSON.stringify(message = this.noticeSource(sessionId, ref.roomId, ref.messageId)),
+        () => this.now(),
+      );
+      if (verdict === 'changed')
         throw new ChatroomError('Message changed; read this notice again', 'CONFLICT');
+      if (verdict !== 'verified' || !message)
+        throw new ChatroomError('Exact-read binding changed; read this notice again', 'CONFLICT');
       return { roomId: ref.roomId, messageId: ref.messageId, digest: noticeDigest(message) };
     };
     const source = checkRead(input);
@@ -975,15 +977,8 @@ export class ChatroomService {
   }
 
   private exactVisibleMessage(sessionId: string, roomId: string, messageId: string): ChatMessage {
-    const room = this.store.get(roomId);
-    const session = this.deps.getSession(sessionId);
-    if (!room || !session || session.pid === null || session.owner !== room.owner || !room.members.some((m) => m.sessionId === sessionId)) {
-      throw new ChatroomError('No visible room for this live session', 'NOT_FOUND');
-    }
-    const message = room.messages.find((m) => m.id === messageId)
-      ?? this.historicalMessage(roomId, messageId);
-    if (!message || message.id !== messageId || message.roomId !== roomId) throw new ChatroomError('No such message in this room', 'NOT_FOUND');
-    if (message.deleted) throw new ChatroomError('Deleted messages require separate owner resolution', 'CONFLICT');
+    const message = this.store.exactMessage({ sessionId, roomId, messageId }, this.deps.getSession(sessionId));
+    const room = this.store.require(roomId);
     // Agent reads, receipts and notice digests use the stored sender: a bot's new picture is for people's views only.
     return structuredClone(this.messageIdentity(room, message, this.depsWithIdentity(), false));
   }
@@ -1012,29 +1007,39 @@ export class ChatroomService {
 
   exactAgentRead(sessionId: string, roomId: string, messageId: string): { message: ChatMessage; readToken: string } {
     const message = this.exactVisibleMessage(sessionId, roomId, messageId);
-    for (const [token, receipt] of this.exactReadReceipts) if (receipt.until <= this.now()) this.exactReadReceipts.delete(token);
-    if (this.exactReadReceipts.size >= 256) throw new ChatroomError('Too many pending exact reads; wait for expiry', 'UNAVAILABLE');
-    const readToken = randomUUID();
-    this.exactReadReceipts.set(readToken, { sessionId, roomId, messageId, hash: createHash('sha256').update(JSON.stringify(message)).digest('hex'), until: this.now() + 60_000, session: this.deps.getSession(sessionId)!, pid: this.deps.getSession(sessionId)!.pid, employeeId: this.deps.employeeOf?.(sessionId) });
+    const readToken = this.exactReads.issue(
+      { sessionId, roomId, messageId }, this.exactReadBinding(sessionId), JSON.stringify(message), this.now(),
+    );
+    if (!readToken) throw new ChatroomError('Too many pending exact reads; wait for expiry', 'UNAVAILABLE');
     return { message, readToken };
   }
 
+  private exactReadBinding(sessionId: string): ExactReadBinding {
+    return { session: this.deps.getSession(sessionId), employeeId: this.deps.employeeOf?.(sessionId) };
+  }
+
   async acknowledgeExactAgentRead(sessionId: string, roomId: string, messageId: string, token: string): Promise<void> {
-    const receipt = this.exactReadReceipts.get(token);
-    if (!receipt || receipt.sessionId !== sessionId || receipt.roomId !== roomId || receipt.messageId !== messageId || receipt.until <= this.now()) {
-      throw new ChatroomError('Exact-read receipt is missing, expired or belongs to another request', 'CONFLICT');
-    }
-    const check = () => {
-      const current = this.deps.getSession(sessionId);
-      if (current !== receipt.session || current?.pid !== receipt.pid || this.deps.employeeOf?.(sessionId) !== receipt.employeeId) throw new ChatroomError('Session or employee binding changed; read again', 'CONFLICT');
-      const message = this.exactVisibleMessage(sessionId, roomId, messageId);
-      if (receipt.until <= this.now() || createHash('sha256').update(JSON.stringify(message)).digest('hex') !== receipt.hash) throw new ChatroomError('Message changed; read it again before acknowledging', 'CONFLICT');
+    const key = { sessionId, roomId, messageId };
+    const check = (purpose: 'begin' | 'finish') => {
+      const verdict = this.exactReads.check(
+        { key, token, purpose, now: this.now() },
+        this.exactReadBinding(sessionId),
+        () => JSON.stringify(this.exactVisibleMessage(sessionId, roomId, messageId)),
+        () => this.now(),
+      );
+      if (verdict === 'missing')
+        throw new ChatroomError('Exact-read receipt is missing, expired or belongs to another request', 'CONFLICT');
+      if (verdict === 'binding') throw new ChatroomError('Session or employee binding changed; read again', 'CONFLICT');
+      if (verdict === 'changed') throw new ChatroomError('Message changed; read it again before acknowledging', 'CONFLICT');
     };
-    check();
-    this.exactReadReceipts.delete(token);
-    await this.audit({ action: 'exact-read-ack-request', sessionId, roomId, messageId });
-    check();
-    this.delivery.acknowledgeRead(sessionId, roomId, [messageId]);
+    check('begin');
+    try {
+      await this.audit({ action: 'exact-read-ack-request', sessionId, roomId, messageId });
+      check('finish');
+      this.delivery.acknowledgeRead(sessionId, roomId, [messageId]);
+    } finally {
+      this.exactReads.releaseAck(token);
+    }
   }
 
   /** Reading a page covers its returned identities, not earlier gaps hidden by the newest seen mark. */
@@ -1384,6 +1389,7 @@ export class ChatroomService {
     this.db?.close();
     this.db = undefined;
     this.pendingStore?.close();
+    this.exactReads.clear();
   }
 
   /**

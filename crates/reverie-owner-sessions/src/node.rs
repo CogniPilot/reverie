@@ -4,6 +4,7 @@ pub mod chat_archive;
 pub mod chat_audit;
 pub mod chat_database;
 pub mod chat_pending_delivery;
+pub mod chat_read;
 pub mod chat_registry;
 pub mod chat_window;
 pub mod office;
