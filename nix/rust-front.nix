@@ -15,6 +15,8 @@ pkgs.rustPlatform.buildRustPackage {
   src = workspace.source;
   cargoLock.lockFile = workspace.lockFile;
   cargoBuildFlags = [ "-p" "reverie-front" "--bin" "reverie-front" ];
+  # Keep the unwinding test harness in a separate target profile from the aborting release build.
+  checkType = "debug";
   cargoTestFlags = [ "-p" "reverie-front" ];
   doCheck = true;
   meta = {
