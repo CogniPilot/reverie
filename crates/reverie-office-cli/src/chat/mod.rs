@@ -15,6 +15,12 @@ pub use wire::output_json;
 
 const PART_UNITS: usize = 2400;
 
+pub(super) fn room_id(data: &Object, selector: &str) -> Option<String> {
+    discovery::resolve(data, Some(selector))
+        .ok()
+        .map(|room| room.id)
+}
+
 #[derive(Args, serde::Deserialize)]
 #[serde(default)]
 pub struct Options {

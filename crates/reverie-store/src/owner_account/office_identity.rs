@@ -15,7 +15,8 @@ mod profile;
 pub mod roster;
 pub mod signin;
 pub use profile::{
-    PrimaryProfile, primary_employee_exists, primary_employee_names, primary_profile,
+    PrimaryProfile, primary_employee_exists, primary_employee_names, primary_issue_context,
+    primary_profile,
 };
 
 const PEOPLE_LIMIT: usize = 24;

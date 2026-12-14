@@ -3,7 +3,7 @@
  * milestones, wins, blockers and decisions, and import a schedule-data.json.
  *
  * A thin client over /api/board with the same transport, guard and exit codes as `agent` (cli-agent.ts). Every write is
- * checked, audited and refused on the server; the CLI only turns names into ids and wall times into epoch ms.
+ * checked, audited and refused on the server. Rust translates card commands into API requests.
  *
  * @module cli-board
  */
@@ -12,7 +12,7 @@ import { readFile } from 'node:fs/promises';
 import type { Command } from 'commander';
 import { EXIT, describeFailure, resolveChatRoom, runAgentVerb, type AgentDeps, type RequestOptions } from './cli-agent.js';
 import { GLYPH, palette } from './cli-style.js';
-import { zonedMs, zonedStamp } from './board-logic.js';
+import { runBoardCardWrite } from './cli-board-write.js';
 import { DecisionOptionsSchema, IssueSchema, ISSUE_STATUSES, ISSUE_TITLE_MAX, type BoardView, type Issue } from './board-types.js';
 import { CI_CONCLUSIONS, describeTrack, GATE_STATES, REVIEW_KINDS, REVIEW_VERDICTS, type TrackRecord } from './board-track.js';
 
@@ -45,31 +45,18 @@ async function view(deps: AgentDeps): Promise<BoardView | undefined> {
   return result.ok ? (result.data as BoardView) : undefined;
 }
 
-/** A roster member by id or name (case-insensitive); an unknown name is an error, never a guess. */
-export function memberRef(board: Pick<BoardView, 'roster'>, ref: string): string | { error: string } {
-  const wanted = ref.trim().toLowerCase();
-  const hits = board.roster.filter((m) => m.id === ref || m.name.toLowerCase() === wanted);
-  if (hits.length === 1) return hits[0].id;
-  return { error: hits.length ? `"${ref}" names ${hits.length} members; use the id` : `no member is called "${ref}"` };
-}
-
-/** 'YYYY-MM-DD' (07:00 for a start, 22:00 for an end, as the schedule draws day bars) or 'YYYY-MM-DDTHH:MM', in `timeZone`. */
-export function wallTime(value: string, edge: 'start' | 'end', timeZone: string): number {
-  return /^\d{4}-\d{2}-\d{2}$/.test(value) ? zonedMs(value, edge === 'start' ? 7 : 22, timeZone) : zonedStamp(value, timeZone);
-}
-
 interface CardDetails {
   description?: string;
   accept?: string[];
   link?: string[];
 }
 
-function cardDetails(options: CardDetails) {
-  return {
-    ...(options.description !== undefined ? { description: options.description } : {}),
-    ...(options.accept ? { acceptance: options.accept } : {}),
-    ...(options.link ? { links: options.link.map(url => ({ url })) } : {}),
-  };
+function cardFlags(options: Record<string, string | string[] | boolean | undefined>): string[] {
+  return Object.entries(options).flatMap(([flag, value]) => {
+    const name = flag === 'ifRev' ? 'if-rev' : flag;
+    const values = typeof value === 'string' ? [value] : Array.isArray(value) ? value : [];
+    return values.map(text => `--${name}=${text}`);
+  });
 }
 
 export interface IssueAddOptions extends CardDetails {
@@ -83,59 +70,15 @@ export interface IssueAddOptions extends CardDetails {
   end?: string;
   scale?: 'hour' | 'day';
   from?: string;
+  ifRev?: string;
 }
 
-/** A title the board would refuse, said plainly before anything is sent. */
-function titleProblem(title: string): string | undefined {
-  const length = title.trim().length;
-  if (!length) return '--title is empty';
-  if (length > ISSUE_TITLE_MAX) return `--title is ${length} characters; the board keeps at most ${ISSUE_TITLE_MAX}`;
-  return undefined;
+export function boardIssueAdd(deps: AgentDeps, options: IssueAddOptions): Promise<number> {
+  return runBoardCardWrite(deps, ['add', ...cardFlags({ ...options })]);
 }
 
-export async function boardIssueAdd(deps: AgentDeps, options: IssueAddOptions): Promise<number> {
-  const problem = titleProblem(options.title);
-  if (problem) return fail(deps, problem);
-  const body: Record<string, unknown> = { title: options.title, ...cardDetails(options) };
-  if (options.status) body.status = options.status;
-  if (options.reason) body.reason = options.reason;
-  if (options.tag?.length) body.tags = options.tag;
-  if (options.milestone) body.milestoneId = options.milestone;
-  if (options.scale) body.scale = options.scale;
-  if (options.owner || options.start || options.end) {
-    const board = await view(deps);
-    if (!board) return EXIT.error;
-    if (options.owner) {
-      const owner = memberRef(board, options.owner);
-      if (typeof owner !== 'string') return fail(deps, owner.error);
-      body.owner = owner;
-    }
-    try {
-      if (options.start) body.start = wallTime(options.start, 'start', board.timeZone);
-      if (options.end) body.end = wallTime(options.end, 'end', board.timeZone);
-    } catch (err) {
-      return fail(deps, (err as Error).message);
-    }
-  }
-  if (options.from) {
-    const at = options.from.lastIndexOf(':');
-    if (at <= 0 || at === options.from.length - 1) return fail(deps, '--from takes ROOM:MESSAGE_ID');
-    const room = await resolveChatRoom(deps, options.from.slice(0, at));
-    if ('error' in room) return fail(deps, room.error);
-    body.source = { roomId: room.room.id, messageId: options.from.slice(at + 1) };
-  }
-  const result = await call(deps, { method: 'POST', path: '/api/board/issues', body });
-  return done(deps, result, (i) => `${i.id} "${i.title}" filed as ${i.status}`);
-}
-
-export async function boardIssueMove(deps: AgentDeps, options: { id: string; status: string; reason?: string }): Promise<number> {
-  if (!(ISSUE_STATUSES as readonly string[]).includes(options.status)) {
-    return fail(deps, `status is one of ${ISSUE_STATUSES.join('|')}`);
-  }
-  const body: Record<string, unknown> = { status: options.status };
-  if (options.reason !== undefined) body.reason = options.reason;
-  const result = await call(deps, { method: 'PATCH', path: `/api/board/issues/${encodeURIComponent(options.id)}`, body });
-  return done(deps, result, (i) => `${i.id} is now ${i.status}`);
+export function boardIssueMove(deps: AgentDeps, { id, status, reason, ifRev }: { id: string; status: string; reason?: string; ifRev?: string }): Promise<number> {
+  return runBoardCardWrite(deps, ['move', ...cardFlags({ reason, ifRev }), '--', id, status]);
 }
 
 export interface IssueSetOptions extends CardDetails {
@@ -147,58 +90,15 @@ export interface IssueSetOptions extends CardDetails {
   owner?: string;
   start?: string;
   end?: string;
+  ifRev?: string;
 }
 
-/**
- * Change several fields of one issue in a single PATCH, so a card never sits half-updated (new dates with an old
- * reason, say). Only the fields given are sent; the server keeps every other field as it is.
- */
-export async function boardIssueSet(deps: AgentDeps, options: IssueSetOptions): Promise<number> {
-  const body: Record<string, unknown> = cardDetails(options);
-  if (options.scale !== undefined) body.scale = options.scale;
-  if (options.status !== undefined) {
-    if (!(ISSUE_STATUSES as readonly string[]).includes(options.status)) return fail(deps, `status is one of ${ISSUE_STATUSES.join('|')}`);
-    body.status = options.status;
-  }
-  if (options.reason !== undefined) body.reason = options.reason;
-  if (options.title !== undefined) {
-    const problem = titleProblem(options.title);
-    if (problem) return fail(deps, problem);
-    body.title = options.title;
-  }
-  if (options.owner !== undefined || options.start !== undefined || options.end !== undefined) {
-    const board = await view(deps);
-    if (!board) return EXIT.error;
-    if (options.owner !== undefined) {
-      const owner = memberRef(board, options.owner);
-      if (typeof owner !== 'string') return fail(deps, owner.error);
-      body.owner = owner;
-    }
-    try {
-      if (options.start !== undefined) body.start = wallTime(options.start, 'start', board.timeZone);
-      if (options.end !== undefined) body.end = wallTime(options.end, 'end', board.timeZone);
-    } catch (err) {
-      return fail(deps, (err as Error).message);
-    }
-  }
-  if (!Object.keys(body).length) return fail(deps, 'Give at least one card field to change, such as --title, --status or --scale');
-  const result = await call(deps, { method: 'PATCH', path: `/api/board/issues/${encodeURIComponent(options.id)}`, body });
-  return done(deps, result, (i) => `${i.id} set: ${Object.keys(body).join(', ')} (now ${i.status})`);
+export function boardIssueSet(deps: AgentDeps, { id, ...options }: IssueSetOptions): Promise<number> {
+  return runBoardCardWrite(deps, ['set', ...cardFlags(options), '--', id]);
 }
 
-/** Add (or with `remove`, drop) tags; sends the whole tag list with the rev it was read at, so a race is a 409. */
-export async function boardIssueTag(deps: AgentDeps, options: { id: string; tags: string[]; remove?: boolean }): Promise<number> {
-  const board = await view(deps);
-  if (!board) return EXIT.error;
-  const issue = board.issues.find((i: Issue) => i.id === options.id);
-  if (!issue) return fail(deps, `no issue ${options.id}`);
-  const tags = options.remove ? issue.tags.filter((t) => !options.tags.includes(t)) : [...new Set([...issue.tags, ...options.tags])];
-  const result = await call(deps, {
-    method: 'PATCH',
-    path: `/api/board/issues/${encodeURIComponent(options.id)}`,
-    body: { tags, ifRev: board.rev },
-  });
-  return done(deps, result, (i) => `${i.id} tags: ${(i.tags as string[]).join(', ') || '(none)'}`);
+export function boardIssueTag(deps: AgentDeps, { id, tags, remove }: { id: string; tags: string[]; remove?: boolean }): Promise<number> {
+  return runBoardCardWrite(deps, ['tag', ...(remove ? ['--remove'] : []), '--', id, ...tags]);
 }
 
 /** `--body-file` (hashed here) or `--body-sha`, exactly one; the digest is what a text GO and an applied body bind. */
@@ -589,15 +489,17 @@ Examples:
     .option('--end <when>', 'YYYY-MM-DD or YYYY-MM-DDTHH:MM, company time')
     .option('--scale <scale>', 'hour|day')
     .option('--from <room:msg>', 'The chat message this came from')
+    .option('--if-rev <revision>', 'Save only if the Board is at this revision')
     .option('--json', 'Machine-readable output')
     .action((o: IssueAddOptions & { json?: boolean }) => runAgentVerb(json(o), (d) => boardIssueAdd(d, o)));
   issue
     .command('move <id> <status>')
     .description(`Move an issue (${ISSUE_STATUSES.join('|')}); done stamps doneAt`)
     .option('--reason <text>', 'Required for blocked and wontdo; an empty string clears it for other statuses')
+    .option('--if-rev <revision>', 'Save only if the Board is at this revision')
     .option('--json', 'Machine-readable output')
-    .action((id: string, status: string, o: { reason?: string; json?: boolean }) =>
-      runAgentVerb(json(o), (d) => boardIssueMove(d, { id, status, reason: o.reason }))
+    .action((id: string, status: string, o: { reason?: string; ifRev?: string; json?: boolean }) =>
+      runAgentVerb(json(o), (d) => boardIssueMove(d, { id, status, reason: o.reason, ifRev: o.ifRev }))
     );
   issue
     .command('set <id>')
@@ -612,6 +514,7 @@ Examples:
     .option('--owner <member>', 'Owner: member id or name (coordinators)')
     .option('--start <when>', 'YYYY-MM-DD or YYYY-MM-DDTHH:MM, company time')
     .option('--end <when>', 'YYYY-MM-DD or YYYY-MM-DDTHH:MM, company time')
+    .option('--if-rev <revision>', 'Save only if the Board is at this revision')
     .option('--json', 'Machine-readable output')
     .action((id: string, o: Omit<IssueSetOptions, 'id'> & { json?: boolean }) => runAgentVerb(json(o), (d) => boardIssueSet(d, { id, ...o })));
   issue

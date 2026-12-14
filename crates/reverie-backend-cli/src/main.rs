@@ -163,6 +163,9 @@ fn main() -> ExitCode {
         Some("--office-chat-read-protocol") if raw.next().is_none() => {
             return reverie_office_cli::chat::protocol_entry();
         }
+        Some("--office-board-write-protocol") if raw.next().is_none() => {
+            return reverie_office_cli::board_write_protocol();
+        }
         Some("--plan-report") if raw.next().is_none() => return plan_report::entry(),
         Some("--owner-account") => return owner_account::entry(raw.collect()),
         Some("--owner-credential") => return owner_credential::entry(&raw.collect::<Vec<_>>()),

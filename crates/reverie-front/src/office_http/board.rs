@@ -14,7 +14,7 @@ use reverie_contracts::{
 };
 use reverie_store::{
     board,
-    owner_account::office_identity::{Role, primary_employee_names},
+    owner_account::office_identity::{Role, primary_employee_names, primary_issue_context},
 };
 use serde_json::{Map, Value, json, value::RawValue};
 use std::path::Path;
@@ -64,6 +64,7 @@ impl WriteRoute {
 pub(super) enum Route<'a> {
     Exact(&'a str),
     List(Option<&'a str>),
+    Context,
 }
 
 impl<'a> Route<'a> {
@@ -73,6 +74,9 @@ impl<'a> Route<'a> {
         }
         if uri.path() == ISSUES {
             return Some(Self::List(uri.query()));
+        }
+        if uri.path() == "/api/board/issue-context" {
+            return Some(Self::Context);
         }
         let tail = uri.path().strip_prefix("/api/board/issues/")?;
         (!tail.is_empty() && !tail.contains('/')).then_some(Self::Exact(tail))
@@ -84,6 +88,7 @@ impl<'a> Route<'a> {
                 .map(Request::Exact)
                 .ok_or(INVALID_ID),
             Self::List(query) => query_document(query).map(Request::List),
+            Self::Context => Ok(Request::Context),
         }
     }
 }
@@ -91,17 +96,20 @@ impl<'a> Route<'a> {
 enum Request {
     Exact(String),
     List(String),
+    Context,
 }
 
 impl Request {
     fn read(self, root: &Path) -> Result<Result<String, BoardError>, ()> {
-        let board = board::read_issues(root).map_err(|_| ())?;
+        let load = || board::read_issues(root).map_err(|_| ());
         Ok(match self {
-            Self::Exact(id) => board.exact(&id),
+            Self::Exact(id) => load()?.exact(&id),
             Self::List(query) => {
+                let board = load()?;
                 let roster = primary_employee_names(root).map_err(|_| ())?;
                 board.list(&query, &roster, None)
             }
+            Self::Context => return primary_issue_context(root).map(Ok).map_err(|_| ()),
         })
     }
 }

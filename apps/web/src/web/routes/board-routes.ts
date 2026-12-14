@@ -324,6 +324,12 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
   app.get('/api/board/capabilities', async (req, reply) =>
     run(reply, async () => ({ capabilities: await capabilitiesOf(caller(req), now()) }))
   );
+  app.get('/api/board/issue-context', async (req, reply) =>
+    run(reply, async () => {
+      const { employees, settings } = deps.company(caller(req).owner);
+      return { timeZone: settings.timeZone, roster: employees.map(({ id, name }) => ({ id, name })) };
+    })
+  );
   // What waits on the owner: open decisions and open polls without an owner vote. Backs the Board badge and the push.
   app.get('/api/board/waiting', async (req, reply) =>
     run(reply, async () => {

@@ -1350,6 +1350,9 @@ async function startup(scenario: string) {
         const board = await app.inject({ method: 'GET', url: '/api/board/issues?mine=true&fields=id', headers });
         assert.equal(board.statusCode, 200, 'The installed worker can scope Board issues to its own employee');
         assert.deepEqual(board.json().data.issues, [{ id: 'i-selected' }]);
+        const context = await app.inject({ method: 'GET', url: '/api/board/issue-context', headers });
+        assert.equal(context.statusCode, 200, context.body);
+        assert(context.json().data.roster.some((employee: { id: string; name: string }) => employee.id === eid && employee.name === 'Synthetic'));
         const boardRev = board.json().data.rev;
         const ownerHeaders = { host: 'reverie:3000', origin: 'http://reverie:3000', cookie };
         const saved = await app.inject({

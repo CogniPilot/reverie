@@ -1,0 +1,72 @@
+import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { EXIT, type AgentDeps } from './cli-agent.js';
+import { ownerNativeBinary } from './owner-auth/native-store.js';
+import { GLYPH, palette } from './cli-style.js';
+import { WORKER_CLIENT_ENTRY } from './worker-client-manifest.js';
+
+type Request = { kind: 'request'; path: string; method: 'GET' | 'POST' | 'PATCH'; body?: string };
+type Done = { kind: 'done'; data: string; text: string };
+type Refused = { kind: 'refused'; error: string };
+
+async function forward(deps: AgentDeps, step: Request): Promise<{ status: number; raw: string }> {
+  try {
+    const base = 'http://reverie.local';
+    const url = new URL(step.path, base);
+    if (url.origin !== base) return { status: 0, raw: '' };
+    const response = await deps.request(deps.ctx, {
+      method: step.method, path: url.pathname,
+      ...(url.search ? { query: Object.fromEntries(url.searchParams) } : {}),
+      ...(step.body === undefined ? {} : { body: JSON.parse(step.body) as Record<string, unknown> }),
+    });
+    return { status: response.status, raw: JSON.stringify(response.json ?? null) };
+  } catch {
+    return { status: 0, raw: '' };
+  }
+}
+
+function show(deps: AgentDeps, result: Done | Refused): number {
+  if (result.kind === 'done') {
+    deps.io.out(deps.json ? result.data : palette.ok(`${GLYPH.ok} ${result.text}`));
+    return EXIT.ok;
+  }
+  if (deps.json) deps.io.out(JSON.stringify({ success: false, error: result.error }));
+  else deps.io.err(palette.err(`${GLYPH.fail} ${result.error}`));
+  return EXIT.error;
+}
+
+/** Send the same Clap arguments used by the installed native client through the scoped transport. */
+export async function runBoardCardWrite(deps: AgentDeps, args: string[]): Promise<number> {
+  const installed = deps.ctx.workerIdentity !== undefined;
+  const binary = installed && existsSync(WORKER_CLIENT_ENTRY) ? WORKER_CLIENT_ENTRY : ownerNativeBinary();
+  const child = spawn(binary, ['--office-board-write-protocol'], {
+    env: { PATH: process.env.PATH, TZDIR: process.env.TZDIR }, stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  child.on('error', () => child.stdout.destroy());
+  child.stdin.on('error', () => child.stdout.destroy());
+  const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
+  const send = (frame: object) => child.stdin.write(JSON.stringify(frame) + '\n');
+  let started = false;
+  try {
+    send({ args, worker: true });
+    for await (const line of lines) {
+      started = true;
+      const step = JSON.parse(line) as Request | Done | Refused;
+      if (step.kind === 'request') send(await forward(deps, step));
+      else return show(deps, step);
+    }
+  } finally {
+    lines.close();
+    child.stdin.end();
+    child.kill();
+  }
+  if (!started && installed) {
+    const { FOLLOWING_ENV, INSTALLED_SCRIPT, runScript } = await import('./worker-client-follow.js');
+    if (process.env[FOLLOWING_ENV] && process.argv[1] !== INSTALLED_SCRIPT) {
+      const status = await runScript(INSTALLED_SCRIPT, process.argv.slice(2), process.env);
+      if (status !== undefined) return status;
+    }
+  }
+  return show(deps, { kind: 'refused', error: 'Office Board write was not confirmed. Read the current Board before retrying.' });
+}

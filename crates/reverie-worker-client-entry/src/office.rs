@@ -1,6 +1,6 @@
-//! Read Office data directly from a boxed laptop's HTTP connection.
+//! Run Office commands over a boxed laptop's HTTP connection.
 use bytes::Bytes;
-use http::{Method, Request, Uri};
+use http::{Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use reverie_http::{TimedIo, http1_builder, send_response};
@@ -41,9 +41,7 @@ fn office_arguments(args: &[OsString]) -> Option<&[OsString]> {
             Some(args)
         }
         [group, action, ..] if group == "board" && action == "show" => Some(args),
-        [group, card, action, ..] if group == "board" && card == "card" && action == "show" => {
-            Some(args)
-        }
+        [group, card, ..] if group == "board" && (card == "card" || card == "issue") => Some(args),
         _ => None,
     }
 }
@@ -71,13 +69,8 @@ async fn exchange(input: OfficeRequest<'_>) -> Result<String, ReadError> {
         .await
         .map_err(|_| ReadError::Unavailable)?;
 
-    let method = if input.body.is_some() {
-        Method::POST
-    } else {
-        Method::GET
-    };
     let mut request = Request::builder()
-        .method(method)
+        .method(input.method.as_str())
         .uri(uri.path_and_query().ok_or(ReadError::Unavailable)?.as_str())
         .header("Host", authority.as_str())
         .header("Accept", "application/json")
@@ -123,12 +116,19 @@ mod tests {
     };
 
     #[test]
-    fn selects_board_reads_without_taking_over_board_mutations() {
+    fn selects_native_board_cards_without_taking_over_decisions() {
         for (args, expected) in [
             (&["board", "show", "--mine"][..], true),
             (&["board", "card", "show", "i-1"][..], true),
             (&["office", "board", "--help"][..], true),
-            (&["board", "card", "add", "new card"][..], false),
+            (&["board", "card", "--help"][..], true),
+            (&["board", "card", "add", "--title", "new card"][..], true),
+            (
+                &["board", "issue", "set", "i-1", "--scale", "hour"][..],
+                true,
+            ),
+            (&["board", "issue", "move", "i-1", "done"][..], true),
+            (&["board", "card", "tag", "i-1", "ready"][..], true),
             (&["board", "decision", "choose"][..], false),
             (&["board", "--help"][..], false),
         ] {
@@ -158,6 +158,7 @@ mod tests {
             request.join("\r\n") + "\r\n"
         });
         let result = read(OfficeRequest {
+            method: reverie_office_cli::RequestMethod::Get,
             url: &url,
             headers: &[
                 ("X-Reverie-Parent-Session", "session-1".into()),

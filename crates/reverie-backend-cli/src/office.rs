@@ -1,8 +1,8 @@
-//! Read the fixed Office launch endpoints using the packaged HTTP/TLS client.
+//! Access the Office using the packaged HTTP/TLS client.
 use crate::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use http::{HeaderValue, Uri};
-use reverie_office_cli::{Origin, ReadError, selected_worker_identity};
+use reverie_office_cli::{Origin, ReadError, RequestMethod, selected_worker_identity};
 use serde_json::Value;
 use std::{
     env,
@@ -72,7 +72,7 @@ fn headers(id: Option<&str>, default_user: &str) -> Result<String> {
     Ok(headers)
 }
 
-fn curl(url: &str, timeout: &str, post: bool) -> Result<Child> {
+fn curl(url: &str, timeout: &str, method: RequestMethod, body: bool) -> Result<Child> {
     Command::new(CURL)
         .args([
             "-q",
@@ -82,12 +82,14 @@ fn curl(url: &str, timeout: &str, post: bool) -> Result<Child> {
             "=http,https",
             "--max-time",
             timeout,
+            "--request",
+            method.as_str(),
             "--write-out",
             "\\n%{http_code}\\n%{redirect_url}",
             "--url",
             url,
         ])
-        .args(if post {
+        .args(if body {
             ["--config", "-"]
         } else {
             ["--header", "@-"]
@@ -166,8 +168,14 @@ fn post_input(headers: &str, body: &str) -> String {
     config
 }
 
-fn request(url: &str, headers: &str, timeout: &str, body: Option<&str>) -> FetchResult<Response> {
-    let mut child = curl(url, timeout, body.is_some())?;
+fn request(
+    url: &str,
+    headers: &str,
+    timeout: &str,
+    method: RequestMethod,
+    body: Option<&str>,
+) -> FetchResult<Response> {
+    let mut child = curl(url, timeout, method, body.is_some())?;
     let config = body.map(|body| post_input(headers, body));
     let response = exchange(&mut child, config.as_deref().unwrap_or(headers));
     if response.is_err() {
@@ -206,7 +214,7 @@ pub(super) fn client_entry(raw: impl Iterator<Item = OsString>) -> ExitCode {
             .iter()
             .map(|(name, value)| format!("{name}: {value}\n"))
             .collect();
-        match request(read.url, &headers, "10", read.body) {
+        match request(read.url, &headers, "10", read.method, read.body) {
             Ok(Response::Data(value)) => Ok(value),
             Err(FetchError::Http(status)) => Err(ReadError::Status(status)),
             _ => Err(ReadError::Unavailable),
@@ -223,7 +231,7 @@ fn get(base: &str, id: Option<&str>, path: &str, user: &str, timeout: &str) -> F
     let mut url = format!("{base}{path}");
     let headers = headers(id, user)?;
     for _ in 0..=MAX_REDIRECTS {
-        match request(&url, &headers, timeout, None)? {
+        match request(&url, &headers, timeout, RequestMethod::Get, None)? {
             Response::Data(raw) => {
                 return serde_json::from_str(&raw)
                     .map_err(|_| "invalid Reverie API response".into());

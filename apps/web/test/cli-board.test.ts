@@ -7,8 +7,9 @@ import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AgentDeps, RequestOptions } from '../src/cli-agent.js';
+import { stripAnsi } from '../src/cli-agent.js';
 import { Command } from 'commander';
-import { boardDecisionWrite, boardIssueAdd, boardIssueMove, boardIssueSet, boardIssueShow, boardIssueTag, boardScheduleSet, boardShow, memberRef, registerBoardCommands, wallTime } from '../src/cli-board.js';
+import { boardDecisionWrite, boardIssueAdd, boardIssueMove, boardIssueSet, boardIssueShow, boardIssueTag, boardScheduleSet, boardShow, registerBoardCommands } from '../src/cli-board.js';
 
 const board = {
   rev: 7,
@@ -30,11 +31,14 @@ function fake() {
     request: async (_ctx, options) => {
       calls.push(options);
       if (options.path === '/api/board') return { status: 200, text: '', json: { success: true, data: board } };
-      if (options.path === '/api/board/issues') return { status: 200, text: '', json: { success: true, data: { rev: 7, issues: board.issues } } };
+      if (options.path === '/api/board/issue-context') return { status: 200, text: '', json: { success: true, data: { timeZone: board.timeZone, roster: board.roster } } };
+      if (options.method === 'GET' && options.path === '/api/board/issues') return { status: 200, text: '', json: { success: true, data: { rev: 7, issues: board.issues } } };
+      if (options.method === 'GET' && options.path === '/api/board/issues/i-1') return { status: 200, text: '', json: { success: true, data: { rev: 7, item: board.issues[0] } } };
       if (options.path === '/api/v1/chatrooms') {
         return { status: 200, text: '', json: { success: true, data: { rooms: [{ id: '08dfd0fa-1111', name: 'reverie', dm: [] }] } } };
       }
-      return { status: 200, text: '', json: { success: true, data: { rev: 8, item: { id: 'i-2', ...(options.body ?? {}) } } } };
+      const id = options.method === 'PATCH' ? 'i-1' : 'i-2';
+      return { status: 200, text: '', json: { success: true, data: { rev: 8, item: { ...board.issues[0], id, ...(options.body ?? {}) } } } };
     },
   };
   return { deps, calls, out };
@@ -205,13 +209,9 @@ describe('reverie board', () => {
     const f = fake();
     f.deps.json = false;
     expect(await boardShow(f.deps, { tag: ['a'] })).toBe(0);
-    expect(f.out.map((l) => l.replace(/\x1b\[[0-9;]*m/g, ''))).toEqual(['Board rev 7 · 1 issue', '  i-1  todo  t  · -  [a]']);
+    expect(f.out.map(stripAnsi)).toEqual(['Board rev 7 · 1 issue', '  i-1  todo  t  · -  [a]']);
   });
 
-  it('helpers', () => {
-    expect(memberRef(board as never, 'e-reviewer')).toBe('e-reviewer');
-    expect(wallTime('2026-10-17', 'start', 'America/New_York')).toBe(Date.UTC(2026, 9, 17, 11));
-  });
 });
 
 describe('board issue set', () => {
@@ -226,7 +226,7 @@ describe('board issue set', () => {
     const writes = calls.filter((c) => c.method === 'PATCH');
     expect(writes).toHaveLength(1);
     expect(writes[0].path).toBe('/api/board/issues/i-1');
-    expect(writes[0].body).toEqual({ status: 'doing', reason: 'resumed', owner: 'e-builder', end: wallTime('2026-11-03T04:15', 'end', board.timeZone) });
+    expect(writes[0].body).toEqual({ status: 'doing', reason: 'resumed', owner: 'e-builder', end: Date.UTC(2026, 10, 3, 9, 15) });
   });
 
   it('reads the board only when a name or a time needs it', async () => {
@@ -241,7 +241,7 @@ describe('board issue set', () => {
       const { deps, calls, out } = fake();
       expect(await boardIssueSet(deps, options), JSON.stringify(options).slice(0, 60)).not.toBe(0);
       expect(calls).toHaveLength(0);
-      expect(out.join('\n')).toMatch(/at least one|status is one of|301 characters/);
+      expect(out.join('\n')).toMatch(/at least one|possible values|301 characters/);
     }
   });
 

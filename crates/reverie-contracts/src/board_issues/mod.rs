@@ -214,3 +214,10 @@ fn text(value: Option<&Value>) -> Option<&[u16]> {
         _ => None,
     }
 }
+pub const ISSUE_TITLE_MAX: usize = 300;
+
+/// Length in the same UTF-16 units used by the saved Board schema.
+pub fn title_length(title: &str) -> usize {
+    let title: Vec<u16> = title.encode_utf16().collect();
+    reverie_core::chat_message::trim(&title).len()
+}

@@ -65,10 +65,16 @@ fn command(
 }
 fn main() -> std::process::ExitCode {
     let args = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if let [role] = args.as_slice()
-        && role == "--office-chat-read-protocol"
-    {
-        return reverie_office_cli::chat::protocol_entry();
+    if let [role] = args.as_slice() {
+        match role.to_str() {
+            Some("--office-chat-read-protocol") => {
+                return reverie_office_cli::chat::protocol_entry();
+            }
+            Some("--office-board-write-protocol") => {
+                return reverie_office_cli::board_write_protocol();
+            }
+            _ => {}
+        }
     }
     #[cfg(target_os = "linux")]
     if let Some(result) = plan_protocol::arguments(&args) {

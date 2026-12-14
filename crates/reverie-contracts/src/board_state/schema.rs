@@ -8,7 +8,7 @@ use super::{
 };
 use crate::{
     board_decisions,
-    board_issues::{ISSUE_STATUSES, valid_id},
+    board_issues::{ISSUE_STATUSES, ISSUE_TITLE_MAX, valid_id},
     js_json::Value,
 };
 use reverie_core::chat_message::trim;
@@ -46,7 +46,7 @@ const ISSUE_SOURCE: &[Field] = &[
 ];
 pub(super) const ISSUE: &[Field] = &[
     required("id", ID),
-    required("title", label(300)),
+    required("title", label(ISSUE_TITLE_MAX)),
     optional("description", trimmed(0, 8_000)),
     optional("acceptance", Rule::List(&label(500), 24)),
     optional("owner", original(0, 100)),

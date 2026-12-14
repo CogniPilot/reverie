@@ -22,6 +22,7 @@ struct Settings {
     owner: Option<String>,
     owner_name: Option<Box<RawValue>>,
     owner_avatar: Option<String>,
+    time_zone: Option<Box<RawValue>>,
 }
 
 fn name(raw: &RawValue) -> Option<Vec<u16>> {
@@ -85,6 +86,14 @@ struct DirectoryView {
     employees: Vec<Employee>,
 }
 
+#[derive(Deserialize, Default)]
+struct IssueDirectory {
+    #[serde(default)]
+    employees: Vec<Employee>,
+    #[serde(default)]
+    settings: Vec<Settings>,
+}
+
 #[derive(Deserialize)]
 struct Employee {
     id: String,
@@ -115,8 +124,34 @@ pub fn primary_employee_names(root: &Path) -> Result<String> {
     let Some(company) = read_company::<DirectoryView>(root)? else {
         return Ok("[]".into());
     };
-    let names = company
-        .employees
+    serde_json::to_string(&employee_names(company.employees)?).map_err(|_| invalid())
+}
+
+/// Data used to resolve an employee selector and company-local card dates.
+pub fn primary_issue_context(root: &Path) -> Result<String> {
+    let company = read_company::<IssueDirectory>(root)?.unwrap_or_default();
+    let timezone = company
+        .settings
+        .into_iter()
+        .find(|setting| setting.owner.is_none())
+        .and_then(|setting| setting.time_zone)
+        .map_or_else(
+            || Ok("UTC".into()),
+            |raw| serde_json::from_str(raw.get()).map_err(|_| invalid()),
+        )?;
+    let roster = employee_names(company.employees)?;
+    serde_json::to_string(&IssueContext { timezone, roster }).map_err(|_| invalid())
+}
+
+#[derive(Serialize)]
+struct IssueContext {
+    #[serde(rename = "timeZone")]
+    timezone: String,
+    roster: Vec<EmployeeName>,
+}
+
+fn employee_names(employees: Vec<Employee>) -> Result<Vec<EmployeeName>> {
+    employees
         .into_iter()
         .filter(|row| row.owner.is_none())
         .map(|row| {
@@ -125,6 +160,5 @@ pub fn primary_employee_names(root: &Path) -> Result<String> {
                 name: row.name.ok_or_else(invalid)?,
             })
         })
-        .collect::<Result<Vec<_>>>()?;
-    serde_json::to_string(&names).map_err(|_| invalid())
+        .collect()
 }

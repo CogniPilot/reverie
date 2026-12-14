@@ -1,4 +1,5 @@
 //! The Board HTTP client renders the server's cards and forwards its filters.
+pub(super) mod write;
 use super::{INVALID, Result, encode_component};
 use clap::{Args, Subcommand};
 use reverie_contracts::{
@@ -21,8 +22,8 @@ pub(super) enum Action {
         after_help = "Example\n  reverie office board list --owner 'Casey Lee' --status doing --fields id,title --json\nPipe an owner session with --session-stdin or use your laptop identity. --mine requires an employee session."
     )]
     List(Filters),
-    /// Read one card by its exact Board ID.
-    #[command(subcommand)]
+    /// Read, file, update or tag cards through the Board API.
+    #[command(subcommand, visible_alias = "issue")]
     Card(Card),
 }
 
@@ -49,6 +50,14 @@ pub(super) struct Filters {
 pub(super) enum Card {
     /// Show exactly one card without loading the full Board.
     Show { id: String },
+    /// File a card. The Office applies the current caller's planning permissions.
+    Add(Box<write::Add>),
+    /// Change several fields in a single revision. Omitted fields are kept.
+    Set(Box<write::Set>),
+    /// Move a card to a status. The Office requires reasons for blocked and wontdo.
+    Move(write::Move),
+    /// Add or remove tags using the exact revision that was read.
+    Tag(write::Tag),
 }
 
 impl Filters {
@@ -140,6 +149,7 @@ pub(super) fn report(action: &Action, json: bool, raw: &str) -> Result<(String, 
     }
     let text = match action {
         Action::Card(Card::Show { id }) => card_report(&board, id, *rev)?,
+        Action::Card(_) => return Err(INVALID),
         Action::Show(_) | Action::List(_) if json => {
             array(&board, "issues").ok_or(INVALID)?;
             String::new()

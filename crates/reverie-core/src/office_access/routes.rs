@@ -100,6 +100,7 @@ pub(super) const AGENT_ROUTES: &[&str] = &[
     "GET /api/board",
     "GET /api/board/capabilities",
     "GET /api/board/identity",
+    "GET /api/board/issue-context",
     "GET /api/board/issues",
     "GET /api/board/issues/:id",
     "GET /api/publication/credentials",

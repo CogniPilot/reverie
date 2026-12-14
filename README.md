@@ -72,6 +72,8 @@ reverie chat read "Office" --limit 10
 reverie employees list
 reverie employees show "Casey Lee"
 reverie office plans show "Codex Gmail"
+reverie office board card add --title "Review the release"
+reverie office board card set i-a1b2c3d4 --status doing --if-rev 12
 reverie office board list --status doing --fields id,title --json
 reverie office people list --session-stdin --json
 reverie office journal show expert-casey --session-stdin --json

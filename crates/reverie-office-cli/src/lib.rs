@@ -2,12 +2,18 @@
 mod board;
 pub mod chat;
 mod employee;
+mod frames;
 mod identity;
 mod journal;
 mod people;
 use clap::{Parser, Subcommand};
 use http::Uri;
 pub use identity::selected_worker_identity;
+
+/// Run a Board card client over the existing scoped agent transport.
+pub fn board_write_protocol() -> ExitCode {
+    board::write::run_protocol()
+}
 use reverie_contracts::js_json;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json, value::RawValue};
@@ -59,7 +65,7 @@ enum Action {
         after_help = "Example  reverie office journal show expert-casey --session-stdin --json\nUse the employee's full ID. A page with more entries gives the next --before cursor."
     )]
     Journal(journal::Action),
-    /// Read the Board or one exact card through the Office API.
+    /// Read the Board and file or update cards through the Office API.
     #[command(subcommand)]
     Board(board::Action),
     /// Discover channels visible to this identity.
@@ -216,9 +222,27 @@ pub enum Origin<'a> {
 
 /// One authenticated request issued by a supported Office command.
 pub struct OfficeRequest<'a> {
+    pub method: RequestMethod,
     pub url: &'a str,
     pub headers: &'a [(&'static str, String)],
     pub body: Option<&'a str>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestMethod {
+    Get,
+    Post,
+    Patch,
+}
+
+impl RequestMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Get => "GET",
+            Self::Post => "POST",
+            Self::Patch => "PATCH",
+        }
+    }
 }
 
 pub enum ReadError {
@@ -379,6 +403,11 @@ fn chat_command(
     loop {
         event = match event {
             chat::Event::Request(step) => match request(OfficeRequest {
+                method: if step.body.is_some() {
+                    RequestMethod::Post
+                } else {
+                    RequestMethod::Get
+                },
                 url: &format!("{base}{}", step.suffix()),
                 headers: &credentials.headers,
                 body: step.body.as_deref(),
@@ -430,7 +459,7 @@ fn chat_failure(as_json: bool, code: &str, message: &str, status: u8) -> ExitCod
 fn run(
     args: &Args,
     origin: Origin<'_>,
-    request: impl FnOnce(OfficeRequest<'_>) -> std::result::Result<String, ReadError>,
+    mut request: impl FnMut(OfficeRequest<'_>) -> std::result::Result<String, ReadError>,
 ) -> Result<(String, String)> {
     if matches!(args.command, Action::People(_) | Action::Journal(_)) && !args.session_stdin {
         return Err((
@@ -439,34 +468,15 @@ fn run(
         ));
     }
     let (base, Credentials { session, headers }) = connection(args.session_stdin, origin)?;
-    let dynamic_path;
-    let path: &str = match (&args.command, &session) {
-        (Action::Plans { command }, _) => {
-            dynamic_path = self::plans_path(command)?;
-            &dynamic_path
-        }
-        (Action::Journal(command), _) => {
-            dynamic_path = journal::path(command)?;
-            &dynamic_path
-        }
-        (Action::Board(command), _) => {
-            dynamic_path = board::path(command, args.json)?;
-            &dynamic_path
-        }
-        (Action::Employees(_), _) => "/api/company",
-        (Action::People(people::Action::List), _) => "/api/office/accounts",
-        (Action::Whoami, None) => "/api/office/me",
-        (Action::Inbox, Some(_)) => {
-            return Err((
-                "human_required",
-                "Use reverie agent chat summary for employee attention",
-            ));
-        }
-        (_, Some(_)) => "/api/v1/chatrooms?member=self",
-        (_, None) => "/api/v1/chatrooms",
-    };
+    if let Action::Board(board::Action::Card(card)) = &args.command
+        && !matches!(card, board::Card::Show { .. })
+    {
+        return board::write::run(card, &base, headers, session.is_some(), request);
+    }
+    let path = office_read_path(&args.command, session.is_some(), args.json)?;
     // Never redirect a session credential or substitute another identity.
     let outcome = request(OfficeRequest {
+        method: RequestMethod::Get,
         url: &format!("{base}{path}"),
         headers: &headers,
         body: None,
@@ -531,6 +541,26 @@ fn run(
         .map(|(data, text)| (data.to_string(), text))
 }
 
+fn office_read_path(action: &Action, worker: bool, json: bool) -> Result<String> {
+    let path = match (action, worker) {
+        (Action::Plans { command }, _) => return plans_path(command),
+        (Action::Journal(command), _) => return journal::path(command),
+        (Action::Board(command), _) => return board::path(command, json),
+        (Action::Employees(_), _) => "/api/company",
+        (Action::People(people::Action::List), _) => "/api/office/accounts",
+        (Action::Whoami, false) => "/api/office/me",
+        (Action::Inbox, true) => {
+            return Err((
+                "human_required",
+                "Use reverie agent chat summary for employee attention",
+            ));
+        }
+        (_, true) => "/api/v1/chatrooms?member=self",
+        (_, false) => "/api/v1/chatrooms",
+    };
+    Ok(path.into())
+}
+
 fn project(action: &Action, session: Option<&str>, data: &Value) -> Result<(Value, String)> {
     if let Action::Plans { command } = action {
         return plans_report(command, data);
@@ -581,7 +611,7 @@ fn project(action: &Action, session: Option<&str>, data: &Value) -> Result<(Valu
     Ok((json!({"rooms":visible}), lines.join("\n")))
 }
 
-/// Parse an Office read command and return the chosen output and exit status.
+/// Parse an Office command and return the chosen output and exit status.
 pub fn entry(
     raw: impl Iterator<Item = OsString>,
     origin: Origin<'_>,
