@@ -1,6 +1,6 @@
 //! Native status and device observations for an already admitted browser.
 use super::{Person, Reader, admit, now_ms, office_identity};
-use reverie_owner_sessions::OfficeSessions;
+use reverie_owner_sessions::{BrowserTicket, OfficeSessions};
 use reverie_store::owner_account::{Policy, status};
 use serde::Serialize;
 
@@ -8,6 +8,7 @@ pub(crate) struct CurrentStatus {
     pub(crate) scope: String,
     pub(crate) restricted: bool,
     pub(crate) account: office_identity::StatusObservation,
+    pub(crate) ticket: BrowserTicket,
 }
 
 pub(crate) async fn current_status(
@@ -33,6 +34,7 @@ pub(crate) async fn current_status(
             scope,
             account,
             restricted,
+            ticket,
         }),
     )
 }

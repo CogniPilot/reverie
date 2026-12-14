@@ -1,5 +1,5 @@
 //! First owner claim using the installed lock, account and policy marker.
-mod password_policy;
+pub(super) mod password_policy;
 use password_policy::check_password;
 pub use password_policy::{PasswordProblem, PolicyRequest};
 
@@ -46,14 +46,14 @@ pub fn primary_is_unclaimed(root: &Path) -> Result<bool> {
     is_unclaimed(&account_path(root, "owner"))
 }
 
-fn units(raw: Option<&RawValue>) -> Option<Vec<u16>> {
+pub(super) fn units(raw: Option<&RawValue>) -> Option<Vec<u16>> {
     let Value::String(value) = js_json::parse(raw?.get(), 1).ok()? else {
         return None;
     };
     Some(value)
 }
 
-fn username(raw: Option<&RawValue>) -> Option<String> {
+pub(super) fn username(raw: Option<&RawValue>) -> Option<String> {
     let value = units(raw)?;
     let name = String::from_utf16(trim(&value)).ok()?.to_lowercase();
     let valid = (2..=32).contains(&name.len())

@@ -32,6 +32,8 @@ const EXPIRED: Problem = Problem::new(401, "The sign-in expired; enter the passw
 const CHANGED: Problem = Problem::new(409, "The owner account or authenticator changed; try again");
 const INVALID: Problem = Problem::new(401, "Incorrect username, password, or code");
 
+mod credentials;
+
 #[derive(Deserialize)]
 pub(super) struct Password {
     #[serde(deserialize_with = "wire_units")]

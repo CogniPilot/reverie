@@ -164,6 +164,14 @@ fn buckets(throttles: Option<&RawValue>) -> Result<Fields> {
     )
 }
 
+pub(super) fn clear_bucket(fields: &mut Fields, bucket: &str) -> Result<()> {
+    let mut current = buckets(fields.get("throttles").map(Box::as_ref))?;
+    if current.shift_remove(bucket).is_some() {
+        set(fields, "throttles", &current)?;
+    }
+    Ok(())
+}
+
 fn read_state(raw: &RawValue) -> Result<Throttle> {
     serde_json::from_str(raw.get()).map_err(|_| invalid())
 }

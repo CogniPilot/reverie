@@ -36,17 +36,3 @@ export async function manageOwnerFactor(
   );
   return managementReceipt.parse(result);
 }
-
-export async function consumeOwnerFactor(
-  accountPath: string,
-  waitSeconds: number,
-  factor: OwnerFactor,
-  attempt: { accountId?: string; epoch: number; enabledAt: number; secret: string; code: string; nowMs: number },
-) {
-  const result = await runNativeCredential(
-    '--owner-credential',
-    [`consume-${factor}`, accountPath, String(Math.round(waitSeconds * 1000))],
-    { ...attempt, code: Buffer.from(attempt.code, 'utf8').toString('utf8') },
-  );
-  return z.enum(['accepted', 'bad_code', 'reused_code', 'changed']).parse(result);
-}

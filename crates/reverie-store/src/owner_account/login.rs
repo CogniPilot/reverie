@@ -15,6 +15,8 @@ use std::{
 };
 use subtle::ConstantTimeEq;
 
+pub mod credential_changes;
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct DeviceLookup {

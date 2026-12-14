@@ -315,6 +315,106 @@ fn account(username: &str, epoch: u64) -> Value {
 }
 
 #[tokio::test]
+async fn password_change_and_global_signout_only_revoke_the_selected_account() {
+    const NEXT: &str = "Synthetic branch and grove 49";
+    let data = Fixture::new();
+    let mut primary = account("owner", 1);
+    primary["mustChange"] = json!(true);
+    primary["future"] = json!({"metadata":"kept"});
+    let hash = format!("{:x}", Sha256::digest(b"proof"));
+    primary["devices"] = json!([
+        {"id":"kept","label":"Keep","hash":hash,"createdAt":1,"lastSeenAt":1,"expiresAt":9000000000000_u64},
+        {"id":"forgotten","label":"Forget","hash":hash,"createdAt":1,"lastSeenAt":1,"expiresAt":9000000000000_u64},
+    ]);
+    data.write("owner-auth.json", primary);
+    data.write(
+        &format!("people/{INVITED}/owner-auth.json"),
+        account("invited", 1),
+    );
+    data.roster(false);
+    let running = Running::start(&data.0).await;
+    let peer = running.login("invited", PASSWORD).await.cookie();
+    let original = running.login("owner", PASSWORD).await.cookie();
+    let sibling = running.login("owner", PASSWORD).await.cookie();
+    let origin = format!("http://{}", running.authority);
+    let cookies = format!("{original}; reverie_owner_device=kept.proof");
+    let body = json!({ "current":PASSWORD, "next":NEXT, "username":"new-owner" }).to_string();
+    let denied = running
+        .call(
+            "POST",
+            "/api/owner/password",
+            &body,
+            &[("cookie", &cookies), ("content-type", "application/json")],
+        )
+        .await;
+    assert_eq!(denied.status, 403);
+    let updated = running
+        .call(
+            "POST",
+            "/api/owner/password",
+            &body,
+            &[
+                ("cookie", &cookies),
+                ("content-type", "application/json"),
+                ("origin", &origin),
+            ],
+        )
+        .await;
+    assert_eq!(
+        updated.json,
+        json!({"success":true,"data":{"changed":true}})
+    );
+    let current = updated.cookie();
+    assert_eq!(running.me(&original).await.status, 401);
+    assert_eq!(running.me(&sibling).await.status, 401);
+    assert_eq!(running.me(&peer).await.status, 200);
+    assert_eq!(
+        running.me(&current).await.json["data"]["person"]["username"],
+        "new-owner"
+    );
+    let published: Value =
+        serde_json::from_slice(&fs::read(data.0.join("owner-auth.json")).unwrap()).unwrap();
+    assert_eq!(published["future"], json!({"metadata":"kept"}));
+    assert_eq!(published["epoch"], 2);
+    assert_eq!(published["devices"].as_array().unwrap().len(), 1);
+    assert_eq!(published["devices"][0]["id"], "kept");
+    let sibling = running.login("new-owner", NEXT).await.cookie();
+    assert_everywhere(&running, &origin, &current, &sibling, &peer).await;
+    running.stop().await;
+    let again = Running::start(&data.0).await;
+    assert_eq!(again.login("new-owner", PASSWORD).await.status, 401);
+    assert_eq!(again.login("new-owner", NEXT).await.status, 200);
+    let file: Value =
+        serde_json::from_slice(&fs::read(data.0.join("owner-auth.json")).unwrap()).unwrap();
+    assert_eq!(file["epoch"], 3);
+    assert_eq!(file["devices"], json!([]));
+    again.stop().await;
+}
+
+async fn assert_everywhere(
+    running: &Running,
+    origin: &str,
+    current: &str,
+    sibling: &str,
+    peer: &str,
+) {
+    let response = running
+        .call(
+            "POST",
+            "/api/owner/logout-everywhere",
+            "",
+            &[("origin", origin), ("cookie", current)],
+        )
+        .await;
+    assert_eq!(response.json["data"]["signedOut"], true);
+    assert_eq!(response.headers.get_all("set-cookie").iter().count(), 2);
+    for cookie in [current, sibling] {
+        assert_eq!(running.me(cookie).await.status, 401);
+    }
+    assert_eq!(running.me(peer).await.status, 200);
+}
+
+#[tokio::test]
 async fn native_owner_cookie_requires_origin_and_expires_across_epoch_and_restart() {
     let data = Fixture::new();
     data.write("owner-auth.json", account("owner", 1));

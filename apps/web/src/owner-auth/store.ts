@@ -19,7 +19,8 @@ import { promises as fs, statSync, lstatSync, readFileSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import type { PasswordHash } from '../types.js';
 import { OwnerAccountTransaction, type OwnerAccountAction } from './native-store.js';
-import { consumeOwnerFactor, manageOwnerFactor, type FactorAction, type OwnerFactor } from './native-factor.js';
+import { manageOwnerFactor, type FactorAction } from './native-factor.js';
+import { changeOwnerPassword, endOwnerSessions, type PasswordChange } from './native-credential-changes.js';
 import { ownerRetry, type RetryAction } from './native-retry.js';
 import { lookupLoginDevice, verifyOwnerLogin, type PasswordAttempt } from './native-login.js';
 import { nativeChallenge, type ChallengeAction } from './native-challenge.js';
@@ -154,13 +155,14 @@ export class OwnerAuthStore {
     return new OwnerAccountTransaction(file, this.lockWaitSeconds, action, marker);
   }
 
-  consumeFactor(expected: Pick<OwnerAccount, 'accountId' | 'epoch' | 'totp'>, factor: OwnerFactor, code: string, nowMs: number) {
-    const { accountId, epoch, totp } = expected;
-    if (!totp) return Promise.resolve('changed' as const);
-    const { enabledAt, secret } = totp;
-    return this.enqueue(async () => consumeOwnerFactor(await this.nativeAccountPath(false), this.lockWaitSeconds, factor, {
-      accountId, epoch, enabledAt, secret, code, nowMs,
-    }));
+  changePassword(expected: Pick<OwnerAccount, 'accountId' | 'epoch'>, input: PasswordChange, restricted: boolean, bucket: string, nowMs: number) {
+    return this.enqueue(async () => changeOwnerPassword(
+      await this.nativeAccountPath(false), this.lockWaitSeconds, expected, input, restricted, bucket, nowMs,
+    ));
+  }
+
+  endSessions(expected: Pick<OwnerAccount, 'accountId' | 'epoch'>) {
+    return this.enqueue(async () => endOwnerSessions(await this.nativeAccountPath(false), this.lockWaitSeconds, expected));
   }
 
   manageFactor(expected: Pick<OwnerAccount, 'accountId' | 'epoch' | 'totp'>, action: FactorAction, nowMs: number) {

@@ -10,6 +10,7 @@ pub mod devices;
 pub mod factor;
 mod fields;
 pub mod login;
+pub use login::credential_changes;
 pub mod manage_factor;
 pub mod office_identity;
 pub mod password;
@@ -30,6 +31,15 @@ const MARKER: &str = "owner-auth.policy";
 pub struct Revision {
     account_id: Option<String>,
     epoch: u64,
+}
+
+impl Revision {
+    pub fn with_epoch(&self, epoch: u64) -> Self {
+        Self {
+            account_id: self.account_id.clone(),
+            epoch,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]

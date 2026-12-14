@@ -1,0 +1,122 @@
+//! Bind credential mutations and replacement cookies to the admitted browser.
+use super::{Accounts, CHANGED, LOCK_WAIT, Problem, admit, now_ms, retry, signin, store};
+use crate::owner_identity::CurrentStatus;
+use reverie_owner_sessions::{BrowserTicket, OfficeSessions};
+use reverie_store::owner_account::{
+    credential_changes::{self, Input, Receipt, Request},
+    retry as attempts,
+};
+use tokio::sync::MutexGuard;
+
+const SIGN_IN: Problem = Problem::new(401, "Sign in first");
+
+impl Accounts {
+    pub(in crate::office_http) fn change_password(
+        &mut self,
+        browser: CurrentStatus,
+        input: Input,
+        device_cookie: Option<String>,
+    ) -> Result<String, Problem> {
+        self.require_live(&browser.ticket)?;
+        let account = store(signin::current(&self.root, browser.scope.clone()))?
+            .filter(|current| current.revision == browser.account.revision)
+            .ok_or(CHANGED)?;
+        if let Some(name) = input.requested_username()
+            && !store(signin::username_available(
+                &self.root,
+                &browser.scope,
+                &name,
+            ))?
+        {
+            return Err(Problem::new(409, "That login username is already in use"));
+        }
+        let bucket = browser.ticket.retry_bucket();
+        admit(&account, &bucket)?;
+        let request = Request {
+            expected: account.revision.clone(),
+            input,
+            now_ms: now_ms(),
+            restricted: browser.restricted,
+            device_cookie,
+            bucket: bucket.clone(),
+        };
+        let mut fence = None;
+        let result =
+            credential_changes::change_password_if(&account.path, LOCK_WAIT, &request, || {
+                let sessions = self.sessions.blocking_lock();
+                if !sessions.browser_is_live(&browser.ticket, now_ms()) {
+                    return false;
+                }
+                fence = Some(sessions);
+                true
+            });
+        match store(result)? {
+            Receipt::Updated { epoch, .. } => {
+                self.replace_cookie(&browser, epoch, fence.ok_or(Problem::UNAVAILABLE)?)
+            }
+            Receipt::NeedsFactor => Err(Problem::new(
+                400,
+                "Enter a code from your authenticator app",
+            )),
+            Receipt::SamePassword => Err(Problem::new(
+                400,
+                "Choose a password different from the current one",
+            )),
+            Receipt::Weak { reason } => Err(Problem::new(400, reason.message())),
+            Receipt::InvalidUsername => Err(Problem::new(
+                400,
+                "Usernames are 2-32 of a-z 0-9 _ - and start alphanumeric",
+            )),
+            Receipt::WrongPassword | Receipt::BadCode | Receipt::ReusedCode => {
+                match retry(&account, &bucket, attempts::Action::Failure)? {
+                    attempts::Receipt::Failed { .. } => Err(Problem::new(401, "Wrong credentials")),
+                    attempts::Receipt::Changed => Err(CHANGED),
+                    _ => Err(Problem::UNAVAILABLE),
+                }
+            }
+            Receipt::Changed => Err(CHANGED),
+        }
+    }
+
+    fn require_live(&self, ticket: &BrowserTicket) -> Result<(), Problem> {
+        self.sessions
+            .blocking_lock()
+            .browser_is_live(ticket, now_ms())
+            .then_some(())
+            .ok_or(SIGN_IN)
+    }
+
+    fn replace_cookie(
+        &self,
+        browser: &CurrentStatus,
+        epoch: u64,
+        mut sessions: MutexGuard<'_, OfficeSessions>,
+    ) -> Result<String, Problem> {
+        sessions.clear_browser_scope(&browser.scope);
+        let expected = browser.account.revision.with_epoch(epoch);
+        let current = store(signin::current(&self.root, browser.scope.clone()))?
+            .filter(|account| account.revision == expected && !account.must_change)
+            .ok_or(CHANGED)?;
+        store(sessions.issue_browser(&current.scope, now_ms(), current.session()))?
+            .ok_or(Problem::retry(false, 1))
+    }
+
+    pub(in crate::office_http) fn sign_out_everywhere(
+        &mut self,
+        browser: CurrentStatus,
+    ) -> Result<(), Problem> {
+        self.require_live(&browser.ticket)?;
+        let account = store(signin::current(&self.root, browser.scope.clone()))?.ok_or(CHANGED)?;
+        if !store(credential_changes::sign_out_everywhere(
+            &account.path,
+            LOCK_WAIT,
+            &browser.account.revision,
+        ))? {
+            return Err(CHANGED);
+        }
+        self.sessions
+            .blocking_lock()
+            .clear_browser_scope(&browser.scope);
+        Ok(())
+    }
+}

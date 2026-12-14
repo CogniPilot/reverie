@@ -94,6 +94,22 @@ pub fn current(root: &Path, scope: String) -> Result<Option<Candidate>> {
     candidate(root, scope)
 }
 
+/// Reserve the usernames of all installed human accounts, including disabled people.
+pub fn username_available(root: &Path, scope: &str, username: &str) -> Result<bool> {
+    let primary = candidate(root, "owner".to_owned())?;
+    if scope != "owner" && primary.is_some_and(|account| account.username == username) {
+        return Ok(false);
+    }
+    for person in read_people(root)? {
+        if person.id != scope
+            && candidate(root, person.id)?.is_some_and(|account| account.username == username)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Unknown names still verify against the primary credential and share its retry budget.
 pub fn select(root: &Path, username: &str) -> Result<Option<Candidate>> {
     let primary = candidate(root, "owner".to_owned())?;

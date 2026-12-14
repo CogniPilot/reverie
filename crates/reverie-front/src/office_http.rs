@@ -135,6 +135,15 @@ impl Office {
                 let input = read_json(request).await?;
                 self.login(move |auth| auth.second_factor(input)).await
             }
+            (&Method::POST, "/api/owner/password") => {
+                if !proof.same_origin {
+                    return Err(Problem::ORIGIN);
+                }
+                let browser = self.current_browser(proof.token).await?;
+                let device = proof.device.map(str::to_owned);
+                self.change_password(browser, device, request).await
+            }
+            (&Method::POST, "/api/owner/logout-everywhere") => self.logout_everywhere(proof).await,
             (&Method::POST, "/api/owner/logout") => self.logout(proof).await,
             _ => Err(Problem::new(404, "Office route is unavailable")),
         }
@@ -192,15 +201,53 @@ impl Office {
         &self,
         token: Option<&str>,
     ) -> Result<owner_identity::CurrentStatus, Problem> {
-        let mut sessions = self.sessions.lock().await;
-        let current = owner_identity::current_status(&self.reader, &mut sessions, token)
-            .await
-            .map_err(|_| Problem::UNAVAILABLE)?
-            .ok_or(Problem::new(401, "Sign in as the owner"))?;
+        let current = self.current_browser(token).await?;
         if current.restricted {
             return Err(Problem::new(403, "Change the one-time password first"));
         }
         Ok(current)
+    }
+
+    async fn current_browser(
+        &self,
+        token: Option<&str>,
+    ) -> Result<owner_identity::CurrentStatus, Problem> {
+        let mut sessions = self.sessions.lock().await;
+        owner_identity::current_status(&self.reader, &mut sessions, token)
+            .await
+            .map_err(|_| Problem::UNAVAILABLE)?
+            .ok_or(Problem::new(401, "Sign in first"))
+    }
+
+    async fn change_password(
+        &self,
+        browser: owner_identity::CurrentStatus,
+        device: Option<String>,
+        request: Request<Incoming>,
+    ) -> Result<Reply, Problem> {
+        let input = read_json(request).await?;
+        let token = self
+            .run_account(move |auth| auth.change_password(browser, input, device))
+            .await?;
+        let mut reply = success(json!({ "changed": true }));
+        with_cookie(
+            &mut reply,
+            self.site.session_cookie(&token, MAX_AGE_SECONDS),
+        )?;
+        Ok(reply)
+    }
+
+    async fn logout_everywhere(&self, proof: BrowserHeaders<'_>) -> Result<Reply, Problem> {
+        if !proof.same_origin {
+            return Err(Problem::ORIGIN);
+        }
+        let browser = self.device_access(proof.token).await?;
+        self.run_account(move |auth| auth.sign_out_everywhere(browser))
+            .await?;
+        let mut reply = success(json!({ "signedOut": true }));
+        with_cookie(&mut reply, self.site.session_cookie("", 0))?;
+        with_cookie(&mut reply, self.site.device_cookie("", 0))?;
+        Ok(reply)
     }
 
     async fn revoke_device(&self, proof: BrowserHeaders<'_>, path: &str) -> Result<Reply, Problem> {

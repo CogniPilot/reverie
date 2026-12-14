@@ -25,14 +25,13 @@ import type { ServerResponse } from 'node:http';
 import type { BrowserInputIdentity } from '../browser-input-identity.js';
 import { z } from 'zod';
 import type { Socket } from 'node:net';
-import { hashPassword, verifyPasswordHash, normalizeUsername, isValidUsername } from '../user-store.js';
+import { verifyPasswordHash, normalizeUsername, isValidUsername } from '../user-store.js';
 import {
   otpauthUrl,
   sha256,
 } from './crypto.js';
 import type { FactorAction } from './native-factor.js';
 import type { RememberedDevice } from './native-device.js';
-import { passwordProblem } from './native-setup.js';
 export { passwordProblem } from './native-setup.js';
 import { resolveNativeChallenge, type ChallengeAction } from './native-challenge.js';
 import type { RouteChannel } from '../rust-routes/channel.js';
@@ -615,10 +614,8 @@ export class OwnerAuthService {
 
   /** Every session, pending sign-in and remembered device ends, here and in other browsers. */
   async logoutEverywhere(ip?: string): Promise<void> {
-    await this.deps.store.update((account) => {
-      account.epoch++;
-      account.devices = [];
-    });
+    if (!(await this.deps.store.endSessions(this.requireAccount())))
+      throw new OwnerAuthError('The owner account changed; try again', 409);
     this.invalidateSessions();
     await this.audit('logout_everywhere', { ip });
   }
@@ -638,40 +635,29 @@ export class OwnerAuthService {
     if (!session) throw new OwnerAuthError('Sign in first', 401);
     const bucket = `ses:${sha256(String(token)).slice(0, 16)}`;
     return this.attempt(bucket, true, async (account) => {
-      const currentPassword = String(input.current ?? '');
-      if (!(await verifyPasswordHash(currentPassword, account.password))) {
-        return this.fail(account, bucket, 'password_change_failed', 'bad_current_password', ip);
+      const receipt = await this.deps.store.changePassword(account, input, session.restricted, bucket, this.now());
+      switch (receipt.outcome) {
+        case 'wrong_password':
+        case 'bad_code':
+        case 'reused_code':
+          return this.fail(account, bucket, 'password_change_failed',
+            receipt.outcome === 'wrong_password' ? 'bad_current_password' : receipt.outcome, ip);
+        case 'invalid_username':
+          throw new OwnerAuthError('Usernames are 2-32 of a-z 0-9 _ - and start alphanumeric', 400);
+        case 'same_password':
+          throw new OwnerAuthError('Choose a password different from the current one', 400);
+        case 'weak':
+          throw new OwnerAuthError(receipt.reason, 400);
+        case 'needs_factor':
+          throw new OwnerAuthError('Enter a code from your authenticator app', 400);
+        case 'changed':
+          throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
       }
-      // Username and password commit together; invalid choices consume no authenticator code.
-      if (input.username !== undefined && typeof input.username !== 'string')
-        throw new OwnerAuthError('Usernames are 2-32 of a-z 0-9 _ - and start alphanumeric', 400);
-      const username = input.username === undefined ? account.username : normalizeUsername(input.username);
-      if (!isValidUsername(username))
-        throw new OwnerAuthError('Usernames are 2-32 of a-z 0-9 _ - and start alphanumeric', 400);
-      const text = String(input.next ?? '');
-      if (text === currentPassword) throw new OwnerAuthError('Choose a password different from the current one', 400);
-      const problem = await passwordProblem(text, username);
-      if (problem) throw new OwnerAuthError(problem, 400);
-      if (account.totp && !session.restricted) {
-        if (!input.code) throw new OwnerAuthError('Enter a code from your authenticator app', 400);
-        await this.useTotpCode(account, input.code, bucket, 'password_change_failed', ip);
-      }
-      const hash = await hashPassword(text, OWNER_SCRYPT_PARAMS);
-      const keepDevice = await this.deps.store.loginDevice(account, input.deviceCookie, this.now());
-      const updated = await this.deps.store.update((a) => {
-        requireCurrentAuthenticator(account, a);
-        a.username = username;
-        a.password = hash;
-        a.mustChange = false;
-        delete a.oneTimeExpiresAt;
-        a.passwordChangedAt = this.now();
-        a.epoch++;
-        a.devices = a.devices.filter((d) => d.id === keepDevice);
-        return a;
-      });
       this.invalidateSessions();
-      await this.succeed(updated, bucket);
-      await this.audit('password_changed', { ip, kept_device: !!keepDevice });
+      const updated = this.deps.store.readCurrent();
+      if (!updated || updated.accountId !== account.accountId || updated.epoch !== receipt.epoch)
+        throw new OwnerAuthError('The owner account changed; sign in again', 409);
+      await this.audit('password_changed', { ip, kept_device: receipt.keptDevice });
       return this.newSession(updated);
     });
   }
@@ -745,14 +731,6 @@ export class OwnerAuthService {
       await this.succeed(account, bucket);
       await this.audit('totp_disabled', { ip });
     });
-  }
-
-  /** Accept a current TOTP code exactly once: the step check and its recording are one write. */
-  private async useTotpCode(account: OwnerAccount, code: string, bucket: string, event: string, ip?: string): Promise<void> {
-    if (!account.totp) throw new OwnerAuthError('Two-factor is not enabled', 400);
-    const outcome = await this.deps.store.consumeFactor(account, 'totp', String(code ?? '').trim(), this.now());
-    if (outcome === 'bad_code' || outcome === 'reused_code') return this.fail(account, bucket, event, outcome, ip);
-    if (outcome === 'changed') throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
   }
 
   // ── remembered devices ──────────────────────────────────────────────────────

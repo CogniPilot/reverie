@@ -35,6 +35,10 @@ impl BrowserTicket {
     pub fn scope(&self) -> &str {
         &self.scope
     }
+
+    pub fn retry_bucket(&self) -> String {
+        format!("ses:{}", &self.key[..16])
+    }
 }
 
 pub enum BrowserAccess {
@@ -116,6 +120,12 @@ impl OfficeSessions {
         scopes
     }
 
+    pub fn clear_browser_scope(&mut self, scope: &str) {
+        if self.accounts.remove(scope).is_some() {
+            self.revocations = self.revocations.wrapping_add(1);
+        }
+    }
+
     /// A changed sequence tells the transport owner to check tracked sessions after an explicit revocation.
     pub fn revocations(&self) -> u64 {
         self.revocations
@@ -167,9 +177,7 @@ impl OfficeSessions {
 
     fn run(&mut self, scope: &str, request: Request) -> Result<Receipt, Error> {
         if matches!(request, Request::Clear) {
-            if self.accounts.remove(scope).is_some() {
-                self.revocations = self.revocations.wrapping_add(1);
-            }
+            self.clear_browser_scope(scope);
             return Ok(Receipt::Cleared);
         }
         if let Some(sessions) = self.accounts.get_mut(scope) {

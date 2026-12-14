@@ -51,7 +51,10 @@ impl PolicyRequest {
     }
 }
 
-pub(super) fn check_password(password: &[u16], username: &str) -> Option<PasswordProblem> {
+pub(in crate::owner_account) fn check_password(
+    password: &[u16],
+    username: &str,
+) -> Option<PasswordProblem> {
     if password.len() < 12 {
         return Some(PasswordProblem::TooShort);
     }

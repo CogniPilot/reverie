@@ -2,7 +2,9 @@
 use super::password;
 use reverie_store::{
     StoreError, StoreFault,
-    owner_account::{devices, factor, login, manage_factor, retry, setup, status},
+    owner_account::{
+        credential_changes, devices, factor, login, manage_factor, retry, setup, status,
+    },
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -90,6 +92,17 @@ fn command(args: &[OsString]) -> Result<()> {
         }
         Some("status") => return send(status::read(path, &read()?).map_err(store_error)?),
         Some("setup") => return send(setup::claim(path, wait, &read()?).map_err(store_error)?),
+        Some("change-password") => {
+            return send(
+                credential_changes::change_password(path, wait, &read()?).map_err(store_error)?,
+            );
+        }
+        Some("logout-everywhere") => {
+            return send(
+                credential_changes::sign_out_everywhere(path, wait, &read()?)
+                    .map_err(store_error)?,
+            );
+        }
         Some("manage") => {
             return send(manage_factor::manage(path, wait, &read()?).map_err(store_error)?);
         }

@@ -101,7 +101,7 @@ fn commit(outcome: Outcome, fields: &Fields) -> Result<Edit> {
     Ok((outcome, Some(encode(fields)?)))
 }
 
-fn set_step(fields: &mut Fields, step: u64) -> Result<()> {
+pub(super) fn set_step(fields: &mut Fields, step: u64) -> Result<()> {
     let raw = fields.get("totp").ok_or_else(invalid)?;
     let mut authenticator = read_fields(raw.get().as_bytes())?;
     set(&mut authenticator, "lastStep", &step)?;
