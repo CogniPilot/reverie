@@ -199,6 +199,11 @@ fn revocation_refuses_next_input_and_closes_only_owned_attach() {
 }
 #[test]
 fn stale_socket_recovery_preserves_live_foreign_and_non_socket_entries() {
+    if crate::test_process::isolate_case(
+        "worker_viewer::tests::stale_socket_recovery_preserves_live_foreign_and_non_socket_entries",
+    ) {
+        return;
+    }
     let fixture = Fixture::new();
     let path = fixture.root.join("viewer.sock");
     let owner =

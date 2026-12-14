@@ -488,9 +488,10 @@ fn chunked_reads_reset_inactivity_timer_and_may_exceed_total_timeout() {
 }
 #[test]
 fn inactivity_times_out_but_http_failure_does_not_drain_stalled_body() {
-    for status in ["200 OK", "500 Failed"] {
+    for (status, success) in [("200 OK", true), ("500 Failed", false)] {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
+        let (finished, waiting) = mpsc::channel();
         let thread = thread::spawn(move || {
             let (mut socket, _) = listener.accept().unwrap();
             observed(&mut socket);
@@ -499,20 +500,36 @@ fn inactivity_times_out_but_http_failure_does_not_drain_stalled_body() {
                 "HTTP/1.1 {status}\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\n"
             )
             .unwrap();
-            thread::sleep(Duration::from_millis(350));
+            waiting.recv_timeout(Duration::from_secs(5))
         });
         let mut embedder = embedder(url);
-        embedder.config.timeout = Duration::from_millis(150);
-        let started = std::time::Instant::now();
-        let result = embedder.request_embedding("text", EmbeddingKind::Document);
-        assert!(result.is_err());
-        if status.starts_with("500") {
-            assert!(matches!(result, Err(LlamaError::HttpStatus(500))));
-            assert!(started.elapsed() < Duration::from_millis(130));
+        embedder.config.timeout = if success {
+            Duration::from_millis(300)
         } else {
-            assert!(started.elapsed() >= Duration::from_millis(150));
+            Duration::from_secs(10)
+        };
+        let result = embedder.request_embedding("text", EmbeddingKind::Document);
+        // The server keeps the body open until the client finishes. The failure-status
+        // case must finish before the server's watchdog, which precedes the client timeout.
+        finished.send(()).unwrap();
+        thread.join().unwrap().unwrap();
+        if success {
+            let error = result.unwrap_err();
+            let mut causes =
+                std::iter::successors(Some(&error as &dyn std::error::Error), |error| {
+                    error.source()
+                });
+            assert!(
+                causes.any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io| io.kind() == std::io::ErrorKind::TimedOut)
+                }),
+                "expected a body inactivity timeout: {error:?}"
+            );
+        } else {
+            assert!(matches!(result, Err(LlamaError::HttpStatus(500))));
         }
-        thread.join().unwrap();
     }
 }
 #[test]
