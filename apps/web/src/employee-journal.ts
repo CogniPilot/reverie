@@ -53,30 +53,6 @@ export class EmployeeJournalError extends Error {
   }
 }
 
-/** Conservative write veto from the turn message, never a write grant (same phrases as the hands journal). */
-/**
- * A turn that asks for no writes. Explicit directives ("this turn is read-only", "read only:", "don't write") always
- * count, whatever follows them. Otherwise "read-only" that only describes the work (a read-only review or data point,
- * read-only from source) is not such a request, so the assignment can still be journaled.
- */
-export function readOnlyRequest(text: string): boolean {
-  const dash = '[\\s\\-‐-―]+';
-  const directive = new RegExp(`\\b(?:this|the)\\s+(?:turn|message|request|reply|session|task|one)\\s+(?:is|stays|remains|must\\s+be|should\\s+be)\\s+read${dash}only\\b`
-    + `|(?:^|[.!?\\n]\\s*)read${dash}only\\s*(?:[:,.!]|$)`, 'i');
-  const descriptive = new RegExp(`\\bread${dash}only\\s+(?:diagnos[ie]s|inventory|inventories|reviews?|checks?|audits?|analys[ie]s|investigations?|`
-    + `inspections?|data\\s+points?|scope|access|sources?|gates?|copy|view|probes?|pass|reports?|look|from\\s+(?:the\\s+)?(?:source|code))\\b`, 'gi');
-  // Emphasis and code marks never change meaning: "is **read-only** from source" is still a directive.
-  const plain = text.replace(/[*_`~]+/g, '');
-  if (directive.test(plain)) return true;
-  return /\bread[\s\-‐-―]+only\b/i.test(plain.replace(descriptive, ''))
-    || /\b(?:do\s+not|don't|don’t|never)\s+(?:write|commit)\b|\b(?:do\s+not|don't|don’t|never)\s+(?:create|save)\s+(?:a\s+)?journal\b/i.test(plain);
-}
-
-/** An explicit request to keep something, never inferred from topic. "Do you remember" is recall. */
-export function asksToRemember(text: string): boolean {
-  return /\bremember\s+(?:this|that|it|to)\b|\b(?:save|note|journal|log)\s+(?:this|that|it)\b|\bwrite\s+(?:this|that|it)\s+down\b|\b(?:don't|don’t|do\s+not)\s+forget\b|\bkeep\s+(?:this|that|it)\s+in\s+mind\b|\b(?:add|put)\s+(?:this|that|it)\s+(?:to|in)\s+(?:your\s+)?journal\b/i.test(text);
-}
-
 /** A chat message and words quoted from it: the server checks the quote. */
 export interface JournalChatSource { roomId: string; id: string; quote: string }
 /** Anything else (a commit, a report, a URL): kept as given and always shown as unverified, never as a checked quote. */
@@ -411,12 +387,13 @@ export class EmployeeJournalStore {
     try { draft = validateDraft(input.draft); } catch (err) { return refuse(400, (err as Error).message, 'JOURNAL_INVALID'); }
     pass();
     const turn = read(input.roomId, input.turnId);
-    if (!turn) return refuse(403, 'turn message is not readable by this employee', 'JOURNAL_TURN_UNREADABLE');
-    if (turn.fromSelf) return refuse(403, 'turn must be a message from someone else, not this employee', 'JOURNAL_TURN_SELF');
+    const admission = nativeOffice().officeJournalTurn(turn?.text, turn?.fromSelf ?? false, draft.annotations?.reason !== undefined);
+    if (!turn || admission.gate === 'turnUnavailable') return refuse(403, 'turn message is not readable by this employee', 'JOURNAL_TURN_UNREADABLE');
+    if (admission.gate === 'authoredByCaller') return refuse(403, 'turn must be a message from someone else, not this employee', 'JOURNAL_TURN_SELF');
     pass();
-    if (readOnlyRequest(turn.text)) return refuse(403, 'turn message is read-only; no journal write', 'JOURNAL_READ_ONLY');
+    if (admission.gate === 'readOnly') return refuse(403, 'turn message is read-only; no journal write', 'JOURNAL_READ_ONLY');
     pass();
-    if (draft.annotations?.reason === undefined && !asksToRemember(turn.text))
+    if (admission.gate !== 'allowed')
       return refuse(403, 'save_needs_reason_this_turn', 'JOURNAL_NEEDS_REASON');
     pass();
     const { checks, windowFailure, quoteFailure } = reviewSources(draft.sources, read, turn.at);

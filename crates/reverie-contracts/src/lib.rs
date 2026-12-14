@@ -23,6 +23,7 @@ pub mod hands_prompt;
 pub mod hands_web;
 pub mod host_jobs;
 pub mod human_protocol;
+pub mod journal_intent;
 pub mod js_json;
 pub mod kernel_accounting;
 pub mod kernel_mounts;

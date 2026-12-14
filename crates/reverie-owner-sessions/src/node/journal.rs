@@ -1,7 +1,29 @@
 //! Adapt observations from the Office chat reader to native citation policy.
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
+use reverie_contracts::journal_intent;
 use reverie_core::journal_source::{Observation, Verdict};
+
+#[napi(object)]
+pub struct OfficeJournalTurn {
+    pub gate: String,
+    pub read_only: bool,
+    pub asks_to_remember: bool,
+}
+
+#[napi]
+pub fn office_journal_turn(
+    text: Option<Utf16String>,
+    from_self: bool,
+    has_reason: bool,
+) -> OfficeJournalTurn {
+    let (gate, intent) = journal_intent::evaluate(text.as_deref(), from_self, has_reason);
+    OfficeJournalTurn {
+        gate: gate.name().into(),
+        read_only: intent.is_some_and(|turn| turn.read_only),
+        asks_to_remember: intent.is_some_and(|turn| turn.asks_to_remember),
+    }
+}
 
 #[napi(object)]
 pub struct OfficeJournalSource {

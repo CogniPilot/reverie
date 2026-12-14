@@ -151,6 +151,12 @@ interface NativeJournalSource {
   at?: number;
 }
 
+interface NativeJournalTurn {
+  gate: 'turnUnavailable' | 'authoredByCaller' | 'readOnly' | 'needsReason' | 'allowed';
+  readOnly: boolean;
+  asksToRemember: boolean;
+}
+
 interface NativeJournalReview {
   sources: {
     status: 'checked' | 'unverified';
@@ -172,6 +178,7 @@ interface OfficeModule {
   officeChatDatabaseImport(json: string, archive: string, destination: string): string;
   officeChatDatabaseRebuild(archive: string, destination: string): string;
   officeChatJournalAudit(directory: string, plainOnly: boolean, standingOnly: boolean): string;
+  officeJournalTurn(text: string | undefined, fromSelf: boolean, hasReason: boolean): NativeJournalTurn;
   officeJournalSources(sources: NativeJournalSource[], read: boolean, turnAt: number | undefined,
     sharedWithAnother: boolean): NativeJournalReview;
   officeChatDatabaseCheck(file: string): Promise<string>;
@@ -245,7 +252,7 @@ export function nativeOffice(): OfficeModule {
     'officeChatRecent', 'officeChatUnread', 'officeChatCrossing',
     'OfficePendingDeliveries',
     'OfficeChatDatabase', 'officeChatDatabaseCheck', 'officeChatDatabaseBackup',
-    'officeChatDatabaseImport', 'officeChatDatabaseRebuild', 'officeChatJournalAudit', 'officeJournalSources',
+    'officeChatDatabaseImport', 'officeChatDatabaseRebuild', 'officeChatJournalAudit', 'officeJournalTurn', 'officeJournalSources',
     'OfficeChatArchive', 'OfficeChatRegistry', 'OfficeChatReads', 'OfficeChatCursors',
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');

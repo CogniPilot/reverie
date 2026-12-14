@@ -4,15 +4,18 @@ import { createRequire } from 'node:module';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 const require = createRequire(import.meta.url);
 import {
-  asksToRemember, EmployeeJournalError, EmployeeJournalStore, JOURNAL_IMPORT_MAX, JOURNAL_PROJECT_SAVES_PER_DAY, JOURNAL_SAVES_PER_HOUR, projectInterpretation, RECALL_MAX_BYTES, RECALL_MAX_ENTRIES, readOnlyRequest, validateDraft,
+  EmployeeJournalError, EmployeeJournalStore, JOURNAL_IMPORT_MAX, JOURNAL_PROJECT_SAVES_PER_DAY, JOURNAL_SAVES_PER_HOUR, projectInterpretation, RECALL_MAX_BYTES, RECALL_MAX_ENTRIES, validateDraft,
   type JournalMessage, type ReadVisibleMessage,
 } from '../src/employee-journal.js';
 
 const ROOM = 'room-one';
 const OWNER = 'owner';
 const SELF = 'employee-one';
+const readOnlyRequest = (text: string) => nativeOffice().officeJournalTurn(text, false, false).readOnly;
+const asksToRemember = (text: string) => nativeOffice().officeJournalTurn(text, false, false).asksToRemember;
 
 describe('employee journal store', () => {
   let clock: number; let store: EmployeeJournalStore; let messages: Map<string, JournalMessage>;
