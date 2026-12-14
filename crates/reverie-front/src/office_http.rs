@@ -106,11 +106,13 @@ struct Office {
     reader: owner_identity::Reader,
     sessions: Arc<Mutex<OfficeSessions>>,
     auth: Arc<Mutex<Accounts>>,
+    structured_decision_writes: bool,
 }
 
 impl Office {
     fn new(address: SocketAddr, root: PathBuf, tls: bool, setup: setup::Gate) -> Self {
         let sessions = Arc::new(Mutex::new(OfficeSessions::default()));
+        let structured_decision_writes = reverie_store::board::structured_decision_writes(&root);
         Self {
             site: Site::new(address, tls),
             reader: owner_identity::Reader::with_setup(
@@ -120,6 +122,7 @@ impl Office {
             ),
             auth: Arc::new(Mutex::new(Accounts::new(root, sessions.clone(), setup))),
             sessions,
+            structured_decision_writes,
         }
     }
 

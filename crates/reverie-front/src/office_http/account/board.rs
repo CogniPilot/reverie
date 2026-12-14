@@ -1,19 +1,20 @@
 //! Keep the authenticated primary owner live through the native Board write.
 use super::{Accounts, CHANGED, CurrentStatus, Problem, now_ms, signin, store};
 use crate::office_http::board::UNCONFIRMED;
-use reverie_contracts::{board_issues::BoardError, board_state::cards::Command};
+use reverie_contracts::board_issues::BoardError;
 use reverie_store::{
-    StoreError, board,
+    StoreError,
+    board::{self, OwnerChange},
     owner_account::office_identity::{Role, primary_profile},
 };
 
 const UNAVAILABLE: Problem = Problem::new(503, "The committed Board is unavailable");
 
 impl Accounts {
-    pub(in crate::office_http) fn write_board_card(
+    pub(in crate::office_http) fn write_board_change(
         &self,
         browser: CurrentStatus,
-        command: &Command,
+        change: OwnerChange<'_>,
         target: Option<&str>,
     ) -> Result<Result<String, BoardError>, Problem> {
         if browser.scope != "owner"
@@ -28,15 +29,15 @@ impl Accounts {
         let candidate = store(signin::current(&self.root, browser.scope.clone()))?
             .filter(|current| current.revision == browser.account.revision && !current.must_change)
             .ok_or(CHANGED)?;
-        let name = if command.records_track() {
+        let name = if change.needs_name() {
             primary_profile(&self.root).map_err(board_error)?.name
         } else {
             None
         }
         .unwrap_or_else(|| "owner".encode_utf16().collect());
-        board::write_owner_card(
+        board::write_owner_change(
             &self.root,
-            command,
+            change,
             target,
             &name,
             now_ms(),

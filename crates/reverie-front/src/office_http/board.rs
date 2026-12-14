@@ -9,11 +9,12 @@ use crate::{
 };
 use hyper::{Method, Request as HttpRequest, Uri, body::Incoming};
 use reverie_contracts::{
+    board_decisions::{Command as DecisionCommand, Kind as DecisionKind},
     board_issues::BoardError,
     board_state::cards::{Command, Kind},
 };
 use reverie_store::{
-    board,
+    board::{self, OwnerChange},
     owner_account::office_identity::{Role, primary_employee_names, primary_issue_context},
 };
 use serde_json::{Map, Value, json, value::RawValue};
@@ -21,6 +22,7 @@ use std::path::Path;
 use tokio::time::timeout;
 
 const ISSUES: &str = "/api/board/issues";
+const DECISIONS: &str = "/api/board/decisions";
 const UNAVAILABLE: Problem = Problem::new(503, "The committed Board is unavailable");
 pub(super) const UNCONFIRMED: Problem = Problem::new(
     503,
@@ -31,25 +33,29 @@ const INVALID_QUERY: Problem = Problem::new(400, "Invalid Board query");
 const MAX_BOARD_BODY: usize = 1024 * 1024;
 
 pub(super) struct WriteRoute {
-    kind: Kind,
+    kind: WriteKind,
     id: Option<String>,
+}
+
+enum WriteKind {
+    Card(Kind),
+    Decision(DecisionKind),
 }
 
 impl WriteRoute {
     pub(super) fn at(method: &Method, uri: &Uri) -> Option<Result<Self, Problem>> {
         let path = uri.path();
-        if *method == Method::POST && path == ISSUES {
-            return Some(Ok(Self {
-                kind: Kind::Create,
-                id: None,
-            }));
+        if *method == Method::POST {
+            let kind = match path {
+                ISSUES => Some(WriteKind::Card(Kind::Create)),
+                DECISIONS => Some(WriteKind::Decision(DecisionKind::Add)),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                return Some(Ok(Self { kind, id: None }));
+            }
         }
-        let tail = path.strip_prefix("/api/board/issues/")?;
-        let (kind, id) = match *method {
-            Method::PATCH => (Kind::Edit, tail),
-            Method::POST => (Kind::Track, tail.strip_suffix("/track")?),
-            _ => return None,
-        };
+        let (kind, id) = write_target(method, path)?;
         if id.is_empty() || id.contains('/') {
             return None;
         }
@@ -59,6 +65,26 @@ impl WriteRoute {
                 .ok_or(INVALID_ID),
         )
     }
+}
+
+fn write_target<'a>(method: &Method, path: &'a str) -> Option<(WriteKind, &'a str)> {
+    if let Some(tail) = path.strip_prefix("/api/board/issues/") {
+        return match *method {
+            Method::PATCH => Some((WriteKind::Card(Kind::Edit), tail)),
+            Method::POST => Some((WriteKind::Card(Kind::Track), tail.strip_suffix("/track")?)),
+            _ => None,
+        };
+    }
+    let tail = path.strip_prefix("/api/board/decisions/")?;
+    let (kind, id) = match *method {
+        Method::PATCH => (DecisionKind::Note, tail),
+        Method::POST if tail.ends_with("/choose") => {
+            (DecisionKind::Choose, tail.strip_suffix("/choose")?)
+        }
+        Method::POST => (DecisionKind::Clear, tail.strip_suffix("/clear")?),
+        _ => return None,
+    };
+    Some((WriteKind::Decision(kind), id))
 }
 
 pub(super) enum Route<'a> {
@@ -180,16 +206,60 @@ impl Office {
         let body = read_json_body(request, MAX_BOARD_BODY).await?;
         let wire = std::str::from_utf8(&body)
             .map_err(|_| Problem::new(400, "Invalid Office JSON request"))?;
-        let command = match Command::parse(route.kind, wire, true) {
+        let command = match OwnedChange::parse(route.kind, wire, self.structured_decision_writes) {
             Ok(command) => command,
             Err(error) => return board_reply(Err(error)),
         };
         let output = run_account_with_timeout(&self.auth, UNCONFIRMED, move |auth| {
-            auth.write_board_card(browser, &command, route.id.as_deref())
+            auth.write_board_change(browser, command.borrow(), route.id.as_deref())
         })
         .await?;
         board_reply(output)
     }
+}
+
+enum OwnedChange {
+    Card(Command),
+    Decision(DecisionCommand),
+}
+
+impl OwnedChange {
+    fn parse(kind: WriteKind, wire: &str, enabled: bool) -> Result<Self, BoardError> {
+        match kind {
+            WriteKind::Card(kind) => Command::parse(kind, wire, true).map(Self::Card),
+            WriteKind::Decision(kind) => Self::decision(kind, wire, enabled).map(Self::Decision),
+        }
+    }
+
+    fn decision(
+        kind: DecisionKind,
+        wire: &str,
+        enabled: bool,
+    ) -> Result<DecisionCommand, BoardError> {
+        if !enabled && matches!(kind, DecisionKind::Add | DecisionKind::Choose) {
+            return Err(decisions_disabled());
+        }
+        let command = DecisionCommand::for_kind(kind, wire)
+            .map_err(|error| BoardError::new(error.status, error.message))?;
+        if !enabled && command.requires_structured_writes() {
+            return Err(decisions_disabled());
+        }
+        Ok(command)
+    }
+
+    fn borrow(&self) -> OwnerChange<'_> {
+        match self {
+            Self::Card(command) => OwnerChange::Card(command),
+            Self::Decision(command) => OwnerChange::Decision(command),
+        }
+    }
+}
+
+fn decisions_disabled() -> BoardError {
+    BoardError::new(
+        503,
+        "Structured decision writes are disabled; saved answers are preserved",
+    )
 }
 
 fn board_reply(output: Result<String, BoardError>) -> Result<Reply, Problem> {

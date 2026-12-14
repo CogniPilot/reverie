@@ -166,9 +166,9 @@ fn owner_card_rechecks_revocation_after_auditing_and_fences_a_prior_paired_write
     let create =
         Command::parse(Kind::Create, r#"{"ifRev":0,"title":"A \ud800 card"}"#, true).unwrap();
     let checks = Cell::new(0);
-    let result = write_owner_card(
+    let result = write_owner_change(
         &tree.0,
-        &create,
+        OwnerChange::Card(&create),
         None,
         &[],
         1,
@@ -183,9 +183,17 @@ fn owner_card_rechecks_revocation_after_auditing_and_fences_a_prior_paired_write
     assert_eq!(checks.get(), 2);
     assert!(!file.exists());
 
-    let receipt = write_owner_card(&tree.0, &create, None, &[], 2, || Some(()), |_| true)
-        .unwrap()
-        .unwrap();
+    let receipt = write_owner_change(
+        &tree.0,
+        OwnerChange::Card(&create),
+        None,
+        &[],
+        2,
+        || Some(()),
+        |_| true,
+    )
+    .unwrap()
+    .unwrap();
     assert!(receipt.contains(r#"A \ud800 card"#));
     assert!(
         fs::read_to_string(&file)

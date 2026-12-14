@@ -5,7 +5,7 @@ use crate::{
     private_document::{Document, Snapshot},
     private_fs::{self, Directory},
 };
-pub use cards::write_owner_card;
+pub use cards::{OwnerChange, structured_decision_writes, write_owner_change};
 use reverie_contracts::{
     board_issues,
     board_state::{Draft, State},

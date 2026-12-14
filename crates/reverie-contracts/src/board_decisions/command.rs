@@ -4,8 +4,8 @@ use super::schema::{
 use super::{Problem, Result, parse_object, text};
 use crate::js_json::{self, Object, Value};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
     Add,
     Note,
     Choose,
@@ -49,7 +49,10 @@ pub struct Command {
 
 impl Command {
     pub fn parse(operation: &str, wire: &str) -> Result<Self> {
-        let kind = Kind::parse(operation)?;
+        Self::for_kind(Kind::parse(operation)?, wire)
+    }
+
+    pub fn for_kind(kind: Kind, wire: &str) -> Result<Self> {
         let source = if wire == "null" {
             Object::default()
         } else {
@@ -70,6 +73,59 @@ impl Command {
             return Err(Problem::new(400, "Nothing to change"));
         }
         Ok(Self { kind, input })
+    }
+
+    pub fn creates(&self) -> bool {
+        self.kind == Kind::Add
+    }
+
+    pub fn requested_id(&self) -> Option<String> {
+        self.input
+            .get("id")
+            .and_then(text)
+            .map(String::from_utf16_lossy)
+    }
+
+    pub fn expected_revision(&self) -> Option<u64> {
+        match self.input.get("ifRev") {
+            Some(Value::Number(revision)) => Some(*revision as u64),
+            _ => None,
+        }
+    }
+
+    pub fn requires_structured_writes(&self) -> bool {
+        matches!(self.kind, Kind::Add | Kind::Choose) || self.input.get("options").is_some()
+    }
+
+    pub fn records_recommendation(&self) -> bool {
+        matches!(self.input.get("recommendation"), Some(Value::Object(_)))
+    }
+
+    pub(crate) fn action(&self) -> &'static str {
+        match self.kind {
+            Kind::Add => "board-decision-add",
+            Kind::Note => "board-decision-note",
+            Kind::Choose => "board-decision-choose",
+            Kind::Clear => "board-decision-clear",
+        }
+    }
+
+    pub(crate) fn audit_detail(&self, id: &str) -> Object {
+        let mut detail = Object::default();
+        detail.set("id", super::string(id));
+        for (key, value) in self.input.entries() {
+            let named = |name: &str| key.iter().copied().eq(name.encode_utf16());
+            let keep = match self.kind {
+                Kind::Add => named("text"),
+                Kind::Note => !named("ifRev"),
+                Kind::Choose => named("option"),
+                Kind::Clear => false,
+            };
+            if keep {
+                detail.insert(key.clone(), value.clone());
+            }
+        }
+        detail
     }
 
     pub fn fields(&self) -> String {

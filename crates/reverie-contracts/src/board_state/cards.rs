@@ -152,6 +152,23 @@ impl State {
             ));
         }
         let item = self.change_card(command, id, name, at)?;
+        self.finish_owner_change(
+            item,
+            command.action(),
+            command.audit_detail(id),
+            at,
+            revision,
+        )
+    }
+
+    pub(super) fn finish_owner_change(
+        mut self,
+        item: Value,
+        action: &str,
+        detail: Object,
+        at: u64,
+        revision: u64,
+    ) -> Result<Prepared> {
         self.normalized.set("rev", Value::Number(revision as f64));
         let draft = Draft::parse(self.into_json()).map_err(|error| {
             let status = if error.capacity() { 409 } else { 400 };
@@ -160,9 +177,9 @@ impl State {
         let receipt = format!(r#"{{"rev":{revision},"item":{}}}"#, encode(&item));
         let mut audit = Object::default();
         audit.set("at", Value::Number(at as f64));
-        audit.set("action", text(command.action()));
+        audit.set("action", text(action));
         audit.set("by", text("owner"));
-        for (key, value) in command.audit_detail(id).entries() {
+        for (key, value) in detail.entries() {
             audit.insert(key.clone(), value.clone());
         }
         Ok(Prepared {

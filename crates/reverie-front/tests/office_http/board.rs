@@ -2,6 +2,8 @@ use super::{Fixture, INVITED, PASSWORD, Running, account};
 use serde_json::{Value, json};
 use std::fs;
 
+#[path = "board/decisions.rs"]
+mod decisions;
 #[path = "board/writes.rs"]
 mod writes;
 

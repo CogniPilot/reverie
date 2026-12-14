@@ -1,10 +1,10 @@
 //! Existing Board decision keys and the transitions that consume them.
 mod command;
 pub(crate) mod schema;
-pub use command::Command;
+pub use command::{Command, Kind};
 
 use crate::js_json::{self, Object, Value};
-use command::{Kind, clock};
+use command::clock;
 use reverie_core::chat_message::lowercase;
 use schema::canonical;
 use sha2::{Digest, Sha256};
@@ -44,7 +44,22 @@ struct Actor {
     name: Value,
 }
 
+pub(crate) struct Change {
+    pub(crate) index: Option<usize>,
+    pub(crate) item: Object,
+}
+
 impl Actor {
+    fn owner(id: &str, name: &[u16], at: u64) -> Self {
+        Self {
+            verified_owner: true,
+            id: id.encode_utf16().collect(),
+            at: Value::Number(at as f64),
+            by: string("owner"),
+            name: Value::String(name.to_vec()),
+        }
+    }
+
     fn parse(wire: &str) -> Result<Self> {
         let input = parse_object(wire, "caller").map_err(|_| Problem::invalid())?;
         let (
@@ -85,9 +100,24 @@ impl Command {
             ));
         }
         let cards = parse_cards(decisions)?;
-        let current = locate(&cards, &actor.id);
+        let change = self.change(&cards, &actor)?;
+        Ok(changed(change.index, change.item))
+    }
+
+    pub(crate) fn apply_owner(
+        &self,
+        cards: &[Value],
+        id: &str,
+        name: &[u16],
+        at: u64,
+    ) -> Result<Change> {
+        self.change(cards, &Actor::owner(id, name, at))
+    }
+
+    fn change(&self, cards: &[Value], actor: &Actor) -> Result<Change> {
+        let current = locate(cards, &actor.id);
         if self.kind == Kind::Add {
-            return self.create(cards.len(), current.is_some(), &actor);
+            return self.create(cards.len(), current.is_some(), actor);
         }
         let (index, card) = current.ok_or_else(|| {
             Problem::new(
@@ -97,15 +127,18 @@ impl Command {
         })?;
         let mut card = card.clone();
         match self.kind {
-            Kind::Note => self.annotate(&mut card, &actor)?,
-            Kind::Choose => self.choose(&mut card, &actor)?,
-            Kind::Clear => clear(&mut card, &actor)?,
+            Kind::Note => self.annotate(&mut card, actor)?,
+            Kind::Choose => self.choose(&mut card, actor)?,
+            Kind::Clear => clear(&mut card, actor)?,
             Kind::Add => return Err(Problem::invalid()),
         }
-        Ok(changed(Some(index), card))
+        Ok(Change {
+            index: Some(index),
+            item: card,
+        })
     }
 
-    fn create(&self, count: usize, exists: bool, actor: &Actor) -> Result<String> {
+    fn create(&self, count: usize, exists: bool, actor: &Actor) -> Result<Change> {
         if exists {
             return Err(Problem::new(
                 409,
@@ -131,7 +164,10 @@ impl Command {
         card.set("at", actor.at.clone());
         apply_note(&mut card, &self.input, actor);
         normalize_recommendation(&mut card)?;
-        Ok(changed(None, card))
+        Ok(Change {
+            index: None,
+            item: card,
+        })
     }
 
     fn annotate(&self, card: &mut Object, actor: &Actor) -> Result<()> {
