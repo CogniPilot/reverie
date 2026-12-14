@@ -12,8 +12,8 @@ import {
   OWNER_COOKIE,
   callerOf,
   classify,
-  allowed,
 } from '../src/owner-auth/policy.js';
+import { officeRouteAdmission } from './helpers/office-route-admission.js';
 import { ownerVerifier, serviceVerifier } from '../src/owner-auth/marks.js';
 import * as admin from '../src/owner-auth/admin.js';
 import { registerCompanyRoutes } from '../src/web/routes/company-routes.js';
@@ -278,7 +278,7 @@ it('ownerVerifier already refuses service and missing auth and accepts full owne
   expect(r.statusCode, r.body).toBe(200);
   observations.push({ helper: 'ownerVerifier', service: false, anonymous: false, invalid: false, fullOwner: true });
 });
-it('separates middleware-contained idioms from reachable service paths', () => {
+it('applies service route admission and the Board write guard', () => {
   for (const [method, route] of [
     ['PUT', '/api/company/employees/:id'],
     ['PUT', '/api/workspace-icons/image'],
@@ -286,18 +286,18 @@ it('separates middleware-contained idioms from reachable service paths', () => {
     ['GET', '/api/agents/:id/profile'],
     ['POST', '/api/system/shutdown'],
   ])
-    expect(allowed(classify(method, route, route), 'service'), route).toBe(false);
+    expect(officeRouteAdmission(method, route, 'service'), route).toBe('owner-only');
   for (const [method, route] of [
     ['POST', '/api/experts/:id/hire'],
     ['POST', '/api/experts/:id/retire'],
     ['GET', '/api/company'],
     ['GET', '/api/plans'],
-    ['POST', '/api/board/issues'],
-    ['PATCH', '/api/board/issues/:id'],
     ['PUT', '/api/chatrooms/:id/archive'],
     ['POST', '/api/system/restart-website'],
   ])
-    expect(allowed(classify(method, route, route), 'service'), route).toBe(true);
+    expect(officeRouteAdmission(method, route, 'service'), route).toBe('allow');
+  expect(officeRouteAdmission('POST', '/api/board/issues', 'service')).toBe('board-service');
+  expect(officeRouteAdmission('PATCH', '/api/board/issues/:id', 'service')).toBe('board-service');
 });
 
 const ownerHeaders = () => ({ origin: 'http://localhost', host: 'localhost' });
