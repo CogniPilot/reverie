@@ -14,7 +14,6 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import {
   OwnerAuthService,
   passwordProblem,
-  SESSION_IDLE_MS,
   SESSION_MAX_MS,
 } from '../src/owner-auth/service.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
@@ -31,6 +30,7 @@ import type { SessionPort } from '../src/web/ports/session-port.js';
 const USER = 'owner-test';
 const NEW_PASSWORD = 'synthetic-correct-horse-42';
 const LOCKOUT_MS = 15 * 60 * 1000;
+const SESSION_IDLE_MS = 12 * 60 * 60 * 1000;
 const AGENT = '0000002d-0035-4000-8000-000000000047';
 
 describe('owner sign-in', () => {

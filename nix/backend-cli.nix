@@ -6,7 +6,7 @@ let
       "reverie-backend-cli" "reverie-contracts" "reverie-core" "reverie-diagnostics"
       "reverie-host" "reverie-http" "reverie-python-regex" "reverie-store" "reverie-worker-client"
       "reverie-time-zone"
-      "reverie-office-cli"
+      "reverie-office-cli" "reverie-owner-sessions"
     ];
     vendors = [ "rustpython-sre-engine" "rustpython-wtf8" ];
   };
@@ -16,8 +16,12 @@ pkgs.rustPlatform.buildRustPackage {
   version = "0.1.0";
   src = workspace.source;
   cargoLock.lockFile = workspace.lockFile;
-  cargoBuildFlags = [ "-p" "reverie-backend-cli" ];
-  cargoTestFlags = [ "-p" "reverie-backend-cli" ];
+  cargoBuildFlags = [ "-p" "reverie-backend-cli" "-p" "reverie-owner-sessions" "--features" "reverie-owner-sessions/node-addon" ];
+  cargoTestFlags = [ "-p" "reverie-backend-cli" "-p" "reverie-owner-sessions" ];
+  postInstall = ''
+    module=target/${pkgs.stdenv.hostPlatform.rust.rustcTarget}/release/libreverie_owner_sessions.so
+    install -Dm755 "$module" "$out/lib/owner-sessions.node"
+  '';
   env.REVERIE_FIXED_BACKEND_CURL = "${pkgs.curl}/bin/curl";
   disallowedRequisites = [ pkgs.python3 ];
   doCheck = true;

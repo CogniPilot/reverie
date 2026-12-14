@@ -1,0 +1,24 @@
+//! Synchronous Node-API adapter for the Rust session registry.
+use crate::Sessions;
+use napi_derive::napi;
+
+#[napi]
+#[derive(Default)]
+pub struct OwnerSessions {
+    sessions: Sessions,
+}
+
+#[napi]
+impl OwnerSessions {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[napi]
+    pub fn dispatch(&mut self, wire: String) -> napi::Result<String> {
+        self.sessions
+            .dispatch(&wire)
+            .map_err(|error| napi::Error::from_reason(error.to_string()))
+    }
+}

@@ -34,6 +34,7 @@ import type { FactorAction } from './native-factor.js';
 import { resolveNativeChallenge, type ChallengeAction } from './native-challenge.js';
 import type { RouteChannel } from '../rust-routes/channel.js';
 import { nativeRouteChannel } from '../rust-routes/config.js';
+import { NativeOwnerSessions } from './native-sessions.js';
 import type { OwnerAccount, OwnerAuthStore, OwnerPolicy } from './store.js';
 
 const MessageOwnerAccountSchema = z.object({
@@ -57,7 +58,6 @@ const MessageOwnerAccountSchema = z.object({
 });
 
 export const OWNER_SCRYPT_PARAMS = { N: 32768, r: 8, p: 1 } as const;
-export const SESSION_IDLE_MS = 12 * 60 * 60 * 1000;
 export const SESSION_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 export const DEVICE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const ONE_TIME_TTL_MS = 30 * 60 * 1000;
@@ -104,18 +104,6 @@ export function sourceOf(ip: string): string {
   return `src:${address}`;
 }
 
-interface Session {
-  createdAt: number;
-  lastSeenAt: number;
-  epoch: number;
-  /** Registration additionally binds the account incarnation when it exists. */
-  accountId?: string;
-  /** Fixed at actual authentication, including for an account without a UUID. */
-  registrationFingerprint: string;
-  /** A one-time password is in use: only the password change (and logout/status) may be used. */
-  restricted: boolean;
-}
-
 export interface LoginResult {
   next: 'done' | 'change-password' | 'second-factor';
   session?: string;
@@ -155,26 +143,6 @@ export interface OwnerRegistrationIdentity {
 
 const RegistrationAccountSchema = MessageOwnerAccountSchema.extend({ accountId: z.string().uuid().optional() });
 
-function registrationFingerprint(
-  account: Pick<OwnerAccount, 'version' | 'username' | 'epoch' | 'passwordChangedAt' | 'password'>
-): string {
-  const password = account.password;
-  return sha256(
-    JSON.stringify([
-      account.version,
-      account.username,
-      account.epoch,
-      account.passwordChangedAt,
-      password.algo,
-      password.N,
-      password.r,
-      password.p,
-      password.salt,
-      password.hash,
-    ])
-  );
-}
-
 function requireCurrentAuthenticator(expected: OwnerAccount, current: OwnerAccount): void {
   if (expected.accountId !== current.accountId || expected.epoch !== current.epoch ||
     expected.totp?.secret !== current.totp?.secret || expected.totp?.enabledAt !== current.totp?.enabledAt)
@@ -182,7 +150,7 @@ function requireCurrentAuthenticator(expected: OwnerAccount, current: OwnerAccou
 }
 
 export class OwnerAuthService {
-  private readonly sessions = new Map<string, Session>();
+  private readonly sessions = new NativeOwnerSessions();
   private nativeChallenges: RouteChannel | undefined;
   private readonly busy = new Set<string>();
   private verifying = 0;
@@ -190,7 +158,6 @@ export class OwnerAuthService {
   private readonly setupSources = new Map<string, { at: number; count: number }>();
   private readonly connections = new Map<string, Set<Socket>>();
   private readonly connectionClosers = new WeakMap<Socket, Map<string, () => void>>();
-  private readonly inputScopes = new WeakMap<Session, string>();
   /** The last account read successfully: kept when the file later goes missing or corrupt. */
   private lastGood: OwnerAccount | undefined;
   private warned = { missing: false, corrupt: false };
@@ -207,23 +174,13 @@ export class OwnerAuthService {
     return account ? { id: 'owner', username: account.username, name: account.username, role: 'owner', primary: true } : undefined;
   }
 
-  private registrationAccount(token: string | undefined, publication?: { session: Session; accountId: string }) {
-    const session = token ? this.sessions.get(sha256(token)) : undefined;
+  private registrationAccount(token: string | undefined) {
     const account = RegistrationAccountSchema.safeParse(this.deps.store.readCurrent());
-    const now = this.now();
-    if (
-      !session ||
-      !account.success ||
-      session.restricted ||
-      session.epoch !== account.data.epoch ||
-      (publication !== undefined && publication.session !== session) ||
-      (publication ? publication.accountId : session.accountId) !== account.data.accountId ||
-      session.registrationFingerprint !== registrationFingerprint(account.data) ||
-      now - session.lastSeenAt > SESSION_IDLE_MS ||
-      now - session.createdAt > SESSION_MAX_MS
-    )
+    const key = token && sha256(token);
+    const registration = account.success && key ? this.sessions.registration(key, this.now(), account.data) : undefined;
+    if (!account.success || !key || !registration)
       throw new OwnerAuthError('Current unrestricted account enrollment is unavailable', 403);
-    return { account: account.data, session };
+    return { account: account.data, key, registration };
   }
 
   /** Read-only: absence never creates an account id or repairs an account. */
@@ -246,13 +203,11 @@ export class OwnerAuthService {
 
   /** Read-only journal provenance. Legacy sign-ins work without implicit enrollment. */
   inputIdentity(token: string | undefined): BrowserInputIdentity {
-    const { account, session } = this.registrationAccount(token);
-    let scopeId = account.accountId;
-    if (!scopeId) {
-      scopeId = this.inputScopes.get(session) ?? randomUUID();
-      this.inputScopes.set(session, scopeId);
-    }
-    return Object.freeze({ version: 1, kind: account.accountId ? 'account' : 'session', scopeId, epoch: account.epoch });
+    const { account, registration } = this.registrationAccount(token);
+    return Object.freeze({
+      version: 1, kind: account.accountId ? 'account' : 'session',
+      scopeId: account.accountId ?? registration.scopeId, epoch: account.epoch,
+    });
   }
 
   /** Explicit authenticated enrollment under the existing cross-process account lock.
@@ -261,19 +216,18 @@ export class OwnerAuthService {
     const before = this.registrationAccount(token);
     const accountId = await this.deps.store.update((account) => {
       const current = this.registrationAccount(token);
-      if (
-        current.session !== before.session ||
-        account.accountId !== before.account.accountId ||
-        registrationFingerprint(account) !== before.session.registrationFingerprint
-      )
+      const locked = this.sessions.registration(before.key, this.now(), account);
+      if (current.registration.identity !== before.registration.identity ||
+        account.accountId !== before.account.accountId || locked?.identity !== before.registration.identity)
         throw new OwnerAuthError('Account changed during enrollment', 403);
       account.accountId ??= randomUUID();
       return account.accountId;
     });
-    // Only this exact session's acknowledged publication permits the UUID
-    // transition. A fresh UUID in an arbitrary account is never an expectation.
-    const after = this.registrationAccount(token, { session: before.session, accountId });
-    after.session.accountId = accountId;
+    // Adopt the UUID only after the exact account edit acknowledges publication.
+    const after = RegistrationAccountSchema.safeParse(this.deps.store.readCurrent());
+    if (!after.success || !this.sessions.adopt(
+      before.key, this.now(), after.data, before.registration.identity, accountId,
+    )) throw new OwnerAuthError('Account changed during enrollment', 403);
     const current = this.registrationIdentity(token);
     if (current.sessionEpoch !== before.account.epoch)
       throw new OwnerAuthError('Account changed during enrollment', 403);
@@ -608,43 +562,20 @@ export class OwnerAuthService {
   // ── sessions ────────────────────────────────────────────────────────────────
 
   private newSession(account: OwnerAccount): string {
-    for (const key of this.sessions.keys()) this.sessionByHash(key, false);
-    if (this.sessions.size >= 128) throw new OwnerAuthError('Too many active sign-ins; sign out another browser or sign out everywhere', 429);
-    const token = randomToken();
-    const now = this.now();
-    this.sessions.set(sha256(token), {
-      createdAt: now,
-      lastSeenAt: now,
-      epoch: account.epoch,
-      accountId: account.accountId,
-      registrationFingerprint: registrationFingerprint(account),
-      restricted: account.mustChange,
-    });
-    return token;
+    const receipt = this.sessions.issue(account, this.now(), this.account()?.epoch);
+    if (receipt?.outcome === 'full')
+      throw new OwnerAuthError('Too many active sign-ins; sign out another browser or sign out everywhere', 429);
+    if (receipt?.outcome !== 'issued') throw new OwnerAuthError('The owner account changed; try again', 409);
+    return receipt.token;
   }
 
-  /** The current cookie session, or undefined. Read continuations pass false so
-   * background frames cannot extend the original user's idle deadline. */
+  /** Background reads do not extend a browser's idle deadline. */
   session(token: string | undefined, touch = true): OwnerSession | undefined {
     return token ? this.sessionByHash(sha256(token), touch) : undefined;
   }
 
-  private sessionByHash(key: string, touch: boolean): { restricted: boolean } | undefined {
-    const account = this.account();
-    const session = this.sessions.get(key);
-    const now = this.now();
-    if (
-      !account ||
-      !session ||
-      session.epoch !== account.epoch ||
-      now - session.lastSeenAt > SESSION_IDLE_MS ||
-      now - session.createdAt > SESSION_MAX_MS
-    ) {
-      if (session) this.sessions.delete(key);
-      return undefined;
-    }
-    if (touch) session.lastSeenAt = now;
-    return { restricted: session.restricted || account.mustChange };
+  private sessionByHash(key: string, touch: boolean): OwnerSession | undefined {
+    return this.sessions.lookup(key, this.now(), this.account(), touch);
   }
 
   /** Remember a long-lived connection (WebSocket, event stream) opened with an owner session. */
@@ -691,7 +622,7 @@ export class OwnerAuthService {
 
   logout(token: string | undefined): void {
     if (!token) return;
-    this.sessions.delete(sha256(token));
+    this.sessions.revoke(sha256(token));
     this.closeEnded();
   }
 

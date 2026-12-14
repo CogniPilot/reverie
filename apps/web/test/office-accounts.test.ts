@@ -21,8 +21,8 @@ import { base32Decode, hotp, totpStep } from './helpers/authenticator.js';
 import { unreadFor } from '../src/chatroom-store.js';
 import { authenticatedPlanMover } from '../src/web/plan-move-auth.js';
 import { AUTH_COOKIE_NAME } from '../src/web/middleware/auth.js';
-import { SESSION_IDLE_MS } from '../src/owner-auth/service.js';
 
+const SESSION_IDLE_MS = 12 * 60 * 60 * 1000;
 const password = 'Synthetic-correct-harbor-42!';
 let directory: string, app: FastifyInstance, auth: OfficeAuthService, store: OwnerAuthStore, rooms: ChatroomStore;
 let primary: string, open: string, privateRoom: string, clock: number, oldBoundary: string | undefined;
