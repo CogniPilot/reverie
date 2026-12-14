@@ -69,30 +69,44 @@ pub enum CredentialEvent<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         ip: Option<std::net::IpAddr>,
     },
-    TotpEnabled,
-    TotpReplaced,
-    TotpDisabled,
-    RecoveryRegenerated,
-    TotpReplaceFailed {
-        reason: &'static str,
+    TotpEnabled {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
     },
-    TotpEnrolFailed {
-        reason: &'static str,
+    TotpReplaced {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
     },
-    TotpDisableFailed {
-        reason: &'static str,
+    TotpDisabled {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
     },
-    RecoveryRegenerateFailed {
-        reason: &'static str,
+    RecoveryRegenerated {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
     },
+    TotpReplaceFailed(FactorFailure),
+    TotpEnrolFailed(FactorFailure),
+    TotpDisableFailed(FactorFailure),
+    RecoveryRegenerateFailed(FactorFailure),
     DeviceRevoked {
         device: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
     },
     LockoutStarted {
         bucket: &'static str,
         until: String,
         lockouts: u64,
     },
+}
+
+#[derive(Serialize)]
+pub struct FactorFailure {
+    pub reason: &'static str,
+    pub bucket: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ip: Option<std::net::IpAddr>,
 }
 
 pub fn timestamp(now_ms: u64) -> Result<String> {

@@ -1,4 +1,4 @@
-//! Construct authenticator requests from the standalone browser session.
+//! Construct authenticator requests from an admitted browser session.
 use super::{Action, Expected, Outcome, Pending, Request, Snapshot, guard};
 use crate::{
     error::Result,
@@ -11,7 +11,8 @@ use serde_json::value::RawValue;
 use std::{borrow::Cow, path::Path, time::Duration};
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub enum Change {
     Begin,
     Confirm,

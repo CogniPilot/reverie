@@ -2,13 +2,14 @@
 use super::{Accounts, CHANGED, LOCK_WAIT, Problem, admit, now_ms, signin, store};
 use crate::owner_identity::CurrentStatus;
 use reverie_store::owner_account::{
-    audit::CredentialEvent,
+    audit::{CredentialEvent, FactorFailure},
     manage_factor::{
         Enrollment, Outcome,
         browser::{self, Attempt, Change, Input},
     },
 };
 use serde::Serialize;
+use std::net::IpAddr;
 
 #[derive(Serialize)]
 #[serde(untagged)]
@@ -30,6 +31,7 @@ impl Accounts {
         browser: CurrentStatus,
         change: Change,
         input: Input,
+        source: Option<IpAddr>,
     ) -> Result<Changed, Problem> {
         self.require_live(&browser.ticket)?;
         let account = store(signin::current(&self.root, browser.scope.clone()))?
@@ -47,52 +49,54 @@ impl Accounts {
         };
         let mut fence = None;
         let receipt = store(browser::apply(&account.path, LOCK_WAIT, attempt, || {
-            let sessions = self.sessions.blocking_lock();
-            if !sessions.browser_is_live(&browser.ticket, now_ms()) {
-                return false;
-            }
-            if browser.scope != "owner"
-                && !signin::current(&self.root, browser.scope.clone())
-                    .is_ok_and(|current| current.is_some_and(|current| account.unchanged(&current)))
-            {
-                return false;
-            }
-            fence = Some(sessions);
-            true
+            fence = self.commit_session(&browser, &account);
+            fence.is_some()
         }))?;
         drop(fence);
         let reason = match receipt {
             Outcome::WrongPassword => "bad_password",
             Outcome::BadCode => "bad_code",
             Outcome::ReusedCode => "reused_code",
-            outcome => return self.factor_response(outcome, &browser.scope),
+            outcome => return self.factor_response(outcome, &browser.scope, source),
         };
         Err(self.failed(
             &account,
             &bucket,
-            bad_factor(change, reason),
+            bad_factor(
+                change,
+                FactorFailure {
+                    reason,
+                    bucket: "ses",
+                    ip: source,
+                },
+            ),
             Problem::new(401, "Wrong credentials"),
         )?)
     }
 
-    fn factor_response(&self, outcome: Outcome, scope: &str) -> Result<Changed, Problem> {
+    fn factor_response(
+        &self,
+        outcome: Outcome,
+        scope: &str,
+        ip: Option<IpAddr>,
+    ) -> Result<Changed, Problem> {
         let (response, audit) = match outcome {
             Outcome::Begun(enrollment) => return Ok(Changed::Enrollment(enrollment)),
             Outcome::Confirmed { codes, replaced } => (
                 Changed::Recovery { codes },
                 if replaced {
-                    CredentialEvent::TotpReplaced
+                    CredentialEvent::TotpReplaced { ip }
                 } else {
-                    CredentialEvent::TotpEnabled
+                    CredentialEvent::TotpEnabled { ip }
                 },
             ),
             Outcome::Rotated { codes } => (
                 Changed::Recovery { codes },
-                CredentialEvent::RecoveryRegenerated,
+                CredentialEvent::RecoveryRegenerated { ip },
             ),
             Outcome::Disabled => (
                 Changed::Removed { enabled: false },
-                CredentialEvent::TotpDisabled,
+                CredentialEvent::TotpDisabled { ip },
             ),
             Outcome::Changed => {
                 return Err(Problem::new(
@@ -119,11 +123,11 @@ impl Accounts {
     }
 }
 
-fn bad_factor(change: Change, reason: &'static str) -> CredentialEvent<'static> {
+fn bad_factor(change: Change, failure: FactorFailure) -> CredentialEvent<'static> {
     match change {
-        Change::Begin => CredentialEvent::TotpReplaceFailed { reason },
-        Change::Confirm => CredentialEvent::TotpEnrolFailed { reason },
-        Change::Rotate => CredentialEvent::RecoveryRegenerateFailed { reason },
-        Change::Disable => CredentialEvent::TotpDisableFailed { reason },
+        Change::Begin => CredentialEvent::TotpReplaceFailed(failure),
+        Change::Confirm => CredentialEvent::TotpEnrolFailed(failure),
+        Change::Rotate => CredentialEvent::RecoveryRegenerateFailed(failure),
+        Change::Disable => CredentialEvent::TotpDisableFailed(failure),
     }
 }

@@ -1,5 +1,5 @@
 //! Fresh identity observations from the installed owner and invited-account stores.
-use super::{Policy, Revision, devices, invalid, read_account, status};
+use super::{Policy, Revision, invalid, read_account, status};
 use crate::error::{Result, StoreFault, need};
 use crate::private_document::Document;
 use crate::private_fs::{Directory, owned_stamp};
@@ -7,10 +7,7 @@ use reverie_contracts::js_json::{self, Value};
 use reverie_core::chat_message::trim;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 mod profile;
@@ -214,22 +211,6 @@ pub fn read_status(root: &Path, scope: &str, now: u64) -> Result<Option<StatusOb
             details,
         })
     })
-}
-
-/// Revoke a device in the already admitted browser's current account.
-pub fn revoke_device(
-    root: &Path,
-    scope: &str,
-    revision: Revision,
-    id: String,
-    now: u64,
-    wait: Duration,
-) -> Result<devices::Receipt> {
-    if scope != "owner" && read_person(root, scope)?.is_none() {
-        return Ok(devices::Receipt::Changed);
-    }
-    let request = devices::Request::new(revision, now, devices::Action::Revoke { id });
-    devices::dispatch(&account_path(root, scope), wait, &request)
 }
 
 fn read_with<T>(

@@ -13,6 +13,7 @@ import { OwnerMutationChannel, OwnerMutationFault, ownerMutationsInFront } from 
 import { DEVICE_COOKIE, OWNER_COOKIE, SERVICE_HEADER, sameOrigin } from './policy.js';
 import { OwnerAuthError, SESSION_MAX_MS, type OwnerAuthService } from './service.js';
 import type { RememberedDevice } from './native-device.js';
+import { authenticatorEnrollment, recoveryCodes } from './native-factor.js';
 import { LOGIN_PAGE, SETUP_PAGE, ACCOUNT_PAGE, OWNER_SCRIPT } from './pages.js';
 
 type Body = Record<string, unknown>;
@@ -28,6 +29,11 @@ function accountReadProof(req: FastifyRequest) {
 const mutationRefusal = z.strictObject({ status: z.number().int().min(400).max(599), error: z.string(), retryAfter: z.number().int().positive().optional() });
 const passwordMutation = z.strictObject({ session: z.string().regex(/^[A-Za-z0-9_-]{43}$/) });
 const logoutMutation = z.strictObject({ signedOut: z.literal(true) });
+const recoveryMutation = z.strictObject({ recoveryCodes });
+const disableFactorMutation = z.strictObject({ twoFactor: z.literal(false) });
+const revokeDeviceMutation = z.strictObject({ revoked: z.literal(true) });
+
+type FactorChange = 'begin' | 'confirm' | 'disable' | 'rotate';
 
 /** A Host header naming this machine's loopback (where browsers accept Secure cookies over http too). */
 export function isLoopbackHost(host: string): boolean {
@@ -103,6 +109,18 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
       }
     };
   const text = (value: unknown, max = 1024): string => String(value ?? '').slice(0, max);
+  const authenticatorMutation = async <T extends z.ZodType>(
+    req: FastifyRequest, body: Body, change: FactorChange, codec: T,
+  ): Promise<z.infer<T> | undefined> => {
+    if (!mutations) return undefined;
+    const input = {
+      code: body.code === undefined ? undefined : text(body.code, 16),
+      password: change === 'disable' ? text(body.password) : undefined,
+    };
+    return mutationResult(codec, await mutations.send({
+      ...mutationProof(req), operation: 'changeAuthenticator', input: { change, input },
+    }));
+  };
 
   app.get('/api/owner/status', handle(async (req, reply) => {
     reply.header('Cache-Control', 'no-store');
@@ -213,7 +231,10 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
 
   app.post(
     '/api/owner/2fa/start',
-    handle(async (req, _reply, body) => {
+    handle(async (req, reply, body) => {
+      reply.header('Cache-Control', 'no-store');
+      const native = await authenticatorMutation(req, body, 'begin', authenticatorEnrollment);
+      if (native) return native;
       owner(req);
       return accountFor(req).startTotp(
         req.cookies?.[OWNER_COOKIE],
@@ -225,7 +246,10 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
 
   app.post(
     '/api/owner/2fa/confirm',
-    handle(async (req, _reply, body) => {
+    handle(async (req, reply, body) => {
+      reply.header('Cache-Control', 'no-store');
+      const native = await authenticatorMutation(req, body, 'confirm', recoveryMutation);
+      if (native) return native;
       owner(req);
       return { recoveryCodes: await accountFor(req).confirmTotp(req.cookies?.[OWNER_COOKIE], text(body.code, 16), req.ip) };
     })
@@ -234,6 +258,8 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
   app.post(
     '/api/owner/2fa/disable',
     handle(async (req, _reply, body) => {
+      const native = await authenticatorMutation(req, body, 'disable', disableFactorMutation);
+      if (native) return native;
       owner(req);
       await accountFor(req).disableTotp(req.cookies?.[OWNER_COOKIE], text(body.password), text(body.code, 16), req.ip);
       return { twoFactor: false };
@@ -242,7 +268,10 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
 
   app.post(
     '/api/owner/recovery-codes',
-    handle(async (req, _reply, body) => {
+    handle(async (req, reply, body) => {
+      reply.header('Cache-Control', 'no-store');
+      const native = await authenticatorMutation(req, body, 'rotate', recoveryMutation);
+      if (native) return native;
       owner(req);
       return {
         recoveryCodes: await accountFor(req).newRecoveryCodes(req.cookies?.[OWNER_COOKIE], text(body.code, 16), req.ip),
@@ -261,8 +290,12 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
   app.delete(
     '/api/owner/devices/:id',
     handle(async (req) => {
+      const id = text((req.params as { id: string }).id, 64);
+      if (mutations) return mutationResult(revokeDeviceMutation, await mutations.send({
+        ...mutationProof(req), operation: 'revokeDevice', input: id,
+      }));
       owner(req);
-      const revoked = await accountFor(req).revokeDevice(text((req.params as { id: string }).id, 64), req.ip);
+      const revoked = await accountFor(req).revokeDevice(id, req.ip);
       if (!revoked) throw new OwnerAuthError('No such device', 404);
       return { revoked: true };
     })

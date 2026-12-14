@@ -3,7 +3,7 @@ import { Socket } from 'node:net';
 
 const FD = 5;
 const MAX_REQUEST = 24 * 1024;
-const MAX_REPLY = 1024;
+const MAX_REPLY = 64 * 1024;
 const REPLY_TIMEOUT = 12_000;
 
 export function ownerMutationsInFront(): boolean {

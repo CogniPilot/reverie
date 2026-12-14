@@ -245,12 +245,24 @@ fn edit(input: &[u8], request: &Request) -> Result<(Receipt, Option<Vec<u8>>)> {
 
 /// Apply one operation under the account flock, preserving unknown device and account fields.
 pub fn dispatch(path: &Path, wait: Duration, request: &Request) -> Result<Receipt> {
+    dispatch_if(path, wait, request, || true)
+}
+
+pub fn dispatch_if(
+    path: &Path,
+    wait: Duration,
+    request: &Request,
+    authorized: impl FnOnce() -> bool,
+) -> Result<Receipt> {
     let mut receipt = Receipt::Changed;
     transact(path, Operation::Edit, wait, |input| {
         let Some(input) = input else {
             return Ok(None);
         };
         let (decision, updated) = edit(input, request)?;
+        if updated.is_some() && !authorized() {
+            return Ok(None);
+        }
         receipt = decision;
         Ok(updated)
     })?;

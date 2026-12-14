@@ -12,10 +12,11 @@ export type FactorAction =
   | { kind: 'rotate'; code: string }
   | { kind: 'disable'; code: string; password: string };
 
-const recoveryCodes = z.array(z.string().regex(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/)).length(10);
+export const authenticatorEnrollment = z.strictObject({ secret: z.string().regex(/^[A-Z2-7]{32}$/), url: z.string(), qr: z.string() });
+export const recoveryCodes = z.array(z.string().regex(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/)).length(10);
 const refusal = z.enum(['changed', 'needs_code', 'bad_code', 'reused_code', 'wrong_password', 'not_enabled', 'restart_enrollment']);
 const managementReceipt = z.union([
-  z.strictObject({ outcome: z.literal('begun'), secret: z.string().regex(/^[A-Z2-7]{32}$/), url: z.string(), qr: z.string() }),
+  z.strictObject({ outcome: z.literal('begun'), ...authenticatorEnrollment.shape }),
   z.strictObject({ outcome: z.literal('confirmed'), codes: recoveryCodes, replaced: z.boolean() }),
   z.strictObject({ outcome: z.literal('rotated'), codes: recoveryCodes }),
   z.strictObject({ outcome: z.literal('disabled') }),

@@ -118,7 +118,7 @@ impl Accounts {
             .ok_or(Problem::retry(false, 1))
     }
 
-    fn commit_session(
+    pub(super) fn commit_session(
         &self,
         browser: &CurrentStatus,
         account: &Candidate,

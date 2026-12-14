@@ -253,7 +253,7 @@ impl Office {
             read_json(request).await?
         };
         let result = self
-            .run_account(move |auth| auth.change_factor(browser, change, input))
+            .run_account(move |auth| auth.change_factor(browser, change, input, None))
             .await?;
         serialize_success(result)
     }
@@ -274,17 +274,15 @@ impl Office {
     async fn revoke_device(&self, proof: BrowserHeaders<'_>, path: &str) -> Result<Reply, Problem> {
         let id = path
             .strip_prefix("/api/owner/devices/")
-            .filter(|id| !id.is_empty() && id.len() <= 64 && !id.contains('/'))
+            .filter(|id| valid_device_id(id))
             .ok_or(Problem::new(404, "Office route is unavailable"))?;
         if !proof.same_origin {
             return Err(Problem::ORIGIN);
         }
         let current = self.device_access(proof.token).await?;
         let id = id.to_owned();
-        self.run_account(move |auth| {
-            auth.revoke_device(current.scope, current.account.revision, id)
-        })
-        .await?;
+        self.run_account(move |auth| auth.revoke_device(current, id, None))
+            .await?;
         Ok(success(json!({ "revoked": true })))
     }
 
@@ -340,6 +338,10 @@ impl Office {
         with_cookie(&mut reply, self.site.session_cookie("", 0))?;
         Ok(reply)
     }
+}
+
+fn valid_device_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && !id.contains('/')
 }
 
 async fn run_account<T: Send + 'static>(

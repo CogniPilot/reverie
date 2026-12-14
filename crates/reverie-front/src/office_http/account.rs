@@ -3,26 +3,22 @@ use super::{
     Problem,
     setup::{Attempts, CLAIMED, Gate},
 };
-use crate::owner_identity::now_ms;
+use crate::owner_identity::{CurrentStatus, now_ms};
 use reverie_contracts::js_json::{self, Value};
 use reverie_core::chat_message::trim;
 use reverie_owner_sessions::OfficeSessions;
 use reverie_store::owner_account::{
-    Revision,
     audit::{self, CredentialEvent},
     challenge::{self, Challenges},
     devices,
     factor::{Factor, Outcome},
     login,
-    office_identity::{
-        self,
-        signin::{self, Candidate},
-    },
+    office_identity::signin::{self, Candidate},
     password, retry, setup,
 };
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -34,7 +30,7 @@ const CHANGED: Problem = Problem::new(409, "The owner account or authenticator c
 const INVALID: Problem = Problem::new(401, "Incorrect username, password, or code");
 
 mod credentials;
-mod factors;
+pub(super) mod factors;
 
 #[derive(Deserialize)]
 pub(super) struct Password {
@@ -180,20 +176,38 @@ impl Accounts {
 
     pub(super) fn revoke_device(
         &self,
-        scope: String,
-        revision: Revision,
+        browser: CurrentStatus,
         id: String,
+        source: Option<IpAddr>,
     ) -> Result<(), Problem> {
-        match store(office_identity::revoke_device(
-            &self.root,
-            &scope,
-            revision,
-            id.clone(),
+        let account = store(signin::current(&self.root, browser.scope.clone()))?
+            .filter(|account| account.revision == browser.account.revision && !account.must_change)
+            .ok_or(CHANGED)?;
+        let request = devices::Request::new(
+            account.revision.clone(),
             now_ms(),
+            devices::Action::Revoke { id: id.clone() },
+        );
+        let mut fence = None;
+        let receipt = store(devices::dispatch_if(
+            &account.path,
             LOCK_WAIT,
-        ))? {
+            &request,
+            || {
+                fence = self.commit_session(&browser, &account);
+                fence.is_some()
+            },
+        ))?;
+        drop(fence);
+        match receipt {
             devices::Receipt::Revoked => {
-                self.audit(&scope, CredentialEvent::DeviceRevoked { device: &id });
+                self.audit(
+                    &browser.scope,
+                    CredentialEvent::DeviceRevoked {
+                        device: &id,
+                        ip: source,
+                    },
+                );
                 Ok(())
             }
             devices::Receipt::Absent => Err(Problem::new(404, "No such device")),

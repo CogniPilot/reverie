@@ -1,12 +1,17 @@
 //! Asynchronous account commands from the paired HTTP child on its inherited socket.
-use super::{Accounts, Problem, run_account, setup::Gate};
+use super::{
+    Accounts, Problem, account::factors::Changed, run_account, setup::Gate, valid_device_id,
+};
 use crate::{
     owner_identity::{self, Reader, browser_token, now_ms},
     owner_sessions::SessionRegistry,
     owner_streams::OwnerStreams,
 };
-use reverie_store::owner_account::credential_changes::Input;
-use serde::{Deserialize, Serialize};
+use reverie_store::owner_account::{
+    credential_changes,
+    manage_factor::browser::{Change, Input as FactorInput},
+};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
 use std::{io, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
@@ -18,6 +23,7 @@ use tokio::{
 };
 
 const MAX_REQUEST: usize = 24 * 1024;
+const MAX_REPLY: usize = 64 * 1024;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct MutationLane(JoinHandle<()>);
@@ -34,6 +40,25 @@ struct Service {
 enum Operation {
     ChangePassword,
     LogoutEverywhere,
+    ChangeAuthenticator,
+    RevokeDevice,
+}
+
+enum Command {
+    Password {
+        input: credential_changes::Input,
+        device_cookie: Option<String>,
+    },
+    LogoutEverywhere,
+    Factor(FactorCommand),
+    RevokeDevice(String),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FactorCommand {
+    change: Change,
+    input: FactorInput,
 }
 
 #[derive(Deserialize)]
@@ -43,7 +68,7 @@ struct Request {
     operation: Operation,
     token: Option<Box<RawValue>>,
     device_cookie: Option<String>,
-    input: Option<Input>,
+    input: Option<Box<RawValue>>,
     blocked_scopes: Vec<String>,
     mixed_identity: bool,
     same_origin: bool,
@@ -60,12 +85,46 @@ enum Receipt {
         #[serde(rename = "signedOut")]
         signed_out: bool,
     },
+    Factor(Changed),
+    Revoked {
+        revoked: bool,
+    },
     Refused {
         status: u16,
         error: &'static str,
         #[serde(rename = "retryAfter", skip_serializing_if = "Option::is_none")]
         retry_after: Option<u64>,
     },
+}
+
+impl Operation {
+    fn command(
+        self,
+        input: Option<&RawValue>,
+        device_cookie: Option<String>,
+    ) -> Result<Command, Problem> {
+        match (self, input, device_cookie) {
+            (Self::ChangePassword, Some(input), device_cookie) => Ok(Command::Password {
+                input: decode(input)?,
+                device_cookie,
+            }),
+            (Self::LogoutEverywhere, None, None) => Ok(Command::LogoutEverywhere),
+            (Self::ChangeAuthenticator, Some(input), None) => decode(input).map(Command::Factor),
+            (Self::RevokeDevice, Some(input), None) => {
+                let id: String = decode(input)?;
+                if !valid_device_id(&id) {
+                    return Err(Problem::new(404, "No such device"));
+                }
+                Ok(Command::RevokeDevice(id))
+            }
+            _ => Err(Problem::new(400, "Invalid Office account request")),
+        }
+    }
+}
+
+fn decode<T: DeserializeOwned>(input: &RawValue) -> Result<T, Problem> {
+    serde_json::from_str(input.get())
+        .map_err(|_| Problem::new(400, "Invalid Office account request"))
 }
 
 impl From<Problem> for Receipt {
@@ -89,6 +148,9 @@ impl Service {
         if !request.same_origin {
             return Err(Problem::ORIGIN);
         }
+        let command = request
+            .operation
+            .command(request.input.as_deref(), request.device_cookie)?;
         let token = request.token.as_deref().and_then(browser_token);
         let browser = owner_identity::mutation_status(
             &self.reader,
@@ -97,6 +159,9 @@ impl Service {
             &request.blocked_scopes,
         )
         .await?;
+        if browser.restricted && !matches!(&command, Command::Password { .. }) {
+            return Err(owner_identity::ReadRefusal::Restricted.into());
+        }
         let sessions = self.sessions.clone();
         let streams = self.streams.clone();
         let source = request
@@ -105,7 +170,7 @@ impl Service {
             .and_then(|address| address.parse::<IpAddr>().ok());
         run_account(&self.accounts, move |auth| {
             let previous = sessions.blocking_lock().revocations();
-            let result = apply(auth, browser, request, source);
+            let result = apply(auth, browser, command, source);
             let sessions = sessions.blocking_lock();
             if sessions.revocations() != previous {
                 let now = now_ms();
@@ -120,22 +185,28 @@ impl Service {
 fn apply(
     auth: &mut Accounts,
     browser: owner_identity::CurrentStatus,
-    request: Request,
+    command: Command,
     source: Option<IpAddr>,
 ) -> Result<Receipt, Problem> {
-    match (request.operation, request.input) {
-        (Operation::ChangePassword, Some(input)) => {
-            let session = auth.change_password(browser, input, request.device_cookie, source)?;
+    match command {
+        Command::Password {
+            input,
+            device_cookie,
+        } => {
+            let session = auth.change_password(browser, input, device_cookie, source)?;
             Ok(Receipt::Updated { session })
         }
-        (Operation::LogoutEverywhere, None) if browser.restricted => {
-            Err(owner_identity::ReadRefusal::Restricted.into())
-        }
-        (Operation::LogoutEverywhere, None) => {
+        Command::LogoutEverywhere => {
             auth.sign_out_everywhere(browser, source)?;
             Ok(Receipt::SignedOut { signed_out: true })
         }
-        _ => Err(Problem::new(400, "Invalid Office account request")),
+        Command::Factor(factor) => auth
+            .change_factor(browser, factor.change, factor.input, source)
+            .map(Receipt::Factor),
+        Command::RevokeDevice(id) => {
+            auth.revoke_device(browser, id, source)?;
+            Ok(Receipt::Revoked { revoked: true })
+        }
     }
 }
 
@@ -184,7 +255,7 @@ async fn serve(socket: &mut UnixStream, service: &Service) -> io::Result<()> {
                 .unwrap_or_else(Receipt::from),
             Err(_) => Receipt::from(Problem::new(400, "Invalid Office account request")),
         };
-        let reply = serde_json::to_vec(&receipt).map_err(io::Error::other)?;
+        let reply = serialize_reply(&receipt)?;
         timeout(FRAME_TIMEOUT, async {
             socket
                 .write_u32(u32::try_from(reply.len()).map_err(io::Error::other)?)
@@ -195,6 +266,16 @@ async fn serve(socket: &mut UnixStream, service: &Service) -> io::Result<()> {
         .map_err(io::Error::other)??;
     }
     Ok(())
+}
+
+fn serialize_reply(receipt: &Receipt) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
+    let encoded = zeroize::Zeroizing::new(serde_json::to_vec(receipt).map_err(io::Error::other)?);
+    if encoded.len() <= MAX_REPLY {
+        return Ok(encoded);
+    }
+    serde_json::to_vec(&Receipt::from(Problem::UNAVAILABLE))
+        .map(zeroize::Zeroizing::new)
+        .map_err(io::Error::other)
 }
 
 async fn read_request(
