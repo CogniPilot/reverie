@@ -45,7 +45,7 @@ async fn native_board_decisions_audit_one_choice_and_refuse_the_stale_prompt() {
         old["recommendation"],
         json!({"option":"Approve","reason":"Checks passed","by":"Casey"})
     );
-    let old_key = key(old);
+    let old_key = read_key(&running, &owner, old, 8).await;
 
     let changed = request(
         &running,
@@ -56,7 +56,7 @@ async fn native_board_decisions_audit_one_choice_and_refuse_the_stale_prompt() {
     )
     .await;
     assert_eq!(changed.status, 200, "{}", changed.json);
-    let current_key = key(&changed.json["data"]["item"]);
+    let current_key = read_key(&running, &owner, &changed.json["data"]["item"], 9).await;
     assert_ne!(old_key, current_key);
 
     let stale = request(
@@ -93,6 +93,8 @@ async fn native_board_decisions_audit_one_choice_and_refuse_the_stale_prompt() {
     assert_eq!(chosen.json["data"]["rev"], 10);
     assert_eq!(chosen.json["data"]["item"]["chosen"], "Hold");
     assert_eq!(chosen.json["data"]["item"]["clearedBy"], "owner");
+    let closed = running.call("GET", PATH, "", &headers[..1]).await;
+    assert_eq!(closed.json["data"], chosen.json["data"]);
     let repeat = request(
         &running,
         &headers,
@@ -117,9 +119,15 @@ async fn native_board_decisions_audit_one_choice_and_refuse_the_stale_prompt() {
     running.stop().await;
 }
 
-fn key(item: &Value) -> Value {
+async fn read_key(running: &Running, owner: &str, item: &Value, rev: u64) -> Value {
+    let exact = running.call("GET", PATH, "", &[("cookie", owner)]).await;
+    assert_eq!(exact.status, 200, "{}", exact.json);
+    assert_eq!(exact.json["data"]["rev"], rev);
+    assert_eq!(exact.json["data"]["item"], *item);
     let encoded = keys(&json!([item]).to_string()).unwrap();
-    serde_json::from_str::<Value>(&encoded).unwrap()[ID].clone()
+    let key = serde_json::from_str::<Value>(&encoded).unwrap()[ID].clone();
+    assert_eq!(exact.json["data"]["decisionKey"], key);
+    key
 }
 
 #[tokio::test]

@@ -213,12 +213,21 @@ describe('board routes', () => {
 
   it('only an owner records a valid choice, persisted and audited exactly once', async () => {
     await post('/api/board/decisions', { id: 'publish', text: 'Publish?', options: ['Approve', 'Hold'] }, COORD);
+    const url = '/api/board/decisions/publish';
+    const ownerRead = await app.inject({ method: 'GET', url });
+    const ownerView = ownerRead.json().data;
+    expect(ownerRead.statusCode).toBe(200);
+    expect(ownerView).toMatchObject({ rev: store.rev, item: { id: 'publish', text: 'Publish?' }, decisionKey: expect.stringMatching(/^[0-9a-f]{64}$/) });
+    const agentRead = await app.inject({ method: 'GET', url, headers: as(BUILDER) });
+    expect(agentRead.json().data).toEqual({ rev: store.rev, item: ownerView.item });
+    expect((await app.inject({ method: 'GET', url, headers: as(BUILDER.slice(0, 8)) })).statusCode).toBe(403);
     for (const session of [COORD, BUILDER]) expect((await post('/api/board/decisions/publish/choose', { option: 'Approve' }, session)).statusCode).toBe(403);
     expect((await post('/api/board/decisions/publish/choose', { option: 'Not provided' })).statusCode).toBe(400);
     expect((await post('/api/board/decisions/publish/choose', { option: 'Hold', ifRev: 0 })).statusCode).toBe(409);
-    const result = await post('/api/board/decisions/publish/choose', { option: 'Hold', ifRev: store.snapshot().rev });
+    const result = await post('/api/board/decisions/publish/choose', { option: 'Hold', ifRev: store.snapshot().rev, ifDecision: ownerView.decisionKey });
     expect(result.statusCode).toBe(200);
     expect(result.json().data.item).toMatchObject({ chosen: 'Hold', clearedAt: NOW, clearedBy: 'owner' });
+    expect((await app.inject({ method: 'GET', url })).json().data).toEqual(result.json().data);
     expect((await post('/api/board/decisions/publish/choose', { option: 'Approve' })).statusCode).toBe(409);
     const reloaded = new BoardStore(join(dir, 'board.json')); await reloaded.init();
     expect(reloaded.snapshot().decisions[0].chosen).toBe('Hold');

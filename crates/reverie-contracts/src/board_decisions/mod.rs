@@ -225,6 +225,25 @@ pub fn keys(wire: &str) -> Result<String> {
     Ok(encode(&Value::Object(keys)))
 }
 
+/// Project one saved decision and, for the owner, the key that fences its answer.
+pub fn exact(wire: &str, id: &str, revision: f64, owner: bool) -> Result<String> {
+    exact_cards(&parse_cards(wire)?, id, revision, owner)
+}
+
+pub(crate) fn exact_cards(cards: &[Value], id: &str, revision: f64, owner: bool) -> Result<String> {
+    schema::id(&string(id))?;
+    let id_units: Vec<_> = id.encode_utf16().collect();
+    let (_, card) =
+        locate(cards, &id_units).ok_or_else(|| Problem::new(404, format!("No decision {id}")))?;
+    let mut data = Object::default();
+    data.set("rev", clock(&Value::Number(revision))?);
+    data.set("item", Value::Object(card.clone()));
+    if owner && !cleared(card) {
+        data.set("decisionKey", string(&key(card)?));
+    }
+    Ok(encode(&Value::Object(data)))
+}
+
 pub fn apply_card_note(current: &str, note: &str, actor: &str) -> Result<String> {
     let mut card = parse_object(current, "card")?;
     let note = schema::note(&parse_object(note, "body")?, true)?;

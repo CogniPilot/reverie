@@ -43,7 +43,7 @@ function show(deps: AgentDeps, result: Done | Refused, plain: boolean): number {
 }
 
 /** Send the same Clap arguments used by the installed native client through the scoped transport. */
-export async function runBoardCardWrite(deps: AgentDeps, args: string[], track = false): Promise<number> {
+export async function runBoardCardWrite(deps: AgentDeps, args: string[], group: 'card' | 'track' | 'decision' = 'card'): Promise<number> {
   const installed = deps.ctx.workerIdentity !== undefined;
   const binary = installed && existsSync(WORKER_CLIENT_ENTRY) ? WORKER_CLIENT_ENTRY : ownerNativeBinary();
   const child = spawn(binary, ['--office-board-write-protocol'], {
@@ -54,9 +54,9 @@ export async function runBoardCardWrite(deps: AgentDeps, args: string[], track =
   const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
   const send = (frame: object) => child.stdin.write(JSON.stringify(frame) + '\n');
   let started = false;
-  const plain = track && args[0] === 'show';
+  const plain = group !== 'card' && args[0] === 'show';
   try {
-    send({ args, worker: true, ...(track ? { track } : {}) });
+    send({ args, worker: true, ...(group === 'track' ? { track: true } : group === 'decision' ? { group } : {}) });
     for await (const line of lines) {
       started = true;
       const step = JSON.parse(line) as Request | Done | Refused;

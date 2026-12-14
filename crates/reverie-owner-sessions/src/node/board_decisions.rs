@@ -15,6 +15,16 @@ pub fn office_board_decision_keys(decisions: String) -> OfficeBoardDecisionResul
 }
 
 #[napi]
+pub fn office_board_decision_exact(
+    decisions: String,
+    id: String,
+    revision: f64,
+    owner: bool,
+) -> OfficeBoardDecisionResult {
+    reply(board_decisions::exact(&decisions, &id, revision, owner))
+}
+
+#[napi]
 pub fn office_board_card_note(
     current: String,
     note: String,

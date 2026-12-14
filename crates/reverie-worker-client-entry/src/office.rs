@@ -42,7 +42,11 @@ fn office_arguments(args: &[OsString]) -> Option<&[OsString]> {
         }
         [group, action, ..] if group == "board" && action == "show" => Some(args),
         [group, action, ..]
-            if group == "board" && (action == "card" || action == "issue" || action == "track") =>
+            if group == "board"
+                && (action == "card"
+                    || action == "issue"
+                    || action == "track"
+                    || action == "decision") =>
         {
             Some(args)
         }
@@ -131,7 +135,7 @@ mod tests {
     };
 
     #[test]
-    fn selects_native_board_cards_without_taking_over_decisions() {
+    fn selects_native_cards_tracking_and_decisions() {
         for (args, expected) in [
             (&["board", "show", "--mine"][..], true),
             (&["board", "card", "show", "i-1"][..], true),
@@ -145,7 +149,7 @@ mod tests {
             ),
             (&["board", "issue", "move", "i-1", "done"][..], true),
             (&["board", "card", "tag", "i-1", "ready"][..], true),
-            (&["board", "decision", "choose"][..], false),
+            (&["board", "decision", "choose"][..], true),
             (&["board", "--help"][..], false),
         ] {
             let args: Vec<OsString> = args.iter().map(OsString::from).collect();

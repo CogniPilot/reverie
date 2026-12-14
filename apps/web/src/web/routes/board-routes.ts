@@ -436,6 +436,15 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       return { ...state, ...live, ownerIds, stateKey, decisionKeys } satisfies BoardView & { stateKey: string };
     })
   );
+  app.get<{ Params: { id: string } }>('/api/board/decisions/:id', async (req, reply) =>
+    run(reply, async () => {
+      const c = caller(req);
+      const state = deps.store.committed();
+      return boardCommandData(nativeOffice().officeBoardDecisionExact(
+        JSON.stringify(state.decisions), req.params.id, state.rev, c.kind === 'owner',
+      ));
+    })
+  );
   app.get<{ Params: { id: string } }>('/api/board/issues/:id', async (req, reply) =>
     read(reply, () => {
       caller(req);

@@ -75,6 +75,8 @@ reverie office plans show "Codex Gmail"
 reverie office board card add --title "Review the release"
 reverie office board card set i-a1b2c3d4 --status doing --if-rev 12
 reverie office board track show i-a1b2c3d4
+reverie office board decision add "Ship today?" --option Ship --option Hold --recommend Hold
+reverie office board decision show d-a1b2c3d4 --session-stdin --json
 reverie office board list --status doing --fields id,title --json
 reverie office people list --session-stdin --json
 reverie office journal show expert-casey --session-stdin --json
@@ -92,6 +94,9 @@ The terminal may still be starting or waiting for recovery.
 `reverie office board list` reads cards and applies filters on the Office server.
 Use `reverie office board card show ID` for one exact card. Both commands work
 with an owner session on the standalone Rust Office listener.
+The owner can review an exact decision with `board decision show ID` and use
+the returned `decisionKey` as `--if-decision` on `board decision choose ID OPTION`.
+The server rejects a choice if the card changed after review.
 Plans reads use the same visibility checks as the Plans page. With `--json`,
 `plans` returns the array of visible accounts and `plans show` returns one
 account by exact label or ID. Quote labels with spaces.

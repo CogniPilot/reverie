@@ -299,6 +299,7 @@ interface OfficeModule {
   officeBoardTrack(body: string): NativeBoardCardCommand;
   officeBoardDecision(operation: string, body: string): NativeBoardDecision;
   officeBoardDecisionKeys(decisions: string): NativeBoardRead;
+  officeBoardDecisionExact(decisions: string, id: string, revision: number, owner: boolean): NativeBoardRead;
   officeBoardCardNote(current: string, note: string, actor: string): NativeBoardRead;
   OfficeWorkerRequest: abstract new (...args: never[]) => NativeWorkerRequest;
   OfficeWorkerKey: { open(path: string): NativeWorkerKey; readonly prototype: NativeWorkerKey };
@@ -357,7 +358,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeWorkerCredentials', 'OfficeWorkerRequest', 'OfficeWorkerKey', 'officeDockerDigest', 'officeBoxedPublication',
     'officeDockerRecipeFields', 'officeDockerSource', 'officeDockerRecipeDigest', 'officeNativeThreadRead',
     'officeNativeThreadLaunch', 'officeNativeRebootSelection',
-    'OfficeBoardIssues', 'officeLoadBoard', 'officeBoardIssue', 'officeBoardTrack', 'officeBoardDecision', 'officeBoardDecisionKeys', 'officeBoardCardNote',
+    'OfficeBoardIssues', 'officeLoadBoard', 'officeBoardIssue', 'officeBoardTrack', 'officeBoardDecision', 'officeBoardDecisionKeys', 'officeBoardDecisionExact', 'officeBoardCardNote',
     'officeChatRoomAccess', 'officeChatRoomCommand', 'officeChatPreparePost', 'officeChatAppendAudit', 'officeChatMutateMessage',
     'officeOwnerAppendAudit',
     'officeChatInteraction', 'officeChatPollOpen', 'officeChatPinnedIndices',

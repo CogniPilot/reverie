@@ -1,12 +1,20 @@
 //! Apply a checked decision command to the committed document.
 use super::{State, cards::Prepared};
 use crate::{
-    board_decisions::Command,
+    board_decisions::{self, Command},
     board_issues::{BoardError, valid_id},
     js_json::Value,
 };
 
 impl State {
+    pub fn exact_decision(&self, id: &str, owner: bool) -> Result<String, BoardError> {
+        let Some(Value::Array(cards)) = self.normalized.get("decisions") else {
+            return Err(BoardError::unavailable());
+        };
+        board_decisions::exact_cards(cards, id, self.rev() as f64, owner)
+            .map_err(|error| BoardError::new(error.status, error.message))
+    }
+
     pub fn prepare_owner_decision(
         mut self,
         command: &Command,

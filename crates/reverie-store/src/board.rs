@@ -57,13 +57,26 @@ fn read_state(raw: &[u8]) -> Result<State> {
 
 /// Read a committed snapshot from the same file as the Board writer.
 pub fn read_issues(root: &Path) -> Result<board_issues::Snapshot> {
-    let snapshot = DOCUMENT.read_from(Directory::open_owner_writable(root)?)?;
-    let Some(raw) = snapshot.existing() else {
+    let Some(state) = read_board(root)? else {
         return Ok(board_issues::Snapshot::default());
     };
-    read_state(raw)?
+    state
         .into_issues()
         .map_err(|_| StoreError::Refused(StoreFault::PrivateFile))
+}
+
+pub fn read_decision(
+    root: &Path,
+    id: &str,
+    owner: bool,
+) -> Result<std::result::Result<String, board_issues::BoardError>> {
+    let state = read_board(root)?.unwrap_or_else(State::empty);
+    Ok(state.exact_decision(id, owner))
+}
+
+fn read_board(root: &Path) -> Result<Option<State>> {
+    let snapshot = DOCUMENT.read_from(Directory::open_owner_writable(root)?)?;
+    snapshot.existing().map(read_state).transpose()
 }
 
 #[derive(Debug, PartialEq, Eq)]

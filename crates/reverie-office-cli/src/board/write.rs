@@ -1,6 +1,8 @@
 //! Translate Clap card commands into the public Board API requests.
 mod fields;
+mod output;
 mod protocol;
+pub(crate) use output::{Output, entry, message, refusal};
 pub(crate) use protocol::run_protocol;
 
 use super::{Card, INVALID, Reply, Result, array, field, object};

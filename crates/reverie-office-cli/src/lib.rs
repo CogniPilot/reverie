@@ -663,7 +663,20 @@ pub fn entry(
         return chat_command(options, args.json, args.session_stdin, origin, request);
     }
     if let Action::Board(board::Action::Track(action)) = &args.command {
-        return board::track::entry(action, args.json, args.session_stdin, origin, request);
+        return board::write::entry(
+            args.json,
+            args.session_stdin,
+            origin,
+            |base, headers, worker| board::track::run(action, base, headers, worker, request),
+        );
+    }
+    if let Action::Board(board::Action::Decision(action)) = &args.command {
+        return board::write::entry(
+            args.json,
+            args.session_stdin,
+            origin,
+            |base, headers, worker| board::decision::run(action, base, headers, worker, request),
+        );
     }
     let raw_result = matches!(args.command, Action::Plans { .. } | Action::Board(_));
     let (text, code) = match run(&args, origin, request) {

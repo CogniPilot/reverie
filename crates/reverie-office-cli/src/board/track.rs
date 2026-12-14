@@ -1,16 +1,12 @@
 //! Forward PR observations to the Board and render the server's checked record.
 mod input;
 
-use super::write::{Client, board_data, card_path, exact_card, revision, write_error};
-use crate::{OfficeRequest, Origin, ReadError, RequestMethod, connection};
+use super::write::{Client, Output, board_data, card_path, exact_card, message, refusal, revision};
+use crate::{OfficeRequest, ReadError, RequestMethod};
 use clap::Subcommand;
 use input::{Applied, Ci, Gate, Head, Identify, Review};
 use reverie_contracts::board_state::track::{Command, View};
 use serde_json::json;
-use std::{
-    io::{self, Write},
-    process::ExitCode,
-};
 
 #[derive(Subcommand)]
 pub(crate) enum Action {
@@ -30,67 +26,11 @@ pub(crate) enum Action {
     Ci(Ci),
 }
 
-pub(crate) struct Output {
-    pub(crate) data: String,
-    pub(crate) text: String,
-    pub(crate) warning: Option<String>,
-}
-
 type Result<T> = std::result::Result<T, String>;
 type SendResult = std::result::Result<String, ReadError>;
 const INVALID: &str =
     "The Office did not confirm a valid track record. Read the card before retrying.";
 const EMPTY: &str = "No track record yet.";
-
-pub(crate) fn entry(
-    action: &Action,
-    json: bool,
-    human: bool,
-    origin: Origin<'_>,
-    request: impl FnMut(OfficeRequest<'_>) -> SendResult,
-) -> ExitCode {
-    let result = connection(human, origin)
-        .map_err(message)
-        .and_then(|(base, credentials)| {
-            run(
-                action,
-                &base,
-                credentials.headers,
-                credentials.session.is_some(),
-                request,
-            )
-        });
-    match result {
-        Ok(Output {
-            data,
-            text,
-            warning,
-        }) => {
-            if writeln!(io::stdout().lock(), "{}", if json { data } else { text }).is_err() {
-                return ExitCode::from(4);
-            }
-            if let Some(warning) = warning {
-                if !json {
-                    eprintln!("reverie: {warning}");
-                }
-                return ExitCode::from(4);
-            }
-            ExitCode::SUCCESS
-        }
-        Err(error) => {
-            if json {
-                let _ = writeln!(
-                    io::stdout().lock(),
-                    "{}",
-                    json!({"success":false,"error":error})
-                );
-            } else {
-                eprintln!("reverie: {error}");
-            }
-            ExitCode::FAILURE
-        }
-    }
-}
 
 pub(crate) fn run(
     action: &Action,
@@ -186,15 +126,4 @@ fn write_output(reply: &str, id: &str, body: &serde_json::Value) -> Result<Outpu
         text,
         warning,
     })
-}
-
-fn refusal(error: ReadError) -> String {
-    match error {
-        ReadError::Api(_, detail) => detail,
-        error => message(write_error(error)),
-    }
-}
-
-fn message((_, message): (&'static str, &'static str)) -> String {
-    message.into()
 }

@@ -1,8 +1,8 @@
 //! Use the same Clap command when the installed agent supplies the HTTP transport.
-use super::{super::Card, run};
+use super::{super::Card, Output, run};
 use crate::{
     Action, Args, OfficeRequest, ReadError,
-    board::{self, track},
+    board::{self, decision, track},
     frames::{MAX_RESPONSE, receive},
 };
 use clap::Parser;
@@ -21,6 +21,25 @@ struct Invocation {
     worker: bool,
     #[serde(default)]
     track: bool,
+    group: Option<Group>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Group {
+    Card,
+    Track,
+    Decision,
+}
+
+impl Group {
+    fn as_str(&self) -> &'static str {
+        match self {
+            Self::Card => "card",
+            Self::Track => "track",
+            Self::Decision => "decision",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -60,7 +79,12 @@ fn exchange(
     output: &mut impl Write,
     invocation: Invocation,
 ) -> io::Result<()> {
-    let group = if invocation.track { "track" } else { "card" };
+    let group = invocation.group.unwrap_or(if invocation.track {
+        Group::Track
+    } else {
+        Group::Card
+    });
+    let group = group.as_str();
     let args = ["reverie", "board", group]
         .into_iter()
         .chain(invocation.args.iter().map(String::as_str));
@@ -72,7 +96,7 @@ fn exchange(
             ..
         }) if !matches!(card, Card::Show { .. }) => {
             run(&card, base, Vec::new(), invocation.worker, forward)
-                .map(|(data, text)| track::Output {
+                .map(|(data, text)| Output {
                     data,
                     text,
                     warning: None,
@@ -83,13 +107,17 @@ fn exchange(
             command: Action::Board(board::Action::Track(action)),
             ..
         }) => track::run(&action, base, Vec::new(), invocation.worker, forward),
-        Ok(_) => Err("Use a Board card write or PR tracking command".into()),
+        Ok(Args {
+            command: Action::Board(board::Action::Decision(action)),
+            ..
+        }) => decision::run(&action, base, Vec::new(), invocation.worker, forward),
+        Ok(_) => Err("Use a Board card write, decision or PR tracking command".into()),
         Err(error) => Err(error.to_string()),
     };
     send(
         output,
         match result {
-            Ok(track::Output {
+            Ok(Output {
                 data,
                 text,
                 warning,
@@ -163,6 +191,7 @@ mod tests {
                 args: ["tag", "i:card", "review"].map(str::to_owned).to_vec(),
                 worker: true,
                 track: false,
+                group: None,
             },
         )
         .unwrap();

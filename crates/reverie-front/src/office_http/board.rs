@@ -89,6 +89,7 @@ fn write_target<'a>(method: &Method, path: &'a str) -> Option<(WriteKind, &'a st
 
 pub(super) enum Route<'a> {
     Exact(&'a str),
+    Decision(&'a str),
     List(Option<&'a str>),
     Context,
 }
@@ -104,6 +105,9 @@ impl<'a> Route<'a> {
         if uri.path() == "/api/board/issue-context" {
             return Some(Self::Context);
         }
+        if let Some(tail) = uri.path().strip_prefix("/api/board/decisions/") {
+            return (!tail.is_empty() && !tail.contains('/')).then_some(Self::Decision(tail));
+        }
         let tail = uri.path().strip_prefix("/api/board/issues/")?;
         (!tail.is_empty() && !tail.contains('/')).then_some(Self::Exact(tail))
     }
@@ -113,6 +117,9 @@ impl<'a> Route<'a> {
             Self::Exact(id) => path_component(id, 64 * 3)
                 .map(Request::Exact)
                 .ok_or(INVALID_ID),
+            Self::Decision(id) => path_component(id, 64 * 3)
+                .map(Request::Decision)
+                .ok_or(INVALID_ID),
             Self::List(query) => query_document(query).map(Request::List),
             Self::Context => Ok(Request::Context),
         }
@@ -121,6 +128,7 @@ impl<'a> Route<'a> {
 
 enum Request {
     Exact(String),
+    Decision(String),
     List(String),
     Context,
 }
@@ -130,6 +138,7 @@ impl Request {
         let load = || board::read_issues(root).map_err(|_| ());
         Ok(match self {
             Self::Exact(id) => load()?.exact(&id),
+            Self::Decision(id) => return board::read_decision(root, &id, true).map_err(|_| ()),
             Self::List(query) => {
                 let board = load()?;
                 let roster = primary_employee_names(root).map_err(|_| ())?;

@@ -86,6 +86,13 @@ impl Command {
             .map(String::from_utf16_lossy)
     }
 
+    pub fn chosen_option(&self) -> Option<String> {
+        self.input
+            .get("option")
+            .and_then(text)
+            .map(String::from_utf16_lossy)
+    }
+
     pub fn expected_revision(&self) -> Option<u64> {
         match self.input.get("ifRev") {
             Some(Value::Number(revision)) => Some(*revision as u64),
@@ -99,6 +106,11 @@ impl Command {
 
     pub fn records_recommendation(&self) -> bool {
         matches!(self.input.get("recommendation"), Some(Value::Object(_)))
+    }
+
+    /// Resolve a recommendation against choices supplied in the same request.
+    pub fn normalize_input_recommendation(&mut self) -> Result<()> {
+        super::normalize_recommendation(&mut self.input)
     }
 
     pub(crate) fn action(&self) -> &'static str {

@@ -37,6 +37,10 @@ function fake() {
       if (options.path === '/api/v1/chatrooms') {
         return { status: 200, text: '', json: { success: true, data: { rooms: [{ id: '08dfd0fa-1111', name: 'reverie', dm: [] }] } } };
       }
+      if (options.path.startsWith('/api/board/decisions')) {
+        const id = options.path.split('/')[4] ?? options.body?.id ?? 'd-generated';
+        return { status: 200, text: '', json: { success: true, data: { rev: 8, item: { id, text: 'Publish?', at: 5, ...(options.body ?? {}) } } } };
+      }
       const id = options.method === 'PATCH' ? 'i-1' : 'i-2';
       return { status: 200, text: '', json: { success: true, data: { rev: 8, item: { ...board.issues[0], id, ...(options.body ?? {}) } } } };
     },

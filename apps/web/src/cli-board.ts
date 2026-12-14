@@ -12,7 +12,7 @@ import type { Command } from 'commander';
 import { EXIT, describeFailure, runAgentVerb, type AgentDeps, type RequestOptions } from './cli-agent.js';
 import { GLYPH, palette } from './cli-style.js';
 import { runBoardCardWrite } from './cli-board-write.js';
-import { DecisionOptionsSchema, IssueSchema, ISSUE_STATUSES, ISSUE_TITLE_MAX, type BoardView, type Issue } from './board-types.js';
+import { IssueSchema, ISSUE_STATUSES, ISSUE_TITLE_MAX, type BoardView, type Issue } from './board-types.js';
 import { CI_CONCLUSIONS, GATE_STATES, REVIEW_KINDS, REVIEW_VERDICTS } from './board-track.js';
 
 type Result = { ok: true; data: unknown } | { ok: false; code: number };
@@ -101,7 +101,7 @@ export function boardIssueTag(deps: AgentDeps, { id, tags, remove }: { id: strin
 }
 
 export function boardTrackShow(deps: AgentDeps, { id }: { id: string }): Promise<number> {
-  return runBoardCardWrite(deps, ['show', '--', id], true);
+  return runBoardCardWrite(deps, ['show', '--', id], 'track');
 }
 
 interface TrackOptions {
@@ -110,11 +110,11 @@ interface TrackOptions {
 }
 
 export function boardTrackIdentify(deps: AgentDeps, { id, repository, number, ...flags }: TrackOptions & { id: string; repository: string; number: string }): Promise<number> {
-  return runBoardCardWrite(deps, ['identify', ...cardFlags(flags), '--', id, repository, number], true);
+  return runBoardCardWrite(deps, ['identify', ...cardFlags(flags), '--', id, repository, number], 'track');
 }
 
 export function boardTrackHead(deps: AgentDeps, { id, sha, ...flags }: TrackOptions & { id: string; sha: string; branch?: string; base?: string; seal?: string }): Promise<number> {
-  return runBoardCardWrite(deps, ['head', ...cardFlags(flags), '--', id, sha], true);
+  return runBoardCardWrite(deps, ['head', ...cardFlags(flags), '--', id, sha], 'track');
 }
 
 export interface TrackReviewOptions extends TrackOptions {
@@ -128,19 +128,19 @@ export interface TrackReviewOptions extends TrackOptions {
 }
 
 export function boardTrackReview(deps: AgentDeps, { id, head, ...flags }: TrackReviewOptions): Promise<number> {
-  return runBoardCardWrite(deps, ['review', ...cardFlags(flags), '--', id, head], true);
+  return runBoardCardWrite(deps, ['review', ...cardFlags(flags), '--', id, head], 'track');
 }
 
 export function boardTrackApplied(deps: AgentDeps, { id, head, ...flags }: TrackOptions & { id: string; head: string; bodyFile?: string; bodySha?: string }): Promise<number> {
-  return runBoardCardWrite(deps, ['applied', ...cardFlags(flags), '--', id, head], true);
+  return runBoardCardWrite(deps, ['applied', ...cardFlags(flags), '--', id, head], 'track');
 }
 
 export function boardTrackCi(deps: AgentDeps, { id, head, name, ...flags }: TrackOptions & { id: string; head: string; name: string; conclusion?: string; url?: string }): Promise<number> {
-  return runBoardCardWrite(deps, ['ci', ...cardFlags(flags), '--', id, head, name], true);
+  return runBoardCardWrite(deps, ['ci', ...cardFlags(flags), '--', id, head, name], 'track');
 }
 
 export function boardTrackGate(deps: AgentDeps, { id, head, name, ...flags }: TrackOptions & { id: string; head: string; name: string; state?: string; note?: string }): Promise<number> {
-  return runBoardCardWrite(deps, ['gate', ...cardFlags(flags), '--', id, head, name], true);
+  return runBoardCardWrite(deps, ['gate', ...cardFlags(flags), '--', id, head, name], 'track');
 }
 
 export interface BoardShowOptions {
@@ -253,19 +253,58 @@ export async function boardScheduleSet(deps: AgentDeps, options: { file: string;
 
 const collect = (value: string, previous: string[] = []) => [...previous, value];
 
-export async function boardDecisionWrite(deps: AgentDeps, input: { text?: string; id?: string; where?: string; option?: string[]; recommend?: string; reason?: string; summary?: string; tradeoff?: string }, update = false): Promise<number> {
-  const parsed = DecisionOptionsSchema.safeParse(input.option);
-  if (!parsed.success) return fail(deps, 'Give 2–10 distinct choices by repeating --option "Choice". Question text does not create buttons.');
-  const recommended = input.recommend && parsed.data.find(option => option.toLowerCase() === input.recommend!.trim().toLowerCase());
-  if (input.recommend && !recommended) return fail(deps, '--recommend must name one of the --option choices');
-  if (input.reason && !recommended) return fail(deps, '--reason needs --recommend');
-  const body = { options: parsed.data,
-    ...(!update ? { text: input.text, ...(input.id ? { id: input.id } : {}), ...(input.where ? { where: input.where } : {}) } : {}),
-    ...(input.summary ? { summary: input.summary } : {}),
-    ...(input.tradeoff ? { tradeoff: input.tradeoff } : {}),
-    ...(recommended ? { recommendation: { option: recommended, reason: input.reason ?? '' } } : {}),
-  };
-  return done(deps, await call(deps, { method: update ? 'PATCH' : 'POST', path: '/api/board/decisions' + (update ? '/' + encodeURIComponent(input.id!) : ''), body }), item => `decision ${item.id}${update ? ' updated' : ''}`);
+interface DecisionOptions {
+  text?: string;
+  id?: string;
+  where?: string;
+  option?: string[];
+  recommend?: string;
+  reason?: string;
+  summary?: string;
+  tradeoff?: string;
+  ifRev?: string;
+  json?: boolean;
+}
+
+export function boardDecisionWrite(deps: AgentDeps, { text, id, where, ...notes }: DecisionOptions, update = false): Promise<number> {
+  const args = update
+    ? ['update', ...cardFlags(notes), '--', id ?? '']
+    : ['add', ...cardFlags({ id, where, ...notes }), '--', text ?? ''];
+  return runBoardCardWrite(deps, args, 'decision');
+}
+
+function registerDecisionCommands(board: Command): void {
+  const decisions = board.command('decision').description('Decisions and their selectable options');
+  const notes = (command: Command) => command
+    .option('--option <choice>', 'Selectable choice; repeat for 2–10 distinct choices', collect)
+    .option('--recommend <choice>', 'Recommend a choice')
+    .option('--reason <text>', 'Explain the recommendation')
+    .option('--summary <text>', 'Short question or summary')
+    .option('--tradeoff <text>', 'Cost of choosing differently')
+    .option('--if-rev <revision>', 'Save only at this Board revision')
+    .option('--json', 'Machine-readable output');
+  decisions.command('show <id>').description('Show one decision and its choice key when available')
+    .option('--json', 'Machine-readable output')
+    .action((id: string, options: DecisionOptions) =>
+      runAgentVerb(Boolean(options.json), deps => runBoardCardWrite(deps, ['show', '--', id], 'decision')));
+  notes(decisions.command('add <text...>').description('Add a decision with selectable choices'))
+    .option('--where <text>', 'Where the decision applies').option('--id <id>', 'A stable decision ID')
+    .action((words: string[], options: DecisionOptions) =>
+      runAgentVerb(Boolean(options.json), deps => boardDecisionWrite(deps, { ...options, text: words.join(' ') })));
+  notes(decisions.command('update <id>').description('Update notes or choices on an existing decision'))
+    .action((id: string, options: DecisionOptions) =>
+      runAgentVerb(Boolean(options.json), deps => boardDecisionWrite(deps, { ...options, id }, true)));
+  decisions.command('clear <id>').description('Dismiss a decision')
+    .option('--if-rev <revision>', 'Save only at this Board revision')
+    .option('--json', 'Machine-readable output')
+    .action((id: string, options: DecisionOptions) =>
+      runAgentVerb(Boolean(options.json), deps => runBoardCardWrite(deps, ['clear', ...cardFlags({ ...options }), '--', id], 'decision')));
+  decisions.command('choose <id> <option>').description('Record the owner’s choice')
+    .requiredOption('--if-decision <key>', 'The current key from decision show')
+    .option('--if-rev <revision>', 'Save only at this Board revision')
+    .option('--json', 'Machine-readable output')
+    .action((id: string, choice: string, options: DecisionOptions & { ifDecision: string }) =>
+      runAgentVerb(Boolean(options.json), deps => runBoardCardWrite(deps, ['choose', ...cardFlags({ ...options }), '--', id, choice], 'decision')));
 }
 
 /** Register `reverie board …` on the program. */
@@ -456,42 +495,19 @@ Examples:
       runAgentVerb(json(o), (d) => post('/api/board/wins', (w) => `win ${w.id}`)(d, { text: words.join(' '), ...(o.who ? { who: o.who } : {}) }))
     );
 
-  for (const kind of ['blocker', 'decision'] as const) {
-    const group = board.command(kind).description(`${kind === 'blocker' ? 'Blockers' : 'Decisions'} (coordinators; cleared, never deleted)`);
-    const add = group.command('add <text...>').description(`Add a ${kind}`).option('--json', 'Machine-readable output');
-    if (kind === 'blocker') {
-      add
-        .requiredOption('--owner <name>', 'Who can unblock it')
-        .option('--who <name>', 'Who is blocked', 'All')
-        .option('--sev <sev>', 'low|med|high', 'med');
-    } else add.option('--where <text>', 'Where it is decided', '').option('--id <id>', 'A stable id')
-      .option('--option <choice>', 'Selectable choice; repeat for 2–10 distinct choices', collect)
-      .option('--recommend <choice>', 'Recommend one of those choices')
-      .option('--reason <text>', 'Why you recommend it')
-      .option('--summary <text>', 'Short card question')
-      .option('--tradeoff <text>', 'Cost of choosing differently');
-    add.action((words: string[], o: Record<string, string | boolean | string[] | undefined>) => {
-      const { json: asJson, ...rest } = o;
-      if (kind === 'decision') return runAgentVerb(Boolean(asJson), d => boardDecisionWrite(d, { text: words.join(' '), ...rest }));
-      return runAgentVerb(Boolean(asJson), (d) => post(`/api/board/${kind}s`, (x) => `${kind} ${x.id}`)(d, { text: words.join(' '), ...rest }));
-    });
-    if (kind === 'decision') group.command('update <id>')
-      .description('Add or repair choices on an existing open decision; keep its id')
-      .option('--option <choice>', 'Selectable choice; repeat for 2–10 distinct choices', collect)
-      .option('--recommend <choice>', 'Recommend one of those choices')
-      .option('--reason <text>', 'Why you recommend it')
-      .option('--summary <text>', 'Short card question')
-      .option('--tradeoff <text>', 'Cost of choosing differently')
-      .option('--json', 'Machine-readable output')
-      .action((id: string, options) => runAgentVerb(Boolean(options.json), d => boardDecisionWrite(d, { id, ...options }, true)));
-    group
-      .command('clear <id>')
-      .description(`Clear a ${kind}`)
-      .option('--json', 'Machine-readable output')
-      .action((id: string, o: { json?: boolean }) =>
-        runAgentVerb(json(o), (d) => post(`/api/board/${kind}s/${encodeURIComponent(id)}/clear`, (x) => `${kind} ${x.id} cleared`)(d, {}))
-      );
-  }
+  const blockers = board.command('blocker').description('Blockers (coordinators; cleared, never deleted)');
+  blockers.command('add <text...>').description('Add a blocker')
+    .requiredOption('--owner <name>', 'Who can unblock it')
+    .option('--who <name>', 'Who is blocked', 'All')
+    .option('--sev <sev>', 'low|med|high', 'med')
+    .option('--json', 'Machine-readable output')
+    .action((words: string[], { json: asJson, ...options }: { owner: string; who: string; sev: string; json?: boolean }) =>
+      runAgentVerb(Boolean(asJson), d => post('/api/board/blockers', item => `blocker ${item.id}`)(d, { text: words.join(' '), ...options })));
+  blockers.command('clear <id>').description('Clear a blocker')
+    .option('--json', 'Machine-readable output')
+    .action((id: string, o: { json?: boolean }) =>
+      runAgentVerb(json(o), d => post(`/api/board/blockers/${encodeURIComponent(id)}/clear`, item => `blocker ${item.id} cleared`)(d, {})));
+  registerDecisionCommands(board);
 
   board
     .command('schedule')
