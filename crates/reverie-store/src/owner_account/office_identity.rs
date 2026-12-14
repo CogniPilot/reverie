@@ -14,7 +14,9 @@ pub mod administration;
 mod profile;
 pub mod roster;
 pub mod signin;
-pub use profile::{PrimaryProfile, primary_employee_exists, primary_profile};
+pub use profile::{
+    PrimaryProfile, primary_employee_exists, primary_employee_names, primary_profile,
+};
 
 const PEOPLE_LIMIT: usize = 24;
 const PEOPLE_BYTES: usize = 8 * 1024 * 1024;

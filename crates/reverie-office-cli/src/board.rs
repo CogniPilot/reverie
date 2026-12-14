@@ -16,12 +16,17 @@ pub(super) enum Action {
         after_help = "Examples\n  reverie office board show --mine --status doing,todo --json\n  reverie office board show --owner Reviewer --tag merge --json --fields id,title,status\n\nFilters run on the Office server. --mine requires an employee session."
     )]
     Show(Filters),
+    /// List cards with optional server-side filters.
+    #[command(
+        after_help = "Example\n  reverie office board list --owner 'Casey Lee' --status doing --fields id,title --json\nPipe an owner session with --session-stdin or use your laptop identity. --mine requires an employee session."
+    )]
+    List(Filters),
     /// Read one card by its exact Board ID.
     #[command(subcommand)]
     Card(Card),
 }
 
-#[derive(Args)]
+#[derive(Args, Default)]
 pub(super) struct Filters {
     /// Include your assigned cards. Combine with --owner to include another owner.
     #[arg(long)]
@@ -56,9 +61,6 @@ impl Filters {
     }
 
     fn path(&self, json: bool) -> Result<String> {
-        if !self.filtered() {
-            return Ok("/api/board".into());
-        }
         if let Some(fields) = &self.fields {
             if fields.split(',').all(|field| field.trim().is_empty()) {
                 return Err((
@@ -108,7 +110,8 @@ pub(super) fn path(action: &Action, json: bool) -> Result<String> {
             Ok(path)
         }
         Action::Card(_) => Err(("invalid_issue", "Use an exact Board card ID")),
-        Action::Show(filters) => filters.path(json),
+        Action::Show(filters) if !filters.filtered() => Ok("/api/board".into()),
+        Action::Show(filters) | Action::List(filters) => filters.path(json),
     }
 }
 
@@ -137,10 +140,11 @@ pub(super) fn report(action: &Action, json: bool, raw: &str) -> Result<(String, 
     }
     let text = match action {
         Action::Card(Card::Show { id }) => card_report(&board, id, *rev)?,
-        Action::Show(_) if json => {
+        Action::Show(_) | Action::List(_) if json => {
             array(&board, "issues").ok_or(INVALID)?;
             String::new()
         }
+        Action::List(_) => filtered_report(&board, *rev)?,
         Action::Show(filters) if filters.filtered() => filtered_report(&board, *rev)?,
         Action::Show(_) => whole_report(&board, *rev)?,
     };

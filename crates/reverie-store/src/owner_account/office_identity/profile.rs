@@ -1,7 +1,7 @@
 //! Project the primary display name and avatar from the installed company settings.
 use super::{Document, RawValue, Value, invalid, js_json, owned_stamp};
 use crate::{error::Result, private_fs::Directory};
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::path::Path;
 
 #[derive(Default)]
@@ -89,6 +89,7 @@ struct DirectoryView {
 struct Employee {
     id: String,
     owner: Option<String>,
+    name: Option<Box<RawValue>>,
 }
 
 /// The single-office company view contains owner-free employee records only.
@@ -101,4 +102,29 @@ pub fn primary_employee_exists(root: &Path, id: &str) -> Result<bool> {
         .iter()
         .filter(|row| row.owner.is_none() && row.id == id);
     Ok(matches.next().is_some() && matches.next().is_none())
+}
+
+#[derive(Serialize)]
+struct EmployeeName {
+    id: String,
+    name: Box<RawValue>,
+}
+
+/// Project only the IDs and display names used by Board owner filters.
+pub fn primary_employee_names(root: &Path) -> Result<String> {
+    let Some(company) = read_company::<DirectoryView>(root)? else {
+        return Ok("[]".into());
+    };
+    let names = company
+        .employees
+        .into_iter()
+        .filter(|row| row.owner.is_none())
+        .map(|row| {
+            Ok(EmployeeName {
+                id: row.id,
+                name: row.name.ok_or_else(invalid)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    serde_json::to_string(&names).map_err(|_| invalid())
 }

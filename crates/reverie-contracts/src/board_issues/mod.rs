@@ -32,6 +32,7 @@ impl BoardError {
     }
 }
 
+#[derive(Default)]
 pub struct Snapshot {
     rev: u64,
     cards: Vec<Value>,
@@ -50,6 +51,10 @@ impl Snapshot {
         let Some(Value::Array(cards)) = root.remove_named("issues") else {
             return Err(BoardError::unavailable());
         };
+        Self::from_cards(rev, cards)
+    }
+
+    pub(crate) fn from_cards(rev: u64, cards: Vec<Value>) -> Result<Self, BoardError> {
         if cards.len() > MAX_ISSUES {
             return Err(BoardError::unavailable());
         }

@@ -1,6 +1,8 @@
 //! Exercise the standalone binary with the installed account format and no child runtime.
 #![cfg(target_os = "linux")]
 
+#[path = "office_http/board.rs"]
+mod board;
 #[path = "office_http/factors.rs"]
 mod factors;
 #[path = "office_http/journal.rs"]

@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn list_without_filters_uses_only_the_issue_endpoint() {
+    let action = Action::List(Filters::default());
+    assert_eq!(path(&action, false).unwrap(), "/api/board/issues");
+    let reply = r#"{"success":true,"data":{"rev":7,"issues":[]}}"#;
+    assert_eq!(
+        report(&action, false, reply).unwrap().1,
+        "Board rev 7 · 0 issues"
+    );
+}
+
+#[test]
 fn server_gets_exact_filter_values_and_raw_json_survives() {
     let action = Action::Show(Filters {
         mine: true,

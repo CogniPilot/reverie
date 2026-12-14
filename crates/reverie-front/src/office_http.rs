@@ -1,5 +1,6 @@
 //! Standalone browser authentication and Office identity over the installed data store.
 mod account;
+mod board;
 mod headers;
 mod journal;
 pub(crate) mod mutations;
@@ -135,6 +136,9 @@ impl Office {
         }
         if let Some(route) = rooms::Route::at(request.method(), request.uri()) {
             return self.office_room(route, proof).await;
+        }
+        if let Some(route) = board::Route::at(request.method(), request.uri()) {
+            return self.office_board(route, proof).await;
         }
         if let (&Method::POST, Some(change)) =
             (request.method(), factor_change(request.uri().path()))

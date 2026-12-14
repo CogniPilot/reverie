@@ -4,7 +4,10 @@ use crate::{
     private_document::{Document, Snapshot},
     private_fs::{self, Directory},
 };
-use reverie_contracts::board_state::{Draft, State};
+use reverie_contracts::{
+    board_issues,
+    board_state::{Draft, State},
+};
 use std::{
     ffi::OsStr,
     fs::{self, DirBuilder},
@@ -47,6 +50,17 @@ pub struct Opened {
 fn read_state(raw: &[u8]) -> Result<State> {
     let raw = std::str::from_utf8(raw).map_err(|_| StoreError::Refused(StoreFault::PrivateFile))?;
     State::parse(raw).map_err(|_| StoreError::Refused(StoreFault::PrivateFile))
+}
+
+/// Read a committed snapshot from the same file as the Board writer.
+pub fn read_issues(root: &Path) -> Result<board_issues::Snapshot> {
+    let snapshot = DOCUMENT.read_from(Directory::open_owner_writable(root)?)?;
+    let Some(raw) = snapshot.existing() else {
+        return Ok(board_issues::Snapshot::default());
+    };
+    read_state(raw)?
+        .into_issues()
+        .map_err(|_| StoreError::Refused(StoreFault::PrivateFile))
 }
 
 #[derive(Debug, PartialEq, Eq)]

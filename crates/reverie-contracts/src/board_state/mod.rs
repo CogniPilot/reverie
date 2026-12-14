@@ -3,7 +3,10 @@ mod schema;
 mod track;
 mod validation;
 
-use crate::js_json::{self, Object, Value};
+use crate::{
+    board_issues::Snapshot,
+    js_json::{self, Object, Value},
+};
 use std::fmt;
 use validation::Rule;
 
@@ -86,6 +89,13 @@ impl State {
         let mut json = String::new();
         js_json::stringify(&Value::Object(self.normalized), &mut json);
         json
+    }
+
+    pub fn into_issues(mut self) -> Checked<Snapshot> {
+        let Some(Value::Array(issues)) = self.normalized.remove_named("issues") else {
+            return Err(Invalid::new("Missing Board issues"));
+        };
+        Snapshot::from_cards(self.rev, issues).map_err(|error| Invalid::new(error.message))
     }
 }
 

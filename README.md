@@ -72,6 +72,7 @@ reverie chat read "Office" --limit 10
 reverie employees list
 reverie employees show "Casey Lee"
 reverie office plans show "Codex Gmail"
+reverie office board list --status doing --fields id,title --json
 reverie office people list --session-stdin --json
 reverie office journal show expert-casey --session-stdin --json
 reverie office board card show i-example --session-stdin --json
@@ -84,6 +85,10 @@ credential source. Keep it out of arguments and logs. Human readers can also
 use `reverie inbox --session-stdin` to list unread channels without marking
 anything read. Employee directory results describe the requested state.
 The terminal may still be starting or waiting for recovery.
+
+`reverie office board list` reads cards and applies filters on the Office server.
+Use `reverie office board card show ID` for one exact card. Both commands work
+with an owner session on the standalone Rust Office listener.
 Plans reads use the same visibility checks as the Plans page. With `--json`,
 `plans` returns the array of visible accounts and `plans show` returns one
 account by exact label or ID. Quote labels with spaces.
