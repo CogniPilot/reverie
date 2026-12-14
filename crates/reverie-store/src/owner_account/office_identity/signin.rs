@@ -2,8 +2,13 @@
 use super::{Account, account_path, read_people, read_person};
 use crate::{
     error::{Result, StoreFault, need},
-    owner_account::{Revision, fields, invalid, read_account},
+    owner_account::{
+        Revision,
+        factor::{Authenticator, Identity},
+        fields, invalid, read_account,
+    },
 };
+use serde::Deserialize;
 use serde_json::value::{RawValue, to_raw_value};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
@@ -13,8 +18,15 @@ pub struct Candidate {
     pub path: PathBuf,
     pub revision: Revision,
     pub must_change: bool,
+    pub authenticator: Option<Identity>,
     username: String,
     session: Box<RawValue>,
+}
+
+#[derive(Deserialize)]
+struct FactorSnapshot<'a> {
+    #[serde(borrow)]
+    totp: Option<Authenticator<'a>>,
 }
 
 impl Candidate {
@@ -35,6 +47,7 @@ fn candidate(root: &Path, scope: String) -> Result<Option<Candidate>> {
         return Ok(None);
     };
     let parsed: Account = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let factor: FactorSnapshot<'_> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     need(
         parsed.version == 1
             && (1..=32).contains(&parsed.username.len())
@@ -68,6 +81,7 @@ fn candidate(root: &Path, scope: String) -> Result<Option<Candidate>> {
         },
         username: parsed.username,
         must_change: parsed.must_change,
+        authenticator: factor.totp.map(Identity::observe),
         session: to_raw_value(&session).map_err(|_| invalid())?,
     }))
 }

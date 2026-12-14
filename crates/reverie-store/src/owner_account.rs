@@ -6,6 +6,7 @@ use serde::Deserialize;
 use std::{fs::File, io, path::Path, time::Duration};
 
 pub mod challenge;
+pub mod devices;
 pub mod factor;
 mod fields;
 pub mod login;

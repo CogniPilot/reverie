@@ -23,6 +23,7 @@ import { consumeOwnerFactor, manageOwnerFactor, type FactorAction, type OwnerFac
 import { ownerRetry, type RetryAction } from './native-retry.js';
 import { lookupLoginDevice, verifyOwnerLogin, type PasswordAttempt } from './native-login.js';
 import { nativeChallenge, type ChallengeAction } from './native-challenge.js';
+import { editOwnerDevice, type DeviceAction } from './native-device.js';
 import type { RouteChannel } from '../rust-routes/channel.js';
 
 const LOCK_WAIT_SECONDS = 10;
@@ -168,6 +169,10 @@ export class OwnerAuthStore {
   async loginDevice(expected: Pick<OwnerAccount, 'accountId' | 'epoch'>, cookie: string | undefined, nowMs: number) {
     if (!cookie) return undefined;
     return lookupLoginDevice(await this.nativeAccountPath(false), expected, cookie, nowMs);
+  }
+
+  editDevice(expected: Pick<OwnerAccount, 'accountId' | 'epoch'>, action: DeviceAction, nowMs: number) {
+    return this.enqueue(async () => editOwnerDevice(await this.nativeAccountPath(false), this.lockWaitSeconds, expected, action, nowMs));
   }
 
   async verifyLogin(expected: Pick<OwnerAccount, 'accountId' | 'epoch'>, attempt: PasswordAttempt, now: () => number) {

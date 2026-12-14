@@ -63,8 +63,16 @@ impl Site {
     }
 
     pub(super) fn session_cookie(&self, token: &str, ttl: u64) -> String {
+        self.cookie("reverie_owner", token, "/", ttl)
+    }
+
+    pub(super) fn device_cookie(&self, token: &str, ttl: u64) -> String {
+        self.cookie("reverie_owner_device", token, "/api/owner", ttl)
+    }
+
+    fn cookie(&self, name: &str, token: &str, path: &str, ttl: u64) -> String {
         let secure = if self.tls { "; Secure" } else { "" };
-        format!("reverie_owner={token}; Max-Age={ttl}; Path=/; HttpOnly; SameSite=Strict{secure}")
+        format!("{name}={token}; Max-Age={ttl}; Path={path}; HttpOnly; SameSite=Strict{secure}")
     }
 }
 

@@ -1,7 +1,7 @@
 //! Own enrollment, recovery-code rotation and authenticator removal as single account edits.
 use super::{
     Operation,
-    factor::{Authenticator, Step},
+    factor::{Authenticator, Identity, Step},
     fields::{Fields, encode, read_fields, set},
     invalid, recovery, totp, transact,
 };
@@ -24,14 +24,7 @@ pub struct Request {
 struct Expected {
     account_id: Option<String>,
     epoch: u64,
-    active: Option<ActiveIdentity>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct ActiveIdentity {
-    secret: String,
-    enabled_at: f64,
+    active: Option<Identity>,
 }
 
 #[derive(Deserialize)]
@@ -84,9 +77,7 @@ impl Snapshot<'_> {
             && self.epoch == expected.epoch
             && match (&self.totp, &expected.active) {
                 (None, None) => true,
-                (Some(actual), Some(expected)) => {
-                    actual.secret == expected.secret && actual.enabled_at == expected.enabled_at
-                }
+                (Some(actual), Some(expected)) => expected.matches(actual),
                 _ => false,
             }
     }

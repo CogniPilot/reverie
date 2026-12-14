@@ -17,6 +17,7 @@ use hyper::{
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use reverie_owner_sessions::{MAX_AGE_SECONDS, OfficeSessions};
+use reverie_store::owner_account::devices;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{convert::Infallible, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -151,7 +152,11 @@ impl Office {
             Login::Challenge(challenge) => Ok(success(
                 json!({ "next": "second-factor", "challenge": challenge }),
             )),
-            Login::Session { token, restricted } => {
+            Login::Session {
+                token,
+                restricted,
+                device,
+            } => {
                 let next = if restricted {
                     "change-password"
                 } else {
@@ -162,6 +167,12 @@ impl Office {
                     &mut reply,
                     self.site.session_cookie(&token, MAX_AGE_SECONDS),
                 )?;
+                if let Some(device) = device {
+                    with_cookie(
+                        &mut reply,
+                        self.site.device_cookie(&device, devices::MAX_AGE_SECONDS),
+                    )?;
+                }
                 Ok(reply)
             }
         }
@@ -210,7 +221,7 @@ async fn read_json<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T,
 
 fn with_cookie(reply: &mut Reply, cookie: String) -> Result<(), Problem> {
     let header = header::HeaderValue::from_str(&cookie).map_err(|_| Problem::UNAVAILABLE)?;
-    reply.headers_mut().insert(header::SET_COOKIE, header);
+    reply.headers_mut().append(header::SET_COOKIE, header);
     Ok(())
 }
 

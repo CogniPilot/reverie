@@ -9,7 +9,8 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { DEVICE_COOKIE, OWNER_COOKIE, sameOrigin } from './policy.js';
-import { DEVICE_TTL_MS, OwnerAuthError, SESSION_MAX_MS, type OwnerAuthService } from './service.js';
+import { OwnerAuthError, SESSION_MAX_MS, type OwnerAuthService } from './service.js';
+import type { RememberedDevice } from './native-device.js';
 import { LOGIN_PAGE, SETUP_PAGE, ACCOUNT_PAGE, OWNER_SCRIPT } from './pages.js';
 
 type Body = Record<string, unknown>;
@@ -37,13 +38,13 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
       path: '/',
       maxAge: SESSION_MAX_MS / 1000,
     });
-  const setDevice = (req: FastifyRequest, reply: FastifyReply, value: string) =>
-    reply.setCookie(DEVICE_COOKIE, value, {
+  const setDevice = (req: FastifyRequest, reply: FastifyReply, device: RememberedDevice) =>
+    reply.setCookie(DEVICE_COOKIE, device.cookie, {
       httpOnly: true,
       sameSite: 'strict',
       secure: secure(req),
       path: '/api/owner',
-      maxAge: DEVICE_TTL_MS / 1000,
+      maxAge: device.maxAgeSeconds,
     });
   const clear = (reply: FastifyReply, devices = false) => {
     reply.clearCookie(OWNER_COOKIE, { path: '/' });

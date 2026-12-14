@@ -40,6 +40,32 @@ pub enum Factor {
     Recovery,
 }
 
+#[derive(Clone, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Identity {
+    secret: String,
+    enabled_at: f64,
+}
+
+impl Identity {
+    pub(super) fn observe(current: Authenticator<'_>) -> Self {
+        Self {
+            secret: current.secret.into_owned(),
+            enabled_at: current.enabled_at,
+        }
+    }
+
+    pub(super) fn matches(&self, current: &Authenticator<'_>) -> bool {
+        self.secret == current.secret && self.enabled_at == current.enabled_at
+    }
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        self.secret.zeroize();
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Account<'a> {

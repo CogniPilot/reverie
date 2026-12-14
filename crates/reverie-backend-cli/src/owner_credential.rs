@@ -2,7 +2,7 @@
 use super::password;
 use reverie_store::{
     StoreError, StoreFault,
-    owner_account::{factor, login, manage_factor, retry},
+    owner_account::{devices, factor, login, manage_factor, retry},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -76,6 +76,9 @@ fn command(args: &[OsString]) -> Result<()> {
             );
         }
         Some("retry") => return send(retry::dispatch(path, wait, &read()?).map_err(store_error)?),
+        Some("devices") => {
+            return send(devices::dispatch(path, wait, &read()?).map_err(store_error)?);
+        }
         Some("manage") => {
             return send(manage_factor::manage(path, wait, &read()?).map_err(store_error)?);
         }

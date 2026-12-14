@@ -275,11 +275,20 @@ async fn native_invited_signin_requires_factor_and_rechecks_roster() {
         .post(
             "/api/owner/login/second-factor",
             json!({
-                "challenge":challenge,"recoveryCode":"K7QM-2XFA-9D3P"
+                "challenge":challenge,"recoveryCode":"K7QM-2XFA-9D3P","remember":true,"label":"Test laptop"
             }),
         )
         .await;
     let cookie = proof.cookie();
+    let device = proof
+        .headers
+        .get_all("set-cookie")
+        .iter()
+        .map(|value| value.to_str().unwrap())
+        .find(|value| value.starts_with("reverie_owner_device="))
+        .unwrap();
+    assert!(device.contains("Path=/api/owner") && device.contains("Max-Age=2592000"));
+    let device = device.split(';').next().unwrap();
     assert_eq!(
         running.me(&cookie).await.json["data"]["person"],
         json!({
@@ -295,6 +304,35 @@ async fn native_invited_signin_requires_factor_and_rechecks_roster() {
         )
         .await;
     assert_eq!(replay.status, 401);
+    let remember = [("cookie", device), ("content-type", "application/json")];
+    let endpoint = "/api/owner/login";
+    let correct = json!({"username":"invited", "password":PASSWORD}).to_string();
+    let incorrect = json!({"username":"invited", "password":"incorrect"}).to_string();
+    assert_eq!(
+        running
+            .call("POST", endpoint, &incorrect, &remember)
+            .await
+            .status,
+        401
+    );
+    assert_eq!(
+        running
+            .call("POST", endpoint, &correct, &remember)
+            .await
+            .json["data"]["next"],
+        "done"
+    );
+    assert_eq!(
+        running.login("invited", PASSWORD).await.json["data"]["next"],
+        "second-factor"
+    );
+    let saved: Value = serde_json::from_slice(&fs::read(data.0.join(&name)).unwrap()).unwrap();
+    let meta = &saved["devices"][0];
+    assert_eq!(meta["label"], "Test laptop");
+    assert_eq!(
+        meta["expiresAt"].as_u64().unwrap() - meta["createdAt"].as_u64().unwrap(),
+        2_592_000_000
+    );
     data.roster(true);
     assert_eq!(running.me(&cookie).await.status, 401);
     assert_eq!(running.login("invited", PASSWORD).await.status, 401);

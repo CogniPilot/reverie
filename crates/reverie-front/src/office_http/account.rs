@@ -1,16 +1,19 @@
 //! Coordinate installed account verification, retries, and browser issuance.
 use super::Problem;
 use crate::owner_identity::now_ms;
+use reverie_contracts::js_json::{self, Value};
 use reverie_core::chat_message::trim;
 use reverie_owner_sessions::OfficeSessions;
 use reverie_store::owner_account::{
     challenge::{self, Challenges},
+    devices,
     factor::{Factor, Outcome},
     login,
     office_identity::signin::{self, Candidate},
     password, retry,
 };
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
 use zeroize::{Zeroize, Zeroizing};
@@ -42,6 +45,7 @@ pub(super) struct SecondFactor {
     recovery_code: Option<String>,
     #[serde(default)]
     remember: bool,
+    label: Option<Box<RawValue>>,
 }
 
 impl Drop for SecondFactor {
@@ -53,12 +57,6 @@ impl Drop for SecondFactor {
 
 impl SecondFactor {
     fn proof(&mut self) -> Result<(Factor, String), Problem> {
-        if self.remember {
-            return Err(Problem::new(
-                400,
-                "Creating a remembered device is unavailable on this listener",
-            ));
-        }
         if let Some(code) = self.code.take() {
             let code = Zeroizing::new(code);
             return Ok((Factor::Totp, js_prefix(&code, 16).trim().to_owned()));
@@ -74,11 +72,35 @@ impl SecondFactor {
                 "Give a code from the authenticator app or a recovery code",
             ))
     }
+
+    fn device_label(&self) -> Result<Option<Box<RawValue>>, Problem> {
+        if !self.remember {
+            return Ok(None);
+        }
+        let label = self
+            .label
+            .as_deref()
+            .and_then(|value| js_json::parse(value.get(), 1).ok());
+        let mut text = String::new();
+        match label {
+            Some(Value::String(label)) if !label.is_empty() => {
+                js_json::quote(&mut text, &label[..label.len().min(80)]);
+            }
+            _ => text.push_str(r#""Device""#),
+        }
+        RawValue::from_string(text)
+            .map(Some)
+            .map_err(|_| Problem::UNAVAILABLE)
+    }
 }
 
 pub(super) enum Login {
     Challenge(String),
-    Session { token: String, restricted: bool },
+    Session {
+        token: String,
+        restricted: bool,
+        device: Option<String>,
+    },
 }
 
 pub(super) struct Accounts {
@@ -141,7 +163,7 @@ impl Accounts {
                 "The one-time password expired; ask the host for a new one",
             )),
             login::Receipt::SecondFactor => self.issue_challenge(&account, bucket),
-            login::Receipt::Verified { .. } => self.finish(&account, &bucket),
+            login::Receipt::Verified { .. } => self.finish(&account, &bucket, None),
         }
     }
 
@@ -183,7 +205,7 @@ impl Accounts {
         )? {
             challenge::Receipt::Verified {
                 result: Outcome::Accepted,
-            } => self.finish(&account, &bucket),
+            } => self.finish(&account, &bucket, input.device_label()?),
             challenge::Receipt::Verified {
                 result: Outcome::Changed,
             } => Err(CHANGED),
@@ -214,20 +236,54 @@ impl Accounts {
             .ok_or(CHANGED)
     }
 
-    fn finish(&self, account: &Candidate, bucket: &str) -> Result<Login, Problem> {
+    fn finish(
+        &self,
+        account: &Candidate,
+        bucket: &str,
+        label: Option<Box<RawValue>>,
+    ) -> Result<Login, Problem> {
         match retry(account, bucket, retry::Action::Success)? {
             retry::Receipt::Cleared => {}
             retry::Receipt::Changed => return Err(CHANGED),
             _ => return Err(Problem::UNAVAILABLE),
         }
         let current = self.current(account)?;
-        let mut sessions = self.sessions.blocking_lock();
-        let token = store(sessions.issue_browser(&current.scope, now_ms(), current.session()))?
-            .ok_or(Problem::retry(false, 1))?;
+        let token = store(self.sessions.blocking_lock().issue_browser(
+            &current.scope,
+            now_ms(),
+            current.session(),
+        ))?
+        .ok_or(Problem::retry(false, 1))?;
+        let device = match label.map(|label| remember(account, label)).transpose() {
+            Ok(device) => device,
+            Err(problem) => {
+                self.sessions.blocking_lock().revoke_browser(&token);
+                return Err(problem);
+            }
+        };
         Ok(Login::Session {
             token,
             restricted: current.must_change,
+            device,
         })
+    }
+}
+
+fn remember(account: &Candidate, label: Box<RawValue>) -> Result<String, Problem> {
+    let active = account.authenticator.clone().ok_or(CHANGED)?;
+    let request = devices::Request::new(
+        account.revision.clone(),
+        now_ms(),
+        devices::Action::Remember { active, label },
+    );
+    match store(devices::dispatch(&account.path, LOCK_WAIT, &request))? {
+        devices::Receipt::Remembered { cookie, .. } => Ok(cookie),
+        devices::Receipt::Full => Err(Problem::new(
+            409,
+            "Too many remembered devices; revoke some first",
+        )),
+        devices::Receipt::Changed => Err(CHANGED),
+        _ => Err(Problem::UNAVAILABLE),
     }
 }
 

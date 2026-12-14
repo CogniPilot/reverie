@@ -82,10 +82,10 @@ struct Account<'a> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Device {
-    id: String,
+pub(super) struct Device {
+    pub(super) id: String,
     hash: String,
-    expires_at: u64,
+    pub(super) expires_at: u64,
 }
 
 impl Account<'_> {

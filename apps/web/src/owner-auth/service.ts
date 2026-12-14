@@ -28,10 +28,10 @@ import type { Socket } from 'node:net';
 import { hashPassword, verifyPasswordHash, normalizeUsername, isValidUsername } from '../user-store.js';
 import {
   otpauthUrl,
-  randomToken,
   sha256,
 } from './crypto.js';
 import type { FactorAction } from './native-factor.js';
+import type { RememberedDevice } from './native-device.js';
 import { resolveNativeChallenge, type ChallengeAction } from './native-challenge.js';
 import type { RouteChannel } from '../rust-routes/channel.js';
 import { nativeRouteChannel } from '../rust-routes/config.js';
@@ -61,7 +61,6 @@ const MessageOwnerAccountSchema = z.object({
 
 export const OWNER_SCRYPT_PARAMS = { N: 32768, r: 8, p: 1 } as const;
 export const SESSION_MAX_MS = 7 * 24 * 60 * 60 * 1000;
-export const DEVICE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const ONE_TIME_TTL_MS = 30 * 60 * 1000;
 export const MAX_CONCURRENT_VERIFICATIONS = 2;
 export const MIN_PASSWORD = 12;
@@ -110,7 +109,7 @@ export interface LoginResult {
   next: 'done' | 'change-password' | 'second-factor';
   session?: string;
   challenge?: string;
-  device?: string;
+  device?: RememberedDevice;
 }
 
 export interface OwnerAuthDeps {
@@ -562,7 +561,7 @@ export class OwnerAuthService {
         next: fresh.mustChange ? 'change-password' : 'done',
         session: this.newSession(fresh),
       };
-      if (input.remember) result.device = await this.rememberDevice(String(input.label ?? '').slice(0, 80) || 'Device');
+      if (input.remember) result.device = await this.rememberDevice(fresh, String(input.label ?? '').slice(0, 80) || 'Device');
       await this.audit('login_ok', { ip, method, remembered: !!input.remember, restricted: fresh.mustChange });
       return result;
     });
@@ -796,23 +795,15 @@ export class OwnerAuthService {
 
   // ── remembered devices ──────────────────────────────────────────────────────
 
-  private async rememberDevice(label: string): Promise<string> {
-    const id = randomUUID();
-    const secret = randomToken();
-    const now = this.now();
-    await this.deps.store.update((a) => {
-      a.devices = a.devices.filter((d) => d.expiresAt > now);
-      if (a.devices.length >= 50) throw new OwnerAuthError('Too many remembered devices; revoke some first', 409);
-      a.devices.push({
-        id,
-        hash: sha256(secret),
-        label,
-        createdAt: now,
-        lastSeenAt: now,
-        expiresAt: now + DEVICE_TTL_MS,
-      });
-    });
-    return `${id}.${secret}`;
+  private async rememberDevice(account: OwnerAccount, label: string): Promise<RememberedDevice> {
+    const active = account.totp;
+    if (!active) throw new OwnerAuthError('Two-factor is not enabled', 400);
+    const receipt = await this.deps.store.editDevice(account, {
+      kind: 'remember', active: { secret: active.secret, enabledAt: active.enabledAt }, label,
+    }, this.now());
+    if (receipt.outcome === 'remembered') return { cookie: receipt.cookie, maxAgeSeconds: receipt.maxAgeSeconds };
+    if (receipt.outcome === 'full') throw new OwnerAuthError('Too many remembered devices; revoke some first', 409);
+    throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
   }
 
   devices(): Array<Omit<OwnerAccount['devices'][number], 'hash'>> {
@@ -821,13 +812,11 @@ export class OwnerAuthService {
   }
 
   async revokeDevice(id: string, ip: string): Promise<boolean> {
-    const removed = await this.deps.store.update((a) => {
-      const before = a.devices.length;
-      a.devices = a.devices.filter((d) => d.id !== id);
-      return a.devices.length < before;
-    });
-    if (removed) await this.audit('device_revoked', { ip, device: id });
-    return removed;
+    const receipt = await this.deps.store.editDevice(this.requireAccount(), { kind: 'revoke', id }, this.now());
+    if (receipt.outcome === 'changed') throw new OwnerAuthError('The owner account changed; try again', 409);
+    if (receipt.outcome !== 'revoked') return false;
+    await this.audit('device_revoked', { ip, device: id });
+    return true;
   }
 
   status(token: string | undefined) {
