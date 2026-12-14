@@ -5,7 +5,7 @@ use crate::{
     owner_account::{
         Operation, Policy,
         factor::{self, Attempt, Factor, Outcome},
-        retry, transact, verify_service,
+        office_identity, retry, transact, verify_service,
     },
     private_fs::{CloseRole, Directory},
 };
@@ -14,6 +14,44 @@ use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
 const FIRST: &[u8] = b"{\n  \"policy\": \"enforce\",\n  \"name\": \"synthetic\"\n}\n";
 const SECOND: &[u8] = b"{\"policy\":\"log\",\"futureField\":\"\\ud800\"}\n";
+
+#[test]
+fn office_identity_reads_current_roster_and_preserves_javascript_text() {
+    let tree = Tree::new();
+    let id = "00000000-0000-4000-8000-000000000001";
+    let person = tree.root.join("people").join(id);
+    fs::create_dir_all(&person).unwrap();
+    fs::write(
+        person.join("owner-auth.json"),
+        br#"{"version":1,"username":"guest","epoch":3,"mustChange":false}"#,
+    )
+    .unwrap();
+    let roster = tree.root.join("office-people.json");
+    let text = format!(
+        r#"{{"version":1,"people":[{{"id":"{id}","name":"\ufeff\ud800 Guest ","role":"limited","rooms":["\udfff"],"readAt":{{"\ud800":0}},"avatar":"/assets/avatars/pack-151.png"}}]}}"#
+    );
+    fs::write(&roster, &text).unwrap();
+    let guest = office_identity::read(&tree.root, id).unwrap().unwrap();
+    assert_eq!(guest.username, "guest");
+    assert_eq!(guest.role.name(), "limited");
+    assert_eq!(
+        guest.name,
+        [vec![0xd800], " Guest".encode_utf16().collect()].concat()
+    );
+    assert_eq!(
+        guest.avatar.as_deref(),
+        Some("/assets/avatars/pack-151.png")
+    );
+    assert!(office_identity::read(&tree.root, "../owner").is_err());
+    fs::write(
+        &roster,
+        text.replace(r#""role":"limited""#, r#""role":"limited","disabled":true"#),
+    )
+    .unwrap();
+    assert!(office_identity::read(&tree.root, id).unwrap().is_none());
+    fs::write(&roster, text.replace("pack-151.png", "pack-152.png")).unwrap();
+    assert!(office_identity::read(&tree.root, id).is_err());
+}
 
 #[test]
 fn concurrent_totp_checks_persist_one_step_and_preserve_the_rest_of_the_document() {

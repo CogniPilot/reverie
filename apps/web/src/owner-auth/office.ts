@@ -167,6 +167,12 @@ export class OfficeAuthService extends OwnerAuthService {
     return undefined;
   }
 
+  /** In-flight access changes and the current company projection for the native identity endpoint. */
+  identityObservations() {
+    const { name, avatar } = this.primaryProfile();
+    return { blockedScopes: [...this.accessChanging], primaryName: name, primaryAvatar: avatar };
+  }
+
   override registrationIdentity(token: string | undefined): OwnerRegistrationIdentity {
     const person = this.identity(token),
       session = this.session(token);

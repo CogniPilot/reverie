@@ -10,6 +10,7 @@ pub mod factor;
 mod fields;
 pub mod login;
 pub mod manage_factor;
+pub mod office_identity;
 mod recovery;
 pub mod retry;
 mod service;

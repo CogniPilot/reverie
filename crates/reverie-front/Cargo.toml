@@ -18,13 +18,17 @@ libc.workspace = true
 command-fds.workspace = true
 nix.workspace = true
 reverie-owner-sessions.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+reverie-store.workspace = true
 
 [dev-dependencies]
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
-serde_json.workspace = true
 sha2.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]

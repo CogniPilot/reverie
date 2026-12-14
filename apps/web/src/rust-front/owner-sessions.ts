@@ -1,5 +1,6 @@
 /** Synchronous application adapter for the installed front's private descriptor. */
 import { closeSync, readSync, writeSync } from 'node:fs';
+import { z } from 'zod';
 
 const FD = 4;
 const MAX_FRAME = 16 * 1024 + 128;
@@ -30,8 +31,40 @@ export function ownerSessionsInFront(): boolean {
 }
 
 export function dispatchOwnerSession(scope: string, request: object): unknown {
+  return dispatch({ scope, request });
+}
+
+export function ownerIdentityInFront(): boolean {
+  return ownerSessionsInFront() && process.env.REVERIE_FRONT_OWNER_IDENTITY === '1';
+}
+
+interface OfficeIdentityQuery {
+  token: string | undefined;
+  mixedIdentity: boolean;
+  crossSite: boolean;
+  blockedScopes: string[];
+  primaryName?: string;
+  primaryAvatar?: string;
+}
+
+const IdentityReceipt = z.union([
+  z.object({
+    status: z.literal(200),
+    data: z.object({ person: z.object({
+      id: z.string(), username: z.string(), name: z.string(),
+      role: z.enum(['owner', 'limited']), primary: z.boolean(), avatar: z.string().optional(),
+    }) }),
+  }),
+  z.object({ status: z.union([z.literal(401), z.literal(403), z.literal(503)]), error: z.string() }),
+]);
+
+export function dispatchOfficeIdentity(identity: OfficeIdentityQuery): z.infer<typeof IdentityReceipt> {
+  return IdentityReceipt.parse(dispatch({ identity }));
+}
+
+function dispatch(message: object): unknown {
   if (failed) throw new Error('Owner session channel unavailable');
-  const body = Buffer.from(JSON.stringify({ version: 1, scope, request }));
+  const body = Buffer.from(JSON.stringify({ version: 1, ...message }));
   if (!body.length || body.length > MAX_FRAME) throw new Error('Invalid owner session request size');
   const prefix = Buffer.alloc(4);
   prefix.writeUInt32BE(body.length);

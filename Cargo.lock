@@ -1942,7 +1942,9 @@ dependencies = [
  "reverie-contracts",
  "reverie-diagnostics",
  "reverie-owner-sessions",
+ "reverie-store",
  "rustls",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "tokio",
@@ -2396,6 +2398,7 @@ dependencies = [
  "sha1",
  "sha2 0.10.9",
  "subtle",
+ "uuid",
  "zeroize",
 ]
 

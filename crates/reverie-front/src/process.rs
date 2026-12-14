@@ -6,7 +6,7 @@ use std::{
     io,
     net::Shutdown,
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
     time::Duration,
 };
@@ -23,7 +23,7 @@ pub struct FrontChild {
     owner_sessions: Option<UnixStream>,
 }
 impl FrontChild {
-    pub fn spawn(spec: InstalledChild) -> io::Result<Self> {
+    pub fn spawn(spec: InstalledChild, data: Option<&Path>) -> io::Result<Self> {
         let (channel, inherited) = UnixStream::pair()?;
         let (owner_sessions, session_peer) = UnixStream::pair()?;
         session_peer.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -32,7 +32,13 @@ impl FrontChild {
         command.arg(spec.entrypoint).args(spec.arguments);
         command
             .env("REVERIE_FRONT_CHILD", "1")
-            .env("REVERIE_FRONT_OWNER_SESSIONS", "1");
+            .env("REVERIE_FRONT_OWNER_SESSIONS", "1")
+            .env_remove("REVERIE_FRONT_OWNER_IDENTITY");
+        if let Some(root) = data {
+            command.env("REVERIE_DATA_DIR", root);
+            #[cfg(target_os = "linux")]
+            command.env("REVERIE_FRONT_OWNER_IDENTITY", "1");
+        }
         command
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
@@ -132,7 +138,7 @@ mod tests {
         runtime.block_on(qualify_descriptor());
     }
     async fn qualify_descriptor() {
-        let mut child = FrontChild::spawn(spec("fd-child.mjs")).unwrap();
+        let mut child = FrontChild::spawn(spec("fd-child.mjs"), None).unwrap();
         let mut channel = child.channel().unwrap();
         channel
             .set_read_timeout(Some(Duration::from_secs(5)))
@@ -161,14 +167,14 @@ mod tests {
         runtime.block_on(qualify_exit());
     }
     async fn qualify_exit() {
-        let mut child = FrontChild::spawn(spec("exit-child.mjs")).unwrap();
+        let mut child = FrontChild::spawn(spec("exit-child.mjs"), None).unwrap();
         let mut channel = child.channel().unwrap();
         channel
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
         assert_eq!(channel.read(&mut [0]).unwrap(), 0);
         assert_eq!(child.wait().await.unwrap().code(), Some(17));
-        let mut child = FrontChild::spawn(spec("wait-child.mjs")).unwrap();
+        let mut child = FrontChild::spawn(spec("wait-child.mjs"), None).unwrap();
         let deadline = Instant::now() + Duration::from_millis(100);
         let result = child.reap_by(deadline).await.unwrap();
         assert!(!result.success());

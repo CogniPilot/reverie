@@ -5,8 +5,9 @@ mod identity;
 use clap::{Parser, Subcommand};
 use http::Uri;
 pub use identity::selected_worker_identity;
+use reverie_contracts::js_json;
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::{Value, json, value::RawValue};
 use std::{
     env,
     ffi::OsString,
@@ -118,9 +119,39 @@ enum Chat {
 #[derive(Deserialize, Serialize)]
 struct Person {
     id: String,
-    name: String,
-    username: String,
+    name: Box<RawValue>,
     role: String,
+    username: String,
+}
+
+fn human_profile(raw: &str) -> Result<(String, String)> {
+    #[derive(Deserialize)]
+    struct Reply {
+        success: bool,
+        data: Identity,
+    }
+    #[derive(Deserialize)]
+    struct Identity {
+        person: Person,
+    }
+    let Reply {
+        success: true,
+        data: Identity { person },
+    } = serde_json::from_str(raw).map_err(|_| INVALID)?
+    else {
+        return Err(INVALID);
+    };
+    let js_json::Value::String(name) = js_json::parse(person.name.get(), 1).map_err(|_| INVALID)?
+    else {
+        return Err(INVALID);
+    };
+    let label = format!(
+        "{:?} ({:?}) · {:?}",
+        String::from_utf16_lossy(&name),
+        person.username,
+        person.role
+    );
+    Ok((serde_json::to_string(&person).map_err(|_| INVALID)?, label))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -370,7 +401,7 @@ fn run(
     args: &Args,
     origin: Origin<'_>,
     request: impl FnOnce(OfficeRequest<'_>) -> std::result::Result<String, ReadError>,
-) -> Result<(Value, String)> {
+) -> Result<(String, String)> {
     let (base, Credentials { session, headers }) = connection(args.session_stdin, origin)?;
     let plans_path;
     let path: &str = match (&args.command, &session) {
@@ -396,6 +427,9 @@ fn run(
         body: None,
     });
     let value = match outcome {
+        Ok(text) if matches!(args.command, Action::Whoami) && session.is_none() => {
+            return human_profile(&text);
+        }
         Ok(text) => {
             let value: Value = serde_json::from_str(&text).map_err(|_| INVALID)?;
             if value["success"] != true {
@@ -426,6 +460,7 @@ fn run(
         }
     };
     project(&args.command, session.as_deref(), &value["data"])
+        .map(|(data, text)| (data.to_string(), text))
 }
 
 fn project(action: &Action, session: Option<&str>, data: &Value) -> Result<(Value, String)> {
@@ -434,13 +469,6 @@ fn project(action: &Action, session: Option<&str>, data: &Value) -> Result<(Valu
     }
     if let Action::Employees(command) = action {
         return employee::report(command, data);
-    }
-    if matches!(action, Action::Whoami) && session.is_none() {
-        let p: Person = serde_json::from_value(data["person"].clone()).map_err(|_| INVALID)?;
-        return Ok((
-            json!(p),
-            format!("{:?} ({:?}) · {:?}", p.name, p.username, p.role),
-        ));
     }
     let listing = Rooms::deserialize(data).map_err(|_| INVALID)?;
     if listing.session.as_deref() != session {
@@ -511,8 +539,8 @@ pub fn entry(
         Ok((data, text)) => (
             match (args.json, plans) {
                 (false, _) => text,
-                (true, true) => data.to_string(),
-                (true, false) => json!({"version":1,"success":true,"data":data}).to_string(),
+                (true, true) => data,
+                (true, false) => format!(r#"{{"data":{data},"success":true,"version":1}}"#),
             },
             0,
         ),
@@ -552,6 +580,15 @@ pub fn entry(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn human_identity_json_preserves_javascript_display_names_and_projects_public_fields() {
+        let (json, display) = human_profile(r#"{"success":true,"data":{"person":{"id":"owner","name":"\ud800\nOwner","username":"owner","role":"owner","primary":true}}}"#).unwrap();
+        assert!(json.contains(r#""name":"\ud800\nOwner""#));
+        assert!(!json.contains("primary"));
+        assert!(!display.contains('\n'));
+        assert!(human_profile(r#"{"success":true,"data":{"person":{"id":"owner","name":42,"username":"owner","role":"owner"}}}"#).is_err());
+    }
 
     #[test]
     fn strict_session_input_and_transport() {

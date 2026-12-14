@@ -17,6 +17,9 @@ struct Arguments {
     /// Installed JavaScript entrypoint for the TypeScript service
     #[arg(long, value_name = "PATH")]
     entrypoint: PathBuf,
+    /// Absolute Office data directory selected by the installing service
+    #[arg(long, value_name = "PATH")]
+    data_dir: Option<PathBuf>,
     /// Certificate PEM selected by the installing service; loaded per TLS bind
     #[arg(long, value_name = "PATH", requires = "tls_key")]
     tls_cert: Option<PathBuf>,
@@ -50,13 +53,14 @@ fn main() {
         },
         _ => None,
     };
-    let result = runtime.block_on(reverie_front::supervisor::run_with_tls(
+    let result = runtime.block_on(reverie_front::supervisor::run_installed(
         reverie_front::process::InstalledChild {
             node: arguments.node,
             entrypoint: arguments.entrypoint,
             arguments: arguments.arguments,
         },
         tls,
+        arguments.data_dir,
     ));
     let code = match result {
         Ok(code) => code,

@@ -1,7 +1,8 @@
 //! One front generation owns the browser sessions of the primary and invited humans.
-use super::{Error, Receipt, Request, Sessions};
+use super::{Error, Observed, Receipt, Request, Sessions};
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -22,6 +23,23 @@ pub struct OfficeSessions {
     accounts: HashMap<String, Sessions>,
 }
 
+/// Candidate selected by an exact browser credential. It still needs a fresh account observation.
+pub struct BrowserTicket {
+    scope: String,
+    key: String,
+}
+
+impl BrowserTicket {
+    pub fn scope(&self) -> &str {
+        &self.scope
+    }
+}
+
+pub enum BrowserAccess {
+    Full,
+    Restricted,
+}
+
 impl OfficeSessions {
     /// Dispatch a bounded observation from this generation's private console channel.
     pub fn dispatch(&mut self, wire: &str) -> Result<String, Error> {
@@ -37,6 +55,62 @@ impl OfficeSessions {
         }
         let request = serde_json::from_str(frame.request.get()).map_err(|_| Error::Input)?;
         serde_json::to_string(&self.run(frame.scope, request)?).map_err(|_| Error::Encoding)
+    }
+
+    /// Find the one resident account for this credential before touching the filesystem.
+    pub fn browser(&self, token: &str, now: u64) -> Option<BrowserTicket> {
+        if token.len() != 43
+            || !token
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return None;
+        }
+        let key = format!("{:x}", Sha256::digest(token.as_bytes()));
+        let mut matching = self.accounts.iter().filter(|(_, account)| {
+            account
+                .live
+                .get(&key)
+                .is_some_and(|session| session.live_at(now))
+        });
+        let (scope, _) = matching.next()?;
+        matching.next().is_none().then(|| BrowserTicket {
+            scope: scope.clone(),
+            key,
+        })
+    }
+
+    /// Bind the token to the account that is currently installed and touch its idle deadline.
+    pub fn admit_browser(
+        &mut self,
+        ticket: BrowserTicket,
+        now: u64,
+        epoch: u64,
+        account_id: Option<Uuid>,
+        must_change: bool,
+    ) -> Option<BrowserAccess> {
+        let sessions = self.accounts.get_mut(&ticket.scope)?;
+        let session = sessions.live.get(&ticket.key)?;
+        if session
+            .account_id
+            .as_deref()
+            .map(Uuid::parse_str)
+            .transpose()
+            .ok()?
+            != account_id
+        {
+            return None;
+        }
+        match sessions.lookup(
+            &ticket.key,
+            now,
+            Some(Observed { epoch, must_change }),
+            true,
+        ) {
+            Receipt::Current { restricted: false } => Some(BrowserAccess::Full),
+            Receipt::Current { restricted: true } => Some(BrowserAccess::Restricted),
+            _ => None,
+        }
     }
 
     fn run(&mut self, scope: &str, request: Request) -> Result<Receipt, Error> {
@@ -123,5 +197,27 @@ mod tests {
             assert!(sessions.dispatch(request).is_err());
         }
         assert!(sessions.accounts.is_empty());
+    }
+
+    #[test]
+    fn browser_ticket_needs_the_current_account_incarnation_and_epoch() {
+        let mut sessions = OfficeSessions::default();
+        let receipt: Value = serde_json::from_str(&issue(&mut sessions, "owner", 1)).unwrap();
+        let token = receipt["token"].as_str().unwrap();
+        assert!(sessions.browser("other-token", 2).is_none());
+        let ticket = sessions.browser(token, 2).unwrap();
+        assert!(
+            sessions
+                .admit_browser(ticket, 2, 1, Some(Uuid::nil()), false)
+                .is_none()
+        );
+        let ticket = sessions.browser(token, 2).unwrap();
+        assert!(matches!(
+            sessions.admit_browser(ticket, 2, 1, None, true),
+            Some(BrowserAccess::Restricted)
+        ));
+        let ticket = sessions.browser(token, 2).unwrap();
+        assert!(sessions.admit_browser(ticket, 2, 2, None, false).is_none());
+        assert!(sessions.browser(token, 2).is_none());
     }
 }

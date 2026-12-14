@@ -7,6 +7,9 @@
  * itself. The front owns the listeners and runs the real server as its child, which finds the channel on fd 3 by
  * REVERIE_FRONT_CHILD (see frontFromEnvironment in web/server.ts).
  */
+import { resolve } from 'node:path';
+import { configuredDataDir } from '../config/instance.js';
+import { envValue } from '../config/reverie-env.js';
 
 /** The exit status when the front is selected but cannot be started: nothing listens rather than TS alone. */
 export const FRONT_UNAVAILABLE_EXIT = 78;
@@ -32,7 +35,8 @@ export function frontLaunch(
   if (!command) throw new Error('The native front is selected, but REVERIE_NATIVE_FRONT_BIN names no front binary');
   const entry = argv[1];
   if (!entry) throw new Error('The native front is selected, but the reverie entry script is unknown');
-  return { command, args: ['--node', execPath, '--entrypoint', entry, '--', ...argv.slice(2)] };
+  const dataDir = resolve(envValue(env, 'DATA_DIR') ?? configuredDataDir());
+  return { command, args: ['--node', execPath, '--entrypoint', entry, '--data-dir', dataDir, '--', ...argv.slice(2)] };
 }
 
 /**

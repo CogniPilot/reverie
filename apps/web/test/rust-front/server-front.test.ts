@@ -160,7 +160,9 @@ describe('reverie web selected behind the native front', () => {
 
   it('runs the front with the same Node, entry and web arguments, only when selected and not already its child', () => {
     expect(frontLaunch({}, argv, '/store/node')).toBeUndefined();
-    const env = { REVERIE_NATIVE_FRONT: '1', REVERIE_NATIVE_FRONT_BIN: '/store/front/bin/reverie-front' };
+    const env = {
+      REVERIE_NATIVE_FRONT: '1', REVERIE_NATIVE_FRONT_BIN: '/store/front/bin/reverie-front', REVERIE_DATA_DIR: '/fixture/data',
+    };
     expect(frontLaunch(env, argv, '/store/node')).toEqual({
       command: '/store/front/bin/reverie-front',
       args: [
@@ -168,6 +170,8 @@ describe('reverie web selected behind the native front', () => {
         '/store/node',
         '--entrypoint',
         '/store/reverie/dist/index.js',
+        '--data-dir',
+        '/fixture/data',
         '--',
         'web',
         '--host',

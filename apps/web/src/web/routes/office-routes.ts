@@ -6,7 +6,8 @@ import type { ChatroomService } from '../../chatroom-service.js';
 import type { ChatRoom } from '../../chatroom-store.js';
 import { OfficeAuthService } from '../../owner-auth/office.js';
 import { OwnerAuthError } from '../../owner-auth/service.js';
-import { OWNER_COOKIE, sameOrigin } from '../../owner-auth/policy.js';
+import { OWNER_COOKIE, SERVICE_HEADER, sameOrigin } from '../../owner-auth/policy.js';
+import { dispatchOfficeIdentity, ownerIdentityInFront } from '../../rust-front/owner-sessions.js';
 
 const Rooms = z.array(z.string().min(1).max(100)).max(50);
 const Avatar = z.string().regex(/^\/assets\/avatars\/pack-(?:0[1-9]|[1-9][0-9]|1[0-4][0-9]|15[01])\.png$/);
@@ -30,15 +31,19 @@ const Profile = z.object({ name: z.string().trim().min(1).max(80), avatar: Avata
 
 export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthService, chat: ChatroomService): void {
   const token = (req: FastifyRequest) => req.cookies?.[OWNER_COOKIE];
+  const mixedIdentity = (req: FastifyRequest) =>
+    req.headers['x-reverie-parent-session'] !== undefined || req.headers[SERVICE_HEADER] !== undefined;
+  const crossSite = (req: FastifyRequest) =>
+    (req.method !== 'GET' && !sameOrigin(req)) || req.headers['sec-fetch-site'] === 'cross-site';
   const person = (req: FastifyRequest, owner = false) => {
     const identity = auth.identity(token(req)),
       session = auth.session(token(req));
     if (!identity || !session) throw new OwnerAuthError('Sign in first', 401);
     if (session.restricted) throw new OwnerAuthError('Change the one-time password first', 403);
-    if (req.headers['x-reverie-parent-session'] !== undefined || req.headers['x-reverie-service-token'] !== undefined)
+    if (mixedIdentity(req))
       throw new OwnerAuthError('Use your human login', 403);
     if (owner && identity.role !== 'owner') throw new OwnerAuthError('Only an owner manages human accounts', 403);
-    if ((req.method !== 'GET' && !sameOrigin(req)) || req.headers['sec-fetch-site'] === 'cross-site')
+    if (crossSite(req))
       throw new OwnerAuthError('Requests must come from this console', 403);
     return identity;
   };
@@ -74,7 +79,19 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
     };
   app.get(
     '/api/office/me',
-    handle((req) => ({ person: person(req) }))
+    handle((req) => {
+      if (!ownerIdentityInFront()) return { person: person(req) };
+      let receipt: ReturnType<typeof dispatchOfficeIdentity>;
+      try {
+        receipt = dispatchOfficeIdentity({
+          token: token(req), mixedIdentity: mixedIdentity(req), crossSite: crossSite(req), ...auth.identityObservations(),
+        });
+      } catch {
+        throw new OwnerAuthError('Office identity is unavailable', 503);
+      }
+      if (receipt.status !== 200) throw new OwnerAuthError(receipt.error, receipt.status);
+      return receipt.data;
+    })
   );
   app.put(
     '/api/office/me',

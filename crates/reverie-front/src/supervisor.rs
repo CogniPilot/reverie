@@ -8,7 +8,8 @@ use crate::{
 };
 use reverie_contracts::route_frames_v2::Signal;
 use std::{
-    io, num::NonZeroU64, os::unix::process::ExitStatusExt, process::ExitStatus, time::Duration,
+    io, num::NonZeroU64, os::unix::process::ExitStatusExt, path::PathBuf, process::ExitStatus,
+    time::Duration,
 };
 use tokio::{
     signal::unix::{SignalKind, signal},
@@ -57,24 +58,38 @@ pub async fn run_with_tls(
     spec: InstalledChild,
     tls: Option<crate::tls::TlsFiles>,
 ) -> io::Result<i32> {
+    run_installed(spec, tls, None).await
+}
+pub async fn run_installed(
+    spec: InstalledChild,
+    tls: Option<crate::tls::TlsFiles>,
+    data: Option<PathBuf>,
+) -> io::Result<i32> {
+    if data.as_ref().is_some_and(|root| !root.is_absolute()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Office data directory must be absolute",
+        ));
+    }
     let signals = Signals::start()?;
-    run_configured(spec, signals.received.clone(), tls).await
+    run_configured(spec, signals.received.clone(), tls, data).await
 }
 #[cfg(test)]
 async fn run_with_signals(
     spec: InstalledChild,
     received: watch::Receiver<Option<ShutdownRequest>>,
 ) -> io::Result<i32> {
-    run_configured(spec, received, None).await
+    run_configured(spec, received, None, None).await
 }
 async fn run_configured(
     spec: InstalledChild,
     received: watch::Receiver<Option<ShutdownRequest>>,
     tls: Option<crate::tls::TlsFiles>,
+    data: Option<PathBuf>,
 ) -> io::Result<i32> {
-    let mut child = FrontChild::spawn(spec)?;
+    let mut child = FrontChild::spawn(spec, data.as_deref())?;
     let _owner_sessions = match child.take_owner_sessions() {
-        Ok(socket) => SessionLane::start(socket),
+        Ok(socket) => SessionLane::start(socket, data),
         Err(error) => {
             let _ = child.reap_by(Instant::now()).await;
             return Err(error);

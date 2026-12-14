@@ -474,6 +474,8 @@ describe.runIf(process.platform !== 'win32')('production reverie web behind the 
       process.execPath,
       '--entrypoint',
       resolve(web, 'src/index.ts'),
+      '--data-dir',
+      join(home, 'data'),
       '--',
       'web',
       '--host',

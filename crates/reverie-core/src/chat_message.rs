@@ -87,7 +87,7 @@ fn edit<'a>(
 }
 
 /// ECMAScript WhiteSpace and LineTerminator, applied to UTF-16 code units.
-pub(crate) fn trim(text: &[u16]) -> &[u16] {
+pub fn trim(text: &[u16]) -> &[u16] {
     let start = text
         .iter()
         .position(|&unit| !whitespace(unit))

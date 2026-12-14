@@ -5,6 +5,8 @@ pub mod channel;
 #[cfg(unix)]
 mod network;
 pub mod outbox;
+#[cfg(target_os = "linux")]
+mod owner_identity;
 #[cfg(unix)]
 mod owner_sessions;
 #[cfg(unix)]
