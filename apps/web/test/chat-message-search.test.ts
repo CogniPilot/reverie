@@ -108,6 +108,17 @@ describe('indexed channel search', () => {
       expect(db.searchMessages([], 'needle').hits).toEqual([]);
     } finally { db.close(); }
   });
+
+  it('indexes UTF-8 text without changing the stored UTF-16 message or sender', () => {
+    const db = ChatDb.open(join(temp(), 'chat.db'));
+    try {
+      const received = msg('a', 'post', 'needle \uD800🦀');
+      received.from.name = 'Owner \uDC00';
+      db.sync([channel('a', [received])], 1000);
+      expect(db.searchMessages(['a'], 'needle').hits).toMatchObject([{ id: 'post', sender: 'Owner �' }]);
+      expect(db.message('a', 'post')).toEqual(received);
+    } finally { db.close(); }
+  });
 });
 
 describe('human search route', () => {

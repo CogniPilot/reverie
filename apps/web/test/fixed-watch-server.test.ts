@@ -7,6 +7,7 @@ import type { FastifyInstance } from 'fastify';
 import { WebServer } from '../src/web/server.js';
 import { ChatroomService } from '../src/chatroom-service.js';
 import { ChatDb } from '../src/chat-db.js';
+import { chatFixtureSql } from './helpers/chat-fixture-sql.js';
 import type { CronService } from '../src/cron/cron-service.js';
 import type { StateStore } from '../src/state-store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
@@ -164,19 +165,21 @@ describe('actual fixed watcher server wiring', () => {
   });
   it('a real SQLite COMMIT failure returns no acknowledgement and holds cursor/pending', async () => {
     const id = await create();
-    const db = (actual.chatroomService as unknown as { db: ChatDb }).db;
-    const exec = db.db.exec.bind(db.db);
-    let fail = true;
-    const spy = vi.spyOn(db.db, 'exec').mockImplementation((sql) => {
-      if (sql === 'COMMIT' && fail) {
-        fail = false;
-        throw new Error('synthetic disk failure');
-      }
-      return exec(sql);
-    });
+    const file = join(dir, 'chat.db');
+    chatFixtureSql(file, `
+      CREATE TABLE fixture_parent(id INTEGER PRIMARY KEY);
+      CREATE TABLE fixture_child(parent INTEGER REFERENCES fixture_parent(id) DEFERRABLE INITIALLY DEFERRED);
+      CREATE TRIGGER fixture_reject_commit AFTER INSERT ON messages BEGIN
+        INSERT INTO fixture_child VALUES (1);
+      END;
+    `);
     const before = actual.chatroomService.room(room)!.messages.length;
-    expect((await actual.cronService.runNow(id))?.status).toBe('failed');
-    spy.mockRestore();
+    try {
+      expect((await actual.cronService.runNow(id))?.status).toBe('failed');
+      expect(chatFixtureSql(file, 'SELECT parent FROM fixture_child', { rows: true })).toEqual([]);
+    } finally {
+      chatFixtureSql(file, 'DROP TRIGGER fixture_reject_commit; DROP TABLE fixture_child; DROP TABLE fixture_parent;');
+    }
     expect(actual.chatroomService.room(room)!.messages).toHaveLength(before);
     expect(actual.cronService.getJob(id)?.postLastText).toBeUndefined();
     expect(actual.cronService.getJob(id)?.watchState?.pending).toBeTruthy();

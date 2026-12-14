@@ -137,7 +137,8 @@ fn live_journal_preserves_json_stringify_bytes_and_shares_the_database_receipt()
     let mut batch = change("voice", "ignored");
     batch.rooms[0].data = r#"{"id":"room","name":"Voice\ud800🦀"}"#.into();
     batch.messages[0].data =
-        r#"{"id":"post","roomId":"room","at":1.5,"text":"voice\udc00"}"#.into();
+        r#"{"id":"post","roomId":"room","at":1.5,"text":"voice\udc00","from":{"name":"Owner \ud800"}}"#.into();
+    batch.messages[0].index.as_mut().unwrap().sender = "Owner �".into();
     let plan: JournalPlan = serde_json::from_str(
         r#"{
         "at":1.25,"defaultWeek":"2026-W40","rooms":[
@@ -158,7 +159,7 @@ fn live_journal_preserves_json_stringify_bytes_and_shares_the_database_receipt()
         concat!(
             r#"{{"kind":"room","txn":"{}","roomId":"room","archivedAt":1.25,"data":{{"id":"room","name":"Voice\ud800🦀"}}}}"#,
             "\n",
-            r#"{{"txn":"{}","roomId":"room","room":"Voice\ud800🦀","archivedAt":1.25,"message":{{"id":"post","roomId":"room","at":1.5,"text":"voice\udc00"}}}}"#,
+            r#"{{"txn":"{}","roomId":"room","room":"Voice\ud800🦀","archivedAt":1.25,"message":{{"id":"post","roomId":"room","at":1.5,"text":"voice\udc00","from":{{"name":"Owner \ud800"}}}}}}"#,
             "\n",
         ),
         txn, txn,
@@ -167,4 +168,7 @@ fn live_journal_preserves_json_stringify_bytes_and_shares_the_database_receipt()
         fs::read_to_string(root.join("2026-W40.jsonl")).unwrap(),
         expected
     );
+    let search =
+        serde_json::to_value(store.search(&["room".into()], "voice", None).unwrap()).unwrap();
+    assert_eq!(search["hits"][0]["sender"], "Owner �");
 }

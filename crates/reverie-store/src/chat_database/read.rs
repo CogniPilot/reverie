@@ -175,7 +175,7 @@ impl Store {
         let condition = push_search_cursor(&mut arguments, before);
         let sql = format!(
             "SELECT m.room_id, m.id, m.at,
-            coalesce(substr(json_extract(m.data, '$.from.name'), 1, 160), '') AS sender,
+            coalesce(substr(messages_fts.sender, 1, 160), '') AS sender,
             coalesce(substr(snippet(messages_fts, 0, '', '', ' … ', 48), 1, 2000), '') AS text
             FROM messages_fts JOIN messages m ON m.rowid = messages_fts.rowid
             WHERE messages_fts MATCH ? AND m.room_id IN ({})

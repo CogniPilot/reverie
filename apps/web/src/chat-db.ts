@@ -123,10 +123,18 @@ export interface SearchPage {
 interface NoticeBudget { rows: number; replyRows?: number; bytes: number }
 interface Counts { rooms: number; messages: number }
 
+/** SQLite index text uses UTF-8. The stored JSON retains the original UTF-16. */
+function sqliteText(value: string): string {
+  return /[\uD800-\uDFFF]/u.test(value) ? Buffer.from(value).toString('utf8') : value;
+}
+
 function storedMessage(roomId: string, message: ChatMessage, data = JSON.stringify(message)): MessageRecord {
   return {
     roomId, id: message.id, at: message.at, data,
-    index: message.deleted ? undefined : { text: message.text ?? '', sender: message.from?.name ?? '' },
+    index: message.deleted ? undefined : {
+      text: sqliteText(message.text ?? ''),
+      sender: sqliteText(message.from?.name ?? ''),
+    },
   };
 }
 
@@ -167,7 +175,7 @@ export class ChatDb {
   }
 
   searchMessages(rooms: string[], query: string, before?: SearchCursor): SearchPage {
-    return this.request({ op: 'search', rooms, query: Buffer.from(query).toString('utf8'), before });
+    return this.request({ op: 'search', rooms, query: sqliteText(query), before });
   }
 
   message(room: string, id: string): ChatMessage | null {
