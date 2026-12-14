@@ -1,27 +1,25 @@
 /**
- * The front's channel reaches TS on fd 3 and must reach nothing TS spawns: a process that held it could
- * write frames as if it were the front. This pins what Node does on this platform, for the ways TS spawns
- * children, with the channel opened as FrontChannel.fromInheritedFd opens it. The Rust launcher's own
- * placement of the channel on fd 3 is tested with the launcher.
+ * The front hands the HTTP and account-mutation channels to the website on fds 3 and 5.
+ * Their authority must stay with that process when it launches a child.
  */
 import { describe, expect, it } from 'vitest';
 import { spawn } from 'node:child_process';
 
-// The child: open fd 3 as the channel, then report what each kind of grandchild holds.
+// Open the inherited channel the same way the website does, then inspect each grandchild.
 const child = String.raw`
 const { spawn } = require('node:child_process');
 const { readlinkSync } = require('node:fs');
 const net = require('node:net');
-const channel = readlinkSync('/proc/self/fd/3');
-new net.Socket({ fd: 3, readable: true, writable: true }).pause();
+const fd = Number(process.argv[1]);
+const channel = readlinkSync('/proc/self/fd/' + fd);
+new net.Socket({ fd, readable: true, writable: true }).pause();
 const report = 'const fs = require("node:fs"); process.stdout.write(JSON.stringify(fs.readdirSync("/proc/self/fd").map((fd) => { try { return fs.readlinkSync("/proc/self/fd/" + fd); } catch { return null; } })))';
 const modes = {
   pipe: { stdio: 'pipe' },
   inherit: { stdio: ['ignore', 'pipe', 'inherit'] },
   detached: { stdio: ['ignore', 'pipe', 'ignore'], detached: true },
   shell: { stdio: ['ignore', 'pipe', 'inherit'], shell: true },
-  // The control: a grandchild given fd 3 explicitly must hold the channel, or the check proves nothing.
-  explicit: { stdio: ['ignore', 'pipe', 'inherit', 3] },
+  explicit: { stdio: ['ignore', 'pipe', 'inherit', fd] },
 };
 const held = {};
 let pending = Object.keys(modes).length;
@@ -40,12 +38,11 @@ for (const [mode, options] of Object.entries(modes)) {
 }
 `;
 
-describe.runIf(process.platform === 'linux')('the front channel on fd 3', () => {
-  it('reaches no grandchild TS spawns, while one given fd 3 explicitly holds it', async () => {
+describe.runIf(process.platform === 'linux')('the inherited front channels', () => {
+  it.each([3, 5])('keeps fd %i away from grandchildren by default', async (fd) => {
     const result = await new Promise<{ channel: string; held: Record<string, string[]> }>((resolve, reject) => {
-      // Node creates a socket pair for an extra 'pipe' stdio entry and places the child's end on fd 3, as the
-      // front does with its channel.
-      const proc = spawn(process.execPath, ['-e', child], { stdio: ['ignore', 'pipe', 'inherit', 'pipe'] });
+      const filler = Array<'ignore'>(fd - 3).fill('ignore');
+      const proc = spawn(process.execPath, ['-e', child, String(fd)], { stdio: ['ignore', 'pipe', 'inherit', ...filler, 'pipe'] });
       let out = '';
       proc.stdout?.on('data', (chunk: Buffer) => (out += chunk));
       proc.on('error', reject);

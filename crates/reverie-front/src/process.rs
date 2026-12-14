@@ -21,6 +21,8 @@ pub struct FrontChild {
     child: Child,
     channel: UnixStream,
     owner_sessions: Option<UnixStream>,
+    #[cfg(target_os = "linux")]
+    owner_mutations: Option<UnixStream>,
 }
 impl FrontChild {
     pub fn spawn(spec: InstalledChild, data: Option<&Path>) -> io::Result<Self> {
@@ -33,6 +35,7 @@ impl FrontChild {
         command
             .env("REVERIE_FRONT_CHILD", "1")
             .env("REVERIE_FRONT_OWNER_SESSIONS", "1")
+            .env_remove("REVERIE_FRONT_OWNER_MUTATIONS")
             .env_remove("REVERIE_FRONT_OWNER_IDENTITY");
         if let Some(root) = data {
             command.env("REVERIE_DATA_DIR", root);
@@ -44,18 +47,32 @@ impl FrontChild {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
         command.kill_on_drop(true);
+        let mappings = vec![
+            FdMapping {
+                parent_fd: inherited.into(),
+                child_fd: 3,
+            },
+            FdMapping {
+                parent_fd: session_peer.into(),
+                child_fd: 4,
+            },
+        ];
+        #[cfg(target_os = "linux")]
+        let (mappings, owner_mutations) = if data.is_some() {
+            let (owner, peer) = UnixStream::pair()?;
+            let mut mappings = mappings;
+            mappings.push(FdMapping {
+                parent_fd: peer.into(),
+                child_fd: 5,
+            });
+            command.env("REVERIE_FRONT_OWNER_MUTATIONS", "1");
+            (mappings, Some(owner))
+        } else {
+            (mappings, None)
+        };
         command
             .as_std_mut()
-            .fd_mappings(vec![
-                FdMapping {
-                    parent_fd: inherited.into(),
-                    child_fd: 3,
-                },
-                FdMapping {
-                    parent_fd: session_peer.into(),
-                    child_fd: 4,
-                },
-            ])
+            .fd_mappings(mappings)
             .map_err(io::Error::other)?;
         let child = command.spawn()?;
         // command-fds owns the child endpoint until Command is dropped. Keeping
@@ -65,6 +82,8 @@ impl FrontChild {
             child,
             channel,
             owner_sessions: Some(owner_sessions),
+            #[cfg(target_os = "linux")]
+            owner_mutations,
         })
     }
     pub fn id(&self) -> Option<u32> {
@@ -78,8 +97,11 @@ impl FrontChild {
             .owner_sessions
             .take()
             .ok_or_else(|| io::Error::other("Owner session channel is already owned"))?;
-        socket.set_nonblocking(true)?;
-        tokio::net::UnixStream::from_std(socket)
+        async_socket(socket)
+    }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_owner_mutations(&mut self) -> io::Result<Option<tokio::net::UnixStream>> {
+        self.owner_mutations.take().map(async_socket).transpose()
     }
     pub fn close_channel(&self) -> io::Result<()> {
         self.channel.shutdown(Shutdown::Both)
@@ -103,6 +125,11 @@ impl FrontChild {
             }
         }
     }
+}
+
+fn async_socket(socket: UnixStream) -> io::Result<tokio::net::UnixStream> {
+    socket.set_nonblocking(true)?;
+    tokio::net::UnixStream::from_std(socket)
 }
 impl Drop for FrontChild {
     fn drop(&mut self) {

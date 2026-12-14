@@ -3,11 +3,13 @@ use super::{
     Person, PrimaryProfile, Profile, Reader, admit, browser_token, now_ms, observed_ticket,
     office_identity,
 };
+use crate::owner_sessions::SESSION_LOCK_WAIT;
 use reverie_owner_sessions::{BrowserTicket, OfficeSessions};
 use reverie_store::owner_account::{Policy, devices::DeviceView, status};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::io;
+use tokio::{sync::Mutex, time::timeout};
 
 // Fifty escaped device labels can exceed the normal request frame size.
 const MAX_READ_REPLY: usize = 64 * 1024;
@@ -28,24 +30,56 @@ pub(crate) async fn current_status(
     let Some(ticket) = observed_ticket(sessions, token, blocked_scopes) else {
         return Ok(None);
     };
-    let scope = ticket.scope().to_owned();
-    let observed = scope.clone();
-    let Some(account) = reader
-        .read_from(move |root| {
-            office_identity::read_status(root, &observed, now_ms()).map_err(|_| ())
-        })
+    Ok(read_status(reader, ticket.scope())
         .await?
-    else {
-        return Ok(None);
+        .and_then(|account| admit_status(sessions, ticket, account)))
+}
+
+/// Mutation admission releases the shared session registry while it reads the account.
+pub(crate) async fn mutation_status(
+    reader: &Reader,
+    sessions: &Mutex<OfficeSessions>,
+    token: Option<&str>,
+    blocked_scopes: &[String],
+) -> Result<CurrentStatus, ReadRefusal> {
+    let ticket = {
+        let mut sessions = timeout(SESSION_LOCK_WAIT, sessions.lock())
+            .await
+            .map_err(|_| ReadRefusal::Unavailable)?;
+        observed_ticket(&mut sessions, token, blocked_scopes).ok_or(ReadRefusal::SignIn)?
     };
-    Ok(
-        admit(sessions, &ticket, &account.identity, true).map(|restricted| CurrentStatus {
-            scope,
-            account,
-            restricted,
-            ticket,
-        }),
-    )
+    let account = read_status(reader, ticket.scope())
+        .await
+        .map_err(|()| ReadRefusal::Unavailable)?
+        .ok_or(ReadRefusal::SignIn)?;
+    let mut sessions = timeout(SESSION_LOCK_WAIT, sessions.lock())
+        .await
+        .map_err(|_| ReadRefusal::Unavailable)?;
+    admit_status(&mut sessions, ticket, account).ok_or(ReadRefusal::SignIn)
+}
+
+async fn read_status(
+    reader: &Reader,
+    scope: &str,
+) -> Result<Option<office_identity::StatusObservation>, ()> {
+    let scope = scope.to_owned();
+    reader
+        .read_from(move |root| office_identity::read_status(root, &scope, now_ms()).map_err(|_| ()))
+        .await
+}
+
+fn admit_status(
+    sessions: &mut OfficeSessions,
+    ticket: BrowserTicket,
+    account: office_identity::StatusObservation,
+) -> Option<CurrentStatus> {
+    let restricted = admit(sessions, &ticket, &account.identity, true)?;
+    Some(CurrentStatus {
+        scope: ticket.scope().to_owned(),
+        account,
+        restricted,
+        ticket,
+    })
 }
 
 #[derive(Serialize)]

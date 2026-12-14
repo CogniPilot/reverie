@@ -90,8 +90,24 @@ async fn run_configured(
 ) -> io::Result<i32> {
     let mut child = FrontChild::spawn(spec, data.as_deref())?;
     let owner_streams = OwnerStreams::default();
+    let sessions = crate::owner_sessions::SessionRegistry::default();
+    #[cfg(target_os = "linux")]
+    let _owner_mutations = match child.take_owner_mutations() {
+        Ok(socket) => socket.zip(data.clone()).map(|(socket, root)| {
+            crate::office_http::mutations::MutationLane::start(
+                socket,
+                root,
+                sessions.clone(),
+                owner_streams.clone(),
+            )
+        }),
+        Err(error) => {
+            let _ = child.reap_by(Instant::now()).await;
+            return Err(error);
+        }
+    };
     let _owner_sessions = match child.take_owner_sessions() {
-        Ok(socket) => SessionLane::start(socket, data, owner_streams.clone()),
+        Ok(socket) => SessionLane::start(socket, data, owner_streams.clone(), sessions),
         Err(error) => {
             let _ = child.reap_by(Instant::now()).await;
             return Err(error);

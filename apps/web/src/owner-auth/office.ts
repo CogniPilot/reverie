@@ -213,6 +213,8 @@ export class OfficeAuthService extends OwnerAuthService {
     return { blockedScopes: [...this.accessChanging], primaryName: name, primaryAvatar: avatar };
   }
 
+  override blockedBrowserScopes(): string[] { return [...this.accessChanging]; }
+
   override registrationIdentity(token: string | undefined): OwnerRegistrationIdentity {
     const person = this.identity(token),
       session = this.session(token);

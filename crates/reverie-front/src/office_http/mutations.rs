@@ -1,0 +1,259 @@
+//! Asynchronous account commands from the paired HTTP child on its inherited socket.
+use super::{Accounts, Problem, run_account, setup::Gate};
+use crate::{
+    owner_identity::{self, Reader, browser_token, now_ms},
+    owner_sessions::SessionRegistry,
+    owner_streams::OwnerStreams,
+};
+use reverie_store::owner_account::credential_changes::Input;
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::{io, net::IpAddr, path::PathBuf, sync::Arc, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::UnixStream,
+    sync::Mutex,
+    task::JoinHandle,
+    time::timeout,
+};
+
+const MAX_REQUEST: usize = 24 * 1024;
+const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+
+pub(crate) struct MutationLane(JoinHandle<()>);
+
+struct Service {
+    reader: Reader,
+    accounts: Arc<Mutex<Accounts>>,
+    sessions: SessionRegistry,
+    streams: OwnerStreams,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Operation {
+    ChangePassword,
+    LogoutEverywhere,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct Request {
+    version: u8,
+    operation: Operation,
+    token: Option<Box<RawValue>>,
+    device_cookie: Option<String>,
+    input: Option<Input>,
+    blocked_scopes: Vec<String>,
+    mixed_identity: bool,
+    same_origin: bool,
+    source: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum Receipt {
+    Updated {
+        session: String,
+    },
+    SignedOut {
+        #[serde(rename = "signedOut")]
+        signed_out: bool,
+    },
+    Refused {
+        status: u16,
+        error: &'static str,
+        #[serde(rename = "retryAfter", skip_serializing_if = "Option::is_none")]
+        retry_after: Option<u64>,
+    },
+}
+
+impl From<Problem> for Receipt {
+    fn from(problem: Problem) -> Self {
+        Self::Refused {
+            status: problem.status,
+            error: problem.error,
+            retry_after: problem.retry_after,
+        }
+    }
+}
+
+impl Service {
+    async fn dispatch(&self, request: Request) -> Result<Receipt, Problem> {
+        if request.version != 1 || request.blocked_scopes.len() > 24 {
+            return Err(Problem::new(400, "Invalid Office account request"));
+        }
+        if request.mixed_identity {
+            return Err(Problem::new(403, "Use your human login"));
+        }
+        if !request.same_origin {
+            return Err(Problem::ORIGIN);
+        }
+        let token = request.token.as_deref().and_then(browser_token);
+        let browser = owner_identity::mutation_status(
+            &self.reader,
+            &self.sessions,
+            token.as_deref(),
+            &request.blocked_scopes,
+        )
+        .await?;
+        let sessions = self.sessions.clone();
+        let streams = self.streams.clone();
+        let source = request
+            .source
+            .as_deref()
+            .and_then(|address| address.parse::<IpAddr>().ok());
+        run_account(&self.accounts, move |auth| {
+            let previous = sessions.blocking_lock().revocations();
+            let result = apply(auth, browser, request, source);
+            let sessions = sessions.blocking_lock();
+            if sessions.revocations() != previous {
+                let now = now_ms();
+                streams.request_close(|ticket| !sessions.browser_is_live(ticket, now));
+            }
+            result
+        })
+        .await
+    }
+}
+
+fn apply(
+    auth: &mut Accounts,
+    browser: owner_identity::CurrentStatus,
+    request: Request,
+    source: Option<IpAddr>,
+) -> Result<Receipt, Problem> {
+    match (request.operation, request.input) {
+        (Operation::ChangePassword, Some(input)) => {
+            let session = auth.change_password(browser, input, request.device_cookie, source)?;
+            Ok(Receipt::Updated { session })
+        }
+        (Operation::LogoutEverywhere, None) if browser.restricted => {
+            Err(owner_identity::ReadRefusal::Restricted.into())
+        }
+        (Operation::LogoutEverywhere, None) => {
+            auth.sign_out_everywhere(browser, source)?;
+            Ok(Receipt::SignedOut { signed_out: true })
+        }
+        _ => Err(Problem::new(400, "Invalid Office account request")),
+    }
+}
+
+impl MutationLane {
+    pub(crate) fn start(
+        mut socket: UnixStream,
+        root: PathBuf,
+        sessions: SessionRegistry,
+        streams: OwnerStreams,
+    ) -> Self {
+        let service = Service {
+            reader: Reader::new(Some(root.clone())),
+            accounts: Arc::new(Mutex::new(Accounts::new(
+                root,
+                sessions.clone(),
+                Gate::from_environment(),
+            ))),
+            sessions,
+            streams,
+        };
+        Self(tokio::spawn(async move {
+            if serve(&mut socket, &service).await.is_err() {
+                let _ =
+                    reverie_diagnostics::stderr(b"reverie-front: owner mutation channel failed\n");
+            }
+        }))
+    }
+}
+
+impl Drop for MutationLane {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn serve(socket: &mut UnixStream, service: &Service) -> io::Result<()> {
+    let mut prefix = [0; 4];
+    while socket.read(&mut prefix[..1]).await? == 1 {
+        let request = timeout(FRAME_TIMEOUT, read_request(socket, &mut prefix))
+            .await
+            .map_err(io::Error::other)??;
+        let receipt = match request {
+            Ok(request) => service
+                .dispatch(request)
+                .await
+                .unwrap_or_else(Receipt::from),
+            Err(_) => Receipt::from(Problem::new(400, "Invalid Office account request")),
+        };
+        let reply = serde_json::to_vec(&receipt).map_err(io::Error::other)?;
+        timeout(FRAME_TIMEOUT, async {
+            socket
+                .write_u32(u32::try_from(reply.len()).map_err(io::Error::other)?)
+                .await?;
+            socket.write_all(&reply).await
+        })
+        .await
+        .map_err(io::Error::other)??;
+    }
+    Ok(())
+}
+
+async fn read_request(
+    socket: &mut UnixStream,
+    prefix: &mut [u8; 4],
+) -> io::Result<serde_json::Result<Request>> {
+    socket.read_exact(&mut prefix[1..]).await?;
+    let len = u32::from_be_bytes(*prefix) as usize;
+    if !(1..=MAX_REQUEST).contains(&len) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Owner mutation request size",
+        ));
+    }
+    let mut body = zeroize::Zeroizing::new(vec![0; len]);
+    socket.read_exact(&mut body).await?;
+    Ok(serde_json::from_slice(&body))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    async fn exchange(socket: &mut UnixStream, input: &[u8]) -> Value {
+        socket
+            .write_u32(u32::try_from(input.len()).unwrap())
+            .await
+            .unwrap();
+        socket.write_all(input).await.unwrap();
+        let size = socket.read_u32().await.unwrap();
+        let mut reply = vec![0; size as usize];
+        socket.read_exact(&mut reply).await.unwrap();
+        serde_json::from_slice(&reply).unwrap()
+    }
+
+    #[tokio::test]
+    async fn refuses_invalid_frames_without_retiring_the_channel() {
+        let (mut peer, server) = UnixStream::pair().unwrap();
+        let _lane = MutationLane::start(
+            server,
+            std::env::temp_dir(),
+            SessionRegistry::default(),
+            OwnerStreams::default(),
+        );
+        let invalid = exchange(&mut peer, b"{").await;
+        assert_eq!(invalid["status"], 400);
+        let mut request = json!({
+            "version":1,"operation":"changePassword","mixedIdentity":false,"sameOrigin":false,
+            "blockedScopes":[],"input":{"current":"synthetic","next":"fixture"},
+        });
+        assert_eq!(
+            exchange(&mut peer, request.to_string().as_bytes()).await["status"],
+            403
+        );
+        request["sameOrigin"] = json!(true);
+        assert_eq!(
+            exchange(&mut peer, request.to_string().as_bytes()).await["status"],
+            401
+        );
+    }
+}

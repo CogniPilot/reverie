@@ -5,7 +5,9 @@ use reverie_owner_sessions::{BrowserTicket, OfficeSessions};
 use reverie_store::owner_account::{
     audit::CredentialEvent,
     credential_changes::{self, Input, Receipt, Request},
+    office_identity::signin::Candidate,
 };
+use std::net::IpAddr;
 use tokio::sync::MutexGuard;
 
 const SIGN_IN: Problem = Problem::new(401, "Sign in first");
@@ -16,6 +18,7 @@ impl Accounts {
         browser: CurrentStatus,
         input: Input,
         device_cookie: Option<String>,
+        source: Option<IpAddr>,
     ) -> Result<String, Problem> {
         self.require_live(&browser.ticket)?;
         let account = store(signin::current(&self.root, browser.scope.clone()))?
@@ -43,12 +46,8 @@ impl Accounts {
         let mut fence = None;
         let result =
             credential_changes::change_password_if(&account.path, LOCK_WAIT, &request, || {
-                let sessions = self.sessions.blocking_lock();
-                if !sessions.browser_is_live(&browser.ticket, now_ms()) {
-                    return false;
-                }
-                fence = Some(sessions);
-                true
+                fence = self.commit_session(&browser, &account);
+                fence.is_some()
             });
         if !matches!(&result, Ok(Receipt::Updated { .. })) {
             drop(fence.take());
@@ -59,7 +58,10 @@ impl Accounts {
                     self.replace_cookie(&browser, epoch, fence.ok_or(Problem::UNAVAILABLE)?);
                 self.audit(
                     &browser.scope,
-                    CredentialEvent::PasswordChanged { kept_device },
+                    CredentialEvent::PasswordChanged {
+                        kept_device,
+                        ip: source,
+                    },
                 );
                 result
             }
@@ -85,7 +87,7 @@ impl Accounts {
                 Err(self.failed(
                     &account,
                     &bucket,
-                    CredentialEvent::PasswordChangeFailed { reason },
+                    CredentialEvent::PasswordChangeFailed { reason, ip: source },
                     Problem::new(401, "Wrong credentials"),
                 )?)
             }
@@ -116,23 +118,50 @@ impl Accounts {
             .ok_or(Problem::retry(false, 1))
     }
 
+    fn commit_session(
+        &self,
+        browser: &CurrentStatus,
+        account: &Candidate,
+    ) -> Option<MutexGuard<'_, OfficeSessions>> {
+        // An invitation can lose its roster grant during password verification.
+        if browser.scope != "owner"
+            && !signin::current(&self.root, browser.scope.clone())
+                .is_ok_and(|current| current.is_some_and(|current| account.unchanged(&current)))
+        {
+            return None;
+        }
+        let sessions = self.sessions.blocking_lock();
+        sessions
+            .browser_is_live(&browser.ticket, now_ms())
+            .then_some(sessions)
+    }
+
     pub(in crate::office_http) fn sign_out_everywhere(
         &mut self,
         browser: CurrentStatus,
+        source: Option<IpAddr>,
     ) -> Result<(), Problem> {
         self.require_live(&browser.ticket)?;
         let account = store(signin::current(&self.root, browser.scope.clone()))?.ok_or(CHANGED)?;
-        if !store(credential_changes::sign_out_everywhere(
+        let mut fence = None;
+        if !store(credential_changes::sign_out_everywhere_if(
             &account.path,
             LOCK_WAIT,
             &browser.account.revision,
+            || {
+                fence = self.commit_session(&browser, &account);
+                fence.is_some()
+            },
         ))? {
             return Err(CHANGED);
         }
-        self.sessions
-            .blocking_lock()
-            .clear_browser_scope(&browser.scope);
-        self.audit(&browser.scope, CredentialEvent::LogoutEverywhere);
+        let mut sessions = fence.ok_or(Problem::UNAVAILABLE)?;
+        sessions.clear_browser_scope(&browser.scope);
+        drop(sessions);
+        self.audit(
+            &browser.scope,
+            CredentialEvent::LogoutEverywhere { ip: source },
+        );
         Ok(())
     }
 }

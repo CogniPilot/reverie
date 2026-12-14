@@ -1,6 +1,7 @@
 //! Standalone browser authentication and Office identity over the installed data store.
 mod account;
 mod headers;
+pub(crate) mod mutations;
 mod setup;
 
 use self::{
@@ -230,7 +231,7 @@ impl Office {
     ) -> Result<Reply, Problem> {
         let input = read_json(request).await?;
         let token = self
-            .run_account(move |auth| auth.change_password(browser, input, device))
+            .run_account(move |auth| auth.change_password(browser, input, device, None))
             .await?;
         let mut reply = success(json!({ "changed": true }));
         with_cookie(
@@ -262,7 +263,7 @@ impl Office {
             return Err(Problem::ORIGIN);
         }
         let browser = self.device_access(proof.token).await?;
-        self.run_account(move |auth| auth.sign_out_everywhere(browser))
+        self.run_account(move |auth| auth.sign_out_everywhere(browser, None))
             .await?;
         let mut reply = success(json!({ "signedOut": true }));
         with_cookie(&mut reply, self.site.session_cookie("", 0))?;
@@ -291,17 +292,7 @@ impl Office {
         &self,
         run: impl FnOnce(&mut Accounts) -> Result<T, Problem> + Send + 'static,
     ) -> Result<T, Problem> {
-        let mut auth = self
-            .auth
-            .clone()
-            .try_lock_owned()
-            .map_err(|_| Problem::retry(false, 1))?;
-        // The guard stays with the filesystem and scrypt work even if a client disconnects.
-        let work = tokio::task::spawn_blocking(move || run(&mut auth));
-        timeout(FRONT_TIMEOUT, work)
-            .await
-            .map_err(|_| Problem::UNAVAILABLE)?
-            .map_err(|_| Problem::UNAVAILABLE)?
+        run_account(&self.auth, run).await
     }
 
     async fn login(
@@ -349,6 +340,22 @@ impl Office {
         with_cookie(&mut reply, self.site.session_cookie("", 0))?;
         Ok(reply)
     }
+}
+
+async fn run_account<T: Send + 'static>(
+    auth: &Arc<Mutex<Accounts>>,
+    run: impl FnOnce(&mut Accounts) -> Result<T, Problem> + Send + 'static,
+) -> Result<T, Problem> {
+    let mut auth = auth
+        .clone()
+        .try_lock_owned()
+        .map_err(|_| Problem::retry(false, 1))?;
+    // The guard stays with the filesystem and scrypt work even if a client disconnects.
+    let work = tokio::task::spawn_blocking(move || run(&mut auth));
+    timeout(FRONT_TIMEOUT, work)
+        .await
+        .map_err(|_| Problem::UNAVAILABLE)?
+        .map_err(|_| Problem::UNAVAILABLE)?
 }
 
 fn factor_change(path: &str) -> Option<Change> {

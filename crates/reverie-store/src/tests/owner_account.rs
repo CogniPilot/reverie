@@ -86,7 +86,13 @@ fn owner_audit_keeps_a_torn_predecessor_and_one_readable_new_record() {
     let mut previous = fs::read(&path).unwrap();
     previous.extend_from_slice(br#"{"event":"incomplete"#);
     fs::write(&path, &previous).unwrap();
-    audit::append_credential(&tree.root, "owner", 2, CredentialEvent::LogoutEverywhere).unwrap();
+    audit::append_credential(
+        &tree.root,
+        "owner",
+        2,
+        CredentialEvent::LogoutEverywhere { ip: None },
+    )
+    .unwrap();
     let next = fs::read(&path).unwrap();
     assert!(next.starts_with(&previous));
     let record: serde_json::Value = serde_json::from_slice(&next[previous.len()..]).unwrap();

@@ -8,6 +8,8 @@
  * and is sent only to `/api/owner` (it skips the second factor at sign-in, nothing else).
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { z } from 'zod';
+import { OwnerMutationChannel, OwnerMutationFault, ownerMutationsInFront } from '../rust-front/owner-mutations.js';
 import { DEVICE_COOKIE, OWNER_COOKIE, SERVICE_HEADER, sameOrigin } from './policy.js';
 import { OwnerAuthError, SESSION_MAX_MS, type OwnerAuthService } from './service.js';
 import type { RememberedDevice } from './native-device.js';
@@ -23,6 +25,10 @@ function accountReadProof(req: FastifyRequest) {
   };
 }
 
+const mutationRefusal = z.strictObject({ status: z.number().int().min(400).max(599), error: z.string(), retryAfter: z.number().int().positive().optional() });
+const passwordMutation = z.strictObject({ session: z.string().regex(/^[A-Za-z0-9_-]{43}$/) });
+const logoutMutation = z.strictObject({ signedOut: z.literal(true) });
+
 /** A Host header naming this machine's loopback (where browsers accept Secure cookies over http too). */
 export function isLoopbackHost(host: string): boolean {
   const name = host
@@ -33,7 +39,25 @@ export function isLoopbackHost(host: string): boolean {
 }
 
 export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthService, https: boolean): void {
-  app.addHook('onClose', () => service.closeNativeChallenges());
+  const mutations = ownerMutationsInFront() ? new OwnerMutationChannel() : undefined;
+  app.addHook('onClose', async () => {
+    mutations?.close();
+    await service.closeNativeChallenges();
+  });
+  const mutationProof = (req: FastifyRequest) => {
+    const proof = accountReadProof(req);
+    return {
+      token: req.cookies?.[OWNER_COOKIE], blockedScopes: service.blockedBrowserScopes(), source: req.ip,
+      sameOrigin: sameOrigin(req) && !proof.crossSite, mixedIdentity: proof.mixedIdentity,
+    };
+  };
+  const mutationResult = <T extends z.ZodType>(codec: T, reply: unknown): z.infer<T> => {
+    const refusal = mutationRefusal.safeParse(reply);
+    if (refusal.success) throw new OwnerAuthError(refusal.data.error, refusal.data.status, refusal.data.retryAfter);
+    const receipt = codec.safeParse(reply);
+    if (!receipt.success) throw new OwnerAuthError('Office account changes are unavailable', 503);
+    return receipt.data;
+  };
   const accountFor = (req: FastifyRequest) => service.forSession(req.cookies?.[OWNER_COOKIE]);
   // Secure everywhere except a loopback Host (browsers accept Secure cookies on http://localhost),
   // so the flag does not depend on a proxy's X-Forwarded-Proto.
@@ -67,13 +91,14 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
         const data = await work(req, reply, (req.body ?? {}) as Body);
         return { success: true, data };
       } catch (error) {
-        if (!(error instanceof OwnerAuthError)) throw error;
-        if (error.retryAfterSeconds) reply.header('Retry-After', String(error.retryAfterSeconds));
-        reply.code(error.status);
+        const failure = error instanceof OwnerMutationFault ? new OwnerAuthError(error.message, error.status, error.retryAfter) : error;
+        if (!(failure instanceof OwnerAuthError)) throw error;
+        if (failure.retryAfterSeconds) reply.header('Retry-After', String(failure.retryAfterSeconds));
+        reply.code(failure.status);
         return {
           success: false,
-          error: error.message,
-          ...(error.retryAfterSeconds ? { retryAfter: error.retryAfterSeconds } : {}),
+          error: failure.message,
+          ...(failure.retryAfterSeconds ? { retryAfter: failure.retryAfterSeconds } : {}),
         };
       }
     };
@@ -144,16 +169,19 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
   app.post(
     '/api/owner/password',
     handle(async (req, reply, body) => {
+      const input = { current: text(body.current), next: text(body.next, 2048), username: body.username as string | undefined, code: body.code === undefined ? undefined : text(body.code, 16) };
+      const deviceCookie = req.cookies?.[DEVICE_COOKIE];
+      if (mutations) {
+        const result = mutationResult(passwordMutation, await mutations.send({
+          ...mutationProof(req), operation: 'changePassword', input, deviceCookie,
+        }));
+        setSession(req, reply, result.session);
+        return { changed: true };
+      }
       if (body.username !== undefined && 'usernameAvailable' in service && !(service as import('./office.js').OfficeAuthService).usernameAvailable(String(body.username), req.cookies?.[OWNER_COOKIE])) throw new OwnerAuthError('That login username is already in use', 409);
       const session = await accountFor(req).changePassword(
         req.cookies?.[OWNER_COOKIE],
-        {
-          current: text(body.current),
-          next: text(body.next, 2048),
-          username: body.username as string | undefined,
-          code: body.code === undefined ? undefined : text(body.code, 16),
-          deviceCookie: req.cookies?.[DEVICE_COOKIE],
-        },
+        { ...input, deviceCookie },
         req.ip
       );
       setSession(req, reply, session);
@@ -173,8 +201,11 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
   app.post(
     '/api/owner/logout-everywhere',
     handle(async (req, reply) => {
-      owner(req);
-      await accountFor(req).logoutEverywhere(req.ip);
+      if (mutations) mutationResult(logoutMutation, await mutations.send({ ...mutationProof(req), operation: 'logoutEverywhere' }));
+      else {
+        owner(req);
+        await accountFor(req).logoutEverywhere(req.ip);
+      }
       clear(reply, true);
       return { signedOut: true };
     })

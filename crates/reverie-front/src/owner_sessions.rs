@@ -3,19 +3,24 @@ use crate::owner_streams::OwnerStreams;
 #[cfg(target_os = "linux")]
 use crate::{owner_identity::now_ms, owner_stream_probe::ProbeTask};
 use reverie_owner_sessions::{MAX_OFFICE_FRAME, OfficeSessions};
-use std::{io, path::PathBuf, time::Duration};
+use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::UnixStream,
+    sync::Mutex,
     task::JoinHandle,
 };
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+pub(crate) const SESSION_LOCK_WAIT: Duration = Duration::from_millis(125);
+
+pub(crate) type SessionRegistry = Arc<Mutex<OfficeSessions>>;
 
 pub(super) struct SessionLane(JoinHandle<()>);
 
 struct Lane {
-    sessions: OfficeSessions,
+    sessions: SessionRegistry,
     #[cfg(target_os = "linux")]
     identity: crate::owner_identity::Reader,
     #[cfg(target_os = "linux")]
@@ -25,7 +30,7 @@ struct Lane {
 }
 
 impl Lane {
-    fn new(data: Option<PathBuf>, streams: OwnerStreams) -> Self {
+    fn new(data: Option<PathBuf>, streams: OwnerStreams, sessions: SessionRegistry) -> Self {
         #[cfg(not(target_os = "linux"))]
         let _ = (data, streams);
         #[cfg(target_os = "linux")]
@@ -33,7 +38,7 @@ impl Lane {
             .as_ref()
             .map(|root| ProbeTask::start(Some(root.clone()), streams.clone()));
         Self {
-            sessions: OfficeSessions::default(),
+            sessions,
             #[cfg(target_os = "linux")]
             identity: crate::owner_identity::Reader::new(data),
             #[cfg(target_os = "linux")]
@@ -46,31 +51,47 @@ impl Lane {
     async fn dispatch(&mut self, wire: &str) -> io::Result<String> {
         #[cfg(target_os = "linux")]
         {
-            let previous = self.sessions.revocations();
-            let reply = match serde_json::from_str::<crate::owner_identity::Frame>(wire) {
+            let frame = serde_json::from_str::<crate::owner_identity::Frame>(wire);
+            let Ok(mut sessions) =
+                tokio::time::timeout(SESSION_LOCK_WAIT, self.sessions.lock()).await
+            else {
+                return Ok(frame
+                    .as_ref()
+                    .map_or(
+                        crate::owner_identity::SESSION_UNAVAILABLE,
+                        crate::owner_identity::Frame::unavailable,
+                    )
+                    .to_owned());
+            };
+            let previous = sessions.revocations();
+            let reply = match frame {
                 Ok(frame) => {
                     crate::owner_identity::answer(
                         &self.identity,
-                        &mut self.sessions,
+                        &mut sessions,
                         self.probes.as_ref().map(|_| &self.streams),
                         frame,
                     )
                     .await
                 }
-                Err(_) => self.sessions.dispatch(wire).map_err(io::Error::other),
+                Err(_) => sessions.dispatch(wire).map_err(io::Error::other),
             };
-            if self.sessions.primary_registered() {
+            if sessions.primary_registered() {
                 self.identity.close_setup();
             }
-            if previous != self.sessions.revocations() {
+            if previous != sessions.revocations() {
                 let now = now_ms();
                 self.streams
-                    .request_close(|ticket| !self.sessions.browser_is_live(ticket, now));
+                    .request_close(|ticket| !sessions.browser_is_live(ticket, now));
             }
             reply
         }
         #[cfg(not(target_os = "linux"))]
-        self.sessions.dispatch(wire).map_err(io::Error::other)
+        self.sessions
+            .lock()
+            .await
+            .dispatch(wire)
+            .map_err(io::Error::other)
     }
 
     async fn read_prefix(
@@ -82,7 +103,11 @@ impl Lane {
         while let Some(probes) = &mut self.probes {
             tokio::select! {
                 received = probes.results.recv() => match received {
-                    Some(observation) => observation.apply(&mut self.sessions, &self.streams),
+                    Some(observation) => {
+                        if let Ok(mut sessions) = self.sessions.try_lock() {
+                            observation.apply(&mut sessions, &self.streams);
+                        }
+                    }
                     None => {
                         self.probes = None;
                         self.streams.request_close(|_| true);
@@ -107,9 +132,13 @@ impl SessionLane {
         mut socket: UnixStream,
         data: Option<PathBuf>,
         streams: OwnerStreams,
+        sessions: SessionRegistry,
     ) -> Self {
         Self(tokio::spawn(async move {
-            if serve(&mut socket, Lane::new(data, streams)).await.is_err() {
+            if serve(&mut socket, Lane::new(data, streams, sessions))
+                .await
+                .is_err()
+            {
                 let _ =
                     reverie_diagnostics::stderr(b"reverie-front: owner session channel failed\n");
             }

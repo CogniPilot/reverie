@@ -258,12 +258,21 @@ pub fn change_password_if(
 }
 
 pub fn sign_out_everywhere(path: &Path, wait: Duration, expected: &Revision) -> Result<bool> {
+    sign_out_everywhere_if(path, wait, expected, || true)
+}
+
+pub fn sign_out_everywhere_if(
+    path: &Path,
+    wait: Duration,
+    expected: &Revision,
+    authorized: impl FnOnce() -> bool,
+) -> Result<bool> {
     transact(path, Operation::Edit, wait, |input| {
         let Some(bytes) = input else {
             return Ok(None);
         };
         let account = parse(bytes)?;
-        if !account.matches(expected) {
+        if !account.matches(expected) || !authorized() {
             return Ok(None);
         }
         let mut fields = read_fields(bytes)?;

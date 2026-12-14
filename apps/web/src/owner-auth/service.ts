@@ -151,6 +151,8 @@ export class OwnerAuthService {
   /** Account-local authentication operations; shared-office accounts override this resolver. */
   forSession(_token: string | undefined): OwnerAuthService { return this; }
 
+  blockedBrowserScopes(): string[] { return []; }
+
   identity(token: string | undefined): HumanIdentity | undefined {
     if (!this.session(token)) return undefined;
     const account = this.account();

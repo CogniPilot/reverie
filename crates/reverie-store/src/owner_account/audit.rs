@@ -57,11 +57,18 @@ pub enum CredentialEvent<'a> {
     OneTimePasswordExpired,
     PasswordChanged {
         kept_device: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
     },
     PasswordChangeFailed {
         reason: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
     },
-    LogoutEverywhere,
+    LogoutEverywhere {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
+    },
     TotpEnabled,
     TotpReplaced,
     TotpDisabled,
