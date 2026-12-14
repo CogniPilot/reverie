@@ -39,6 +39,10 @@ impl Command {
         encode(&Value::Object(self.fields.clone()))
     }
 
+    pub(super) fn input(&self) -> &Object {
+        &self.fields
+    }
+
     /// Re-evaluate these same rules around the asynchronous audit.
     pub fn authorize(&self, observations: &str) -> Result<()> {
         let caller = IssueAccess::parse(observations)?;
@@ -65,16 +69,24 @@ impl Command {
     /// Produce a replacement card. Publication still requires the audited Board revision.
     pub fn apply(&self, current: &str, observations: &str) -> Result<String> {
         let observed = parse_object(observations)?;
-        let stamp = Stamp::parse(&observed)?;
-        let item = match self.kind {
-            Kind::Create if current == "null" => self.create(&stamp)?,
-            Kind::Create => return Err(BoardError::new(409, format!("Issue {} exists", stamp.id))),
-            Kind::Edit if current == "null" => {
-                return Err(BoardError::new(404, format!("No issue {}", stamp.id)));
-            }
-            Kind::Edit => self.edit(parse_object(current)?, &stamp)?,
+        let prior = if current == "null" {
+            None
+        } else {
+            Some(parse_object(current)?)
         };
-        Ok(encode(&item))
+        self.apply_card(prior, &observed).map(|item| encode(&item))
+    }
+
+    pub(super) fn apply_card(&self, current: Option<Object>, observed: &Object) -> Result<Value> {
+        let stamp = Stamp::parse(observed)?;
+        match (self.kind, current) {
+            (Kind::Create, None) => self.create(&stamp),
+            (Kind::Create, Some(_)) => {
+                Err(BoardError::new(409, format!("Issue {} exists", stamp.id)))
+            }
+            (Kind::Edit, None) => Err(BoardError::new(404, format!("No issue {}", stamp.id))),
+            (Kind::Edit, Some(card)) => self.edit(card, &stamp),
+        }
     }
 
     fn create(&self, stamp: &Stamp<'_>) -> Result<Value> {

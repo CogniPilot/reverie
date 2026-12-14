@@ -154,3 +154,47 @@ fn refuses_invalid_committed_fields_and_preserves_the_file() {
     );
     assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
 }
+
+#[test]
+fn owner_card_rechecks_revocation_after_auditing_and_fences_a_prior_paired_writer() {
+    use reverie_contracts::board_state::cards::{Command, Kind};
+    use std::cell::Cell;
+
+    let tree = Tree::new();
+    let file = tree.0.join(FILE);
+    let old = Revision::load(&file).unwrap().revision;
+    let create =
+        Command::parse(Kind::Create, r#"{"ifRev":0,"title":"A \ud800 card"}"#, true).unwrap();
+    let checks = Cell::new(0);
+    let result = write_owner_card(
+        &tree.0,
+        &create,
+        None,
+        &[],
+        1,
+        || Some(()),
+        |_| {
+            checks.set(checks.get() + 1);
+            checks.get() == 1
+        },
+    )
+    .unwrap();
+    assert_eq!(result.unwrap_err().status, 401);
+    assert_eq!(checks.get(), 2);
+    assert!(!file.exists());
+
+    let receipt = write_owner_card(&tree.0, &create, None, &[], 2, || Some(()), |_| true)
+        .unwrap()
+        .unwrap();
+    assert!(receipt.contains(r#"A \ud800 card"#));
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .contains(r#"A \ud800 card"#)
+    );
+    assert_eq!(
+        old.publish(&draft("1")).err().unwrap().code(),
+        StoreFault::Changed.code()
+    );
+    assert_eq!(Revision::load(&file).unwrap().revision.rev(), 1);
+}

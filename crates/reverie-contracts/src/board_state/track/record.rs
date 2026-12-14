@@ -10,18 +10,36 @@ pub(super) struct Record(Object);
 
 impl Record {
     pub(super) fn parse(raw: &str) -> Result<Self> {
-        if raw != "null" {
-            return parse_object(raw).map(Self);
+        let prior = if raw == "null" {
+            None
+        } else {
+            Some(Value::Object(parse_object(raw)?))
+        };
+        Self::from_value(prior)
+    }
+
+    pub(super) fn from_value(prior: Option<Value>) -> Result<Self> {
+        match prior {
+            Some(Value::Object(track)) => Ok(Self(track)),
+            Some(_) => Err(BoardError::unavailable()),
+            None => Ok(Self::empty()),
         }
+    }
+
+    fn empty() -> Self {
         let mut track = Object::default();
         for field in ["heads", "reviews", "applied"] {
             track.set(field, Value::Array(Vec::new()));
         }
-        Ok(Self(track))
+        Self(track)
     }
 
     pub(super) fn into_json(self) -> String {
-        encode(Value::Object(self.0))
+        encode(self.into_value())
+    }
+
+    pub(super) fn into_value(self) -> Value {
+        Value::Object(self.0)
     }
 
     pub(super) fn identify(&mut self, input: &Object) -> Result<()> {
@@ -334,6 +352,16 @@ pub(super) struct Stamp {
 }
 
 impl Stamp {
+    pub(super) fn observed(by: &[u16], at: u64) -> Result<Self> {
+        let at = TIME
+            .check(&Value::Number(at as f64))
+            .map_err(|_| BoardError::unavailable())?;
+        Ok(Self {
+            at,
+            by: Value::String(by.to_vec()),
+        })
+    }
+
     pub(super) fn parse(observations: &str) -> Result<Self> {
         let observations = parse_object(observations)?;
         let at = TIME

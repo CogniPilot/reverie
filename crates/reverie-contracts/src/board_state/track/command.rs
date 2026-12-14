@@ -119,6 +119,10 @@ impl Command {
     }
 
     pub fn fields(&self) -> String {
+        encode(Value::Object(self.input()))
+    }
+
+    pub(in crate::board_state) fn input(&self) -> Object {
         let mut fields = Object::default();
         fields.set("op", text(self.kind.label()));
         for (name, value) in self.fields.entries() {
@@ -127,7 +131,7 @@ impl Command {
         if let Some(revision) = &self.revision {
             fields.set("ifRev", revision.clone());
         }
-        encode(Value::Object(fields))
+        fields
     }
 
     pub fn authorize(&self, observations: &str) -> Result<()> {
@@ -143,16 +147,31 @@ impl Command {
 
     pub fn apply(&self, current: &str, observations: &str) -> Result<String> {
         let stamp = Stamp::parse(observations)?;
-        let mut track = Record::parse(current)?;
+        self.apply_record(Record::parse(current)?, &stamp)
+            .map(Record::into_json)
+    }
+
+    pub(in crate::board_state) fn apply_card(
+        &self,
+        prior: Option<Value>,
+        by: &[u16],
+        at: u64,
+    ) -> Result<Value> {
+        let stamp = Stamp::observed(by, at)?;
+        let record = self.apply_record(Record::from_value(prior)?, &stamp)?;
+        Ok(record.into_value())
+    }
+
+    fn apply_record(&self, mut track: Record, stamp: &Stamp) -> Result<Record> {
         match self.kind {
             Kind::Identify => track.identify(&self.fields)?,
-            Kind::Head => track.add_head(&self.fields, &stamp)?,
-            Kind::Review => track.add_review(&self.fields, &stamp)?,
-            Kind::Applied => track.add_applied(&self.fields, &stamp)?,
-            Kind::Gate => track.set_gate(&self.fields, &stamp)?,
-            Kind::Ci => track.add_ci(&self.fields, &stamp)?,
+            Kind::Head => track.add_head(&self.fields, stamp)?,
+            Kind::Review => track.add_review(&self.fields, stamp)?,
+            Kind::Applied => track.add_applied(&self.fields, stamp)?,
+            Kind::Gate => track.set_gate(&self.fields, stamp)?,
+            Kind::Ci => track.add_ci(&self.fields, stamp)?,
         }
-        Ok(track.into_json())
+        Ok(track)
     }
 }
 

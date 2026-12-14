@@ -140,6 +140,10 @@ impl Office {
         if let Some(route) = board::Route::at(request.method(), request.uri()) {
             return self.office_board(route, proof).await;
         }
+        if let Some(route) = board::WriteRoute::at(request.method(), request.uri()) {
+            let browser = self.board_writer(proof).await?;
+            return self.write_board(route?, browser, request).await;
+        }
         if let (&Method::POST, Some(change)) =
             (request.method(), factor_change(request.uri().path()))
         {
@@ -360,6 +364,14 @@ async fn run_account<T: Send + 'static>(
     auth: &Arc<Mutex<Accounts>>,
     run: impl FnOnce(&mut Accounts) -> Result<T, Problem> + Send + 'static,
 ) -> Result<T, Problem> {
+    run_account_with_timeout(auth, Problem::UNAVAILABLE, run).await
+}
+
+async fn run_account_with_timeout<T: Send + 'static>(
+    auth: &Arc<Mutex<Accounts>>,
+    unconfirmed: Problem,
+    run: impl FnOnce(&mut Accounts) -> Result<T, Problem> + Send + 'static,
+) -> Result<T, Problem> {
     let mut auth = auth
         .clone()
         .try_lock_owned()
@@ -368,8 +380,8 @@ async fn run_account<T: Send + 'static>(
     let work = tokio::task::spawn_blocking(move || run(&mut auth));
     timeout(FRONT_TIMEOUT, work)
         .await
-        .map_err(|_| Problem::UNAVAILABLE)?
-        .map_err(|_| Problem::UNAVAILABLE)?
+        .map_err(|_| unconfirmed)?
+        .map_err(|_| unconfirmed)?
 }
 
 fn factor_change(path: &str) -> Option<Change> {
@@ -383,6 +395,11 @@ fn factor_change(path: &str) -> Option<Change> {
 }
 
 async fn read_json<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T, Problem> {
+    let body = read_json_body(request, MAX_BODY).await?;
+    serde_json::from_slice(&body).map_err(|_| Problem::new(400, "Invalid Office JSON request"))
+}
+
+async fn read_json_body(request: Request<Incoming>, limit: usize) -> Result<Bytes, Problem> {
     let kind = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -395,7 +412,7 @@ async fn read_json<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T,
     }
     let body = timeout(
         FRONT_TIMEOUT,
-        Limited::new(request.into_body(), MAX_BODY).collect(),
+        Limited::new(request.into_body(), limit).collect(),
     )
     .await
     .map_err(|_| Problem::new(408, "Office request body timed out"))?
@@ -406,8 +423,7 @@ async fn read_json<T: DeserializeOwned>(request: Request<Incoming>) -> Result<T,
             Problem::new(400, "Invalid Office request body")
         }
     })?;
-    serde_json::from_slice(&body.to_bytes())
-        .map_err(|_| Problem::new(400, "Invalid Office JSON request"))
+    Ok(body.to_bytes())
 }
 
 fn with_cookie(reply: &mut Reply, cookie: String) -> Result<(), Problem> {

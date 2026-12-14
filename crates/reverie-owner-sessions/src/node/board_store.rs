@@ -2,7 +2,7 @@
 use napi::{Env, Task, bindgen_prelude::AsyncTask};
 use napi_derive::napi;
 use reverie_contracts::board_state::{Draft, Invalid};
-use reverie_store::board::{Opened, Revision, RevisionRefusal};
+use reverie_store::board::{Opened, Revision};
 use std::{path::PathBuf, sync::Arc};
 
 #[napi]
@@ -46,7 +46,7 @@ impl OfficeBoardRevision {
             },
             Err(error) => OfficeBoardNext {
                 revision: None,
-                error: Some(refusal(error)),
+                error: Some(error.to_string()),
             },
         }
     }
@@ -136,15 +136,6 @@ impl Task for PrepareBoard {
             draft,
             problem,
         })
-    }
-}
-
-fn refusal(error: RevisionRefusal) -> String {
-    match error {
-        RevisionRefusal::Conflict { current, sent } => {
-            format!("The board changed (rev {current}, you sent {sent}); reload and try again")
-        }
-        RevisionRefusal::Exhausted => "The Board revision limit was reached".into(),
     }
 }
 

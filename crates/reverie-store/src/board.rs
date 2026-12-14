@@ -1,15 +1,18 @@
 //! Descriptor-anchored publication of the Office Board's existing JSON document.
+mod cards;
 use crate::{
     error::{Result, StoreError, StoreFault, finalized, need},
     private_document::{Document, Snapshot},
     private_fs::{self, Directory},
 };
+pub use cards::write_owner_card;
 use reverie_contracts::{
     board_issues,
     board_state::{Draft, State},
 };
 use std::{
     ffi::OsStr,
+    fmt,
     fs::{self, DirBuilder},
     io::ErrorKind,
     os::unix::fs::DirBuilderExt,
@@ -69,6 +72,31 @@ pub enum RevisionRefusal {
     Exhausted,
 }
 
+impl fmt::Display for RevisionRefusal {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Conflict { current, sent } => {
+                write!(
+                    out,
+                    "The board changed (rev {current}, you sent {sent}); reload and try again"
+                )
+            }
+            Self::Exhausted => out.write_str("The Board revision limit was reached"),
+        }
+    }
+}
+
+fn next_revision(current: u64, expected: Option<u64>) -> std::result::Result<u64, RevisionRefusal> {
+    if let Some(sent) = expected
+        && sent != current
+    {
+        return Err(RevisionRefusal::Conflict { current, sent });
+    }
+    (current < MAX_REVISION)
+        .then_some(current + 1)
+        .ok_or(RevisionRefusal::Exhausted)
+}
+
 impl Revision {
     pub fn load(file: &Path) -> Result<Opened> {
         need(
@@ -105,17 +133,7 @@ impl Revision {
     }
 
     pub fn next(&self, expected: Option<u64>) -> std::result::Result<u64, RevisionRefusal> {
-        if let Some(sent) = expected
-            && sent != self.rev
-        {
-            return Err(RevisionRefusal::Conflict {
-                current: self.rev,
-                sent,
-            });
-        }
-        (self.rev < MAX_REVISION)
-            .then_some(self.rev + 1)
-            .ok_or(RevisionRefusal::Exhausted)
+        next_revision(self.rev, expected)
     }
 
     /// Publish the audited, schema-checked draft only over the observed file.

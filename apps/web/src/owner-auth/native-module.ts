@@ -203,6 +203,7 @@ export interface NativeBoardDecision {
 
 export interface NativeBoardCardCommand {
   fields(): NativeBoardRead;
+  detail(id: string): NativeBoardRead;
   authorize(observations: string): NativeBoardRead;
   apply(current: string, observations: string): NativeBoardRead;
 }

@@ -21,6 +21,7 @@ const CHANGED: Problem = Problem::new(409, "The owner account or authenticator c
 const ACCESS_CHANGING: Problem =
     Problem::new(429, "Account access is changing; sign in again shortly");
 
+mod board;
 mod credentials;
 pub(super) mod factors;
 pub(super) mod login;

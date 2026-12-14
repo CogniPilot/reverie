@@ -2,6 +2,9 @@ use super::{Fixture, INVITED, PASSWORD, Running, account};
 use serde_json::{Value, json};
 use std::fs;
 
+#[path = "board/writes.rs"]
+mod writes;
+
 const ISSUES: &str = "/api/board/issues";
 
 fn issue(id: &str, status: &str, owner: &str) -> Value {

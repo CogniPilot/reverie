@@ -2,7 +2,7 @@
 use napi_derive::napi;
 use reverie_contracts::{
     board_issues::{BoardError, Snapshot},
-    board_state::{issue, track},
+    board_state::cards::{Command, Kind},
 };
 
 fn unavailable(error: BoardError) -> napi::Error {
@@ -70,50 +70,20 @@ pub fn office_board_issue(
     may_plan: bool,
 ) -> OfficeBoardCardCommand {
     let command = match operation.as_str() {
-        "create" => issue::Command::parse(issue::Kind::Create, &body, may_plan),
-        "edit" => issue::Command::parse(issue::Kind::Edit, &body, may_plan),
+        "create" => Command::parse(Kind::Create, &body, may_plan),
+        "edit" => Command::parse(Kind::Edit, &body, may_plan),
         _ => Err(BoardError {
             status: 400,
             message: "Unknown Board issue operation".into(),
         }),
     };
-    OfficeBoardCardCommand {
-        command: command.map(Command::Issue),
-    }
+    OfficeBoardCardCommand { command }
 }
 
 #[napi]
 pub fn office_board_track(body: String) -> OfficeBoardCardCommand {
     OfficeBoardCardCommand {
-        command: track::Command::parse(&body).map(Command::Track),
-    }
-}
-
-enum Command {
-    Issue(issue::Command),
-    Track(track::Command),
-}
-
-impl Command {
-    fn fields(&self) -> String {
-        match self {
-            Self::Issue(command) => command.fields(),
-            Self::Track(command) => command.fields(),
-        }
-    }
-
-    fn authorize(&self, observations: &str) -> Result<(), BoardError> {
-        match self {
-            Self::Issue(command) => command.authorize(observations),
-            Self::Track(command) => command.authorize(observations),
-        }
-    }
-
-    fn apply(&self, current: &str, observations: &str) -> Result<String, BoardError> {
-        match self {
-            Self::Issue(command) => command.apply(current, observations),
-            Self::Track(command) => command.apply(current, observations),
-        }
+        command: Command::parse(Kind::Track, &body, false),
     }
 }
 
@@ -127,6 +97,11 @@ impl OfficeBoardCardCommand {
     #[napi]
     pub fn fields(&self) -> OfficeBoardRead {
         self.result(|command| Ok(command.fields()))
+    }
+
+    #[napi]
+    pub fn detail(&self, id: String) -> OfficeBoardRead {
+        self.result(|command| Ok(command.detail(&id)))
     }
 
     #[napi]

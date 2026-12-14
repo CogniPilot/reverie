@@ -4,6 +4,7 @@
 //! The installing application supplies an existing private directory, and its
 //! admission/authorization checks remain outside this crate.
 
+mod audit_line;
 pub mod board;
 pub mod chat_archive;
 pub mod chat_audit;

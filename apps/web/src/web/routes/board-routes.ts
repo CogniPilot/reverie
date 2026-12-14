@@ -194,6 +194,8 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
     else state.issues[index] = item;
     return item;
   };
+  const issueDetail = (command: NativeBoardCardCommand, id: string) =>
+    boardCommandData<Record<string, unknown>>(command.detail(id));
   // Called inside the serialized mutation and around its asynchronous audit. An
   // admission made before queuing must not outlive a changed employee binding/grant.
   const authorizeWrite = (c: Caller, op: string, detail: Record<string, unknown>) => {
@@ -490,10 +492,10 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
     run(reply, async () => {
       const c = caller(req);
       const command = nativeOffice().officeBoardIssue('create', JSON.stringify(req.body ?? null), lead(c));
-      const fields = boardCommandData<{ ifRev?: number; title: string; status: Issue['status'] }>(command.fields());
+      const { ifRev } = boardCommandData<{ ifRev?: number }>(command.fields());
       const at = now();
       const id = newId('i');
-      return write(c, 'issue-add', fields.ifRev, { id, title: fields.title, status: fields.status },
+      return write(c, 'issue-add', ifRev, issueDetail(command, id),
         (state) => applyIssue(command, c, id, at, state), (state) => authorizeIssue(command, c, id, state));
     })
   );
@@ -502,10 +504,10 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
     run(reply, async () => {
       const c = caller(req);
       const command = nativeOffice().officeBoardIssue('edit', JSON.stringify(req.body ?? null), false);
-      const { ifRev, ...change } = boardCommandData<Record<string, unknown> & { ifRev?: number }>(command.fields());
+      const { ifRev } = boardCommandData<{ ifRev?: number }>(command.fields());
       const at = now();
       const { id } = req.params;
-      return write(c, 'issue-update', ifRev, { id, ...change },
+      return write(c, 'issue-update', ifRev, issueDetail(command, id),
         (state) => applyIssue(command, c, id, at, state), (state) => authorizeIssue(command, c, id, state));
     })
   );
@@ -515,10 +517,10 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
     run(reply, async () => {
       const c = caller(req);
       const command = nativeOffice().officeBoardTrack(JSON.stringify(req.body ?? null));
-      const { ifRev, ...op } = boardCommandData<Record<string, unknown> & { ifRev?: number }>(command.fields());
+      const { ifRev } = boardCommandData<{ ifRev?: number }>(command.fields());
       const at = now();
       const { id } = req.params;
-      return write(c, 'issue-track', ifRev, { id, ...op }, (s) => {
+      return write(c, 'issue-track', ifRev, issueDetail(command, id), (s) => {
         const issue = findIssue(s, id);
         issue.track = boardCommandData<NonNullable<Issue['track']>>(
           command.apply(JSON.stringify(issue.track ?? null), JSON.stringify({ by: nameOf(c), at }))

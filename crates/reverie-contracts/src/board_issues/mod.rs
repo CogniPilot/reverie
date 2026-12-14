@@ -20,7 +20,7 @@ pub struct BoardError {
 }
 
 impl BoardError {
-    pub(crate) fn new(status: u16, message: impl Into<String>) -> Self {
+    pub fn new(status: u16, message: impl Into<String>) -> Self {
         Self {
             status,
             message: message.into(),
