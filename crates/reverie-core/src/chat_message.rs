@@ -99,7 +99,7 @@ pub(crate) fn trim(text: &[u16]) -> &[u16] {
     &text[start..end]
 }
 
-fn whitespace(unit: u16) -> bool {
+pub(crate) fn whitespace(unit: u16) -> bool {
     matches!(
         unit,
         0x0009..=0x000d

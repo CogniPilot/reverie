@@ -6,10 +6,12 @@ import { ChatroomService } from '../src/chatroom-service.js';
 import { employeeProfileContext, employeeBriefContext } from '../src/company-types.js';
 import { buildBriefing, buildDeliveryLine, MAX_DELIVERY_CHARS, MAX_NOTICES_PER_SESSION, WAKE_LINE } from '../src/chatroom-delivery.js';
 import { renderTurnSummary, TURN_SUMMARY_MAX_CHARS } from '../src/chatroom-turn-summary.js';
-import { MAX_POLL_OPTIONS, MAX_POLL_QUESTION } from '../src/chatroom-store.js';
 import { QUOTE_CLOSE, QUOTE_REOPEN } from '../src/pane-quote.js';
 import { agentChatSummary, type AgentDeps } from '../src/cli-agent.js';
 import { generateTurnSummaryScript } from '../src/hooks-config.js';
+
+const MAX_POLL_OPTIONS = 10;
+const MAX_POLL_QUESTION = 300;
 
 describe('employee role context in ordinary room briefings', () => {
   it('explains stable employee storage and disposable private tmp without granting authority', () => {

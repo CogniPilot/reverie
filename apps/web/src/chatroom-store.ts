@@ -172,18 +172,9 @@ export interface ChatAttachment {
   linked?: true;
 }
 
-/** Poll limits: the question, the options and each option's label. */
-export const MAX_POLL_OPTIONS = 10;
-export const MAX_POLL_QUESTION = 300;
-export const MAX_POLL_LABEL = 100;
-
-/** Is the poll still taking votes at `now`? */
 export function pollIsOpen(poll: ChatPoll, now: number): boolean {
-  return !poll.closed && !(poll.closesAt !== undefined && now >= poll.closesAt);
+  return nativeOffice().officeChatPollOpen(Boolean(poll.closed), poll.closesAt, now);
 }
-
-/** Most reactions one message may carry (distinct emoji). */
-export const MAX_REACTION_KINDS = 20;
 
 export interface ChatRoom {
   id: string;
@@ -230,9 +221,6 @@ export function shownMessage(m: ChatMessage): ChatMessage {
   return m.deleted?.attachments ? { ...m, deleted: { at: m.deleted.at, by: m.deleted.by } } : m;
 }
 export const MAX_MESSAGE_CHARS = 8000;
-/** Pinned messages in one room. */
-export const MAX_PINS = 10;
-
 // Validate icons through the same rule used when a member's profile is saved.
 export function normalizeIcon(raw: string): string | undefined {
   return nativeOffice().officeChatNormalizeIcon(raw) ?? undefined;
@@ -265,6 +253,21 @@ function roomResult<T>(result: unknown): T {
 
 function roomCommand<T>(command: object): T {
   return roomResult<T>(JSON.parse(nativeOffice().officeChatRoomCommand(JSON.stringify(command))));
+}
+
+function interact<T>(command: object): T {
+  return roomResult<T>(JSON.parse(nativeOffice().officeChatInteraction(JSON.stringify(command))));
+}
+
+export function prepareChatPoll(
+  input: { question: string; options: string[]; multi?: boolean; closesAt?: number; recommended?: string },
+  now: number,
+): ChatPoll {
+  return interact<ChatPoll>({ op: 'createPoll', ...input, now });
+}
+
+export function chatPollTotals(poll: ChatPoll): number[] {
+  return interact<number[]>({ op: 'totals', poll });
 }
 
 export function assertInitialRoomMembers(count: number): void {
@@ -314,7 +317,9 @@ export function replyTargets(m: Pick<ChatMessage, 'replyTo' | 'alsoAnswers'>): s
 export type ChatMessageAction =
   | { kind: 'edit'; by: string; text: string; ownerVerified?: boolean }
   | { kind: 'delete'; by: string; rank?: number }
-  | { kind: 'restore'; by: string };
+  | { kind: 'restore'; by: string }
+  | { kind: 'pin'; by: string; byKind: 'user' | 'agent'; on: boolean; direct: boolean; count: number }
+  | { kind: 'closePoll'; by: string; coordinator: boolean; closesOthers: boolean };
 
 export class ChatroomStore {
   private readonly rooms = new (nativeOffice().OfficeChatRegistry)();
@@ -600,97 +605,34 @@ export class ChatroomStore {
     if (this.auditedMessages.has(message.id)) throw new ChatroomError('This message is already being changed', 'CONFLICT');
   }
 
-  /** The room's pinned messages, newest pin first (deleted messages are never pinned: a tombstone drops the pin). */
+  /** The room's pinned messages, newest pin first. */
   pinned(roomId: string): ChatMessage[] {
-    return this.require(roomId)
-      .messages.filter((m) => m.pinned && !m.deleted)
-      .sort((a, b) => (b.pinned?.at ?? 0) - (a.pinned?.at ?? 0));
+    const { messages } = this.require(roomId);
+    const times = messages.map(message => message.pinned && !message.deleted ? message.pinned.at ?? 0 : null);
+    return nativeOffice().officeChatPinnedIndices(times).map(index => messages[index]);
   }
 
-  /** Pin (with `by`) or unpin (`by` undefined) one message. Returns whether anything changed. */
-  setPinned(roomId: string, messageId: string, by: { name: string; kind: 'user' | 'agent' } | undefined, at: number): boolean {
+  react(roomId: string, messageId: string, emoji: string, who: string, on?: boolean): Record<string, string[]> {
     const message = this.findMessage(roomId, messageId);
     this.assertMessageAvailable(message);
-    if (message.deleted) throw new ChatroomError('That message was deleted', 'CONFLICT');
-    if (by === undefined) {
-      if (!message.pinned) return false;
-      delete message.pinned;
-      return true;
-    }
-    if (message.pinned) return false;
-    if (message.from.kind === 'system') throw new ChatroomError('A room notice cannot be pinned', 'INVALID_INPUT');
-    if (this.pinned(roomId).length >= MAX_PINS) {
-      throw new ChatroomError(`At most ${MAX_PINS} pinned messages in a room: unpin one first`, 'CONFLICT');
-    }
-    message.pinned = { at, by: by.name, kind: by.kind };
-    return true;
+    const { deleted, reactions } = message;
+    const result = interact<Record<string, string[]> | null>({ op: 'react', message: { deleted, reactions }, emoji, who, on });
+    if (result) message.reactions = result;
+    else delete message.reactions;
+    return result ?? {};
   }
 
-  /**
-   * Toggle (or set, with `on`) one person's reaction on a message. Returns the message's
-   * reactions afterwards; an emoji nobody uses any more is dropped.
-   */
-  react(roomId: string, messageId: string, emoji: string, who: string, on?: boolean): Record<string, string[]> {
+  vote(roomId: string, messageId: string, who: string, tokens: string[], now: number): { poll: ChatPoll; before: string[]; message: ChatMessage } {
     const room = this.require(roomId);
-    const message = room.messages.find((m) => m.id === messageId);
-    if (!message) throw new ChatroomError('No such message', 'NOT_FOUND');
+    const message = this.findMessage(roomId, messageId);
     this.assertMessageAvailable(message);
-    if (message.deleted) throw new ChatroomError('That message was deleted', 'CONFLICT');
-    const reactions = (message.reactions ??= {});
-    const list = reactions[emoji] ?? [];
-    const has = list.includes(who);
-    const want = on ?? !has;
-    if (want && !has) {
-      if (!reactions[emoji] && Object.keys(reactions).length >= MAX_REACTION_KINDS) {
-        throw new ChatroomError(`At most ${MAX_REACTION_KINDS} different reactions on a message`, 'CONFLICT');
-      }
-      reactions[emoji] = [...list, who];
-    } else if (!want && has) {
-      const rest = list.filter((w) => w !== who);
-      if (rest.length) reactions[emoji] = rest;
-      else delete reactions[emoji];
-    }
-    if (!Object.keys(reactions).length) delete message.reactions;
-    return message.reactions ?? {};
-  }
-
-  /**
-   * Set one voter's choice on a poll (an empty list withdraws the vote). Returns the poll afterwards.
-   * The voter must be the user or a member of the room; a closed or expired poll takes no more votes.
-   */
-  vote(roomId: string, messageId: string, who: string, optionIds: string[], now = Date.now()): ChatPoll {
-    const room = this.require(roomId);
-    if (who !== USER_RECIPIENT && !room.members.some((m) => m.sessionId === who)) {
-      throw new ChatroomError('Only members of the room vote', 'INVALID_INPUT');
-    }
-    const message = room.messages.find((m) => m.id === messageId);
-    if (!message) throw new ChatroomError('No such message', 'NOT_FOUND');
-    this.assertMessageAvailable(message);
-    if (message.deleted) throw new ChatroomError('That message was deleted', 'CONFLICT');
-    const poll = message.poll;
-    if (!poll) throw new ChatroomError('That message is not a poll', 'INVALID_INPUT');
-    if (!pollIsOpen(poll, now)) throw new ChatroomError('This poll is closed', 'CONFLICT');
-    const chosen = [...new Set(optionIds)];
-    if (chosen.some((id) => !poll.options.some((o) => o.id === id))) {
-      throw new ChatroomError('Not an option of this poll', 'INVALID_INPUT');
-    }
-    if (chosen.length > 1 && !poll.multi) throw new ChatroomError('This poll takes one choice', 'INVALID_INPUT');
-    if (chosen.length) poll.votes[who] = chosen;
-    else delete poll.votes[who];
-    return poll;
-  }
-
-  /** Close a poll early. Who may is the caller's decision (the service checks). */
-  closePoll(roomId: string, messageId: string, by: string, now = Date.now()): ChatPoll {
-    const room = this.require(roomId);
-    const message = room.messages.find((m) => m.id === messageId);
-    if (!message) throw new ChatroomError('No such message', 'NOT_FOUND');
-    this.assertMessageAvailable(message);
-    if (message.deleted) throw new ChatroomError('That message was deleted', 'CONFLICT');
-    if (!message.poll) throw new ChatroomError('That message is not a poll', 'INVALID_INPUT');
-    if (!pollIsOpen(message.poll, now)) throw new ChatroomError('This poll is already closed', 'CONFLICT');
-    message.poll.closed = { at: now, by };
-    return message.poll;
+    const { deleted, poll } = message;
+    const { before, votes } = interact<{ before: string[]; votes: ChatPoll['votes'] }>({
+      op: 'vote', message: { deleted, poll }, who, tokens, now, members: room.members.map(member => member.sessionId),
+    });
+    if (!poll) throw new Error('Rust accepted a vote on a message without a poll');
+    poll.votes = votes;
+    return { poll, before, message };
   }
 
   messages(roomId: string, options: { since?: number; limit?: number } = {}): ChatMessage[] {

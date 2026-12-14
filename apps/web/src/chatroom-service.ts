@@ -32,17 +32,15 @@ import {
   ChatroomError,
   ChatroomStore,
   replyTargets,
-  MAX_POLL_LABEL,
-  MAX_POLL_OPTIONS,
   MAX_MESSAGES_PER_ROOM,
-  MAX_POLL_QUESTION,
   accentHue,
   isDm,
   isPublicRoom,
   USER_RECIPIENT,
   loadChatrooms,
   messageRecipients,
-  pollIsOpen,
+  prepareChatPoll,
+  chatPollTotals,
   resolveRecipient,
   saveChatrooms,
   textMentions,
@@ -2502,7 +2500,6 @@ export class ChatroomService {
   }
 
   private mutateMessage(roomId: string, messageId: string, action: ChatMessageAction) {
-    if (this.closingPolls.has(messageId)) throw new ChatroomError('This message is already being changed', 'CONFLICT');
     return this.store.mutateMessage(roomId, messageId, action, this.auditFile, this.now());
   }
 
@@ -2550,24 +2547,29 @@ export class ChatroomService {
     return this.messageIdentity(room, edited);
   }
 
-  /**
-   * Pin or unpin a message (the route decides who may: the user, or the room's coordinator). A change is logged, and the members are
-   * sent a one-line notice, because the newest pins are part of their briefing (the room's rules) and the briefing itself is not re-sent.
-   */
+  /** Serialize pins within a room while the audit write is in flight. */
+  private readonly pinningRooms = new Set<string>();
+
   async pinMessage(roomId: string, messageId: string, by: { name: string; kind: 'user' | 'agent' }, on: boolean): Promise<ChatMessage> {
     const room = this.store.require(roomId);
-    if (isDm(room)) throw new ChatroomError('Pins are for channels', 'INVALID_INPUT');
-    const changed = this.store.setPinned(roomId, messageId, on ? by : undefined, this.now());
-    if (changed) {
-      await this.audit({ action: on ? 'pin' : 'unpin', roomId, by: by.name, byKind: by.kind, messageId });
-      this.changed(room, 'updated', messageId);
-      // A one-line notice, not a whole briefing (that is the expensive part); the next briefing carries the pin list anyway.
-      const pinned = this.store.findMessage(roomId, messageId);
-      const who = by.kind === 'user' ? 'the owner' : `the coordinator ${quoteForPane(by.name, 40)}`;
-      const line = `SYSTEM: ${on ? 'pinned' : 'unpinned'} by ${who}: ${quoteForPane(pinned.text, 120)} (reverie agent chat pins lists the room's pins)`;
-      for (const m of room.members) if (!m.postOnly) this.delivery.enqueue(m.sessionId, room, line, { notice: true });
+    if (this.pinningRooms.has(roomId)) throw new ChatroomError('This room already has a pin change in progress', 'CONFLICT');
+    this.pinningRooms.add(roomId);
+    try {
+      const { message, changed } = await this.mutateMessage(roomId, messageId, {
+        kind: 'pin', by: by.name, byKind: by.kind, on, direct: isDm(room), count: this.store.pinned(roomId).length,
+      });
+      if (changed) {
+        this.changed(room, 'updated', messageId);
+        const who = by.kind === 'user' ? 'the owner' : `the coordinator ${quoteForPane(by.name, 40)}`;
+        const line = `SYSTEM: ${on ? 'pinned' : 'unpinned'} by ${who}: ${quoteForPane(message.text, 120)} (reverie agent chat pins lists the room's pins)`;
+        for (const member of room.members) {
+          if (!member.postOnly) this.delivery.enqueue(member.sessionId, room, line, { notice: true });
+        }
+      }
+      return this.messageIdentity(room, message);
+    } finally {
+      this.pinningRooms.delete(roomId);
     }
-    return this.messageIdentity(room, this.store.findMessage(roomId, messageId));
   }
 
   pinned(roomId: string): ChatMessage[] {
@@ -2612,60 +2614,15 @@ export class ChatroomService {
     return { message: this.post(dm.id, sender, text, 'all'), dmId: dm.id };
   }
 
-  /**
-   * Post a poll. `options` are the labels in order; `recommended` names one of them (its label, or its 1-based number).
-   * The message text is the question, so a client that knows nothing about polls still shows it.
-   */
+  /** The poll is also a message whose displayed text is the question. */
   createPoll(
     roomId: string,
     from: ChatSender,
     input: { question: string; options: string[]; multi?: boolean; closesAt?: number; recommended?: string },
     to: 'all' | ChatRecipient[] = 'all'
   ): ChatMessage {
-    const question = input.question.trim().replace(/\s+/g, ' ');
-    if (!question) throw new ChatroomError('A poll needs a question', 'INVALID_INPUT');
-    if (question.length > MAX_POLL_QUESTION) throw new ChatroomError(`The question is at most ${MAX_POLL_QUESTION} characters`, 'INVALID_INPUT');
-    const labels = input.options.map((o) => o.trim().replace(/\s+/g, ' '));
-    if (labels.length < 2 || labels.length > MAX_POLL_OPTIONS) {
-      throw new ChatroomError(`A poll has 2 to ${MAX_POLL_OPTIONS} options`, 'INVALID_INPUT');
-    }
-    if (labels.some((l) => !l || l.length > MAX_POLL_LABEL)) {
-      throw new ChatroomError(`Each option is 1 to ${MAX_POLL_LABEL} characters`, 'INVALID_INPUT');
-    }
-    if (new Set(labels.map((l) => l.toLowerCase())).size !== labels.length) {
-      throw new ChatroomError('Two options are the same', 'INVALID_INPUT');
-    }
-    const now = this.now();
-    if (input.closesAt !== undefined && !(input.closesAt > now)) {
-      throw new ChatroomError('The closing time is already past', 'INVALID_INPUT');
-    }
-    const options = labels.map((label, i) => ({ id: `o${i + 1}`, label }));
-    let recommended: string | undefined;
-    if (input.recommended !== undefined && input.recommended.trim() !== '') {
-      recommended = this.pollOptionIds({ options } as unknown as ChatPoll, [input.recommended])[0];
-    }
-    const poll: ChatPoll = {
-      question,
-      options,
-      ...(input.multi ? { multi: true as const } : {}),
-      ...(input.closesAt !== undefined ? { closesAt: input.closesAt } : {}),
-      ...(recommended ? { recommended } : {}),
-      votes: {},
-    };
-    return this.post(roomId, from, question, to, { poll });
-  }
-
-  /** Option ids from what a caller typed: an id (`o2`), a 1-based number, or a label (any case). */
-  pollOptionIds(poll: ChatPoll, tokens: string[]): string[] {
-    return tokens.map((raw) => {
-      const t = raw.trim();
-      const hit =
-        poll.options.find((o) => o.id === t) ??
-        (/^\d{1,2}$/.test(t) ? poll.options[Number(t) - 1] : undefined) ??
-        poll.options.find((o) => o.label.toLowerCase() === t.toLowerCase());
-      if (!hit) throw new ChatroomError(`Not an option of this poll: ${t.slice(0, 40)}`, 'INVALID_INPUT');
-      return hit.id;
-    });
+    const poll = prepareChatPoll(input, this.now());
+    return this.post(roomId, from, poll.question, to, { poll });
   }
 
   /**
@@ -2674,11 +2631,7 @@ export class ChatroomService {
    */
   votePoll(roomId: string, messageId: string, who: string, tokens: string[]): ChatPoll {
     const room = this.store.require(roomId);
-    const message = room.messages.find((m) => m.id === messageId);
-    if (message?.deleted) throw new ChatroomError('That message was deleted', 'CONFLICT');
-    if (!message?.poll) throw new ChatroomError(message ? 'That message is not a poll' : 'No such message', message ? 'INVALID_INPUT' : 'NOT_FOUND');
-    const before = message.poll.votes[who] ? [...message.poll.votes[who]] : [];
-    const poll = this.store.vote(roomId, messageId, who, this.pollOptionIds(message.poll, tokens), this.now());
+    const { poll, before, message } = this.store.vote(roomId, messageId, who, tokens, this.now());
     this.changed(room, 'poll', messageId);
     if (who === USER_RECIPIENT) this.scheduleOwnerVoteNotice(roomId, message, before);
     return poll;
@@ -2720,51 +2673,21 @@ export class ChatroomService {
     );
   }
 
-  /**
-   * Close a poll early: the user, the agent that asked it, or the room's coordinator (an agent's poll only; the user's own
-   * polls are the user's to close). The closing is audited before it happens, so a refused audit closes nothing. When the
-   * coordinator closes someone else's poll, the author is told on one quoted line.
-   */
-  /** Polls whose close is between its audit line and the store write (see closePoll). */
-  private readonly closingPolls = new Set<string>();
-
   async closePoll(roomId: string, messageId: string, who: string, closesOthers = false): Promise<ChatPoll> {
     const room = this.store.require(roomId);
-    const message = room.messages.find((m) => m.id === messageId);
-    if (!message) throw new ChatroomError('No such message', 'NOT_FOUND');
-    const isAuthor = message.from.kind === 'agent' && message.from.sessionId === who;
-    // The route found that this member holds polls.close_others over the author (roles.ts); the coordinator seat is that for a Lead.
-    const isCoordinator =
-      who !== USER_RECIPIENT && message.from.kind === 'agent' && room.members.some((m) => m.sessionId === who && m.role === 'coordinator');
-    if (who !== USER_RECIPIENT && !isAuthor && !isCoordinator && !closesOthers) {
-      throw new ChatroomError("Only the user, the poll's author or the room's coordinator closes a poll", 'INVALID_INPUT');
-    }
-    this.store.assertMessageAvailable(message);
-    if (message.poll && !message.deleted && pollIsOpen(message.poll, this.now())) {
-      // Two closes at once would both see it open across the audit await: the second is refused before it writes a line.
-      if (this.closingPolls.has(messageId)) throw new ChatroomError('This poll is already being closed', 'CONFLICT');
-      this.closingPolls.add(messageId);
-      try {
-        await this.audit({
-          action: 'poll-close',
-          roomId,
-          messageId,
-          by: who,
-          as: who === USER_RECIPIENT ? 'user' : isAuthor ? 'author' : 'coordinator',
-          question: message.poll.question,
-        });
-      } finally {
-        this.closingPolls.delete(messageId);
-      }
-    }
-    // The owner's last vote reaches the author before the news that the poll closed.
+    const coordinator = who !== USER_RECIPIENT && room.members.some((m) => m.sessionId === who && m.role === 'coordinator');
+    const { message } = await this.mutateMessage(roomId, messageId, { kind: 'closePoll', by: who, coordinator, closesOthers });
+    const poll = message.poll;
+    if (!poll) throw new Error('Rust accepted a close on a message without a poll');
+
     this.flushOwnerVoteNotice(roomId, messageId);
-    const poll = this.store.closePoll(roomId, messageId, who, this.now());
     this.changed(room, 'poll', messageId);
-    const totals = poll.options.map((o) => `${quoteForPane(o.label, 100)}: ${Object.values(poll.votes).filter((v) => v.includes(o.id)).length}`).join(', ');
+    const counts = chatPollTotals(poll);
+    const totals = poll.options.map((option, index) => `${quoteForPane(option.label, 100)}: ${counts[index]}`).join(', ');
     const what = `closed poll ${quoteForPane(poll.question, 200)} (results: ${totals})`;
-    if (isCoordinator && !isAuthor && message.from.kind === 'agent') {
-      const author = room.members.find((m) => m.sessionId === (message.from as { sessionId: string }).sessionId);
+    if (coordinator && message.from.kind === 'agent' && message.from.sessionId !== who) {
+      const authorId = message.from.sessionId;
+      const author = room.members.find((m) => m.sessionId === authorId);
       if (author && !author.postOnly) this.delivery.enqueue(author.sessionId, room, `SYSTEM -> you: ${quoteForPane(this.nameOf(who), 80)} (the room's coordinator) ${what}`, { messageId: message.id, notice: true });
     } else {
       this.tellPollAuthor(room, message, who, what);

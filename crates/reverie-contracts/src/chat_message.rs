@@ -1,5 +1,8 @@
 //! The existing message and audit wire shapes for edit, soft delete and restore.
+mod interaction;
+
 use crate::js_json::{self, Object, Value};
+pub use interaction::execute as interaction_command;
 use reverie_core::chat_message::{self, Action, Change, Current, Refusal};
 use std::fmt;
 
@@ -122,7 +125,12 @@ impl<'a> Request<'a> {
 
 pub fn prepare(raw: &str) -> Result<Pending, InvalidMutation> {
     let input = decode(raw)?;
-    let request = Request::read(object(Some(&input))?)?;
+    let input = object(Some(&input))?;
+    let action = object(input.get("action"))?;
+    if let Some(pending) = interaction::audited_interaction(input, action)? {
+        return Ok(pending);
+    }
+    let request = Request::read(input)?;
     let message = request.message;
     let key = Identity::read(message)?;
     let from = object(message.get("from"))?;

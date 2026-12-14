@@ -16,7 +16,7 @@ import { ChatroomService } from '../../src/chatroom-service.js';
 import { ChatFileStore } from '../../src/chatroom-files.js';
 import { registerChatroomRoutes } from '../../src/web/routes/chatroom-routes.js';
 import { formatChatMessage } from '../../src/cli-agent.js';
-import { MAX_PINS } from '../../src/chatroom-store.js';
+const MAX_PINS = 10;
 
 const A = '0000002d-0035-4000-8000-000000000047';
 const B = '00000038-0043-4000-8000-000000000060';
@@ -338,6 +338,31 @@ describe('chatroom message editing and pins', () => {
       await pin(id, m, undefined, false);
       await pin(id, m, undefined, false);
       expect(audit().filter((a) => a.action === 'pin' || a.action === 'unpin')).toHaveLength(2);
+    });
+
+    it('keeps the message unpinned if the audit write fails and allows a retry', async () => {
+      const id = await room();
+      const m = await say(id, undefined, 'audited rule');
+      mkdirSync(`${file}.audit.jsonl`);
+      expect((await pin(id, m)).statusCode).toBeGreaterThanOrEqual(500);
+      expect(service.pinned(id)).toEqual([]);
+      rmdirSync(`${file}.audit.jsonl`);
+      expect((await pin(id, m)).statusCode).toBe(200);
+      expect(service.pinned(id).map(message => message.id)).toEqual([m]);
+      expect(audit()).toEqual([expect.objectContaining({ action: 'pin', messageId: m })]);
+    });
+
+    it('admits only one competing pin for the last place', async () => {
+      const id = await room();
+      for (let i = 0; i < MAX_PINS - 1; i++) {
+        await service.pinMessage(id, await say(id, undefined, `rule ${i}`), { name: 'Owner', kind: 'user' }, true);
+      }
+      const first = await say(id, undefined, 'first candidate');
+      const second = await say(id, undefined, 'second candidate');
+      const results = await Promise.all([pin(id, first), pin(id, second)]);
+      expect(results.map(result => result.statusCode).sort()).toEqual([200, 409]);
+      expect(service.pinned(id)).toHaveLength(MAX_PINS);
+      expect(audit().filter(entry => entry.action === 'pin')).toHaveLength(MAX_PINS);
     });
 
     it('direct messages have no pins', async () => {

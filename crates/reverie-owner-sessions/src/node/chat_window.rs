@@ -1,7 +1,8 @@
 //! Recent chat policies over a projection of the Office's live room window.
 use napi::bindgen_prelude::{Function, Utf16String};
 use napi_derive::napi;
-use reverie_contracts::{chat_post, chat_room, js_json};
+use reverie_contracts::{chat_message, chat_post, chat_room, js_json};
+use reverie_core::chat_interaction::{ordered_pins, poll_open};
 use reverie_core::chat_room::{avatar_url, normalize_icon};
 use reverie_core::chat_window::{
     Cursor, Message, OwnerHistory, ReadPlan, RoomAccess, Sender, crossing, read_plan,
@@ -18,6 +19,22 @@ pub struct OfficePreparedPost {
 #[napi]
 pub fn office_chat_room_command(request: String) -> napi::Result<String> {
     chat_room::execute(&request).map_err(|error| napi::Error::from_reason(error.to_string()))
+}
+
+#[napi]
+pub fn office_chat_interaction(request: String) -> napi::Result<String> {
+    chat_message::interaction_command(&request)
+        .map_err(|error| napi::Error::from_reason(error.to_string()))
+}
+
+#[napi]
+pub fn office_chat_poll_open(closed: bool, expires: Option<f64>, now: f64) -> bool {
+    poll_open(closed, expires, now)
+}
+
+#[napi]
+pub fn office_chat_pinned_indices(times: Vec<Option<f64>>) -> napi::Result<Vec<u32>> {
+    positions(ordered_pins(&times))
 }
 
 #[napi]

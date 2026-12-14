@@ -122,6 +122,9 @@ interface OfficeModule {
   officeStatusPage(): string;
   officeChatRoomAccess(canSeeCompany: boolean, agent: boolean, joined: boolean, publicRoom: boolean): unknown;
   officeChatRoomCommand(request: string): string;
+  officeChatInteraction(request: string): string;
+  officeChatPollOpen(closed: boolean, expires: number | undefined, now: number): boolean;
+  officeChatPinnedIndices(times: Array<number | null>): number[];
   officeChatNormalizeIcon(raw: string): string | null | undefined;
   officeAgentAvatarUrl(raw: string): boolean;
   officeChatPreparePost(request: string, text: string, observe: (encodedTarget: string) => string | undefined):
@@ -164,6 +167,7 @@ export function nativeOffice(): OfficeModule {
     'officeBoardCoordinator', 'officeBoardPermissions',
     'OfficeWorkerCredentials', 'officeWorkerBindingsMatch', 'officeWorkerDigestMatches',
     'officeChatRoomAccess', 'officeChatRoomCommand', 'officeChatPreparePost', 'officeChatAppendAudit', 'officeChatMutateMessage',
+    'officeChatInteraction', 'officeChatPollOpen', 'officeChatPinnedIndices',
     'officeChatNormalizeIcon', 'officeAgentAvatarUrl',
     'officeChatOwnerHistory', 'officeChatReadPlan',
     'officeChatRecent', 'officeChatUnread', 'officeChatCrossing',

@@ -40,9 +40,24 @@ impl Object {
 
     pub fn get(&self, key: &str) -> Option<&Value> {
         let key: Vec<u16> = key.encode_utf16().collect();
+        self.get_units(&key)
+    }
+
+    pub fn get_units(&self, key: &[u16]) -> Option<&Value> {
         self.index
-            .get(&key)
+            .get(key)
             .map(|&position| &self.entries[position].1)
+    }
+
+    pub fn remove(&mut self, key: &[u16]) -> Option<Value> {
+        let position = self.index.remove(key)?;
+        let (_, value) = self.entries.remove(position);
+        for (key, _) in &self.entries[position..] {
+            if let Some(index) = self.index.get_mut(key) {
+                *index -= 1;
+            }
+        }
+        Some(value)
     }
 
     /// Entries in creation order (not the order `JSON.stringify` writes them).
