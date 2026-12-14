@@ -3,13 +3,21 @@
  * supersedes every earlier review; each head's gate checklist starts open, never carried forward as covered.
  */
 import { describe, expect, it } from 'vitest';
-import { applyTrackOp, approvedBody, currentReviews, describeTrack, TrackError, type TrackOp, type TrackRecord } from '../src/board-track.js';
+import { approvedBody, currentReviews, describeTrack, type TrackRecord } from '../src/board-track.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
 const BODY = '1'.repeat(64);
 const OTHER = '2'.repeat(64);
-const run = (ops: TrackOp[], start?: TrackRecord) =>
+function applyTrackOp(track: TrackRecord | undefined, op: Record<string, unknown>, by: string, at: number): TrackRecord {
+  const command = nativeOffice().officeBoardTrack(JSON.stringify(op));
+  const result = command.apply(JSON.stringify(track ?? null), JSON.stringify({by, at}));
+  if (result.status !== 200) throw new Error(result.body);
+  return JSON.parse(result.body) as TrackRecord;
+}
+
+const run = (ops: Record<string, unknown>[], start?: TrackRecord) =>
   ops.reduce<TrackRecord | undefined>((t, op, i) => applyTrackOp(t, op, 'Reviewer', 1000 + i), start)!;
 
 describe('track record', () => {
@@ -30,10 +38,10 @@ describe('track record', () => {
 
   it('refuses a text review with no body digest and a source review with one', () => {
     const track = run([{ op: 'head', sha: A }]);
-    expect(() => applyTrackOp(track, { op: 'review', head: A, kind: 'text', verdict: 'GO' }, 'R', 1)).toThrow(TrackError);
+    expect(() => applyTrackOp(track, { op: 'review', head: A, kind: 'text', verdict: 'GO' }, 'R', 1)).toThrow(/names the body/);
     expect(() =>
       applyTrackOp(track, { op: 'review', head: A, kind: 'source', verdict: 'GO', bodySha256: BODY }, 'R', 1)
-    ).toThrow(TrackError);
+    ).toThrow(/carries no body digest/);
   });
 
   it('a later text HOLD withdraws the approval', () => {
@@ -138,7 +146,7 @@ describe('track record', () => {
     expect(track.pr).toEqual({ repository: 'acme/widgets', number: 7 });
     expect(applyTrackOp(track, { op: 'identify', repository: 'acme/widgets', number: 7 }, 'R', 2).pr).toEqual(track.pr);
     expect(() => applyTrackOp(track, { op: 'identify', repository: 'acme/widgets', number: 8 }, 'R', 2)).toThrow(/already tracks acme\/widgets#7/);
-    expect(() => applyTrackOp(track, { op: 'identify', repository: 'other/widgets', number: 7 }, 'R', 2)).toThrow(TrackError);
+    expect(() => applyTrackOp(track, { op: 'identify', repository: 'other/widgets', number: 7 }, 'R', 2)).toThrow(/already tracks/);
   });
 
   it('keeps each head\'s base and packet seal, and shows them with the pull request', () => {
@@ -181,7 +189,7 @@ describe('track record', () => {
       { op: 'review', head: A, kind: 'source', verdict: 'GO' },
       { op: 'applied', head: A, bodySha256: BODY },
       { op: 'gate', head: A, name: 'g', state: 'open' },
-    ] as TrackOp[])
+    ])
       expect(() => applyTrackOp(undefined, op, 'R', 1)).toThrow(/Record the head/);
   });
 });

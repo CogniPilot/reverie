@@ -3,6 +3,7 @@ mod input;
 
 use super::{
     Invalid,
+    access::IssueAccess,
     schema::ISSUE,
     validation::{Rule, TIME, fields, units},
 };
@@ -40,17 +41,8 @@ impl Command {
 
     /// Re-evaluate these same rules around the asynchronous audit.
     pub fn authorize(&self, observations: &str) -> Result<()> {
-        let caller = parse_object(observations)?;
-        if !observed(&caller, "bound") {
-            return Err(BoardError::new(403, "Current employee session required"));
-        }
-        if !observed(&caller, "edit") {
-            return Err(BoardError::new(
-                403,
-                "Board issue editing permission required",
-            ));
-        }
-        if observed(&caller, "manage") {
+        let caller = IssueAccess::parse(observations)?;
+        if caller.can_manage() {
             return Ok(());
         }
         match self.kind {
@@ -58,23 +50,16 @@ impl Command {
                 403,
                 "Board management permission required to plan an issue",
             )),
-            Kind::Edit if !self.is_assignee(&caller) => Err(BoardError::new(
-                403,
-                "A member edits only its own assigned issues",
-            )),
+            Kind::Edit
+                if !caller.is_assignee() || !caller.keeps_assignment(self.fields.get("owner")) =>
+            {
+                Err(BoardError::new(
+                    403,
+                    "A member edits only its own assigned issues",
+                ))
+            }
             _ => Ok(()),
         }
-    }
-
-    fn is_assignee(&self, caller: &Object) -> bool {
-        let member = caller.get("member").and_then(|value| units(value).ok());
-        let assigned = caller.get("assigned");
-        member.is_some_and(|member| !member.is_empty())
-            && caller.get("member") == assigned
-            && self
-                .fields
-                .get("owner")
-                .is_none_or(|owner| Some(owner) == assigned)
     }
 
     /// Produce a replacement card. Publication still requires the audited Board revision.
@@ -217,10 +202,6 @@ fn stamp_done(card: &mut Object, was_done: bool, at: &Value) {
     } else {
         card.remove_named("doneAt");
     }
-}
-
-fn observed(caller: &Object, field: &str) -> bool {
-    caller.get(field) == Some(&Value::Bool(true))
 }
 
 fn named(value: Option<&Value>, label: &str) -> bool {

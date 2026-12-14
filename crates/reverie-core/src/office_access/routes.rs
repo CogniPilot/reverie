@@ -10,6 +10,7 @@ pub(super) const BOARD_DECISION_ROUTES: &[&str] = &[
 pub(super) const BOARD_WRITE_ROUTES: &[&str] = &[
     "POST /api/board/issues",
     "PATCH /api/board/issues/:id",
+    "POST /api/board/issues/:id/track",
     "POST /api/board/wins",
     "POST /api/board/milestones",
     "PATCH /api/board/milestones/:id",

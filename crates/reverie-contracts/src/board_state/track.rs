@@ -1,4 +1,12 @@
 //! Stored pull request observations, including defaults for earlier Board files.
+mod command;
+mod record;
+#[cfg(test)]
+mod tests;
+
+pub use command::Command;
+use record::{Record, Stamp, encode, parse_object, text};
+
 use super::{
     Checked, Invalid,
     schema::http_url,
@@ -6,12 +14,18 @@ use super::{
 };
 use crate::js_json::Value;
 
+const MAX_HEADS: usize = 50;
+const MAX_REVIEWS: usize = 200;
+const MAX_APPLIED: usize = 50;
+const MAX_GATES: usize = 20;
+const MAX_CI: usize = 50;
+
 pub(super) const TRACK: &[Field] = &[
     optional("pr", Rule::Object(PR)),
     optional("branch", label(100)),
-    required("heads", Rule::List(&Rule::Object(HEAD), 50)),
-    required("reviews", Rule::List(&Rule::Object(REVIEW), 200)),
-    required("applied", Rule::List(&Rule::Object(APPLIED), 50)),
+    required("heads", Rule::List(&Rule::Object(HEAD), MAX_HEADS)),
+    required("reviews", Rule::List(&Rule::Object(REVIEW), MAX_REVIEWS)),
+    required("applied", Rule::List(&Rule::Object(APPLIED), MAX_APPLIED)),
 ];
 
 const SHA: Rule = Rule::Custom(sha);
@@ -26,22 +40,26 @@ const HEAD: &[Field] = &[
     optional("seal", DIGEST),
     required("at", TIME),
     required("by", label(100)),
-    required("gates", Rule::List(&Rule::Object(GATE), 20)),
-    defaulted("ci", Rule::List(&Rule::Object(CI), 50), empty_list),
+    required("gates", Rule::List(&Rule::Object(GATE), MAX_GATES)),
+    defaulted("ci", Rule::List(&Rule::Object(CI), MAX_CI), empty_list),
 ];
+const GATE_NAME: Field = required("name", label(80));
+const GATE_STATE: Field = required("state", Rule::Choice(&["open", "covered", "n/a"]));
+const GATE_NOTE: Field = optional("note", label(300));
 const GATE: &[Field] = &[
-    required("name", label(80)),
-    required("state", Rule::Choice(&["open", "covered", "n/a"])),
-    optional("note", label(300)),
+    GATE_NAME,
+    GATE_STATE,
+    GATE_NOTE,
     required("at", TIME),
     required("by", label(100)),
 ];
+const CI_CONCLUSION: Field = required(
+    "conclusion",
+    Rule::Choice(&["success", "failure", "cancelled", "pending", "skipped"]),
+);
 const CI: &[Field] = &[
-    required("name", label(80)),
-    required(
-        "conclusion",
-        Rule::Choice(&["success", "failure", "cancelled", "pending", "skipped"]),
-    ),
+    GATE_NAME,
+    CI_CONCLUSION,
     optional("url", Rule::Custom(http_url)),
     required("at", TIME),
     required("by", label(100)),
@@ -50,18 +68,22 @@ const REFERENCE: &[Field] = &[
     required("roomId", label(100)),
     required("messageId", label(100)),
 ];
+const HEAD_REF: Field = required("head", SHA);
+const REVIEW_KIND: Field = required("kind", Rule::Choice(&["source", "text"]));
+const VERDICT: Field = required("verdict", Rule::Choice(&["GO", "HOLD"]));
+const SOURCE: Field = optional("source", Rule::Object(REFERENCE));
 const REVIEW: &[Field] = &[
-    required("head", SHA),
-    required("kind", Rule::Choice(&["source", "text"])),
-    required("verdict", Rule::Choice(&["GO", "HOLD"])),
+    HEAD_REF,
+    REVIEW_KIND,
+    VERDICT,
     optional("bodySha256", DIGEST),
-    optional("source", Rule::Object(REFERENCE)),
+    SOURCE,
     required("at", TIME),
     required("by", label(100)),
     optional("supersededAt", TIME),
 ];
 const APPLIED: &[Field] = &[
-    required("head", SHA),
+    HEAD_REF,
     required("bodySha256", DIGEST),
     required("approved", Rule::Boolean),
     required("at", TIME),

@@ -2,7 +2,7 @@
 use napi_derive::napi;
 use reverie_contracts::{
     board_issues::{BoardError, Snapshot},
-    board_state::issue::{Command, Kind},
+    board_state::{issue, track},
 };
 
 fn unavailable(error: BoardError) -> napi::Error {
@@ -64,25 +64,66 @@ impl OfficeBoardIssues {
 }
 
 #[napi]
-pub fn office_board_issue(operation: String, body: String, may_plan: bool) -> OfficeBoardIssue {
+pub fn office_board_issue(
+    operation: String,
+    body: String,
+    may_plan: bool,
+) -> OfficeBoardCardCommand {
     let command = match operation.as_str() {
-        "create" => Command::parse(Kind::Create, &body, may_plan),
-        "edit" => Command::parse(Kind::Edit, &body, may_plan),
+        "create" => issue::Command::parse(issue::Kind::Create, &body, may_plan),
+        "edit" => issue::Command::parse(issue::Kind::Edit, &body, may_plan),
         _ => Err(BoardError {
             status: 400,
             message: "Unknown Board issue operation".into(),
         }),
     };
-    OfficeBoardIssue { command }
+    OfficeBoardCardCommand {
+        command: command.map(Command::Issue),
+    }
 }
 
 #[napi]
-pub struct OfficeBoardIssue {
+pub fn office_board_track(body: String) -> OfficeBoardCardCommand {
+    OfficeBoardCardCommand {
+        command: track::Command::parse(&body).map(Command::Track),
+    }
+}
+
+enum Command {
+    Issue(issue::Command),
+    Track(track::Command),
+}
+
+impl Command {
+    fn fields(&self) -> String {
+        match self {
+            Self::Issue(command) => command.fields(),
+            Self::Track(command) => command.fields(),
+        }
+    }
+
+    fn authorize(&self, observations: &str) -> Result<(), BoardError> {
+        match self {
+            Self::Issue(command) => command.authorize(observations),
+            Self::Track(command) => command.authorize(observations),
+        }
+    }
+
+    fn apply(&self, current: &str, observations: &str) -> Result<String, BoardError> {
+        match self {
+            Self::Issue(command) => command.apply(current, observations),
+            Self::Track(command) => command.apply(current, observations),
+        }
+    }
+}
+
+#[napi]
+pub struct OfficeBoardCardCommand {
     command: Result<Command, BoardError>,
 }
 
 #[napi]
-impl OfficeBoardIssue {
+impl OfficeBoardCardCommand {
     #[napi]
     pub fn fields(&self) -> OfficeBoardRead {
         self.result(|command| Ok(command.fields()))
@@ -99,7 +140,7 @@ impl OfficeBoardIssue {
     }
 }
 
-impl OfficeBoardIssue {
+impl OfficeBoardCardCommand {
     fn result(
         &self,
         action: impl FnOnce(&Command) -> Result<String, BoardError>,

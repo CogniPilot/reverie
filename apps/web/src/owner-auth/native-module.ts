@@ -201,7 +201,7 @@ export interface NativeBoardDecision {
   apply(decisions: string, actor: string): NativeBoardRead;
 }
 
-export interface NativeBoardIssue {
+export interface NativeBoardCardCommand {
   fields(): NativeBoardRead;
   authorize(observations: string): NativeBoardRead;
   apply(current: string, observations: string): NativeBoardRead;
@@ -294,7 +294,8 @@ interface OfficeModule {
   officeNativeRebootSelection(state: string, protocol: string): string | null | undefined;
   OfficeBoardIssues: { open(wire: string): NativeBoardIssues };
   officeLoadBoard(path: string): Promise<NativeBoardRevision>;
-  officeBoardIssue(operation: 'create' | 'edit', body: string, mayPlan: boolean): NativeBoardIssue;
+  officeBoardIssue(operation: 'create' | 'edit', body: string, mayPlan: boolean): NativeBoardCardCommand;
+  officeBoardTrack(body: string): NativeBoardCardCommand;
   officeBoardDecision(operation: string, body: string): NativeBoardDecision;
   officeBoardDecisionKeys(decisions: string): NativeBoardRead;
   officeBoardCardNote(current: string, note: string, actor: string): NativeBoardRead;
@@ -355,7 +356,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeWorkerCredentials', 'OfficeWorkerRequest', 'OfficeWorkerKey', 'officeDockerDigest', 'officeBoxedPublication',
     'officeDockerRecipeFields', 'officeDockerSource', 'officeDockerRecipeDigest', 'officeNativeThreadRead',
     'officeNativeThreadLaunch', 'officeNativeRebootSelection',
-    'OfficeBoardIssues', 'officeLoadBoard', 'officeBoardIssue', 'officeBoardDecision', 'officeBoardDecisionKeys', 'officeBoardCardNote',
+    'OfficeBoardIssues', 'officeLoadBoard', 'officeBoardIssue', 'officeBoardTrack', 'officeBoardDecision', 'officeBoardDecisionKeys', 'officeBoardCardNote',
     'officeChatRoomAccess', 'officeChatRoomCommand', 'officeChatPreparePost', 'officeChatAppendAudit', 'officeChatMutateMessage',
     'officeOwnerAppendAudit',
     'officeChatInteraction', 'officeChatPollOpen', 'officeChatPinnedIndices',

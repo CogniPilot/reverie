@@ -51,6 +51,41 @@ async function exerciseSignedBoardWrites(app: FastifyInstance, headers: Record<s
   assert.equal(rev, ifRev + 2);
   assert.equal(item.requester, eid);
   assert.equal(item.status, 'triage');
+  return { item, rev };
+}
+
+async function exerciseSignedBoardTrack(app: FastifyInstance, headers: Record<string, string>, ifRev: number) {
+  const head = 'a'.repeat(40);
+  const digest = 'b'.repeat(64);
+  const url = '/api/board/issues/i-selected/track';
+  const payload = { op: 'head', sha: head, ifRev };
+  assert.equal((await app.inject({ method: 'POST', url, payload })).statusCode, 401);
+  const posted = await app.inject({ method: 'POST', url, headers, payload });
+  assert.equal(posted.statusCode, 200, posted.body);
+  assert.equal(posted.json().data.rev, ifRev + 1);
+  const foreign = await app.inject({
+    method: 'POST', url: '/api/board/issues/i-other/track', headers, payload: { ...payload, ifRev: ifRev + 1 },
+  });
+  assert.equal(foreign.statusCode, 403);
+  const review = { op: 'review', head, kind: 'text', verdict: 'GO', bodySha256: digest, ifRev: ifRev + 1 };
+  const forged = await app.inject({ method: 'POST', url, headers, payload: { ...review, by: 'Foreign reviewer' } });
+  assert.equal(forged.statusCode, 400);
+  const approved = await app.inject({ method: 'POST', url, headers, payload: review });
+  assert.equal(approved.statusCode, 200, approved.body);
+  assert.equal(approved.json().data.item.track.reviews[0].by, 'Synthetic');
+  const applied = await app.inject({
+    method: 'POST', url, headers, payload: { op: 'applied', head, bodySha256: digest, ifRev: ifRev + 2 },
+  });
+  assert.equal(applied.statusCode, 200, applied.body);
+  const { item, rev } = applied.json().data;
+  assert.equal(rev, ifRev + 3);
+  assert.equal(item.track.applied[0].approved, true);
+  return { track: item.track, rev };
+}
+
+async function exerciseInstalledBoard(app: FastifyInstance, headers: Record<string, string>, ifRev: number) {
+  const { item, rev: issueRev } = await exerciseSignedBoardWrites(app, headers, ifRev);
+  const { track, rev } = await exerciseSignedBoardTrack(app, headers, issueRev);
   const { BoardStore } = await import('../src/board-store.js');
   const reopened = new BoardStore('/fixture/data/board.json');
   await reopened.init();
@@ -58,6 +93,8 @@ async function exerciseSignedBoardWrites(app: FastifyInstance, headers: Record<s
   assert.equal(reopened.issue('i-selected')?.status, 'done');
   assert.equal(reopened.issue('i-other')?.title, 'i-other');
   assert.deepEqual(reopened.issue(item.id), item);
+  assert.deepEqual(reopened.issue('i-selected')?.track, track);
+  assert.equal(reopened.issue('i-other')?.track, undefined);
 }
 const target = 'sha256:' + 'a'.repeat(64),
   sourceImage = 'sha256:' + 'c'.repeat(64);
@@ -1330,7 +1367,7 @@ async function startup(scenario: string) {
         await reopened.init();
         assert.equal(reopened.rev, boardRev + 1);
         assert.equal(reopened.issue('i-selected')?.title, 'Updated on the installed Board');
-        await exerciseSignedBoardWrites(app, headers, boardRev + 1);
+        await exerciseInstalledBoard(app, headers, boardRev + 1);
         const stale = await app.inject({ method: 'GET', url: '/api/agent/journal/map', headers: {
           ...headers, 'x-reverie-parent-session': staleSid,
         } });

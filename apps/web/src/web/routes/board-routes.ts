@@ -15,7 +15,6 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { BoardError, type BoardStore } from '../../board-store.js';
-import { applyTrackOp, TrackError, TrackOpSchema } from '../../board-track.js';
 import { boardPace, importContent, importSchedule, upsertById, type ContentFile, type ScheduleFile } from '../../board-logic.js';
 import { assignmentQueue } from '../../board-assignments.js';
 import {
@@ -40,7 +39,7 @@ import type { PlanRow } from '../../plan-accounts.js';
 import type { SessionPort } from '../ports/session-port.js';
 import type { EventPort } from '../ports/event-port.js';
 import { isAdmin, ownerFor, resolveParentSessionId } from '../route-helpers.js';
-import { nativeOffice, type NativeBoardDecision, type NativeBoardIssue, type NativeBoardRead } from '../../owner-auth/native-module.js';
+import { nativeOffice, type NativeBoardCardCommand, type NativeBoardDecision, type NativeBoardRead } from '../../owner-auth/native-module.js';
 
 interface Employee {
   onVacation?: boolean;
@@ -175,7 +174,7 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
   const requireLead = (c: Caller, what: string, access = permissions(c, currentEmployee(c))) => {
     if (!access.manageBoard) throw new BoardError(`Board management permission required to ${what}`, 403);
   };
-  const authorizeIssue = (command: NativeBoardIssue, c: Caller, id: string, state: Readonly<BoardState>) => {
+  const authorizeIssue = (command: NativeBoardCardCommand, c: Caller, id: string, state: Readonly<BoardState>) => {
     const employee = currentEmployee(c);
     const access = permissions(c, employee);
     boardCommandData(command.authorize(JSON.stringify({
@@ -186,7 +185,7 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       assigned: state.issues.find(issue => issue.id === id)?.owner,
     })));
   };
-  const applyIssue = (command: NativeBoardIssue, c: Caller, id: string, at: number, state: BoardState) => {
+  const applyIssue = (command: NativeBoardCardCommand, c: Caller, id: string, at: number, state: BoardState) => {
     const index = state.issues.findIndex(issue => issue.id === id);
     const item = boardCommandData<Issue>(command.apply(JSON.stringify(state.issues[index] ?? null), JSON.stringify({
       id, at, by: c.by, milestones: state.milestones.map(milestone => milestone.id),
@@ -197,7 +196,7 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
   };
   // Called inside the serialized mutation and around its asynchronous audit. An
   // admission made before queuing must not outlive a changed employee binding/grant.
-  const authorizeWrite = (c: Caller, op: string, detail: Record<string, unknown>, state: Readonly<BoardState>) => {
+  const authorizeWrite = (c: Caller, op: string, detail: Record<string, unknown>) => {
     const employee = currentEmployee(c);
     const access = permissions(c, employee);
     if (c.kind === 'agent' && !employee) throw new BoardError('Current employee session required', 403);
@@ -211,15 +210,6 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
         throw new BoardError('A member sets only its own focus', 403);
       if (op === 'win-add' && !access.manageBoard && detail.who !== nameOf(c))
         throw new BoardError('A member records only its own wins', 403);
-    } else if (op === 'issue-track') {
-      // Anyone who may edit issues records a review in its own name; the head, the applied body and the gates belong
-      // to the card's owner (the author) and to the board's leads (who publish).
-      if (!access.editBoardIssues) throw new BoardError('Board issue editing permission required', 403);
-      if (detail.op !== 'review' && !access.manageBoard) {
-        const issue = state.issues.find(i => i.id === detail.id);
-        if (!issue || c.kind !== 'agent' || issue.owner !== c.memberId)
-          throw new BoardError("Only the card's owner or a board lead records heads, bodies and gates", 403);
-      }
     } else {
       requireLead(c, 'manage the board', access);
       if (op === 'import' && Number(detail.decisions) > 0) requireDecisionManager(c, 'import decision cards', access);
@@ -261,7 +251,7 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
   /** One audited write: the audit line goes first; if it fails, nothing is saved. */
   const write = async <T>(
     c: Caller, op: string, ifRev: number | undefined, detail: Record<string, unknown>, mutate: (s: BoardState) => T,
-    authorize = (state: Readonly<BoardState>) => authorizeWrite(c, op, detail, state)
+    authorize: (state: Readonly<BoardState>) => void = () => authorizeWrite(c, op, detail)
   ) => {
     let permissionState: Readonly<BoardState>;
     const { rev, result } = await deps.store.update(
@@ -520,25 +510,22 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
     })
   );
 
-  // One change to a PR card's track record. The rules (a text GO binds its body, a new head supersedes earlier reviews,
-  // each head's gates start open) live in board-track.ts; who and when come from the caller, never the body.
+  // Stamp one native track command with the authenticated display name and time.
   app.post<{ Params: { id: string } }>('/api/board/issues/:id/track', async (req, reply) =>
     run(reply, async () => {
       const c = caller(req);
-      const { ifRev, ...body } = parse(z.object({ ifRev: IfRev.shape.ifRev }).passthrough(), req.body);
-      const op = parse(TrackOpSchema, body);
+      const command = nativeOffice().officeBoardTrack(JSON.stringify(req.body ?? null));
+      const { ifRev, ...op } = boardCommandData<Record<string, unknown> & { ifRev?: number }>(command.fields());
       const at = now();
-      return write(c, 'issue-track', ifRev, { id: req.params.id, ...op }, (s) => {
-        const issue = findIssue(s, req.params.id);
-        try {
-          issue.track = applyTrackOp(issue.track, op, nameOf(c), at);
-        } catch (error) {
-          if (error instanceof TrackError) throw new BoardError(error.message, error.status);
-          throw error;
-        }
+      const { id } = req.params;
+      return write(c, 'issue-track', ifRev, { id, ...op }, (s) => {
+        const issue = findIssue(s, id);
+        issue.track = boardCommandData<NonNullable<Issue['track']>>(
+          command.apply(JSON.stringify(issue.track ?? null), JSON.stringify({ by: nameOf(c), at }))
+        );
         issue.updatedAt = at;
         return issue;
-      });
+      }, (state) => authorizeIssue(command, c, id, state));
     })
   );
 

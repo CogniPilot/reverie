@@ -47,6 +47,12 @@ impl Object {
         self.get_units(&key)
     }
 
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        let key: Vec<u16> = key.encode_utf16().collect();
+        let position = *self.index.get(&key)?;
+        Some(&mut self.entries[position].1)
+    }
+
     pub fn get_units(&self, key: &[u16]) -> Option<&Value> {
         self.index
             .get(key)
