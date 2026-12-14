@@ -150,7 +150,7 @@ function requireCurrentAuthenticator(expected: OwnerAccount, current: OwnerAccou
 }
 
 export class OwnerAuthService {
-  private readonly sessions = new NativeOwnerSessions();
+  private readonly sessions: NativeOwnerSessions;
   private nativeChallenges: RouteChannel | undefined;
   private readonly busy = new Set<string>();
   private verifying = 0;
@@ -163,7 +163,9 @@ export class OwnerAuthService {
   private warned = { missing: false, corrupt: false };
   private markerSynced: OwnerPolicy | undefined;
 
-  constructor(private readonly deps: OwnerAuthDeps) {}
+  constructor(private readonly deps: OwnerAuthDeps) {
+    this.sessions = new NativeOwnerSessions(deps.challengeSubject);
+  }
 
   /** Account-local authentication operations; shared-office accounts override this resolver. */
   forSession(_token: string | undefined): OwnerAuthService { return this; }

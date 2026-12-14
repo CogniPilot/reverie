@@ -2,6 +2,7 @@
 //! service supervisor owns restarting a failed generation.
 use crate::{
     channel::Channel,
+    owner_sessions::SessionLane,
     process::{FrontChild, InstalledChild},
     session::{self, SessionEnd, ShutdownRequest},
 };
@@ -72,6 +73,13 @@ async fn run_configured(
     tls: Option<crate::tls::TlsFiles>,
 ) -> io::Result<i32> {
     let mut child = FrontChild::spawn(spec)?;
+    let _owner_sessions = match child.take_owner_sessions() {
+        Ok(socket) => SessionLane::start(socket),
+        Err(error) => {
+            let _ = child.reap_by(Instant::now()).await;
+            return Err(error);
+        }
+    };
     let channel = match child.channel().and_then(Channel::start) {
         Ok(channel) => channel,
         Err(error) => {

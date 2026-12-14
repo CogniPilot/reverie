@@ -3,7 +3,10 @@
 let
   workspace = import ./rust-workspace-source.nix {
     inherit pkgs src;
-    members = [ "reverie-core" "reverie-contracts" "reverie-diagnostics" "reverie-front" ];
+    members = [
+      "reverie-core" "reverie-contracts" "reverie-diagnostics" "reverie-front"
+      "reverie-owner-sessions" "reverie-store"
+    ];
   };
 in
 pkgs.rustPlatform.buildRustPackage {

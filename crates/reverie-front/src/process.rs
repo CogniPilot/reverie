@@ -8,6 +8,7 @@ use std::{
     os::unix::net::UnixStream,
     path::PathBuf,
     process::{ExitStatus, Stdio},
+    time::Duration,
 };
 use tokio::{process::Child, time::Instant};
 
@@ -19,12 +20,19 @@ pub struct InstalledChild {
 pub struct FrontChild {
     child: Child,
     channel: UnixStream,
+    owner_sessions: Option<UnixStream>,
 }
 impl FrontChild {
     pub fn spawn(spec: InstalledChild) -> io::Result<Self> {
         let (channel, inherited) = UnixStream::pair()?;
+        let (owner_sessions, session_peer) = UnixStream::pair()?;
+        session_peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+        session_peer.set_write_timeout(Some(Duration::from_secs(2)))?;
         let mut command = tokio::process::Command::new(spec.node);
         command.arg(spec.entrypoint).args(spec.arguments);
+        command
+            .env("REVERIE_FRONT_CHILD", "1")
+            .env("REVERIE_FRONT_OWNER_SESSIONS", "1");
         command
             .stdin(Stdio::null())
             .stdout(Stdio::inherit())
@@ -32,22 +40,40 @@ impl FrontChild {
         command.kill_on_drop(true);
         command
             .as_std_mut()
-            .fd_mappings(vec![FdMapping {
-                parent_fd: inherited.into(),
-                child_fd: 3,
-            }])
+            .fd_mappings(vec![
+                FdMapping {
+                    parent_fd: inherited.into(),
+                    child_fd: 3,
+                },
+                FdMapping {
+                    parent_fd: session_peer.into(),
+                    child_fd: 4,
+                },
+            ])
             .map_err(io::Error::other)?;
         let child = command.spawn()?;
         // command-fds owns the child endpoint until Command is dropped. Keeping
         // it alive here would hide channel EOF after the actual child exits.
         drop(command);
-        Ok(Self { child, channel })
+        Ok(Self {
+            child,
+            channel,
+            owner_sessions: Some(owner_sessions),
+        })
     }
     pub fn id(&self) -> Option<u32> {
         self.child.id()
     }
     pub fn channel(&self) -> io::Result<UnixStream> {
         self.channel.try_clone()
+    }
+    pub(crate) fn take_owner_sessions(&mut self) -> io::Result<tokio::net::UnixStream> {
+        let socket = self
+            .owner_sessions
+            .take()
+            .ok_or_else(|| io::Error::other("Owner session channel is already owned"))?;
+        socket.set_nonblocking(true)?;
+        tokio::net::UnixStream::from_std(socket)
     }
     pub fn close_channel(&self) -> io::Result<()> {
         self.channel.shutdown(Shutdown::Both)

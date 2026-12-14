@@ -6,6 +6,9 @@ use std::collections::{HashMap, hash_map::Entry};
 use std::fmt;
 use uuid::Uuid;
 
+mod office;
+pub use office::{MAX_OFFICE_FRAME, OfficeSessions};
+
 #[cfg(feature = "node-addon")]
 pub mod node;
 
@@ -71,10 +74,13 @@ struct Session {
 }
 
 impl Session {
-    fn current(&self, epoch: u64, now: u64) -> bool {
-        self.epoch == epoch
-            && now.saturating_sub(self.last_seen_at) <= IDLE_MS
+    fn live_at(&self, now: u64) -> bool {
+        now.saturating_sub(self.last_seen_at) <= IDLE_MS
             && now.saturating_sub(self.created_at) <= MAX_AGE_MS
+    }
+
+    fn current(&self, epoch: u64, now: u64) -> bool {
+        self.epoch == epoch && self.live_at(now)
     }
 
     fn registration_matches(

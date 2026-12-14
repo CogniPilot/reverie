@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { nativeOffice } from './native-module.js';
+import { dispatchOwnerSession, ownerSessionsInFront } from '../rust-front/owner-sessions.js';
 import type { OwnerAccount } from './store.js';
 
 type Account = Pick<OwnerAccount, 'version' | 'username' | 'epoch' | 'mustChange' | 'passwordChangedAt' | 'accountId' | 'password'>;
@@ -22,16 +23,20 @@ function credentials(account: Account) {
   };
 }
 
-/** Calls transition and admission logic synchronously without spawning a process or retaining a second registry. */
+/** Call the native session registry, including synchronous resource-registration checks. */
 export class NativeOwnerSessions {
+  private readonly inFront = ownerSessionsInFront();
   private engine?: InstanceType<ReturnType<typeof nativeOffice>['OwnerSessions']>;
 
+  constructor(private readonly scope = 'owner') {}
+
   private call(request: object) {
+    if (this.inFront) return receipt.parse(dispatchOwnerSession(this.scope, request));
     return this.engine && receipt.parse(JSON.parse(this.engine.dispatch(JSON.stringify(request))));
   }
 
   issue(account: OwnerAccount, nowMs: number, observedEpoch: number | undefined) {
-    this.engine ??= new (nativeOffice().OwnerSessions)();
+    if (!this.inFront) this.engine ??= new (nativeOffice().OwnerSessions)();
     return this.call({ op: 'issue', account: credentials(account), nowMs, observedEpoch });
   }
 

@@ -7,7 +7,7 @@ use std::{ffi::OsString, path::PathBuf};
 #[command(
     version,
     about = "Own Reverie's network listeners and supervise its TypeScript service",
-    long_about = "Own Reverie's network listeners and supervise one installed TypeScript service.\n\nThe child receives the private framing channel on fd 3. Its original arguments pass unchanged after --. The front does not authenticate HTTP, replay requests or restart the child. The outer service manager owns restart and deployment.\n\nTLS binds require paired service-selected --tls-cert/--tls-key paths, read after the child requests TLS. Missing or invalid material fails the bind. This binary currently requires Unix; packaged service selection is a separate migration gate.",
+    long_about = "Own Reverie's network listeners and browser sessions and supervise one installed TypeScript service.\n\nThe child receives the private stream channel on fd 3 and the browser-session channel on fd 4. Its original arguments pass unchanged after --. The child serves HTTP routes. The outer service manager owns restart and deployment.\n\nSupply paired --tls-cert and --tls-key paths to bind HTTPS. The front reads them when the child requests TLS and refuses the bind if either file is missing or invalid. The front requires Unix.",
     after_help = "Service invocation:\n  reverie-front --node /installed/bin/node --entrypoint /installed/reverie/cli.js -- web --port 3000\n\nExit status follows the child (128 + signal when signalled); 70 reports a front failure. Diagnostics go to stderr. This is an installed service entrypoint, not an owner configuration or deployment command."
 )]
 struct Arguments {

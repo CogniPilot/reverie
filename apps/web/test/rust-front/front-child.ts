@@ -26,10 +26,17 @@
  */
 import { createServer } from 'node:http';
 import { FrontChannel, closeThroughFront } from '../../src/rust-front/front.js';
+import { dispatchOwnerSession, ownerSessionsInFront } from '../../src/rust-front/owner-sessions.js';
 import { bounded, finishMs, fixtureApp, log, shutdownOnce } from './fixture-app.js';
 
 const front = FrontChannel.fromInheritedFd();
 const app = fixtureApp();
+if (ownerSessionsInFront()) {
+  app.post('/fixture/owner-sessions', req => {
+    const body = JSON.parse((req.body as Buffer).toString('utf8')) as { scope: string; request: object };
+    return dispatchOwnerSession(body.scope, body.request);
+  });
+}
 closeThroughFront(app, front);
 
 const shutdown = shutdownOnce(async () => {

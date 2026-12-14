@@ -1,11 +1,12 @@
-//! Rust-owned listener/process transport. No HTTP parsing or authentication is
-//! moved here in phase 2a. Selection awaits the complete adapter qualification.
+//! Rust-owned listeners, browser-session state and child-process supervision.
 pub mod budget;
 #[cfg(unix)]
 pub mod channel;
 #[cfg(unix)]
 mod network;
 pub mod outbox;
+#[cfg(unix)]
+mod owner_sessions;
 #[cfg(unix)]
 pub mod process;
 #[cfg(unix)]

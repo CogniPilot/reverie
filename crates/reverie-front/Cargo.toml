@@ -17,6 +17,7 @@ libc.workspace = true
 [target.'cfg(unix)'.dependencies]
 command-fds.workspace = true
 nix.workspace = true
+reverie-owner-sessions.workspace = true
 
 [dev-dependencies]
 hyper.workspace = true
@@ -24,6 +25,7 @@ hyper-util.workspace = true
 http-body-util.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 serde_json.workspace = true
+sha2.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 nix = { workspace = true, features = ["signal", "process"] }
