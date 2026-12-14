@@ -20,7 +20,7 @@
  *   the user is implicit in every room, so the user reads every DM. A DM has no
  *   coordinator. A two-person DM is unique per pair, has no name of its own (the label
  *   comes from the participants) and stays between those two: once one has left,
- *   nobody posts. A group DM (three to MAX_DM_PARTICIPANTS) may be named, takes new
+ *   nobody posts. A group DM may be named, takes new
  *   participants and lets one leave, and any number of them may share people.
  * - An ordinary room sits in a `workspace` (a Reverie case or project; the rail icon)
  *   under an optional `category`, and can be archived: read-only, kept for history.
@@ -31,7 +31,6 @@ import { recentMessages } from './chat-window.js';
 import { nativeOffice } from './owner-auth/native-module.js';
 import { AVATAR_URL } from './agent-avatars.js';
 import type { RoomOverride } from './roles.js';
-import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { dirname } from 'node:path';
 
@@ -193,7 +192,7 @@ export interface ChatRoom {
   name: string;
   /** Absent for an ordinary room. */
   kind?: 'dm';
-  /** A DM's participants, sorted: `user` and/or session ids (two, or a group of up to MAX_DM_PARTICIPANTS). */
+  /** A DM's participants: `user` and/or session ids (two, or a group of up to ten people). */
   dm?: string[];
   /** An ordinary room's workspace (a Reverie case or project); absent = the default one. */
   workspace?: string;
@@ -225,12 +224,6 @@ export interface ChatRoom {
   messages: ChatMessage[];
 }
 
-/** Ordinary rooms; DMs count against MAX_DMS instead. */
-export const MAX_ROOMS = 50;
-export const MAX_DMS = 200;
-export const MAX_DM_PARTICIPANTS = 10;
-export const MAX_PLACEMENT_CHARS = 40;
-export const MAX_MEMBERS = 50;
 export const MAX_MESSAGES_PER_ROOM = 1000;
 
 /** A message as the chat shows it: a tombstone keeps its file references in the store (so the upload sweep leaves the files for a restore) but never shows them. */
@@ -241,8 +234,6 @@ export const MAX_MESSAGE_CHARS = 8000;
 /** Pinned messages in one room. */
 export const MAX_PINS = 10;
 export const MAX_SYNOPSIS_CHARS = 500;
-export const MAX_ROOM_NAME_CHARS = 80;
-export const MAX_ROOM_TOPIC_CHARS = 500;
 
 export const MAX_ICON_GRAPHEMES = 2;
 export const MAX_ICON_CHARS = 16;
@@ -320,6 +311,17 @@ export class ChatroomError extends Error {
   }
 }
 
+function roomCommand<T>(command: object): T {
+  const response = JSON.parse(nativeOffice().officeChatRoomCommand(JSON.stringify(command))) as
+    { value: T } | { error: string; code: ChatroomError['code'] };
+  if ('error' in response) throw new ChatroomError(response.error, response.code);
+  return response.value;
+}
+
+export function assertInitialRoomMembers(count: number): void {
+  roomCommand<null>({ op: 'initialMembers', count });
+}
+
 function clip(text: string, max: number): string {
   const trimmed = text.trim();
   return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
@@ -394,65 +396,54 @@ export class ChatroomStore {
     now = Date.now(),
     placement: { workspace?: string; category?: string } = {}
   ): ChatRoom {
-    if (this.list().filter((r) => !isDm(r)).length >= MAX_ROOMS) {
-      throw new ChatroomError(`At most ${MAX_ROOMS} chatrooms`, 'CONFLICT');
-    }
-    const clean = clip(name, MAX_ROOM_NAME_CHARS);
-    if (!clean) throw new ChatroomError('A chatroom needs a name', 'INVALID_INPUT');
-    const room: ChatRoom = {
-      id: randomUUID(),
-      name: clean,
-      owner,
-      createdAt: now,
-      userReadAt: now,
-      members: [],
-      messages: [],
-    };
-    applyPlacement(room, placement);
+    const room = roomCommand<ChatRoom>({ op: 'create', rooms: this.directory(), name, owner, now, ...placement });
     this.rooms.set(room.id, room);
+    return room;
+  }
+
+  private directory(): Array<Pick<ChatRoom, 'id' | 'kind' | 'dm' | 'createdAt'>> {
+    return Array.from(this.rooms.values(), ({ id, kind, dm, createdAt }) => ({ id, kind, dm, createdAt }));
+  }
+
+  private updateSettings(room: ChatRoom, change: object): ChatRoom {
+    const { kind, dm, userReadAt, archivedAt } = room;
+    const patch = roomCommand<Record<string, string | number | null>>({
+      ...change,
+      room: { kind, dm, userReadAt, archivedAt },
+    });
+    for (const [key, value] of Object.entries(patch)) {
+      if (value === null) Reflect.deleteProperty(room, key);
+      else Reflect.set(room, key, value);
+    }
     return room;
   }
 
   /** Move an ordinary room to another workspace or category (`''` clears one). */
   place(id: string, placement: { workspace?: string; category?: string }): ChatRoom {
-    const room = this.require(id);
-    if (isDm(room)) throw new ChatroomError('A direct message has no workspace or category', 'CONFLICT');
-    applyPlacement(room, placement);
-    return room;
+    return this.updateSettings(this.require(id), { op: 'place', ...placement });
   }
 
   /** Archive (read-only, kept for history) or restore an ordinary room. */
   archive(id: string, archived: boolean, now = Date.now()): ChatRoom {
-    const room = this.require(id);
-    if (isDm(room)) throw new ChatroomError('A direct message cannot be archived', 'CONFLICT');
-    if (archived) room.archivedAt ??= now;
-    else delete room.archivedAt;
-    return room;
+    return this.updateSettings(this.require(id), { op: 'archive', archived, now });
   }
 
   /** Set how a room wakes its members (`default` removes the room's own setting). A direct message has none. */
   setWake(id: string, mode: ChatWakeMode | 'default'): ChatRoom {
-    const room = this.require(id);
-    if (isDm(room)) throw new ChatroomError('A direct message always wakes its other member', 'CONFLICT');
-    if (mode === 'default') delete room.wake;
-    else room.wake = mode;
-    return room;
+    return this.updateSettings(this.require(id), { op: 'wake', mode });
   }
 
-  /** Make an ordinary room public or private (a direct message is always private). */
   /**
    * Set the owner's order of channels: the rooms listed get positions 1..n in the order given. Unknown ids, repeats and direct messages
    * are skipped. Returns the rooms that were placed.
    */
   setOrder(ids: string[]): ChatRoom[] {
-    const placed: ChatRoom[] = [];
-    for (const id of ids) {
-      const room = this.get(id);
-      if (!room || isDm(room) || placed.includes(room)) continue;
-      room.position = placed.length + 1;
-      placed.push(room);
-    }
-    return placed;
+    return roomCommand<Array<{ id: string; position: number }>>({ op: 'order', rooms: this.directory(), ids })
+      .map(({ id, position }) => {
+        const room = this.require(id);
+        room.position = position;
+        return room;
+      });
   }
 
   /** Set one member's own notification choice (`all` removes it). */
@@ -464,18 +455,15 @@ export class ChatroomStore {
     return member;
   }
 
+  /** Make an ordinary room public or private. */
   setVisibility(id: string, visibility: ChatVisibility): ChatRoom {
-    const room = this.require(id);
-    if (isDm(room)) throw new ChatroomError('A direct message is always private', 'CONFLICT');
-    if (visibility === 'public') room.visibility = 'public';
-    else delete room.visibility;
-    return room;
+    return this.updateSettings(this.require(id), { op: 'visibility', public: visibility === 'public' });
   }
 
   /** The two-person DM between `a` and `b`, if there is one. */
   findDm(a: string, b: string): ChatRoom | undefined {
-    const key = dmKey([a, b]);
-    return this.list().find((r) => isDm(r) && r.dm.length === 2 && dmKey(r.dm) === key);
+    const id = roomCommand<string | null>({ op: 'findDm', rooms: this.directory(), a, b });
+    return id === null ? undefined : this.get(id);
   }
 
   /**
@@ -489,66 +477,30 @@ export class ChatroomStore {
     options: { name?: string; now?: number } = {}
   ): { room: ChatRoom; created: boolean } {
     const now = options.now ?? Date.now();
-    const dm = [...new Set(participants.filter(Boolean))].sort();
-    if (dm.length < 2) throw new ChatroomError('A direct message needs two different participants', 'INVALID_INPUT');
-    if (dm.length > MAX_DM_PARTICIPANTS) {
-      throw new ChatroomError(`A group direct message has at most ${MAX_DM_PARTICIPANTS} people`, 'INVALID_INPUT');
-    }
-    if (dm.length === 2) {
-      const existing = this.findDm(dm[0], dm[1]);
-      if (existing) return { room: existing, created: false };
-    }
-    if (this.list().filter(isDm).length >= MAX_DMS) {
-      throw new ChatroomError(`At most ${MAX_DMS} direct messages`, 'CONFLICT');
-    }
-    const room: ChatRoom = {
-      id: randomUUID(),
-      name: dm.length > 2 ? clip(options.name ?? '', MAX_ROOM_NAME_CHARS) : '',
-      kind: 'dm',
-      dm,
-      owner,
-      createdAt: now,
-      userReadAt: now,
-      members: dm
-        .filter((p) => p !== USER_RECIPIENT)
-        .map((sessionId) => ({ sessionId, role: 'agent', goal: '', progress: '', joinedAt: now, updatedAt: now })),
-      messages: [],
-    };
+    const result = roomCommand<{ room: ChatRoom } | { existing: string }>({
+      op: 'openDm', rooms: this.directory(), participants, owner, name: options.name, now,
+    });
+    if ('existing' in result) return { room: this.require(result.existing), created: false };
+    const { room } = result;
     this.rooms.set(room.id, room);
     return { room, created: true };
   }
 
   /** Move the user's read cursor forward (never back). */
-  markRead(roomId: string, at: number): number {
-    const room = this.require(roomId);
-    if (Number.isFinite(at) && at > (room.userReadAt ?? 0)) room.userReadAt = at;
+  markRead(roomId: string, at?: number, newest?: number): number {
+    const room = this.updateSettings(this.require(roomId), {
+      op: 'read', at: at === Infinity ? 'Infinity' : at, newest,
+    });
     return room.userReadAt ?? 0;
   }
 
   rename(id: string, name: string): ChatRoom {
-    const room = this.require(id);
-    if (isDm(room) && room.dm.length === 2) {
-      throw new ChatroomError('A two-person direct message cannot be renamed', 'CONFLICT');
-    }
-    const clean = clip(name, MAX_ROOM_NAME_CHARS);
-    // A group DM may drop its name and go back to the participants' names.
-    if (isDm(room)) {
-      room.name = clean;
-      return room;
-    }
-    if (!clean) throw new ChatroomError('A chatroom needs a name', 'INVALID_INPUT');
-    room.name = clean;
-    return room;
+    return this.edit(id, { name });
   }
 
-  /** Set (or with `''` clear) an ordinary room's topic. */
-  setTopic(id: string, topic: string): ChatRoom {
-    const room = this.require(id);
-    if (isDm(room)) throw new ChatroomError('A direct message has no topic', 'INVALID_INPUT');
-    const clean = clip(topic, MAX_ROOM_TOPIC_CHARS).trim();
-    if (clean) room.topic = clean;
-    else delete room.topic;
-    return room;
+  /** Apply related room settings together. */
+  edit(id: string, change: { name?: string; topic?: string }): ChatRoom {
+    return this.updateSettings(this.require(id), { op: 'edit', ...change });
   }
 
   delete(id: string): boolean {
@@ -572,19 +524,11 @@ export class ChatroomStore {
   ): { member: ChatMember; added: boolean } {
     const room = this.require(roomId);
     const existing = room.members.find((m) => m.sessionId === sessionId);
-    if (room.archivedAt) throw new ChatroomError('This room is archived', 'CONFLICT');
-    if (isDm(room) && options.role === 'coordinator') {
-      throw new ChatroomError('A direct message has no coordinator', 'INVALID_INPUT');
-    }
-    if (isDm(room) && !existing) {
-      if (room.dm.length === 2) {
-        throw new ChatroomError('A two-person direct message stays between those two', 'CONFLICT');
-      }
-      if (room.dm.length >= MAX_DM_PARTICIPANTS) {
-        throw new ChatroomError(`A group direct message has at most ${MAX_DM_PARTICIPANTS} people`, 'CONFLICT');
-      }
-      room.dm = [...room.dm, sessionId].sort();
-    }
+    const { kind, dm } = room;
+    const participants = roomCommand<string[] | null>({
+      op: 'join', room: { kind, dm }, member: sessionId, existing: Boolean(existing),
+      coordinator: options.role === 'coordinator', archived: Boolean(room.archivedAt), count: room.members.length,
+    });
     if (existing) {
       if (options.goal !== undefined) existing.goal = clip(options.goal, MAX_SYNOPSIS_CHARS);
       if (options.icon !== undefined) setIcon(existing, iconOrThrow(options.icon));
@@ -593,7 +537,6 @@ export class ChatroomStore {
       existing.updatedAt = now;
       return { member: existing, added: false };
     }
-    if (room.members.length >= MAX_MEMBERS) throw new ChatroomError(`At most ${MAX_MEMBERS} members`, 'CONFLICT');
     const member: ChatMember = {
       sessionId,
       role: 'agent',
@@ -606,6 +549,7 @@ export class ChatroomStore {
       updatedAt: now,
     };
     room.members.push(member);
+    if (participants !== null) room.dm = participants;
     if (options.voice) setVoice(room, member, true, options.pollingLead);
     if (options.role === 'coordinator') this.setCoordinator(roomId, sessionId, now, options.pollingLead);
     return { member, added: true };
@@ -613,10 +557,11 @@ export class ChatroomStore {
 
   removeMember(roomId: string, sessionId: string): boolean {
     const room = this.require(roomId);
+    const { kind, dm } = room;
+    const participants = roomCommand<string[] | null>({ op: 'depart', room: { kind, dm }, member: sessionId });
     const before = room.members.length;
     room.members = room.members.filter((m) => m.sessionId !== sessionId);
-    // Someone leaving a group DM leaves the group; a two-person DM keeps both names (and goes quiet).
-    if (isDm(room) && room.dm.length > 2) room.dm = room.dm.filter((p) => p !== sessionId);
+    if (participants !== null) room.dm = participants;
     return room.members.length !== before;
   }
 
@@ -631,6 +576,10 @@ export class ChatroomStore {
     for (const room of rooms) {
       const old = room.members.find((m) => m.sessionId === oldId);
       if (!old) continue;
+      const { kind, dm } = room;
+      const participants = roomCommand<string[] | null>({
+        op: 'replace', room: { kind, dm }, member: oldId, successor: newId,
+      });
       const already = room.members.find((m) => m.sessionId === newId);
       if (already) {
         if (old.role === 'coordinator') already.role = 'coordinator';
@@ -651,7 +600,7 @@ export class ChatroomStore {
         old.sessionId = newId;
         old.updatedAt = Date.now();
       }
-      if (isDm(room)) room.dm = [...new Set(room.dm.map((p) => (p === oldId ? newId : p)))];
+      if (participants !== null) room.dm = participants;
       changed.push(room);
     }
     return changed;
@@ -904,24 +853,9 @@ export function isDm(room: ChatRoom): room is ChatRoom & { kind: 'dm'; dm: strin
   return room.kind === 'dm' && Array.isArray(room.dm) && room.dm.length >= 2;
 }
 
-/** Participants as one sorted key. */
-export function dmKey(participants: string[]): string {
-  return [...participants].sort().join('|');
-}
-
 /** In a two-person DM, the participant that is not `self` (`user` or a session id). */
 export function dmPeer(room: ChatRoom, self: string): string | undefined {
   return isDm(room) && room.dm.length === 2 && room.dm.includes(self) ? room.dm.find((p) => p !== self) : undefined;
-}
-
-function applyPlacement(room: ChatRoom, placement: { workspace?: string; category?: string }): void {
-  for (const key of ['workspace', 'category'] as const) {
-    const value = placement[key];
-    if (value === undefined) continue;
-    const clean = clip(value, MAX_PLACEMENT_CHARS);
-    if (clean) room[key] = clean;
-    else delete room[key];
-  }
 }
 
 /** Is `@name` in the text (not inside a word or an address like a@b, and not followed by a name character)? Case-insensitive. */

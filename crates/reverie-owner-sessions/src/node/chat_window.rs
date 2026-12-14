@@ -1,7 +1,7 @@
 //! Recent chat policies over a projection of the Office's live room window.
 use napi::bindgen_prelude::{Function, Utf16String};
 use napi_derive::napi;
-use reverie_contracts::{chat_post, js_json};
+use reverie_contracts::{chat_post, chat_room, js_json};
 use reverie_core::chat_window::{
     Cursor, Message, OwnerHistory, ReadPlan, RoomAccess, Sender, crossing, read_plan,
     recent_indices, room_access, unread_page,
@@ -12,6 +12,20 @@ use reverie_core::ids::NativeOperationId;
 pub struct OfficePreparedPost {
     pub envelope: String,
     pub text: Option<Utf16String>,
+}
+
+#[napi]
+pub fn office_chat_room_command(request: String) -> napi::Result<String> {
+    chat_room::execute(&request, || {
+        crate::random::<16>()
+            .map(|bytes| {
+                NativeOperationId::from_random_bytes(bytes)
+                    .as_str()
+                    .to_owned()
+            })
+            .map_err(|error| error.to_string())
+    })
+    .map_err(|error| napi::Error::from_reason(error.to_string()))
 }
 
 #[napi]

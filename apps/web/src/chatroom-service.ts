@@ -2140,7 +2140,7 @@ export class ChatroomService {
     const room = this.store.require(roomId);
     const newest = room.messages.at(-1)?.at ?? room.createdAt;
     const before = room.userReadAt ?? 0;
-    const cursor = this.store.markRead(roomId, Math.min(at ?? newest, newest));
+    const cursor = this.store.markRead(roomId, at, newest);
     if (cursor !== before) this.changed(room, 'read');
     return { userReadAt: cursor, ...userUnread(room, this.ownerNames(room.owner)) };
   }
@@ -2153,10 +2153,7 @@ export class ChatroomService {
 
   /** Rename and/or set the topic in one change. */
   updateRoom(id: string, change: { name?: string; topic?: string }): ChatRoom {
-    let room = this.store.require(id);
-    if (change.topic !== undefined && isDm(room)) throw new ChatroomError('A direct message has no topic', 'INVALID_INPUT');
-    if (change.name !== undefined) room = this.store.rename(id, change.name);
-    if (change.topic !== undefined) room = this.store.setTopic(id, change.topic);
+    const room = this.store.edit(id, change);
     this.changed(room, 'updated');
     return room;
   }

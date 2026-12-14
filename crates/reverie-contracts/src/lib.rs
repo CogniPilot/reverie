@@ -8,6 +8,7 @@ pub mod broker_resources;
 pub mod chat_images;
 pub mod chat_message;
 pub mod chat_post;
+pub mod chat_room;
 pub mod collector;
 pub mod collector_state;
 pub mod command_telemetry;

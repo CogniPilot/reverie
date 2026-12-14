@@ -8,9 +8,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   ChatroomStore,
-  MAX_DMS,
-  MAX_DM_PARTICIPANTS,
-  MAX_ROOMS,
   dmPeer,
   isDm,
   loadChatrooms,
@@ -75,11 +72,24 @@ describe('direct messages', () => {
 
   it('counts rooms and DMs against their own limits', () => {
     const store = new ChatroomStore();
-    for (let i = 0; i < MAX_ROOMS; i++) store.create(`r${i}`, undefined);
-    expect(() => store.create('one more', undefined)).toThrow(/At most/);
+    for (let i = 0; i < 50; i++) store.create(`r${i}`, undefined);
+    expect(() => store.create('one more', undefined)).toThrow('At most 50 chatrooms');
     expect(store.openDm([A, B], undefined).created).toBe(true);
-    for (let i = 1; i < MAX_DMS; i++) store.openDm(['user', `s-${i}`], undefined);
-    expect(() => store.openDm(['user', 's-extra'], undefined)).toThrow(/direct messages/);
+    for (let i = 1; i < 200; i++) store.openDm(['user', `s-${i}`], undefined);
+    expect(() => store.openDm(['user', 's-extra'], undefined)).toThrow('At most 200 direct messages');
+    expect(store.openDm([B, A], undefined).created).toBe(false);
+  });
+
+  it('compares complete participant IDs and gives duplicate persisted pairs to the oldest room', () => {
+    const store = new ChatroomStore();
+    const pair = store.openDm(['a|b', 'c'], 'owner-1', { now: 20 }).room;
+    const other = store.openDm(['a', 'b|c'], 'owner-2', { now: 20 }).room;
+    expect(other.id).not.toBe(pair.id);
+    const older = { ...pair, id: 'older-pair', createdAt: 10 };
+    const copy = { ...pair, id: 'same-age-copy' };
+    const reloaded = new ChatroomStore([copy, other, pair, older]);
+    expect(reloaded.openDm(['c', 'a|b'], 'owner-1')).toEqual({ room: older, created: false });
+    expect(new ChatroomStore([copy, pair]).findDm('a|b', 'c')).toBe(copy);
   });
 });
 
@@ -102,9 +112,9 @@ describe('group direct messages', () => {
     expect(() => store.setCoordinator(g1.id, B)).toThrow(/no coordinator/);
   });
 
-  it('caps a group at MAX_DM_PARTICIPANTS', () => {
+  it('caps a group at ten participants', () => {
     const store = new ChatroomStore();
-    const ids = Array.from({ length: MAX_DM_PARTICIPANTS }, (_, i) => `s-${i}`);
+    const ids = Array.from({ length: 10 }, (_, i) => `s-${i}`);
     const g = store.openDm(ids, undefined).room;
     expect(() => store.addMember(g.id, 'one-more')).toThrow(/at most/);
     expect(() => store.openDm([...ids, 'x'], undefined)).toThrow(/at most/);
@@ -129,6 +139,22 @@ describe('workspaces, categories and archiving', () => {
     expect(room.archivedAt).toBeUndefined();
     expect(store.post(room.id, agent(A), 'hi again').text).toBe('hi again');
   });
+
+  it('applies channel settings without changing live room or message references', () => {
+    const store = new ChatroomStore();
+    const room = store.create('name', undefined, 0);
+    const dm = store.openDm([A, B, C], undefined, { name: 'plan' }).room;
+    const message = store.post(room.id, user, 'hi');
+    expect(store.edit(room.id, { name: 'a'.repeat(79) + '😀', topic: ' topic  ' })).toBe(room);
+    expect(room.name.charCodeAt(79)).toBe(0xd83d);
+    expect(room.topic).toBe('topic');
+    expect(room.messages[0]).toBe(message);
+    expect(() => store.edit(dm.id, { name: 'new plan', topic: 'no topic' })).toThrow('A direct message has no topic');
+    expect(dm.name).toBe('plan');
+    expect(store.setOrder([dm.id, room.id, room.id, 'unknown'])).toEqual([room]);
+    expect(room.position).toBe(1);
+    expect(dm.position).toBeUndefined();
+  });
 });
 
 describe('read cursor and unread counts', () => {
@@ -144,7 +170,7 @@ describe('read cursor and unread counts', () => {
     expect(store.markRead(room.id, 15)).toBe(15);
     expect(unreadFor(room)).toEqual({ unread: 1, mentions: 1 });
     expect(store.markRead(room.id, 5)).toBe(15); // never back
-    store.markRead(room.id, 40);
+    expect(store.markRead(room.id, 100, 40)).toBe(40);
     expect(unreadFor(room)).toEqual({ unread: 0, mentions: 0 });
   });
 

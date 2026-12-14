@@ -110,6 +110,7 @@ interface OfficeModule {
   officeAdminRoutes(): string[];
   officeStatusPage(): string;
   officeChatRoomAccess(canSeeCompany: boolean, agent: boolean, joined: boolean, publicRoom: boolean): unknown;
+  officeChatRoomCommand(request: string): string;
   officeChatPreparePost(request: string, text: string, observe: (encodedTarget: string) => string | undefined):
     { envelope: string; text?: string };
   officeChatAppendAudit(file: string, record: string): Promise<string>;
@@ -149,7 +150,7 @@ export function nativeOffice(): OfficeModule {
     'officeRelated', 'officeCoordinated', 'officeUpward', 'officeEmployeeListed', 'officeSessionAccess',
     'officeBoardCoordinator', 'officeBoardPermissions',
     'OfficeWorkerCredentials', 'officeWorkerBindingsMatch', 'officeWorkerDigestMatches',
-    'officeChatRoomAccess', 'officeChatPreparePost', 'officeChatAppendAudit', 'officeChatMutateMessage',
+    'officeChatRoomAccess', 'officeChatRoomCommand', 'officeChatPreparePost', 'officeChatAppendAudit', 'officeChatMutateMessage',
     'officeChatOwnerHistory', 'officeChatReadPlan',
     'officeChatRecent', 'officeChatUnread', 'officeChatCrossing',
     'OfficePendingDeliveries',

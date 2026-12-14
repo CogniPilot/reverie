@@ -44,7 +44,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { ApiErrorCode, createErrorResponse } from '../../types.js';
 import {
   ChatroomError,
-  MAX_MEMBERS,
+  assertInitialRoomMembers,
   isDm,
   isPublicRoom,
   normalizeIcon,
@@ -659,9 +659,7 @@ export function registerChatroomRoutes(
       const coordinator =
         self ?? (body.coordinatorSessionId ? joinableSession(req, { owner }, body.coordinatorSessionId) : undefined);
       // The creator takes a member slot too: refuse a full house now, never after the room exists.
-      if (members.size + (coordinator && !members.has(coordinator) ? 1 : 0) > MAX_MEMBERS) {
-        throw new ChatroomError(`At most ${MAX_MEMBERS} members per room, the coordinator included`, 'CONFLICT');
-      }
+      assertInitialRoomMembers(members.size + (coordinator && !members.has(coordinator) ? 1 : 0));
       // A pane that would run room text as commands (a shell, including a shell creator)
       // is refused here, before the room exists.
       for (const [sessionId, options] of members) {
