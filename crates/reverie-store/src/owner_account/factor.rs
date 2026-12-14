@@ -40,7 +40,7 @@ pub enum Factor {
     Recovery,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Identity {
     secret: String,
@@ -170,9 +170,22 @@ fn next(
 
 /// An accepted response means the currently selected factor was used and durably recorded.
 pub fn consume(path: &Path, wait: Duration, factor: Factor, attempt: &Attempt) -> Result<Outcome> {
+    consume_if(path, wait, factor, attempt, || true)
+}
+
+pub(super) fn consume_if(
+    path: &Path,
+    wait: Duration,
+    factor: Factor,
+    attempt: &Attempt,
+    guard: impl FnOnce() -> bool,
+) -> Result<Outcome> {
     let mut outcome = Outcome::Changed;
     transact(path, Operation::Edit, wait, |account| {
         let (observed, updated) = next(account, factor, attempt)?;
+        if updated.is_some() && !guard() {
+            return Ok(None);
+        }
         outcome = observed;
         Ok(updated)
     })?;

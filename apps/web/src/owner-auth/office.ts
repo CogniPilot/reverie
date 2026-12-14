@@ -12,7 +12,7 @@ import { isMultiUserMode } from '../config/multiuser.js';
 import { bootstrap, resetPassword } from './admin.js';
 import { OwnerAuthStore } from './store.js';
 import { sha256 } from './crypto.js';
-import { dispatchAccountDevices, dispatchAccountStatus, dispatchOfficeBrowser, ownerIdentityInFront, releaseOfficeBrowserResponse, revokeOfficeBrowser, trackOfficeBrowserStream, type AccountReadProof, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
+import { changeOfficeBrowserAccess, dispatchAccountDevices, dispatchAccountStatus, dispatchOfficeBrowser, ownerIdentityInFront, releaseOfficeBrowserResponse, revokeOfficeBrowser, trackOfficeBrowserStream, type AccountReadProof, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
 import { ChannelSocket } from '../rust-front/channel-socket.js';
 import type { BrowserRouteObservation } from './route-policy.js';
 import {
@@ -464,7 +464,7 @@ export class OfficeAuthService extends OwnerAuthService {
     if (!this.people.some((p) => p.id === id)) throw new OwnerAuthError('No such person', 404);
     const accessChange = patch.role !== undefined || patch.rooms !== undefined || patch.disabled !== undefined;
     if (this.accessChanging.has(id)) throw new OwnerAuthError('Account access is already changing', 409);
-    if (accessChange) this.accessChanging.add(id);
+    if (accessChange) this.changeBrowserAccess(id, true);
     try {
       if (accessChange) {
         // Revoke before publishing the new authority; the gate also blocks in-flight re-login.
@@ -477,8 +477,18 @@ export class OfficeAuthService extends OwnerAuthService {
       });
       return this.publicPerson(this.people.find((p) => p.id === id)!);
     } finally {
-      if (accessChange) this.accessChanging.delete(id);
+      if (accessChange) this.changeBrowserAccess(id, false);
     }
+  }
+
+  private changeBrowserAccess(id: string, active: boolean): void {
+    try {
+      if (ownerIdentityInFront()) changeOfficeBrowserAccess(id, active);
+    } catch {
+      throw browserUnavailable();
+    }
+    if (active) this.accessChanging.add(id);
+    else this.accessChanging.delete(id);
   }
 
   async reset(id: string, actor = 'office-owner') {

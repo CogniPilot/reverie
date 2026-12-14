@@ -49,15 +49,29 @@ pub enum CredentialEvent<'a> {
         remembered: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         method: Option<&'static str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
     },
     LoginFailed {
         reason: &'static str,
+        bucket: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
     },
-    PasswordOkSecondFactorRequired,
+    PasswordOkSecondFactorRequired {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
+    },
     SecondFactorFailed {
         reason: &'static str,
+        bucket: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
     },
-    OneTimePasswordExpired,
+    OneTimePasswordExpired {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
+    },
     PasswordChanged {
         kept_device: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -98,9 +112,11 @@ pub enum CredentialEvent<'a> {
         ip: Option<std::net::IpAddr>,
     },
     LockoutStarted {
-        bucket: &'static str,
+        bucket: &'a str,
         until: String,
         lockouts: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
     },
 }
 

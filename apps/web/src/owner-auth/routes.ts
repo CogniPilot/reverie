@@ -11,7 +11,7 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import { OwnerMutationChannel, OwnerMutationFault, ownerMutationsInFront } from '../rust-front/owner-mutations.js';
 import { DEVICE_COOKIE, OWNER_COOKIE, SERVICE_HEADER, sameOrigin } from './policy.js';
-import { OwnerAuthError, SESSION_MAX_MS, type OwnerAuthService } from './service.js';
+import { OwnerAuthError, SESSION_MAX_MS, type LoginResult, type OwnerAuthService } from './service.js';
 import type { RememberedDevice } from './native-device.js';
 import { authenticatorEnrollment, recoveryCodes } from './native-factor.js';
 import { LOGIN_PAGE, SETUP_PAGE, ACCOUNT_PAGE, OWNER_SCRIPT } from './pages.js';
@@ -27,7 +27,20 @@ function accountReadProof(req: FastifyRequest) {
 }
 
 const mutationRefusal = z.strictObject({ status: z.number().int().min(400).max(599), error: z.string(), retryAfter: z.number().int().positive().optional() });
-const sessionReceipt = z.strictObject({ session: z.string().regex(/^[A-Za-z0-9_-]{43}$/) });
+const sessionToken = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
+const sessionReceipt = z.strictObject({ session: sessionToken });
+const signedIn = {
+  session: sessionToken,
+  device: z.strictObject({
+    cookie: z.string().regex(/^[\da-f-]{36}\.[\w-]{43}$/),
+    maxAgeSeconds: z.number().int().positive(),
+  }).optional(),
+};
+const loginReceipt = z.discriminatedUnion('next', [
+  z.strictObject({ next: z.literal('second-factor'), challenge: sessionToken }),
+  z.strictObject({ next: z.literal('done'), ...signedIn }),
+  z.strictObject({ next: z.literal('change-password'), ...signedIn }),
+]);
 const logoutMutation = z.strictObject({ signedOut: z.literal(true) });
 const recoveryMutation = z.strictObject({ recoveryCodes });
 const disableFactorMutation = z.strictObject({ twoFactor: z.literal(false) });
@@ -47,14 +60,14 @@ export function isLoopbackHost(host: string): boolean {
 export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthService, https: boolean): void {
   const mutations = ownerMutationsInFront() ? new OwnerMutationChannel() : undefined;
   app.addHook('onClose', async () => {
-    mutations?.close();
-    await service.closeNativeChallenges();
+    if (mutations) mutations.close();
+    else await service.closeNativeChallenges();
   });
   const mutationProof = (req: FastifyRequest) => {
     const proof = accountReadProof(req);
     return {
       token: req.cookies?.[OWNER_COOKIE], blockedScopes: service.blockedBrowserScopes(), source: req.ip,
-      sameOrigin: sameOrigin(req) && !proof.crossSite, mixedIdentity: proof.mixedIdentity,
+      sameOrigin: sameOrigin(req), crossSite: proof.crossSite, mixedIdentity: proof.mixedIdentity,
     };
   };
   const mutationResult = <T extends z.ZodType>(codec: T, reply: unknown): z.infer<T> => {
@@ -84,6 +97,11 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
       path: '/api/owner',
       maxAge: device.maxAgeSeconds,
     });
+  const showSignIn = (req: FastifyRequest, reply: FastifyReply, result: LoginResult) => {
+    if (result.session) setSession(req, reply, result.session);
+    if (result.device) setDevice(req, reply, result.device);
+    return { next: result.next, challenge: result.challenge };
+  };
   const clear = (reply: FastifyReply, devices = false) => {
     reply.clearCookie(OWNER_COOKIE, { path: '/' });
     if (devices) reply.clearCookie(DEVICE_COOKIE, { path: '/api/owner' });
@@ -162,33 +180,29 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
   app.post(
     '/api/owner/login',
     handle(async (req, reply, body) => {
-      const result = await service.login(
-        text(body.username, 64),
-        text(body.password),
-        req.ip,
-        req.cookies?.[DEVICE_COOKIE]
-      );
-      if (result.session) setSession(req, reply, result.session);
-      return { next: result.next, challenge: result.challenge };
+      const input = { username: text(body.username, 64), password: text(body.password) };
+      const deviceCookie = req.cookies?.[DEVICE_COOKIE];
+      const result = mutations
+        ? mutationResult(loginReceipt, await mutations.send({ ...mutationProof(req), operation: 'signIn', input, deviceCookie }))
+        : await service.login(input.username, input.password, req.ip, deviceCookie);
+      return showSignIn(req, reply, result);
     })
   );
 
   app.post(
     '/api/owner/login/second-factor',
     handle(async (req, reply, body) => {
-      const result = await service.secondFactor(
-        text(body.challenge, 128),
-        {
-          code: body.code === undefined ? undefined : text(body.code, 16),
-          recoveryCode: body.recoveryCode === undefined ? undefined : text(body.recoveryCode, 32),
-          remember: body.remember === true,
-          label: text(body.label, 80),
-        },
-        req.ip
-      );
-      if (result.session) setSession(req, reply, result.session);
-      if (result.device) setDevice(req, reply, result.device);
-      return { next: result.next };
+      const challenge = text(body.challenge, 128);
+      const proof = {
+        code: body.code === undefined ? undefined : text(body.code, 16),
+        recoveryCode: body.recoveryCode === undefined ? undefined : text(body.recoveryCode, 32),
+        remember: body.remember === true,
+        label: text(body.label, 80),
+      };
+      const result = mutations
+        ? mutationResult(loginReceipt, await mutations.send({ ...mutationProof(req), operation: 'completeSignIn', input: { challenge, ...proof } }))
+        : await service.secondFactor(challenge, proof, req.ip);
+      return showSignIn(req, reply, result);
     })
   );
 

@@ -3,7 +3,7 @@ use super::{Account, Error, Observed, Receipt, Request, Sessions};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 pub const MAX_OFFICE_FRAME: usize = super::MAX_FRAME_BYTES + 128;
@@ -21,6 +21,7 @@ struct Frame<'a> {
 #[derive(Default)]
 pub struct OfficeSessions {
     accounts: HashMap<String, Sessions>,
+    changing: HashSet<String>,
     revocations: u64,
 }
 
@@ -47,6 +48,26 @@ pub enum BrowserAccess {
 }
 
 impl OfficeSessions {
+    /// Hold admission while the owning roster service revokes and publishes a change.
+    pub fn begin_access_change(&mut self, scope: String) -> bool {
+        if scope == "owner" || !valid_scope(&scope) || self.changing.len() >= MAX_ACCOUNTS - 1 {
+            return false;
+        }
+        let started = self.changing.insert(scope);
+        if started {
+            self.revocations = self.revocations.wrapping_add(1);
+        }
+        started
+    }
+
+    pub fn end_access_change(&mut self, scope: &str) -> bool {
+        self.changing.remove(scope)
+    }
+
+    pub fn access_changing(&self, scope: &str) -> bool {
+        self.changing.contains(scope)
+    }
+
     /// A primary browser was issued in this active account registry.
     pub fn primary_registered(&self) -> bool {
         self.accounts.contains_key("owner")
@@ -96,11 +117,12 @@ impl OfficeSessions {
     /// Find the one resident account for this credential before touching the filesystem.
     pub fn browser(&self, token: &str, now: u64) -> Option<BrowserTicket> {
         let key = token_key(token)?;
-        let mut matching = self.accounts.iter().filter(|(_, account)| {
-            account
-                .live
-                .get(&key)
-                .is_some_and(|session| session.live_at(now))
+        let mut matching = self.accounts.iter().filter(|(scope, account)| {
+            !self.access_changing(scope)
+                && account
+                    .live
+                    .get(&key)
+                    .is_some_and(|session| session.live_at(now))
         });
         let (scope, _) = matching.next()?;
         matching.next().is_none().then(|| BrowserTicket {
@@ -137,10 +159,12 @@ impl OfficeSessions {
     }
 
     pub fn browser_is_live(&self, ticket: &BrowserTicket, now: u64) -> bool {
-        self.accounts
-            .get(&ticket.scope)
-            .and_then(|account| account.live.get(&ticket.key))
-            .is_some_and(|session| session.live_at(now))
+        !self.access_changing(&ticket.scope)
+            && self
+                .accounts
+                .get(&ticket.scope)
+                .and_then(|account| account.live.get(&ticket.key))
+                .is_some_and(|session| session.live_at(now))
     }
 
     /// Bind the token to the installed account. Background checks can leave the idle deadline alone.
@@ -153,6 +177,9 @@ impl OfficeSessions {
         must_change: bool,
         touch: bool,
     ) -> Option<BrowserAccess> {
+        if self.access_changing(&ticket.scope) {
+            return None;
+        }
         let sessions = self.accounts.get_mut(&ticket.scope)?;
         let session = sessions.live.get(&ticket.key)?;
         if session
@@ -184,6 +211,9 @@ impl OfficeSessions {
         if matches!(request, Request::Clear) {
             self.clear_browser_scope(scope);
             return Ok(Receipt::Cleared);
+        }
+        if self.access_changing(scope) && !matches!(request, Request::Revoke { .. }) {
+            return Ok(Receipt::Missing);
         }
         if let Some(sessions) = self.accounts.get_mut(scope) {
             if matches!(&request, Request::Revoke { key } if sessions.live.contains_key(key)) {
@@ -244,6 +274,30 @@ mod tests {
                 }
             }
         }).to_string()).unwrap()
+    }
+
+    #[test]
+    fn roster_changes_hold_admission_and_allow_scope_invalidation() {
+        let mut sessions = OfficeSessions::default();
+        let scope = "00000000-0000-4000-8000-000000000001";
+        let guest: Value = serde_json::from_str(&issue(&mut sessions, scope, 1)).unwrap();
+        let owner: Value = serde_json::from_str(&issue(&mut sessions, "owner", 1)).unwrap();
+        let guest = guest["token"].as_str().unwrap();
+        let owner = owner["token"].as_str().unwrap();
+        let ticket = sessions.browser(guest, 2).unwrap();
+        assert!(!sessions.begin_access_change("owner".to_owned()));
+        assert!(sessions.begin_access_change(scope.to_owned()));
+        assert!(!sessions.begin_access_change(scope.to_owned()));
+        assert!(sessions.browser(guest, 2).is_none());
+        assert!(!sessions.browser_is_live(&ticket, 2));
+        let blocked: Value = serde_json::from_str(&issue(&mut sessions, scope, 2)).unwrap();
+        assert_eq!(blocked["outcome"], "missing");
+        assert!(sessions.browser(owner, 2).is_some());
+        sessions.clear_browser_scope(scope);
+        assert!(sessions.end_access_change(scope));
+        assert!(sessions.browser(guest, 2).is_none());
+        let renewed: Value = serde_json::from_str(&issue(&mut sessions, scope, 3)).unwrap();
+        assert_eq!(renewed["outcome"], "issued");
     }
 
     #[test]

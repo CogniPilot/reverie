@@ -170,6 +170,7 @@ impl Challenges {
         challenge: &str,
         factor: &factor::Factor,
         code: &str,
+        guard: impl FnOnce() -> bool,
     ) -> Result<Receipt> {
         let Some((key, entry)) = self.active(request, challenge) else {
             return Ok(Receipt::Expired);
@@ -182,11 +183,12 @@ impl Challenges {
             code: code.to_owned(),
             now_ms: request.now_ms,
         };
-        let result = factor::consume(
+        let result = factor::consume_if(
             &entry.path,
             Duration::from_millis(request.lock_wait_ms),
             *factor,
             &attempt,
+            guard,
         )?;
         if matches!(result, factor::Outcome::Accepted | factor::Outcome::Changed) {
             self.live.remove(&key);
@@ -208,6 +210,14 @@ impl Challenges {
     }
 
     pub fn dispatch(&mut self, request: Request) -> Result<Receipt> {
+        self.dispatch_if(request, || true)
+    }
+
+    pub fn dispatch_if(
+        &mut self,
+        request: Request,
+        guard: impl FnOnce() -> bool,
+    ) -> Result<Receipt> {
         match &request.action {
             Action::Inspect { challenge } => {
                 Ok(self
@@ -220,7 +230,7 @@ impl Challenges {
                 challenge,
                 factor,
                 code,
-            } => self.verify(&request, challenge, factor, code),
+            } => self.verify(&request, challenge, factor, code, guard),
             Action::Issue { bucket } => {
                 if bucket.len() > 512 || !bucket.starts_with("src:") {
                     return Err(invalid());

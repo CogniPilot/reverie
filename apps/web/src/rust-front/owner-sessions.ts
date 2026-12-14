@@ -41,6 +41,11 @@ export function ownerIdentityInFront(): boolean {
   return ownerSessionsInFront() && process.env.REVERIE_FRONT_OWNER_IDENTITY === '1';
 }
 
+const accessChangeReceipt = z.strictObject({ outcome: z.literal('applied') });
+export function changeOfficeBrowserAccess(scope: string, active: boolean): void {
+  accessChangeReceipt.parse(dispatch({ accessChange: { scope, active } }));
+}
+
 interface OfficeIdentityQuery {
   token: string | undefined;
   mixedIdentity: boolean;

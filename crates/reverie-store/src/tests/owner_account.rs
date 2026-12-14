@@ -649,18 +649,20 @@ fn owner_challenges_route_to_one_account_and_can_be_completed_only_once() {
         .unwrap()
     };
     let mut book = Challenges::default();
-    let Receipt::Issued { challenge } = book
-        .dispatch(make(
-            "guest",
-            serde_json::json!({
-                "kind":"issue", "bucket":"src:loopback"
-            }),
-            30_000,
-        ))
-        .unwrap()
-    else {
-        panic!("challenge issuance required")
+    let issue = |book: &mut Challenges| {
+        let Receipt::Issued { challenge } = book
+            .dispatch(make(
+                "guest",
+                serde_json::json!({"kind":"issue", "bucket":"src:loopback"}),
+                30_000,
+            ))
+            .unwrap()
+        else {
+            panic!("challenge issuance required")
+        };
+        challenge
     };
+    let challenge = issue(&mut book);
     let inspect = serde_json::json!({ "kind":"inspect", "challenge": challenge });
     assert!(
         matches!(book.resolve(&challenge, 30_000), Receipt::Route { subject } if subject == "guest")
@@ -682,7 +684,7 @@ fn owner_challenges_route_to_one_account_and_can_be_completed_only_once() {
         matches!(book.dispatch(make("guest", inspect, 30_000)).unwrap(), Receipt::Active { bucket } if bucket == "src:loopback")
     );
 
-    let verify = |code, now| {
+    let verify = |challenge: &str, code, now| {
         make(
             "guest",
             serde_json::json!({
@@ -692,19 +694,29 @@ fn owner_challenges_route_to_one_account_and_can_be_completed_only_once() {
         )
     };
     assert!(matches!(
-        book.dispatch(verify("bad", 30_000)).unwrap(),
+        book.dispatch(verify(&challenge, "bad", 30_000)).unwrap(),
         Receipt::Verified {
             result: Outcome::BadCode
         }
     ));
+    let blocked = issue(&mut book);
     assert!(matches!(
-        book.dispatch(verify("287082", 30_000)).unwrap(),
+        book.dispatch_if(verify(&blocked, "287082", 30_000), || false)
+            .unwrap(),
+        Receipt::Verified {
+            result: Outcome::Changed
+        }
+    ));
+    assert_eq!(fs::read(&account).unwrap(), raw);
+    assert!(matches!(book.resolve(&blocked, 30_000), Receipt::Expired));
+    assert!(matches!(
+        book.dispatch(verify(&challenge, "287082", 30_000)).unwrap(),
         Receipt::Verified {
             result: Outcome::Accepted
         }
     ));
     assert!(matches!(
-        book.dispatch(verify("359152", 60_000)).unwrap(),
+        book.dispatch(verify(&challenge, "359152", 60_000)).unwrap(),
         Receipt::Expired
     ));
     assert!(matches!(book.resolve(&challenge, 60_000), Receipt::Expired));

@@ -128,17 +128,26 @@ pub struct Lockout {
 }
 
 impl Lockout {
-    pub fn audit_event(&self, bucket: &str) -> Result<super::audit::CredentialEvent<'static>> {
-        let source = match bucket.split_once(':').map(|(kind, _)| kind) {
-            Some("dev") => "dev",
-            Some("ses") => "ses",
-            _ => "src:loopback",
-        };
+    pub fn audit_event<'a>(
+        &self,
+        bucket: &'a str,
+        ip: Option<std::net::IpAddr>,
+    ) -> Result<super::audit::CredentialEvent<'a>> {
         Ok(super::audit::CredentialEvent::LockoutStarted {
-            bucket: source,
+            bucket: audit_bucket(bucket),
             until: super::audit::timestamp(self.until)?,
             lockouts: self.count,
+            ip,
         })
+    }
+}
+
+/// Keep the network bucket in audit records without revealing a device or session identifier.
+pub fn audit_bucket(bucket: &str) -> &str {
+    match bucket.split_once(':') {
+        Some(("src", _)) => bucket,
+        Some((kind @ ("ses" | "dev"), _)) => kind,
+        _ => "src:loopback",
     }
 }
 

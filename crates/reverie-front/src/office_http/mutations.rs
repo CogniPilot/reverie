@@ -1,6 +1,13 @@
 //! Asynchronous account commands from the paired HTTP child on its inherited socket.
 use super::{
-    Accounts, Problem, account::factors::Changed, run_account, setup::Gate, valid_device_id,
+    Accounts, Problem,
+    account::{
+        factors::Changed,
+        login::{Login, Password, SecondFactor},
+    },
+    run_account,
+    setup::Gate,
+    valid_device_id,
 };
 use crate::{
     owner_identity::{self, Reader, browser_token, now_ms},
@@ -40,6 +47,8 @@ struct Service {
 #[serde(rename_all = "camelCase")]
 enum Operation {
     FirstSetup,
+    SignIn,
+    CompleteSignIn,
     ChangePassword,
     LogoutEverywhere,
     ChangeAuthenticator,
@@ -48,6 +57,8 @@ enum Operation {
 
 enum Command {
     Setup(setup::Input),
+    SignIn(Password, Option<String>),
+    CompleteSignIn(SecondFactor),
     Browser(BrowserCommand),
 }
 
@@ -79,6 +90,8 @@ struct Request {
     blocked_scopes: Vec<String>,
     mixed_identity: bool,
     same_origin: bool,
+    #[serde(default)]
+    cross_site: bool,
     source: Option<String>,
 }
 
@@ -88,6 +101,7 @@ enum Receipt {
     Session {
         session: String,
     },
+    Login(Login),
     SignedOut {
         #[serde(rename = "signedOut")]
         signed_out: bool,
@@ -105,6 +119,20 @@ enum Receipt {
 }
 
 impl Operation {
+    fn admit_origin(&self, same_origin: bool, cross_site: bool) -> Result<(), Problem> {
+        if cross_site {
+            return Err(Problem::ORIGIN);
+        }
+        match (self, same_origin) {
+            (_, true) | (Self::SignIn | Self::CompleteSignIn, false) => Ok(()),
+            (Self::FirstSetup, false) => Err(Problem::new(
+                403,
+                "Setup must come from this console in your browser",
+            )),
+            _ => Err(Problem::ORIGIN),
+        }
+    }
+
     fn command(
         self,
         input: Option<&RawValue>,
@@ -112,6 +140,8 @@ impl Operation {
     ) -> Result<Command, Problem> {
         match (self, input, device_cookie) {
             (Self::FirstSetup, Some(input), None) => decode(input).map(Command::Setup),
+            (Self::SignIn, Some(input), cookie) => Ok(Command::SignIn(decode(input)?, cookie)),
+            (Self::CompleteSignIn, Some(input), None) => decode(input).map(Command::CompleteSignIn),
             (Self::ChangePassword, Some(input), device_cookie) => {
                 Ok(Command::Browser(BrowserCommand::Password {
                     input: decode(input)?,
@@ -159,14 +189,9 @@ impl Service {
         if request.mixed_identity {
             return Err(Problem::new(403, "Use your human login"));
         }
-        if !request.same_origin {
-            return Err(match request.operation {
-                Operation::FirstSetup => {
-                    Problem::new(403, "Setup must come from this console in your browser")
-                }
-                _ => Problem::ORIGIN,
-            });
-        }
+        request
+            .operation
+            .admit_origin(request.same_origin, request.cross_site)?;
         let command = request
             .operation
             .command(request.input.as_deref(), request.device_cookie)?;
@@ -180,6 +205,16 @@ impl Service {
                     run_account(&self.accounts, move |auth| auth.setup(input, source)).await?;
                 Ok(Receipt::Session { session })
             }
+            Command::SignIn(input, cookie) => run_account(&self.accounts, move |auth| {
+                auth.password(input, cookie, source)
+            })
+            .await
+            .map(Receipt::Login),
+            Command::CompleteSignIn(input) => run_account(&self.accounts, move |auth| {
+                auth.second_factor(input, source)
+            })
+            .await
+            .map(Receipt::Login),
             Command::Browser(command) => {
                 self.dispatch_browser(
                     request.token.as_deref(),

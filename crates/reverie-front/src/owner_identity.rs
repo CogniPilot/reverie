@@ -115,6 +115,8 @@ pub(super) struct Frame {
     logout: Option<BrowserLogout>,
     track: Option<StreamQuery>,
     release: Option<ReleaseQuery>,
+    #[serde(rename = "accessChange")]
+    access_change: Option<AccessChange>,
 }
 
 pub(super) const SESSION_UNAVAILABLE: &str = r#"{"outcome":"unavailable"}"#;
@@ -143,6 +145,28 @@ struct StreamQuery {
 struct ReleaseQuery {
     connection: String,
     lease: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AccessChange {
+    scope: String,
+    active: bool,
+}
+
+impl AccessChange {
+    fn apply(self, sessions: &mut OfficeSessions) -> &'static str {
+        let applied = if self.active {
+            sessions.begin_access_change(self.scope)
+        } else {
+            sessions.end_access_change(&self.scope)
+        };
+        if applied {
+            r#"{"outcome":"applied"}"#
+        } else {
+            r#"{"outcome":"refused"}"#
+        }
+    }
 }
 
 impl ReleaseQuery {
@@ -437,24 +461,30 @@ pub(super) async fn answer(
         frame.logout,
         frame.track,
         frame.release,
+        frame.access_change,
     ) {
-        (1, Some(query), None, None, None, None, None) => {
+        (1, Some(query), None, None, None, None, None, None) => {
             serde_json::to_string(&identify(reader, sessions, query).await)
                 .map_err(io::Error::other)
         }
-        (1, None, Some(query), None, None, None, None) => {
+        (1, None, Some(query), None, None, None, None, None) => {
             serde_json::to_string(&browser(reader, sessions, query).await).map_err(io::Error::other)
         }
-        (1, None, None, Some(query), None, None, None) => query.answer(reader, sessions).await,
-        (1, None, None, None, Some(logout), None, None) => {
+        (1, None, None, Some(query), None, None, None, None) => {
+            query.answer(reader, sessions).await
+        }
+        (1, None, None, None, Some(logout), None, None, None) => {
             serde_json::to_string(&logout.apply(sessions)).map_err(io::Error::other)
         }
-        (1, None, None, None, None, Some(query), None) => {
+        (1, None, None, None, None, Some(query), None, None) => {
             serde_json::to_string(&track(reader, sessions, streams, query).await)
                 .map_err(io::Error::other)
         }
-        (1, None, None, None, None, None, Some(query)) => {
+        (1, None, None, None, None, None, Some(query), None) => {
             serde_json::to_string(&query.apply(streams)).map_err(io::Error::other)
+        }
+        (1, None, None, None, None, None, None, Some(change)) => {
+            Ok(change.apply(sessions).to_owned())
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,

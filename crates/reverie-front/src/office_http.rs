@@ -5,7 +5,7 @@ pub(crate) mod mutations;
 mod setup;
 
 use self::{
-    account::{Accounts, Login},
+    account::{Accounts, login::Login},
     headers::{BrowserHeaders, Site},
 };
 use crate::{owner_identity, supervisor::Signals, tls::TlsFiles};
@@ -20,7 +20,7 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use reverie_owner_sessions::{MAX_AGE_SECONDS, OfficeSessions};
 use reverie_store::owner_account::{
-    Policy, devices,
+    Policy,
     manage_factor::browser::{Change, Input as FactorInput},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -147,11 +147,13 @@ impl Office {
             (&Method::POST, "/api/owner/login") => {
                 let device = proof.device.map(str::to_owned);
                 let input = read_json(request).await?;
-                self.login(move |auth| auth.password(input, device)).await
+                self.login(move |auth| auth.password(input, device, None))
+                    .await
             }
             (&Method::POST, "/api/owner/login/second-factor") => {
                 let input = read_json(request).await?;
-                self.login(move |auth| auth.second_factor(input)).await
+                self.login(move |auth| auth.second_factor(input, None))
+                    .await
             }
             (&Method::POST, "/api/owner/password") => {
                 if !proof.same_origin {
@@ -299,34 +301,26 @@ impl Office {
         &self,
         verify: impl FnOnce(&mut Accounts) -> Result<Login, Problem> + Send + 'static,
     ) -> Result<Reply, Problem> {
-        match self.run_account(verify).await? {
-            Login::Challenge(challenge) => Ok(success(
-                json!({ "next": "second-factor", "challenge": challenge }),
-            )),
-            Login::Session {
-                token,
-                restricted,
-                device,
-            } => {
-                let next = if restricted {
-                    "change-password"
-                } else {
-                    "done"
-                };
-                let mut reply = success(json!({ "next": next }));
-                with_cookie(
-                    &mut reply,
-                    self.site.session_cookie(&token, MAX_AGE_SECONDS),
-                )?;
-                if let Some(device) = device {
-                    with_cookie(
-                        &mut reply,
-                        self.site.device_cookie(&device, devices::MAX_AGE_SECONDS),
-                    )?;
-                }
-                Ok(reply)
-            }
+        let login = self.run_account(verify).await?;
+        let data = match login.challenge {
+            Some(challenge) => json!({ "next": login.next, "challenge": challenge }),
+            None => json!({ "next": login.next }),
+        };
+        let mut reply = success(data);
+        if let Some(token) = login.session {
+            with_cookie(
+                &mut reply,
+                self.site.session_cookie(&token, MAX_AGE_SECONDS),
+            )?;
         }
+        if let Some(device) = login.device {
+            with_cookie(
+                &mut reply,
+                self.site
+                    .device_cookie(&device.cookie, device.max_age_seconds),
+            )?;
+        }
+        Ok(reply)
     }
 
     async fn logout(&self, proof: BrowserHeaders<'_>) -> Result<Reply, Problem> {
