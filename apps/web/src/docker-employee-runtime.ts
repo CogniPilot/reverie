@@ -48,7 +48,7 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { CompanyService } from './company-service.js';
 import type { CompanyEmployee } from './company-types.js';
 import type { SessionPort, ConfigPort, InfraPort } from './web/ports/index.js';
-import { DockerRuntimeKey } from './docker-runtime-key.js';
+import { nativeOffice, type NativeWorkerKey } from './owner-auth/native-module.js';
 import {
   DockerWorkerIdentityAuthentication,
   dockerWorkerIdentityOf,
@@ -306,7 +306,7 @@ function wantsView(
 }
 export class DockerEmployeeRuntime {
   readonly authentication: DockerWorkerIdentityAuthentication;
-  readonly #key: DockerRuntimeKey;
+  readonly #key: NativeWorkerKey;
   #attached?: Attached;
   readonly #planActors=new Set<DockerPlanMoveActor>();
   #planMoves?:PlanMoveStore;
@@ -359,9 +359,9 @@ export class DockerEmployeeRuntime {
     directory: string
   ) {
     if (origin !== runtimeOrigin) throw Error('Original boxed runtime configuration required');
-    this.#key = new DockerRuntimeKey(directory);
+    this.#key = nativeOffice().OfficeWorkerKey.open(directory);
     this.#directory = directory;
-    this.authentication = new DockerWorkerIdentityAuthentication(this.#key.instanceId, this.#key.key, {
+    this.authentication = new DockerWorkerIdentityAuthentication(this.#key.instanceId, this.#key, {
       keyCurrent: () => this.current(),
       binding: (id) => this.#binding(id),
       reconnecting: (id) => (this.viewRestoring(id) ? this.#selected(id)?.identity : undefined),
@@ -717,10 +717,7 @@ export class DockerEmployeeRuntime {
       ? new DockerWorkerReattachHelper(
           command,
           configuration.recoveryHelperImageId,
-          () => ({
-            instanceId: this.#key.instanceId,
-            key: this.#key.key.toString('hex'),
-          }),
+          () => this.#key.recoveryKey(),
           {
             granted: (owner) => company.view(owner).settings.acceptStorageRenumbering === true,
             identity: storageIdentity,
@@ -1718,7 +1715,7 @@ export const DOCKER_STORED_HOME_CHECKS: Readonly<Record<'none' | DockerVerifierC
 };
 /**
  * Where the office records which laptop clients follow its own: beside the runtime key directory, never in it. The key
- * is current only while that directory is unchanged on disk (`DockerRuntimeKey`), so a file written into it at the first
+ * is current only while that directory is unchanged on disk, so a file written into it at the first
  * client ask revoked the whole runtime and every Docker action of the office until restart.
  */
 export function dockerWorkerClientFollowersPath(runtimeDirectory: string): string {

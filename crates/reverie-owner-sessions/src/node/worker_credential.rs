@@ -17,10 +17,7 @@ pub struct OfficeWorkerCredentials {
 impl OfficeWorkerCredentials {
     #[napi(constructor)]
     pub fn new(instance_id: String, key: Uint8Array) -> napi::Result<Self> {
-        let issuer = WorkerRequests::new(instance_id, key.as_ref()).map_err(|_| invalid())?;
-        Ok(Self {
-            issuer: Some(issuer),
-        })
+        Self::from_key(instance_id, key.as_ref())
     }
 
     #[napi]
@@ -52,6 +49,15 @@ impl OfficeWorkerCredentials {
     #[napi]
     pub fn close(&mut self) {
         self.issuer = None;
+    }
+}
+
+impl OfficeWorkerCredentials {
+    pub(super) fn from_key(instance_id: String, key: &[u8]) -> napi::Result<Self> {
+        let issuer = WorkerRequests::new(instance_id, key).map_err(|_| invalid())?;
+        Ok(Self {
+            issuer: Some(issuer),
+        })
     }
 }
 

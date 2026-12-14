@@ -164,6 +164,7 @@ pub(crate) struct Directory {
 #[derive(Clone, Copy)]
 enum DirectoryMode {
     Private,
+    OwnerOnly,
     OwnerWritable,
 }
 
@@ -171,6 +172,11 @@ impl DirectoryMode {
     fn accepts(self, stamp: &Stamp) -> bool {
         match self {
             Self::Private => stamp.private_directory(),
+            Self::OwnerOnly => {
+                stamp.mode & libc::S_IFMT == libc::S_IFDIR
+                    && stamp.uid == uid()
+                    && stamp.mode & 0o077 == 0
+            }
             Self::OwnerWritable => {
                 stamp.mode & libc::S_IFMT == libc::S_IFDIR
                     && stamp.uid == uid()
@@ -195,6 +201,10 @@ impl Directory {
 
     pub(crate) fn open_owner_writable(path: &Path) -> Result<Self> {
         Self::open_mode(path, DirectoryMode::OwnerWritable)
+    }
+
+    pub(crate) fn open_owner_only(path: &Path) -> Result<Self> {
+        Self::open_mode(path, DirectoryMode::OwnerOnly)
     }
 
     fn open_mode(path: &Path, mode: DirectoryMode) -> Result<Self> {
@@ -253,6 +263,9 @@ impl Directory {
     }
     pub(crate) fn path(&self) -> &Path {
         &self.path
+    }
+    pub(crate) fn metadata(&self) -> Result<Metadata> {
+        self.file.metadata().map_err(StoreError::io)
     }
     pub(crate) fn identity(&self) -> [u64; 2] {
         [self.identity.dev, self.identity.ino]

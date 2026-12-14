@@ -26,6 +26,7 @@ pub mod recovery_ledger;
 pub mod storage_identity;
 pub mod subscription_profiles;
 mod transaction;
+pub mod worker_key;
 pub mod worker_storage;
 
 pub use error::{StoreError, StoreFault};

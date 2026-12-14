@@ -301,7 +301,7 @@ class PhysicalDocker implements DockerEngineCommand {
 }
 async function seed(scenario: string) {
   const [
-    { DockerRuntimeKey },
+    { nativeOffice },
     { dockerContinuationDigest },
     { DockerEmployeeInspect, boxedOriginal },
     { DockerEmployeeEngine },
@@ -312,7 +312,7 @@ async function seed(scenario: string) {
     { StateStore },
     { Session },
   ] = await Promise.all([
-    import('../src/docker-runtime-key.js'),
+    import('../src/owner-auth/native-module.js'),
     import('../src/docker-employee-continuation.js'),
     import('../src/docker-employee-engine-data.js'),
     import('../src/docker-employee-engine.js'),
@@ -324,7 +324,7 @@ async function seed(scenario: string) {
     import('../src/session.js'),
   ]);
   fs.mkdirSync('/fixture/work', { mode: 0o700 });
-  const key = new DockerRuntimeKey('/fixture/data/docker-runtime');
+  const key = nativeOffice().OfficeWorkerKey.open('/fixture/data/docker-runtime');
   const boxId = dockerContinuationDigest({ instanceId: key.instanceId, deployment });
   key.close();
   const physical = new PhysicalDocker(boxId);
@@ -452,8 +452,8 @@ async function seed(scenario: string) {
   let installedToken = 'synthetic-test-token-not-server-authority';
   if (missingInstallerScenario(scenario)) {
     const { DockerWorkerIdentityAuthentication } = await import('../src/docker-worker-identity.js');
-    const issuerKey = new DockerRuntimeKey('/fixture/data/docker-runtime');
-    const issuer = new DockerWorkerIdentityAuthentication(issuerKey.instanceId, issuerKey.key, {
+    const issuerKey = nativeOffice().OfficeWorkerKey.open('/fixture/data/docker-runtime');
+    const issuer = new DockerWorkerIdentityAuthentication(issuerKey.instanceId, issuerKey, {
       keyCurrent: () => issuerKey.current(),
       binding: () => undefined,
     });

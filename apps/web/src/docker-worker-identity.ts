@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { isMultiUserMode } from './config/multiuser.js';
 /** Docker callback identity only. Company permissions and native effect custody remain independent. */
-import { nativeOffice } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeWorkerCredentials, type NativeWorkerKey } from './owner-auth/native-module.js';
 
 export const DOCKER_WORKER_IDENTITY_HEADER = 'x-reverie-worker-identity';
 const PARENT_HEADER = 'x-reverie-parent-session';
@@ -126,14 +126,16 @@ function requestWire(request: DockerWorkerIdentityRequest, keyCurrent: boolean):
  * is no request or environment key selector. The Rust codec uses this key in process.
  * Tokens may be delivered only through the owning private worker-home adapter. */
 export class DockerWorkerIdentityAuthentication {
-  readonly #credentials: InstanceType<ReturnType<typeof nativeOffice>['OfficeWorkerCredentials']>;
+  readonly #credentials: NativeWorkerCredentials;
   #closed = false;
   constructor(
     readonly instanceId: string,
-    key: Uint8Array,
+    key: Uint8Array | NativeWorkerKey,
     private readonly ports: DockerWorkerIdentityPorts
   ) {
-    this.#credentials = new (nativeOffice().OfficeWorkerCredentials)(instanceId, key);
+    this.#credentials = key instanceof Uint8Array
+      ? new (nativeOffice().OfficeWorkerCredentials)(instanceId, key)
+      : nativeOffice().OfficeWorkerKey.prototype.credentials.call(key);
   }
 
   /** Internal provisioning under an already captured real action. A token has no

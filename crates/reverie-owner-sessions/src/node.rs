@@ -13,6 +13,7 @@ pub mod journal;
 pub mod office;
 pub mod relations;
 pub mod worker_credential;
+pub mod worker_key;
 use napi_derive::napi;
 
 #[napi]

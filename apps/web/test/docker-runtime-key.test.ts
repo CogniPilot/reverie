@@ -1,8 +1,8 @@
-import { describe, it, expect, vi } from 'vitest';
+import { describe, it, expect } from 'vitest';
 import fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { DockerRuntimeKey } from '../src/docker-runtime-key.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { dockerWorkerClientFollowersPath } from '../src/docker-employee-runtime.js';
 import { WorkerClientFollowers } from '../src/worker-client-followers.js';
 function fixture() {
@@ -11,7 +11,7 @@ function fixture() {
 describe('private container-owned callback key', () => {
   it('stays current when the office records the laptop clients that follow its own', () => {
     const dir = fixture(),
-      key = new DockerRuntimeKey(dir),
+      key = nativeOffice().OfficeWorkerKey.open(dir),
       file = dockerWorkerClientFollowersPath(dir);
     expect(file.startsWith(dir + '/')).toBe(false);
     // The first ask of a laptop client writes the record; a write inside the key directory revoked the runtime.
@@ -25,27 +25,27 @@ describe('private container-owned callback key', () => {
   });
   it('initializes once and reopens the exact persisted key', () => {
     const dir = fixture(),
-      first = new DockerRuntimeKey(dir),
+      first = nativeOffice().OfficeWorkerKey.open(dir),
       id = first.instanceId,
-      bytes = first.key.toString('hex');
+      bytes = first.recoveryKey().key;
     expect(first.current()).toBe(true);
     first.close();
-    const second = new DockerRuntimeKey(dir);
+    const second = nativeOffice().OfficeWorkerKey.open(dir);
     expect(second.instanceId).toBe(id);
-    expect(second.key.toString('hex')).toBe(bytes);
+    expect(second.recoveryKey().key).toBe(bytes);
     second.close();
     fs.rmSync(dir, { recursive: true });
   });
   it('rejects an existing public directory without chmod repair', () => {
     const dir = fixture();
     fs.chmodSync(dir, 0o755);
-    expect(() => new DockerRuntimeKey(dir)).toThrow();
+    expect(() => nativeOffice().OfficeWorkerKey.open(dir)).toThrow();
     expect(fs.statSync(dir).mode & 0o777).toBe(0o755);
     fs.rmSync(dir, { recursive: true });
   });
   it('retains original FD and revokes on same-byte pathname replacement', () => {
     const dir = fixture(),
-      key = new DockerRuntimeKey(dir),
+      key = nativeOffice().OfficeWorkerKey.open(dir),
       path = join(dir, 'worker-identity.json'),
       body = fs.readFileSync(path);
     fs.renameSync(path, path + '.original');
@@ -56,7 +56,7 @@ describe('private container-owned callback key', () => {
   });
   it('revocation is sticky even when original inode is restored', () => {
     const dir = fixture(),
-      key = new DockerRuntimeKey(dir),
+      key = nativeOffice().OfficeWorkerKey.open(dir),
       path = join(dir, 'worker-identity.json');
     fs.renameSync(path, path + '.original');
     expect(key.current()).toBe(false);
@@ -69,14 +69,14 @@ describe('private container-owned callback key', () => {
     const dir = fixture();
     fs.writeFileSync(join(dir, 'target'), 'private', { mode: 0o600 });
     fs.symlinkSync(join(dir, 'target'), join(dir, 'worker-identity.json'));
-    expect(() => new DockerRuntimeKey(dir)).toThrow();
+    expect(() => nativeOffice().OfficeWorkerKey.open(dir)).toThrow();
     expect(fs.readFileSync(join(dir, 'target'), 'utf8')).toBe('private');
     fs.rmSync(dir, { recursive: true });
   });
   it('rejects nested duplicate or noncanonical private key records', () => {
     const dir = fixture();
     fs.writeFileSync(join(dir, 'worker-identity.json'), '{"version":1,"version":1}', { mode: 0o600 });
-    expect(() => new DockerRuntimeKey(dir)).toThrow();
+    expect(() => nativeOffice().OfficeWorkerKey.open(dir)).toThrow();
     fs.rmSync(dir, { recursive: true });
   });
 });
@@ -84,7 +84,7 @@ describe('private container-owned callback key', () => {
 describe('consuming original key closure', () => {
   it('a second successful cleanup never closes a descriptor reused by another owner', () => {
     const dir = fixture(),
-      key = new DockerRuntimeKey(dir);
+      key = nativeOffice().OfficeWorkerKey.open(dir);
     key.close();
     const other = fs.openSync(join(dir, 'unrelated'), 'w', 0o600);
     key.close();
@@ -92,38 +92,11 @@ describe('consuming original key closure', () => {
     fs.closeSync(other);
     fs.rmSync(dir, { recursive: true });
   });
-  it('retains a genuine consuming-close error and never retries the original numeric descriptor', () => {
-    const dir = fixture(),
-      key = new DockerRuntimeKey(dir),
-      native = fs.closeSync,
-      first = Error('unknown consuming close');
-    let injected = false;
-    const spy = vi.spyOn(fs, 'closeSync').mockImplementation((fd) => {
-      native(fd);
-      if (!injected) {
-        injected = true;
-        throw first;
-      }
-    });
-    let actual: unknown;
-    try {
-      key.close();
-    } catch (error) {
-      actual = error;
-    }
-    const calls = spy.mock.calls.length;
-    expect(actual).toBeInstanceOf(AggregateError);
-    expect(() => key.close()).toThrow(actual as Error);
-    expect(spy).toHaveBeenCalledTimes(calls);
-    expect(key.current()).toBe(false);
-    spy.mockRestore();
-    fs.rmSync(dir, { recursive: true });
-  });
 });
 describe('what a new office process would read, for the office’s own restart', () => {
   it('says the same identity is on disk after a change that revoked the key but left its bytes alone', () => {
     const dir = fixture(),
-      key = new DockerRuntimeKey(dir),
+      key = nativeOffice().OfficeWorkerKey.open(dir),
       stamp = key.stamp();
     expect(key.sameOnDisk()).toBe(true);
     // A file made beside the key changes the directory, which revokes the key for good.
@@ -134,7 +107,7 @@ describe('what a new office process would read, for the office’s own restart',
     // Reading changes nothing, and does not make the key current again.
     expect(key.stamp()).toBe(key.stamp());
     expect(key.current()).toBe(false);
-    const again = new DockerRuntimeKey(dir);
+    const again = nativeOffice().OfficeWorkerKey.open(dir);
     expect(again.instanceId).toBe(key.instanceId);
     again.close();
     key.close();
@@ -142,7 +115,7 @@ describe('what a new office process would read, for the office’s own restart',
   });
   it('says no when another key, no key or a public key is on disk, and creates nothing', () => {
     const dir = fixture(),
-      key = new DockerRuntimeKey(dir),
+      key = nativeOffice().OfficeWorkerKey.open(dir),
       path = join(dir, 'worker-identity.json'),
       body = fs.readFileSync(path, 'utf8');
     const other = JSON.parse(body) as { key: string };

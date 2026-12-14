@@ -156,6 +156,23 @@ interface NativeWorkerRequest {
   currentIssuer(observe: () => string | undefined): boolean;
 }
 
+export interface NativeWorkerCredentials {
+  issue(binding: string): string;
+  present(request: string): NativeWorkerRequest | null | undefined;
+  matchesDigest(binding: string, digest: string): boolean;
+  close(): void;
+}
+
+export interface NativeWorkerKey {
+  readonly instanceId: string;
+  credentials(): NativeWorkerCredentials;
+  recoveryKey(): { instanceId: string; key: string };
+  current(): boolean;
+  sameOnDisk(): boolean;
+  stamp(): string;
+  close(): void;
+}
+
 interface EmployeeObservation {
   id: string;
   session: string;
@@ -197,13 +214,9 @@ interface OfficeModule {
   officeChatDatabaseCheck(file: string): Promise<string>;
   officeChatDatabaseBackup(source: string, destination: string): Promise<string>;
   OfficePendingDeliveries: { open(file: string, recover: boolean): NativePendingDeliveries };
-  OfficeWorkerCredentials: new (instanceId: string, key: Uint8Array) => {
-    issue(binding: string): string;
-    present(request: string): NativeWorkerRequest | null | undefined;
-    matchesDigest(binding: string, digest: string): boolean;
-    close(): void;
-  };
+  OfficeWorkerCredentials: new (instanceId: string, key: Uint8Array) => NativeWorkerCredentials;
   OfficeWorkerRequest: abstract new (...args: never[]) => NativeWorkerRequest;
+  OfficeWorkerKey: { open(path: string): NativeWorkerKey; readonly prototype: NativeWorkerKey };
   admitOfficeRequest(input: OfficeRequest): unknown;
   admitLimitedRequest(route: OfficeRoute, restricted: boolean, mixedIdentity: boolean, sameOrigin: boolean, upgrade: boolean): unknown;
   classifyOfficeRoute(route: OfficeRoute): unknown;
@@ -256,7 +269,7 @@ export function nativeOffice(): OfficeModule {
     'isOfficeAppPage', 'officeRouteMatches', 'officeAdminRoutes', 'officeStatusPage', 'officeCaller',
     'officeRelated', 'officeCoordinated', 'officeUpward', 'officeEmployeeListed', 'officeSessionAccess',
     'officeBoardCoordinator', 'officeBoardPermissions',
-    'OfficeWorkerCredentials', 'OfficeWorkerRequest',
+    'OfficeWorkerCredentials', 'OfficeWorkerRequest', 'OfficeWorkerKey',
     'officeChatRoomAccess', 'officeChatRoomCommand', 'officeChatPreparePost', 'officeChatAppendAudit', 'officeChatMutateMessage',
     'officeOwnerAppendAudit',
     'officeChatInteraction', 'officeChatPollOpen', 'officeChatPinnedIndices',
