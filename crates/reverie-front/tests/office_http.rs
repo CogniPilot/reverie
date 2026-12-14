@@ -212,6 +212,22 @@ async fn native_owner_cookie_requires_origin_and_expires_across_epoch_and_restar
         running.me(&cookie).await.json["data"]["person"]["primary"],
         true
     );
+    for proof in [
+        "x-reverie-worker-identity",
+        "x-reverie-parent-session",
+        "x-reverie-service-token",
+    ] {
+        let mixed = running
+            .call(
+                "GET",
+                "/api/office/me",
+                "",
+                &[("cookie", &cookie), (proof, "foreign")],
+            )
+            .await;
+        assert_eq!(mixed.status, 403, "{proof}");
+        assert_eq!(mixed.json["error"], "Use your human login");
+    }
     let no_origin = running
         .call("POST", "/api/owner/logout", "", &[("cookie", &cookie)])
         .await;
@@ -354,15 +370,6 @@ async fn native_http_bounds_reject_foreign_authority_and_persist_retry() {
         .call("GET", "/api/office/me", "", &[("host", "external.invalid")])
         .await;
     assert_eq!(wrong_host.status, 421);
-    let mixed = running
-        .call(
-            "GET",
-            "/api/office/me",
-            "",
-            &[("cookie", &cookie), ("x-reverie-parent-session", "foreign")],
-        )
-        .await;
-    assert_eq!(mixed.status, 403);
     let large = running
         .call(
             "POST",

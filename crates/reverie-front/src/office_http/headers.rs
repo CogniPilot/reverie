@@ -101,6 +101,7 @@ fn mixed_identity(name: &header::HeaderName) -> bool {
         "authorization"
             | "x-reverie-service-token"
             | "x-reverie-parent-session"
+            | "x-reverie-worker-identity"
             | "x-reverie-hook-secret"
             | "x-reverie-hook-generation"
     ) || ["x-reverie-goal-", "x-reverie-recovery-"]
