@@ -3,6 +3,8 @@
 
 #[path = "office_http/factors.rs"]
 mod factors;
+#[path = "office_http/journal.rs"]
+mod journal;
 #[path = "office_http/people.rs"]
 mod people;
 

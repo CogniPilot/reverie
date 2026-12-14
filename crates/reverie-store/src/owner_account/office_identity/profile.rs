@@ -1,7 +1,7 @@
 //! Project the primary display name and avatar from the installed company settings.
 use super::{Document, RawValue, Value, invalid, js_json, owned_stamp};
 use crate::{error::Result, private_fs::Directory};
-use serde::Deserialize;
+use serde::{Deserialize, de::DeserializeOwned};
 use std::path::Path;
 
 #[derive(Default)]
@@ -46,7 +46,7 @@ fn avatar(path: &str) -> bool {
         && version.bytes().all(|byte| byte.is_ascii_digit())
 }
 
-pub fn primary_profile(root: &Path) -> Result<PrimaryProfile> {
+fn read_company<T: DeserializeOwned>(root: &Path) -> Result<Option<T>> {
     let file = Document {
         name: "company.json",
         lock: "company.json.lock",
@@ -56,9 +56,17 @@ pub fn primary_profile(root: &Path) -> Result<PrimaryProfile> {
     };
     let file = file.read_from(Directory::open_owner_writable(root)?)?;
     let Some(bytes) = file.existing() else {
+        return Ok(None);
+    };
+    serde_json::from_slice(bytes)
+        .map(Some)
+        .map_err(|_| invalid())
+}
+
+pub fn primary_profile(root: &Path) -> Result<PrimaryProfile> {
+    let Some(company) = read_company::<Company>(root)? else {
         return Ok(PrimaryProfile::default());
     };
-    let company: Company = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     let settings = company
         .settings
         .into_iter()
@@ -69,4 +77,28 @@ pub fn primary_profile(root: &Path) -> Result<PrimaryProfile> {
             avatar: entry.owner_avatar.filter(|path| avatar(path)),
         }),
     )
+}
+
+#[derive(Deserialize)]
+struct DirectoryView {
+    #[serde(default)]
+    employees: Vec<Employee>,
+}
+
+#[derive(Deserialize)]
+struct Employee {
+    id: String,
+    owner: Option<String>,
+}
+
+/// The single-office company view contains owner-free employee records only.
+pub fn primary_employee_exists(root: &Path, id: &str) -> Result<bool> {
+    let Some(company) = read_company::<DirectoryView>(root)? else {
+        return Ok(false);
+    };
+    let mut matches = company
+        .employees
+        .iter()
+        .filter(|row| row.owner.is_none() && row.id == id);
+    Ok(matches.next().is_some() && matches.next().is_none())
 }

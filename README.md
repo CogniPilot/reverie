@@ -73,6 +73,7 @@ reverie employees list
 reverie employees show "Casey Lee"
 reverie office plans show "Codex Gmail"
 reverie office people list --session-stdin --json
+reverie office journal show expert-casey --session-stdin --json
 ```
 
 Use `REVERIE_API_URL` with HTTPS or loopback HTTP. The native commands can use
@@ -87,6 +88,9 @@ Plans reads use the same visibility checks as the Plans page. With `--json`,
 account by exact label or ID. Quote labels with spaces.
 The People command uses an owner session and lists invited human accounts
 and the channels eligible for grants.
+The Journal command uses an owner session and the employee ID from the
+Company directory. To continue a journal page, supply the last entry ID
+with `--before`.
 Read the same shared channel history as a human browser with
 `reverie chat read "Office" --session-stdin --shared-office`.
 On a boxed employee laptop, use `reverie plans` or

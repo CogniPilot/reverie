@@ -2,6 +2,7 @@
 pub mod chat;
 mod employee;
 mod identity;
+mod journal;
 mod people;
 use clap::{Parser, Subcommand};
 use http::Uri;
@@ -51,6 +52,12 @@ enum Action {
         after_help = "Example  reverie office people list --session-stdin --json\nPipe your owner session to stdin. An employee token cannot list human accounts."
     )]
     People(people::Action),
+    /// Read an employee journal using the current owner session.
+    #[command(
+        subcommand,
+        after_help = "Example  reverie office journal show expert-casey --session-stdin --json\nUse the employee's full ID. A page with more entries gives the next --before cursor."
+    )]
+    Journal(journal::Action),
     /// Discover channels visible to this identity.
     Channels {
         #[command(subcommand)]
@@ -87,15 +94,19 @@ fn plans_path(action: &Option<Plans>) -> Result<String> {
             ));
         }
         path.push_str("&name=");
-        for byte in name.bytes() {
-            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
-                path.push(char::from(byte));
-            } else {
-                let _ = write!(path, "%{byte:02X}");
-            }
-        }
+        encode_component(&mut path, name);
     }
     Ok(path)
+}
+
+fn encode_component(path: &mut String, value: &str) {
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            path.push(char::from(byte));
+        } else {
+            let _ = write!(path, "%{byte:02X}");
+        }
+    }
 }
 
 fn plans_report(action: &Option<Plans>, data: &Value) -> Result<(Value, String)> {
@@ -417,18 +428,22 @@ fn run(
     origin: Origin<'_>,
     request: impl FnOnce(OfficeRequest<'_>) -> std::result::Result<String, ReadError>,
 ) -> Result<(String, String)> {
-    if matches!(args.command, Action::People(_)) && !args.session_stdin {
+    if matches!(args.command, Action::People(_) | Action::Journal(_)) && !args.session_stdin {
         return Err((
             "human_required",
             "Pipe an owner session with --session-stdin",
         ));
     }
     let (base, Credentials { session, headers }) = connection(args.session_stdin, origin)?;
-    let plans_path;
+    let dynamic_path;
     let path: &str = match (&args.command, &session) {
         (Action::Plans { command }, _) => {
-            plans_path = self::plans_path(command)?;
-            &plans_path
+            dynamic_path = self::plans_path(command)?;
+            &dynamic_path
+        }
+        (Action::Journal(command), _) => {
+            dynamic_path = journal::path(command)?;
+            &dynamic_path
         }
         (Action::Employees(_), _) => "/api/company",
         (Action::People(people::Action::List), _) => "/api/office/accounts",
@@ -453,6 +468,7 @@ fn run(
             return human_profile(&text);
         }
         Ok(text) if matches!(args.command, Action::People(_)) => return people::report(&text),
+        Ok(text) if matches!(args.command, Action::Journal(_)) => return journal::report(&text),
         Ok(text) => {
             let value: Value = serde_json::from_str(&text).map_err(|_| INVALID)?;
             if value["success"] != true {
@@ -467,6 +483,12 @@ fn run(
             return Err((
                 "plan_missing",
                 "No matching plan is visible to this session",
+            ));
+        }
+        Err(ReadError::Status(404)) if matches!(args.command, Action::Journal(_)) => {
+            return Err((
+                "employee_missing",
+                "No matching employee is visible to this owner",
             ));
         }
         Err(ReadError::Status(409)) if matches!(args.command, Action::Plans { .. }) => {

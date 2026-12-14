@@ -46,6 +46,24 @@ pub struct ReadRequest {
     query: ReadQuery,
 }
 
+impl ReadRequest {
+    /// The caller must admit the primary owner and resolve the employee first.
+    pub fn primary_owner_page(employee_id: String, before: Option<u64>, now: i64) -> Self {
+        Self {
+            scope: ReadScope {
+                owner: String::new(),
+                employee_id,
+                room_id: None,
+                project: None,
+            },
+            query: ReadQuery::OwnerPage {
+                before: before.map(|id| id as f64),
+            },
+            now,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(
     tag = "kind",

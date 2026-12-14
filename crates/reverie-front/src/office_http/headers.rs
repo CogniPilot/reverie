@@ -120,3 +120,22 @@ fn cookie_value<'a>(cookies: &'a str, name: &str) -> Result<Option<&'a str>, Pro
     }
     Ok(cookie)
 }
+
+pub(super) fn path_component(raw: &str, max_bytes: usize) -> Option<String> {
+    if raw.len() > max_bytes {
+        return None;
+    }
+    let mut bytes = raw.bytes();
+    let mut decoded = Vec::with_capacity(raw.len());
+    while let Some(byte) = bytes.next() {
+        let byte = if byte == b'%' {
+            let high = char::from(bytes.next()?).to_digit(16)?;
+            let low = char::from(bytes.next()?).to_digit(16)?;
+            u8::try_from(high * 16 + low).ok()?
+        } else {
+            byte
+        };
+        decoded.push(byte);
+    }
+    String::from_utf8(decoded).ok()
+}

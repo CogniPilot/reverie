@@ -66,22 +66,7 @@ fn room_query(query: Option<&str>) -> Option<RoomId> {
 }
 
 fn decode_id(raw: &str) -> Option<RoomId> {
-    if raw.len() > 1200 {
-        return None;
-    }
-    let mut bytes = raw.bytes();
-    let mut decoded = Vec::with_capacity(raw.len());
-    while let Some(byte) = bytes.next() {
-        let byte = if byte == b'%' {
-            let high = char::from(bytes.next()?).to_digit(16)?;
-            let low = char::from(bytes.next()?).to_digit(16)?;
-            u8::try_from(high * 16 + low).ok()?
-        } else {
-            byte
-        };
-        decoded.push(byte);
-    }
-    RoomId::try_from(String::from_utf8(decoded).ok()?).ok()
+    RoomId::try_from(super::headers::path_component(raw, 1200)?).ok()
 }
 
 #[derive(Serialize)]
