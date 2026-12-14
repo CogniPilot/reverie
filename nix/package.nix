@@ -97,7 +97,7 @@ let
       export NIX_TEST_FILE_WORKERS=$fileWorkers
       # Exercise the plan journal's import order before the long batches. A broken
       # schema here prevents recovery, even when the TypeScript build succeeds.
-      npm test -- test/test-suite-partition.test.ts test/test-selection.test.ts test/plan-move-owed-handoff.test.ts
+      npm test -- test/test-suite-partition.test.ts test/test-selection.test.ts test/plan-move-owed-handoff.test.ts test/docker-refusal-code-leaf.test.ts
       # From here every command runs even after one fails. The phase then fails once and lists each failed
       # command, so one run shows every failing batch and its files instead of only the first.
       checkFailures="$NIX_BUILD_TOP/reverie-console-check-failures"

@@ -1,4 +1,8 @@
-/** The shape every Docker refusal code has: the one rule for keeping and for publishing a code. */
+/**
+ * The shape of a Docker refusal code: the one rule for keeping a code beside a plan move's error and for publishing
+ * it. A leaf with no imports of the office's own modules, so every schema that checks a code can be built while any
+ * of them is still loading: the stores build their schemas when their module is evaluated.
+ */
 export const dockerRefusalCode = /^DOCKER_[A-Z][A-Z0-9]*(?:_[A-Z0-9]+){1,11}$/;
 export const DOCKER_REFUSAL_CODE_MAX = 96;
 

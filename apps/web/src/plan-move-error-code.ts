@@ -7,9 +7,7 @@ import { DockerEmployeeContinuationError } from './docker-employee-continuation.
 import { dockerResourceProbeRaceCode } from './docker-engine-command.js';
 import { DockerOwnerStopDiagnosticError } from './docker-owner-stop-status.js';
 import { PlanMoveError } from './plan-move.js';
-
 import { isDockerRefusalCode } from './docker-refusal-code.js';
-export { DOCKER_REFUSAL_CODE_MAX, dockerRefusalCode, isDockerRefusalCode } from './docker-refusal-code.js';
 
 /** The first coded refusal on the error or its causes, at most eight deep. */
 export function planMoveErrorCode(error: unknown): string | undefined {
