@@ -12,6 +12,7 @@ import {
   isDm,
   loadChatrooms,
   messageRecipients,
+  normalizeIcon,
   saveChatrooms,
   unreadFor,
   type ChatRoom,
@@ -72,6 +73,45 @@ describe('live room registry', () => {
     expect(result.room).toBe(pair);
     expect(store.setOrder([malformed.id, pair.id, channel.id])).toEqual([channel]);
     expect(channel.position).toBe(1);
+  });
+});
+
+describe('member transitions', () => {
+  it('refuses invalid room updates before changing the current member or inserting a new one', () => {
+    const store = new ChatroomStore();
+    const room = store.create('room', undefined, 0);
+    const current = store.addMember(room.id, A, { voice: true, goal: 'original' }, 1).member;
+    expect(() => store.addMember(room.id, B, { voice: true, postOnly: true }, 2)).toThrow(/post-only/);
+    expect(room.members).toEqual([current]);
+    expect(current.voice).toBe(true);
+    expect(() => store.setStatus(room.id, A, { goal: 'changed', avatar: 'https://example.com/foreign' }, 2))
+      .toThrow(/profile image/);
+    expect(current).toMatchObject({ goal: 'original', updatedAt: 1, voice: true });
+    const poller = store.addMember(room.id, B, { postOnly: true, pollingLead: true, voice: true, role: 'coordinator' }, 3);
+    expect(store.get(room.id)?.members[0]).toBe(current);
+    expect(current.voice).toBeUndefined();
+    expect(store.coordinator(room.id)).toBe(poller.member);
+    expect(poller.member).toMatchObject({ postOnly: true, voice: true, role: 'coordinator' });
+  });
+
+  it('accepts joined emoji and rejects control characters in the same profile validator', () => {
+    expect(normalizeIcon(' \t👩‍💻🙂 \t')).toBe('👩‍💻🙂');
+    expect(normalizeIcon('x\n')).toBeUndefined();
+    expect(normalizeIcon('x\u202e')).toBeUndefined();
+    expect(normalizeIcon('A\ud801')).toBe('A\ud801');
+    expect(normalizeIcon('👩🏽‍🚀𭉒\u0b54')).toBeUndefined();
+    const store = new ChatroomStore();
+    const room = store.create('room', undefined, 0);
+    const { member } = store.addMember(room.id, A, { icon: ' 👩‍💻 ' }, 1);
+    expect(member.icon).toBe('👩‍💻');
+    expect(store.setStatus(room.id, A, {
+      icon: '', avatar: '/api/avatars/abc-123?v=7', goal: 'x'.repeat(499) + '😀',
+      away: 'x'.repeat(499) + ' y',
+    }, 2)).toBe(member);
+    expect(member.icon).toBeUndefined();
+    expect(member.avatar).toBe('/api/avatars/abc-123?v=7');
+    expect(member.goal.charCodeAt(499)).toBe(0xd83d);
+    expect(member.away).toBe('x'.repeat(499));
   });
 });
 

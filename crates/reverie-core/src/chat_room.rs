@@ -1,5 +1,8 @@
 //! Chat room directory, settings and membership limits.
+mod profile;
+
 use crate::chat_message::trim;
+pub use profile::{avatar_url, normalize_icon, synopsis};
 use std::collections::{HashMap, HashSet};
 
 pub const MAX_ROOMS: usize = 50;
@@ -28,6 +31,13 @@ pub enum Refusal {
     PairJoin,
     MemberLimit,
     InitialMemberLimit,
+    MissingMember,
+    StatusMembership,
+    CoordinatorMembership,
+    PostOnlyVoice,
+    PostOnlyCoordinator,
+    InvalidIcon,
+    InvalidAvatar,
 }
 
 /// A direct message has at least two participants. This is the legacy

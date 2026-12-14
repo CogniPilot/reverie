@@ -12,6 +12,7 @@
 import { randomUUID } from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 export const MAX_AVATAR_BYTES = 256 * 1024;
 const SESSION_ID = /^[A-Za-z0-9][A-Za-z0-9-]{0,99}$/;
@@ -22,7 +23,9 @@ const EXTENSIONS: Record<string, string> = {
   'image/webp': 'webp',
 };
 /** A rendered avatar reference: only ever a URL of this route, never a client-chosen address. */
-export const AVATAR_URL = /^\/api\/avatars\/[A-Za-z0-9][A-Za-z0-9-]{0,99}\?v=\d{1,16}$/;
+export function isAgentAvatarUrl(url: string): boolean {
+  return nativeOffice().officeAgentAvatarUrl(url);
+}
 
 export class AvatarError extends Error {
   constructor(
@@ -65,7 +68,7 @@ export function avatarUrl(sessionId: string, version: number): string {
 
 /** The stored-image key a recorded avatar URL names, or undefined for anything else. */
 export function avatarKey(url: string | undefined): string | undefined {
-  if (!url || !AVATAR_URL.test(url)) return undefined;
+  if (!url || !isAgentAvatarUrl(url)) return undefined;
   return url.slice('/api/avatars/'.length, url.indexOf('?'));
 }
 

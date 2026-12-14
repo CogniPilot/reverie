@@ -1,9 +1,9 @@
 use super::{
-    Invalid, Result, equal, flag, kind, list, number, object, optional_text, participants,
-    placement, put, signed_bound, string, text, units,
+    Invalid, Result, equal, flag, kind, number, object, optional_text, participants, placement,
+    put, signed_bound, string, text, units,
 };
 use crate::js_json::{Object, Value};
-use reverie_core::chat_room::{self, Join, Kind, Wake};
+use reverie_core::chat_room::{self, Kind, Wake};
 
 pub(super) fn settings(action: &str, command: &Object) -> Result<Value> {
     let room = object(command.get("room"))?;
@@ -101,41 +101,5 @@ fn removable_text(value: &[u16]) -> Value {
         Value::Null
     } else {
         units(value)
-    }
-}
-
-pub(super) fn roster(action: &str, command: &Object) -> Result<Value> {
-    if action == "initialMembers" {
-        chat_room::check_initial_members(count(command.get("count"))?)?;
-        return Ok(Value::Null);
-    }
-    let room = object(command.get("room"))?;
-    let dm = participants(room)?;
-    let kind = kind(&dm);
-    let member = text(command.get("member"))?;
-    let next = match action {
-        "join" => chat_room::join(
-            kind,
-            Join {
-                member,
-                coordinator: flag(command.get("coordinator"))?,
-                existing: flag(command.get("existing"))?,
-                archived: flag(command.get("archived"))?,
-                member_count: count(command.get("count"))?,
-            },
-        )?,
-        "depart" => chat_room::depart(kind, member),
-        "replace" => chat_room::replace(kind, member, text(command.get("successor"))?),
-        _ => return Err(Invalid::Request.into()),
-    };
-    Ok(next.map_or(Value::Null, |next| list(&next)))
-}
-
-fn count(value: Option<&Value>) -> std::result::Result<usize, Invalid> {
-    let value = number(value)?;
-    if value.is_finite() && value >= 0.0 && value.fract() == 0.0 && value <= f64::from(u32::MAX) {
-        Ok(value as usize)
-    } else {
-        Err(Invalid::Request)
     }
 }

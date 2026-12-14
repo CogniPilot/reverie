@@ -47,9 +47,12 @@ fn pair_reuse_tolerates_unrelated_legacy_records_without_generating_an_id() {
 
 #[test]
 fn roster_change_checks_limits_before_adding_a_group_participant() {
-    let command = r#"{"op":"join","room":{"kind":"dm","dm":["a","b","user"]},"member":"c","count":50,"coordinator":false,"archived":false,"existing":false}"#;
+    let members = ["{}"; 50].join(",");
+    let command = format!(
+        r#"{{"op":"join","room":{{"kind":"dm","dm":["a","b","user"],"members":[{members}]}},"member":"c","now":1,"options":{{}}}}"#
+    );
     assert_eq!(
-        execute(command).unwrap(),
+        execute(&command).unwrap(),
         r#"{"code":"CONFLICT","error":"At most 50 members"}"#
     );
 }

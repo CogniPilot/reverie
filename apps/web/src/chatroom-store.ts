@@ -29,7 +29,6 @@
 
 import { recentMessages } from './chat-window.js';
 import { nativeOffice } from './owner-auth/native-module.js';
-import { AVATAR_URL } from './agent-avatars.js';
 import type { RoomOverride } from './roles.js';
 import fs from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -233,63 +232,10 @@ export function shownMessage(m: ChatMessage): ChatMessage {
 export const MAX_MESSAGE_CHARS = 8000;
 /** Pinned messages in one room. */
 export const MAX_PINS = 10;
-export const MAX_SYNOPSIS_CHARS = 500;
 
-export const MAX_ICON_GRAPHEMES = 2;
-export const MAX_ICON_CHARS = 16;
-
-/**
- * Characters an icon may not contain: controls, line/paragraph separators, and
- * invisible format characters (zero-width spaces, bidi overrides and isolates)
- * that would alter how the name beside the avatar renders. The two format
- * characters emoji are built from stay allowed: ZWJ (U+200D, joined emoji
- * sequences) and tag characters (U+E0020-E007F, subdivision flags).
- */
-const HIDDEN_ICON_CHARS = /[\p{Cc}\p{Zl}\p{Zp}]|(?![\u200d\u{e0020}-\u{e007f}])\p{Cf}/u;
-const ICON_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
-
-/**
- * Normalise an avatar icon: trimmed, at most two user-perceived characters (an
- * emoji with modifiers counts as one), no control characters. `''` clears it.
- * Returns undefined for anything that does not fit, so callers can refuse it.
- */
+// Validate icons through the same rule used when a member's profile is saved.
 export function normalizeIcon(raw: string): string | undefined {
-  // Checked on the raw input: trim() would silently drop a line separator.
-  if (HIDDEN_ICON_CHARS.test(raw.replace(/^[ \t]+|[ \t]+$/g, ''))) return undefined;
-  const text = raw.trim();
-  if (!text) return '';
-  if (text.length > MAX_ICON_CHARS) return undefined;
-  const graphemes = [...ICON_SEGMENTER.segment(text)];
-  return graphemes.length <= MAX_ICON_GRAPHEMES ? text : undefined;
-}
-
-/** Set ('' clears) a member's profile image; only a URL of the avatar route is ever stored. */
-function setAvatar(member: ChatMember, avatar: string): void {
-  if (!avatar) delete member.avatar;
-  else if (AVATAR_URL.test(avatar)) member.avatar = avatar;
-  else throw new ChatroomError('Not a profile image of this server', 'INVALID_INPUT');
-}
-
-function setIcon(member: ChatMember, icon: string): void {
-  if (icon) member.icon = icon;
-  else delete member.icon;
-}
-
-/** A room has at most ONE voice member: marking one clears every other. */
-function setVoice(room: ChatRoom, member: ChatMember, voice: boolean, pollingLead = false): void {
-  if (voice && member.postOnly && !pollingLead) throw new ChatroomError('A post-only member cannot be the voice', 'INVALID_INPUT');
-  if (voice) {
-    for (const other of room.members) if (other !== member) delete other.voice;
-    member.voice = true;
-  } else {
-    delete member.voice;
-  }
-}
-
-function iconOrThrow(raw: string): string {
-  const icon = normalizeIcon(raw);
-  if (icon === undefined) throw new ChatroomError('An icon is one emoji or at most two characters', 'INVALID_INPUT');
-  return icon;
+  return nativeOffice().officeChatNormalizeIcon(raw) ?? undefined;
 }
 
 /** Deterministic accent hue (0-359) for a session id, so every avatar looks assigned. */
@@ -325,9 +271,39 @@ export function assertInitialRoomMembers(count: number): void {
   roomCommand<null>({ op: 'initialMembers', count });
 }
 
-function clip(text: string, max: number): string {
-  const trimmed = text.trim();
-  return trimmed.length > max ? trimmed.slice(0, max) : trimmed;
+function applyFields(record: object, patch: Record<string, unknown>): void {
+  for (const [key, value] of Object.entries(patch)) {
+    if (value === null) Reflect.deleteProperty(record, key);
+    else Reflect.set(record, key, value);
+  }
+}
+
+interface RosterChanges {
+  patches: Array<[number, Record<string, unknown>]>;
+  created?: ChatMember;
+  keep?: number[];
+  dm?: string[];
+  selected?: number;
+  changed: boolean;
+}
+
+function changeRoster(room: ChatRoom, command: object): { member?: ChatMember; added: boolean; changed: boolean } {
+  const { kind, dm, archivedAt, members } = room;
+  const result = roomCommand<RosterChanges>({ ...command, room: { kind, dm, archivedAt, members } });
+  if (result.created) members.push(result.created);
+  for (const [index, patch] of result.patches) applyFields(members[index], patch);
+  if (result.keep) room.members = result.keep.map(index => members[index]);
+  if (result.dm) room.dm = result.dm;
+  return {
+    member: result.selected === undefined ? undefined : members[result.selected],
+    added: result.created !== undefined,
+    changed: result.changed,
+  };
+}
+
+function requiredRosterMember(result: { member?: ChatMember }): ChatMember {
+  if (!result.member) throw new Error('Rust roster transition did not select a member');
+  return result.member;
 }
 
 export const MAX_REPLY_TARGETS = 8;
@@ -405,10 +381,7 @@ export class ChatroomStore {
       ...change,
       room: { kind, dm, userReadAt, archivedAt },
     });
-    for (const [key, value] of Object.entries(patch)) {
-      if (value === null) Reflect.deleteProperty(room, key);
-      else Reflect.set(room, key, value);
-    }
+    applyFields(room, patch);
     return room;
   }
 
@@ -437,11 +410,7 @@ export class ChatroomStore {
 
   /** Set one member's own notification choice (`all` removes it). */
   setNotify(roomId: string, sessionId: string, mode: 'all' | 'mentions'): ChatMember {
-    const member = this.require(roomId).members.find((m) => m.sessionId === sessionId);
-    if (!member) throw new ChatroomError('No such member', 'NOT_FOUND');
-    if (mode === 'mentions') member.notify = 'mentions';
-    else delete member.notify;
-    return member;
+    return requiredRosterMember(changeRoster(this.require(roomId), { op: 'notify', member: sessionId, mode }));
   }
 
   /** Make an ordinary room public or private. */
@@ -506,109 +475,23 @@ export class ChatroomStore {
     options: { role?: ChatRole; goal?: string; icon?: string; voice?: boolean; postOnly?: boolean; addedBy?: string; pollingLead?: boolean } = {},
     now = Date.now()
   ): { member: ChatMember; added: boolean } {
-    const room = this.require(roomId);
-    const existing = room.members.find((m) => m.sessionId === sessionId);
-    const { kind, dm } = room;
-    const participants = roomCommand<string[] | null>({
-      op: 'join', room: { kind, dm }, member: sessionId, existing: Boolean(existing),
-      coordinator: options.role === 'coordinator', archived: Boolean(room.archivedAt), count: room.members.length,
-    });
-    if (existing) {
-      if (options.goal !== undefined) existing.goal = clip(options.goal, MAX_SYNOPSIS_CHARS);
-      if (options.icon !== undefined) setIcon(existing, iconOrThrow(options.icon));
-      if (options.voice !== undefined) setVoice(room, existing, options.voice, options.pollingLead);
-      if (options.role === 'coordinator') this.setCoordinator(roomId, sessionId, now, options.pollingLead);
-      existing.updatedAt = now;
-      return { member: existing, added: false };
-    }
-    const member: ChatMember = {
-      sessionId,
-      role: 'agent',
-      goal: clip(options.goal ?? '', MAX_SYNOPSIS_CHARS),
-      ...(options.icon ? { icon: iconOrThrow(options.icon) || undefined } : {}),
-      ...(options.postOnly ? { postOnly: true as const } : {}),
-      ...(options.addedBy ? { addedBy: options.addedBy } : {}),
-      progress: '',
-      joinedAt: now,
-      updatedAt: now,
-    };
-    room.members.push(member);
-    if (participants !== null) room.dm = participants;
-    if (options.voice) setVoice(room, member, true, options.pollingLead);
-    if (options.role === 'coordinator') this.setCoordinator(roomId, sessionId, now, options.pollingLead);
-    return { member, added: true };
+    const result = changeRoster(this.require(roomId), { op: 'join', member: sessionId, options, now });
+    return { member: requiredRosterMember(result), added: result.added };
   }
 
   removeMember(roomId: string, sessionId: string): boolean {
-    const room = this.require(roomId);
-    const { kind, dm } = room;
-    const participants = roomCommand<string[] | null>({ op: 'depart', room: { kind, dm }, member: sessionId });
-    const before = room.members.length;
-    room.members = room.members.filter((m) => m.sessionId !== sessionId);
-    if (participants !== null) room.dm = participants;
-    return room.members.length !== before;
+    return changeRoster(this.require(roomId), { op: 'depart', member: sessionId }).changed;
   }
 
-  /**
-   * A session was replaced by its successor (a plan switch starts a new session): in every room it is in, `newId` takes its place with
-   * the same role (coordinator included), goal, progress, icon, voice and notify setting, and a direct message's participant list
-   * follows. Messages already written keep the old session's name. If `newId` is already a member the old one is removed, handing over the coordinator
-   * seat and any goal, progress, icon, voice, notify or away note the successor has not set itself. `rooms` limits it to the rooms the caller may touch. Returns the rooms that changed.
-   */
+  /** Transfer the seat and its inherited settings to a successor in the rooms the caller may touch. */
   replaceMember(oldId: string, newId: string, rooms: ChatRoom[]): ChatRoom[] {
-    const changed: ChatRoom[] = [];
-    for (const room of rooms) {
-      const old = room.members.find((m) => m.sessionId === oldId);
-      if (!old) continue;
-      const { kind, dm } = room;
-      const participants = roomCommand<string[] | null>({
-        op: 'replace', room: { kind, dm }, member: oldId, successor: newId,
-      });
-      const already = room.members.find((m) => m.sessionId === newId);
-      if (already) {
-        if (old.role === 'coordinator') already.role = 'coordinator';
-        // A successor made with its parent's header is already in the parent's rooms, empty: it inherits what the old one had set,
-        // but keeps anything it set itself.
-        if (!already.goal && old.goal) already.goal = old.goal;
-        if (!already.progress && old.progress) already.progress = old.progress;
-        if (!already.icon && !already.avatar) {
-          if (old.icon) already.icon = old.icon;
-          if (old.avatar) already.avatar = old.avatar;
-        }
-        if (old.voice && !already.voice) already.voice = true;
-        if (old.notify && !already.notify) already.notify = old.notify;
-        if (old.away && !already.away) already.away = old.away;
-        already.updatedAt = Date.now();
-        room.members = room.members.filter((m) => m !== old);
-      } else {
-        old.sessionId = newId;
-        old.updatedAt = Date.now();
-      }
-      if (participants !== null) room.dm = participants;
-      changed.push(room);
-    }
-    return changed;
+    return rooms.filter(room =>
+      changeRoster(room, { op: 'replace', member: oldId, successor: newId, now: Date.now() }).changed);
   }
 
-  /** Appoint `sessionId` (a member) as coordinator, demoting any other; `null` clears it. */
+  /** Appoint a coordinator, or clear the role with null. */
   setCoordinator(roomId: string, sessionId: string | null, now = Date.now(), pollingLead = false): ChatMember | undefined {
-    const room = this.require(roomId);
-    if (isDm(room) && sessionId !== null)
-      throw new ChatroomError('A direct message has no coordinator', 'INVALID_INPUT');
-    if (sessionId !== null && !room.members.some((m) => m.sessionId === sessionId)) {
-      throw new ChatroomError('The coordinator must be a member of the room', 'INVALID_INPUT');
-    }
-    if (!pollingLead && room.members.some((m) => m.sessionId === sessionId && m.postOnly)) {
-      throw new ChatroomError('A post-only member cannot coordinate', 'INVALID_INPUT');
-    }
-    let appointed: ChatMember | undefined;
-    for (const m of room.members) {
-      const next: ChatRole = m.sessionId === sessionId ? 'coordinator' : 'agent';
-      if (m.role !== next) m.updatedAt = now;
-      m.role = next;
-      if (next === 'coordinator') appointed = m;
-    }
-    return appointed;
+    return changeRoster(this.require(roomId), { op: 'appoint', member: sessionId, now, pollingLead }).member;
   }
 
   setStatus(
@@ -618,20 +501,7 @@ export class ChatroomStore {
     now = Date.now(),
     pollingLead = false
   ): ChatMember {
-    const member = this.member(roomId, sessionId);
-    if (!member) throw new ChatroomError('Not a member of this room', 'NOT_FOUND');
-    if (status.goal !== undefined) member.goal = clip(status.goal, MAX_SYNOPSIS_CHARS);
-    if (status.progress !== undefined) member.progress = clip(status.progress, MAX_SYNOPSIS_CHARS);
-    if (status.away !== undefined) {
-      const away = clip(status.away, MAX_SYNOPSIS_CHARS).trim();
-      if (away) member.away = away;
-      else delete member.away;
-    }
-    if (status.icon !== undefined) setIcon(member, iconOrThrow(status.icon));
-    if (status.avatar !== undefined) setAvatar(member, status.avatar);
-    if (status.voice !== undefined) setVoice(this.require(roomId), member, status.voice, pollingLead);
-    member.updatedAt = now;
-    return member;
+    return requiredRosterMember(changeRoster(this.require(roomId), { op: 'status', member: sessionId, options: status, now, pollingLead }));
   }
 
   post(

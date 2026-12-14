@@ -1,6 +1,7 @@
 //! JSON boundary for room directory commands and room state transitions.
 mod directory;
 mod mutation;
+mod roster;
 #[cfg(test)]
 mod tests;
 
@@ -55,7 +56,9 @@ fn run(value: Value) -> Result<Value> {
     let command = object(Some(&value))?;
     let action = String::from_utf16(text(command.get("op"))?).map_err(|_| Invalid::Request)?;
     match action.as_str() {
-        "join" | "depart" | "replace" | "initialMembers" => mutation::roster(&action, command),
+        "join" | "depart" | "replace" | "initialMembers" | "appoint" | "notify" | "status" => {
+            roster::execute(&action, command)
+        }
         _ => mutation::settings(&action, command),
     }
 }
@@ -136,6 +139,19 @@ fn fixed_refusal(refusal: Refusal) -> Option<(&'static str, &'static str)> {
             "CONFLICT",
             "A two-person direct message stays between those two",
         ),
+        MissingMember => ("NOT_FOUND", "No such member"),
+        StatusMembership => ("NOT_FOUND", "Not a member of this room"),
+        CoordinatorMembership => (
+            "INVALID_INPUT",
+            "The coordinator must be a member of the room",
+        ),
+        PostOnlyVoice => ("INVALID_INPUT", "A post-only member cannot be the voice"),
+        PostOnlyCoordinator => ("INVALID_INPUT", "A post-only member cannot coordinate"),
+        InvalidIcon => (
+            "INVALID_INPUT",
+            "An icon is one emoji or at most two characters",
+        ),
+        InvalidAvatar => ("INVALID_INPUT", "Not a profile image of this server"),
         RoomLimit | DirectLimit | ParticipantLimit | MemberLimit | InitialMemberLimit => {
             return None;
         }

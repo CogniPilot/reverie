@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { EmployeeRecoveryOperation } from './employee-recovery-operation.js';
 import { OWNER_AVATAR_URL } from './owner-avatar.js';
 import { normalizeIcon } from './chatroom-store.js';
-import { AVATAR_URL } from './agent-avatars.js';
+import { isAgentAvatarUrl } from './agent-avatars.js';
 import { PRONOUNS_MAX, pronounsProblem } from './pronouns.js';
 import { EmployeeVoiceSchema } from './employee-voice.js';
 import { SESSION_MODEL_ID_PATTERN } from './types/session.js';
@@ -66,7 +66,7 @@ export const EmployeeSchema = z
     name: text,
     icon: z.string().refine((s) => !!normalizeIcon(s), 'Choose a valid icon'),
     /** Profile image (`/api/avatars/<id>?v=<ms>`), set through the avatar routes only. */
-    avatar: z.string().regex(AVATAR_URL).optional(),
+    avatar: z.string().refine(isAgentAvatarUrl, 'Invalid').optional(),
     /** Owner-selected avatar background; absent retains the automatic identity color. */
     avatarBackground: z.union([z.string().regex(/^#[0-9a-fA-F]{6}$/), z.literal('transparent')]).optional(),
     position: text,
@@ -517,7 +517,7 @@ export const CompanyStateSchema = z.object({
         owner: z.string().optional(),
         name: z.string().max(100),
         icon: z.string().max(16),
-        avatar: z.string().regex(AVATAR_URL).optional(),
+        avatar: z.string().refine(isAgentAvatarUrl, 'Invalid').optional(),
         channelId: text.optional(),
         createdAt: z.number(),
       })

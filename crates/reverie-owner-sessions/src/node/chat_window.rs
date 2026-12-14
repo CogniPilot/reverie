@@ -2,6 +2,7 @@
 use napi::bindgen_prelude::{Function, Utf16String};
 use napi_derive::napi;
 use reverie_contracts::{chat_post, chat_room, js_json};
+use reverie_core::chat_room::{avatar_url, normalize_icon};
 use reverie_core::chat_window::{
     Cursor, Message, OwnerHistory, ReadPlan, RoomAccess, Sender, crossing, read_plan,
     recent_indices, room_access, unread_page,
@@ -17,6 +18,16 @@ pub struct OfficePreparedPost {
 #[napi]
 pub fn office_chat_room_command(request: String) -> napi::Result<String> {
     chat_room::execute(&request).map_err(|error| napi::Error::from_reason(error.to_string()))
+}
+
+#[napi]
+pub fn office_chat_normalize_icon(raw: Utf16String) -> Option<Utf16String> {
+    normalize_icon(&raw).map(|icon| Utf16String::from(icon.to_vec()))
+}
+
+#[napi]
+pub fn office_agent_avatar_url(raw: Utf16String) -> bool {
+    avatar_url(&raw)
 }
 
 pub(super) fn new_chat_id() -> Result<String, String> {
