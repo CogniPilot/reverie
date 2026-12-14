@@ -4,7 +4,6 @@ import { createRequire } from 'node:module';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { nativeOffice } from '../src/owner-auth/native-module.js';
 const require = createRequire(import.meta.url);
 import {
   EmployeeJournalError, EmployeeJournalStore, JOURNAL_IMPORT_MAX, JOURNAL_PROJECT_SAVES_PER_DAY, JOURNAL_SAVES_PER_HOUR, projectInterpretation, RECALL_MAX_BYTES, RECALL_MAX_ENTRIES, validateDraft,
@@ -14,8 +13,6 @@ import {
 const ROOM = 'room-one';
 const OWNER = 'owner';
 const SELF = 'employee-one';
-const readOnlyRequest = (text: string) => nativeOffice().officeJournalTurn(text, false, false).readOnly;
-const asksToRemember = (text: string) => nativeOffice().officeJournalTurn(text, false, false).asksToRemember;
 
 describe('employee journal store', () => {
   let clock: number; let store: EmployeeJournalStore; let messages: Map<string, JournalMessage>;
@@ -282,6 +279,19 @@ describe('employee journal store', () => {
   });
 
   it('recognizes explicit read-only and remember phrases only', () => {
+    let turn = 0;
+    const saveFor = (text: string, withReason = false) => {
+      const turnId = `intent-${++turn}`;
+      message(turnId, text, 200);
+      return store.save(OWNER, SELF, { roomId: ROOM, turnId,
+        draft: draft(withReason ? { annotations: { reason: 'record the decision' } } : {}) }, read);
+    };
+    const readOnlyRequest = (text: string) => {
+      try { saveFor(text, true); return false; } catch (error) {
+        if (error instanceof EmployeeJournalError && error.code === 'JOURNAL_READ_ONLY') return true;
+        throw error;
+      }
+    };
     expect(readOnlyRequest('This is read-only, please.')).toBe(true);
     expect(readOnlyRequest("Don't write anything yet")).toBe(true);
     expect(readOnlyRequest('Write it up when you can')).toBe(false);
@@ -293,8 +303,8 @@ describe('employee journal store', () => {
     for (const work of ['Next task, as a **read-only diagnosis** for now.', 'Keep it read-only from source.', 'one read-only data point, not a qualification',
       'or a --turn not addressed to you (the read-only gate)', 'a bounded read-only inventory', 'a read-only review of the exact diff'])
       expect(readOnlyRequest(work)).toBe(false);
-    expect(asksToRemember('Please remember this')).toBe(true);
-    expect(asksToRemember('Do you remember the review?')).toBe(false);
+    expect(saveFor('Please remember this').status).toBe('committed');
+    expect(refusal(() => saveFor('Do you remember the review?')).code).toBe('JOURNAL_NEEDS_REASON');
   });
 
   it('saves with every gate passing, replays the same turn and refuses different content for it', () => {

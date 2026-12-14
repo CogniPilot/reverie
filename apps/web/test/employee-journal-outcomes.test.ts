@@ -3,7 +3,7 @@
  * or decision turned out. The state is derived, never stored on the promise, and every view derives it only from the
  * entries it may see.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import { createRequire } from 'node:module';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,7 +20,7 @@ const ROOM = 'room-a';
 const OTHER_ROOM = 'room-b';
 const HOUR = 3_600_000;
 const dirs: string[] = [];
-afterEach(() => { vi.restoreAllMocks(); for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
 
 function fixture() {
   const dir = mkdtempSync(join(tmpdir(), 'journal-outcomes-'));
@@ -77,18 +77,32 @@ describe('journal promises and outcomes', () => {
     f.close();
   });
 
-  it('decides a close again under the write lock, so a stale first check cannot commit a second close', () => {
+  it('refuses a competing close committed while the first save observes chat', () => {
     const f = fixture();
     const promise = f.save('I will rotate the deploy key.', { tags: ['promise'] });
-    f.save('Rotated the deploy key.', { annotations: { outcomeOf: { entry: promise, status: 'done' } } });
-    // A first check that ran before another save closed the promise: it saw the promise open.
-    const store = f.store() as unknown as { outcomeRefusal: (...args: unknown[]) => unknown };
-    const real = store.outcomeRefusal.bind(store);
-    vi.spyOn(store, 'outcomeRefusal').mockImplementationOnce(() => undefined).mockImplementation(real);
-    const raced = f.refusal(() => f.save('Rotated it again.', { annotations: { outcomeOf: { entry: promise, status: 'done' } } }));
-    expect(raced).toMatchObject({ status: 409, code: 'JOURNAL_OUTCOME_CONFLICT' });
-    expect(f.rows()).toHaveLength(1);
-    f.close();
+    const other = EmployeeJournalStore.open(f.file, f.now);
+    const candidate = (turnId: string) => ({
+      roomId: ROOM, turnId, draft: { text: 'Rotated the deploy key.', tags: ['decision'],
+        sources: [{ ref: 'fixture outcome report' }], annotations: { outcomeOf: { entry: promise, status: 'done' } } },
+    });
+    const winner = 't-winner', contender = 't-contender';
+    for (const id of [winner, contender]) {
+      f.messages.set(`${ROOM}/${id}`, { id, roomId: ROOM, at: f.now(), text: 'Remember this: the key was rotated.', fromSelf: false });
+    }
+    try {
+      const raced = f.refusal(() => f.store().save(OWNER, SELF, candidate(contender), (room, id) => {
+        if (id === contender) other.save(OWNER, SELF, candidate(winner), f.read);
+        return f.read(room, id);
+      }));
+      expect(raced).toMatchObject({ status: 409, code: 'JOURNAL_OUTCOME_CONFLICT' });
+      expect(f.rows()).toHaveLength(1);
+      expect(f.store().receipt(OWNER, SELF, contender)).toMatchObject({ status: 'not_found',
+        attempts: [{ outcome: 'refused', gates: expect.arrayContaining([{ gate: 'links', outcome: 'fail', detail: expect.any(String) }]) }],
+      });
+    } finally {
+      other.close();
+      f.close();
+    }
   });
 
   it('changes a close only by a same-target correction with a reason, and refuses a competing correction', () => {

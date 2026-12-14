@@ -1,8 +1,9 @@
-use super::draft::units;
+use super::{Error, draft::units};
 use reverie_contracts::js_json::{self, Object, Value};
+use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
-pub struct EncodedPayload {
+pub(super) struct EncodedPayload {
     pub text: String,
     pub sha256: String,
     pub private_index: String,
@@ -10,13 +11,16 @@ pub struct EncodedPayload {
 }
 
 /// Receipts hash exactly the bytes written by the original JavaScript store.
-pub fn encode_payload(wire: &str) -> Option<EncodedPayload> {
+#[cfg(test)]
+fn encode_payload(wire: &str) -> Option<EncodedPayload> {
     let value = js_json::parse(wire, 16).ok()?;
-    let Value::Object(draft) = object(&value)?.get("draft")? else {
-        return None;
-    };
+    encode_value(&value)
+}
+
+pub(super) fn encode_value(value: &Value) -> Option<EncodedPayload> {
+    let draft = object(value)?.get("draft").and_then(object)?;
     let mut text = String::new();
-    canonical(&value, &mut text);
+    canonical(value, &mut text);
     Some(EncodedPayload {
         sha256: format!("{:x}", Sha256::digest(text.as_bytes())),
         text,
@@ -55,9 +59,10 @@ fn canonical(value: &Value, output: &mut String) {
     }
 }
 
-pub fn index_text(wire: &str, private: bool) -> Option<String> {
-    let draft = js_json::parse(wire, 16).ok()?;
-    build_index(object(&draft)?, private)
+pub(super) fn index_from_payload(wire: &str, private: bool) -> Option<String> {
+    let payload = js_json::parse(wire, 16).ok()?;
+    let draft = object(&payload)?.get("draft").and_then(object)?;
+    build_index(draft, private)
 }
 
 fn build_index(draft: &Object, private: bool) -> Option<String> {
@@ -81,18 +86,18 @@ fn build_index(draft: &Object, private: bool) -> Option<String> {
     Some(parts.join(" "))
 }
 
-fn text(value: &Value) -> Option<String> {
+pub(super) fn text(value: &Value) -> Option<String> {
     units(value).map(String::from_utf16_lossy)
 }
 
-fn object(value: &Value) -> Option<&Object> {
+pub(super) fn object(value: &Value) -> Option<&Object> {
     match value {
         Value::Object(object) => Some(object),
         _ => None,
     }
 }
 
-fn array(value: &Value) -> Option<&[Value]> {
+pub(super) fn array(value: &Value) -> Option<&[Value]> {
     match value {
         Value::Array(items) => Some(items),
         _ => None,
@@ -104,6 +109,28 @@ fn add_texts(parts: &mut Vec<String>, value: &Value) -> Option<()> {
         parts.push(text(item)?);
     }
     Some(())
+}
+
+pub(super) fn string(value: &str) -> Value {
+    Value::String(value.encode_utf16().collect())
+}
+
+pub(super) fn set(object: &mut Object, name: &str, value: Value) {
+    object.insert(name.encode_utf16().collect(), value);
+}
+
+pub(super) fn fields<const N: usize>(pairs: [(&str, Value); N]) -> Value {
+    let mut object = Object::default();
+    for (name, value) in pairs {
+        set(&mut object, name, value);
+    }
+    Value::Object(object)
+}
+
+pub(super) fn raw(value: &Value) -> Result<Box<RawValue>, Error> {
+    let mut wire = String::new();
+    js_json::stringify(value, &mut wire);
+    Ok(RawValue::from_string(wire)?)
 }
 
 #[cfg(test)]

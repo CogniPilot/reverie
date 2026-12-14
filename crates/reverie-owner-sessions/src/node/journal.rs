@@ -1,7 +1,6 @@
 //! Adapt observations from the Office chat reader to native citation policy.
-use napi::bindgen_prelude::Utf16String;
+use napi::bindgen_prelude::{Function, Utf16String};
 use napi_derive::napi;
-use reverie_contracts::journal_intent;
 use reverie_core::journal_source::{Observation, Verdict};
 use reverie_store::employee_journal;
 
@@ -12,51 +11,73 @@ pub fn office_journal_draft(encoded: String) -> Option<String> {
         .map(str::to_owned)
 }
 
-#[napi(object)]
-pub struct OfficeJournalPayload {
-    pub text: String,
-    pub sha256: String,
-    pub private_index: String,
-    pub project_index: String,
+#[napi]
+pub struct OfficeEmployeeJournal {
+    store: Option<employee_journal::Journal>,
 }
 
 #[napi]
-pub fn office_journal_payload(encoded: String) -> napi::Result<OfficeJournalPayload> {
-    let payload = employee_journal::encode_payload(&encoded)
-        .ok_or_else(|| napi::Error::from_reason("Invalid journal payload"))?;
-    Ok(OfficeJournalPayload {
-        text: payload.text,
-        sha256: payload.sha256,
-        private_index: payload.private_index,
-        project_index: payload.project_index,
-    })
-}
-
-#[napi]
-pub fn office_journal_project_index(encoded: String) -> napi::Result<String> {
-    employee_journal::index_text(&encoded, false)
-        .ok_or_else(|| napi::Error::from_reason("Invalid journal index payload"))
-}
-
-#[napi(object)]
-pub struct OfficeJournalTurn {
-    pub gate: String,
-    pub read_only: bool,
-    pub asks_to_remember: bool,
-}
-
-#[napi]
-pub fn office_journal_turn(
-    text: Option<Utf16String>,
-    from_self: bool,
-    has_reason: bool,
-) -> OfficeJournalTurn {
-    let (gate, intent) = journal_intent::evaluate(text.as_deref(), from_self, has_reason);
-    OfficeJournalTurn {
-        gate: gate.name().into(),
-        read_only: intent.is_some_and(|turn| turn.read_only),
-        asks_to_remember: intent.is_some_and(|turn| turn.asks_to_remember),
+impl OfficeEmployeeJournal {
+    #[napi(factory)]
+    pub fn open(file: String) -> napi::Result<Self> {
+        let store =
+            employee_journal::Journal::open(std::path::Path::new(&file)).map_err(store_error)?;
+        Ok(Self { store: Some(store) })
     }
+
+    #[napi]
+    pub fn close(&mut self) {
+        self.store = None;
+    }
+
+    #[napi]
+    pub fn save(
+        &self,
+        wire: String,
+        read: Function<'_, String, Option<String>>,
+    ) -> napi::Result<String> {
+        let request = serde_json::from_str(&wire).map_err(store_error)?;
+        let response = self
+            .store()?
+            .save(request, |room, id| {
+                let target = serde_json::to_string(&[room, id])?;
+                let message = read
+                    .call(target)
+                    .map_err(|_| employee_journal::Error::InvalidObservation)?;
+                message
+                    .as_deref()
+                    .map(employee_journal::decode_observation)
+                    .transpose()
+            })
+            .map_err(store_error)?;
+        serde_json::to_string(&response).map_err(store_error)
+    }
+
+    #[napi]
+    pub fn import_legacy(&self, wire: String) -> napi::Result<String> {
+        let request = serde_json::from_str(&wire).map_err(store_error)?;
+        let response = self.store()?.import_legacy(request).map_err(store_error)?;
+        serde_json::to_string(&response).map_err(store_error)
+    }
+
+    #[napi]
+    pub fn read(&self, wire: String) -> napi::Result<String> {
+        let request = serde_json::from_str(&wire).map_err(store_error)?;
+        let response = self.store()?.read(request).map_err(store_error)?;
+        serde_json::to_string(&response).map_err(store_error)
+    }
+}
+
+impl OfficeEmployeeJournal {
+    fn store(&self) -> napi::Result<&employee_journal::Journal> {
+        self.store
+            .as_ref()
+            .ok_or_else(|| napi::Error::from_reason("The employee journal is closed"))
+    }
+}
+
+fn store_error(error: impl std::fmt::Display) -> napi::Error {
+    napi::Error::from_reason(error.to_string())
 }
 
 #[napi(object)]
