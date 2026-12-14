@@ -1582,7 +1582,7 @@ export class ChatroomService {
    * Publish a change in memory after the native commit. An unresolved receipt
    * holds writes until journal recovery finishes.
    */
-  private syncDatabase(roomId?: string): void {
+  private syncDatabase(roomId?: string, messages?: readonly ChatMessage[]): void {
     const now = this.now();
     const db = this.db!;
     if (this.writesClosed) {
@@ -1596,7 +1596,7 @@ export class ChatroomService {
         at: now,
         defaultWeek: zoneWeek(now, timeZone),
         weekFor: (owner) => zoneWeek(now, this.deps.timeZone?.(owner)),
-      }, roomId ? new Set([roomId]) : undefined);
+      }, roomId ? new Set([roomId]) : undefined, roomId && messages ? { roomId, messages } : undefined);
     } catch (err) {
       this.store.reset(db.committed());
       if (err instanceof ChatDbSyncError && err.held) {
@@ -1827,7 +1827,7 @@ export class ChatroomService {
       const pronouns = this.deps.pronounsOf?.(m.sessionId);
       if (liveName && m.lastName !== liveName) {
         m.lastName = liveName;
-        this.schedulePersist(room.id);
+        this.schedulePersist(room.id, []);
       }
       return {
         ...m,
@@ -2299,7 +2299,7 @@ export class ChatroomService {
         (phoneSelection.awake.has(id) || this.phoneForcesWake(id, roomId, message.id))) : [];
     } else delete message.phoneWakes;
     // Persisted before it is shown or delivered: with the database, committed before anyone sees it.
-    this.schedulePersist(room.id);
+    this.schedulePersist(room.id, [message]);
     if (message.from.kind === 'agent' && message.replyTo) {
       // The member answered it, so it reached the member: no redundant wake remains, and a hold on it (a line the pane
       // could not confirm) is released, or the pointer to it repeats and new lines keep waiting on it.
@@ -3007,24 +3007,24 @@ export class ChatroomService {
     const from: ChatSender = { kind: 'system', name: 'system', ...(sessionId ? { sessionId } : {}) };
     const message = this.store.post(room.id, from, text, to, this.now());
     // With the database, committed before it is shown (a JSON save stays with the caller's change).
-    if (this.db) this.schedulePersist(room.id);
+    if (this.db) this.schedulePersist(room.id, [message]);
     this.deps.broadcast(ChatroomMessage, { owner: room.owner ?? '@single', roomId: room.id, message });
   }
 
   private changed(room: ChatRoom, action: 'created' | 'updated' | 'deleted' | 'status' | 'emotes' | 'read' | 'poll', messageId?: string): void {
     // Persisted first: with the database the change is committed before anyone is told of it.
-    this.schedulePersist(room.id);
+    this.schedulePersist(room.id, action === 'read' ? [] : undefined);
     this.deps.broadcast(ChatroomChanged, { owner: room.owner ?? '@single', roomId: room.id, action, ...(messageId ? { messageId } : {}) });
   }
 
-  /** `roomId`: the only room that changed (with the database, only it is compared); without it, all are. */
-  private schedulePersist(roomId?: string): void {
+  /** Named mutations can supply their changed messages. A full save checks the entire window. */
+  private schedulePersist(roomId?: string, messages?: readonly ChatMessage[]): void {
     if (this.chatHeld) {
       // Nothing is written while chat is held: not the database, and never chatrooms.json in its place.
       this.store.reset([]);
       throw new ChatroomError(`Chat is held: ${this.chatHeld}`, 'UNAVAILABLE');
     }
-    if (this.db) return this.syncDatabase(roomId);
+    if (this.db) return this.syncDatabase(roomId, messages);
     if (this.persistTimer) return;
     this.persistTimer = setTimeout(() => {
       this.persistTimer = undefined;

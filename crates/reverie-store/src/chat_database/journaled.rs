@@ -13,18 +13,18 @@ use std::{collections::HashMap, io};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct JournalPlan {
-    at: f64,
-    default_week: String,
-    rooms: Vec<JournalRoom>,
+pub(super) struct JournalPlan {
+    pub(super) at: f64,
+    pub(super) default_week: String,
+    pub(super) rooms: Vec<JournalRoom>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct JournalRoom {
-    id: String,
-    week: String,
-    name: Vec<u16>,
+pub(super) struct JournalRoom {
+    pub(super) id: String,
+    pub(super) week: String,
+    pub(super) name: Vec<u16>,
 }
 
 #[derive(Debug, Serialize)]
@@ -38,19 +38,17 @@ pub enum JournalOutcome {
 impl Store {
     /// Coordinate archive appends and the installed SQLite transaction under
     /// the same directory exclusion used by gzip publication.
-    pub fn commit_journaled(
+    pub(super) fn commit_journaled(
         &mut self,
         archive: &Archive,
-        mut batch: Batch,
+        batch: &Batch,
         plan: &JournalPlan,
     ) -> Result<JournalOutcome, Error> {
         let txn = random_uuid().map_err(io::Error::other)?;
-        let journal = JournalWrite::new(&batch, plan, &txn)?;
+        let journal = JournalWrite::new(batch, plan, &txn)?;
         if journal.entries.is_empty() {
             return Ok(JournalOutcome::Committed);
         }
-        batch.txn = Some(txn.clone());
-
         let mut writer = match archive.writer() {
             Ok(writer) => writer,
             Err(error) => return Ok(rejected(format!("chat archive append failed: {error}"))),
@@ -69,7 +67,8 @@ impl Store {
                 rejected(reason)
             });
         }
-        let Err(error) = self.commit(&batch) else {
+        let Err(error) = self.write(batch, super::WriteMode::Live, std::slice::from_ref(&txn))
+        else {
             return Ok(JournalOutcome::Committed);
         };
         let reason = format!("chat database commit failed: {error}");

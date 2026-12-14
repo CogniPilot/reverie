@@ -86,13 +86,13 @@ fn room_record(value: &Value) -> Result<RoomRecord, Error> {
     })
 }
 
-fn canonical(value: &Value) -> String {
+pub(super) fn canonical(value: &Value) -> String {
     let mut output = String::new();
     js_json::stringify(value, &mut output);
     output
 }
 
-fn identifier<'a>(value: &'a Value, invalid: &'static str) -> Result<&'a [u16], Error> {
+pub(super) fn identifier<'a>(value: &'a Value, invalid: &'static str) -> Result<&'a [u16], Error> {
     units(field(value, "id")).ok_or(Error::Limit(invalid))
 }
 
@@ -105,6 +105,14 @@ fn text(value: Option<&Value>) -> Result<String, Error> {
 }
 
 fn message_record(room: &str, value: &Value) -> Result<MessageRecord, Error> {
+    message_with_data(room, value, canonical(value))
+}
+
+pub(super) fn message_with_data(
+    room: &str,
+    value: &Value,
+    data: String,
+) -> Result<MessageRecord, Error> {
     let at = number(field(value, "at"))
         .filter(|at| at.is_finite())
         .ok_or(Error::Limit("Journal message has no finite timestamp"))?;
@@ -120,7 +128,7 @@ fn message_record(room: &str, value: &Value) -> Result<MessageRecord, Error> {
         room_id: room.to_owned(),
         id: String::from_utf16_lossy(identifier(value, "Journal message has no identity")?),
         at,
-        data: canonical(value),
+        data,
         index,
     })
 }

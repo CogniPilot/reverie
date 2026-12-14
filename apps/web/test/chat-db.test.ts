@@ -470,16 +470,21 @@ describe('chat database', () => {
     await s.init();
     const a = s.createRoom('a', undefined);
     const b = s.createRoom('b', undefined);
+    const earlier = s.post(a.id, { kind: 'user', name: 'Owner' }, 'earlier in a', 'all', { deliver: false });
     s.post(b.id, { kind: 'user', name: 'Owner' }, 'in b', 'all', { deliver: false });
-    const stringify = vi.spyOn(JSON, 'stringify');
+    const unrelated = s.rooms().find((r) => r.id === b.id)!.messages[0];
+    const serialize = vi.fn(function (this: ChatMessage) { return this; });
+    for (const message of [earlier, unrelated]) {
+      Object.defineProperty(message, 'toJSON', { configurable: true, value: serialize });
+    }
     s.post(a.id, { kind: 'user', name: 'Owner' }, 'in a', 'all', { deliver: false });
-    expect(stringify.mock.calls.some(([v]) => (v as ChatMessage)?.text === 'in b')).toBe(false);
-    stringify.mockRestore();
+    expect(serialize).not.toHaveBeenCalled();
     // A change with no persist naming its room (as a missed call site would be).
     s.rooms().find((r) => r.id === b.id)!.messages[0].text = 'edited quietly';
     s.post(a.id, { kind: 'user', name: 'Owner' }, 'again in a', 'all', { deliver: false });
     expect(open(dbFile, (d) => d.exportRooms().find((r) => r.id === b.id)!.messages[0].text)).toBe('in b');
     await s.stop();
+    expect(serialize).toHaveBeenCalled();
     expect(open(dbFile, (d) => d.exportRooms().find((r) => r.id === b.id)!.messages[0].text)).toBe('edited quietly');
   });
 

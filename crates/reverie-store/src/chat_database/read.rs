@@ -81,8 +81,8 @@ pub struct NoticePage {
 
 #[derive(Serialize)]
 pub struct StoredRoom {
-    data: String,
-    messages: Vec<String>,
+    pub(super) data: String,
+    pub(super) messages: Vec<String>,
 }
 
 #[derive(Serialize)]

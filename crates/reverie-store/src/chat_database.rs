@@ -5,17 +5,19 @@ mod read;
 mod recovery;
 #[cfg(test)]
 mod tests;
+mod window;
 
 pub use backup::{backup, check_file};
-pub use journaled::{JournalOutcome, JournalPlan, recover_archive};
+pub use journaled::{JournalOutcome, recover_archive};
 pub use read::{
     Contents, Cursor, HistoryWindow, NoticeBudget, NoticePage, SearchCursor, SearchPage, StoredRoom,
 };
 pub use recovery::{ImportReport, RebuildReport, import_legacy, rebuild_from_archive};
+pub use window::{Journal, SyncResult, Trimmed, WindowInput, WindowMessage, WindowRoom};
 
 use crate::chat_history::{self, Source};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     fmt,
     fs::OpenOptions,
@@ -99,37 +101,33 @@ pub struct Store {
     db: Connection,
     path: PathBuf,
     source: Source,
+    window: window::CommittedWindow,
 }
 
-#[derive(Serialize, Deserialize)]
-pub struct RoomRecord {
-    pub id: String,
-    pub data: String,
+#[derive(Serialize)]
+struct RoomRecord {
+    id: String,
+    data: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MessageRecord {
-    pub room_id: String,
-    pub id: String,
-    pub at: f64,
-    pub data: String,
-    pub index: Option<IndexText>,
+struct MessageRecord {
+    room_id: String,
+    id: String,
+    at: f64,
+    data: String,
+    index: Option<IndexText>,
 }
 
-#[derive(Deserialize)]
-pub struct IndexText {
-    pub text: String,
-    pub sender: String,
+struct IndexText {
+    text: String,
+    sender: String,
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Batch {
-    pub rooms: Vec<RoomRecord>,
-    pub messages: Vec<MessageRecord>,
-    pub deleted_rooms: Vec<String>,
-    pub txn: Option<String>,
+struct Batch {
+    rooms: Vec<RoomRecord>,
+    messages: Vec<MessageRecord>,
+    deleted_rooms: Vec<String>,
+    txn: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -166,6 +164,7 @@ impl Store {
             db,
             path: path.to_owned(),
             source,
+            window: window::CommittedWindow::default(),
         })
     }
 
@@ -177,8 +176,8 @@ impl Store {
         check_current(&self.path, &self.source, &self.db).is_ok()
     }
 
-    pub fn commit(&mut self, batch: &Batch) -> Result<(), Error> {
-        self.write(batch, WriteMode::Live, &[])
+    fn commit(&mut self, batch: &Batch) -> Result<(), Error> {
+        self.write(batch, WriteMode::Live, batch.txn.as_slice())
     }
 
     fn write(&mut self, batch: &Batch, mode: WriteMode, receipts: &[String]) -> Result<(), Error> {
@@ -193,7 +192,7 @@ impl Store {
             // Messages outlive removal of their room.
             remove.execute([id])?;
         }
-        for id in batch.txn.iter().chain(receipts) {
+        for id in receipts {
             transaction.execute("INSERT INTO txns(id) VALUES (?)", [id])?;
         }
         drop(remove);
@@ -202,7 +201,8 @@ impl Store {
         Ok(())
     }
 
-    pub fn committed_txns(&self, ids: &[String]) -> Result<Vec<String>, Error> {
+    #[cfg(test)]
+    fn committed_txns(&self, ids: &[String]) -> Result<Vec<String>, Error> {
         observed_txns(&self.db, ids, true)
     }
 

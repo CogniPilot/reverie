@@ -19,7 +19,7 @@
  */
 
 import fs from 'node:fs';
-import type { ChatArchive } from './chat-archive.js';
+import type { ChatArchive, ChatSyncResult } from './chat-archive.js';
 import { nativeOffice, type NativeChatDatabase } from './owner-auth/native-module.js';
 import { shownMessage, type ChatMessage, type ChatRoom } from './chatroom-store.js';
 
@@ -62,31 +62,11 @@ export type JournalLine =
   | { kind: 'room-deleted'; txn?: string; roomId: string; archivedAt: number }
   | { kind: 'void'; txn: string; archivedAt: number };
 
-interface SyncChanges {
-  rooms: RoomRow[];
-  messages: Array<{ room: ChatRoom; message: ChatMessage }>;
-  deletedRooms: string[];
-}
-
 interface JournalCommit {
   archive: ChatArchive;
   at: number;
   defaultWeek: string;
   weekFor(owner: string | undefined): string;
-}
-
-function journalPlan(changes: SyncChanges, journal: JournalCommit) {
-  const changed = new Map<string, RoomRow>();
-  for (const room of changes.rooms) changed.set(room.id, room);
-  for (const { room } of changes.messages) changed.set(room.id, room);
-  const weeks = new Map<string | undefined, string>([[undefined, journal.defaultWeek]]);
-  const rooms = [...changed.values()].map((room) => {
-    const week = weeks.get(room.owner) ?? journal.weekFor(room.owner);
-    weeks.set(room.owner, week);
-    const name = Array.from({ length: room.name.length }, (_, i) => room.name.charCodeAt(i));
-    return { id: room.id, week, name };
-  });
-  return { at: journal.at, defaultWeek: journal.defaultWeek, rooms };
 }
 
 function roomRow(room: ChatRoom): RoomRow {
@@ -105,14 +85,7 @@ interface RoomRecord { id: string; data: string }
 interface MessageRecord {
   roomId: string;
   id: string;
-  at: number;
   data: string;
-  index?: { text: string; sender: string };
-}
-interface StoredBatch {
-  rooms: RoomRecord[];
-  messages: MessageRecord[];
-  deletedRooms: string[];
 }
 interface HistoryCursor { at: number; id: string }
 type SearchCursor = HistoryCursor & { roomId: string };
@@ -128,25 +101,11 @@ function sqliteText(value: string): string {
   return /[\uD800-\uDFFF]/u.test(value) ? Buffer.from(value).toString('utf8') : value;
 }
 
-function storedMessage(roomId: string, message: ChatMessage, data = JSON.stringify(message)): MessageRecord {
-  return {
-    roomId, id: message.id, at: message.at, data,
-    index: message.deleted ? undefined : {
-      text: sqliteText(message.text ?? ''),
-      sender: sqliteText(message.from?.name ?? ''),
-    },
-  };
-}
-
 function roomView(row: StoredRoom): ChatRoom {
   return { ...(JSON.parse(row.data) as RoomRow), messages: row.messages.map(raw => JSON.parse(raw) as ChatMessage) };
 }
 
 export class ChatDb {
-  /** Exact canonical JSON from the last committed room window, used to diff and restore it. */
-  private readonly savedRooms = new Map<string, string>();
-  private readonly savedMessages = new Map<string, Map<string, string>>();
-
   private constructor(private readonly storage: NativeChatDatabase, readonly history: ChatHistorySource) {}
 
   static open(file: string): ChatDb {
@@ -221,85 +180,57 @@ export class ChatDb {
   }
 
   loadRooms(window: number): ChatRoom[] {
-    const rooms = this.request<StoredRoom[]>({ op: 'rooms', limit: window }).map(roomView);
-    this.savedRooms.clear();
-    this.savedMessages.clear();
-    for (const room of rooms) {
-      this.savedRooms.set(room.id, JSON.stringify(roomRow(room)));
-      this.savedMessages.set(room.id, new Map(room.messages.map(message => [message.id, JSON.stringify(message)])));
-    }
-    return rooms;
+    return this.request<StoredRoom[]>({ op: 'load', limit: window }).map(roomView);
   }
 
   /**
-   * Compare the selected rooms, always detect removals, and send changes to the native store.
-   * Trim messages from the in-memory window after the store accepts the batch.
+   * Send the selected windows and the complete set of room IDs to the native store.
+   * Apply its trimming result after the durable commit.
    */
-  sync(rooms: readonly ChatRoom[], window: number, journal?: JournalCommit, touched?: ReadonlySet<string>): void {
-    const changes: SyncChanges = { rooms: [], messages: [], deletedRooms: [] };
-    const roomJson = new Map<string, string>();
-    const messageJson: string[] = [];
-    const live = new Set<string>();
+  sync(
+    rooms: readonly ChatRoom[],
+    window: number,
+    journal?: JournalCommit,
+    touched?: ReadonlySet<string>,
+    change?: { roomId: string; messages: readonly ChatMessage[] },
+  ): void {
+    const live = rooms.map(room => room.id);
+    const selected = new Map<string, ChatRoom>();
     for (const room of rooms) {
-      live.add(room.id);
-      if (touched && !touched.has(room.id)) continue;
-      const row = roomRow(room);
-      const json = JSON.stringify(row);
-      if (this.savedRooms.get(room.id) !== json) {
-        changes.rooms.push(row);
-        roomJson.set(room.id, json);
-      }
-      const saved = this.savedMessages.get(room.id);
-      for (const message of room.messages) {
-        const json = JSON.stringify(message);
-        if (saved?.get(message.id) !== json) {
-          changes.messages.push({ room, message });
-          messageJson.push(json);
-        }
-      }
+      if (!touched || touched.has(room.id)) selected.set(room.id, room);
     }
-    for (const id of this.savedRooms.keys()) if (!live.has(id)) changes.deletedRooms.push(id);
-
-    if (changes.rooms.length || changes.messages.length || changes.deletedRooms.length) {
-      const batch: StoredBatch = {
-        rooms: [...roomJson].map(([id, data]) => ({ id, data })),
-        messages: changes.messages.map(({ room, message }, i) => storedMessage(room.id, message, messageJson[i])),
-        deletedRooms: changes.deletedRooms,
-      };
-      if (journal) {
-        const outcome = journal.archive.commit(this.storage, { batch, plan: journalPlan(changes, journal) });
-        if (outcome.status !== 'committed') throw new ChatDbSyncError(outcome.reason, outcome.status === 'held');
-      } else {
-        this.request({ op: 'commit', batch });
-      }
-      for (const [id, json] of roomJson) this.savedRooms.set(id, json);
-      changes.messages.forEach(({ room, message }, i) => {
-        let saved = this.savedMessages.get(room.id);
-        if (!saved) this.savedMessages.set(room.id, (saved = new Map()));
-        saved.set(message.id, messageJson[i]);
-      });
-      for (const id of changes.deletedRooms) {
-        this.savedRooms.delete(id);
-        this.savedMessages.delete(id);
-      }
+    const weeks = new Map<string | undefined, string | undefined>([[undefined, journal?.defaultWeek]]);
+    const input = {
+      live,
+      limit: window,
+      selected: [...selected.values()].map(room => {
+        const week = weeks.get(room.owner) ?? journal?.weekFor(room.owner);
+        weeks.set(room.owner, week);
+        const scoped = change?.roomId === room.id ? change : undefined;
+        const messages = scoped?.messages ?? room.messages;
+        return {
+          id: room.id, data: JSON.stringify(roomRow(room)), week,
+          visibleIds: scoped ? room.messages.map(message => message.id) : undefined,
+          messageIds: messages.map(message => message.id),
+          messageRows: Buffer.from(messages.map(message => JSON.stringify(message)).join('\n')),
+        };
+      }),
+    };
+    let result: ChatSyncResult;
+    try {
+      result = journal
+        ? journal.archive.commit(this.storage, input, journal.at, journal.defaultWeek)
+        : JSON.parse(this.storage.syncWindow(input)) as ChatSyncResult;
+    } catch (error) {
+      throw new ChatDbError((error as Error).message, { cause: error });
     }
-
-    for (const room of rooms) {
-      if (touched && !touched.has(room.id)) continue;
-      const over = room.messages.length - window;
-      if (over <= 0) continue;
-      const saved = this.savedMessages.get(room.id);
-      for (const message of room.messages.splice(0, over)) saved?.delete(message.id);
-    }
+    if (result.status !== 'committed') throw new ChatDbSyncError(result.reason, result.status === 'held');
+    for (const { id, count } of result.trimmed) selected.get(id)!.messages.splice(0, count);
   }
 
   /** The rooms as last committed, each with the messages memory held then: what memory goes back to when a sync fails. */
   committed(): ChatRoom[] {
-    return [...this.savedRooms].map(([id, json]) => {
-      const messages = [...(this.savedMessages.get(id)?.values() ?? [])].map((m) => JSON.parse(m) as ChatMessage);
-      messages.sort((a, b) => a.at - b.at || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-      return { ...(JSON.parse(json) as RoomRow), messages } as ChatRoom;
-    });
+    return this.request<StoredRoom[]>({ op: 'committed' }).map(roomView);
   }
 
   /** Every room with all of its messages, oldest first: the JSON shape of chatrooms.json (export, rollback). */

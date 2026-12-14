@@ -1,19 +1,78 @@
 //! Node transport for the native chat database. These requests carry values, never SQL.
 use super::chat_archive::OfficeChatArchive;
-use napi::{Env, Status, Task, bindgen_prelude::AsyncTask};
+use napi::{
+    Env, Status, Task,
+    bindgen_prelude::{AsyncTask, Buffer},
+};
 use napi_derive::napi;
 use reverie_store::chat_archive::{Archive, Week};
 use reverie_store::chat_database::{
-    self, Batch, Cursor, JournalPlan, NoticeBudget, SearchCursor, Store,
+    self, Cursor, Journal, NoticeBudget, SearchCursor, Store, WindowInput, WindowMessage,
+    WindowRoom,
 };
 use reverie_store::chat_history::Source;
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, path::Path, sync::Arc};
 
-#[derive(Deserialize)]
-struct JournaledRequest {
-    batch: Batch,
-    plan: JournalPlan,
+#[napi(object)]
+pub struct OfficeChatWindow {
+    pub live: Vec<String>,
+    pub limit: u32,
+    pub selected: Vec<OfficeChatWindowRoom>,
+}
+
+#[napi(object)]
+pub struct OfficeChatWindowRoom {
+    pub id: String,
+    pub data: String,
+    pub week: Option<String>,
+    pub message_ids: Vec<String>,
+    pub visible_ids: Option<Vec<String>>,
+    /// Exact JSON.stringify records separated by LF, which cannot occur unescaped in a record.
+    pub message_rows: Buffer,
+}
+
+impl OfficeChatWindow {
+    fn view(&self) -> napi::Result<WindowInput<'_>> {
+        Ok(WindowInput {
+            live: &self.live,
+            limit: self.limit as usize,
+            selected: self
+                .selected
+                .iter()
+                .map(OfficeChatWindowRoom::view)
+                .collect::<napi::Result<_>>()?,
+        })
+    }
+}
+
+impl OfficeChatWindowRoom {
+    fn view(&self) -> napi::Result<WindowRoom<'_>> {
+        let text = std::str::from_utf8(&self.message_rows).map_err(native_error)?;
+        let mut rows = text.split_terminator('\n');
+        let messages = self
+            .message_ids
+            .iter()
+            .map(|id| {
+                let data = rows.next().ok_or_else(|| {
+                    native_error("Chat window has fewer records than message IDs")
+                })?;
+                Ok(WindowMessage { id, data })
+            })
+            .collect::<napi::Result<_>>()?;
+        if rows.next().is_some() {
+            return Err(native_error(
+                "Chat window has more records than message IDs",
+            ));
+        }
+        Ok(WindowRoom {
+            id: &self.id,
+            data: &self.data,
+            week: self.week.as_deref(),
+            messages,
+            visible: self.visible_ids.as_deref(),
+        })
+    }
 }
 
 #[derive(Deserialize)]
@@ -25,15 +84,14 @@ enum Request {
         room: String,
         id: String,
     },
-    Rooms {
-        limit: Option<u32>,
+    Load {
+        limit: u32,
     },
+    Rooms,
+    Committed,
     Contents,
     Counts,
     JournalMode,
-    Receipts {
-        ids: Vec<String>,
-    },
     Search {
         rooms: Vec<String>,
         query: String,
@@ -50,9 +108,6 @@ enum Request {
         room: String,
         budget: NoticeBudget,
         before: Option<Cursor>,
-    },
-    Commit {
-        batch: Batch,
     },
 }
 
@@ -72,11 +127,7 @@ impl OfficeChatDatabase {
     #[napi]
     pub fn dispatch(&mut self, request: String) -> napi::Result<String> {
         let request = serde_json::from_str(&request).map_err(native_error)?;
-        let store = self
-            .store
-            .as_mut()
-            .ok_or_else(|| native_error("Chat database is closed"))?;
-        dispatch(store, request)
+        dispatch(self.store_mut()?, request)
     }
 
     #[napi]
@@ -85,17 +136,26 @@ impl OfficeChatDatabase {
     }
 
     #[napi]
+    pub fn sync_window(&mut self, window: OfficeChatWindow) -> napi::Result<String> {
+        reply(self.store_mut()?.sync_window(window.view()?, None))
+    }
+
+    #[napi]
     pub fn commit_journaled(
         &mut self,
         archive: &OfficeChatArchive,
-        request: String,
+        window: OfficeChatWindow,
+        at: f64,
+        default_week: String,
     ) -> napi::Result<String> {
-        let request: JournaledRequest = serde_json::from_str(&request).map_err(native_error)?;
-        let store = self
-            .store
-            .as_mut()
-            .ok_or_else(|| native_error("Chat database is closed"))?;
-        reply(store.commit_journaled(archive.selected(), request.batch, &request.plan))
+        reply(self.store_mut()?.sync_window(
+            window.view()?,
+            Some(Journal {
+                archive: archive.selected(),
+                at,
+                default_week,
+            }),
+        ))
     }
 
     #[napi]
@@ -118,6 +178,14 @@ impl OfficeChatDatabase {
     }
 }
 
+impl OfficeChatDatabase {
+    fn store_mut(&mut self) -> napi::Result<&mut Store> {
+        self.store
+            .as_mut()
+            .ok_or_else(|| native_error("Chat database is closed"))
+    }
+}
+
 fn dispatch(store: &mut Store, request: Request) -> napi::Result<String> {
     match request {
         Request::Source => {
@@ -130,11 +198,12 @@ fn dispatch(store: &mut Store, request: Request) -> napi::Result<String> {
         }
         Request::Current => encode(&store.history_current()),
         Request::Message { room, id } => reply(store.message(&room, &id)),
-        Request::Rooms { limit } => reply(store.rooms(limit)),
+        Request::Load { limit } => reply(store.load_window(limit)),
+        Request::Rooms => reply(store.rooms(None)),
+        Request::Committed => encode(&store.committed_window()),
         Request::Contents => reply(store.contents()),
         Request::Counts => reply(store.counts()),
         Request::JournalMode => reply(store.journal_mode()),
-        Request::Receipts { ids } => reply(store.committed_txns(&ids)),
         Request::Search {
             rooms,
             query,
@@ -152,7 +221,6 @@ fn dispatch(store: &mut Store, request: Request) -> napi::Result<String> {
             budget,
             before,
         } => reply(store.notice_history(&room, budget, before)),
-        Request::Commit { batch } => reply(store.commit(&batch)),
     }
 }
 

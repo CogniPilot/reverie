@@ -65,9 +65,16 @@ export interface OfficeHistoryFacts {
   personalDm: boolean;
 }
 
+export interface NativeChatWindow {
+  live: string[];
+  limit: number;
+  selected: Array<{ id: string; data: string; week?: string; messageIds: string[]; messageRows: Uint8Array; visibleIds?: string[] }>;
+}
+
 export interface NativeChatDatabase {
   dispatch(request: string): string;
-  commitJournaled(archive: NativeChatArchive, request: string): string;
+  syncWindow(window: NativeChatWindow): string;
+  commitJournaled(archive: NativeChatArchive, window: NativeChatWindow, at: number, defaultWeek: string): string;
   recoverJournal(archive: NativeChatArchive, week: string, at: number): Promise<string>;
   close(): void;
 }

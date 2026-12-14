@@ -1,5 +1,5 @@
 /** Coordinates the native weekly archive with the office's room and calendar views. */
-import { nativeOffice, type NativeChatArchive, type NativeChatDatabase } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeChatArchive, type NativeChatDatabase, type NativeChatWindow } from './owner-auth/native-module.js';
 import type { ChatMessage, ChatRoom } from './chatroom-store.js';
 
 const DAY_MS = 86_400_000;
@@ -38,7 +38,9 @@ interface SweepReport {
   deferred: boolean;
 }
 
-type JournalOutcome = { status: 'committed' } | { status: 'rejected' | 'held'; reason: string };
+export type ChatSyncResult =
+  | { status: 'committed'; trimmed: Array<{ id: string; count: number }> }
+  | { status: 'rejected' | 'held'; reason: string };
 
 const issueText: Record<SweepReport['issues'][number]['kind'], (file: string) => string> = {
   alreadyPacked: (file) => `${file}.gz already exists; leaving ${file} as it is`,
@@ -80,8 +82,8 @@ export class ChatArchive {
     if (lines.length) this.native().append(week, lines);
   }
 
-  commit(database: NativeChatDatabase, request: unknown): JournalOutcome {
-    return JSON.parse(database.commitJournaled(this.native(), JSON.stringify(request))) as JournalOutcome;
+  commit(database: NativeChatDatabase, window: NativeChatWindow, at: number, defaultWeek: string): ChatSyncResult {
+    return JSON.parse(database.commitJournaled(this.native(), window, at, defaultWeek)) as ChatSyncResult;
   }
 
   recover(database: NativeChatDatabase, week: string, at: number): Promise<string[]> {
