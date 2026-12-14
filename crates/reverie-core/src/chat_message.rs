@@ -99,6 +99,24 @@ pub fn trim(text: &[u16]) -> &[u16] {
     &text[start..end]
 }
 
+/// Lowercase Unicode text while retaining unpaired UTF-16 surrogates.
+pub fn lowercase(input: &[u16]) -> Vec<u16> {
+    let mut result = Vec::new();
+    let mut valid = String::new();
+    for decoded in char::decode_utf16(input.iter().copied()) {
+        match decoded {
+            Ok(character) => valid.push(character),
+            Err(surrogate) => {
+                result.extend(valid.to_lowercase().encode_utf16());
+                valid.clear();
+                result.push(surrogate.unpaired_surrogate());
+            }
+        }
+    }
+    result.extend(valid.to_lowercase().encode_utf16());
+    result
+}
+
 pub(crate) fn whitespace(unit: u16) -> bool {
     matches!(
         unit,

@@ -1,0 +1,352 @@
+//! The Board HTTP client renders the server's cards and forwards its filters.
+use super::{INVALID, Result, encode_component};
+use clap::{Args, Subcommand};
+use reverie_contracts::{
+    board_issues::{ISSUE_STATUSES, valid_id},
+    js_json::{self, Object, Value},
+};
+use serde::Deserialize;
+use serde_json::value::RawValue;
+use std::{collections::HashMap, fmt::Write as _};
+
+#[derive(Subcommand)]
+pub(super) enum Action {
+    /// Show the Board or request a focused list of cards.
+    #[command(
+        after_help = "Examples\n  reverie office board show --mine --status doing,todo --json\n  reverie office board show --owner Reviewer --tag merge --json --fields id,title,status\n\nFilters run on the Office server. --mine requires an employee session."
+    )]
+    Show(Filters),
+    /// Read one card by its exact Board ID.
+    #[command(subcommand)]
+    Card(Card),
+}
+
+#[derive(Args)]
+pub(super) struct Filters {
+    /// Include your assigned cards. Combine with --owner to include another owner.
+    #[arg(long)]
+    mine: bool,
+    /// Filter by an owner ID or name. Repeat or pass a comma-separated list.
+    #[arg(long)]
+    owner: Vec<String>,
+    /// Filter by card status. Repeat or pass a comma-separated list.
+    #[arg(long)]
+    status: Vec<String>,
+    /// Filter by tag. Repeat or pass a comma-separated list.
+    #[arg(long)]
+    tag: Vec<String>,
+    /// Return only the named comma-separated fields with --json.
+    #[arg(long)]
+    fields: Option<String>,
+}
+
+#[derive(Subcommand)]
+pub(super) enum Card {
+    /// Show exactly one card without loading the full Board.
+    Show { id: String },
+}
+
+impl Filters {
+    fn filtered(&self) -> bool {
+        self.mine
+            || !self.owner.is_empty()
+            || !self.status.is_empty()
+            || !self.tag.is_empty()
+            || self.fields.is_some()
+    }
+
+    fn path(&self, json: bool) -> Result<String> {
+        if !self.filtered() {
+            return Ok("/api/board".into());
+        }
+        if let Some(fields) = &self.fields {
+            if fields.split(',').all(|field| field.trim().is_empty()) {
+                return Err((
+                    "invalid_fields",
+                    "--fields needs at least one field name, e.g. id,title,status",
+                ));
+            }
+            if !json {
+                return Err((
+                    "fields_require_json",
+                    "--fields selects JSON fields; add --json",
+                ));
+            }
+        }
+        let mut path = String::from("/api/board/issues");
+        if self.mine {
+            parameter(&mut path, "mine", "true");
+        }
+        for (name, values) in [
+            ("owner", &self.owner),
+            ("status", &self.status),
+            ("tag", &self.tag),
+        ] {
+            for value in values {
+                parameter(&mut path, name, value);
+            }
+        }
+        if let Some(fields) = &self.fields {
+            parameter(&mut path, "fields", fields);
+        }
+        Ok(path)
+    }
+}
+
+fn parameter(path: &mut String, key: &str, value: &str) {
+    path.push(if path.contains('?') { '&' } else { '?' });
+    path.push_str(key);
+    path.push('=');
+    encode_component(path, value);
+}
+
+pub(super) fn path(action: &Action, json: bool) -> Result<String> {
+    match action {
+        Action::Card(Card::Show { id }) if valid_id(id) => {
+            let mut path = String::from("/api/board/issues/");
+            encode_component(&mut path, id);
+            Ok(path)
+        }
+        Action::Card(_) => Err(("invalid_issue", "Use an exact Board card ID")),
+        Action::Show(filters) => filters.path(json),
+    }
+}
+
+#[derive(Deserialize)]
+struct Reply {
+    success: bool,
+    data: Box<RawValue>,
+}
+
+pub(super) fn report(action: &Action, json: bool, raw: &str) -> Result<(String, String)> {
+    let Reply {
+        success: true,
+        data,
+    } = serde_json::from_str(raw).map_err(|_| INVALID)?
+    else {
+        return Err(INVALID);
+    };
+    let Value::Object(board) = js_json::parse(data.get(), 128).map_err(|_| INVALID)? else {
+        return Err(INVALID);
+    };
+    let Some(Value::Number(rev)) = board.get("rev") else {
+        return Err(INVALID);
+    };
+    if !(0.0..=9_007_199_254_740_991.0).contains(rev) || rev.fract() != 0.0 {
+        return Err(INVALID);
+    }
+    let text = match action {
+        Action::Card(Card::Show { id }) => card_report(&board, id, *rev)?,
+        Action::Show(_) if json => {
+            array(&board, "issues").ok_or(INVALID)?;
+            String::new()
+        }
+        Action::Show(filters) if filters.filtered() => filtered_report(&board, *rev)?,
+        Action::Show(_) => whole_report(&board, *rev)?,
+    };
+    Ok((data.get().to_owned(), text))
+}
+
+fn card_report(board: &Object, id: &str, rev: f64) -> Result<String> {
+    let Some(Value::Object(card)) = board.get("item") else {
+        return Err(INVALID);
+    };
+    if field(card, "id").as_deref() != Some(id) {
+        return Err(INVALID);
+    }
+    let mut text = format!("Board rev {rev} · {id}\n");
+    js_json::stringify(board.get("item").ok_or(INVALID)?, &mut text);
+    Ok(text)
+}
+
+fn filtered_report(board: &Object, rev: f64) -> Result<String> {
+    let cards = array(board, "issues").ok_or(INVALID)?;
+    let suffix = if cards.len() == 1 { "" } else { "s" };
+    let mut text = format!("Board rev {rev} · {} issue{suffix}", cards.len());
+    for card in cards.iter().filter_map(object) {
+        let owner = field(card, "owner").or_else(|| field(card, "ownerLabel"));
+        print_card(&mut text, card, owner.as_deref(), true);
+    }
+    Ok(text)
+}
+
+fn whole_report(board: &Object, rev: f64) -> Result<String> {
+    let cards = array(board, "issues").ok_or(INVALID)?;
+    let time_zone = field(board, "timeZone").ok_or(INVALID)?;
+    let mut text = format!("Board rev {rev} · {time_zone}");
+    let names: HashMap<_, _> = array(board, "roster")
+        .into_iter()
+        .flatten()
+        .filter_map(object)
+        .filter_map(|person| Some((field(person, "id")?, field(person, "name")?)))
+        .collect();
+    for status in ISSUE_STATUSES {
+        let matching: Vec<_> = cards
+            .iter()
+            .filter_map(object)
+            .filter(|card| field(card, "status").as_deref() == Some(status))
+            .collect();
+        if matches!(status, "done" | "wontdo") {
+            let _ = write!(text, "\n{status}: {}", matching.len());
+            continue;
+        }
+        let _ = write!(text, "\n{status} ({})", matching.len());
+        for card in matching {
+            let id = field(card, "owner");
+            let label = field(card, "ownerLabel");
+            let owner = id
+                .as_ref()
+                .and_then(|id| names.get(id))
+                .or(label.as_ref())
+                .or(id.as_ref());
+            print_card(&mut text, card, owner.map(String::as_str), false);
+        }
+    }
+    append_pace(&mut text, board, &names);
+    append_notices(&mut text, board);
+    Ok(text)
+}
+
+fn append_pace(text: &mut String, board: &Object, names: &HashMap<String, String>) {
+    let pace = board.get("pace").and_then(object);
+    let milestones = pace
+        .and_then(|pace| pace.get("milestones"))
+        .and_then(object);
+    for row in array(board, "milestones")
+        .into_iter()
+        .flatten()
+        .filter_map(object)
+    {
+        let id = field(row, "id").unwrap_or_default();
+        let title = field(row, "title").unwrap_or_default();
+        let due = field(row, "due").unwrap_or_default();
+        let _ = write!(text, "\nmilestone {id}  {title}  due {due}");
+        if let Some(pace) = milestones
+            .and_then(|milestones| milestones.get(&id))
+            .and_then(object)
+        {
+            let verdict = field(pace, "verdict").unwrap_or_default();
+            let _ = write!(
+                text,
+                "  {}/{} {verdict}",
+                number(pace, "done"),
+                number(pace, "total")
+            );
+        }
+    }
+    let Some(owners) = pace.and_then(|pace| pace.get("owners")).and_then(object) else {
+        return;
+    };
+    for (owner, pace) in owners.entries() {
+        let Some(pace) = object(pace) else { continue };
+        let due = number(pace, "plannedToDate");
+        let early = number(pace, "early");
+        if due == 0.0 && early == 0.0 {
+            continue;
+        }
+        let id = display_units(owner);
+        let owner = names.get(&id).unwrap_or(&id);
+        let verdict = field(pace, "verdict").unwrap_or_default();
+        let _ = write!(
+            text,
+            "\npace {owner}: {verdict} ({}/{due} due done, {} h overdue, {early} early)",
+            number(pace, "doneOfPlanned"),
+            number(pace, "overdueHours")
+        );
+    }
+}
+
+fn append_notices(text: &mut String, board: &Object) {
+    for blocker in open_cards(board, "blockers") {
+        let _ = write!(
+            text,
+            "\nblocker {}  [{}] {} · {}",
+            field(blocker, "id").unwrap_or_default(),
+            field(blocker, "sev").unwrap_or_default(),
+            field(blocker, "text").unwrap_or_default(),
+            field(blocker, "owner").unwrap_or_default()
+        );
+    }
+    for decision in open_cards(board, "decisions") {
+        let _ = write!(
+            text,
+            "\ndecision {}  {}",
+            field(decision, "id").unwrap_or_default(),
+            field(decision, "text").unwrap_or_default()
+        );
+        if let Some(source) = field(decision, "where").filter(|source| !source.is_empty()) {
+            let _ = write!(text, " · {source}");
+        }
+    }
+}
+
+fn open_cards<'a>(board: &'a Object, key: &str) -> impl Iterator<Item = &'a Object> {
+    array(board, key)
+        .into_iter()
+        .flatten()
+        .filter_map(object)
+        .filter(|row| number(row, "clearedAt") == 0.0)
+}
+
+fn number(object: &Object, key: &str) -> f64 {
+    match object.get(key) {
+        Some(Value::Number(value)) => *value,
+        _ => 0.0,
+    }
+}
+
+fn print_card(output: &mut String, card: &Object, owner: Option<&str>, show_status: bool) {
+    let id = field(card, "id").unwrap_or_default();
+    let title = field(card, "title").unwrap_or_default();
+    let _ = write!(output, "\n  {id}  ");
+    if show_status {
+        let _ = write!(output, "{}  ", field(card, "status").unwrap_or_default());
+    }
+    let _ = write!(output, "{title}  · {}", owner.unwrap_or("-"));
+    let tags: Vec<_> = array(card, "tags")
+        .into_iter()
+        .flatten()
+        .filter_map(display)
+        .collect();
+    if !tags.is_empty() {
+        let _ = write!(output, "  [{}]", tags.join(", "));
+    }
+    if let Some(reason) = field(card, "reason").filter(|reason| !reason.is_empty()) {
+        let _ = write!(output, "  — {reason}");
+    }
+}
+
+fn array<'a>(object: &'a Object, key: &str) -> Option<&'a [Value]> {
+    match object.get(key)? {
+        Value::Array(values) => Some(values),
+        _ => None,
+    }
+}
+
+fn object(value: &Value) -> Option<&Object> {
+    match value {
+        Value::Object(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn field(object: &Object, key: &str) -> Option<String> {
+    display(object.get(key)?)
+}
+
+fn display(value: &Value) -> Option<String> {
+    let Value::String(units) = value else {
+        return None;
+    };
+    Some(display_units(units))
+}
+
+fn display_units(units: &[u16]) -> String {
+    String::from_utf16_lossy(units)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests;

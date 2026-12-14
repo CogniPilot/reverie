@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import { writeCompanyStateFile } from './company-store.js';
 import { BoardStateSchema, emptyBoard, type BoardState, type Issue } from './board-types.js';
+import { nativeOffice, type NativeBoardIssues } from './owner-auth/native-module.js';
 
 export class BoardError extends Error {
   constructor(
@@ -21,6 +22,7 @@ export class BoardStore {
   private listeners: Array<(rev: number) => void> = [];
   /** Set while the board file could not be read: nothing is written over it (held-store.ts loads it again). */
   private unreadable = false;
+  private issueSnapshot?: { state: BoardState; issues: NativeBoardIssues };
   constructor(readonly file: string) {}
 
   /** The board file could not be read: what `committed()` holds says nothing about what the file holds. */
@@ -65,8 +67,16 @@ export class BoardStore {
 
   /** Read one committed issue without copying unrelated cards, decisions or history. */
   issue(id: string): Issue | undefined {
-    const issue = this.state.issues.find((row) => row.id === id);
-    return issue && structuredClone(issue);
+    const wire = this.committedIssues().issue(id);
+    return wire == null ? undefined : JSON.parse(wire) as Issue;
+  }
+
+  committedIssues(state = this.state): NativeBoardIssues {
+    if (this.issueSnapshot?.state !== state) {
+      const { rev, issues } = state;
+      this.issueSnapshot = { state, issues: nativeOffice().OfficeBoardIssues.open(JSON.stringify({ rev, issues })) };
+    }
+    return this.issueSnapshot.issues;
   }
 
   update<T>(

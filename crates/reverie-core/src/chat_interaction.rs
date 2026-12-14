@@ -1,5 +1,5 @@
 //! Poll and message interaction rules, independent of transport and storage.
-use crate::chat_message::{trim, whitespace};
+use crate::chat_message::{lowercase, trim, whitespace};
 use std::collections::HashSet;
 
 pub const MAX_PINS: usize = 10;
@@ -153,23 +153,6 @@ fn collapse(input: &[u16]) -> Vec<u16> {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join(&32)
-}
-
-fn lowercase(input: &[u16]) -> Vec<u16> {
-    let mut result = Vec::new();
-    let mut valid = String::new();
-    for decoded in char::decode_utf16(input.iter().copied()) {
-        match decoded {
-            Ok(character) => valid.push(character),
-            Err(surrogate) => {
-                result.extend(valid.to_lowercase().encode_utf16());
-                valid.clear();
-                result.push(surrogate.unpaired_surrogate());
-            }
-        }
-    }
-    result.extend(valid.to_lowercase().encode_utf16());
-    result
 }
 
 pub enum Reaction<'a> {

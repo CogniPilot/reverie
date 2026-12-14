@@ -775,6 +775,18 @@ async function startup(scenario: string) {
       },
     });
   }
+  if (scenario === 'attached') {
+    const { BoardStore } = await import('../src/board-store.js');
+    const board = new BoardStore('/fixture/data/board.json');
+    await board.init();
+    await board.update({}, (state) => {
+      for (const [id, owner] of [['i-selected', eid], ['i-other', staleEid]] as const) {
+        state.issues.push({
+          id, owner, title: id, status: 'todo', tags: [], links: [], scale: 'day', createdAt: 1, updatedAt: 1,
+        });
+      }
+    });
+  }
   const { WebServer } = await import('../src/web/server.js');
   const server = new WebServer(0, false, false, '0.0.0.0');
   if (scenario === 'attached') {
@@ -1261,10 +1273,17 @@ async function startup(scenario: string) {
         const headers = { host: 'reverie:3000', 'x-reverie-worker-identity': signed, 'x-reverie-parent-session': sid };
         const journal = await app.inject({ method: 'GET', url: '/api/agent/journal/map', headers });
         assert.equal(journal.statusCode, 200, 'The installed worker can read its journal through the actual live selection');
+        const board = await app.inject({ method: 'GET', url: '/api/board/issues?mine=true&fields=id', headers });
+        assert.equal(board.statusCode, 200, 'The installed worker can scope Board issues to its own employee');
+        assert.deepEqual(board.json().data.issues, [{ id: 'i-selected' }]);
         const stale = await app.inject({ method: 'GET', url: '/api/agent/journal/map', headers: {
           ...headers, 'x-reverie-parent-session': staleSid,
         } });
         assert.equal(stale.statusCode, 403);
+        const staleBoard = await app.inject({ method: 'GET', url: '/api/board/issues?mine=true', headers: {
+          ...headers, 'x-reverie-parent-session': staleSid,
+        } });
+        assert.equal(staleBoard.statusCode, 403);
       } finally {
         issuer.close();
         key.close();

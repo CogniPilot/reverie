@@ -722,6 +722,16 @@ describe('board routes', () => {
       expect(events.length).toBe(eventsBefore);
     });
 
+    it('uses the same new committed revision for a card and its filtered list after a write', async () => {
+      const before = (await get('?mine=true&status=doing', BUILDER)).json().data;
+      const edited = await patch('/api/board/issues/b-doing', { status: 'done' }, BUILDER);
+      expect(edited.statusCode).toBe(200);
+      const exact = await app.inject({ method: 'GET', url: '/api/board/issues/b-doing', headers: as(BUILDER) });
+      const list = await get('?mine=true&status=doing', BUILDER);
+      expect(exact.json().data).toEqual({ rev: before.rev + 1, item: edited.json().data.item });
+      expect(list.json().data).toEqual({ rev: before.rev + 1, issues: [] });
+    });
+
     it('a filtered response is a fraction of the full board response it replaces', async () => {
       const whole = await app.inject({ method: 'GET', url: '/api/board', headers: as(BUILDER) });
       const mine = await get('?mine=true', BUILDER);

@@ -1,4 +1,5 @@
 //! Public Office commands. The server resolves identity and visibility.
+mod board;
 pub mod chat;
 mod employee;
 mod identity;
@@ -58,6 +59,9 @@ enum Action {
         after_help = "Example  reverie office journal show expert-casey --session-stdin --json\nUse the employee's full ID. A page with more entries gives the next --before cursor."
     )]
     Journal(journal::Action),
+    /// Read the Board or one exact card through the Office API.
+    #[command(subcommand)]
+    Board(board::Action),
     /// Discover channels visible to this identity.
     Channels {
         #[command(subcommand)]
@@ -445,6 +449,10 @@ fn run(
             dynamic_path = journal::path(command)?;
             &dynamic_path
         }
+        (Action::Board(command), _) => {
+            dynamic_path = board::path(command, args.json)?;
+            &dynamic_path
+        }
         (Action::Employees(_), _) => "/api/company",
         (Action::People(people::Action::List), _) => "/api/office/accounts",
         (Action::Whoami, None) => "/api/office/me",
@@ -469,6 +477,9 @@ fn run(
         }
         Ok(text) if matches!(args.command, Action::People(_)) => return people::report(&text),
         Ok(text) if matches!(args.command, Action::Journal(_)) => return journal::report(&text),
+        Ok(text) if let Action::Board(command) = &args.command => {
+            return board::report(command, args.json, &text);
+        }
         Ok(text) => {
             let value: Value = serde_json::from_str(&text).map_err(|_| INVALID)?;
             if value["success"] != true {
@@ -489,6 +500,18 @@ fn run(
             return Err((
                 "employee_missing",
                 "No matching employee is visible to this owner",
+            ));
+        }
+        Err(ReadError::Status(400)) if matches!(args.command, Action::Board(_)) => {
+            return Err((
+                "invalid_board_query",
+                "The Board refused the filters or caller scope",
+            ));
+        }
+        Err(ReadError::Status(404)) if matches!(args.command, Action::Board(_)) => {
+            return Err((
+                "board_issue_missing",
+                "The Board card or endpoint is unavailable",
             ));
         }
         Err(ReadError::Status(409)) if matches!(args.command, Action::Plans { .. }) => {
@@ -579,10 +602,10 @@ pub fn entry(
     if let Action::Chat(Chat::Read(options)) = args.command {
         return chat_command(options, args.json, args.session_stdin, origin, request);
     }
-    let plans = matches!(args.command, Action::Plans { .. });
+    let raw_result = matches!(args.command, Action::Plans { .. } | Action::Board(_));
     let (text, code) = match run(&args, origin, request) {
         Ok((data, text)) => (
-            match (args.json, plans) {
+            match (args.json, raw_result) {
                 (false, _) => text,
                 (true, true) => data,
                 (true, false) => format!(r#"{{"data":{data},"success":true,"version":1}}"#),
@@ -590,7 +613,7 @@ pub fn entry(
             0,
         ),
         Err((code, message)) => {
-            let status = if plans {
+            let status = if raw_result {
                 1
             } else if matches!(
                 code,
@@ -608,7 +631,7 @@ pub fn entry(
                 eprintln!("reverie: {message}");
                 return ExitCode::from(status);
             }
-            let error = if plans {
+            let error = if raw_result {
                 json!({"success":false,"error":message})
             } else {
                 json!({"version":1,"success":false,"error":{"code":code,"message":message}})

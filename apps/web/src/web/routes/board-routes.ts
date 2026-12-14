@@ -16,7 +16,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { BoardError, type BoardStore } from '../../board-store.js';
 import { applyTrackOp, TrackError, TrackOpSchema } from '../../board-track.js';
-import { boardOwnerIds, boardPace, importContent, importSchedule, upsertById, type ContentFile, type ScheduleFile } from '../../board-logic.js';
+import { boardPace, importContent, importSchedule, upsertById, type ContentFile, type ScheduleFile } from '../../board-logic.js';
 import { assignmentQueue } from '../../board-assignments.js';
 import {
   BlockerSchema,
@@ -45,6 +45,7 @@ import type { PlanRow } from '../../plan-accounts.js';
 import type { SessionPort } from '../ports/session-port.js';
 import type { EventPort } from '../ports/event-port.js';
 import { isAdmin, ownerFor, resolveParentSessionId } from '../route-helpers.js';
+import type { NativeBoardRead } from '../../owner-auth/native-module.js';
 
 interface Employee {
   onVacation?: boolean;
@@ -128,7 +129,6 @@ const AgentInput = z
   .strict();
 const MarksInput = z.object({ marks: z.array(MarkSchema).max(100) }).merge(IfRev).strict();
 const ImportInput = z.object({ content: z.unknown().optional(), schedule: z.unknown().optional(), dryRun: z.boolean().optional() }).merge(IfRev).strict();
-const ISSUE_FIELDS = Object.keys(IssueSchema.shape) as (keyof Issue)[];
 /** GET /api/board?known=: the state key the caller already holds, or empty to ask for one. */
 const BoardKnownQuerySchema = z.object({ known: z.string().max(80).optional() });
 const decisionKey = (decision: BoardState['decisions'][number]) =>
@@ -141,32 +141,6 @@ export function boardStateKey(rev: number, employees: readonly { id: string; nam
   const people = createHash('sha256').update(JSON.stringify(employees.map((e) => [e.id, e.name]))).digest('hex');
   return `${rev}.${people.slice(0, 16)}`;
 }
-/** A comma-separated query value (repeats are joined); an empty list is an error, never "match everything". */
-const csv = <T extends string>(item: z.ZodType<T, string>) =>
-  z.preprocess(v => (Array.isArray(v) ? v.join(',') : v), z.string().max(2000))
-    .transform(s => [...new Set(s.split(',').map(x => x.trim()).filter(Boolean))])
-    .refine(list => list.length > 0, 'needs at least one value')
-    .pipe(z.array(item));
-const IssueQuery = z.object({
-  mine: z.enum(['true', 'false']).transform(v => v === 'true').optional(),
-  owner: csv(z.string().max(100)).optional(),
-  status: csv(z.enum(ISSUE_STATUSES)).optional(),
-  tag: csv(z.string().max(40)).optional(),
-  fields: csv(z.enum(ISSUE_FIELDS as [keyof Issue, ...(keyof Issue)[]])).optional(),
-}).strict();
-
-/**
- * An owner filter, resolved like the board's display owner (boardOwnerIds): an employee id, a unique employee name, or
- * an owner some issue still names that matches no employee. An unknown or ambiguous name is an error, never a guess.
- */
-function ownerFilter(employees: readonly Pick<Employee, 'id' | 'name'>[], issues: readonly Issue[], ref: string): string | { error: string } {
-  if (employees.some(e => e.id === ref)) return ref;
-  const hits = employees.filter(e => e.name.trim().toLowerCase() === ref.trim().toLowerCase());
-  if (hits.length === 1) return hits[0].id;
-  if (!hits.length && issues.some(i => (i.owner ?? i.ownerLabel) === ref)) return ref;
-  return { error: hits.length ? `"${ref}" names ${hits.length} members; use the id` : `no member is called "${ref}"` };
-}
-
 type Caller =
   | { kind: 'owner'; by: string; owner: string | undefined }
   | { kind: 'agent'; by: string; sessionId: string; memberId: string | undefined; coordinator: boolean; owner: string | undefined };
@@ -281,15 +255,27 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
     decision.recommendation.option = option;
   };
 
+  const refused = (reply: FastifyReply, error: unknown) => {
+    if (!(error instanceof BoardError)) throw error;
+    reply.code(error.status);
+    return { success: false, error: error.message };
+  };
   const run = async <T>(reply: FastifyReply, work: () => Promise<T>) => {
     try {
       return { success: true, data: await work() };
     } catch (error) {
-      if (!(error instanceof BoardError)) throw error;
-      reply.code(error.status);
-      return { success: false, error: error.message };
+      return refused(reply, error);
     }
   };
+  const read = (reply: FastifyReply, work: () => NativeBoardRead) => {
+    try {
+      const { status, body } = work();
+      return reply.code(status).type('application/json').send(body);
+    } catch (error) {
+      return refused(reply, error);
+    }
+  };
+  const rosterWire = (employees: readonly Employee[]) => JSON.stringify(employees.map(({ id, name }) => ({ id, name })));
   const parse = <T>(schema: z.ZodType<T>, body: unknown): T => {
     const out = schema.safeParse(body ?? {});
     if (!out.success) {
@@ -463,7 +449,7 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
         }
       }
       pins.sort((a, b) => b.at - a.at);
-      const ownerIds = boardOwnerIds(state.issues, company.employees);
+      const ownerIds = JSON.parse(deps.store.committedIssues(state).ownerIds(rosterWire(company.employees))) as Record<string, string>;
       const live = {
         structuredDecisionWrites,
         pollNotes,
@@ -487,45 +473,20 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       return { ...state, ...live, ownerIds, stateKey, decisionKeys } satisfies BoardView & { stateKey: string };
     })
   );
-  app.get('/api/board/issues/:id', async (req, reply) =>
-    run(reply, async () => {
+  app.get<{ Params: { id: string } }>('/api/board/issues/:id', async (req, reply) =>
+    read(reply, () => {
       caller(req);
-      const { id } = parse(z.object({ id: IssueSchema.shape.id }), req.params);
-      const item = deps.store.issue(id);
-      if (!item) throw new BoardError(`No issue ${id}`, 404);
-      return { rev: deps.store.rev, item };
+      return deps.store.committedIssues().exact(req.params.id);
     })
   );
   // The same issues GET /api/board shows this caller, narrowed and projected here so a client never filters the whole
   // board itself. Filters only narrow; `mine` is the caller's own employee id, never a query value.
   app.get('/api/board/issues', async (req, reply) =>
-    run(reply, async () => {
+    read(reply, () => {
       const c = caller(req);
-      const q = parse(IssueQuery, req.query);
-      const state = deps.store.snapshot();
-      const employees = deps.company(c.owner).employees;
-      const ownerIds = boardOwnerIds(state.issues, employees);
-      const ownerOf = (issue: Issue) => (Object.hasOwn(ownerIds, issue.id) ? ownerIds[issue.id] : issue.owner ?? issue.ownerLabel);
-      const wanted = new Set<string>();
-      if (q.mine) {
-        if (c.kind !== 'agent' || !c.memberId) throw new BoardError('mine needs an employee agent session', 400);
-        wanted.add(c.memberId);
-      }
-      for (const ref of q.owner ?? []) {
-        const owner = ownerFilter(employees, state.issues, ref);
-        if (typeof owner !== 'string') throw new BoardError(`owner: ${owner.error}`, 400);
-        wanted.add(owner);
-      }
-      // mine and owner together are one owner set: --mine --owner Reviewer is "mine or the reviewer's".
-      const issues = state.issues.filter(issue =>
-        (!wanted.size || wanted.has(ownerOf(issue) ?? '')) &&
-        (!q.status || q.status.includes(issue.status)) &&
-        (!q.tag || q.tag.some(tag => issue.tags.includes(tag))));
-      const fields = q.fields;
-      return {
-        rev: state.rev,
-        issues: fields ? issues.map(issue => Object.fromEntries(fields.flatMap(f => (f in issue ? [[f, issue[f]]] : [])))) : issues,
-      };
+      return deps.store.committedIssues().list(
+        JSON.stringify(req.query), rosterWire(deps.company(c.owner).employees), c.kind === 'agent' ? c.memberId : undefined
+      );
     })
   );
 

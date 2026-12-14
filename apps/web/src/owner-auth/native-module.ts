@@ -191,6 +191,18 @@ export interface NativeDockerSource {
   legacyMatches(original: string): boolean;
 }
 
+export interface NativeBoardRead {
+  status: number;
+  body: string;
+}
+
+export interface NativeBoardIssues {
+  issue(id: string): string | null | undefined;
+  exact(id: string): NativeBoardRead;
+  list(query: string, roster: string, member?: string): NativeBoardRead;
+  ownerIds(roster: string): string;
+}
+
 export interface NativeWorkerCredentials {
   issue(binding: string): string;
   present(request: string): NativeWorkerRequest | null | undefined;
@@ -258,6 +270,7 @@ interface OfficeModule {
   officeNativeThreadRead(profile: string, state: string): string | null | undefined;
   officeNativeThreadLaunch(profile: string, state: string, target: string): string;
   officeNativeRebootSelection(state: string, protocol: string): string | null | undefined;
+  OfficeBoardIssues: { open(wire: string): NativeBoardIssues };
   OfficeWorkerRequest: abstract new (...args: never[]) => NativeWorkerRequest;
   OfficeWorkerKey: { open(path: string): NativeWorkerKey; readonly prototype: NativeWorkerKey };
   admitOfficeRequest(input: OfficeRequest): unknown;
@@ -315,6 +328,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeWorkerCredentials', 'OfficeWorkerRequest', 'OfficeWorkerKey', 'officeDockerDigest', 'officeBoxedPublication',
     'officeDockerRecipeFields', 'officeDockerSource', 'officeDockerRecipeDigest', 'officeNativeThreadRead',
     'officeNativeThreadLaunch', 'officeNativeRebootSelection',
+    'OfficeBoardIssues',
     'officeChatRoomAccess', 'officeChatRoomCommand', 'officeChatPreparePost', 'officeChatAppendAudit', 'officeChatMutateMessage',
     'officeOwnerAppendAudit',
     'officeChatInteraction', 'officeChatPollOpen', 'officeChatPinnedIndices',

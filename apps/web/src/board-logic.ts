@@ -3,7 +3,7 @@
  * (runtime/board/content.json and reports/schedule/schedule-data.json). No IO here.
  */
 import { createHash } from 'node:crypto';
-import type { BoardState, Issue, IssueStatus, Mark, Pace, RosterRow } from './board-types.js';
+import type { BoardState, Issue, IssueStatus, Mark, Pace } from './board-types.js';
 
 const HOUR = 3600_000;
 
@@ -27,25 +27,6 @@ export function paceOf(issues: readonly Issue[], now: number): Pace {
   }
   const verdict = overdue > 0 ? 'behind' : early > 0 ? 'ahead' : 'on-track';
   return { plannedToDate, doneOfPlanned, overdue, overdueHours: Math.round((overdueMs / HOUR) * 10) / 10, early, verdict };
-}
-
-/** Resolve display ownership only; ambiguous names stay unresolved and stored ownership is unchanged. */
-export function boardOwnerIds(
-  issues: readonly Pick<Issue, 'id' | 'owner' | 'ownerLabel'>[],
-  roster: readonly Pick<RosterRow, 'id' | 'name'>[]
-): Record<string, string> {
-  const ids = new Set(roster.map(person => person.id));
-  const names = new Map<string, string | null>();
-  for (const person of roster) {
-    const name = person.name.trim().toLowerCase();
-    names.set(name, names.has(name) && names.get(name) !== person.id ? null : person.id);
-  }
-  return Object.fromEntries(issues.flatMap(issue => {
-    const raw = issue.owner || issue.ownerLabel;
-    if (!raw) return [];
-    const id = ids.has(raw) ? raw : names.get(raw.trim().toLowerCase());
-    return id ? [[issue.id, id]] : [];
-  }));
 }
 
 /** Add `issue` to the list under `key`, in place (a copy per card made a large board quadratic). */

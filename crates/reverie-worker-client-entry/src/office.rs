@@ -34,14 +34,18 @@ pub(super) fn commands(args: &[OsString]) -> Option<ExitCode> {
 }
 
 fn office_arguments(args: &[OsString]) -> Option<&[OsString]> {
-    let args = if args.first().is_some_and(|arg| arg == "office") {
-        &args[1..]
-    } else {
-        args
-    };
-    args.first()
-        .is_some_and(|arg| arg == "plans" || arg == "chat")
-        .then_some(args)
+    let office = args.first().is_some_and(|arg| arg == "office");
+    let args = if office { &args[1..] } else { args };
+    match args {
+        [group, ..] if group == "plans" || group == "chat" || (office && group == "board") => {
+            Some(args)
+        }
+        [group, action, ..] if group == "board" && action == "show" => Some(args),
+        [group, card, action, ..] if group == "board" && card == "card" && action == "show" => {
+            Some(args)
+        }
+        _ => None,
+    }
 }
 
 fn read(request: OfficeRequest<'_>) -> Result<String, ReadError> {
@@ -117,6 +121,21 @@ mod tests {
         io::{BufRead, BufReader, Write},
         net::TcpListener,
     };
+
+    #[test]
+    fn selects_board_reads_without_taking_over_board_mutations() {
+        for (args, expected) in [
+            (&["board", "show", "--mine"][..], true),
+            (&["board", "card", "show", "i-1"][..], true),
+            (&["office", "board", "--help"][..], true),
+            (&["board", "card", "add", "new card"][..], false),
+            (&["board", "decision", "choose"][..], false),
+            (&["board", "--help"][..], false),
+        ] {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            assert_eq!(office_arguments(&args).is_some(), expected, "{args:?}");
+        }
+    }
 
     #[test]
     fn sends_only_the_scoped_headers_and_never_follows_a_redirect() {

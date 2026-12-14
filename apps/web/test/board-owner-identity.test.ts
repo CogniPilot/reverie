@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import { boardOwnerIds } from '../src/board-logic.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+
+function boardOwnerIds(issues: unknown[], roster: unknown[]): Record<string, string> {
+  const snapshot = nativeOffice().OfficeBoardIssues.open(JSON.stringify({ rev: 1, issues }));
+  return JSON.parse(snapshot.ownerIds(JSON.stringify(roster))) as Record<string, string>;
+}
 
 describe('board display owner identity', () => {
   it('matches names case-insensitively while explicit employee ids win over labels', () => {

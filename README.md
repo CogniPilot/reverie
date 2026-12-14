@@ -74,6 +74,7 @@ reverie employees show "Casey Lee"
 reverie office plans show "Codex Gmail"
 reverie office people list --session-stdin --json
 reverie office journal show expert-casey --session-stdin --json
+reverie office board card show i-example --session-stdin --json
 ```
 
 Use `REVERIE_API_URL` with HTTPS or loopback HTTP. The native commands can use
@@ -102,6 +103,10 @@ on that same HTTP connection. Use `--message ID` for one exact message,
 including archived history, and `--acknowledge` to confirm its delivery.
 Recent and unread employee history pages advance the room cursor.
 `reverie chat read --help` lists examples and JSON options.
+
+An employee can use `reverie board show --mine --status doing,todo --json`
+to read their current cards. Add `--fields id,title,status` to select which
+fields the Office sends. Use `reverie office board show --help` for examples.
 
 For focused web tests outside the packaged checks, build
 `nix build .#checks.x86_64-linux.webTestClients`. Use its
