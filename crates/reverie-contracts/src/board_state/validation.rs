@@ -218,7 +218,17 @@ pub(super) fn proto_key(key: &[u16]) -> bool {
 }
 
 impl Field {
-    fn read(&self, source: &Object) -> Checked<Option<Value>> {
+    pub(super) fn name(&self) -> &'static str {
+        self.name
+    }
+
+    pub(super) fn check(&self, value: &Value) -> Checked<Value> {
+        self.rule
+            .check(value)
+            .map_err(|error| error.within(self.name))
+    }
+
+    pub(super) fn read(&self, source: &Object) -> Checked<Option<Value>> {
         if let Some(value) = source.get(self.name) {
             return self.rule.check(value).map(Some);
         }

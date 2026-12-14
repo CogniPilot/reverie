@@ -39,6 +39,7 @@ describe('board routes', () => {
   let store: BoardStore;
   let audit: Record<string, unknown>[];
   let auditFails: boolean;
+  let revokeAfterAudit: string | undefined;
   let rooms: ChatRoom[];
   let events: unknown[];
 
@@ -48,6 +49,7 @@ describe('board routes', () => {
     await store.init();
     audit = [];
     auditFails = false;
+    revokeAfterAudit = undefined;
     events = [];
     rooms = [room()];
     const sessions = new Map(
@@ -68,6 +70,7 @@ describe('board routes', () => {
       audit: async (entry) => {
         if (auditFails) throw new Error('disk full');
         audit.push(entry);
+        if (revokeAfterAudit) sessions.delete(revokeAfterAudit);
       },
       now: () => NOW,
     }), verifiedOwner: trustedFixtureOwner });
@@ -258,6 +261,19 @@ describe('board routes', () => {
     const res = await post('/api/board/issues', { title: 'x' }, COORD);
     expect(res.statusCode).toBe(500);
     expect(store.snapshot()).toMatchObject({ rev: 0, issues: [] });
+  });
+
+  it('refuses publication if the assigned session disappears during audit', async () => {
+    const created = (await post('/api/board/issues', { title: 'Retained', owner: 'e-builder' }, COORD)).json().data.item;
+    const file = join(dir, 'board.json');
+    const original = readFileSync(file, 'utf8');
+    revokeAfterAudit = BUILDER;
+    const result = await patch(`/api/board/issues/${created.id}`, { title: 'Revoked edit' }, BUILDER);
+    expect(result.statusCode).toBe(403);
+    expect(audit.at(-1)).toMatchObject({ action: 'board-issue-update', session: BUILDER });
+    expect(store.issue(created.id)?.title).toBe('Retained');
+    expect(readFileSync(file, 'utf8')).toBe(original);
+    expect(events).toEqual([['board:changed', { rev: 1 }]]);
   });
 
   it('a header that is only a prefix, or an unknown session, is refused', async () => {

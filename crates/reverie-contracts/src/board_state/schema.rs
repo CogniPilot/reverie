@@ -44,7 +44,7 @@ const ISSUE_SOURCE: &[Field] = &[
     required("roomId", original(1, 100)),
     required("messageId", original(1, 100)),
 ];
-const ISSUE: &[Field] = &[
+pub(super) const ISSUE: &[Field] = &[
     required("id", ID),
     required("title", label(300)),
     optional("description", trimmed(0, 8_000)),

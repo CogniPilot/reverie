@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { spawnSync } from 'node:child_process';
+import type { FastifyInstance } from 'fastify';
 import { runBoxedStartupNamespace } from './fixtures/boxed-webserver-startup.js';
 import type { DockerEmployeeContinuationRecord } from '../src/docker-employee-continuation-data.js';
 import type { DockerEngineCommand } from '../src/docker-engine-command.js';
@@ -22,6 +23,42 @@ const staleOperation = '88888888-8888-4888-8888-888888888888';
 const retiredSid = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const sourceId = '1'.repeat(64),
   destinationId = '2'.repeat(64);
+
+async function exerciseSignedBoardWrites(app: FastifyInstance, headers: Record<string, string>, ifRev: number) {
+  const foreign = await app.inject({
+    method: 'PATCH', url: '/api/board/issues/i-other', headers,
+    payload: { ifRev, title: 'A foreign edit' },
+  });
+  assert.equal(foreign.statusCode, 403);
+  const reassignment = await app.inject({
+    method: 'PATCH', url: '/api/board/issues/i-selected', headers,
+    payload: { ifRev, owner: staleEid },
+  });
+  assert.equal(reassignment.statusCode, 403);
+  const completed = await app.inject({
+    method: 'PATCH', url: '/api/board/issues/i-selected', headers,
+    payload: { ifRev, status: 'done' },
+  });
+  assert.equal(completed.statusCode, 200, completed.body);
+  assert.equal(completed.json().data.rev, ifRev + 1);
+  assert.equal(typeof completed.json().data.item.doneAt, 'number');
+  const filed = await app.inject({
+    method: 'POST', url: '/api/board/issues', headers,
+    payload: { ifRev: ifRev + 1, status: 'doing', title: 'A request from the attached employee' },
+  });
+  assert.equal(filed.statusCode, 200, filed.body);
+  const { item, rev } = filed.json().data;
+  assert.equal(rev, ifRev + 2);
+  assert.equal(item.requester, eid);
+  assert.equal(item.status, 'triage');
+  const { BoardStore } = await import('../src/board-store.js');
+  const reopened = new BoardStore('/fixture/data/board.json');
+  await reopened.init();
+  assert.equal(reopened.rev, rev);
+  assert.equal(reopened.issue('i-selected')?.status, 'done');
+  assert.equal(reopened.issue('i-other')?.title, 'i-other');
+  assert.deepEqual(reopened.issue(item.id), item);
+}
 const target = 'sha256:' + 'a'.repeat(64),
   sourceImage = 'sha256:' + 'c'.repeat(64);
 const helper = 'sha256:' + 'd'.repeat(64),
@@ -1293,6 +1330,7 @@ async function startup(scenario: string) {
         await reopened.init();
         assert.equal(reopened.rev, boardRev + 1);
         assert.equal(reopened.issue('i-selected')?.title, 'Updated on the installed Board');
+        await exerciseSignedBoardWrites(app, headers, boardRev + 1);
         const stale = await app.inject({ method: 'GET', url: '/api/agent/journal/map', headers: {
           ...headers, 'x-reverie-parent-session': staleSid,
         } });

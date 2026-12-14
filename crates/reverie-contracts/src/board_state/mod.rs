@@ -1,4 +1,5 @@
 //! The persisted version-one Board schema and the exact bytes admitted for publication.
+pub mod issue;
 mod schema;
 mod track;
 mod validation;

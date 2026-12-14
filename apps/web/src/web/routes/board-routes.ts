@@ -21,12 +21,9 @@ import { assignmentQueue } from '../../board-assignments.js';
 import {
   BlockerSchema,
   DecisionOptionsSchema,
-  IssueSchema,
-  LinkSchema,
   MarkSchema,
   MilestoneSchema,
   RecommendationSchema,
-  ISSUE_STATUSES,
   type BoardPin,
   type BoardPoll,
   type BoardRefresh,
@@ -43,7 +40,7 @@ import type { PlanRow } from '../../plan-accounts.js';
 import type { SessionPort } from '../ports/session-port.js';
 import type { EventPort } from '../ports/event-port.js';
 import { isAdmin, ownerFor, resolveParentSessionId } from '../route-helpers.js';
-import { nativeOffice, type NativeBoardDecision, type NativeBoardRead } from '../../owner-auth/native-module.js';
+import { nativeOffice, type NativeBoardDecision, type NativeBoardIssue, type NativeBoardRead } from '../../owner-auth/native-module.js';
 
 interface Employee {
   onVacation?: boolean;
@@ -75,33 +72,6 @@ export interface BoardDeps {
 const newId = (prefix: string) => `${prefix}-${randomBytes(4).toString('hex')}`;
 const IfRev = z.object({ ifRev: z.number().int().nonnegative().optional() });
 
-const IssueInput = IssueSchema.pick({
-  title: true,
-  description: true,
-  acceptance: true,
-  owner: true,
-  status: true,
-  reason: true,
-  tags: true,
-  milestoneId: true,
-  start: true,
-  end: true,
-  scale: true,
-  source: true,
-})
-  .extend({ links: z.array(LinkSchema).max(20).optional(), status: z.enum(ISSUE_STATUSES).optional() })
-  .partial({ title: true })
-  .merge(IfRev)
-  .strict();
-const IssueCreate = IssueInput.required({ title: true });
-// Create defaults must not turn omitted PATCH fields into destructive updates.
-const IssuePatch = IssueInput.omit({ source: true })
-  .extend({
-    owner: z.string().max(100).nullable().optional(),
-    tags: IssueSchema.shape.tags.unwrap().optional(),
-    scale: IssueSchema.shape.scale.unwrap().optional(),
-  })
-  .strict();
 const MilestoneInput = MilestoneSchema.pick({ title: true, due: true }).partial().merge(IfRev).strict();
 const WinInput = z.object({ text: z.string().trim().min(1).max(500), who: z.string().trim().max(100).optional() }).merge(IfRev).strict();
 const BlockerInput = BlockerSchema.pick({ who: true, owner: true, text: true })
@@ -185,17 +155,17 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
   const decisionActor = (c: Caller, id: string, at = now()) => JSON.stringify({
     id, at, by: c.by, verifiedOwner: c.kind === 'owner', name: nameOf(c),
   });
-  const decisionData = <T>({ status, body }: NativeBoardRead): T => {
+  const boardCommandData = <T>({ status, body }: NativeBoardRead): T => {
     if (status !== 200) throw new BoardError(body, status);
     return JSON.parse(body) as T;
   };
   const prepareDecision = <T>(operation: 'add' | 'note' | 'choose' | 'clear', body: unknown) => {
     const command = nativeOffice().officeBoardDecision(operation, JSON.stringify(body ?? null));
-    const fields = decisionData<T>(command.fields());
+    const fields = boardCommandData<T>(command.fields());
     return { command, fields };
   };
   const applyDecision = (s: BoardState, c: Caller, id: string, command: NativeBoardDecision) => {
-    const { index, item } = decisionData<{ index: number | null; item: BoardState['decisions'][number] }>(
+    const { index, item } = boardCommandData<{ index: number | null; item: BoardState['decisions'][number] }>(
       command.apply(JSON.stringify(s.decisions), decisionActor(c, id))
     );
     if (index === null) s.decisions.push(item);
@@ -205,9 +175,29 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
   const requireLead = (c: Caller, what: string, access = permissions(c, currentEmployee(c))) => {
     if (!access.manageBoard) throw new BoardError(`Board management permission required to ${what}`, 403);
   };
+  const authorizeIssue = (command: NativeBoardIssue, c: Caller, id: string, state: Readonly<BoardState>) => {
+    const employee = currentEmployee(c);
+    const access = permissions(c, employee);
+    boardCommandData(command.authorize(JSON.stringify({
+      bound: c.kind === 'owner' || !!employee,
+      edit: access.editBoardIssues,
+      manage: access.manageBoard,
+      member: c.kind === 'agent' ? c.memberId : undefined,
+      assigned: state.issues.find(issue => issue.id === id)?.owner,
+    })));
+  };
+  const applyIssue = (command: NativeBoardIssue, c: Caller, id: string, at: number, state: BoardState) => {
+    const index = state.issues.findIndex(issue => issue.id === id);
+    const item = boardCommandData<Issue>(command.apply(JSON.stringify(state.issues[index] ?? null), JSON.stringify({
+      id, at, by: c.by, milestones: state.milestones.map(milestone => milestone.id),
+    })));
+    if (index < 0) state.issues.push(item);
+    else state.issues[index] = item;
+    return item;
+  };
   // Called inside the serialized mutation and around its asynchronous audit. An
   // admission made before queuing must not outlive a changed employee binding/grant.
-  const authorizeWrite = (c: Caller, op: string, detail: Record<string, unknown>, state: BoardState) => {
+  const authorizeWrite = (c: Caller, op: string, detail: Record<string, unknown>, state: Readonly<BoardState>) => {
     const employee = currentEmployee(c);
     const access = permissions(c, employee);
     if (c.kind === 'agent' && !employee) throw new BoardError('Current employee session required', 403);
@@ -215,15 +205,8 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       if (c.kind !== 'owner') throw new BoardError('Only the verified owner may choose a decision option', 403);
     } else if (op.startsWith('decision-') || op === 'poll-note') {
       requireDecisionManager(c, 'update decision cards', access);
-    } else if (op === 'issue-add' || op === 'issue-update' || op === 'win-add' || op === 'agent-update') {
+    } else if (op === 'win-add' || op === 'agent-update') {
       if (!access.editBoardIssues) throw new BoardError('Board issue editing permission required', 403);
-      if (op === 'issue-add' && detail.status !== 'triage') requireLead(c, 'plan an issue', access);
-      if (op === 'issue-update' && !access.manageBoard) {
-        const issue = state.issues.find(i => i.id === detail.id);
-        if (!issue || c.kind !== 'agent' || issue.owner !== c.memberId ||
-            (detail.owner !== undefined && detail.owner !== issue.owner))
-          throw new BoardError('A member edits only its own assigned issues', 403);
-      }
       if (op === 'agent-update' && !access.manageBoard && (c.kind !== 'agent' || detail.member !== c.memberId))
         throw new BoardError('A member sets only its own focus', 403);
       if (op === 'win-add' && !access.manageBoard && detail.who !== nameOf(c))
@@ -276,24 +259,27 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
   };
 
   /** One audited write: the audit line goes first; if it fails, nothing is saved. */
-  const write = async <T>(c: Caller, op: string, ifRev: number | undefined, detail: Record<string, unknown>, mutate: (s: BoardState) => T) => {
-    let permissionState: BoardState;
+  const write = async <T>(
+    c: Caller, op: string, ifRev: number | undefined, detail: Record<string, unknown>, mutate: (s: BoardState) => T,
+    authorize = (state: Readonly<BoardState>) => authorizeWrite(c, op, detail, state)
+  ) => {
+    let permissionState: Readonly<BoardState>;
     const { rev, result } = await deps.store.update(
       {
         ifRev,
         beforeSave: async () => {
-          authorizeWrite(c, op, detail, permissionState);
+          authorize(permissionState);
           try {
             await deps.audit({ action: `board-${op}`, by: c.by, ...(c.kind === 'agent' ? { session: c.sessionId } : {}), ...detail });
           } catch {
             throw new BoardError('Could not write the audit line; nothing was changed', 500);
           }
-          authorizeWrite(c, op, detail, permissionState);
+          authorize(permissionState);
         },
       },
       state => {
-        authorizeWrite(c, op, detail, state);
-        permissionState = structuredClone(state);
+        permissionState = deps.store.committed();
+        authorize(permissionState);
         return mutate(state);
       }
     );
@@ -305,17 +291,6 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
     const issue = s.issues.find((i) => i.id === id);
     if (!issue) throw new BoardError(`No issue ${id}`, 404);
     return issue;
-  };
-  const checkIssue = (s: BoardState, issue: Issue) => {
-    if ((issue.status === 'wontdo' || issue.status === 'blocked') && !issue.reason) {
-      throw new BoardError(`An issue moved to ${issue.status} needs a reason`, 400);
-    }
-    if (issue.milestoneId && !s.milestones.some((m) => m.id === issue.milestoneId)) throw new BoardError(`No milestone ${issue.milestoneId}`, 400);
-    if (issue.start !== undefined && issue.end !== undefined && issue.end < issue.start) throw new BoardError('end is before start', 400);
-  };
-  const stampDone = (issue: Issue, previous: Issue['status'] | undefined, at: number) => {
-    if (issue.status === 'done' && previous !== 'done') issue.doneAt = at;
-    if (issue.status !== 'done') delete issue.doneAt;
   };
 
   // The caller's capabilities, as the full Board view and the capability-only route both report them.
@@ -458,7 +433,7 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       const stateKey = boardStateKey(state.rev, company.employees);
       if (known === stateKey) return { rev: state.rev, ...live, stateKey, unchanged: true } satisfies BoardRefresh;
       const decisionKeys = c.kind === 'owner'
-        ? decisionData<Record<string, string>>(nativeOffice().officeBoardDecisionKeys(JSON.stringify(state.decisions)))
+        ? boardCommandData<Record<string, string>>(nativeOffice().officeBoardDecisionKeys(JSON.stringify(state.decisions)))
         : undefined;
       return { ...state, ...live, ownerIds, stateKey, decisionKeys } satisfies BoardView & { stateKey: string };
     })
@@ -524,65 +499,24 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
   app.post('/api/board/issues', async (req, reply) =>
     run(reply, async () => {
       const c = caller(req);
-      const body = parse(IssueCreate, req.body);
+      const command = nativeOffice().officeBoardIssue('create', JSON.stringify(req.body ?? null), lead(c));
+      const fields = boardCommandData<{ ifRev?: number; title: string; status: Issue['status'] }>(command.fields());
       const at = now();
       const id = newId('i');
-      // A non-coordinator files into triage; the owner and coordinators may file straight onto the plan.
-      const status = lead(c) ? (body.status ?? (body.owner ? 'todo' : 'triage')) : 'triage';
-      return write(c, 'issue-add', body.ifRev, { id, title: body.title, status }, (s) => {
-        const issue: Issue = {
-          id,
-          title: body.title,
-          ...(body.description !== undefined ? { description: body.description } : {}),
-          ...(body.acceptance !== undefined ? { acceptance: body.acceptance } : {}),
-          ...(body.owner ? { owner: body.owner } : {}),
-          requester: c.by,
-          ...(body.source ? { source: body.source } : {}),
-          status,
-          ...(body.reason ? { reason: body.reason } : {}),
-          tags: body.tags ?? [],
-          ...(body.milestoneId ? { milestoneId: body.milestoneId } : {}),
-          links: body.links ?? [],
-          ...(body.start !== undefined ? { start: body.start } : {}),
-          ...(body.end !== undefined ? { end: body.end } : {}),
-          scale: body.scale ?? 'day',
-          createdAt: at,
-          updatedAt: at,
-        };
-        stampDone(issue, undefined, at);
-        checkIssue(s, issue);
-        s.issues.push(issue);
-        return issue;
-      });
+      return write(c, 'issue-add', fields.ifRev, { id, title: fields.title, status: fields.status },
+        (state) => applyIssue(command, c, id, at, state), (state) => authorizeIssue(command, c, id, state));
     })
   );
 
   app.patch<{ Params: { id: string } }>('/api/board/issues/:id', async (req, reply) =>
     run(reply, async () => {
       const c = caller(req);
-      const body = parse(IssuePatch, req.body);
-      const { ifRev, ...change } = body;
-      if (Object.keys(change).length === 0) throw new BoardError('Nothing to change', 400);
+      const command = nativeOffice().officeBoardIssue('edit', JSON.stringify(req.body ?? null), false);
+      const { ifRev, ...change } = boardCommandData<Record<string, unknown> & { ifRev?: number }>(command.fields());
       const at = now();
-      return write(c, 'issue-update', ifRev, { id: req.params.id, ...change }, (s) => {
-        const issue = findIssue(s, req.params.id);
-        // Checked inside the write chain, against the issue as it is now. A member edits only its own issues (by
-        // member id); the owner and coordinators edit all.
-        if (!lead(c) && !(c.kind === 'agent' && c.memberId && issue.owner === c.memberId)) {
-          throw new BoardError('Only the issue owner or a coordinator may change it', 403);
-        }
-        if (!lead(c) && change.owner !== undefined && change.owner !== issue.owner) {
-          throw new BoardError('Only a coordinator may reassign an issue', 403);
-        }
-        const previous = issue.status;
-        const { owner, ...rest } = change;
-        Object.assign(issue, rest, { updatedAt: at });
-        if (owner === null) delete issue.owner;
-        else if (owner !== undefined) issue.owner = owner;
-        stampDone(issue, previous, at);
-        checkIssue(s, issue);
-        return issue;
-      });
+      const { id } = req.params;
+      return write(c, 'issue-update', ifRev, { id, ...change },
+        (state) => applyIssue(command, c, id, at, state), (state) => authorizeIssue(command, c, id, state));
     })
   );
 
@@ -715,7 +649,7 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
         const key = `${roomId}:${messageId}`;
         const prev = s.pollNotes[key];
         const at = now();
-        const next = decisionData<BoardState['pollNotes'][string]>(nativeOffice().officeBoardCardNote(
+        const next = boardCommandData<BoardState['pollNotes'][string]>(nativeOffice().officeBoardCardNote(
           JSON.stringify({ ...(prev ?? {}), updatedAt: at, updatedBy: c.by }), JSON.stringify(note), decisionActor(c, key, at)
         ));
         // Store the option as its id, whatever the caller typed.

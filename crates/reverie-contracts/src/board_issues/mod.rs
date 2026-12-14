@@ -20,14 +20,14 @@ pub struct BoardError {
 }
 
 impl BoardError {
-    fn new(status: u16, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: u16, message: impl Into<String>) -> Self {
         Self {
             status,
             message: message.into(),
         }
     }
 
-    fn unavailable() -> Self {
+    pub(crate) fn unavailable() -> Self {
         Self::new(503, "The committed Board is unavailable")
     }
 }

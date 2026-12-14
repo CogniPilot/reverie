@@ -1,6 +1,9 @@
 //! Node transport for authorized reads of the installed Board's committed cards.
 use napi_derive::napi;
-use reverie_contracts::board_issues::{BoardError, Snapshot};
+use reverie_contracts::{
+    board_issues::{BoardError, Snapshot},
+    board_state::issue::{Command, Kind},
+};
 
 fn unavailable(error: BoardError) -> napi::Error {
     napi::Error::from_reason(error.message)
@@ -57,5 +60,64 @@ impl OfficeBoardIssues {
     #[napi]
     pub fn owner_ids(&self, roster: String) -> napi::Result<String> {
         self.snapshot.owner_ids(&roster).map_err(unavailable)
+    }
+}
+
+#[napi]
+pub fn office_board_issue(operation: String, body: String, may_plan: bool) -> OfficeBoardIssue {
+    let command = match operation.as_str() {
+        "create" => Command::parse(Kind::Create, &body, may_plan),
+        "edit" => Command::parse(Kind::Edit, &body, may_plan),
+        _ => Err(BoardError {
+            status: 400,
+            message: "Unknown Board issue operation".into(),
+        }),
+    };
+    OfficeBoardIssue { command }
+}
+
+#[napi]
+pub struct OfficeBoardIssue {
+    command: Result<Command, BoardError>,
+}
+
+#[napi]
+impl OfficeBoardIssue {
+    #[napi]
+    pub fn fields(&self) -> OfficeBoardRead {
+        self.result(|command| Ok(command.fields()))
+    }
+
+    #[napi]
+    pub fn authorize(&self, observations: String) -> OfficeBoardRead {
+        self.result(|command| command.authorize(&observations).map(|()| "null".into()))
+    }
+
+    #[napi]
+    pub fn apply(&self, current: String, observations: String) -> OfficeBoardRead {
+        self.result(|command| command.apply(&current, &observations))
+    }
+}
+
+impl OfficeBoardIssue {
+    fn result(
+        &self,
+        action: impl FnOnce(&Command) -> Result<String, BoardError>,
+    ) -> OfficeBoardRead {
+        let result = self
+            .command
+            .as_ref()
+            .map_err(|error| BoardError {
+                status: error.status,
+                message: error.message.clone(),
+            })
+            .and_then(action);
+        match result {
+            Ok(body) => OfficeBoardRead { status: 200, body },
+            Err(error) => OfficeBoardRead {
+                status: u32::from(error.status),
+                body: error.message,
+            },
+        }
     }
 }
