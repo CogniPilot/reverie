@@ -29,10 +29,24 @@ export interface OfficeRoomObservation {
 
 export type SessionObservation = 'known' | 'related' | 'coordinated' | 'keeper' | 'upward';
 
+export type CredentialSource = 'worker' | 'browser' | 'service' | 'parent';
+
+export type CredentialEvidence =
+  | { kind: 'absent' | 'refused' }
+  | { kind: 'session' | 'service'; subject: string }
+  | { kind: 'browser'; limited: boolean; restricted: boolean };
+
 type ReadSessionId = (id: string) => string | undefined;
 
 interface OfficeModule {
   OwnerSessions: new () => { dispatch(request: string): string };
+  OfficeWorkerCredentials: new (instanceId: string, key: Uint8Array) => {
+    issue(binding: string): string;
+    decode(token: string): string | null | undefined;
+    close(): void;
+  };
+  officeWorkerBindingsMatch(left: string, right: string): boolean;
+  officeWorkerDigestMatches(token: string, observed: string): boolean;
   admitOfficeRequest(input: OfficeRequest): unknown;
   admitLimitedRequest(route: OfficeRoute, restricted: boolean, mixedIdentity: boolean, sameOrigin: boolean, upgrade: boolean): unknown;
   classifyOfficeRoute(route: OfficeRoute): unknown;
@@ -40,6 +54,7 @@ interface OfficeModule {
   officeRouteMatches(group: string, method: string, route?: string): boolean;
   officeAdminRoutes(): string[];
   officeStatusPage(): string;
+  officeCaller(read: (source: CredentialSource) => CredentialEvidence): unknown;
   officeRelated(caller: string, target: string, recorded: ReadSessionId): boolean;
   officeCoordinated(caller: string, target: string, rooms: OfficeRoomObservation[]): boolean;
   officeUpward(caller: string, target: string, recorded: ReadSessionId, predecessor: ReadSessionId,
@@ -64,9 +79,10 @@ export function nativeOffice(): OfficeModule {
   const candidate = requireAddon(join(root, 'lib', 'owner-sessions.node')) as Partial<OfficeModule>;
   for (const name of [
     'OwnerSessions', 'admitOfficeRequest', 'admitLimitedRequest', 'classifyOfficeRoute',
-    'isOfficeAppPage', 'officeRouteMatches', 'officeAdminRoutes', 'officeStatusPage',
+    'isOfficeAppPage', 'officeRouteMatches', 'officeAdminRoutes', 'officeStatusPage', 'officeCaller',
     'officeRelated', 'officeCoordinated', 'officeUpward', 'officeEmployeeListed', 'officeSessionAccess',
     'officeBoardCoordinator', 'officeBoardPermissions',
+    'OfficeWorkerCredentials', 'officeWorkerBindingsMatch', 'officeWorkerDigestMatches',
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }

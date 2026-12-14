@@ -127,3 +127,52 @@ pub fn office_status_page() -> String {
 pub fn is_office_app_page(route: OfficeRoute) -> bool {
     route.route().app_page()
 }
+
+#[napi(object)]
+pub struct OfficeCredentialEvidence {
+    pub kind: String,
+    pub subject: Option<String>,
+    pub limited: Option<bool>,
+    pub restricted: Option<bool>,
+}
+
+impl OfficeCredentialEvidence {
+    fn evidence(self) -> reverie_core::office_access::principal::Evidence {
+        use reverie_core::office_access::principal::Evidence;
+        match (
+            self.kind.as_str(),
+            self.subject,
+            self.limited,
+            self.restricted,
+        ) {
+            ("absent", None, None, None) => Evidence::Absent,
+            ("browser", None, Some(limited), Some(restricted)) => Evidence::Browser {
+                limited,
+                restricted,
+            },
+            ("session", Some(id), None, None) => Evidence::Session(id),
+            ("service", Some(name), None, None) => Evidence::Service(name),
+            _ => Evidence::Refused,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct OfficeCaller {
+    pub kind: String,
+    pub subject: Option<String>,
+}
+
+#[napi]
+pub fn office_caller(
+    read: napi::bindgen_prelude::Function<'_, String, OfficeCredentialEvidence>,
+) -> napi::Result<OfficeCaller> {
+    let caller = reverie_core::office_access::principal::select(|source| {
+        read.call(source.name().to_owned())
+            .map(OfficeCredentialEvidence::evidence)
+    })?;
+    Ok(OfficeCaller {
+        kind: caller.kind().name().to_owned(),
+        subject: caller.subject(),
+    })
+}

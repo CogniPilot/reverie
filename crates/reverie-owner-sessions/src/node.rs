@@ -2,6 +2,7 @@
 use crate::Sessions;
 pub mod office;
 pub mod relations;
+pub mod worker_credential;
 use napi_derive::napi;
 
 #[napi]

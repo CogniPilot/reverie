@@ -13,6 +13,7 @@ pub mod creation_budget;
 pub mod device_policy;
 mod digest;
 pub mod docker_profile;
+pub mod docker_worker_credential;
 pub mod goal_custody;
 pub mod gpu_access;
 pub mod hands_prompt;

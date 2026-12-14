@@ -1813,14 +1813,18 @@ dependencies = [
 name = "reverie-contracts"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chrono",
+ "hmac 0.12.1",
  "libyaml-safer",
  "regex-lite",
  "reverie-core",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "subtle",
  "toml",
+ "zeroize",
 ]
 
 [[package]]
@@ -1867,17 +1871,13 @@ dependencies = [
 name = "reverie-docker-resources"
 version = "0.1.0"
 dependencies = [
- "base64",
  "clap",
- "hmac 0.12.1",
  "nix",
  "reverie-contracts",
  "reverie-core",
  "rustix",
  "serde",
  "serde_json",
- "sha2 0.10.9",
- "subtle",
  "zeroize",
 ]
 
@@ -2189,6 +2189,7 @@ dependencies = [
  "napi",
  "napi-build",
  "napi-derive",
+ "reverie-contracts",
  "reverie-core",
  "serde",
  "serde_json",

@@ -1,7 +1,7 @@
 import { guardedCallback } from '../utils/guarded-callback.js';
 import { dockerWorkerIdentityOf, dockerWorkerIdentityPresented } from '../docker-worker-identity.js';
 import {
-  admitLimitedRequest, admitOfficeRequest, classifyOfficeRoute, isOfficeAppPage, officeRouteMatches, type RouteClass,
+  admitLimitedRequest, admitOfficeRequest, classifyOfficeRoute, isOfficeAppPage, officeRouteMatches, selectOfficeCaller, type RouteClass,
 } from './route-policy.js';
 /**
  * @fileoverview Who may call what, once an owner account exists.
@@ -109,21 +109,33 @@ export interface PolicyDeps {
 }
 
 export function callerOf(req: FastifyRequest, deps: Pick<PolicyDeps, 'service' | 'ctx'>): Caller {
-  const machine = dockerWorkerIdentityOf(req);
-  if (machine) return { kind: 'agent', session: machine.sessionId };
-  if (dockerWorkerIdentityPresented(req)) return { kind: 'invalid' };
-  const session = deps.service.session(req.cookies?.[OWNER_COOKIE]);
-  if (session)
-    return { kind: session.role === 'limited' ? 'limited' : session.restricted ? 'restricted-owner' : 'owner' };
-  const token = req.headers[SERVICE_HEADER];
-  const named = serviceIdentity(req, deps.service.store, token);
-  if (named === false) return { kind: 'invalid' };
-  if (named !== undefined) return { kind: 'service', name: named };
-  if (req.headers['x-reverie-parent-session'] !== undefined) {
-    const id = resolveParentSessionId(deps.ctx, req, undefined, ownerFor(req)) ?? delegatedSessionStartCaller(req);
-    return id ? { kind: 'agent', session: id } : { kind: 'invalid' };
-  }
-  return { kind: 'anonymous' };
+  const caller = selectOfficeCaller(source => {
+    switch (source) {
+      case 'worker': {
+        const worker = dockerWorkerIdentityOf(req);
+        return worker ? { kind: 'session', subject: worker.sessionId }
+          : { kind: dockerWorkerIdentityPresented(req) ? 'refused' : 'absent' };
+      }
+      case 'browser': {
+        const session = deps.service.session(req.cookies?.[OWNER_COOKIE]);
+        return session ? { kind: 'browser', limited: session.role === 'limited', restricted: session.restricted }
+          : { kind: 'absent' };
+      }
+      case 'service': {
+        const name = serviceIdentity(req, deps.service.store, req.headers[SERVICE_HEADER]);
+        if (name === false) return { kind: 'refused' };
+        return name === undefined ? { kind: 'absent' } : { kind: 'service', subject: name };
+      }
+      case 'parent': {
+        if (req.headers['x-reverie-parent-session'] === undefined) return { kind: 'absent' };
+        const id = resolveParentSessionId(deps.ctx, req, undefined, ownerFor(req)) ?? delegatedSessionStartCaller(req);
+        return id ? { kind: 'session', subject: id } : { kind: 'refused' };
+      }
+    }
+  });
+  if (caller.kind === 'agent') return { kind: 'agent', session: caller.subject };
+  if (caller.kind === 'service') return { kind: 'service', name: caller.subject };
+  return { kind: caller.kind };
 }
 
 const MAX_LOG_KEYS = 500;

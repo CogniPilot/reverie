@@ -1,13 +1,9 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { isMultiUserMode } from './config/multiuser.js';
 /** Docker callback identity only. Company permissions and native effect custody remain independent. */
-import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 export const DOCKER_WORKER_IDENTITY_HEADER = 'x-reverie-worker-identity';
-const PURPOSE = 'docker-worker-identity';
-const DOMAIN = 'reverie-docker-worker-identity-v1\n';
-const UUID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
-const CID = /^[0-9a-f]{64}$/;
 const FORBIDDEN_HEADERS = ['authorization', 'x-reverie-service-token', 'x-reverie-recovery-assertion'];
 const FORBIDDEN_COOKIES = ['reverie_owner', 'reverie_session'];
 /** What a laptop is answered, with 503, while the office that just started has not attached its terminal of that
@@ -106,41 +102,18 @@ export function requireDockerWorkerPlanRequestContinuation(proof: unknown): void
   DockerWorkerPlanRequestContinuation.prototype.require.call(proof);
 }
 
-function validBinding(value: DockerWorkerIdentityBinding): boolean {
-  return (
-    typeof value.employeeId === 'string' &&
-    UUID.test(value.employeeId) &&
-    typeof value.sessionId === 'string' &&
-    UUID.test(value.sessionId) &&
-    typeof value.credentialId === 'string' &&
-    UUID.test(value.credentialId) &&
-    typeof value.containerId === 'string' &&
-    CID.test(value.containerId) &&
-    Number.isSafeInteger(value.sessionGeneration) &&
-    value.sessionGeneration >= 1 &&
-    (value.owner === undefined ||
-      (typeof value.owner === 'string' &&
-        value.owner.length > 0 &&
-        value.owner.length <= 100 &&
-        !Array.from(value.owner).some((character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127)))
-  );
+function bindingWire(binding: DockerWorkerIdentityBinding): string {
+  const { employeeId, sessionId, sessionGeneration, owner, containerId, credentialId } = binding;
+  if ([employeeId, sessionId, containerId, credentialId].some(value => typeof value !== 'string') ||
+    typeof sessionGeneration !== 'number' || (owner !== undefined && typeof owner !== 'string'))
+    throw Error('Invalid Docker worker binding');
+  return JSON.stringify({ employeeId, sessionId, sessionGeneration, owner, containerId, credentialId });
 }
-function fields(instanceId: string, value: DockerWorkerIdentityBinding): readonly unknown[] {
-  return [
-    1,
-    PURPOSE,
-    instanceId,
-    value.employeeId,
-    value.sessionId,
-    value.sessionGeneration,
-    value.owner ?? null,
-    value.containerId,
-    value.credentialId,
-  ];
-}
+
 function sameBinding(left: DockerWorkerIdentityBinding, right: DockerWorkerIdentityBinding): boolean {
-  return validBinding(right) && JSON.stringify(fields('', left)) === JSON.stringify(fields('', right));
+  return nativeOffice().officeWorkerBindingsMatch(bindingWire(left), bindingWire(right));
 }
+
 function header(request: DockerWorkerIdentityRequest, name: string): string | undefined {
   const keys = Object.keys(request.headers).filter((key) => key.toLowerCase() === name);
   if (keys.length !== 1) return undefined;
@@ -155,29 +128,32 @@ function unmixed(request: DockerWorkerIdentityRequest): boolean {
 }
 
 /** The application supplies an actually provisioned private instance key. There
- * is no request/env key selector, native signer, permission grant or engine port.
+ * is no request or environment key selector. The Rust codec uses this key in process.
  * Tokens may be delivered only through the owning private worker-home adapter. */
 export class DockerWorkerIdentityAuthentication {
-  readonly #key: Buffer;
+  readonly #credentials: InstanceType<ReturnType<typeof nativeOffice>['OfficeWorkerCredentials']>;
   #closed = false;
   constructor(
     readonly instanceId: string,
     key: Uint8Array,
     private readonly ports: DockerWorkerIdentityPorts
   ) {
-    if (!UUID.test(instanceId) || key.length !== 32) throw Error('Docker worker authentication unavailable');
-    this.#key = Buffer.from(key);
+    this.#credentials = new (nativeOffice().OfficeWorkerCredentials)(instanceId, key);
   }
 
   /** Internal provisioning under an already captured real action. A token has no
    * usable identity until the canonical live binding selects this credentialId. */
   issue(binding: DockerWorkerIdentityBinding, stillCurrent: () => boolean): string {
     const current = () => !this.#closed && this.ports.keyCurrent() && stillCurrent();
-    if (!validBinding(binding) || !current()) throw Error('Docker worker provisioning refused');
-    const encoded = Buffer.from(JSON.stringify(fields(this.instanceId, binding))).toString('base64url');
-    const signature = this.sign(encoded).toString('hex');
+    if (!current()) throw Error('Docker worker provisioning refused');
+    let token: string;
+    try {
+      token = this.#credentials.issue(bindingWire(binding));
+    } catch {
+      throw Error('Docker worker provisioning refused');
+    }
     if (!current()) throw Error('Docker worker provisioning changed');
-    return encoded + '.' + signature;
+    return token;
   }
 
   /** Read-only verification of the original installed credential. Reproducing
@@ -186,8 +162,7 @@ export class DockerWorkerIdentityAuthentication {
   matchesIssuedDigest(binding: DockerWorkerIdentityBinding, digest: string, stillCurrent: () => boolean): boolean {
     if (!/^[a-f0-9]{64}$/.test(digest)) return false;
     const token = this.issue(binding, stillCurrent);
-    const expected = createHash('sha256').update(token).digest();
-    const matches = timingSafeEqual(expected, Buffer.from(digest, 'hex'));
+    const matches = nativeOffice().officeWorkerDigestMatches(token, digest);
     if (this.#closed || !this.ports.keyCurrent() || !stillCurrent())
       throw Error('Original worker credential verification changed');
     return matches;
@@ -250,7 +225,7 @@ export class DockerWorkerIdentityAuthentication {
 
   close(): void {
     this.#closed = true;
-    this.#key.fill(0);
+    this.#credentials.close();
   }
 
   /** The credential a request presents, verified as this instance's own and unmixed; whether it is the selected
@@ -259,54 +234,16 @@ export class DockerWorkerIdentityAuthentication {
     const token = header(request, DOCKER_WORKER_IDENTITY_HEADER);
     if (this.#closed || !token || token.length > 2048 || !unmixed(request) || !this.ports.keyCurrent())
       return undefined;
-    const binding = this.decode(token);
-    if (!binding) return undefined;
+    const wire = this.#credentials.decode(token);
+    if (wire === null || wire === undefined) return undefined;
+    const decoded = JSON.parse(wire) as Omit<DockerWorkerIdentityBinding, 'owner'> & { owner: string | null };
+    const binding = Object.freeze({ ...decoded, owner: decoded.owner ?? undefined });
     const parent = header(request, 'x-reverie-parent-session');
     const parentKeys = Object.keys(request.headers).filter((key) => key.toLowerCase() === 'x-reverie-parent-session');
     if (parentKeys.length > 1 || (parentKeys.length === 1 && parent !== binding.sessionId)) return undefined;
     return { token, binding, parent, parentKeys };
   }
 
-  private sign(encoded: string): Buffer {
-    return createHmac('sha256', this.#key)
-      .update(DOMAIN + encoded)
-      .digest();
-  }
-  private decode(token: string): DockerWorkerIdentityBinding | undefined {
-    const [encoded, signature, extra] = token.split('.');
-    if (
-      extra !== undefined ||
-      !encoded ||
-      !/^[A-Za-z0-9_-]+$/.test(encoded) ||
-      !signature ||
-      !/^[0-9a-f]{64}$/.test(signature)
-    )
-      return undefined;
-    const bytes = Buffer.from(encoded, 'base64url');
-    if (bytes.toString('base64url') !== encoded || !timingSafeEqual(this.sign(encoded), Buffer.from(signature, 'hex')))
-      return undefined;
-    const raw = bytes.toString('utf8'),
-      value: unknown = JSON.parse(raw);
-    if (
-      !Array.isArray(value) ||
-      value.length !== 9 ||
-      value[0] !== 1 ||
-      value[1] !== PURPOSE ||
-      value[2] !== this.instanceId ||
-      JSON.stringify(value) !== raw ||
-      !Buffer.from(raw).equals(bytes)
-    )
-      return undefined;
-    const binding: DockerWorkerIdentityBinding = {
-      employeeId: value[3],
-      sessionId: value[4],
-      sessionGeneration: value[5],
-      owner: value[6] === null ? undefined : value[6],
-      containerId: value[7],
-      credentialId: value[8],
-    };
-    return validBinding(binding) ? Object.freeze(binding) : undefined;
-  }
 }
 
 const verifiedRequests = new WeakMap<object, DockerWorkerRequestIdentity>();

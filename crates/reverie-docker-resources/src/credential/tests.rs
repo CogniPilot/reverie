@@ -101,7 +101,7 @@ fn malformed_input_is_refused_without_echoing_private_bytes() {
         (
             "binding",
             "sessionGeneration",
-            json!(MAX_SAFE_GENERATION + 1),
+            json!(9_007_199_254_740_992_u64),
         ),
         ("binding", "owner", json!("\nunsafe")),
         ("binding", "containerId", json!("A".repeat(64))),

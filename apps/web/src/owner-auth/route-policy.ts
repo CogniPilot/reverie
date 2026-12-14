@@ -1,6 +1,6 @@
 /** Transport bindings for the Rust Office policy. */
 import { z } from 'zod';
-import { nativeOffice, type OfficeRequest, type OfficeRoute } from './native-module.js';
+import { nativeOffice, type CredentialEvidence, type CredentialSource, type OfficeRequest, type OfficeRoute } from './native-module.js';
 
 const action = z.enum([
   'allow', 'cross-origin', 'account-page', 'office-page', 'sign-in-page', 'restricted',
@@ -44,4 +44,14 @@ export function statusPageRoute(): string {
 
 export function officeAdminRoutes(): string[] {
   return nativeOffice().officeAdminRoutes();
+}
+
+const principal = z.union([
+  z.strictObject({ kind: z.literal('agent'), subject: z.string().min(1) }),
+  z.strictObject({ kind: z.literal('service'), subject: z.string().min(1) }),
+  z.strictObject({ kind: z.enum(['owner', 'restricted-owner', 'limited', 'invalid', 'anonymous']), subject: z.undefined().optional() }),
+]);
+
+export function selectOfficeCaller(observe: (source: CredentialSource) => CredentialEvidence) {
+  return principal.parse(nativeOffice().officeCaller(observe));
 }
