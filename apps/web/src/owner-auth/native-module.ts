@@ -5,6 +5,7 @@ import { isExecutableRegularFile } from '../utils/cli-executable-resolver.js';
 import { ownerNativeBinary } from './native-store.js';
 import type { BoardPermissionFlags, EffectiveBoardPermissions } from '../board-permissions.js';
 import type { NativePendingDeliveries } from '../chatroom-pending-delivery.js';
+import type { ChatRoom } from '../chatroom-store.js';
 
 export interface OfficeRoute {
   method: string;
@@ -85,8 +86,18 @@ export interface NativeChatArchive {
   sweep(day: string, week: string): Promise<string>;
 }
 
+export interface NativeChatRegistry {
+  get(id: string): ChatRoom | undefined | null;
+  values(): ChatRoom[];
+  insert(room: ChatRoom): void;
+  remove(id: string): boolean;
+  reconcile(rooms: ChatRoom[]): Array<[ChatRoom, ChatRoom]>;
+  directory(request: string): unknown;
+}
+
 interface OfficeModule {
   OwnerSessions: new () => { dispatch(request: string): string };
+  OfficeChatRegistry: new () => NativeChatRegistry;
   OfficeChatArchive: new (directory: string) => NativeChatArchive;
   OfficeChatDatabase: { open(file: string): NativeChatDatabase };
   officeChatDatabaseImport(json: string, archive: string, destination: string): string;
@@ -156,7 +167,7 @@ export function nativeOffice(): OfficeModule {
     'OfficePendingDeliveries',
     'OfficeChatDatabase', 'officeChatDatabaseCheck', 'officeChatDatabaseBackup',
     'officeChatDatabaseImport', 'officeChatDatabaseRebuild', 'officeChatJournalAudit',
-    'OfficeChatArchive',
+    'OfficeChatArchive', 'OfficeChatRegistry',
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }

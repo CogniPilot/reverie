@@ -1,51 +1,65 @@
 use super::{
-    Invalid, Result, array, dm_array, equal, ids, list, number, object, optional_text, placement,
-    put, string, text, units,
+    Error, Invalid, Result, equal, ids, list, number, object, optional_text, placement, put,
+    refusal_details, string, text, units,
 };
-use crate::js_json::{Object, Value};
-use reverie_core::chat_room::{self, Direct, DirectoryKind, Kind, Placement, Room};
+use crate::js_json::{self, Object, Value};
+use reverie_core::chat_room::{self, Direct, Kind, Placement, Room};
 
-fn read(entry: &Value) -> Result<Room<'_>> {
-    let room = object(Some(entry))?;
-    let dm = dm_array(room).unwrap_or_default();
-    let kind = match dm {
-        [Value::String(a), Value::String(b)] => DirectoryKind::Direct(Some([a, b])),
-        dm if dm.len() >= 2 => DirectoryKind::Direct(None),
-        _ => DirectoryKind::Channel,
-    };
-    Ok(Room {
-        id: text(room.get("id"))?,
-        created_at: number(room.get("createdAt")).unwrap_or(f64::NAN),
-        kind,
-    })
+#[derive(Debug, PartialEq)]
+pub enum Directory {
+    Created(Object),
+    DirectCreated(Object),
+    DirectExisting(Vec<u16>),
+    Found(Option<Vec<u16>>),
+    Positioned(Vec<Vec<u16>>),
 }
 
-pub(super) fn execute(
+#[derive(Debug, PartialEq)]
+pub enum DirectoryOutcome {
+    Applied(Directory),
+    Refused { code: &'static str, message: String },
+}
+
+pub fn directory_command(
+    request: &str,
+    rooms: &[Room<'_>],
+    new_id: impl FnOnce() -> std::result::Result<String, String>,
+) -> std::result::Result<DirectoryOutcome, Invalid> {
+    let value =
+        js_json::parse(request, crate::settings_v1::MAX_DEPTH).map_err(|_| Invalid::Request)?;
+    let command = object(Some(&value))?;
+    let action = String::from_utf16(text(command.get("op"))?).map_err(|_| Invalid::Request)?;
+    match execute(&action, command, rooms, new_id) {
+        Ok(result) => Ok(DirectoryOutcome::Applied(result)),
+        Err(Error::Refused(refusal)) => {
+            let (code, message) = refusal_details(refusal);
+            Ok(DirectoryOutcome::Refused { code, message })
+        }
+        Err(Error::Invalid(error)) => Err(error),
+    }
+}
+
+fn execute(
     action: &str,
     command: &Object,
+    rooms: &[Room<'_>],
     new_id: impl FnOnce() -> std::result::Result<String, String>,
-) -> Result<Value> {
-    let rooms: Vec<_> = array(command.get("rooms"))?
-        .iter()
-        .map(read)
-        .collect::<Result<_>>()?;
+) -> Result<Directory> {
     match action {
-        "create" => create(command, &rooms, new_id),
-        "openDm" => open_dm(command, &rooms, new_id),
+        "create" => create(command, rooms, new_id).map(Directory::Created),
+        "openDm" => open_dm(command, rooms, new_id),
         "findDm" => {
             let a = text(command.get("a"))?;
             let b = text(command.get("b"))?;
-            Ok(chat_room::find_pair(&rooms, [a, b]).map_or(Value::Null, units))
+            Ok(Directory::Found(
+                chat_room::find_pair(rooms, [a, b]).map(<[u16]>::to_vec),
+            ))
         }
         "order" => {
             let ids = ids(command.get("ids"))?;
-            let placed = chat_room::order(&rooms, &ids);
-            Ok(Value::Array(
-                placed
-                    .iter()
-                    .enumerate()
-                    .map(|(index, id)| position(id, index + 1))
-                    .collect(),
+            let placed = chat_room::order(rooms, &ids);
+            Ok(Directory::Positioned(
+                placed.into_iter().map(<[u16]>::to_vec).collect(),
             ))
         }
         _ => Err(Invalid::Request.into()),
@@ -56,30 +70,27 @@ fn create(
     command: &Object,
     rooms: &[Room<'_>],
     new_id: impl FnOnce() -> std::result::Result<String, String>,
-) -> Result<Value> {
+) -> Result<Object> {
     let name = chat_room::channel_name(rooms, text(command.get("name"))?)?;
     let placement = chat_room::placement_for(Kind::Channel, placement(command)?)?;
     let mut room = new_room(command, name, new_id, None)?;
     place(&mut room, placement);
-    Ok(Value::Object(room))
+    Ok(room)
 }
 
 fn open_dm(
     command: &Object,
     rooms: &[Room<'_>],
     new_id: impl FnOnce() -> std::result::Result<String, String>,
-) -> Result<Value> {
+) -> Result<Directory> {
     let participants = ids(command.get("participants"))?;
     let name = optional_text(command.get("name"))?.unwrap_or_default();
-    let mut outcome = Object::default();
     match chat_room::direct(rooms, participants, name)? {
-        Direct::Existing(id) => put(&mut outcome, "existing", units(id)),
+        Direct::Existing(id) => Ok(Directory::DirectExisting(id.to_vec())),
         Direct::New { participants, name } => {
-            let room = new_room(command, name, new_id, Some(&participants))?;
-            put(&mut outcome, "room", Value::Object(room));
+            new_room(command, name, new_id, Some(&participants)).map(Directory::DirectCreated)
         }
     }
-    Ok(Value::Object(outcome))
 }
 
 fn new_room(
@@ -123,13 +134,6 @@ fn new_member(session: &[u16], now: f64) -> Value {
     put(&mut member, "joinedAt", Value::Number(now));
     put(&mut member, "updatedAt", Value::Number(now));
     Value::Object(member)
-}
-
-fn position(id: &[u16], rank: usize) -> Value {
-    let mut item = Object::default();
-    put(&mut item, "id", units(id));
-    put(&mut item, "position", Value::Number(rank as f64));
-    Value::Object(item)
 }
 
 pub(super) fn place(output: &mut Object, placement: Placement<'_>) {

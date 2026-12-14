@@ -23,6 +23,58 @@ const C = '0000003e-004c-4000-8000-00000000006d';
 const agent = (sessionId: string) => ({ kind: 'agent' as const, sessionId, name: sessionId.slice(0, 1) });
 const user = { kind: 'user' as const, name: 'USER' };
 
+describe('live room registry', () => {
+  const savedRoom = (id: string, name: string): ChatRoom => ({
+    id, name, createdAt: 1, userReadAt: 1, members: [], messages: [],
+  });
+
+  it('restores the committed fields without replacing live room references', () => {
+    const live = { ...savedRoom('live', 'changed'), topic: 'uncommitted' };
+    const removed = savedRoom('removed', 'removed');
+    const survivor = savedRoom('survivor', 'survivor');
+    const incoming = savedRoom('new', 'new');
+    const store = new ChatroomStore([live, removed, survivor]);
+    store.reset([incoming, survivor, savedRoom(live.id, 'committed')]);
+    expect(store.get(live.id)).toBe(live);
+    expect(live.name).toBe('committed');
+    expect(Object.hasOwn(live, 'topic')).toBe(false);
+    expect(store.get(removed.id)).toBeUndefined();
+    expect(store.get(incoming.id)).toBe(incoming);
+    expect(store.list()).toEqual([live, survivor, incoming]);
+    expect(store.setOrder([incoming.id, live.id])[1]).toBe(live);
+  });
+
+  it('preserves distinct UTF-16 keys and isolates independent stores', () => {
+    const first = savedRoom('\ud801', 'first');
+    const second = savedRoom('\ud802', 'second');
+    const store = new ChatroomStore([first, second]);
+    const other = new ChatroomStore([savedRoom(first.id, 'other')]);
+    expect(store.get(first.id)).toBe(first);
+    expect(store.get(second.id)).toBe(second);
+    expect(store.delete(first.id)).toBe(true);
+    expect(store.delete(first.id)).toBe(false);
+    expect(store.get(second.id)).toBe(second);
+    expect(other.get(first.id)?.name).toBe('other');
+    expect(store.create('a'.repeat(79) + '😀', undefined).name.charCodeAt(79)).toBe(0xd83d);
+  });
+
+  it('skips malformed persisted pairs while preserving reuse and directory order', () => {
+    const malformed = {
+      ...savedRoom('malformed', 'malformed'),
+      kind: 'dm',
+      dm: [false, 12],
+    } as unknown as ChatRoom;
+    const pair = { ...savedRoom('pair', 'pair'), kind: 'dm' as const, dm: [A, B] };
+    const channel = savedRoom('channel', 'channel');
+    const store = new ChatroomStore([malformed, pair, channel]);
+    const result = store.openDm([B, A], undefined);
+    expect(result.created).toBe(false);
+    expect(result.room).toBe(pair);
+    expect(store.setOrder([malformed.id, pair.id, channel.id])).toEqual([channel]);
+    expect(channel.position).toBe(1);
+  });
+});
+
 describe('direct messages', () => {
   it('opens one DM per pair, in either order, with the sessions as members', () => {
     const store = new ChatroomStore();

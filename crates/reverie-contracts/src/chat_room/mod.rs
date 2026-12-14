@@ -5,6 +5,7 @@ mod mutation;
 mod tests;
 
 use crate::js_json::{self, Object, Value};
+pub use directory::{Directory, DirectoryOutcome, directory_command};
 use reverie_core::chat_room::{Kind, Placement, Refusal};
 use std::fmt::{self, Display, Formatter};
 
@@ -44,23 +45,16 @@ impl From<Refusal> for Error {
 
 type Result<T> = std::result::Result<T, Error>;
 
-pub fn execute(
-    request: &str,
-    new_id: impl FnOnce() -> std::result::Result<String, String>,
-) -> std::result::Result<String, Invalid> {
+pub fn execute(request: &str) -> std::result::Result<String, Invalid> {
     let value =
         js_json::parse(request, crate::settings_v1::MAX_DEPTH).map_err(|_| Invalid::Request)?;
-    encode_response(run(value, new_id))
+    encode_response(run(value))
 }
 
-fn run(
-    value: Value,
-    new_id: impl FnOnce() -> std::result::Result<String, String>,
-) -> Result<Value> {
+fn run(value: Value) -> Result<Value> {
     let command = object(Some(&value))?;
     let action = String::from_utf16(text(command.get("op"))?).map_err(|_| Invalid::Request)?;
     match action.as_str() {
-        "create" | "openDm" | "findDm" | "order" => directory::execute(&action, command, new_id),
         "join" | "depart" | "replace" | "initialMembers" => mutation::roster(&action, command),
         _ => mutation::settings(&action, command),
     }

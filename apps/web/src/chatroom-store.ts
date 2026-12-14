@@ -311,11 +311,14 @@ export class ChatroomError extends Error {
   }
 }
 
-function roomCommand<T>(command: object): T {
-  const response = JSON.parse(nativeOffice().officeChatRoomCommand(JSON.stringify(command))) as
-    { value: T } | { error: string; code: ChatroomError['code'] };
+function roomResult<T>(result: unknown): T {
+  const response = result as { value: T } | { error: string; code: ChatroomError['code'] };
   if ('error' in response) throw new ChatroomError(response.error, response.code);
   return response.value;
+}
+
+function roomCommand<T>(command: object): T {
+  return roomResult<T>(JSON.parse(nativeOffice().officeChatRoomCommand(JSON.stringify(command))));
 }
 
 export function assertInitialRoomMembers(count: number): void {
@@ -338,7 +341,7 @@ export type ChatMessageAction =
   | { kind: 'restore'; by: string };
 
 export class ChatroomStore {
-  private rooms = new Map<string, ChatRoom>();
+  private readonly rooms = new (nativeOffice().OfficeChatRegistry)();
   private readonly auditedMessages = new Set<string>();
 
   constructor(
@@ -349,7 +352,7 @@ export class ChatroomStore {
       // A room from before read cursors starts read up to its newest message, so the
       // first load does not light up every room.
       if (typeof room.userReadAt !== 'number') room.userReadAt = room.messages.at(-1)?.at ?? room.createdAt;
-      this.rooms.set(room.id, room);
+      this.rooms.insert(room);
     }
   }
 
@@ -358,25 +361,18 @@ export class ChatroomStore {
    * keeps its object, so whoever holds it sees the rollback; rooms not in `rooms` go.
    */
   reset(rooms: ChatRoom[]): void {
-    const ids = new Set(rooms.map((r) => r.id));
-    for (const id of [...this.rooms.keys()]) if (!ids.has(id)) this.rooms.delete(id);
-    for (const room of rooms) {
-      const current = this.rooms.get(room.id);
-      if (!current) {
-        this.rooms.set(room.id, room);
-        continue;
-      }
+    for (const [current, room] of this.rooms.reconcile(rooms)) {
       for (const key of Object.keys(current)) if (!(key in room)) delete (current as unknown as Record<string, unknown>)[key];
       Object.assign(current, room);
     }
   }
 
   list(): ChatRoom[] {
-    return [...this.rooms.values()].sort((a, b) => a.createdAt - b.createdAt);
+    return this.rooms.values().sort((a, b) => a.createdAt - b.createdAt);
   }
 
   get(id: string): ChatRoom | undefined {
-    return this.rooms.get(id);
+    return this.rooms.get(id) ?? undefined;
   }
 
   /** Rooms the session belongs to. */
@@ -385,7 +381,7 @@ export class ChatroomStore {
   }
 
   require(id: string): ChatRoom {
-    const room = this.rooms.get(id);
+    const room = this.get(id);
     if (!room) throw new ChatroomError(`No chatroom ${id}`, 'NOT_FOUND');
     return room;
   }
@@ -396,13 +392,11 @@ export class ChatroomStore {
     now = Date.now(),
     placement: { workspace?: string; category?: string } = {}
   ): ChatRoom {
-    const room = roomCommand<ChatRoom>({ op: 'create', rooms: this.directory(), name, owner, now, ...placement });
-    this.rooms.set(room.id, room);
-    return room;
+    return this.directoryCommand<ChatRoom>({ op: 'create', name, owner, now, ...placement });
   }
 
-  private directory(): Array<Pick<ChatRoom, 'id' | 'kind' | 'dm' | 'createdAt'>> {
-    return Array.from(this.rooms.values(), ({ id, kind, dm, createdAt }) => ({ id, kind, dm, createdAt }));
+  private directoryCommand<T>(command: object): T {
+    return roomResult<T>(this.rooms.directory(JSON.stringify(command)));
   }
 
   private updateSettings(room: ChatRoom, change: object): ChatRoom {
@@ -438,12 +432,7 @@ export class ChatroomStore {
    * are skipped. Returns the rooms that were placed.
    */
   setOrder(ids: string[]): ChatRoom[] {
-    return roomCommand<Array<{ id: string; position: number }>>({ op: 'order', rooms: this.directory(), ids })
-      .map(({ id, position }) => {
-        const room = this.require(id);
-        room.position = position;
-        return room;
-      });
+    return this.directoryCommand<ChatRoom[]>({ op: 'order', ids });
   }
 
   /** Set one member's own notification choice (`all` removes it). */
@@ -462,8 +451,7 @@ export class ChatroomStore {
 
   /** The two-person DM between `a` and `b`, if there is one. */
   findDm(a: string, b: string): ChatRoom | undefined {
-    const id = roomCommand<string | null>({ op: 'findDm', rooms: this.directory(), a, b });
-    return id === null ? undefined : this.get(id);
+    return this.directoryCommand<ChatRoom | null | undefined>({ op: 'findDm', a, b }) ?? undefined;
   }
 
   /**
@@ -477,13 +465,9 @@ export class ChatroomStore {
     options: { name?: string; now?: number } = {}
   ): { room: ChatRoom; created: boolean } {
     const now = options.now ?? Date.now();
-    const result = roomCommand<{ room: ChatRoom } | { existing: string }>({
-      op: 'openDm', rooms: this.directory(), participants, owner, name: options.name, now,
+    return this.directoryCommand<{ room: ChatRoom; created: boolean }>({
+      op: 'openDm', participants, owner, name: options.name, now,
     });
-    if ('existing' in result) return { room: this.require(result.existing), created: false };
-    const { room } = result;
-    this.rooms.set(room.id, room);
-    return { room, created: true };
   }
 
   /** Move the user's read cursor forward (never back). */
@@ -504,15 +488,15 @@ export class ChatroomStore {
   }
 
   delete(id: string): boolean {
-    return this.rooms.delete(id);
+    return this.rooms.remove(id);
   }
 
   member(roomId: string, sessionId: string): ChatMember | undefined {
-    return this.rooms.get(roomId)?.members.find((m) => m.sessionId === sessionId);
+    return this.get(roomId)?.members.find((m) => m.sessionId === sessionId);
   }
 
   coordinator(roomId: string): ChatMember | undefined {
-    return this.rooms.get(roomId)?.members.find((m) => m.role === 'coordinator');
+    return this.get(roomId)?.members.find((m) => m.role === 'coordinator');
   }
 
   /** Add a member, or update the goal of an existing one. Returns whether it was new. */
@@ -698,7 +682,7 @@ export class ChatroomStore {
 
   /** Drop archived messages from the front of a room: only those still at the front, by id. Returns how many. */
   dropArchived(roomId: string, ids: ReadonlySet<string>): number {
-    const room = this.rooms.get(roomId);
+    const room = this.get(roomId);
     if (!room) return 0;
     let n = 0;
     while (n < room.messages.length && ids.has(room.messages[n].id)) n++;

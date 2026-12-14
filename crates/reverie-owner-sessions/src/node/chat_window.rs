@@ -16,16 +16,17 @@ pub struct OfficePreparedPost {
 
 #[napi]
 pub fn office_chat_room_command(request: String) -> napi::Result<String> {
-    chat_room::execute(&request, || {
-        crate::random::<16>()
-            .map(|bytes| {
-                NativeOperationId::from_random_bytes(bytes)
-                    .as_str()
-                    .to_owned()
-            })
-            .map_err(|error| error.to_string())
-    })
-    .map_err(|error| napi::Error::from_reason(error.to_string()))
+    chat_room::execute(&request).map_err(|error| napi::Error::from_reason(error.to_string()))
+}
+
+pub(super) fn new_chat_id() -> Result<String, String> {
+    crate::random::<16>()
+        .map(|bytes| {
+            NativeOperationId::from_random_bytes(bytes)
+                .as_str()
+                .to_owned()
+        })
+        .map_err(|error| error.to_string())
 }
 
 #[napi]
@@ -48,15 +49,7 @@ pub fn office_chat_prepare_post(
                 })
                 .transpose()
         },
-        || {
-            crate::random::<16>()
-                .map(|bytes| {
-                    NativeOperationId::from_random_bytes(bytes)
-                        .as_str()
-                        .to_owned()
-                })
-                .map_err(|error| napi::Error::from_reason(error.to_string()))
-        },
+        || new_chat_id().map_err(napi::Error::from_reason),
     )
     .map(|post| match post {
         chat_post::PreparedPost::Message { envelope, text } => OfficePreparedPost {

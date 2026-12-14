@@ -9,7 +9,7 @@ publish.workspace = true
 crate-type = ["rlib", "cdylib"]
 
 [features]
-node-addon = ["dep:reverie-contracts", "dep:reverie-core", "dep:reverie-store", "dep:napi", "dep:napi-derive", "dep:napi-build"]
+node-addon = ["dep:reverie-contracts", "dep:reverie-core", "dep:reverie-store", "dep:indexmap", "dep:napi", "dep:napi-derive", "dep:napi-build"]
 
 [dependencies]
 reverie-contracts = { workspace = true, optional = true }
@@ -17,6 +17,7 @@ reverie-core = { workspace = true, optional = true }
 reverie-store = { workspace = true, optional = true }
 base64.workspace = true
 getrandom.workspace = true
+indexmap = { workspace = true, optional = true }
 napi = { version = "3", default-features = false, features = ["napi6", "dyn-symbols"], optional = true }
 napi-derive = { version = "3", optional = true }
 serde.workspace = true
