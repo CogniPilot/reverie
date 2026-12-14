@@ -18,6 +18,7 @@ pub mod worker_selection;
 pub mod worker_source;
 use napi_derive::napi;
 pub mod board_issues;
+pub mod board_store;
 
 #[napi]
 #[derive(Default)]

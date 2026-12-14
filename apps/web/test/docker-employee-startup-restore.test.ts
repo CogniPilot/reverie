@@ -1276,6 +1276,23 @@ async function startup(scenario: string) {
         const board = await app.inject({ method: 'GET', url: '/api/board/issues?mine=true&fields=id', headers });
         assert.equal(board.statusCode, 200, 'The installed worker can scope Board issues to its own employee');
         assert.deepEqual(board.json().data.issues, [{ id: 'i-selected' }]);
+        const boardRev = board.json().data.rev;
+        const ownerHeaders = { host: 'reverie:3000', origin: 'http://reverie:3000', cookie };
+        const saved = await app.inject({
+          method: 'PATCH', url: '/api/board/issues/i-selected', headers: ownerHeaders,
+          payload: { ifRev: boardRev, title: 'Updated on the installed Board' },
+        });
+        assert.equal(saved.statusCode, 200, saved.body);
+        const repeated = await app.inject({
+          method: 'PATCH', url: '/api/board/issues/i-selected', headers: ownerHeaders,
+          payload: { ifRev: boardRev, title: 'A stale edit' },
+        });
+        assert.equal(repeated.statusCode, 409);
+        const { BoardStore } = await import('../src/board-store.js');
+        const reopened = new BoardStore('/fixture/data/board.json');
+        await reopened.init();
+        assert.equal(reopened.rev, boardRev + 1);
+        assert.equal(reopened.issue('i-selected')?.title, 'Updated on the installed Board');
         const stale = await app.inject({ method: 'GET', url: '/api/agent/journal/map', headers: {
           ...headers, 'x-reverie-parent-session': staleSid,
         } });

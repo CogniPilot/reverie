@@ -1,7 +1,6 @@
-import fs from 'node:fs/promises';
-import { writeCompanyStateFile } from './company-store.js';
+import { resolve } from 'node:path';
 import { BoardStateSchema, emptyBoard, type BoardState, type Issue } from './board-types.js';
-import { nativeOffice, type NativeBoardIssues } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeBoardIssues, type NativeBoardRevision } from './owner-auth/native-module.js';
 
 export class BoardError extends Error {
   constructor(
@@ -12,16 +11,15 @@ export class BoardError extends Error {
   }
 }
 
-/**
- * The board file (one per server). Writes go through one chain: copy, mutate, validate, run `beforeSave` (the audit
- * line), then commit atomically. Anything that throws leaves the board as it was.
- */
+/** Serializes the installed Board's draft validation and audit around the native publication. */
 export class BoardStore {
   private state: BoardState = emptyBoard();
+  private version?: NativeBoardRevision;
   private chain: Promise<unknown> = Promise.resolve();
   private listeners: Array<(rev: number) => void> = [];
   /** Set while the board file could not be read: nothing is written over it (held-store.ts loads it again). */
   private unreadable = false;
+  private reloadRequired?: () => void;
   private issueSnapshot?: { state: BoardState; issues: NativeBoardIssues };
   constructor(readonly file: string) {}
 
@@ -40,16 +38,27 @@ export class BoardStore {
     this.listeners.push(listener);
   }
 
-  async init(): Promise<void> {
+  onReloadRequired(reload: () => void): void {
+    this.reloadRequired = reload;
+  }
+
+  init(): Promise<void> {
+    return this.serialized(async () => { await this.load(); });
+  }
+
+  private async load(): Promise<NativeBoardRevision> {
     try {
-      this.state = BoardStateSchema.parse(JSON.parse(await fs.readFile(this.file, 'utf8')));
+      const version = await nativeOffice().officeLoadBoard(resolve(this.file));
+      const contents = version.contents();
+      this.state = contents == null ? emptyBoard() : BoardStateSchema.parse(JSON.parse(contents));
+      this.version = version;
+      this.unreadable = false;
+      return version;
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-        this.unreadable = true;
-        throw error;
-      }
+      this.unreadable = true;
+      this.version = undefined;
+      throw error;
     }
-    this.unreadable = false;
   }
 
   snapshot(): BoardState {
@@ -83,14 +92,14 @@ export class BoardStore {
     options: { ifRev?: number; beforeSave?: (next: BoardState) => Promise<void> },
     mutate: (state: BoardState) => T
   ): Promise<{ rev: number; result: T }> {
-    const run = this.chain.then(async () => {
+    return this.serialized(async () => {
       if (this.unreadable) throw new BoardError('The board file could not be read; nothing is written over it until it loads', 503);
-      if (options.ifRev !== undefined && options.ifRev !== this.state.rev) {
-        throw new BoardError(`The board changed (rev ${this.state.rev}, you sent ${options.ifRev}); reload and try again`, 409);
-      }
+      const version = this.version ?? await this.load();
+      const { revision, error } = version.next(options.ifRev);
+      if (revision === undefined) throw new BoardError(error ?? 'The Board revision is unavailable', 409);
       const next = structuredClone(this.state);
       const result = mutate(next);
-      next.rev = this.state.rev + 1;
+      next.rev = revision;
       const checked = BoardStateSchema.safeParse(next);
       if (!checked.success) {
         const issue = checked.error.issues[0];
@@ -98,14 +107,35 @@ export class BoardStore {
         const full = issue?.code === 'too_big';
         throw new BoardError(full ? `The board is full at ${issue.path.join('.')}; nothing was written` : `Invalid board change: ${issue?.path.join('.')}: ${issue?.message}`, full ? 409 : 400);
       }
+      const wire = JSON.stringify(next);
       await options.beforeSave?.(next);
-      await writeCompanyStateFile(this.file, JSON.stringify(next));
-      this.state = next;
-      for (const listener of this.listeners) {
-        try { listener(next.rev); } catch { /* saved; a listener's reader catches up on its next read */ }
+      try {
+        this.version = await version.publish(wire);
+      } catch (error) {
+        throw this.publicationError(error);
       }
-      return { rev: next.rev, result: structuredClone(result) };
+      this.state = JSON.parse(wire) as BoardState;
+      for (const listener of this.listeners) {
+        try { listener(revision); } catch { /* saved; a listener's reader catches up on its next read */ }
+      }
+      return { rev: revision, result: structuredClone(result) };
     });
+  }
+
+  private publicationError(error: unknown): unknown {
+    const code = error instanceof Error ? error.message : undefined;
+    if (code !== 'STORE_CHANGED' && code !== 'STORE_DIRECTORY_REBOUND' && code !== 'COMMIT_OUTCOME_UNCERTAIN_RETAIN_EVIDENCE')
+      return error;
+    this.unreadable = true;
+    this.version = undefined;
+    this.reloadRequired?.();
+    return code === 'COMMIT_OUTCOME_UNCERTAIN_RETAIN_EVIDENCE'
+      ? new BoardError('The Board save could not be confirmed. Reload the Board before trying again.', 503)
+      : new BoardError('The Board changed on disk. Reload the Board before trying again.', 409);
+  }
+
+  private serialized<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.chain.then(work);
     this.chain = run.catch(() => {});
     return run;
   }

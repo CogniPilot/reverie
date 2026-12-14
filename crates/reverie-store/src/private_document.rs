@@ -151,6 +151,18 @@ impl Document<'_> {
         bytes: &[u8],
         attempted: &mut bool,
     ) -> Result<()> {
+        self.publish(dir, lock, before, bytes, attempted)
+            .map(|_| ())
+    }
+
+    pub(crate) fn publish(
+        &self,
+        dir: &Directory,
+        lock: &File,
+        before: &Snapshot,
+        bytes: &[u8],
+        attempted: &mut bool,
+    ) -> Result<Snapshot> {
         need(bytes.len() <= self.bound, StoreFault::StoreBound)?;
         let temp = transaction::prepare(dir, bytes, self.bound, self.temporary)?;
         let result = (|| {
@@ -165,7 +177,8 @@ impl Document<'_> {
             need(
                 actual.bytes == bytes && actual.stamp == Some(temp.stamp()?),
                 StoreFault::Changed,
-            )
+            )?;
+            Ok(actual)
         })();
         finalized(result, temp.cleanup(dir))
     }

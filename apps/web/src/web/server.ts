@@ -2263,7 +2263,9 @@ export class WebServer extends EventEmitter {
     });
     // The server's board (one per console): issues, milestones, wins, blockers, decisions, focus. Audited writes.
     const boardStore = new BoardStore(dataPath('board.json'));
-    guardHeldRoutes(this.app, await this.heldStore(new StoreHold('board.json', 'the Board', () => boardStore.init())), ['/api/board'], heldDetail);
+    const boardHold = new StoreHold('board.json', 'the Board', () => boardStore.init());
+    boardStore.onReloadRequired(() => { void boardHold.attempt(); });
+    guardHeldRoutes(this.app, await this.heldStore(boardHold), ['/api/board'], heldDetail);
     this.boardStore = boardStore;
     // Room views show each member's 'doing' cards: a saved Board write re-announces the rooms whose cards moved.
     boardStore.onChange(() => this.chatroomService.noteBoardChanged());
