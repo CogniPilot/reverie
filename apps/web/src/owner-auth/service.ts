@@ -21,6 +21,7 @@
  */
 import { promises as fs, readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import type { ServerResponse } from 'node:http';
 import type { BrowserInputIdentity } from '../browser-input-identity.js';
 import { z } from 'zod';
 import type { Socket } from 'node:net';
@@ -604,6 +605,10 @@ export class OwnerAuthService {
     const closed = () => this.untrackKey(key, socket);
     handlers.set(key, closed); this.connectionClosers.set(socket, handlers);
     socket.once('close', closed);
+  }
+
+  trackResponse(token: string, socket: Socket, _response: ServerResponse): void {
+    this.track(token, socket);
   }
 
   /** A private operation may release its logout fence after all native work.

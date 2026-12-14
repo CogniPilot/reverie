@@ -56,6 +56,7 @@ pub(super) struct Frame {
     browser: Option<BrowserQuery>,
     logout: Option<BrowserLogout>,
     track: Option<StreamQuery>,
+    release: Option<ReleaseQuery>,
 }
 
 #[derive(Deserialize)]
@@ -64,12 +65,34 @@ struct StreamQuery {
     token: Box<RawValue>,
     connection: String,
     blocked_scopes: Vec<String>,
+    response: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReleaseQuery {
+    connection: String,
+    lease: String,
+}
+
+impl ReleaseQuery {
+    fn apply(self, streams: Option<&OwnerStreams>) -> StreamReceipt {
+        let Some(streams) = streams else {
+            return StreamReceipt::Unavailable;
+        };
+        let (Ok(connection), Ok(lease)) = (self.connection.parse(), self.lease.parse()) else {
+            return StreamReceipt::Refused;
+        };
+        streams.release(connection, lease);
+        StreamReceipt::Released
+    }
 }
 
 #[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(tag = "outcome", rename_all = "camelCase")]
 enum StreamReceipt {
-    Tracked,
+    Tracked { lease: String },
+    Released,
     Refused,
     Unavailable,
 }
@@ -293,20 +316,24 @@ pub(super) async fn answer(
         frame.browser,
         frame.logout,
         frame.track,
+        frame.release,
     ) {
-        (1, Some(query), None, None, None) => {
+        (1, Some(query), None, None, None, None) => {
             serde_json::to_string(&identify(reader, sessions, query).await)
                 .map_err(io::Error::other)
         }
-        (1, None, Some(query), None, None) => {
+        (1, None, Some(query), None, None, None) => {
             serde_json::to_string(&browser(reader, sessions, query).await).map_err(io::Error::other)
         }
-        (1, None, None, Some(logout), None) => {
+        (1, None, None, Some(logout), None, None) => {
             serde_json::to_string(&logout.apply(sessions)).map_err(io::Error::other)
         }
-        (1, None, None, None, Some(query)) => {
+        (1, None, None, None, Some(query), None) => {
             serde_json::to_string(&track(reader, sessions, streams, query).await)
                 .map_err(io::Error::other)
+        }
+        (1, None, None, None, None, Some(query)) => {
+            serde_json::to_string(&query.apply(streams)).map_err(io::Error::other)
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -339,8 +366,10 @@ async fn track(
         Ok(Some(browser))
             if !browser.restricted && browser.identity.role == office_identity::Role::Owner =>
         {
-            if streams.bind(id, browser.ticket) {
-                StreamReceipt::Tracked
+            if let Some(lease) = streams.bind(id, browser.ticket, query.response) {
+                StreamReceipt::Tracked {
+                    lease: lease.to_string(),
+                }
             } else {
                 StreamReceipt::Refused
             }

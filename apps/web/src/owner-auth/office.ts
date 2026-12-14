@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import type { BrowserInputIdentity } from '../browser-input-identity.js';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import type { ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
 import { z } from 'zod';
 import { writeCompanyStateFile } from '../company-store.js';
@@ -11,7 +12,7 @@ import { isMultiUserMode } from '../config/multiuser.js';
 import { bootstrap, resetPassword } from './admin.js';
 import { OwnerAuthStore } from './store.js';
 import { sha256 } from './crypto.js';
-import { dispatchOfficeBrowser, ownerIdentityInFront, revokeOfficeBrowser, trackOfficeBrowserStream, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
+import { dispatchOfficeBrowser, ownerIdentityInFront, releaseOfficeBrowserResponse, revokeOfficeBrowser, trackOfficeBrowserStream, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
 import { ChannelSocket } from '../rust-front/channel-socket.js';
 import type { BrowserRouteObservation } from './route-policy.js';
 import {
@@ -310,20 +311,47 @@ export class OfficeAuthService extends OwnerAuthService {
   }
   override track(token: string, socket: Socket): void {
     if (ownerIdentityInFront() && socket instanceof ChannelSocket) {
-      let status: ReturnType<typeof trackOfficeBrowserStream>;
-      try {
-        status = trackOfficeBrowserStream(token, socket.id, [...this.accessChanging]);
-      } catch {
-        throw browserUnavailable();
-      }
-      if (status === 'unavailable') throw browserUnavailable();
-      if (status === 'refused')
-        throw Object.assign(new OwnerAuthError('Current unrestricted owner stream authorization is required', 403), { statusCode: 403 });
+      this.trackNativeStream(token, socket, false);
       return;
     }
     const child = this.forSession(token);
     if (child === this) super.track(token, socket);
     else child.track(token, socket);
+  }
+
+  override trackResponse(token: string, socket: Socket, response: ServerResponse): void {
+    if (!ownerIdentityInFront() || !(socket instanceof ChannelSocket)) {
+      super.trackResponse(token, socket, response);
+      return;
+    }
+    if (response.destroyed || response.writableFinished) return;
+    const lease = this.trackNativeStream(token, socket, true);
+    const release = () => {
+      response.off('finish', release);
+      response.off('close', release);
+      if (!socket.destroyed) {
+        try {
+          releaseOfficeBrowserResponse(socket.id, lease);
+        } catch {
+          socket.destroy();
+        }
+      }
+    };
+    response.once('finish', release);
+    response.once('close', release);
+  }
+
+  private trackNativeStream(token: string, socket: ChannelSocket, response: boolean): string {
+    let receipt: ReturnType<typeof trackOfficeBrowserStream>;
+    try {
+      receipt = trackOfficeBrowserStream(token, socket.id, [...this.accessChanging], response);
+    } catch {
+      throw browserUnavailable();
+    }
+    if (receipt.outcome === 'tracked') return receipt.lease;
+    if (receipt.outcome === 'refused')
+      throw Object.assign(new OwnerAuthError('Current unrestricted owner stream authorization is required', 403), { statusCode: 403 });
+    throw browserUnavailable();
   }
   override closeEnded(): number {
     let count = super.closeEnded();

@@ -49,6 +49,7 @@ import { credentiallessTransportCurrent, recheckTransportAuthentication } from '
 import { Session } from '../session.js';
 import { routeChannel } from '../rust-routes/config.js';
 import { captureServiceIdentity, serviceIdentity } from './service-identity.js';
+import { ownerIdentityInFront } from '../rust-front/owner-sessions.js';
 
 export const OWNER_COOKIE = 'reverie_owner';
 export const DEVICE_COOKIE = 'reverie_owner_device';
@@ -392,9 +393,13 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
       adminGrant: caller.kind === 'agent' && officeRouteMatches('admin', req.method, route) && deps.relations.admin(caller.session),
       delegatedHire,
     });
-    if (admission.trackOwner && admission.action === 'allow' && caller.kind === 'owner'
-      && originalToken && (upgrade || String(req.headers.accept ?? '').includes('text/event-stream')))
-      deps.service.track(originalToken, req.raw.socket as Socket);
+    if (admission.trackOwner && admission.action === 'allow' && caller.kind === 'owner' && originalToken) {
+      const socket = req.raw.socket as Socket;
+      if (upgrade) deps.service.track(originalToken, socket);
+      else if (String(req.headers.accept ?? '').includes('text/event-stream') &&
+        (route !== '/api/events' || !ownerIdentityInFront()))
+        deps.service.trackResponse(originalToken, socket, reply.raw);
+    }
 
     if (admission.admin && caller.kind === 'agent') {
       adminGrants.set(req, captureAdminContinuation(req, deps, caller.session));

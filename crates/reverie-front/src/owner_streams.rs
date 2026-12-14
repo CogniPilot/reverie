@@ -44,24 +44,42 @@ mod tests {
         let owner = issue(&mut sessions, "owner");
         let invited = issue(&mut sessions, "00000000-0000-4000-8000-000000000001");
         let streams = OwnerStreams::default();
-        assert!(!streams.bind(1, owner.clone()));
+        assert!(streams.bind(1, owner.clone(), false).is_none());
         for id in 1..=3 {
             streams.open(id);
         }
-        assert!(streams.bind(1, owner.clone()));
-        assert!(streams.bind(1, owner.clone()));
-        assert!(streams.bind(2, invited));
+        assert!(streams.bind(1, owner.clone(), false).is_some());
+        assert!(streams.bind(1, owner.clone(), false).is_some());
+        assert!(streams.bind(2, invited, false).is_some());
         let earlier = streams.next_bindings("");
         let later = streams.next_bindings(earlier[0].ticket.scope());
         assert_eq!((earlier[0].id, later[0].id), (2, 1));
         assert_eq!(later.len(), 1);
         streams.request_close(|ticket| ticket == &owner);
         assert_eq!(streams.take_close(), Some(1));
-        assert!(!streams.bind(1, owner.clone()));
+        assert!(streams.bind(1, owner.clone(), false).is_none());
         streams.closed(2);
         streams.close_binding(&earlier[0]);
         assert_eq!(streams.take_close(), None);
-        assert!(streams.bind(3, owner));
+        assert!(streams.bind(3, owner, false).is_some());
+    }
+
+    #[test]
+    fn completed_response_releases_its_lease_and_a_stale_probe_cannot_close_its_successor() {
+        let mut sessions = OfficeSessions::default();
+        let owner = issue(&mut sessions, "owner");
+        let streams = OwnerStreams::default();
+        streams.open(1);
+        let lease = streams.bind(1, owner.clone(), true).unwrap();
+        let mut captured = streams.next_bindings("");
+        streams.release(1, lease);
+        streams.request_close(|_| true);
+        assert!(streams.take_close().is_none());
+        let successor = streams.bind(1, owner, true).unwrap();
+        assert_ne!(lease, successor);
+        streams.close_binding(&captured.remove(0));
+        assert!(streams.take_close().is_none());
+        assert_eq!(streams.next_bindings("").len(), 1);
     }
 }
 
@@ -74,14 +92,24 @@ struct Entries {
 #[derive(Default)]
 struct Connection {
     #[cfg(target_os = "linux")]
-    tickets: Vec<BrowserTicket>,
+    leases: Vec<Lease>,
+    #[cfg(target_os = "linux")]
+    sequence: u64,
     #[cfg(target_os = "linux")]
     closing: bool,
 }
 
 #[cfg(target_os = "linux")]
+struct Lease {
+    ticket: BrowserTicket,
+    serial: u64,
+    response: bool,
+}
+
+#[cfg(target_os = "linux")]
 pub(super) struct Binding {
     id: u64,
+    serial: u64,
     pub(super) ticket: BrowserTicket,
 }
 
@@ -102,19 +130,38 @@ impl OwnerStreams {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn bind(&self, id: u64, ticket: BrowserTicket) -> bool {
+    pub(super) fn bind(&self, id: u64, ticket: BrowserTicket, response: bool) -> Option<u64> {
         let mut entries = self.0.entries.lock().expect("stream registry");
-        let Some(connection) = entries.live.get_mut(&id).filter(|conn| !conn.closing) else {
-            return false;
-        };
-        if connection.tickets.contains(&ticket) {
-            return true;
+        let connection = entries.live.get_mut(&id).filter(|conn| !conn.closing)?;
+        if !response
+            && let Some(lease) = connection
+                .leases
+                .iter()
+                .find(|lease| !lease.response && lease.ticket == ticket)
+        {
+            return Some(lease.serial);
         }
-        if connection.tickets.len() == MAX_BINDINGS {
-            return false;
+        if connection.leases.len() == MAX_BINDINGS {
+            return None;
         }
-        connection.tickets.push(ticket);
-        true
+        connection.sequence = connection.sequence.checked_add(1)?;
+        let serial = connection.sequence;
+        connection.leases.push(Lease {
+            ticket,
+            serial,
+            response,
+        });
+        Some(serial)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn release(&self, id: u64, serial: u64) {
+        let mut entries = self.0.entries.lock().expect("stream registry");
+        if let Some(connection) = entries.live.get_mut(&id) {
+            connection
+                .leases
+                .retain(|lease| !lease.response || lease.serial != serial);
+        }
     }
 
     #[cfg(target_os = "linux")]
@@ -122,7 +169,7 @@ impl OwnerStreams {
         let mut entries = self.0.entries.lock().expect("stream registry");
         let Entries { live, closing } = &mut *entries;
         for (id, connection) in live {
-            if !connection.closing && connection.tickets.iter().any(&mut revoked) {
+            if !connection.closing && connection.leases.iter().any(|lease| revoked(&lease.ticket)) {
                 connection.closing = true;
                 closing.insert(*id);
             }
@@ -137,7 +184,10 @@ impl OwnerStreams {
         let mut entries = self.0.entries.lock().expect("stream registry");
         if let Some(connection) = entries.live.get_mut(&binding.id)
             && !connection.closing
-            && connection.tickets.contains(&binding.ticket)
+            && connection
+                .leases
+                .iter()
+                .any(|lease| lease.serial == binding.serial)
         {
             connection.closing = true;
             entries.closing.insert(binding.id);
@@ -154,7 +204,7 @@ impl OwnerStreams {
             .filter(|(_, connection)| !connection.closing);
         let scopes = active
             .clone()
-            .flat_map(|(_, connection)| connection.tickets.iter().map(BrowserTicket::scope))
+            .flat_map(|(_, connection)| connection.leases.iter().map(|lease| lease.ticket.scope()))
             .collect::<BTreeSet<_>>();
         let Some(scope) = scopes
             .iter()
@@ -167,12 +217,13 @@ impl OwnerStreams {
         active
             .flat_map(|(&id, connection)| {
                 connection
-                    .tickets
+                    .leases
                     .iter()
-                    .filter(move |ticket| ticket.scope() == scope)
-                    .map(move |ticket| Binding {
+                    .filter(move |lease| lease.ticket.scope() == scope)
+                    .map(move |lease| Binding {
                         id,
-                        ticket: ticket.clone(),
+                        serial: lease.serial,
+                        ticket: lease.ticket.clone(),
                     })
             })
             .collect()

@@ -431,6 +431,7 @@ import { appendBurnLog, burnLogLines, burnWatchData, hostLoadData, plansPaceData
 import { AccountLoginService, defaultLoginDeps } from '../account-login.js';
 import { computeFrontendBuildId } from './frontend-build-id.js';
 import { closeThroughFront, FrontChannel } from '../rust-front/front.js';
+import { ownerIdentityInFront } from '../rust-front/owner-sessions.js';
 
 /** How long stop() waits for the front channel to flush its last frames, `unbind` included, before failing. */
 const FRONT_FINISH_MS = 5000;
@@ -1458,7 +1459,8 @@ export class WebServer extends EventEmitter {
         typeof query.clientId === 'string' && SSE_CLIENT_ID_RE.test(query.clientId) ? query.clientId : undefined;
 
       const binding = subscriptionBinding(req);
-      if (binding.kind === 'owner') ownerAuth.track(req.cookies[OWNER_COOKIE]!, req.raw.socket);
+      if (binding.kind === 'owner' && ownerIdentityInFront())
+        ownerAuth.trackResponse(req.cookies[OWNER_COOKIE]!, req.raw.socket, reply.raw);
 
       // Carry over the headers the security hook already set on this reply.
       //

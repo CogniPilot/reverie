@@ -88,9 +88,19 @@ export function revokeOfficeBrowser(token: string, sameOrigin: boolean) {
   return LogoutReceipt.parse(dispatch({ logout: { token, sameOrigin } }));
 }
 
-const BrowserStreamReceipt = z.enum(['tracked', 'refused', 'unavailable']);
-export function trackOfficeBrowserStream(token: string, connection: bigint, blockedScopes: string[]) {
-  return BrowserStreamReceipt.parse(dispatch({ track: { token, connection: connection.toString(), blockedScopes } }));
+const BrowserStreamReceipt = z.discriminatedUnion('outcome', [
+  z.object({ outcome: z.literal('tracked'), lease: z.string() }),
+  z.object({ outcome: z.literal('released') }),
+  z.object({ outcome: z.literal('refused') }),
+  z.object({ outcome: z.literal('unavailable') }),
+]);
+export function trackOfficeBrowserStream(token: string, connection: bigint, blockedScopes: string[], response: boolean) {
+  return BrowserStreamReceipt.parse(dispatch({ track: { token, connection: connection.toString(), blockedScopes, response } }));
+}
+
+export function releaseOfficeBrowserResponse(connection: bigint, lease: string): void {
+  const receipt = BrowserStreamReceipt.parse(dispatch({ release: { connection: connection.toString(), lease } }));
+  if (receipt.outcome !== 'released') throw new Error('Office browser response lease unavailable');
 }
 
 function dispatch(message: object): unknown {
