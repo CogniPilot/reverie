@@ -13,7 +13,8 @@ import { join } from 'node:path';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
-import { allowed, classify, registerOwnerPolicy, OWNER_COOKIE } from '../src/owner-auth/policy.js';
+import { classify, registerOwnerPolicy, OWNER_COOKIE } from '../src/owner-auth/policy.js';
+import { officeRouteAdmission } from './helpers/office-route-admission.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { relations } from '../src/owner-auth/relations.js';
 import * as admin from '../src/owner-auth/admin.js';
@@ -58,9 +59,9 @@ describe('embassy guest owner policy classification', () => {
   });
 
   it('owner-class refuses every caller but the owner', () => {
-    expect(allowed('owner', 'owner')).toBe(true);
+    expect(officeRouteAdmission('GET', '/api/embassy-guest', 'owner')).toBe('allow');
     for (const caller of ['restricted-owner', 'service', 'agent', 'invalid', 'anonymous'] as const) {
-      expect(allowed('owner', caller), caller).toBe(false);
+      expect(officeRouteAdmission('GET', '/api/embassy-guest', caller), caller).not.toBe('allow');
     }
   });
 });

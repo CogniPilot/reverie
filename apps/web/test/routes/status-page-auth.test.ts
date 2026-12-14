@@ -14,7 +14,8 @@ import { OwnerAuthStore } from '../../src/owner-auth/store.js';
 import { OfficeAuthService } from '../../src/owner-auth/office.js';
 import * as admin from '../../src/owner-auth/admin.js';
 import { registerOwnerRoutes } from '../../src/owner-auth/routes.js';
-import { allowed, classify, registerOwnerPolicy, OWNER_COOKIE } from '../../src/owner-auth/policy.js';
+import { classify, registerOwnerPolicy, OWNER_COOKIE } from '../../src/owner-auth/policy.js';
+import { officeRouteAdmission } from '../helpers/office-route-admission.js';
 import { statusPageRoute } from '../../src/owner-auth/route-policy.js';
 import { isCapabilityRequest, registerAuthMiddleware } from '../../src/web/middleware/auth.js';
 import { registerOfficeRoutes } from '../../src/web/routes/office-routes.js';
@@ -179,7 +180,7 @@ describe('status page route behind the owner policy', () => {
     for (const method of ['GET', 'HEAD', 'POST', 'OPTIONS']) {
       expect(classify(method, statusPageRoute(), '/status/board'), method).toBe('owner');
       for (const caller of ['agent', 'service', 'anonymous', 'invalid', 'limited'] as const)
-        expect(allowed('owner', caller), caller).toBe(false);
+        expect(officeRouteAdmission(method, statusPageRoute(), caller), caller).not.toBe('allow');
     }
   });
 

@@ -8,7 +8,8 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { registerPlansRoutes } from '../src/web/routes/plans-routes.js';
 import type { PlanService } from '../src/plan-accounts.js';
 import type { AccountLoginService } from '../src/account-login.js';
-import { allowed, classify } from '../src/owner-auth/policy.js';
+import { classify } from '../src/owner-auth/policy.js';
+import { officeRouteAdmission } from './helpers/office-route-admission.js';
 
 const COORD = '0000003e-004c-4000-8000-00000000006e';
 const WORKER = 'wwwwwwww-0000-4000-8000-000000000002';
@@ -59,8 +60,8 @@ describe('GET /api/plans by role', () => {
       expect(denied.json().data).toBeUndefined();
     }
     expect(classify('GET', '/api/plans/allocations', '/api/plans/allocations')).toBe('owner');
-    expect(allowed('owner', 'agent')).toBe(false);
-    expect(allowed('owner', 'anonymous')).toBe(false);
+    expect(officeRouteAdmission('GET', '/api/plans/allocations', 'agent')).toBe('owner-only');
+    expect(officeRouteAdmission('GET', '/api/plans/allocations', 'anonymous')).toBe('unauthenticated');
   });
 
   it('owner: every account and the GPU line', async () => {
@@ -135,9 +136,9 @@ describe('sign-in stays the owner’s', () => {
 
 describe('owner-auth policy', () => {
   it('lets an agent read GET /api/plans but never start a sign-in', () => {
-    expect(allowed(classify('GET', '/api/plans', '/api/plans'), 'agent')).toBe(true);
-    expect(allowed(classify('POST', '/api/plans/accounts/:id/login', '/x'), 'agent')).toBe(false);
-    expect(allowed(classify('POST', '/api/plans/login-all', '/x'), 'agent')).toBe(false);
-    expect(allowed(classify('GET', '/api/plans', '/api/plans'), 'anonymous')).toBe(false);
+    expect(officeRouteAdmission('GET', '/api/plans', 'agent')).toBe('allow');
+    expect(officeRouteAdmission('POST', '/api/plans/accounts/:id/login', 'agent')).toBe('owner-only');
+    expect(officeRouteAdmission('POST', '/api/plans/login-all', 'agent')).toBe('owner-only');
+    expect(officeRouteAdmission('GET', '/api/plans', 'anonymous')).toBe('unauthenticated');
   });
 });

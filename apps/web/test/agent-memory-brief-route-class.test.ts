@@ -4,12 +4,13 @@
  * missing from the agent list, so an agent calling it fell to the owner-only default.
  */
 import { expect, it } from 'vitest';
-import { allowed, classify } from '../src/owner-auth/policy.js';
+import { classify } from '../src/owner-auth/policy.js';
+import { officeRouteAdmission } from './helpers/office-route-admission.js';
 
 it('lets agents read their own memory brief, as they read their journal', () => {
   for (const route of ['/api/agent/memory-brief', '/api/agent/journal/map', '/api/agent/journal/recall']) {
     expect(classify('GET', route, route), route).toBe('agent');
-    expect(allowed(classify('GET', route, route), 'agent'), route).toBe(true);
+    expect(officeRouteAdmission('GET', route, 'agent'), route).toBe('allow');
   }
-  expect(allowed(classify('GET', '/api/agent/memory-brief', '/api/agent/memory-brief'), 'anonymous')).toBe(false);
+  expect(officeRouteAdmission('GET', '/api/agent/memory-brief', 'anonymous')).toBe('unauthenticated');
 });
