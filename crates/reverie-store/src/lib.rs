@@ -7,6 +7,7 @@
 pub mod chat_cursors;
 pub mod chat_history;
 pub mod chat_images;
+pub mod chat_pending_delivery;
 pub mod cycle_plan;
 mod error;
 pub mod memory;

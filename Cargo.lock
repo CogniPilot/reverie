@@ -2191,6 +2191,7 @@ dependencies = [
  "napi-derive",
  "reverie-contracts",
  "reverie-core",
+ "reverie-store",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -2333,6 +2334,7 @@ name = "reverie-store"
 version = "0.1.0"
 dependencies = [
  "base64",
+ "chrono",
  "getrandom",
  "hmac 0.12.1",
  "indexmap",

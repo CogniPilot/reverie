@@ -4,6 +4,7 @@ import { delimiter, dirname, join, resolve } from 'node:path';
 import { isExecutableRegularFile } from '../utils/cli-executable-resolver.js';
 import { ownerNativeBinary } from './native-store.js';
 import type { BoardPermissionFlags, EffectiveBoardPermissions } from '../board-permissions.js';
+import type { NativePendingDeliveries } from '../chatroom-pending-delivery.js';
 
 export interface OfficeRoute {
   method: string;
@@ -66,6 +67,7 @@ export interface OfficeHistoryFacts {
 
 interface OfficeModule {
   OwnerSessions: new () => { dispatch(request: string): string };
+  OfficePendingDeliveries: { open(file: string, recover: boolean): NativePendingDeliveries };
   OfficeWorkerCredentials: new (instanceId: string, key: Uint8Array) => {
     issue(binding: string): string;
     decode(token: string): string | null | undefined;
@@ -118,6 +120,7 @@ export function nativeOffice(): OfficeModule {
     'OfficeWorkerCredentials', 'officeWorkerBindingsMatch', 'officeWorkerDigestMatches',
     'officeChatRoomAccess', 'officeChatOwnerHistory', 'officeChatReadPlan',
     'officeChatRecent', 'officeChatUnread', 'officeChatCrossing',
+    'OfficePendingDeliveries',
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }

@@ -938,6 +938,47 @@ describe('pending delivery durability', () => {
     expect(readdirSync(dir)).toEqual(['directory.db']);
   });
 
+  it('updates an existing TypeScript-written ledger without changing its schema', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pending-delivery-existing-'));
+    const file = join(dir, 'pending.db');
+    const old = new (sqlite().DatabaseSync)(file);
+    old.exec(`
+      CREATE TABLE pending (
+        id TEXT PRIMARY KEY, sessionId TEXT NOT NULL, roomId TEXT NOT NULL, messageId TEXT NOT NULL,
+        passive INTEGER NOT NULL, at REAL NOT NULL, state TEXT NOT NULL CHECK(state IN ('queued', 'uncertain'))
+      );
+      CREATE INDEX pending_session ON pending(sessionId, roomId, messageId);
+      PRAGMA user_version = 1;
+      INSERT INTO pending VALUES ('first', 'alice', 'room', 'post', 1, 42.5, 'uncertain');
+      INSERT INTO pending VALUES ('second', 'bob', 'room', 'post', 0, 43, 'queued');
+    `);
+    old.close();
+
+    const { store, quarantined } = PendingDeliveryStore.openRecoverable(file);
+    try {
+      expect(quarantined).toBeUndefined();
+      expect(store.list()).toEqual([
+        { id: 'first', sessionId: 'alice', roomId: 'room', messageId: 'post', passive: true, at: 42.5, state: 'uncertain' },
+        { id: 'second', sessionId: 'bob', roomId: 'room', messageId: 'post', passive: false, at: 43, state: 'queued' },
+      ]);
+      store.acknowledge('alice', 'room', ['post']);
+      store.state(['second'], 'uncertain');
+      store.probe();
+    } finally {
+      store.close();
+    }
+
+    const observed = new (sqlite().DatabaseSync)(file, { readOnly: true });
+    try {
+      expect(observed.prepare('PRAGMA user_version').get()?.user_version).toBe(1);
+      expect(observed.prepare('SELECT id, state FROM pending ORDER BY rowid').all()).toEqual([
+        { id: 'second', state: 'uncertain' },
+      ]);
+    } finally {
+      observed.close();
+    }
+  });
+
   it('refuses corrupt or newer-schema journals rather than overwriting them', () => {
     const dir = mkdtempSync(join(tmpdir(), 'pending-delivery-'));
     const file = join(dir, 'broken.db');
