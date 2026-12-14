@@ -259,7 +259,7 @@ describe('store historical-parent resolver', () => {
     const store = new ChatroomStore([], lookup);
     const room = store.create('Shared', undefined);
     const original = store.post(room.id, { kind: 'user', name: 'owner' }, 'original');
-    store.tombstone(room.id, original.id, 'owner', 1);
+    room.messages[0] = { ...original, text: '', deleted: { at: 1, by: 'owner' } };
     expect(() => store.post(room.id, { kind: 'user', name: 'owner' }, 'reply', 'all', 2,
       { replyTo: original.id })).toThrow('not in this room');
     expect(lookup).not.toHaveBeenCalled();

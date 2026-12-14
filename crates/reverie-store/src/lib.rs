@@ -5,6 +5,7 @@
 //! admission/authorization checks remain outside this crate.
 
 pub mod chat_archive;
+pub mod chat_audit;
 pub mod chat_cursors;
 pub mod chat_database;
 pub mod chat_history;

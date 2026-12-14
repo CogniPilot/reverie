@@ -5,7 +5,7 @@ import { trustedFixtureOwner } from '../helpers/trusted-owner-fixture.js';
  * too, and can unpin only its own pins. The newest pins are in every member's briefing.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmdirSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FastifyInstance } from 'fastify';
@@ -221,6 +221,44 @@ describe('chatroom message editing and pins', () => {
       const id = await room();
       expect((await edit(id, 'no-such-message', 'x')).statusCode).toBe(404);
       expect((await edit('no-such-room', 'x', 'x')).statusCode).toBe(404);
+    });
+
+    it('keeps the original on audit failure and lets a later edit commit', async () => {
+      const id = await room();
+      const m = await say(id, undefined, 'keep this');
+      mkdirSync(`${file}.audit.jsonl`);
+      expect((await edit(id, m, 'new text')).statusCode).toBe(500);
+      expect((await app.inject({ method: 'DELETE', url: `/api/chatrooms/${id}/messages/${m}` })).statusCode).toBe(500);
+      expect(await messages(id)).toContainEqual(expect.objectContaining({ id: m, text: 'keep this' }));
+      rmdirSync(`${file}.audit.jsonl`);
+      expect((await edit(id, m, 'new text')).statusCode).toBe(200);
+      expect(audit()).toEqual([expect.objectContaining({ action: 'edit', messageId: m, before: 'keep this', after: 'new text' })]);
+    });
+
+    it('rejects a concurrent delete before either operation can replace the same original', async () => {
+      const id = await room();
+      const m = await say(id, undefined, 'first');
+      const editing = service.editMessage(id, m, 'second', 'user', { ownerVerified: true });
+      await expect(service.deleteMessage(id, m, 'user')).rejects.toMatchObject({ code: 'CONFLICT' });
+      await expect(editing).resolves.toMatchObject({ id: m, text: 'second' });
+      expect(audit().map(entry => entry.action)).toEqual(['edit']);
+      await service.deleteMessage(id, m, 'user');
+      expect(audit().at(-1)).toMatchObject({ action: 'delete', message: { id: m, text: 'second' } });
+    });
+
+    it('round trips exact UTF-16 through the installed audit format and preserves a torn tail', async () => {
+      const id = await room();
+      const m = await say(id, undefined, 'original');
+      const requested = 'x'.repeat(7999) + '🦀tail';
+      expect((await edit(id, m, `\uFEFF${requested}  `)).json().data.text).toBe(requested.slice(0, 8000));
+      expect(audit()[0]).toMatchObject({ action: 'edit', after: requested });
+      await service.deleteMessage(id, m, 'user');
+      const path = `${file}.audit.jsonl`;
+      const prefix = readFileSync(path, 'utf8') + '{"torn":';
+      writeFileSync(path, prefix);
+      await service.restoreMessage(id, m, 'user');
+      expect(await messages(id)).toContainEqual(expect.objectContaining({ id: m, text: requested.slice(0, 8000) }));
+      expect(readFileSync(path, 'utf8')).toBe(prefix + `\n${JSON.stringify({ at: clock, action: 'restore', roomId: id, by: 'user', messageId: m })}\n`);
     });
   });
 

@@ -22,6 +22,7 @@ import { buildMentionFeed, readMentionHistory, type MentionCursor, type MentionF
 export const STALE_MIN_AGE_MS = 72 * 60 * 60 * 1000;
 
 import { ChatroomNoticeState, noticeDigest, type NoticeAttention, type NoticeRecipient, type NoticeSource } from './chatroom-notice-state.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 import { DEFAULT_EMPLOYEE_ALERT_MODE, EmployeeAlertModes, type AlertMode, type AlertState } from './employee-alert-mode.js';
 import { isOwnerMark } from './owner-auth/marks.js';
 import { chmodSync, constants as fsConstants, copyFileSync, existsSync, promises as fs, renameSync, statSync } from 'node:fs';
@@ -48,6 +49,7 @@ import {
   unreadFor,
   type ChatMember,
   type ChatMessage,
+  type ChatMessageAction,
   type ChatPoll,
   type ChatRecipient,
   type ChatRole,
@@ -2499,29 +2501,12 @@ export class ChatroomService {
 
   /** Append one line to the audit log. Nothing here ever rewrites or truncates it. */
   private async audit(entry: Record<string, unknown>): Promise<void> {
-    await fs.mkdir(dirname(this.auditFile), { recursive: true });
-    await fs.appendFile(this.auditFile, `${JSON.stringify({ at: this.now(), ...entry })}\n`, { mode: 0o600 });
+    await nativeOffice().officeChatAppendAudit(this.auditFile, JSON.stringify({ at: this.now(), ...entry }));
   }
 
-  /** The newest audited deletion of a message, with the original as it was. */
-  private async auditedOriginal(roomId: string, messageId: string): Promise<ChatMessage | undefined> {
-    let raw = '';
-    try {
-      raw = await fs.readFile(this.auditFile, 'utf-8');
-    } catch {
-      return undefined;
-    }
-    let found: ChatMessage | undefined;
-    for (const line of raw.split('\n')) {
-      if (!line) continue;
-      try {
-        const entry = JSON.parse(line) as { action?: string; roomId?: string; message?: ChatMessage };
-        if (entry.action === 'delete' && entry.roomId === roomId && entry.message?.id === messageId) found = entry.message;
-      } catch {
-        /* a torn line is skipped, never repaired */
-      }
-    }
-    return found;
+  private mutateMessage(roomId: string, messageId: string, action: ChatMessageAction) {
+    if (this.closingPolls.has(messageId)) throw new ChatroomError('This message is already being changed', 'CONFLICT');
+    return this.store.mutateMessage(roomId, messageId, action, this.auditFile, this.now());
   }
 
   /**
@@ -2530,12 +2515,9 @@ export class ChatroomService {
    */
   async deleteMessage(roomId: string, messageId: string, by: string, byRank?: number): Promise<void> {
     const room = this.store.require(roomId);
-    const original = this.store.findMessage(roomId, messageId);
-    if (original.deleted) throw new ChatroomError('Already deleted', 'CONFLICT');
-    await this.audit({ action: 'delete', roomId, by, message: original });
-    this.store.tombstone(roomId, messageId, by, this.now(), byRank);
+    await this.mutateMessage(roomId, messageId, { kind: 'delete', by, rank: byRank });
     this.delivery.dropMessage(roomId, messageId);
-    this.changed(room, 'updated');
+    this.changed(room, 'updated', messageId);
   }
 
   /**
@@ -2551,16 +2533,10 @@ export class ChatroomService {
     options: { ownerVerified?: boolean } = {}
   ): Promise<ChatMessage> {
     const room = this.store.require(roomId);
-    const original = this.store.findMessage(roomId, messageId);
-    if (original.deleted) throw new ChatroomError('That message was deleted', 'CONFLICT');
-    if (original.poll) throw new ChatroomError('A poll cannot be edited', 'INVALID_INPUT');
-    if (original.from.kind !== 'user') throw new ChatroomError('Only your own messages can be edited', 'INVALID_INPUT');
-    const next = text.trim();
-    if (!next && !original.attachments?.length) throw new ChatroomError('Empty message', 'INVALID_INPUT');
-    if (next === original.text) return this.messageIdentity(room, original);
-    await this.audit({ action: 'edit', roomId, by, messageId, before: original.text, after: next });
-    this.store.editText(roomId, messageId, next, this.now(), options);
-    const edited = this.store.findMessage(roomId, messageId);
+    const { message: edited, changed } = await this.mutateMessage(
+      roomId, messageId, { kind: 'edit', by, text, ownerVerified: options.ownerVerified },
+    );
+    if (!changed) return this.messageIdentity(room, edited);
     // A member whose pane was typed the original, or still has it queued (the note then rides right behind it, in the same line).
     const informed = new Set([...this.delivery.receivedBy(roomId, messageId), ...this.delivery.queuedFor(roomId, messageId)]);
     for (const sessionId of informed) {
@@ -2605,12 +2581,8 @@ export class ChatroomService {
   /** Bring a deleted message back from the audit log (the restore is logged too). */
   async restoreMessage(roomId: string, messageId: string, by: string): Promise<void> {
     const room = this.store.require(roomId);
-    if (!this.store.findMessage(roomId, messageId).deleted) throw new ChatroomError('That message is not deleted', 'CONFLICT');
-    const original = await this.auditedOriginal(roomId, messageId);
-    if (!original) throw new ChatroomError('The original is not in the audit log', 'NOT_FOUND');
-    await this.audit({ action: 'restore', roomId, by, messageId });
-    this.store.restore(roomId, original);
-    this.changed(room, 'updated');
+    await this.mutateMessage(roomId, messageId, { kind: 'restore', by });
+    this.changed(room, 'updated', messageId);
   }
 
   /**
@@ -2770,6 +2742,7 @@ export class ChatroomService {
     if (who !== USER_RECIPIENT && !isAuthor && !isCoordinator && !closesOthers) {
       throw new ChatroomError("Only the user, the poll's author or the room's coordinator closes a poll", 'INVALID_INPUT');
     }
+    this.store.assertMessageAvailable(message);
     if (message.poll && !message.deleted && pollIsOpen(message.poll, this.now())) {
       // Two closes at once would both see it open across the audit await: the second is refused before it writes a line.
       if (this.closingPolls.has(messageId)) throw new ChatroomError('This poll is already being closed', 'CONFLICT');

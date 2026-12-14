@@ -1,7 +1,7 @@
 //! Decisions for one message posting against the current room.
+use crate::chat_message::{MAX_MESSAGE_UNITS, trim};
 use std::collections::HashSet;
 
-pub const MAX_MESSAGE_UNITS: usize = 8_000;
 pub const MAX_REPLY_TARGETS: usize = 8;
 const USER: &[u16] = &[b'u' as u16, b's' as u16, b'e' as u16, b'r' as u16];
 
@@ -193,33 +193,8 @@ fn addresses<'a>(
 }
 
 fn clip(text: &[u16], max: usize) -> &[u16] {
-    // ECMAScript trim uses WhiteSpace and LineTerminator. Clipping uses
-    // code units so a message cut at its limit retains its original bytes.
-    let start = text
-        .iter()
-        .position(|&unit| !whitespace(unit))
-        .unwrap_or(text.len());
-    let end = text
-        .iter()
-        .rposition(|&unit| !whitespace(unit))
-        .map_or(start, |last| last + 1);
-    &text[start..end.min(start.saturating_add(max))]
-}
-
-fn whitespace(unit: u16) -> bool {
-    matches!(
-        unit,
-        0x0009..=0x000d
-            | 0x0020
-            | 0x00a0
-            | 0x1680
-            | 0x2000..=0x200a
-            | 0x2028..=0x2029
-            | 0x202f
-            | 0x205f
-            | 0x3000
-            | 0xfeff
-    )
+    let text = trim(text);
+    &text[..text.len().min(max)]
 }
 
 #[cfg(test)]

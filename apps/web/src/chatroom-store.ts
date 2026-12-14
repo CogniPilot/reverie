@@ -330,8 +330,14 @@ export function replyTargets(m: Pick<ChatMessage, 'replyTo' | 'alsoAnswers'>): s
   return m.replyTo ? [m.replyTo, ...(m.alsoAnswers ?? [])] : [];
 }
 
+export type ChatMessageAction =
+  | { kind: 'edit'; by: string; text: string; ownerVerified?: boolean }
+  | { kind: 'delete'; by: string; rank?: number }
+  | { kind: 'restore'; by: string };
+
 export class ChatroomStore {
   private rooms = new Map<string, ChatRoom>();
+  private readonly auditedMessages = new Set<string>();
 
   constructor(
     rooms: ChatRoom[] = [],
@@ -759,57 +765,36 @@ export class ChatroomStore {
     return message;
   }
 
-  /**
-   * Replace a message with a tombstone (same id, time, sender and recipients; no text, files, reactions
-   * or reply link). Returns the original, which the caller has already put in the audit log.
-   */
-  tombstone(roomId: string, messageId: string, by: string, at: number, byRank?: number): ChatMessage {
+  /** Hold the observed message while Rust validates, audits and prepares its replacement. */
+  async mutateMessage(
+    roomId: string, messageId: string, action: ChatMessageAction, file: string, at: number,
+  ): Promise<{ message: ChatMessage; changed: boolean }> {
     const room = this.require(roomId);
-    const index = room.messages.findIndex((m) => m.id === messageId);
-    if (index < 0) throw new ChatroomError('No such message', 'NOT_FOUND');
-    const original = room.messages[index];
-    if (original.deleted) throw new ChatroomError('Already deleted', 'CONFLICT');
-    room.messages[index] = {
-      id: original.id,
-      roomId: original.roomId,
-      at: original.at,
-      from: original.from,
-      to: original.to,
-      text: '',
-      deleted: { at, by, ...(byRank !== undefined && byRank < 100 ? { byRank } : {}), ...(original.attachments?.length ? { attachments: original.attachments } : {}) },
-    };
-    return original;
-  }
-
-  /** Put an audited original back in place of its tombstone. */
-  restore(roomId: string, original: ChatMessage): void {
-    const room = this.require(roomId);
-    const index = room.messages.findIndex((m) => m.id === original.id);
-    if (index < 0) throw new ChatroomError('No such message', 'NOT_FOUND');
-    if (!room.messages[index].deleted) throw new ChatroomError('That message is not deleted', 'CONFLICT');
-    room.messages[index] = original;
-  }
-
-  /**
-   * Replace the text of a message (an edit). Returns the original, which the caller has already put in the audit log.
-   * Recipients, time, replies and reactions are kept: an edit changes what was said, not who it was said to.
-   */
-  editText(roomId: string, messageId: string, text: string, at: number, options: { ownerVerified?: boolean } = {}): ChatMessage {
-    const message = this.findMessage(roomId, messageId);
-    if (message.deleted) throw new ChatroomError('That message was deleted', 'CONFLICT');
-    if (message.poll) throw new ChatroomError('A poll cannot be edited', 'INVALID_INPUT');
-    if (message.from.kind !== 'user') throw new ChatroomError('Only your own messages can be edited', 'INVALID_INPUT');
-    const body = clip(text, MAX_MESSAGE_CHARS);
-    if (!body && !message.attachments?.length) throw new ChatroomError('Empty message', 'INVALID_INPUT');
-    const original = { ...message };
-    message.text = body;
-    message.edited = { at };
-    // An owner mark vouches for the text: an edit by anyone but a verified owner drops it.
-    if (!options.ownerVerified && 'mark' in message.from) {
-      const { mark: _dropped, ...unmarked } = message.from;
-      message.from = unmarked;
+    const original = this.findMessage(roomId, messageId);
+    this.assertMessageAvailable(original);
+    const observed = JSON.stringify(original);
+    this.auditedMessages.add(messageId);
+    try {
+      const raw = await nativeOffice().officeChatMutateMessage(file, JSON.stringify({ message: original, action, at }));
+      const result = JSON.parse(raw) as
+        | { message: ChatMessage }
+        | { unchanged: true }
+        | { code: ChatroomError['code']; error: string };
+      if ('error' in result) throw new ChatroomError(result.error, result.code);
+      const index = room.messages.indexOf(original);
+      if (this.get(roomId) !== room || index < 0 || JSON.stringify(original) !== observed) {
+        throw new ChatroomError('The message changed during the operation', 'CONFLICT');
+      }
+      if ('unchanged' in result) return { message: original, changed: false };
+      room.messages[index] = result.message;
+      return { message: result.message, changed: true };
+    } finally {
+      this.auditedMessages.delete(messageId);
     }
-    return original;
+  }
+
+  assertMessageAvailable(message: ChatMessage): void {
+    if (this.auditedMessages.has(message.id)) throw new ChatroomError('This message is already being changed', 'CONFLICT');
   }
 
   /** The room's pinned messages, newest pin first (deleted messages are never pinned: a tombstone drops the pin). */
@@ -822,6 +807,7 @@ export class ChatroomStore {
   /** Pin (with `by`) or unpin (`by` undefined) one message. Returns whether anything changed. */
   setPinned(roomId: string, messageId: string, by: { name: string; kind: 'user' | 'agent' } | undefined, at: number): boolean {
     const message = this.findMessage(roomId, messageId);
+    this.assertMessageAvailable(message);
     if (message.deleted) throw new ChatroomError('That message was deleted', 'CONFLICT');
     if (by === undefined) {
       if (!message.pinned) return false;
@@ -845,6 +831,7 @@ export class ChatroomStore {
     const room = this.require(roomId);
     const message = room.messages.find((m) => m.id === messageId);
     if (!message) throw new ChatroomError('No such message', 'NOT_FOUND');
+    this.assertMessageAvailable(message);
     if (message.deleted) throw new ChatroomError('That message was deleted', 'CONFLICT');
     const reactions = (message.reactions ??= {});
     const list = reactions[emoji] ?? [];
@@ -875,6 +862,7 @@ export class ChatroomStore {
     }
     const message = room.messages.find((m) => m.id === messageId);
     if (!message) throw new ChatroomError('No such message', 'NOT_FOUND');
+    this.assertMessageAvailable(message);
     if (message.deleted) throw new ChatroomError('That message was deleted', 'CONFLICT');
     const poll = message.poll;
     if (!poll) throw new ChatroomError('That message is not a poll', 'INVALID_INPUT');
@@ -894,6 +882,7 @@ export class ChatroomStore {
     const room = this.require(roomId);
     const message = room.messages.find((m) => m.id === messageId);
     if (!message) throw new ChatroomError('No such message', 'NOT_FOUND');
+    this.assertMessageAvailable(message);
     if (message.deleted) throw new ChatroomError('That message was deleted', 'CONFLICT');
     if (!message.poll) throw new ChatroomError('That message is not a poll', 'INVALID_INPUT');
     if (!pollIsOpen(message.poll, now)) throw new ChatroomError('This poll is already closed', 'CONFLICT');
