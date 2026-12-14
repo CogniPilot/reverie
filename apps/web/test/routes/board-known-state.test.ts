@@ -4,13 +4,14 @@
  * parameter the reply is exactly the whole view every other reader expects.
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createHash } from 'node:crypto';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { boardStateKey, registerBoardRoutes } from '../../src/web/routes/board-routes.js';
+import { registerBoardRoutes } from '../../src/web/routes/board-routes.js';
 import { BoardStore } from '../../src/board-store.js';
-import { boardPace } from '../../src/board-logic.js';
+import { nativeOffice } from '../../src/owner-auth/native-module.js';
 import { trustedFixtureOwner } from '../helpers/trusted-owner-fixture.js';
 
 const NOW = Date.UTC(2026, 9, 17, 18, 0, 0);
@@ -62,7 +63,8 @@ describe('GET /api/board?known=', () => {
 
   it('answers a current key with the live part only, and the whole view again after a write or a rename', async () => {
     const first = await read('?known=');
-    expect(first.stateKey).toBe(boardStateKey(first.rev, employees));
+    const people = JSON.stringify(employees.map(({ id, name }) => [id, name]));
+    expect(first.stateKey).toBe(`${first.rev}.${createHash('sha256').update(people).digest('hex').slice(0, 16)}`);
     expect(first.issues).toHaveLength(2);
 
     const same = await read('?known=' + encodeURIComponent(first.stateKey));
@@ -109,7 +111,8 @@ describe('GET /api/board?known=', () => {
       id, title: id, status: n === 2 ? ('wontdo' as const) : ('done' as const), tags: [], links: [], owner: 'e-builder',
       milestoneId: 'm', start: NOW - 2 * 3600e3, end: NOW - 3600e3, doneAt: NOW - 3600e3, createdAt: 0, updatedAt: 0,
     }));
-    const pace = boardPace({ issues, milestones: [{ id: 'm', title: 'M', due: '2026-10-20' }] } as never, NOW);
+    const snapshot = nativeOffice().OfficeBoardIssues.open(JSON.stringify({ rev: 0, issues, milestones: [{ id: 'm' }] }));
+    const { pace } = JSON.parse(snapshot.projection('[]', NOW));
     expect(Object.keys(pace.owners)).toEqual(['e-builder']);
     expect(pace.milestones.m).toMatchObject({ done: 2, total: 2 });
   });

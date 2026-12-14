@@ -14,7 +14,6 @@ import {
   GOAL_TEXT_MAX,
   assignmentGoalText,
   goalResumeDueAt,
-  openAssignments,
   planAssignmentGoal,
   readGoalIndicator,
   readGoalLostToSignIn,
@@ -30,6 +29,7 @@ import {
   NO_GOAL,
   interrupted,
   issue,
+  openAssignments,
   room,
   withGoal,
 } from './fixtures/assignment-goal-fixtures.js';

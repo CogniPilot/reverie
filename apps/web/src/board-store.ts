@@ -1,6 +1,18 @@
 import { resolve } from 'node:path';
-import { emptyBoard, type BoardState, type Issue } from './board-types.js';
+import { emptyBoard, type AssignmentCard, type BoardState, type BoardView, type Issue } from './board-types.js';
 import { nativeOffice, type NativeBoardIssues, type NativeBoardRevision } from './owner-auth/native-module.js';
+
+interface BoardProjection {
+  stateKey: string;
+  ownerIds: Record<string, string>;
+  pace: BoardView['pace'];
+  assignments: Record<string, { activeCards: string[]; waiting: number; deferred: number; next?: string }>;
+}
+
+interface BoardResumeAssignment {
+  activeCard: AssignmentCard | null;
+  lastRecordedCompletion: { id: string; at: number } | null;
+}
 
 export class BoardError extends Error {
   constructor(
@@ -82,10 +94,22 @@ export class BoardStore {
 
   committedIssues(state = this.state): NativeBoardIssues {
     if (this.issueSnapshot?.state !== state) {
-      const { rev, issues } = state;
-      this.issueSnapshot = { state, issues: nativeOffice().OfficeBoardIssues.open(JSON.stringify({ rev, issues })) };
+      const { rev, issues, milestones } = state;
+      this.issueSnapshot = { state, issues: nativeOffice().OfficeBoardIssues.open(JSON.stringify({ rev, issues, milestones })) };
     }
     return this.issueSnapshot.issues;
+  }
+
+  projection(state: Readonly<BoardState>, roster: string, now: number): BoardProjection {
+    return JSON.parse(this.committedIssues(state).projection(roster, now)) as BoardProjection;
+  }
+
+  openAssignments(employeeId: string): AssignmentCard[] {
+    return JSON.parse(this.committedIssues().openAssignments(employeeId)) as AssignmentCard[];
+  }
+
+  resumeAssignment(employeeId: string): BoardResumeAssignment {
+    return JSON.parse(this.committedIssues().resumeAssignment(employeeId)) as BoardResumeAssignment;
   }
 
   update<T>(

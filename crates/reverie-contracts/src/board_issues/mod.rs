@@ -1,5 +1,7 @@
 //! Read a committed Board revision using the caller's scoped roster observations.
+mod assignments;
 mod owners;
+mod projection;
 mod query;
 #[cfg(test)]
 mod tests;
@@ -7,7 +9,10 @@ mod tests;
 use crate::js_json::{self, Object, Value};
 use owners::{Roster, raw_owner};
 use query::Query;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::OnceLock,
+};
 
 type Units = Vec<u16>;
 const MAX_ISSUES: usize = 4_000;
@@ -37,6 +42,8 @@ pub struct Snapshot {
     rev: u64,
     cards: Vec<Value>,
     ids: HashMap<Units, usize>,
+    milestones: Vec<Units>,
+    assignments: OnceLock<assignments::Index>,
 }
 
 impl Snapshot {
@@ -51,10 +58,19 @@ impl Snapshot {
         let Some(Value::Array(cards)) = root.remove_named("issues") else {
             return Err(BoardError::unavailable());
         };
-        Self::from_cards(rev, cards)
+        let milestones = match root.remove_named("milestones") {
+            Some(Value::Array(milestones)) => milestones,
+            None => Vec::new(),
+            _ => return Err(BoardError::unavailable()),
+        };
+        Self::from_cards(rev, cards, &milestones)
     }
 
-    pub(crate) fn from_cards(rev: u64, cards: Vec<Value>) -> Result<Self, BoardError> {
+    pub(crate) fn from_cards(
+        rev: u64,
+        cards: Vec<Value>,
+        milestones: &[Value],
+    ) -> Result<Self, BoardError> {
         if cards.len() > MAX_ISSUES {
             return Err(BoardError::unavailable());
         }
@@ -63,7 +79,21 @@ impl Snapshot {
             let id = card_id(card).ok_or_else(BoardError::unavailable)?;
             ids.entry(id.to_vec()).or_insert(index);
         }
-        Ok(Self { rev, cards, ids })
+        let milestones = milestones
+            .iter()
+            .map(|item| {
+                card_id(item)
+                    .map(<[u16]>::to_vec)
+                    .ok_or_else(BoardError::unavailable)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            rev,
+            cards,
+            ids,
+            milestones,
+            assignments: OnceLock::new(),
+        })
     }
 
     pub fn issue(&self, id: &str) -> Option<String> {
@@ -211,6 +241,13 @@ fn as_object(value: &Value) -> Option<&Object> {
 fn text(value: Option<&Value>) -> Option<&[u16]> {
     match value {
         Some(Value::String(value)) => Some(value),
+        _ => None,
+    }
+}
+
+fn number(value: Option<&Value>) -> Option<f64> {
+    match value {
+        Some(Value::Number(value)) => Some(*value),
         _ => None,
     }
 }

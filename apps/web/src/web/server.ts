@@ -29,7 +29,6 @@ import { AvatarStore } from '../agent-avatars.js';
 import { CompanyStore } from '../company-store.js';
 import { BoardStore } from '../board-store.js';
 import type { Issue } from '../board-types.js';
-import { assignmentQueue } from '../board-assignments.js';
 import { decisionWritesEnabled } from './decision-config.js';
 import { fullAccessAlertRoom } from '../full-access-default.js';
 import { CompanyService, CompanyError } from '../company-service.js';
@@ -2099,15 +2098,12 @@ export class WebServer extends EventEmitter {
       journal: openJournal,
       resume: (sessionId, employeeId) => {
         const board = this.boardStore;
-        const issues = board && !board.held ? board.committed().issues.filter(i => i.owner === employeeId) : undefined;
-        const latest = (status: string) => issues?.filter(i => i.status === status).sort((a,b) => b.updatedAt - a.updatedAt)[0];
-        const card = issues && assignmentQueue(issues).available[0];
-        const completed = latest('done');
+        const assignment = board && !board.held ? board.resumeAssignment(employeeId) : undefined;
         const summary = this.chatroomService.turnSummary(sessionId);
         return {
-          activeCard: card ? { id: card.id, title: card.title.slice(0, 100), status: card.status } : null,
-          lastRecordedCompletion: completed ? { id: completed.id, at: completed.doneAt ?? completed.updatedAt } : null,
-          boardAvailable: !!issues,
+          activeCard: assignment?.activeCard ?? null,
+          lastRecordedCompletion: assignment?.lastRecordedCompletion ?? null,
+          boardAvailable: assignment !== undefined,
           requests: summary.messages.filter(m => m.transport !== 'unknown').slice(0, 3).map(m => ({ roomId: m.roomId, messageId: m.messageId, state: m.state })),
           pending: summary.total,
         };
@@ -2275,7 +2271,7 @@ export class WebServer extends EventEmitter {
       store: new AssignmentGoalStore(dataPath('assignment-goals.json')),
       employees: () => this.companyService.registeredEmployees().map(modelEmployee),
       session: (id) => this.sessions.get(id),
-      issues: () => (boardStore.held ? undefined : boardStore.committed().issues),
+      assignments: employeeId => boardStore.held ? undefined : boardStore.openAssignments(employeeId),
       rooms: () => this.chatroomService.rooms(),
       settings: (owner) => this.companyService.settings(owner),
       takesGoal: (mode) => getCli(mode)?.capabilities.nativeGoal === 'claude-slash-goal',

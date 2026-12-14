@@ -35,6 +35,7 @@ import {
   goalCleared,
   interrupted,
   issue,
+  openAssignments,
   room,
   withGoal,
 } from './fixtures/assignment-goal-fixtures.js';
@@ -118,7 +119,7 @@ function harness(
     store,
     employees: () => team,
     session: (id) => sessions.get(id),
-    issues: () => issues,
+    assignments: employeeId => openAssignments(issues, employeeId),
     rooms: () => rooms,
     settings: () => options.settings ?? {},
     takesGoal: (mode) => mode === 'claude',
@@ -322,7 +323,7 @@ describe('setting the goal of an employee with open assignments', () => {
     });
 
     it('is still given again after the line scrolled away while the sign-in was put right', async () => {
-      let read: { usable: boolean; checkedAt: number } | undefined;
+      let read: { usable: boolean; checkedAt: number } | undefined = undefined;
       const h = harness({ rooms: [], deps: { signIn: () => read } });
       await h.service.tick();
       h.advance(later);
@@ -849,7 +850,7 @@ describe('after an office start', () => {
 describe('a Board that cannot be read', () => {
   it('is no change: the goal is neither cleared nor set again while it is held, nor when it loads', async () => {
     let held = false;
-    const h = harness({ deps: { issues: () => (held ? undefined : h.issues) } });
+    const h = harness({ deps: { assignments: employeeId => held ? undefined : openAssignments(h.issues, employeeId) } });
     const service = h.service;
     await service.tick();
     expect(typed(h.session)).toEqual([GOAL_1]);

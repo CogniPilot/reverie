@@ -12,11 +12,10 @@ import { NO_OWNER, type OwnerVerifier } from '../../owner-auth/marks.js';
  * cannot be written the write is refused (500) and the board is unchanged.
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { createHash, randomBytes } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { BoardError, type BoardStore } from '../../board-store.js';
-import { boardPace, importContent, importSchedule, upsertById, type ContentFile, type ScheduleFile } from '../../board-logic.js';
-import { assignmentQueue } from '../../board-assignments.js';
+import { importContent, importSchedule, upsertById, type ContentFile, type ScheduleFile } from '../../board-logic.js';
 import {
   BlockerSchema,
   DecisionOptionsSchema,
@@ -92,14 +91,6 @@ const MarksInput = z.object({ marks: z.array(MarkSchema).max(100) }).merge(IfRev
 const ImportInput = z.object({ content: z.unknown().optional(), schedule: z.unknown().optional(), dryRun: z.boolean().optional() }).merge(IfRev).strict();
 /** GET /api/board?known=: the state key the caller already holds, or empty to ask for one. */
 const BoardKnownQuerySchema = z.object({ known: z.string().max(80).optional() });
-/**
- * What the stored part of a Board view depends on: the board revision, and the employee ids and names the display owners
- * (`ownerIds`) are resolved against. Equal keys mean equal cards, decisions and owners.
- */
-export function boardStateKey(rev: number, employees: readonly { id: string; name: string }[]): string {
-  const people = createHash('sha256').update(JSON.stringify(employees.map((e) => [e.id, e.name]))).digest('hex');
-  return `${rev}.${people.slice(0, 16)}`;
-}
 type Caller =
   | { kind: 'owner'; by: string; owner: string | undefined }
   | { kind: 'agent'; by: string; sessionId: string; memberId: string | undefined; coordinator: boolean; owner: string | undefined };
@@ -349,17 +340,11 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
       const state = deps.store.committed();
       const at = now();
       const rooms = visibleRooms(c);
-      const assignments = new Map<string, Issue[]>();
-      for (const issue of state.issues) {
-        if (!issue.owner || !['doing', 'todo', 'blocked'].includes(issue.status)) continue;
-        const cards = assignments.get(issue.owner) ?? [];
-        cards.push(issue);
-        assignments.set(issue.owner, cards);
-      }
+      const { assignments, ownerIds, stateKey, pace } = deps.store.projection(state, rosterWire(company.employees), at);
       const roster: RosterRow[] = company.employees.map((e) => {
         const s = e.sessionId ? ctx.sessions.get(e.sessionId) : undefined;
         const alive = !!s && s.pid !== null;
-        const { available, waiting, deferred } = assignmentQueue(assignments.get(e.id) ?? []);
+        const { activeCards, waiting, deferred, next } = assignments[e.id];
         return {
           id: e.id,
           name: e.name,
@@ -371,8 +356,8 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
           lastOutputAt: s?.lastOutputAt,
           inputHeld: alive && !!(s?.terminalInputHeld || s?.viewerInputHeld || s?.providerInputHeld),
           onVacation: !!e.onVacation,
-          activeCards: available.filter(i => i.status === 'doing').map(i => i.id),
-          assignmentSummary: { waiting, deferred, next: available.find(i => i.status === 'todo')?.id },
+          activeCards,
+          assignmentSummary: { waiting, deferred, next },
           coordinator: !!e.sessionId && isCoordinator(e.sessionId),
         };
       });
@@ -412,7 +397,6 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
         }
       }
       pins.sort((a, b) => b.at - a.at);
-      const ownerIds = JSON.parse(deps.store.committedIssues(state).ownerIds(rosterWire(company.employees))) as Record<string, string>;
       const live = {
         structuredDecisionWrites,
         pollNotes,
@@ -425,10 +409,9 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
         planBurn: isAdmin(req) ? await planBurn(state) : null,
         polls,
         pins,
-        pace: boardPace(state, at, ownerIds),
+        pace,
       };
       if (known === undefined) return { ...state, ...live, ownerIds } satisfies BoardView;
-      const stateKey = boardStateKey(state.rev, company.employees);
       if (known === stateKey) return { rev: state.rev, ...live, stateKey, unchanged: true } satisfies BoardRefresh;
       const decisionKeys = c.kind === 'owner'
         ? boardCommandData<Record<string, string>>(nativeOffice().officeBoardDecisionKeys(JSON.stringify(state.decisions)))

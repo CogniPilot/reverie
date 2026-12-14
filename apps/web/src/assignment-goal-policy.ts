@@ -1,8 +1,7 @@
 /**
  * @fileoverview Pure rules for an employee's goal and for the rules-room reminder. No I/O.
  *
- * - `openAssignments` / `assignmentGoalText`: one goal line built from every open Board item an employee owns (`doing`
- *   first, then by due time, then oldest first), each as its id and a short title, bounded in length.
+ * - `assignmentGoalText`: one bounded goal line built from the employee's ordered open Board items.
  * - `readGoalIndicator`: does the pane show Claude Code's `◎ /goal active (3h)` indicator, and how old is that goal?
  * - `planAssignmentGoal`: set, replace, clear or leave the goal, given what the office set before and what the pane shows.
  *   A goal the office did not set is never touched.
@@ -18,7 +17,7 @@
  *
  * @module assignment-goal-policy
  */
-import type { Issue } from './board-types.js';
+import type { AssignmentCard } from './board-types.js';
 import type { ChatRoom } from './chatroom-store.js';
 import { PLAN_FALLBACK_POLICY, readPlanScreen } from './plan-fallback-policy.js';
 import { redact } from './supervisor-escalation-policy.js';
@@ -43,10 +42,8 @@ const CHAT_READ_MAX_LIMIT = 200;
 /** A visible goal younger than the office's own by more than this was set by someone else. */
 const OWN_GOAL_MARGIN_MS = 2 * 60_000;
 
-export { openAssignments } from './board-assignments.js';
-
 /** One item as the goal names it: its id, a short title with no secrets, quotes or line breaks, and `doing` if so. */
-function goalItem(issue: Issue): string {
+function goalItem(issue: AssignmentCard): string {
   const title = redact(issue.title, GOAL_TITLE_MAX).replace(/["“”]/g, "'").replace(/\s+/g, ' ');
   return `${issue.id} "${title}"${issue.status === 'doing' ? ' (doing)' : ''}`;
 }
@@ -69,11 +66,11 @@ export interface AssignmentGoal {
  * The goal for an employee's open items, or null when there are none. Items are added in order while the line stays
  * within GOAL_TEXT_MAX; the rest are counted, with the command that lists them. GOAL_STOP_CLAUSE always ends it.
  */
-export function assignmentGoalText(open: readonly Issue[]): AssignmentGoal | null {
+export function assignmentGoalText(open: readonly AssignmentCard[]): AssignmentGoal | null {
   if (open.length === 0) return null;
   const head = `Continue your Board work. Close only verified completions (${GOAL_CLOSE_COMMAND}).`;
-  const named: Issue[] = [];
-  const line = (count: number, items: readonly Issue[]) => {
+  const named: AssignmentCard[] = [];
+  const line = (count: number, items: readonly AssignmentCard[]) => {
     const rest = open.length - count;
     const more = rest > 0 ? `; and ${rest} more (${GOAL_LIST_COMMAND})` : '';
     return `${head} ${items.map(goalItem).join('; ')}${more}.`;
@@ -91,7 +88,7 @@ export function assignmentGoalText(open: readonly Issue[]): AssignmentGoal | nul
 }
 
 /** The open items and their statuses, in a fixed order. */
-function assignmentsKey(open: readonly Issue[]): string {
+function assignmentsKey(open: readonly AssignmentCard[]): string {
   return open
     .map((issue) => `${issue.id}:${issue.status}`)
     .sort()

@@ -99,7 +99,11 @@ impl State {
         let Some(Value::Array(issues)) = self.normalized.remove_named("issues") else {
             return Err(Invalid::new("Missing Board issues"));
         };
-        Snapshot::from_cards(self.rev, issues).map_err(|error| Invalid::new(error.message))
+        let Some(Value::Array(milestones)) = self.normalized.get("milestones") else {
+            return Err(Invalid::new("Missing Board milestones"));
+        };
+        Snapshot::from_cards(self.rev, issues, milestones)
+            .map_err(|error| Invalid::new(error.message))
     }
 }
 

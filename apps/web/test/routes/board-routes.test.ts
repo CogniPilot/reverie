@@ -10,7 +10,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { registerBoardRoutes } from '../../src/web/routes/board-routes.js';
 import { BoardStore } from '../../src/board-store.js';
-import { paceOf, zonedMs, importSchedule } from '../../src/board-logic.js';
+import { zonedMs, importSchedule } from '../../src/board-logic.js';
+import { nativeOffice } from '../../src/owner-auth/native-module.js';
 import type { ChatRoom } from '../../src/chatroom-store.js';
 import type { BoardView, Issue } from '../../src/board-types.js';
 
@@ -804,13 +805,17 @@ describe('board logic', () => {
   });
 
   it('pace: early finishes are ahead, overdue is behind, otherwise on track', () => {
-    const base = { title: 't', tags: [], links: [], scale: 'day' as const, createdAt: 0, updatedAt: 0 };
+    const base = { title: 't', tags: [], links: [], scale: 'day' as const, createdAt: 0, updatedAt: 0, owner: 'builder' };
     const early: Issue = { ...base, id: 'a', status: 'done', end: 100, doneAt: 50 };
     const late: Issue = { ...base, id: 'b', status: 'doing', end: 100 };
     const future: Issue = { ...base, id: 'c', status: 'todo', end: 500 };
-    expect(paceOf([early, future], 200).verdict).toBe('ahead');
-    expect(paceOf([early, late], 200)).toMatchObject({ plannedToDate: 2, doneOfPlanned: 1, overdue: 1, verdict: 'behind' });
-    expect(paceOf([future], 200).verdict).toBe('on-track');
+    const pace = (issues: Issue[]) => {
+      const snapshot = nativeOffice().OfficeBoardIssues.open(JSON.stringify({ rev: 0, issues }));
+      return JSON.parse(snapshot.projection('[]', 200)).pace.owners.builder;
+    };
+    expect(pace([early, future]).verdict).toBe('ahead');
+    expect(pace([early, late])).toMatchObject({ plannedToDate: 2, doneOfPlanned: 1, overdue: 1, verdict: 'behind' });
+    expect(pace([future]).verdict).toBe('on-track');
   });
 
   it('day bars span 07:00 to 22:00 like build_board.py', () => {

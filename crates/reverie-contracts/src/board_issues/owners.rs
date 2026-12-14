@@ -17,11 +17,12 @@ struct Name {
 
 impl Roster {
     pub(super) fn parse(wire: &str) -> Option<Self> {
-        let Value::Array(rows) = js_json::parse(wire, 3).ok()? else {
-            return None;
-        };
+        Self::from_rows(&roster_rows(wire)?)
+    }
+
+    pub(super) fn from_rows(rows: &[Value]) -> Option<Self> {
         let mut roster = Self::default();
-        for row in &rows {
+        for row in rows {
             let row = as_object(row)?;
             let id = text(row.get("id"))?;
             let key = name_key(text(row.get("name"))?);
@@ -104,6 +105,13 @@ impl Roster {
             ),
         ))
     }
+}
+
+pub(super) fn roster_rows(wire: &str) -> Option<Vec<Value>> {
+    let Value::Array(rows) = js_json::parse(wire, 3).ok()? else {
+        return None;
+    };
+    Some(rows)
 }
 
 pub(super) fn raw_owner(card: &Object) -> Option<&[u16]> {

@@ -5,7 +5,13 @@
  * `◎ /goal active (3h)` right-aligned on the row above the composer). Other ages, and the `Goal cleared:` reply, are
  * built from Claude Code's documentation (code.claude.com/docs/en/goal); no pane showing them was captured.
  */
-import type { Issue } from '../../src/board-types.js';
+import type { AssignmentCard, Issue } from '../../src/board-types.js';
+import { nativeOffice } from '../../src/owner-auth/native-module.js';
+
+export function openAssignments(issues: readonly Issue[], employee: string): AssignmentCard[] {
+  const snapshot = nativeOffice().OfficeBoardIssues.open(JSON.stringify({ rev: 0, issues }));
+  return JSON.parse(snapshot.openAssignments(employee)) as AssignmentCard[];
+}
 import type { ChatRoom } from '../../src/chatroom-store.js';
 import { NOW, RESEND_PLACEHOLDER_FAINT, frame } from './claude-model-frames.js';
 

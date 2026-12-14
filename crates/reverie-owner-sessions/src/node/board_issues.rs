@@ -61,6 +61,23 @@ impl OfficeBoardIssues {
     pub fn owner_ids(&self, roster: String) -> napi::Result<String> {
         self.snapshot.owner_ids(&roster).map_err(unavailable)
     }
+
+    #[napi]
+    pub fn projection(&self, roster: String, now: f64) -> napi::Result<String> {
+        self.snapshot.projection(&roster, now).map_err(unavailable)
+    }
+
+    #[napi]
+    pub fn open_assignments(&self, employee: String) -> String {
+        let employee: Vec<_> = employee.encode_utf16().collect();
+        self.snapshot.open_assignments(&employee)
+    }
+
+    #[napi]
+    pub fn resume_assignment(&self, employee: String) -> String {
+        let employee: Vec<_> = employee.encode_utf16().collect();
+        self.snapshot.resume_assignment(&employee)
+    }
 }
 
 #[napi]

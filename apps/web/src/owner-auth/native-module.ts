@@ -209,6 +209,9 @@ export interface NativeBoardCardCommand {
 }
 
 export interface NativeBoardIssues {
+  projection(roster: string, now: number): string;
+  openAssignments(employee: string): string;
+  resumeAssignment(employee: string): string;
   issue(id: string): string | null | undefined;
   exact(id: string): NativeBoardRead;
   list(query: string, roster: string, member?: string): NativeBoardRead;

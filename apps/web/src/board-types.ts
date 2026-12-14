@@ -181,6 +181,8 @@ export interface Pace {
   verdict: 'ahead' | 'on-track' | 'behind';
 }
 
+export type AssignmentCard = Pick<Issue, 'id' | 'title' | 'status'>;
+
 export interface RosterRow {
   id: string;
   name: string;

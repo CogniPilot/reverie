@@ -1,59 +1,11 @@
 /**
- * @fileoverview Pure board logic: ahead/behind (pace) and the importers for the pre-console board files
+ * @fileoverview Pure board importers for the pre-console board files
  * (runtime/board/content.json and reports/schedule/schedule-data.json). No IO here.
  */
 import { createHash } from 'node:crypto';
-import type { BoardState, Issue, IssueStatus, Mark, Pace } from './board-types.js';
+import type { BoardState, Issue, IssueStatus, Mark } from './board-types.js';
 
 const HOUR = 3600_000;
-
-/** Ahead/behind for a set of issues at `now`. Behind if anything is overdue; ahead if something finished early. */
-export function paceOf(issues: readonly Issue[], now: number): Pace {
-  let plannedToDate = 0;
-  let doneOfPlanned = 0;
-  let overdue = 0;
-  let overdueMs = 0;
-  let early = 0;
-  for (const issue of issues) {
-    if (issue.status === 'wontdo' || issue.end === undefined) continue;
-    if (issue.status === 'done' && issue.doneAt !== undefined && issue.doneAt < issue.end) early++;
-    if (issue.end > now) continue;
-    plannedToDate++;
-    if (issue.status === 'done') doneOfPlanned++;
-    else {
-      overdue++;
-      overdueMs += now - issue.end;
-    }
-  }
-  const verdict = overdue > 0 ? 'behind' : early > 0 ? 'ahead' : 'on-track';
-  return { plannedToDate, doneOfPlanned, overdue, overdueHours: Math.round((overdueMs / HOUR) * 10) / 10, early, verdict };
-}
-
-/** Add `issue` to the list under `key`, in place (a copy per card made a large board quadratic). */
-function append(groups: Map<string, Issue[]>, key: string, issue: Issue): void {
-  const list = groups.get(key);
-  if (list) list.push(issue);
-  else groups.set(key, [issue]);
-}
-
-/** Pace per owner and per milestone (milestones also get done/total over their non-wontdo issues). */
-export function boardPace(state: Pick<BoardState, 'issues' | 'milestones'>, now: number, ownerIds: Readonly<Record<string, string>> = {}) {
-  const byOwner = new Map<string, Issue[]>();
-  const byMilestone = new Map<string, Issue[]>();
-  for (const issue of state.issues) {
-    const owner = Object.hasOwn(ownerIds, issue.id) ? ownerIds[issue.id] : issue.owner ?? issue.ownerLabel;
-    if (owner) append(byOwner, owner, issue);
-    if (issue.milestoneId) append(byMilestone, issue.milestoneId, issue);
-  }
-  const owners: Record<string, Pace> = {};
-  for (const [owner, list] of byOwner) owners[owner] = paceOf(list, now);
-  const milestones: Record<string, Pace & { done: number; total: number }> = {};
-  for (const m of state.milestones) {
-    const list = (byMilestone.get(m.id) ?? []).filter((i) => i.status !== 'wontdo');
-    milestones[m.id] = { ...paceOf(list, now), done: list.filter((i) => i.status === 'done').length, total: list.length };
-  }
-  return { owners, milestones };
-}
 
 /** Offset of `timeZone` from UTC at instant `at`, in ms. */
 function zoneOffset(at: number, timeZone: string): number {
