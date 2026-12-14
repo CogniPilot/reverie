@@ -38,10 +38,20 @@ pub fn list(root: &Path) -> Result<Vec<Room>, Error> {
 }
 
 pub fn all_current(root: &Path, ids: &HashSet<String>) -> Result<bool, Error> {
+    Ok(selected(root, ids)?.len() == ids.len())
+}
+
+/// Read only rooms named in a bounded grant list. Unrelated room rows are never opened.
+pub fn selected(root: &Path, ids: &HashSet<String>) -> Result<Vec<Room>, Error> {
     if ids.is_empty() {
-        return Ok(true);
+        return Ok(Vec::new());
     }
-    read_catalog(root, false, |db| read_grants(db, ids))
+    if ids.len() > 50 {
+        return Err(Error::Limit(
+            "Office room grants are limited to fifty rooms",
+        ));
+    }
+    read_catalog(root, Vec::new(), |db| read_selected(db, ids))
 }
 
 fn read_catalog<T>(
@@ -78,45 +88,54 @@ fn before_import(root: &Path) -> Result<(), Error> {
     }
 }
 
-fn read_grants(db: &Connection, ids: &HashSet<String>) -> Result<bool, Error> {
-    let mut statement = db.prepare(
-        "SELECT CASE WHEN length(CAST(data AS BLOB)) <= ?1 THEN data END FROM rooms WHERE id = ?2",
-    )?;
-    for id in ids {
-        let raw: Option<Option<String>> = statement
-            .query_row(params![MAX_ROW_BYTES, id], |row| row.get(0))
-            .optional()?;
-        let Some(raw) = raw else {
-            return Ok(false);
-        };
-        let raw = raw.ok_or(Error::Limit("Office chat room metadata is too large"))?;
-        if project(id, &raw)?.is_none() {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+fn read_selected(db: &Connection, ids: &HashSet<String>) -> Result<Vec<Room>, Error> {
+    let rows = ids
+        .iter()
+        .map(|id| named(db, id))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(order_rooms(rows.into_iter().flatten().collect()))
+}
+
+fn named(db: &Connection, id: &str) -> Result<Option<(f64, i64, Room)>, Error> {
+    let raw: Option<(i64, Option<String>)> = db.prepare_cached(
+        "SELECT rowid, CASE WHEN length(CAST(data AS BLOB)) <= ?1 THEN data END FROM rooms WHERE id = ?2",
+    )?.query_row(params![MAX_ROW_BYTES, id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
+    let Some((sequence, raw)) = raw else {
+        return Ok(None);
+    };
+    let raw = raw.ok_or(Error::Limit("Office chat room metadata is too large"))?;
+    Ok(project(id, &raw)?.map(|(created, room)| (created, sequence, room)))
 }
 
 fn read_rooms(db: &Connection) -> Result<Vec<Room>, Error> {
     // The BLOB length and CASE keep oversized rows out of the Rust process.
-    let mut statement = db.prepare("SELECT id, CASE WHEN length(CAST(data AS BLOB)) <= ?1 THEN data END FROM rooms ORDER BY rowid")?;
+    let mut statement = db.prepare(
+        "SELECT id, rowid, CASE WHEN length(CAST(data AS BLOB)) <= ?1 THEN data END FROM rooms",
+    )?;
     let mut rows = statement.query([MAX_ROW_BYTES])?;
     let mut total = 0;
     let mut rooms = Vec::new();
     while let Some(row) = rows.next()? {
         let id: String = row.get(0)?;
-        let raw: Option<String> = row.get(1)?;
+        let sequence = row.get(1)?;
+        let raw: Option<String> = row.get(2)?;
         let raw = raw.ok_or(Error::Limit("Office chat room metadata is too large"))?;
         total += raw.len();
         if total > MAX_CATALOG_BYTES {
             return Err(Error::Limit("Office chat room catalog is too large"));
         }
-        if let Some(room) = project(&id, &raw)? {
-            rooms.push(room);
+        if let Some((created, room)) = project(&id, &raw)? {
+            rooms.push((created, sequence, room));
         }
     }
-    rooms.sort_by(|(left, _), (right, _)| left.total_cmp(right));
-    Ok(rooms.into_iter().map(|(_, room)| room).collect())
+    Ok(order_rooms(rooms))
+}
+
+fn order_rooms(mut rooms: Vec<(f64, i64, Room)>) -> Vec<Room> {
+    rooms.sort_by(|(left, first, _), (right, second, _)| {
+        left.total_cmp(right).then(first.cmp(second))
+    });
+    rooms.into_iter().map(|(_, _, room)| room).collect()
 }
 
 fn project(id: &str, raw: &str) -> Result<Option<(f64, Room)>, Error> {

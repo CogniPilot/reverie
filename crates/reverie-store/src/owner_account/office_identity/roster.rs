@@ -126,16 +126,7 @@ fn public(root: &Path, person: Person) -> Result<PublicPerson> {
 
 pub enum RoomAccess {
     All,
-    Granted(HashSet<Vec<u16>>),
-}
-
-impl RoomAccess {
-    pub fn allows(&self, room: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::Granted(rooms) => rooms.contains(&room.encode_utf16().collect::<Vec<_>>()),
-        }
-    }
+    Granted(HashSet<String>),
 }
 
 pub fn room_access(root: &Path, scope: &str) -> Result<Option<RoomAccess>> {
@@ -148,17 +139,10 @@ pub fn room_access(root: &Path, scope: &str) -> Result<Option<RoomAccess>> {
             person
                 .rooms
                 .iter()
-                .filter_map(|raw| string_units(raw))
+                .filter_map(|raw| serde_json::from_str(raw.get()).ok())
                 .collect(),
         ),
     }))
-}
-
-fn string_units(raw: &RawValue) -> Option<Vec<u16>> {
-    match js_json::parse(raw.get(), 1).ok()? {
-        Value::String(units) => Some(units),
-        _ => None,
-    }
 }
 
 impl Patch {

@@ -264,22 +264,20 @@ pub(super) async fn room_view(
     browser: CurrentStatus,
 ) -> Result<Rooms, Problem> {
     let scope = browser.scope.clone();
-    let (access, rooms) = reader
+    let rooms = reader
         .read_from(move |root| {
-            Ok((
-                roster::room_access(root, &scope).map_err(|_| ())?,
-                office_rooms::list(root).map_err(|_| ())?,
-            ))
+            let rooms = match roster::room_access(root, &scope).map_err(|_| ())? {
+                Some(roster::RoomAccess::All) => office_rooms::list(root),
+                Some(roster::RoomAccess::Granted(ids)) => office_rooms::selected(root, &ids),
+                None => return Ok(None),
+            };
+            rooms.map(Some).map_err(|_| ())
         })
         .await
         .map_err(|_| UNAVAILABLE)?;
     check_roster_ticket(sessions, &browser).await?;
-    let access = access.ok_or(Problem::new(401, "Sign in first"))?;
     Ok(Rooms {
-        rooms: rooms
-            .into_iter()
-            .filter(|room| access.allows(&room.id))
-            .collect(),
+        rooms: rooms.ok_or(Problem::new(401, "Sign in first"))?,
     })
 }
 

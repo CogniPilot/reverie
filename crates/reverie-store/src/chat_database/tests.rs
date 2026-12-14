@@ -4,7 +4,7 @@ use super::{
     journaled::{JournalOutcome, JournalPlan},
 };
 use crate::{chat_archive::Archive, chat_journal::audit_json};
-use std::{env, fs, path::PathBuf};
+use std::{collections::HashSet, env, fs, path::PathBuf};
 
 struct Fixture(PathBuf);
 
@@ -55,6 +55,44 @@ fn office_catalog_refuses_unimported_future_and_linked_room_stores() {
     fs::rename(&file, &target).unwrap();
     std::os::unix::fs::symlink(&target, &file).unwrap();
     assert!(super::office_rooms::list(root).is_err());
+}
+
+#[test]
+fn granted_channel_catalog_keeps_order_without_reading_ungranted_rooms() {
+    let fixture = Fixture::new();
+    let store = Store::open(&fixture.0.join("chat.db")).unwrap();
+    for (id, data) in [
+        ("first", r#"{"id":"first","name":"First","createdAt":100}"#),
+        (
+            "second",
+            r#"{"id":"second","name":"Second","createdAt":100}"#,
+        ),
+        ("dm", r#"{"id":"dm","name":"","createdAt":200,"kind":"dm"}"#),
+        ("ungranted", r#"{"id":"ungranted","name":null}"#),
+    ] {
+        store
+            .db
+            .execute("INSERT INTO rooms VALUES (?1, ?2)", [id, data])
+            .unwrap();
+    }
+    let granted = HashSet::from(["second".to_owned(), "first".to_owned()]);
+    let selected = super::office_rooms::selected(&fixture.0, &granted).unwrap();
+    assert_eq!(
+        selected
+            .iter()
+            .map(|room| room.id.as_str())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert!(super::office_rooms::all_current(&fixture.0, &granted).unwrap());
+    let denied = HashSet::from(["dm".to_owned(), "missing".to_owned()]);
+    assert!(
+        super::office_rooms::selected(&fixture.0, &denied)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(!super::office_rooms::all_current(&fixture.0, &denied).unwrap());
+    assert!(super::office_rooms::list(&fixture.0).is_err());
 }
 
 fn change(text: &str, txn: &str) -> Batch {
