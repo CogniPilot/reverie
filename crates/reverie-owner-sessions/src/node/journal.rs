@@ -3,6 +3,40 @@ use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
 use reverie_contracts::journal_intent;
 use reverie_core::journal_source::{Observation, Verdict};
+use reverie_store::employee_journal;
+
+#[napi]
+pub fn office_journal_draft(encoded: String) -> Option<String> {
+    employee_journal::validate_draft(&encoded)
+        .err()
+        .map(str::to_owned)
+}
+
+#[napi(object)]
+pub struct OfficeJournalPayload {
+    pub text: String,
+    pub sha256: String,
+    pub private_index: String,
+    pub project_index: String,
+}
+
+#[napi]
+pub fn office_journal_payload(encoded: String) -> napi::Result<OfficeJournalPayload> {
+    let payload = employee_journal::encode_payload(&encoded)
+        .ok_or_else(|| napi::Error::from_reason("Invalid journal payload"))?;
+    Ok(OfficeJournalPayload {
+        text: payload.text,
+        sha256: payload.sha256,
+        private_index: payload.private_index,
+        project_index: payload.project_index,
+    })
+}
+
+#[napi]
+pub fn office_journal_project_index(encoded: String) -> napi::Result<String> {
+    employee_journal::index_text(&encoded, false)
+        .ok_or_else(|| napi::Error::from_reason("Invalid journal index payload"))
+}
 
 #[napi(object)]
 pub struct OfficeJournalTurn {

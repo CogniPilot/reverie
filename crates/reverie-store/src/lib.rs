@@ -13,6 +13,7 @@ pub mod chat_images;
 pub mod chat_journal;
 pub mod chat_pending_delivery;
 pub mod cycle_plan;
+pub mod employee_journal;
 mod error;
 pub mod memory;
 pub mod operations;

@@ -178,6 +178,9 @@ interface OfficeModule {
   officeChatDatabaseImport(json: string, archive: string, destination: string): string;
   officeChatDatabaseRebuild(archive: string, destination: string): string;
   officeChatJournalAudit(directory: string, plainOnly: boolean, standingOnly: boolean): string;
+  officeJournalDraft(encoded: string): string | undefined;
+  officeJournalPayload(encoded: string): { text: string; sha256: string; privateIndex: string; projectIndex: string };
+  officeJournalProjectIndex(encoded: string): string;
   officeJournalTurn(text: string | undefined, fromSelf: boolean, hasReason: boolean): NativeJournalTurn;
   officeJournalSources(sources: NativeJournalSource[], read: boolean, turnAt: number | undefined,
     sharedWithAnother: boolean): NativeJournalReview;
@@ -253,6 +256,7 @@ export function nativeOffice(): OfficeModule {
     'OfficePendingDeliveries',
     'OfficeChatDatabase', 'officeChatDatabaseCheck', 'officeChatDatabaseBackup',
     'officeChatDatabaseImport', 'officeChatDatabaseRebuild', 'officeChatJournalAudit', 'officeJournalTurn', 'officeJournalSources',
+    'officeJournalDraft', 'officeJournalPayload', 'officeJournalProjectIndex',
     'OfficeChatArchive', 'OfficeChatRegistry', 'OfficeChatReads', 'OfficeChatCursors',
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');

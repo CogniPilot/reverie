@@ -11,13 +11,7 @@ import { sqlite, type SqlDatabase } from './node-sqlite.js';
 import { nativeOffice } from './owner-auth/native-module.js';
 
 export const JOURNAL_TEXT_BYTES = 1024;
-export const JOURNAL_QUOTE_BYTES = 256;
-export const JOURNAL_KINDS = ['decision', 'promise', 'correction', 'preference', 'identity',
-  'relationship', 'open-question', 'lesson', 'personal-reflection'] as const;
-// Curated so the map does not fragment into near-duplicate topics.
-export const JOURNAL_TOPICS = ['Shared history', 'People', 'Work', 'Memory and harness', 'Games and play', 'Identity', 'Other'] as const;
 export const JOURNAL_IMPORTANCE = ['notable', 'important', 'keystone'] as const;
-export const JOURNAL_PROVENANCE = ['direct', 'relayed', 'reconstructed', 'unknown'] as const;
 /** Accepted saves per employee per rolling hour, and recorded attempts (accepted or refused). */
 export const JOURNAL_SAVES_PER_HOUR = 30;
 export const JOURNAL_ATTEMPTS_PER_HOUR = 120;
@@ -111,10 +105,6 @@ export const journalId = (value: unknown): value is string => typeof value === '
 /** The same project ids reverie-memory and the Board's project tags use. */
 const PROJECT = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const journalProject = (value: unknown): value is string => typeof value === 'string' && PROJECT.test(value);
-const bytes = (value: string) => Buffer.byteLength(value);
-const text = (value: unknown, max: number): value is string => typeof value === 'string' && value.trim() !== '' && bytes(value) <= max;
-const ids = (value: unknown): value is number[] => Array.isArray(value) && value.length >= 1 && value.length <= 4 &&
-  value.every(item => Number.isSafeInteger(item) && item >= 1) && new Set(value).size === value.length;
 const invalid = (message: string) => new EmployeeJournalError(400, message, 'JOURNAL_INVALID');
 /**
  * A promise's due time as stored: exactly what Date#toISOString prints, so offsets, a missing Z and impossible dates
@@ -137,69 +127,11 @@ export function normalizeJournalDue(input: string): string | undefined {
   return isJournalDue(due) ? due : undefined;
 }
 
-/** Same limits as the hands journal; sources name their room so a quote can be checked server-side. */
 export function validateDraft(value: unknown): JournalDraft {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) throw invalid('journal fields');
-  const draft = value as Record<string, unknown>;
-  const keys = Object.keys(draft);
-  if (!['text', 'tags', 'sources'].every(key => keys.includes(key)) || keys.some(key => !['text', 'tags', 'sources', 'annotations'].includes(key)))
-    throw invalid('journal fields');
-  if (!text(draft.text, JOURNAL_TEXT_BYTES)) throw invalid('journal text must fit 1024 UTF-8 bytes');
-  const tags = draft.tags;
-  if (!Array.isArray(tags) || tags.length < 1 || tags.length > 6 || new Set(tags).size !== tags.length ||
-      tags.some(tag => !(JOURNAL_KINDS as readonly unknown[]).includes(tag))) throw invalid('controlled journal tags');
-  const sources = draft.sources;
-  if (!Array.isArray(sources) || sources.length < 1 || sources.length > 4) throw invalid('one to four source quotes required');
-  const seen = new Set<string>();
-  for (const source of sources) {
-    if (source && typeof source === 'object' && Object.keys(source).join() === 'ref') {
-      const { ref } = source as Record<string, unknown>;
-      if (!text(ref, JOURNAL_QUOTE_BYTES) || /[\p{Cc}\p{Cf}]/u.test(ref as string) || seen.has(`ref:${ref}`)) throw invalid('bounded distinct source reference required');
-      seen.add(`ref:${ref}`);
-      continue;
-    }
-    if (!source || typeof source !== 'object' || Object.keys(source).sort().join() !== 'id,quote,roomId') throw invalid('source fields');
-    const { id, roomId, quote } = source as Record<string, unknown>;
-    if (!journalId(id) || !journalId(roomId) || seen.has(`${roomId}/${id}`)) throw invalid('distinct source message ids required');
-    if (!text(quote, JOURNAL_QUOTE_BYTES)) throw invalid('bounded exact source quote required');
-    seen.add(`${roomId}/${id}`);
-  }
-  const result: JournalDraft = { text: draft.text, tags: tags as string[], sources: sources as JournalSource[] };
-  if (draft.annotations === undefined) return result;
-  const meta = draft.annotations as Record<string, unknown>;
-  if (!meta || typeof meta !== 'object' || Array.isArray(meta) || !Object.keys(meta).length ||
-      Object.keys(meta).some(key => !['topics', 'importance', 'provenance', 'supersedes', 'related', 'reason', 'due', 'outcomeOf'].includes(key)))
-    throw invalid('bounded journal annotations required');
-  if (meta.topics !== undefined && (!Array.isArray(meta.topics) || meta.topics.length < 1 || meta.topics.length > 6 ||
-      new Set(meta.topics).size !== meta.topics.length || meta.topics.some(topic => !(JOURNAL_TOPICS as readonly unknown[]).includes(topic))))
-    throw invalid('one to six distinct topics from the curated list required');
-  if (meta.importance !== undefined && !(JOURNAL_IMPORTANCE as readonly unknown[]).includes(meta.importance))
-    throw invalid('importance is notable, important or keystone');
-  if (meta.provenance !== undefined && !(JOURNAL_PROVENANCE as readonly unknown[]).includes(meta.provenance))
-    throw invalid('provenance is direct, relayed, reconstructed or unknown');
-  if (meta.supersedes !== undefined && (!result.tags.includes('correction') || !ids(meta.supersedes)))
-    throw invalid('a correction names one to four prior journal entries');
-  if (meta.related !== undefined && !ids(meta.related)) throw invalid('related names one to four prior journal entries');
-  if (meta.reason !== undefined && !text(meta.reason, 200)) throw invalid('a save reason is one short line of text');
-  if (meta.due !== undefined && (!result.tags.includes('promise') || !isJournalDue(meta.due)))
-    throw invalid('due is on a promise, as a canonical UTC time like 2026-11-03T20:00:00.000Z');
-  if (meta.outcomeOf !== undefined) {
-    const outcome = meta.outcomeOf as Record<string, unknown>;
-    if (!outcome || typeof outcome !== 'object' || Array.isArray(outcome) || Object.keys(outcome).sort().join() !== 'entry,status' ||
-        !Number.isSafeInteger(outcome.entry) || (outcome.entry as number) < 1 || !(JOURNAL_OUTCOME_STATUSES as readonly unknown[]).includes(outcome.status))
-      throw invalid('outcomeOf names one prior entry and a status: done, dropped or result');
-    if (outcome.status === 'dropped' && meta.reason === undefined) throw invalid('a dropped promise needs a reason');
-  }
-  result.annotations = meta as JournalAnnotations;
-  return result;
-}
-
-/** Sorted-key JSON, so the payload hash does not depend on field order. */
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  if (value && typeof value === 'object')
-    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical((value as Record<string, unknown>)[key])}`).join(',')}}`;
-  return JSON.stringify(value);
+  const wire = JSON.stringify(value) ?? 'null';
+  const error = nativeOffice().officeJournalDraft(wire);
+  if (error) throw invalid(error);
+  return JSON.parse(wire) as JournalDraft;
 }
 const sha256 = (value: string) => createHash('sha256').update(value).digest('hex');
 const iso = (ms: number) => new Date(ms).toISOString();
@@ -274,7 +206,7 @@ export class EmployeeJournalStore {
       // Project search has its own index without the quotes (see projectIndexText); fill it for entries saved before it.
       const indexed = db.prepare('INSERT INTO journal_project_fts(rowid, text) VALUES (?, ?)');
       for (const row of db.prepare('SELECT id, payload FROM journal_entries WHERE project IS NOT NULL AND id NOT IN (SELECT rowid FROM journal_project_fts)').all())
-        indexed.run(Number(row.id), projectIndexText((JSON.parse(String(row.payload)) as { draft: JournalDraft }).draft));
+        indexed.run(Number(row.id), nativeOffice().officeJournalProjectIndex(JSON.stringify((JSON.parse(String(row.payload)) as { draft: JournalDraft }).draft)));
     } catch (err) {
       db.close();
       throw err;
@@ -348,13 +280,13 @@ export class EmployeeJournalStore {
         if (project !== undefined && this.count('SELECT COUNT(*) AS n FROM journal_entries WHERE owner = ? AND employee_id = ? AND project IS NOT NULL AND committed_ms > ?',
           owner, employeeId, now - 24 * HOUR) >= JOURNAL_PROJECT_SAVES_PER_DAY) { refuse('project journal save limit reached for today'); continue; }
         const imported = { scope: scopeName, legacyId, createdAt: iso(legacyMs), kind: item.kind! };
-        const encoded = canonical({ draft, imported });
+        const encoded = nativeOffice().officeJournalPayload(JSON.stringify({ draft, imported }));
         const turnId = `import-${sha256(`${owner}\n${key}\n${table}\n${legacyId}\n${legacyMs}`).slice(0, 32)}`;
         const row = this.db.prepare('INSERT INTO journal_entries(owner, employee_id, room_id, turn_id, committed_ms, payload_hash, payload, project) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(owner, employeeId, 'legacy-import', turnId, now, sha256(encoded), encoded, project ?? null);
+          .run(owner, employeeId, 'legacy-import', turnId, now, encoded.sha256, encoded.text, project ?? null);
         const entryId = Number(row.lastInsertRowid);
-        this.db.prepare('INSERT INTO journal_fts(rowid, text) VALUES (?, ?)').run(entryId, indexText(draft));
-        if (project !== undefined) this.db.prepare('INSERT INTO journal_project_fts(rowid, text) VALUES (?, ?)').run(entryId, projectIndexText(draft));
+        this.db.prepare('INSERT INTO journal_fts(rowid, text) VALUES (?, ?)').run(entryId, encoded.privateIndex);
+        if (project !== undefined) this.db.prepare('INSERT INTO journal_project_fts(rowid, text) VALUES (?, ?)').run(entryId, encoded.projectIndex);
         this.db.prepare('INSERT INTO journal_imports(owner, scope, legacy_table, legacy_id, legacy_ms, employee_id, entry_id, at_ms, bulk) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
           .run(owner, key, table, legacyId, legacyMs, employeeId, entryId, now, bulk ? 1 : 0);
         results.push({ legacyId, scope: item.scope!, status: 'imported', entryId });
@@ -424,8 +356,8 @@ export class EmployeeJournalStore {
     pass();
     const payload = { draft, turn: { roomId: turn.roomId, id: turn.id, at: turn.at },
       classification: 'source-linked agent account; interpretation is not verified fact' };
-    const encoded = canonical(payload);
-    const hash = sha256(encoded);
+    const encoded = nativeOffice().officeJournalPayload(JSON.stringify(payload));
+    const hash = encoded.sha256;
     try {
       return this.transaction(() => {
         const old = this.db.prepare('SELECT id, payload_hash, project FROM journal_entries WHERE owner = ? AND employee_id = ? AND turn_id = ?').get(owner, employeeId, key);
@@ -450,10 +382,10 @@ export class EmployeeJournalStore {
           owner, employeeId, now - 24 * HOUR) >= JOURNAL_PROJECT_SAVES_PER_DAY)
           throw new EmployeeJournalError(429, 'project journal save limit reached for today', 'JOURNAL_RATE_LIMITED');
         const row = this.db.prepare('INSERT INTO journal_entries(owner, employee_id, room_id, turn_id, committed_ms, payload_hash, payload, project) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-          .run(owner, employeeId, input.roomId, key, now, hash, encoded, input.project ?? null);
+          .run(owner, employeeId, input.roomId, key, now, hash, encoded.text, input.project ?? null);
         const entryId = Number(row.lastInsertRowid);
-        this.db.prepare('INSERT INTO journal_fts(rowid, text) VALUES (?, ?)').run(entryId, indexText(draft));
-        if (input.project !== undefined) this.db.prepare('INSERT INTO journal_project_fts(rowid, text) VALUES (?, ?)').run(entryId, projectIndexText(draft));
+        this.db.prepare('INSERT INTO journal_fts(rowid, text) VALUES (?, ?)').run(entryId, encoded.privateIndex);
+        if (input.project !== undefined) this.db.prepare('INSERT INTO journal_project_fts(rowid, text) VALUES (?, ?)').run(entryId, encoded.projectIndex);
         const link = this.db.prepare('INSERT INTO journal_links(entry_id, target_id, kind) VALUES (?, ?, ?)');
         for (const target of supersedes) link.run(entryId, target, 'supersedes');
         for (const target of related) link.run(entryId, target, 'related');
@@ -799,15 +731,6 @@ interface OutcomeScope { owner: string; employeeId: string; roomId?: string }
 function scopeSql(alias: string, scope: OutcomeScope): [string, unknown[]] {
   return [`${alias}.owner = ? AND ${alias}.employee_id = ? AND ${alias}.project IS NULL${scope.roomId ? ` AND ${alias}.room_id = ?` : ''}`,
     [scope.owner, scope.employeeId, ...(scope.roomId ? [scope.roomId] : [])]];
-}
-
-function indexText(draft: JournalDraft): string {
-  return [draft.text, ...draft.tags, ...draft.sources.map(source => isRefSource(source) ? source.ref : source.quote), ...(draft.annotations?.topics ?? [])].join(' ');
-}
-
-/** Without the quotes: a match on words only the cited message holds would tell a reader outside that room it exists. */
-function projectIndexText(draft: JournalDraft): string {
-  return [draft.text, ...draft.tags, ...draft.sources.filter(isRefSource).map(source => source.ref), ...(draft.annotations?.topics ?? [])].join(' ');
 }
 
 /**
