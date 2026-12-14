@@ -1,8 +1,16 @@
 //! Native status and device observations for an already admitted browser.
-use super::{Person, Reader, admit, now_ms, office_identity};
+use super::{
+    Person, PrimaryProfile, Profile, Reader, admit, browser_token, now_ms, observed_ticket,
+    office_identity,
+};
 use reverie_owner_sessions::{BrowserTicket, OfficeSessions};
-use reverie_store::owner_account::{Policy, status};
-use serde::Serialize;
+use reverie_store::owner_account::{Policy, devices::DeviceView, status};
+use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
+use std::io;
+
+// Fifty escaped device labels can exceed the normal request frame size.
+const MAX_READ_REPLY: usize = 64 * 1024;
 
 pub(crate) struct CurrentStatus {
     pub(crate) scope: String,
@@ -15,8 +23,9 @@ pub(crate) async fn current_status(
     reader: &Reader,
     sessions: &mut OfficeSessions,
     token: Option<&str>,
+    blocked_scopes: &[String],
 ) -> Result<Option<CurrentStatus>, ()> {
-    let Some(ticket) = token.and_then(|token| sessions.browser(token, now_ms())) else {
+    let Some(ticket) = observed_ticket(sessions, token, blocked_scopes) else {
         return Ok(None);
     };
     let scope = ticket.scope().to_owned();
@@ -56,29 +65,25 @@ pub(crate) struct Status {
     identity: Option<Person>,
 }
 
-impl Status {
-    pub(crate) fn with_setup(mut self, allowed: bool) -> Self {
-        self.setup_available = allowed && !self.configured;
-        self
-    }
-}
-
 pub(crate) async fn account_status(
     reader: &Reader,
     sessions: &mut OfficeSessions,
     token: Option<&str>,
+    blocked_scopes: &[String],
+    primary_profile: Option<PrimaryProfile>,
 ) -> Result<Status, ()> {
     if let Some(CurrentStatus {
         scope,
         account,
         restricted,
         ..
-    }) = current_status(reader, sessions, token).await?
+    }) = current_status(reader, sessions, token, blocked_scopes).await?
     {
-        let profile = if scope == "owner" {
-            reader.profile().await
-        } else {
-            office_identity::PrimaryProfile::default()
+        reader.setup.close();
+        let profile = match primary_profile {
+            Some(profile) => profile,
+            None if scope == "owner" => reader.profile().await,
+            None => PrimaryProfile::default(),
         };
         let username = account.identity.username.clone();
         let person = Person::project(&scope, account.identity, profile);
@@ -93,17 +98,142 @@ pub(crate) async fn account_status(
             identity: Some(person),
         });
     }
-    let (configured, policy) = reader
-        .read_from(|root| status::primary(root).map_err(|_| ()))
+    let pristine = reader.pristine_policy;
+    let public = reader
+        .read_from(move |root| status::primary(root, pristine).map_err(|_| ()))
         .await?;
     Ok(Status {
-        configured,
-        setup_available: false,
+        configured: public.configured,
+        setup_available: reader.setup.observe(public.unclaimed),
         signed_in: false,
-        policy,
+        policy: public.policy,
         username: None,
         must_change: None,
         details: None,
         identity: None,
     })
+}
+
+#[derive(Serialize)]
+pub(crate) struct Devices {
+    devices: Vec<DeviceView>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReadRefusal {
+    SignIn,
+    Restricted,
+    Unavailable,
+    MixedIdentity,
+    CrossSite,
+}
+
+impl ReadRefusal {
+    pub(crate) fn http(self) -> (u16, &'static str) {
+        match self {
+            Self::SignIn => (401, "Sign in first"),
+            Self::Restricted => (403, "Change the one-time password first"),
+            Self::Unavailable => (503, "Office authentication is unavailable"),
+            Self::MixedIdentity => (403, "Use your human login"),
+            Self::CrossSite => (403, "Requests must come from this console"),
+        }
+    }
+}
+
+pub(crate) async fn devices(
+    reader: &Reader,
+    sessions: &mut OfficeSessions,
+    token: Option<&str>,
+    blocked_scopes: &[String],
+) -> Result<Devices, ReadRefusal> {
+    let current = current_status(reader, sessions, token, blocked_scopes)
+        .await
+        .map_err(|()| ReadRefusal::Unavailable)?
+        .ok_or(ReadRefusal::SignIn)?;
+    if current.restricted {
+        return Err(ReadRefusal::Restricted);
+    }
+    Ok(Devices {
+        devices: current.account.details.devices,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum View {
+    Status,
+    Devices,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub(super) struct Query {
+    token: Option<Box<RawValue>>,
+    blocked_scopes: Vec<String>,
+    primary_profile: Option<Profile>,
+    mixed_identity: bool,
+    cross_site: bool,
+    view: View,
+}
+
+impl Query {
+    pub(super) async fn answer(
+        self,
+        reader: &Reader,
+        sessions: &mut OfficeSessions,
+    ) -> io::Result<String> {
+        let issue = if self.mixed_identity && self.token.is_some() {
+            Some(ReadRefusal::MixedIdentity)
+        } else if self.cross_site {
+            Some(ReadRefusal::CrossSite)
+        } else {
+            None
+        };
+        if let Some(issue) = issue {
+            return reply::<Status>(Err(issue));
+        }
+        let token = self.token.as_deref().and_then(browser_token);
+        match self.view {
+            View::Status => reply(
+                account_status(
+                    reader,
+                    sessions,
+                    token.as_deref(),
+                    &self.blocked_scopes,
+                    Some(
+                        self.primary_profile
+                            .map(Profile::parsed)
+                            .unwrap_or_default(),
+                    ),
+                )
+                .await
+                .map_err(|()| ReadRefusal::Unavailable),
+            ),
+            View::Devices => {
+                reply(devices(reader, sessions, token.as_deref(), &self.blocked_scopes).await)
+            }
+        }
+    }
+}
+
+fn reply<T: Serialize>(result: Result<T, ReadRefusal>) -> io::Result<String> {
+    #[derive(Serialize)]
+    #[serde(untagged)]
+    enum Receipt<T> {
+        Ready { status: u16, data: T },
+        Refused { status: u16, error: &'static str },
+    }
+    let receipt = match result {
+        Ok(data) => Receipt::Ready { status: 200, data },
+        Err(error) => {
+            let (status, error) = error.http();
+            Receipt::Refused { status, error }
+        }
+    };
+    let reply = serde_json::to_string(&receipt).map_err(io::Error::other)?;
+    if reply.len() <= MAX_READ_REPLY {
+        return Ok(reply);
+    }
+    let (status, error) = ReadRefusal::Unavailable.http();
+    serde_json::to_string(&Receipt::<()>::Refused { status, error }).map_err(io::Error::other)
 }

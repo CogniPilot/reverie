@@ -19,7 +19,7 @@ use hyper::{
 use hyper_util::rt::{TokioIo, TokioTimer};
 use reverie_owner_sessions::{MAX_AGE_SECONDS, OfficeSessions};
 use reverie_store::owner_account::{
-    devices,
+    Policy, devices,
     manage_factor::browser::{Change, Input as FactorInput},
 };
 use serde::{Serialize, de::DeserializeOwned};
@@ -89,12 +89,18 @@ impl Problem {
     }
 }
 
+impl From<owner_identity::ReadRefusal> for Problem {
+    fn from(error: owner_identity::ReadRefusal) -> Self {
+        let (status, text) = error.http();
+        Self::new(status, text)
+    }
+}
+
 struct Office {
     site: Site,
     reader: owner_identity::Reader,
     sessions: Arc<Mutex<OfficeSessions>>,
     auth: Arc<Mutex<Accounts>>,
-    setup: setup::Gate,
 }
 
 impl Office {
@@ -102,14 +108,13 @@ impl Office {
         let sessions = Arc::new(Mutex::new(OfficeSessions::default()));
         Self {
             site: Site::new(address, tls),
-            reader: owner_identity::Reader::new(Some(root.clone())),
-            auth: Arc::new(Mutex::new(Accounts::new(
-                root,
-                sessions.clone(),
+            reader: owner_identity::Reader::with_setup(
+                Some(root.clone()),
                 setup.clone(),
-            ))),
+                Policy::Enforce,
+            ),
+            auth: Arc::new(Mutex::new(Accounts::new(root, sessions.clone(), setup))),
             sessions,
-            setup,
         }
     }
 
@@ -171,20 +176,11 @@ impl Office {
     }
 
     async fn status(&self, token: Option<&str>) -> Result<Reply, Problem> {
-        let setup = self.setup.clone();
-        let allowed = if setup.may_open() {
-            self.reader
-                .read_from(move |root| Ok(setup.available(root)))
-                .await
-                .unwrap_or(false)
-        } else {
-            false
-        };
         let mut sessions = self.sessions.lock().await;
-        let output = owner_identity::account_status(&self.reader, &mut sessions, token)
+        let output = owner_identity::account_status(&self.reader, &mut sessions, token, &[], None)
             .await
             .map_err(|_| Problem::UNAVAILABLE)?;
-        serialize_success(output.with_setup(allowed && self.setup.may_open()))
+        serialize_success(output)
     }
 
     async fn first_setup(&self, request: Request<Incoming>) -> Result<Reply, Problem> {
@@ -199,14 +195,9 @@ impl Office {
     }
 
     async fn devices(&self, token: Option<&str>) -> Result<Reply, Problem> {
-        #[derive(Serialize)]
-        struct DeviceList {
-            devices: Vec<devices::DeviceView>,
-        }
-        let current = self.device_access(token).await?;
-        serialize_success(DeviceList {
-            devices: current.account.details.devices,
-        })
+        let mut sessions = self.sessions.lock().await;
+        let result = owner_identity::devices(&self.reader, &mut sessions, token, &[]).await?;
+        serialize_success(result)
     }
 
     async fn device_access(
@@ -225,7 +216,7 @@ impl Office {
         token: Option<&str>,
     ) -> Result<owner_identity::CurrentStatus, Problem> {
         let mut sessions = self.sessions.lock().await;
-        owner_identity::current_status(&self.reader, &mut sessions, token)
+        owner_identity::current_status(&self.reader, &mut sessions, token, &[])
             .await
             .map_err(|_| Problem::UNAVAILABLE)?
             .ok_or(Problem::new(401, "Sign in first"))
@@ -485,8 +476,7 @@ pub async fn run(address: SocketAddr, root: PathBuf, tls: Option<TlsFiles>) -> i
         ));
     }
     let mut signals = Signals::start()?;
-    let setup =
-        setup::Gate::new(std::env::var_os("REVERIE_OWNER_SETUP").as_deref() == Some("1".as_ref()));
+    let setup = setup::Gate::from_environment();
     let startup_setup = setup.clone();
     let root = timeout(
         FRONT_TIMEOUT,

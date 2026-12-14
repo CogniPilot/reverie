@@ -27,6 +27,7 @@ import { z } from 'zod';
 import type { Socket } from 'node:net';
 import { normalizeUsername, isValidUsername } from '../user-store.js';
 import { sha256 } from './crypto.js';
+import type { AccountDevices, AccountReadProof, AccountStatus } from '../rust-front/owner-sessions.js';
 import type { FactorAction } from './native-factor.js';
 import type { RememberedDevice } from './native-device.js';
 import { appendOwnerAudit } from './native-audit.js';
@@ -756,7 +757,22 @@ export class OwnerAuthService {
     return true;
   }
 
-  async status(token: string | undefined) {
+  requireFullBrowser(token: string | undefined): void {
+    const session = this.session(token);
+    if (!session) throw new OwnerAuthError('Sign in as the owner', 401);
+    if (session.restricted) throw new OwnerAuthError('Change the one-time password first', 403);
+  }
+
+  async deviceList(token: string | undefined, _proof?: AccountReadProof): Promise<AccountDevices> {
+    this.requireFullBrowser(token);
+    const account = this.forSession(token);
+    const devices = await account.devices();
+    this.requireFullBrowser(token);
+    if (this.forSession(token) !== account) throw new OwnerAuthError('The owner account changed; try again', 409);
+    return { devices };
+  }
+
+  async status(token: string | undefined, _proof?: AccountReadProof): Promise<AccountStatus> {
     const account = this.account();
     const session = this.session(token);
     const details = session && account ? await this.deps.store.readStatus(account, this.now()) : undefined;

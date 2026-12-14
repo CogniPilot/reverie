@@ -1,10 +1,12 @@
 /** Synchronous application adapter for the installed front's private descriptor. */
 import { closeSync, readSync, writeSync } from 'node:fs';
 import { z } from 'zod';
+import { deviceList } from '../owner-auth/native-device.js';
 import { officeRouteActionReceipt, type BrowserRouteObservation } from '../owner-auth/route-policy.js';
 
 const FD = 4;
 const MAX_FRAME = 16 * 1024 + 128;
+const MAX_ACCOUNT_READ_REPLY = 64 * 1024;
 let failed = false;
 
 function writeAll(buffer: Buffer): void {
@@ -65,6 +67,35 @@ export function dispatchOfficeIdentity(identity: OfficeIdentityQuery): z.infer<t
   return IdentityReceipt.parse(dispatch({ identity }));
 }
 
+const accountStatus = z.strictObject({
+  configured: z.boolean(), setupAvailable: z.boolean(), signedIn: z.boolean(),
+  policy: z.enum(['off', 'log', 'enforce']), username: z.string().optional(), mustChange: z.boolean().optional(),
+  twoFactor: z.boolean().optional(), recoveryCodesLeft: z.number().int().nonnegative().optional(),
+  devices: deviceList.shape.devices.optional(), identity: person.optional(),
+});
+
+export type AccountStatus = z.infer<typeof accountStatus>;
+export type AccountDevices = z.infer<typeof deviceList>;
+export interface AccountReadProof { mixedIdentity: boolean; crossSite: boolean }
+
+interface AccountReadQuery extends AccountReadProof {
+  token?: string;
+  blockedScopes: string[];
+  primaryProfile?: { name?: string; avatar?: string };
+}
+
+const readError = z.strictObject({ status: z.union([z.literal(401), z.literal(403), z.literal(503)]), error: z.string() });
+const statusRead = z.union([z.strictObject({ status: z.literal(200), data: accountStatus }), readError]);
+const deviceRead = z.union([z.strictObject({ status: z.literal(200), data: deviceList }), readError]);
+
+export function dispatchAccountStatus(account: AccountReadQuery) {
+  return statusRead.parse(dispatch({ accountRead: { ...account, view: 'status' } }, MAX_ACCOUNT_READ_REPLY));
+}
+
+export function dispatchAccountDevices(account: AccountReadQuery) {
+  return deviceRead.parse(dispatch({ accountRead: { ...account, view: 'devices' } }, MAX_ACCOUNT_READ_REPLY));
+}
+
 export type OfficeBrowserView = 'session' | { identity: { name?: string; avatar?: string } } | { admission: BrowserRouteObservation };
 
 const BrowserReceipt = z.discriminatedUnion('outcome', [
@@ -103,7 +134,7 @@ export function releaseOfficeBrowserResponse(connection: bigint, lease: string):
   if (receipt.outcome !== 'released') throw new Error('Office browser response lease unavailable');
 }
 
-function dispatch(message: object): unknown {
+function dispatch(message: object, replyLimit = MAX_FRAME): unknown {
   if (failed) throw new Error('Owner session channel unavailable');
   const body = Buffer.from(JSON.stringify({ version: 1, ...message }));
   if (!body.length || body.length > MAX_FRAME) throw new Error('Invalid owner session request size');
@@ -113,7 +144,7 @@ function dispatch(message: object): unknown {
     writeAll(prefix);
     writeAll(body);
     const size = readExact(4).readUInt32BE();
-    if (!size || size > MAX_FRAME) throw new Error('Invalid owner session reply size');
+    if (!size || size > replyLimit) throw new Error('Invalid owner session reply size');
     return JSON.parse(readExact(size).toString('utf8')) as unknown;
   } catch {
     // Once a frame is incomplete, the stream cannot be used for another request.

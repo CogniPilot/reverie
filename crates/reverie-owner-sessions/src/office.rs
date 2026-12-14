@@ -47,6 +47,11 @@ pub enum BrowserAccess {
 }
 
 impl OfficeSessions {
+    /// A primary browser was issued in this active account registry.
+    pub fn primary_registered(&self) -> bool {
+        self.accounts.contains_key("owner")
+    }
+
     /// Issue a browser credential from an application-verified installed account snapshot.
     pub fn issue_browser(
         &mut self,

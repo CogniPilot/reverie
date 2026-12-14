@@ -157,6 +157,15 @@ fn read_people(root: &Path) -> Result<Vec<Person>> {
     Ok(roster.people)
 }
 
+pub(super) fn primary_policy(root: &Path, policy: super::Policy) -> super::Policy {
+    use super::Policy;
+    if policy != Policy::Enforce && read_people(root).is_ok_and(|people| people.is_empty()) {
+        policy
+    } else {
+        Policy::Enforce
+    }
+}
+
 fn read_person(root: &Path, scope: &str) -> Result<Option<Person>> {
     let mut matching = read_people(root)?
         .into_iter()
@@ -190,7 +199,10 @@ pub struct StatusObservation {
 /// Use one account snapshot for both token admission and sensitive status fields.
 pub fn read_status(root: &Path, scope: &str, now: u64) -> Result<Option<StatusObservation>> {
     read_with(root, scope, |identity, account, bytes| {
-        let (policy, details) = status::observed(bytes, now)?;
+        let (mut policy, details) = status::observed(bytes, now)?;
+        if scope == "owner" {
+            policy = primary_policy(root, policy);
+        }
         let revision = Revision {
             account_id: account.account_id,
             epoch: account.epoch,

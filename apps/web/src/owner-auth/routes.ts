@@ -8,12 +8,20 @@
  * and is sent only to `/api/owner` (it skips the second factor at sign-in, nothing else).
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { DEVICE_COOKIE, OWNER_COOKIE, sameOrigin } from './policy.js';
+import { DEVICE_COOKIE, OWNER_COOKIE, SERVICE_HEADER, sameOrigin } from './policy.js';
 import { OwnerAuthError, SESSION_MAX_MS, type OwnerAuthService } from './service.js';
 import type { RememberedDevice } from './native-device.js';
 import { LOGIN_PAGE, SETUP_PAGE, ACCOUNT_PAGE, OWNER_SCRIPT } from './pages.js';
 
 type Body = Record<string, unknown>;
+
+function accountReadProof(req: FastifyRequest) {
+  return {
+    mixedIdentity: req.headers.authorization !== undefined || req.headers['x-reverie-parent-session'] !== undefined
+      || req.headers[SERVICE_HEADER] !== undefined || req.headers['x-reverie-worker-identity'] !== undefined,
+    crossSite: req.headers['sec-fetch-site'] === 'cross-site' || (req.headers.origin !== undefined && !sameOrigin(req)),
+  };
+}
 
 /** A Host header naming this machine's loopback (where browsers accept Secure cookies over http too). */
 export function isLoopbackHost(host: string): boolean {
@@ -51,11 +59,7 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
     if (devices) reply.clearCookie(DEVICE_COOKIE, { path: '/api/owner' });
   };
   /** Account management needs a full owner session, whatever the enforcement policy. */
-  const owner = (req: FastifyRequest): void => {
-    const session = service.session(req.cookies?.[OWNER_COOKIE]);
-    if (!session) throw new OwnerAuthError('Sign in as the owner', 401);
-    if (session.restricted) throw new OwnerAuthError('Change the one-time password first', 403);
-  };
+  const owner = (req: FastifyRequest): void => service.requireFullBrowser(req.cookies?.[OWNER_COOKIE]);
   const handle =
     (work: (req: FastifyRequest, reply: FastifyReply, body: Body) => Promise<unknown>) =>
     async (req: FastifyRequest, reply: FastifyReply) => {
@@ -75,10 +79,11 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
     };
   const text = (value: unknown, max = 1024): string => String(value ?? '').slice(0, max);
 
-  app.get('/api/owner/status', handle(async (req) => {
+  app.get('/api/owner/status', handle(async (req, reply) => {
+    reply.header('Cache-Control', 'no-store');
     const token = req.cookies?.[OWNER_COOKIE];
-    const status = await service.status(token);
-    if (!status.signedIn) return status;
+    const status = await service.status(token, accountReadProof(req));
+    if (!status.signedIn || status.identity) return status;
     const identity = service.identity(token);
     return identity ? { ...status, identity } : service.status(undefined);
   }));
@@ -216,13 +221,9 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
 
   app.get(
     '/api/owner/devices',
-    handle(async (req) => {
-      owner(req);
-      const account = accountFor(req);
-      const devices = await account.devices();
-      owner(req);
-      if (accountFor(req) !== account) throw new OwnerAuthError('The owner account changed; try again', 409);
-      return { devices };
+    handle(async (req, reply) => {
+      reply.header('Cache-Control', 'no-store');
+      return service.deviceList(req.cookies?.[OWNER_COOKIE], accountReadProof(req));
     })
   );
 

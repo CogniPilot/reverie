@@ -59,6 +59,9 @@ impl Lane {
                 }
                 Err(_) => self.sessions.dispatch(wire).map_err(io::Error::other),
             };
+            if self.sessions.primary_registered() {
+                self.identity.close_setup();
+            }
             if previous != self.sessions.revocations() {
                 let now = now_ms();
                 self.streams
@@ -121,6 +124,8 @@ impl Drop for SessionLane {
 }
 
 async fn serve(socket: &mut UnixStream, mut lane: Lane) -> io::Result<()> {
+    #[cfg(target_os = "linux")]
+    lane.identity.initialize_setup().await;
     let mut prefix = [0; 4];
     while lane.read_prefix(socket, &mut prefix[..1]).await? == 1 {
         tokio::time::timeout(FRAME_TIMEOUT, request(socket, &mut lane, &mut prefix))

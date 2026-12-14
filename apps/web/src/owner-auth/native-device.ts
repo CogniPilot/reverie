@@ -8,17 +8,19 @@ export type DeviceAction =
 
 export type RememberedDevice = { cookie: string; maxAgeSeconds: number };
 
-const status = z.object({
+export const deviceList = z.strictObject({ devices: z.array(z.strictObject({
+  id: z.string(),
+  label: z.string(),
+  createdAt: z.number(),
+  lastSeenAt: z.number(),
+  expiresAt: z.number(),
+})) });
+
+const status = z.strictObject({
   twoFactor: z.boolean(),
   recoveryCodesLeft: z.number().int().nonnegative(),
-  devices: z.array(z.object({
-    id: z.string(),
-    label: z.string(),
-    createdAt: z.number(),
-    lastSeenAt: z.number(),
-    expiresAt: z.number(),
-  }).strict()),
-}).strict().nullable();
+  ...deviceList.shape,
+}).nullable();
 
 type AccountRevision = Pick<OwnerAccount, 'accountId' | 'epoch'>;
 

@@ -3,6 +3,7 @@ use crate::owner_streams::OwnerStreams;
 use reverie_contracts::js_json::{self, Value};
 use reverie_core::office_access::{self, Route};
 use reverie_owner_sessions::{BrowserAccess, BrowserTicket, OfficeSessions};
+use reverie_store::owner_account::Policy;
 use reverie_store::owner_account::office_identity::{self, PrimaryProfile};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -16,20 +17,53 @@ use tokio::sync::Semaphore;
 
 const READ_TIMEOUT: Duration = Duration::from_millis(750);
 
+mod setup;
 mod status;
-pub(crate) use status::{CurrentStatus, account_status, current_status};
+pub(crate) use setup::Gate;
+pub(crate) use status::{CurrentStatus, ReadRefusal, account_status, current_status, devices};
 
 pub(super) struct Reader {
     root: Option<PathBuf>,
     slot: Arc<Semaphore>,
+    setup: Gate,
+    pristine_policy: Policy,
 }
 
 impl Reader {
     pub(super) fn new(root: Option<PathBuf>) -> Self {
+        let setup = Gate::from_environment();
+        let policy = if setup.enabled() {
+            Policy::Enforce
+        } else {
+            Policy::Off
+        };
+        Self::with_setup(root, setup, policy)
+    }
+
+    pub(super) fn with_setup(root: Option<PathBuf>, setup: Gate, pristine_policy: Policy) -> Self {
         Self {
             root,
             slot: Arc::new(Semaphore::new(1)),
+            setup,
+            pristine_policy,
         }
+    }
+
+    pub(super) async fn initialize_setup(&self) {
+        if self.setup.enabled() && self.root.is_some() {
+            let gate = self.setup.clone();
+            if self
+                .read_from(move |root| Ok(gate.available(root)))
+                .await
+                .is_err()
+            {
+                self.setup.close();
+            }
+        }
+    }
+
+    pub(super) fn close_setup(&self) {
+        self.setup.close();
     }
 
     pub(super) async fn read(
@@ -71,6 +105,8 @@ pub(super) struct Frame {
     version: u8,
     identity: Option<IdentityQuery>,
     browser: Option<BrowserQuery>,
+    #[serde(rename = "accountRead")]
+    account_read: Option<status::Query>,
     logout: Option<BrowserLogout>,
     track: Option<StreamQuery>,
     release: Option<ReleaseQuery>,
@@ -380,25 +416,27 @@ pub(super) async fn answer(
         frame.version,
         frame.identity,
         frame.browser,
+        frame.account_read,
         frame.logout,
         frame.track,
         frame.release,
     ) {
-        (1, Some(query), None, None, None, None) => {
+        (1, Some(query), None, None, None, None, None) => {
             serde_json::to_string(&identify(reader, sessions, query).await)
                 .map_err(io::Error::other)
         }
-        (1, None, Some(query), None, None, None) => {
+        (1, None, Some(query), None, None, None, None) => {
             serde_json::to_string(&browser(reader, sessions, query).await).map_err(io::Error::other)
         }
-        (1, None, None, Some(logout), None, None) => {
+        (1, None, None, Some(query), None, None, None) => query.answer(reader, sessions).await,
+        (1, None, None, None, Some(logout), None, None) => {
             serde_json::to_string(&logout.apply(sessions)).map_err(io::Error::other)
         }
-        (1, None, None, None, Some(query), None) => {
+        (1, None, None, None, None, Some(query), None) => {
             serde_json::to_string(&track(reader, sessions, streams, query).await)
                 .map_err(io::Error::other)
         }
-        (1, None, None, None, None, Some(query)) => {
+        (1, None, None, None, None, None, Some(query)) => {
             serde_json::to_string(&query.apply(streams)).map_err(io::Error::other)
         }
         _ => Err(io::Error::new(
@@ -499,12 +537,9 @@ async fn observe(
     blocked_scopes: &[String],
     touch: bool,
 ) -> Result<Option<LiveBrowser>, ()> {
-    let Some(ticket) = token.and_then(|token| sessions.browser(token, now_ms())) else {
+    let Some(ticket) = observed_ticket(sessions, token, blocked_scopes) else {
         return Ok(None);
     };
-    if blocked_scopes.iter().any(|scope| scope == ticket.scope()) {
-        return Ok(None);
-    }
     let scope = ticket.scope().to_owned();
     let Some(identity) = reader.read(scope.clone()).await? else {
         return Ok(None);
@@ -515,6 +550,16 @@ async fn observe(
         identity,
         restricted,
     }))
+}
+
+fn observed_ticket(
+    sessions: &mut OfficeSessions,
+    token: Option<&str>,
+    blocked_scopes: &[String],
+) -> Option<BrowserTicket> {
+    token
+        .and_then(|token| sessions.browser(token, now_ms()))
+        .filter(|ticket| !blocked_scopes.iter().any(|scope| scope == ticket.scope()))
 }
 
 fn admit(
@@ -586,6 +631,26 @@ fn identified(browser: LiveBrowser, profile: PrimaryProfile) -> Response {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn account_reads_refuse_ineligible_proofs_before_reading_account_data() {
+        let mut sessions = OfficeSessions::default();
+        let reader = Reader::new(None);
+        for (view, token, mixed, cross_site, status) in [
+            ("devices", None, false, false, 401),
+            ("status", Some("other"), true, false, 403),
+            ("status", None, false, true, 403),
+            ("status", None, false, false, 503),
+        ] {
+            let frame = serde_json::from_str(&json!({"version":1,"accountRead":{
+                "view":view,"token":token,"mixedIdentity":mixed,"crossSite":cross_site,"blockedScopes":[]
+            }}).to_string()).unwrap();
+            let reply = answer(&reader, &mut sessions, None, frame).await.unwrap();
+            let result: serde_json::Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(result["status"], status);
+            assert!(result.get("data").is_none());
+        }
+    }
 
     #[tokio::test]
     async fn browser_probe_distinguishes_account_reader_failure_from_an_absent_proof() {

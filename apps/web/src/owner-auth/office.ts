@@ -12,7 +12,7 @@ import { isMultiUserMode } from '../config/multiuser.js';
 import { bootstrap, resetPassword } from './admin.js';
 import { OwnerAuthStore } from './store.js';
 import { sha256 } from './crypto.js';
-import { dispatchOfficeBrowser, ownerIdentityInFront, releaseOfficeBrowserResponse, revokeOfficeBrowser, trackOfficeBrowserStream, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
+import { dispatchAccountDevices, dispatchAccountStatus, dispatchOfficeBrowser, ownerIdentityInFront, releaseOfficeBrowserResponse, revokeOfficeBrowser, trackOfficeBrowserStream, type AccountReadProof, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
 import { ChannelSocket } from '../rust-front/channel-socket.js';
 import type { BrowserRouteObservation } from './route-policy.js';
 import {
@@ -47,6 +47,19 @@ const PeopleSchema = z.object({ version: z.literal(1), people: z.array(PersonSch
 
 function browserUnavailable() {
   return Object.assign(new OwnerAuthError('Office browser authentication is unavailable', 503), { statusCode: 503 });
+}
+
+const localRead: AccountReadProof = { mixedIdentity: false, crossSite: false };
+
+function readAccount<T>(call: () => { status: 200; data: T } | { status: 401 | 403 | 503; error: string }): T {
+  let receipt: ReturnType<typeof call>;
+  try {
+    receipt = call();
+  } catch {
+    throw browserUnavailable();
+  }
+  if (receipt.status !== 200) throw new OwnerAuthError(receipt.error, receipt.status);
+  return receipt.data;
 }
 
 export class OfficeAuthService extends OwnerAuthService {
@@ -305,9 +318,31 @@ export class OfficeAuthService extends OwnerAuthService {
     return this.children.get(person.id)!.secondFactor(...args);
   }
 
-  override status(token: string | undefined): ReturnType<OwnerAuthService['status']> {
+  override async status(token: string | undefined, proof = localRead): ReturnType<OwnerAuthService['status']> {
+    if (ownerIdentityInFront()) return this.nativeStatus(token, proof);
     const child = this.forSession(token);
     return child === this ? super.status(token) : child.status(token);
+  }
+
+  private nativeStatus(token: string | undefined, proof: AccountReadProof) {
+    return readAccount(() => dispatchAccountStatus({
+      ...proof, token, blockedScopes: [...this.accessChanging], primaryProfile: token ? this.primaryProfile() : undefined,
+    }));
+  }
+
+  override async deviceList(token: string | undefined, proof = localRead): ReturnType<OwnerAuthService['deviceList']> {
+    if (!ownerIdentityInFront()) return super.deviceList(token);
+    return readAccount(() => dispatchAccountDevices({ ...proof, token, blockedScopes: [...this.accessChanging] }));
+  }
+
+  override setupAvailable(): boolean {
+    if (!ownerIdentityInFront()) return super.setupAvailable();
+    try {
+      return this.nativeStatus(undefined, localRead).setupAvailable;
+    } catch {
+      // The durable first-claim operation stays closed while the native service is unavailable.
+      return false;
+    }
   }
   override track(token: string, socket: Socket): void {
     if (ownerIdentityInFront() && socket instanceof ChannelSocket) {

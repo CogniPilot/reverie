@@ -57,15 +57,25 @@ pub(super) fn observed(input: &[u8], now: u64) -> Result<(Policy, Details)> {
     Ok((account.policy, details(input, &account, now)?))
 }
 
+pub struct PublicStatus {
+    pub configured: bool,
+    pub unclaimed: bool,
+    pub policy: Policy,
+}
+
 /// Public flags for an unauthenticated caller. The policy marker survives a missing account.
-pub fn primary(root: &Path) -> Result<(bool, Policy)> {
+pub fn primary(root: &Path, pristine_policy: Policy) -> Result<PublicStatus> {
     let path = super::office_identity::account_path(root, "owner");
     let file = read_account(&path)?;
-    match file.existing() {
-        Some(bytes) => {
-            let policy = super::policy(bytes).unwrap_or(Policy::Enforce);
-            Ok((true, policy))
-        }
-        None => Ok((false, observed_policy(root)?)),
-    }
+    let (configured, stored_policy) = match file.existing() {
+        Some(bytes) => (true, Some(super::policy(bytes).unwrap_or(Policy::Enforce))),
+        None => (false, observed_policy(root)?),
+    };
+    let policy =
+        super::office_identity::primary_policy(root, stored_policy.unwrap_or(pristine_policy));
+    Ok(PublicStatus {
+        configured,
+        unclaimed: stored_policy.is_none(),
+        policy,
+    })
 }

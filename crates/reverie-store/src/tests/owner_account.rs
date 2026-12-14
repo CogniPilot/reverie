@@ -6,7 +6,7 @@ use crate::{
         Operation, Policy,
         audit::{self, CredentialEvent},
         factor::{self, Attempt, Factor, Outcome},
-        office_identity, retry, transact, verify_service,
+        office_identity, retry, status, transact, verify_service,
     },
     private_fs::{CloseRole, Directory},
 };
@@ -15,6 +15,34 @@ use std::{fs, os::unix::fs::PermissionsExt, time::Duration};
 
 const FIRST: &[u8] = b"{\n  \"policy\": \"enforce\",\n  \"name\": \"synthetic\"\n}\n";
 const SECOND: &[u8] = b"{\"policy\":\"log\",\"futureField\":\"\\ud800\"}\n";
+
+#[test]
+fn public_status_distinguishes_pristine_storage_from_retained_policy_and_roster() {
+    let tree = Tree::new();
+    let read = || status::primary(&tree.root, Policy::Off).unwrap();
+    let initial = read();
+    assert!(initial.unclaimed && !initial.configured);
+    assert!(initial.policy == Policy::Off);
+
+    let account = tree.root.join("owner-auth.json");
+    transact(&account, Operation::Claim, Duration::from_secs(1), |_| {
+        Ok(Some(FIRST.to_vec()))
+    })
+    .unwrap();
+    let configured = read();
+    assert!(configured.configured && !configured.unclaimed);
+    fs::remove_file(&account).unwrap();
+    let missing = read();
+    assert!(!missing.unclaimed && !missing.configured);
+    assert!(missing.policy == Policy::Enforce);
+
+    let roster = tree.root.join("office-people.json");
+    fs::write(&roster, r#"{"version":1,"people":[{"id":"00000000-0000-4000-8000-000000000001","name":"Invited","role":"limited","rooms":[]}]}"#).unwrap();
+    fs::write(tree.root.join("owner-auth.policy"), b"off\n").unwrap();
+    assert!(read().policy == Policy::Enforce);
+    fs::remove_file(&roster).unwrap();
+    assert!(read().policy == Policy::Off);
+}
 
 #[test]
 fn owner_audit_appends_installed_records_and_refuses_untrusted_destinations() {

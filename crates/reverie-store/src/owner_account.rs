@@ -70,16 +70,17 @@ impl Policy {
     }
 }
 
-fn observed_policy(root: &Path) -> Result<Policy> {
+fn observed_policy(root: &Path) -> Result<Option<Policy>> {
     let file = Files::new("owner-auth.json", "owner-auth.json.lock");
     let marker = file
         .marker
         .read_from(Directory::open_owner_writable(root)?)?;
-    Ok(marker
-        .existing()
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|text| Policy::parse(text.trim()))
-        .unwrap_or(Policy::Enforce))
+    Ok(marker.existing().map(|bytes| {
+        std::str::from_utf8(bytes)
+            .ok()
+            .and_then(|text| Policy::parse(text.trim()))
+            .unwrap_or(Policy::Enforce)
+    }))
 }
 
 pub enum Operation {
