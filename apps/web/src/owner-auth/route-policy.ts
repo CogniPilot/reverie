@@ -1,61 +1,47 @@
-/** Load the versioned policy from the packaged Rust backend once per HTTP process. */
-import { execFileSync } from 'node:child_process';
+/** Transport bindings for the Rust Office policy. */
 import { z } from 'zod';
-import { ownerNativeBinary } from './native-store.js';
+import { nativeOffice, type OfficeRequest, type OfficeRoute } from './native-module.js';
 
-const path = z.string().startsWith('/').max(200);
-const keys = z.array(z.string().min(1).max(200)).max(256)
-  .transform((entries): ReadonlySet<string> => new Set(entries));
-const manifest = z.strictObject({
-  version: z.literal(1),
-  groups: z.strictObject({
-    public: keys,
-    embassy: keys,
-    agent: keys,
-    service: keys,
-    admin: keys,
-    boardWrite: keys,
-    routine: keys,
-    sessionScoped: keys,
-    crossSessionInput: keys,
-    parentBody: keys,
-    restricted: keys,
-    limited: keys,
-    safeMethods: keys,
-  }),
-  allowed: z.strictObject({ public: keys, agent: keys, service: keys, owner: keys }),
-  paths: z.strictObject({
-    privateTrees: z.array(path).min(1).max(8),
-    ownerPageTree: path,
-    agentChatPrefix: path,
-    statusPage: path,
-  }),
+const action = z.enum([
+  'allow', 'cross-origin', 'account-page', 'office-page', 'sign-in-page', 'restricted',
+  'mixed-identity', 'limited', 'board-service', 'routine-service', 'unauthenticated', 'owner-only',
+]);
+const scope = z.enum(['public', 'agent', 'service', 'owner']);
+const admission = z.strictObject({
+  action, admin: z.boolean(), trackOwner: z.boolean(), sessionScope: z.enum(['unscoped', 'related', 'input']),
 });
-type Policy = z.infer<typeof manifest>;
-let nativePolicy: Policy | undefined;
 
-export function officeRoutePolicy(): Policy {
-  if (nativePolicy) return nativePolicy;
-  try {
-    const raw = execFileSync(ownerNativeBinary(), ['--office-route-policy'], {
-      encoding: 'utf8',
-      env: { PATH: process.env.PATH },
-      stdio: ['ignore', 'pipe', 'pipe'],
-      timeout: 5000,
-      maxBuffer: 256 * 1024,
-    });
-    nativePolicy = manifest.parse(JSON.parse(raw));
-    return nativePolicy;
-  } catch {
-    throw new Error('The native Office route policy is unavailable');
-  }
+export type RouteClass = z.infer<typeof scope>;
+
+export function admitOfficeRequest(input: OfficeRequest) {
+  return admission.parse(nativeOffice().admitOfficeRequest(input));
+}
+
+export function admitLimitedRequest(route: OfficeRoute, restricted: boolean, mixedIdentity: boolean, sameOrigin: boolean, upgrade: boolean) {
+  return action.parse(nativeOffice().admitLimitedRequest(route, restricted, mixedIdentity, sameOrigin, upgrade));
+}
+
+export function classifyOfficeRoute(route: OfficeRoute): RouteClass {
+  return scope.parse(nativeOffice().classifyOfficeRoute(route));
+}
+
+export function isOfficeAppPage(route: OfficeRoute): boolean {
+  return nativeOffice().isOfficeAppPage(route);
+}
+
+export function officeRouteMatches(group: 'embassy' | 'admin' | 'parentBody', method: string, route?: string): boolean {
+  return nativeOffice().officeRouteMatches(group, method, route);
 }
 
 /** Embassy handlers authenticate their own protocol credentials. */
 export function isEmbassyProtocolRoute(method: string, route?: string): boolean {
-  return route !== undefined && officeRoutePolicy().groups.embassy.has(`${method} ${route}`);
+  return route !== undefined && officeRouteMatches('embassy', method, route);
 }
 
 export function statusPageRoute(): string {
-  return officeRoutePolicy().paths.statusPage;
+  return nativeOffice().officeStatusPage();
+}
+
+export function officeAdminRoutes(): string[] {
+  return nativeOffice().officeAdminRoutes();
 }

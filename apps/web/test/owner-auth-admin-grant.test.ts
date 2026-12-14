@@ -18,7 +18,7 @@ import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { adminGrant, registerOwnerPolicy } from '../src/owner-auth/policy.js';
 import { relations, type RelationSources } from '../src/owner-auth/relations.js';
 import * as admin from '../src/owner-auth/admin.js';
-import { officeRoutePolicy } from '../src/owner-auth/route-policy.js';
+import { officeAdminRoutes } from '../src/owner-auth/route-policy.js';
 import type { SessionPort } from '../src/web/ports/session-port.js';
 
 const USER = 'owner-test';
@@ -93,7 +93,7 @@ describe('owner auth: board, admins and the enforce lockout guard', () => {
     const answer = async (req: FastifyRequest) => ({ success: true, admin: adminGrant(req) ?? null });
     // Each route once, so a grant list that wrongly holds an owner-only route fails on the status, not on setup.
     const keys = new Set([
-      ...officeRoutePolicy().groups.admin,
+      ...officeAdminRoutes(),
       ...OWNER_ONLY.map(([method, url]) => `${method} ${url}`),
       'GET /api/board',
       'GET /api/board/issues',
@@ -123,7 +123,7 @@ describe('owner auth: board, admins and the enforce lockout guard', () => {
 
   it('no admins by default: an agent is refused every admin route and gets no grant', async () => {
     expect(admin.listAdmins(store)).toEqual([]);
-    for (const key of officeRoutePolicy().groups.admin) {
+    for (const key of officeAdminRoutes()) {
       const [method, url] = key.split(' ');
       const res = await call(method, url.replace(':id', REVIEWER).replace(':sessionId', 'gone'), REVIEWER);
       expect(res.statusCode, key).toBe(403);
@@ -132,7 +132,7 @@ describe('owner auth: board, admins and the enforce lockout guard', () => {
 
   it('an admin employee may call every admin route, the handler sees who, and it is audited', async () => {
     await admin.addAdmin(store, EMPLOYEE);
-    for (const key of officeRoutePolicy().groups.admin) {
+    for (const key of officeAdminRoutes()) {
       const [method, url] = key.split(' ');
       const res = await call(method, url.replace(':id', REVIEWER).replace(':sessionId', 'gone'), REVIEWER);
       expect(res.statusCode, key).toBe(200);

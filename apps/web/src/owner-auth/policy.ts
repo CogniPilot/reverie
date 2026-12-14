@@ -1,7 +1,8 @@
 import { guardedCallback } from '../utils/guarded-callback.js';
 import { dockerWorkerIdentityOf, dockerWorkerIdentityPresented } from '../docker-worker-identity.js';
-import { limitedAsset } from './limited-access.js';
-import { isEmbassyProtocolRoute, officeRoutePolicy, statusPageRoute } from './route-policy.js';
+import {
+  admitLimitedRequest, admitOfficeRequest, classifyOfficeRoute, isOfficeAppPage, officeRouteMatches, type RouteClass,
+} from './route-policy.js';
 /**
  * @fileoverview Who may call what, once an owner account exists.
  *
@@ -53,7 +54,6 @@ export const OWNER_COOKIE = 'reverie_owner';
 export const DEVICE_COOKIE = 'reverie_owner_device';
 export const SERVICE_HEADER = 'x-reverie-service-token';
 
-export type RouteClass = 'public' | 'agent' | 'service' | 'owner';
 export type CallerKind = 'owner' | 'restricted-owner' | 'limited' | 'service' | 'agent' | 'invalid' | 'anonymous';
 export type Caller =
   | { kind: 'agent'; session: string }
@@ -69,46 +69,15 @@ export function decodedPath(url: string): string | undefined {
   }
 }
 
-const inTree = (path: string, root: string) => path === root || path.startsWith(root + '/');
-const isPrivatePath = (path: string) => {
-  const lower = path.toLowerCase();
-  return officeRoutePolicy().paths.privateTrees.some(root => inTree(lower, root));
-};
-
-/** The router supplies the matched pattern, or the adapter decodes the unmatched path. */
-export function classify(method: string, route: string | undefined, rawUrl: string): RouteClass {
-  if (route !== undefined) {
-    const { groups, paths } = officeRoutePolicy();
-    const key = `${method} ${route}`;
-    if (isEmbassyProtocolRoute(method, route)) return 'public';
-    if (groups.public.has(key)) return 'public';
-    if (inTree(route, paths.ownerPageTree)) return 'public';
-    if (route.startsWith(paths.agentChatPrefix)) return 'agent'; // Chat handlers check room grants.
-    if (groups.agent.has(key)) return 'agent';
-    if (groups.service.has(key)) return 'service';
-    if (isPrivatePath(route)) return 'owner';
-    // A status page mints an html-view capability (status-page-routes.ts): owner-only, like the APIs.
-    if (route === paths.statusPage) return 'owner';
-    return 'public'; // the app shell, static assets, capability and QR paths
-  }
-  const path = decodedPath(rawUrl);
-  if (path === undefined || isPrivatePath(path) || path.includes('/../') || path.endsWith('/..')) return 'owner';
-  return 'public';
+export function classify(method: string, matched: string | undefined, rawUrl: string): RouteClass {
+  const path = matched === undefined ? decodedPath(rawUrl) : undefined;
+  return classifyOfficeRoute({ method, matched, path, acceptsHtml: false });
 }
 
-export function allowed(routeClass: RouteClass, caller: CallerKind): boolean {
-  return officeRoutePolicy().allowed[routeClass].has(caller);
-}
-
-/** A browser loading the app: without an owner session in enforce mode it is sent to sign in. */
-export function isAppPage(req: FastifyRequest, route: string | undefined): boolean {
-  if (req.method !== 'GET') return false;
-  // A status page is a bookmark (status-page-routes.ts): a signed-out browser goes to login and back, not a 401.
-  if (route === '/' || route === '/index.html' || route === statusPageRoute()) return true;
-  if (route !== undefined) return false;
-  const path = decodedPath(req.url ?? '') ?? '';
-  const accept = String(req.headers.accept ?? '');
-  return accept.includes('text/html') && !isPrivatePath(path) && !path.startsWith(officeRoutePolicy().paths.ownerPageTree);
+/** A browser loading an Office page can be redirected through sign-in. */
+export function isAppPage(req: FastifyRequest, matched: string | undefined): boolean {
+  const path = matched === undefined ? decodedPath(req.url ?? '') : undefined;
+  return isOfficeAppPage({ method: req.method, matched, path, acceptsHtml: String(req.headers.accept ?? '').includes('text/html') });
 }
 
 /** The Origin's host equals the Host header: the request comes from the console's own pages. */
@@ -249,7 +218,6 @@ function captureAdminContinuation(req: FastifyRequest, deps: PolicyDeps, session
 }
 
 export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): void {
-  const groups = officeRoutePolicy().groups;
   const credentials = routeChannel(app);
   const logged = new Map<string, { at: number; count: number }>();
   const now = () => (deps.now ?? Date.now)();
@@ -304,7 +272,8 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
     const key = `${req.method} ${req.routeOptions?.url}`;
     const body = req.body as { parentSessionId?: unknown } | undefined;
     const declared = body && typeof body === 'object' ? body.parentSessionId : undefined;
-    if (!groups.parentBody.has(key) || declared === undefined || declared === null || declared === '') return;
+    if (declared === undefined || declared === null || declared === '' ||
+      !officeRouteMatches('parentBody', req.method, req.routeOptions?.url)) return;
     if (typeof declared === 'string' && deps.relations.related(caller.session, declared)) return;
     const detail = { caller: caller.session, route: key, declared: String(declared).slice(0, 100) };
     if (policy === 'log')
@@ -346,23 +315,22 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
     // Limited accounts remain limited even when an operator changes the owner policy to off/log.
     const signedIn = deps.service.session(req.cookies?.[OWNER_COOKIE]);
     if (signedIn?.role === 'limited') {
-      const route = req.routeOptions?.url,
-        path = decodedPath(req.url ?? '');
-      const key = `${req.method} ${route}`;
-      if (req.headers['x-reverie-parent-session'] !== undefined || req.headers[SERVICE_HEADER] !== undefined)
-        return refuse(reply, 403, 'A human login cannot act as an agent or service');
-      if ((!groups.safeMethods.has(req.method) || req.headers.upgrade) && !sameOrigin(req))
-        return refuse(reply, 403, 'Requests must come from this console');
-      if (path === '/' || path === '/index.html')
-        return reply.redirect(`${deps.basePath ?? ''}${signedIn.restricted ? '/owner/account' : '/office'}`);
-      if (
-        signedIn.restricted &&
-        !groups.restricted.has(key) &&
-        !['/owner/account', '/owner/owner.js'].includes(path ?? '')
-      )
-        return refuse(reply, 403, 'Change the one-time password first', ApiErrorCode.PASSWORD_CHANGE_REQUIRED);
-      if (groups.limited.has(key) || (path && limitedAsset(req.method, path))) return;
-      return refuse(reply, 403, 'This login has limited channel access');
+      const action = admitLimitedRequest({
+        method: req.method, matched: req.routeOptions?.url, path: decodedPath(req.url ?? ''), acceptsHtml: false,
+      }, signedIn.restricted,
+        req.headers['x-reverie-parent-session'] !== undefined || req.headers[SERVICE_HEADER] !== undefined,
+        sameOrigin(req), Boolean(req.headers.upgrade));
+      switch (action) {
+        case 'allow': return;
+        case 'mixed-identity': return refuse(reply, 403, 'A human login cannot act as an agent or service');
+        case 'cross-origin': return refuse(reply, 403, 'Requests must come from this console');
+        case 'account-page': return reply.redirect(`${deps.basePath ?? ''}/owner/account`);
+        case 'office-page': return reply.redirect(`${deps.basePath ?? ''}/office`);
+        case 'restricted':
+          return refuse(reply, 403, 'Change the one-time password first', ApiErrorCode.PASSWORD_CHANGE_REQUIRED);
+        case 'limited': return refuse(reply, 403, 'This login has limited channel access');
+        default: throw new Error('Invalid limited Office admission');
+      }
     }
     // Keep the current Limited-account boundary ahead of Goal's purpose-specific gate.
     // Exact Goal routes still require raw-body/provenance verification and the preHandler below.
@@ -381,7 +349,7 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
     if (policy === 'off' && !hasDelegatedSessionCreate()) return;
     const route = req.routeOptions?.url;
     const rawUrl = req.url ?? '';
-    const routeClass = deps.isCapabilityRequest(req) ? 'public' : classify(req.method, route, rawUrl);
+    const capability = deps.isCapabilityRequest(req);
     const caller = callerOf(req, deps);
     callers.set(req, caller);
     const delegatedHire = caller.kind === 'agent' && claimDelegatedSessionCreate(req, caller.session);
@@ -398,56 +366,57 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
       return refuse(reply, status, message, code);
     };
 
-    if (caller.kind === 'owner' || caller.kind === 'restricted-owner') {
-      if ((!groups.safeMethods.has(req.method) || upgrade) && !sameOrigin(req)) {
-        return deny(403, 'Owner requests must come from this console', 'cross_origin');
-      }
-      const token = req.cookies?.[OWNER_COOKIE];
-      if (token && (upgrade || String(req.headers.accept ?? '').includes('text/event-stream'))) {
-        deps.service.track(token, req.raw.socket as Socket);
-      }
-    }
+    const admission = admitOfficeRequest({
+      route: {
+        method: req.method, matched: route, path: route === undefined ? decodedPath(rawUrl) : undefined,
+        acceptsHtml: String(req.headers.accept ?? '').includes('text/html'),
+      },
+      caller: caller.kind, capability, sameOrigin: sameOrigin(req), upgrade,
+      adminGrant: caller.kind === 'agent' && officeRouteMatches('admin', req.method, route) && deps.relations.admin(caller.session),
+      delegatedHire,
+    });
+    if (admission.trackOwner && originalToken && (upgrade || String(req.headers.accept ?? '').includes('text/event-stream')))
+      deps.service.track(originalToken, req.raw.socket as Socket);
 
-    if (caller.kind === 'restricted-owner') {
-      if (isAppPage(req, route)) {
-        if (policy === 'enforce') return reply.redirect(`${deps.basePath ?? ''}/owner/account`);
-        return;
-      }
-      if (routeClass === 'public') return;
-      if (groups.restricted.has(key)) return;
-      return deny(403, 'Change the one-time password first', 'restricted', ApiErrorCode.PASSWORD_CHANGE_REQUIRED);
-    }
-    if (isAppPage(req, route) && caller.kind !== 'owner') {
-      if (policy === 'enforce') {
-        const next = encodeURIComponent(rawUrl.startsWith('/') && !rawUrl.startsWith('//') ? rawUrl : '/');
-        return reply.redirect(
-          `${deps.basePath ?? ''}/owner/${deps.service.setupAvailable() ? 'setup' : 'login'}?next=${next}`
-        );
-      }
-      return;
-    }
-    if (caller.kind === 'service' && groups.boardWrite.has(key)) {
-      return deny(403, 'Only the verified owner or a permitted employee may update the board', 'decision_service');
-    }
-    const admin = caller.kind === 'agent' && groups.admin.has(key) && deps.relations.admin(caller.session);
-    if (admin) {
+    if (admission.admin && caller.kind === 'agent') {
       adminGrants.set(req, captureAdminContinuation(req, deps, caller.session));
       auditHourly('admin_action', `${caller.session} ${key}`, { caller: caller.session, route: key });
     }
-    if (groups.routine.has(key) && caller.kind === 'service') {
-      return deny(403, 'Service tokens cannot act as routine authors', 'routine_service');
+    switch (admission.action) {
+      case 'allow': break;
+      case 'account-page':
+        if (policy === 'enforce') return reply.redirect(`${deps.basePath ?? ''}/owner/account`);
+        return;
+      case 'sign-in-page':
+        if (policy === 'enforce') {
+          const next = encodeURIComponent(rawUrl.startsWith('/') && !rawUrl.startsWith('//') ? rawUrl : '/');
+          return reply.redirect(
+            `${deps.basePath ?? ''}/owner/${deps.service.setupAvailable() ? 'setup' : 'login'}?next=${next}`
+          );
+        }
+        return;
+      case 'cross-origin':
+        return deny(403, 'Owner requests must come from this console', 'cross_origin');
+      case 'restricted':
+        return deny(403, 'Change the one-time password first', 'restricted', ApiErrorCode.PASSWORD_CHANGE_REQUIRED);
+      case 'board-service':
+        return deny(403, 'Only the verified owner or a permitted employee may update the board', 'decision_service');
+      case 'routine-service':
+        return deny(403, 'Service tokens cannot act as routine authors', 'routine_service');
+      case 'unauthenticated':
+        return deny(401, 'Sign in as the owner', 'anonymous');
+      case 'owner-only':
+        return deny(403, 'Only the owner may do this', 'owner_only');
+      default:
+        throw new Error('Invalid Office admission');
     }
-    if (!admin && !delegatedHire && !allowed(routeClass, caller.kind)) {
-      if (caller.kind === 'anonymous') return deny(401, 'Sign in as the owner', 'anonymous');
-      return deny(403, 'Only the owner may do this', 'owner_only');
-    }
-    if (caller.kind === 'agent' && groups.sessionScoped.has(key)) {
+    if (caller.kind === 'agent' && admission.sessionScope !== 'unscoped') {
       const target = (req.params as { id?: string } | undefined)?.id;
       const self = caller.session;
       // A stopped session's persisted record counts too: ending it retires its restore record.
       if (target && target !== self && deps.relations.known(target)) {
         // Full control only over itself and its recorded descendants; everything else is input only.
-        const input = groups.crossSessionInput.has(key);
+        const input = admission.sessionScope === 'input';
         const grant = deps.relations.related(self, target)
           ? 'related'
           : !input

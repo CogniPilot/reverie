@@ -4,7 +4,6 @@ mod claude_launch;
 mod hands_launch;
 mod mention_page;
 mod office;
-mod office_access;
 mod owner_account;
 mod owner_credential;
 mod password;
@@ -167,7 +166,6 @@ fn main() -> ExitCode {
         Some("--owner-account") => return owner_account::entry(raw.collect()),
         Some("--owner-credential") => return owner_credential::entry(&raw.collect::<Vec<_>>()),
         Some("--password-scrypt") if raw.next().is_none() => return password::entry(),
-        Some("--office-route-policy") if raw.next().is_none() => return office_access::export(),
         Some("--mention-page") if raw.next().is_none() => return mention_page::entry(),
         Some("--mention-history") if raw.next().is_none() => return mention_page::history::entry(),
         _ => {}

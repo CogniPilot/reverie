@@ -1,5 +1,6 @@
 //! Synchronous Node-API adapter for the Rust session registry.
 use crate::Sessions;
+pub mod office;
 use napi_derive::napi;
 
 #[napi]
