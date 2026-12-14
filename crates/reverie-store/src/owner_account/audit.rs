@@ -44,6 +44,29 @@ pub enum CredentialEvent<'a> {
         #[serde(skip_serializing_if = "Option::is_none")]
         ip: Option<std::net::IpAddr>,
     },
+    OwnerBootstrapped {
+        actor: &'a str,
+        username: &'a str,
+        replaced: bool,
+        policy: super::Policy,
+    },
+    PasswordReset {
+        actor: &'a str,
+    },
+    OfficeAccountCreated {
+        actor: &'a str,
+        person: &'a str,
+        role: &'static str,
+    },
+    OfficeAccountUpdated {
+        actor: &'a str,
+        person: &'a str,
+        fields: &'a [&'static str],
+    },
+    OfficeAccountReset {
+        actor: &'a str,
+        person: &'a str,
+    },
     LoginOk {
         restricted: bool,
         remembered: bool,

@@ -24,6 +24,7 @@ const ACCESS_CHANGING: Problem =
 mod credentials;
 pub(super) mod factors;
 pub(super) mod login;
+pub(super) mod roster;
 
 pub(super) struct Accounts {
     root: PathBuf,

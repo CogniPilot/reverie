@@ -5,12 +5,14 @@ use crate::private_document::Document;
 use crate::private_fs::{Directory, owned_stamp};
 use reverie_contracts::js_json::{self, Value};
 use reverie_core::chat_message::trim;
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
+pub mod administration;
 mod profile;
+pub mod roster;
 pub mod signin;
 pub use profile::{PrimaryProfile, primary_profile};
 
@@ -27,7 +29,7 @@ struct Account {
     must_change: bool,
 }
 
-#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Owner,
@@ -61,8 +63,7 @@ struct Person {
 
 impl Person {
     fn valid(&self) -> bool {
-        self.id.len() == 36
-            && Uuid::parse_str(&self.id).is_ok()
+        roster::scope_valid(&self.id)
             && self.rooms.len() <= 50
             && self.rooms.iter().all(|id| {
                 matches!(js_json::parse(id.get(), 1), Ok(Value::String(units)) if (1..=100).contains(&units.len()))
@@ -115,11 +116,20 @@ fn pack_avatar(value: &str) -> bool {
             .is_ok_and(|number| (1..=151).contains(&number))
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct People {
+struct People<T> {
     version: u8,
-    people: Vec<Person>,
+    people: Vec<T>,
+}
+
+impl<T> People<T> {
+    fn check_bounds(&self) -> Result<()> {
+        need(
+            self.version == 1 && self.people.len() <= PEOPLE_LIMIT,
+            StoreFault::StoreBound,
+        )
+    }
 }
 
 pub struct OfficeIdentity {
@@ -132,23 +142,53 @@ pub struct OfficeIdentity {
     pub must_change: bool,
 }
 
-fn read_people(root: &Path) -> Result<Vec<Person>> {
-    let file = Document {
+fn roster_file() -> Document<'static> {
+    Document {
         name: "office-people.json",
         lock: "office-people.json.lock",
         temporary: ".office-people-",
         bound: PEOPLE_BYTES,
         stamp: owned_stamp,
+    }
+}
+
+type RawPeople = People<Box<RawValue>>;
+
+fn parse_people(bytes: Option<&[u8]>) -> Result<(RawPeople, Vec<Person>)> {
+    let Some(bytes) = bytes else {
+        return Ok((
+            People {
+                version: 1,
+                people: Vec::new(),
+            },
+            Vec::new(),
+        ));
     };
-    let snapshot = file.read_from(Directory::open_owner_writable(root)?)?;
+    let roster: RawPeople = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    roster.check_bounds()?;
+    let people = roster
+        .people
+        .iter()
+        .map(|raw| parse_person(raw))
+        .collect::<Result<_>>()?;
+    Ok((roster, people))
+}
+
+fn parse_person(raw: &RawValue) -> Result<Person> {
+    let person: Person = serde_json::from_str(raw.get()).map_err(|_| invalid())?;
+    need(person.valid(), StoreFault::StoreBound)?;
+    Ok(person)
+}
+
+fn read_people(root: &Path) -> Result<Vec<Person>> {
+    let snapshot = roster_file().read_from(Directory::open_owner_writable(root)?)?;
     let Some(bytes) = snapshot.existing() else {
         return Ok(Vec::new());
     };
-    let roster: People = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let roster: People<Person> = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    roster.check_bounds()?;
     need(
-        roster.version == 1
-            && roster.people.len() <= PEOPLE_LIMIT
-            && roster.people.iter().all(Person::valid),
+        roster.people.iter().all(Person::valid),
         StoreFault::StoreBound,
     )?;
     Ok(roster.people)

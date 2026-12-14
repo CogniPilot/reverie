@@ -19,7 +19,7 @@ pub struct Candidate {
     pub revision: Revision,
     pub must_change: bool,
     pub authenticator: Option<Identity>,
-    username: String,
+    pub(super) username: String,
     session: Box<RawValue>,
 }
 
@@ -40,7 +40,11 @@ impl Candidate {
     }
 }
 
-fn candidate(root: &Path, scope: String) -> Result<Option<Candidate>> {
+pub(super) fn candidate(root: &Path, scope: String) -> Result<Option<Candidate>> {
+    need(
+        scope == "owner" || super::roster::scope_valid(&scope),
+        StoreFault::InvalidPath,
+    )?;
     let path = account_path(root, &scope);
     let account = read_account(&path)?;
     let Some(bytes) = account.existing() else {

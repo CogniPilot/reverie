@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import type { BrowserInputIdentity } from '../browser-input-identity.js';
 import { readFileSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import type { ServerResponse } from 'node:http';
 import type { Socket } from 'node:net';
@@ -14,6 +15,7 @@ import { OwnerAuthStore } from './store.js';
 import { sha256 } from './crypto.js';
 import { changeOfficeBrowserAccess, dispatchAccountDevices, dispatchAccountStatus, dispatchOfficeBrowser, ownerIdentityInFront, releaseOfficeBrowserResponse, revokeOfficeBrowser, trackOfficeBrowserStream, type AccountReadProof, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
 import { ChannelSocket } from '../rust-front/channel-socket.js';
+import { sendRosterChange, type OwnerMutationProof } from './native-account.js';
 import type { BrowserRouteObservation } from './route-policy.js';
 import {
   OwnerAuthService,
@@ -44,6 +46,11 @@ const PersonSchema = z
   .strict();
 export type OfficePerson = z.infer<typeof PersonSchema>;
 const PeopleSchema = z.object({ version: z.literal(1), people: z.array(PersonSchema).max(24) }).strict();
+const oneTimePassword = z.string().regex(/^[A-Za-z0-9_-]{22}$/);
+const invitedReceipt = z.strictObject({ id: z.string().uuid(), oneTimePassword });
+const resetReceipt = z.strictObject({ oneTimePassword });
+const rosterSaved = z.strictObject({ saved: z.literal(true) });
+const cursorReceipt = z.strictObject({ at: z.number().finite().nonnegative() });
 
 function browserUnavailable() {
   return Object.assign(new OwnerAuthError('Office browser authentication is unavailable', 503), { statusCode: 503 });
@@ -68,6 +75,7 @@ export class OfficeAuthService extends OwnerAuthService {
   private readonly children = new Map<string, OwnerAuthService>();
   private readonly leases = new Map<string, { id: string; at: number }>();
   private writes: Promise<unknown> = Promise.resolve();
+  private rosterRefresh: Promise<void> = Promise.resolve();
   private logins = 0;
   private readonly peopleFile: string;
   private readonly clock: () => number;
@@ -106,6 +114,10 @@ export class OfficeAuthService extends OwnerAuthService {
       }
       people = [];
     }
+    this.acceptPeople(people);
+  }
+
+  private acceptPeople(people: OfficePerson[]): void {
     const deps = this.peopleDeps;
     for (const p of people)
       if (!this.children.has(p.id))
@@ -121,6 +133,19 @@ export class OfficeAuthService extends OwnerAuthService {
         );
     this.people = people;
     this.peopleUnreadable = false;
+  }
+
+  private async refreshNativePeople(): Promise<void> {
+    const pending = this.rosterRefresh.then(async () => {
+      const text = await readFile(this.peopleFile, 'utf8');
+      this.acceptPeople(PeopleSchema.parse(JSON.parse(text)).people);
+    });
+    this.rosterRefresh = pending.catch(() => { this.peopleUnreadable = true; });
+    try {
+      await pending;
+    } catch {
+      throw new OwnerAuthError('The Office roster was saved but its view could not be refreshed', 503);
+    }
   }
 
   override policy() {
@@ -425,8 +450,17 @@ export class OfficeAuthService extends OwnerAuthService {
 
   async create(
     input: { username: string; name: string; role: 'owner' | 'limited'; rooms: string[] },
-    actor = 'office-owner'
+    actor = 'office-owner',
+    proof?: OwnerMutationProof,
   ) {
+    const native = this.nativeAccountCommands();
+    if (native) {
+      const { username, ...profile } = input;
+      const result = await sendRosterChange(native, proof, 'invitePerson', {
+        input: { username, profile }, sharedOffice: !isMultiUserMode(),
+      }, invitedReceipt);
+      return { person: await this.acceptNativePerson(result.id), oneTimePassword: result.oneTimePassword };
+    }
     if (isMultiUserMode())
       throw new OwnerAuthError('Shared-office accounts are unavailable in separate-workspace mode', 409);
     if (this.policy() !== 'enforce')
@@ -460,7 +494,18 @@ export class OfficeAuthService extends OwnerAuthService {
     return { person: this.publicPerson(person), oneTimePassword: result.oneTimePassword };
   }
 
-  async update(id: string, patch: Partial<Pick<OfficePerson, 'name' | 'role' | 'rooms' | 'disabled' | 'avatar'>>) {
+  async update(
+    id: string,
+    patch: Partial<Pick<OfficePerson, 'name' | 'role' | 'rooms' | 'disabled'>> & { avatar?: string | null },
+    proof?: OwnerMutationProof,
+    ownProfile = false,
+  ) {
+    const native = this.nativeAccountCommands();
+    if (native) {
+      await sendRosterChange(native, proof, 'editPerson', { scope: id, patch, ownProfile }, rosterSaved);
+      if (patch.role !== undefined || patch.rooms !== undefined || patch.disabled !== undefined) this.clearPresence(id);
+      return this.acceptNativePerson(id);
+    }
     if (!this.people.some((p) => p.id === id)) throw new OwnerAuthError('No such person', 404);
     const accessChange = patch.role !== undefined || patch.rooms !== undefined || patch.disabled !== undefined;
     if (this.accessChanging.has(id)) throw new OwnerAuthError('Account access is already changing', 409);
@@ -469,11 +514,13 @@ export class OfficeAuthService extends OwnerAuthService {
       if (accessChange) {
         // Revoke before publishing the new authority; the gate also blocks in-flight re-login.
         await this.children.get(id)!.logoutEverywhere();
-        for (const [key, lease] of this.leases) if (lease.id === id) this.leases.delete(key);
+        this.clearPresence(id);
       }
       await this.write((people) => {
         const index = people.findIndex((p) => p.id === id);
-        people[index] = PersonSchema.parse({ ...people[index], ...patch });
+        const next = { ...people[index], ...patch };
+        if (next.avatar === null) delete next.avatar;
+        people[index] = PersonSchema.parse(next);
       });
       return this.publicPerson(this.people.find((p) => p.id === id)!);
     } finally {
@@ -491,13 +538,28 @@ export class OfficeAuthService extends OwnerAuthService {
     else this.accessChanging.delete(id);
   }
 
-  async reset(id: string, actor = 'office-owner') {
+  async reset(id: string, actor = 'office-owner', proof?: OwnerMutationProof) {
+    const native = this.nativeAccountCommands();
+    if (native) {
+      const result = await sendRosterChange(native, proof, 'resetPerson', id, resetReceipt);
+      this.clearPresence(id);
+      return result;
+    }
     const child = this.children.get(id);
     if (!child) throw new OwnerAuthError('No such person', 404);
     const result = await resetPassword(child.store, this.clock(), actor);
     child.invalidateSessions();
-    for (const [key, lease] of this.leases) if (lease.id === id) this.leases.delete(key);
+    this.clearPresence(id);
     return { oneTimePassword: result };
+  }
+  private clearPresence(id: string): void {
+    for (const [key, lease] of this.leases) if (lease.id === id) this.leases.delete(key);
+  }
+  private async acceptNativePerson(id: string) {
+    await this.refreshNativePeople();
+    const person = this.people.find((entry) => entry.id === id);
+    if (!person) throw browserUnavailable();
+    return this.publicPerson(person);
   }
   private publicPerson(p: OfficePerson) {
     const { readAt: _readAt, ...publicFields } = p;
@@ -509,7 +571,13 @@ export class OfficeAuthService extends OwnerAuthService {
   cursor(id: string, roomId: string): number | undefined {
     return id === 'owner' ? undefined : (this.people.find((p) => p.id === id)?.readAt[roomId] ?? 0);
   }
-  async markRead(id: string, roomId: string, at?: number): Promise<number> {
+  async markRead(id: string, roomId: string, at?: number, proof?: OwnerMutationProof): Promise<number> {
+    const native = this.nativeAccountCommands();
+    if (native) {
+      const result = await sendRosterChange(native, proof, 'advanceRosterCursor', { roomId, at }, cursorReceipt);
+      await this.refreshNativePeople();
+      return result.at;
+    }
     const now = this.clock();
     await this.write((people) => {
       const person = people.find((p) => p.id === id);

@@ -28,6 +28,7 @@ import type { Socket } from 'node:net';
 import { normalizeUsername, isValidUsername } from '../user-store.js';
 import { sha256 } from './crypto.js';
 import type { AccountDevices, AccountReadProof, AccountStatus } from '../rust-front/owner-sessions.js';
+import { OwnerMutationChannel, ownerMutationsInFront } from '../rust-front/owner-mutations.js';
 import type { FactorAction } from './native-factor.js';
 import type { RememberedDevice } from './native-device.js';
 import { appendOwnerAudit } from './native-audit.js';
@@ -132,6 +133,7 @@ function requireCurrentAuthenticator(expected: OwnerAccount, current: OwnerAccou
 
 export class OwnerAuthService {
   private readonly sessions: NativeOwnerSessions;
+  private accountCommands?: OwnerMutationChannel;
   private nativeChallenges: RouteChannel | undefined;
   private readonly busy = new Set<string>();
   private verifying = 0;
@@ -146,6 +148,11 @@ export class OwnerAuthService {
 
   constructor(private readonly deps: OwnerAuthDeps) {
     this.sessions = new NativeOwnerSessions(deps.challengeSubject);
+  }
+
+  nativeAccountCommands(): OwnerMutationChannel | undefined {
+    if (!ownerMutationsInFront()) return undefined;
+    return this.accountCommands ??= new OwnerMutationChannel();
   }
 
   /** Account-local authentication operations; shared-office accounts override this resolver. */

@@ -9,24 +9,16 @@
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { OwnerMutationChannel, OwnerMutationFault, ownerMutationsInFront } from '../rust-front/owner-mutations.js';
+import { OwnerMutationFault } from '../rust-front/owner-mutations.js';
 import { DEVICE_COOKIE, OWNER_COOKIE, SERVICE_HEADER, sameOrigin } from './policy.js';
 import { OwnerAuthError, SESSION_MAX_MS, type LoginResult, type OwnerAuthService } from './service.js';
 import type { RememberedDevice } from './native-device.js';
 import { authenticatorEnrollment, recoveryCodes } from './native-factor.js';
+import { accountReadProof, mutationResult, ownerMutationProof } from './native-account.js';
 import { LOGIN_PAGE, SETUP_PAGE, ACCOUNT_PAGE, OWNER_SCRIPT } from './pages.js';
 
 type Body = Record<string, unknown>;
 
-function accountReadProof(req: FastifyRequest) {
-  return {
-    mixedIdentity: req.headers.authorization !== undefined || req.headers['x-reverie-parent-session'] !== undefined
-      || req.headers[SERVICE_HEADER] !== undefined || req.headers['x-reverie-worker-identity'] !== undefined,
-    crossSite: req.headers['sec-fetch-site'] === 'cross-site' || (req.headers.origin !== undefined && !sameOrigin(req)),
-  };
-}
-
-const mutationRefusal = z.strictObject({ status: z.number().int().min(400).max(599), error: z.string(), retryAfter: z.number().int().positive().optional() });
 const sessionToken = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 const sessionReceipt = z.strictObject({ session: sessionToken });
 const signedIn = {
@@ -58,25 +50,12 @@ export function isLoopbackHost(host: string): boolean {
 }
 
 export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthService, https: boolean): void {
-  const mutations = ownerMutationsInFront() ? new OwnerMutationChannel() : undefined;
+  const mutations = service.nativeAccountCommands();
   app.addHook('onClose', async () => {
     if (mutations) mutations.close();
     else await service.closeNativeChallenges();
   });
-  const mutationProof = (req: FastifyRequest) => {
-    const proof = accountReadProof(req);
-    return {
-      token: req.cookies?.[OWNER_COOKIE], blockedScopes: service.blockedBrowserScopes(), source: req.ip,
-      sameOrigin: sameOrigin(req), crossSite: proof.crossSite, mixedIdentity: proof.mixedIdentity,
-    };
-  };
-  const mutationResult = <T extends z.ZodType>(codec: T, reply: unknown): z.infer<T> => {
-    const refusal = mutationRefusal.safeParse(reply);
-    if (refusal.success) throw new OwnerAuthError(refusal.data.error, refusal.data.status, refusal.data.retryAfter);
-    const receipt = codec.safeParse(reply);
-    if (!receipt.success) throw new OwnerAuthError('Office account changes are unavailable', 503);
-    return receipt.data;
-  };
+  const mutationProof = (req: FastifyRequest) => ownerMutationProof(req, service);
   const accountFor = (req: FastifyRequest) => service.forSession(req.cookies?.[OWNER_COOKIE]);
   // Secure everywhere except a loopback Host (browsers accept Secure cookies on http://localhost),
   // so the flag does not depend on a proxy's X-Forwarded-Proto.
@@ -163,7 +142,7 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
       if (
         !sameOrigin(req) ||
         req.headers['x-reverie-parent-session'] !== undefined ||
-        req.headers['x-reverie-service-token'] !== undefined
+        req.headers[SERVICE_HEADER] !== undefined
       )
         throw new OwnerAuthError('Setup must come from this console in your browser', 403);
       const token = await service.setup(

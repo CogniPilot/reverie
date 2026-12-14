@@ -260,20 +260,25 @@ impl Directory {
     /// Fixed M cache child below the held parent, without path-walking again
     /// during mkdir. Subsequent opens still validate the original named parent.
     pub(crate) fn prepare_image_child(&self) -> Result<std::path::PathBuf> {
+        self.prepare_named_child(reverie_core::chat_images::CACHE_NAME, true)
+    }
+
+    /// Create a single private child through the held directory descriptor.
+    pub(crate) fn prepare_named_child(&self, leaf: &str, allow_existing: bool) -> Result<PathBuf> {
         use std::os::unix::fs::DirBuilderExt;
+        need(
+            Path::new(leaf).file_name() == Some(OsStr::new(leaf)),
+            StoreFault::InvalidPath,
+        )?;
         self.check()?;
-        let selected = format!(
-            "/proc/self/fd/{}/{}",
-            self.file.as_raw_fd(),
-            reverie_core::chat_images::CACHE_NAME
-        );
+        let selected = format!("/proc/self/fd/{}/{leaf}", self.file.as_raw_fd());
         match std::fs::DirBuilder::new().mode(0o700).create(selected) {
             Ok(()) => (),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
+            Err(error) if allow_existing && error.kind() == io::ErrorKind::AlreadyExists => (),
             Err(error) => return Err(StoreError::io(error)),
         }
         self.check()?;
-        Ok(self.path.join(reverie_core::chat_images::CACHE_NAME))
+        Ok(self.path.join(leaf))
     }
     pub(crate) fn image_names(&self) -> Result<Vec<Vec<u8>>> {
         let file = open_at(

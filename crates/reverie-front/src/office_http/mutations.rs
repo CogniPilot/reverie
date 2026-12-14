@@ -4,6 +4,7 @@ use super::{
     account::{
         factors::Changed,
         login::{Login, Password, SecondFactor},
+        roster::{EditCommand, InviteCommand, Invited, Reset},
     },
     run_account,
     setup::Gate,
@@ -17,6 +18,7 @@ use crate::{
 use reverie_store::owner_account::{
     credential_changes,
     manage_factor::browser::{Change, Input as FactorInput},
+    office_identity::roster::Cursor,
     setup,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -53,6 +55,10 @@ enum Operation {
     LogoutEverywhere,
     ChangeAuthenticator,
     RevokeDevice,
+    InvitePerson,
+    EditPerson,
+    ResetPerson,
+    AdvanceRosterCursor,
 }
 
 enum Command {
@@ -70,6 +76,10 @@ enum BrowserCommand {
     LogoutEverywhere,
     Factor(FactorCommand),
     RevokeDevice(String),
+    InvitePerson(InviteCommand),
+    EditPerson(EditCommand),
+    ResetPerson(String),
+    AdvanceRosterCursor(Cursor),
 }
 
 #[derive(Deserialize)]
@@ -102,6 +112,14 @@ enum Receipt {
         session: String,
     },
     Login(Login),
+    Invited(Invited),
+    Reset(Reset),
+    RosterSaved {
+        saved: bool,
+    },
+    RosterCursor {
+        at: f64,
+    },
     SignedOut {
         #[serde(rename = "signedOut")]
         signed_out: bool,
@@ -142,6 +160,18 @@ impl Operation {
             (Self::FirstSetup, Some(input), None) => decode(input).map(Command::Setup),
             (Self::SignIn, Some(input), cookie) => Ok(Command::SignIn(decode(input)?, cookie)),
             (Self::CompleteSignIn, Some(input), None) => decode(input).map(Command::CompleteSignIn),
+            (Self::InvitePerson, Some(input), None) => Ok(Command::Browser(
+                BrowserCommand::InvitePerson(decode(input)?),
+            )),
+            (Self::EditPerson, Some(input), None) => {
+                Ok(Command::Browser(BrowserCommand::EditPerson(decode(input)?)))
+            }
+            (Self::ResetPerson, Some(input), None) => Ok(Command::Browser(
+                BrowserCommand::ResetPerson(decode(input)?),
+            )),
+            (Self::AdvanceRosterCursor, Some(input), None) => Ok(Command::Browser(
+                BrowserCommand::AdvanceRosterCursor(decode(input)?),
+            )),
             (Self::ChangePassword, Some(input), device_cookie) => {
                 Ok(Command::Browser(BrowserCommand::Password {
                     input: decode(input)?,
@@ -286,6 +316,17 @@ fn apply(
             auth.revoke_device(browser, id, source)?;
             Ok(Receipt::Revoked { revoked: true })
         }
+        BrowserCommand::InvitePerson(input) => {
+            auth.invite_person(browser, input).map(Receipt::Invited)
+        }
+        BrowserCommand::EditPerson(input) => {
+            auth.edit_person(browser, input)?;
+            Ok(Receipt::RosterSaved { saved: true })
+        }
+        BrowserCommand::ResetPerson(scope) => auth.reset_person(browser, scope).map(Receipt::Reset),
+        BrowserCommand::AdvanceRosterCursor(cursor) => auth
+            .advance_roster_cursor(browser, cursor)
+            .map(|at| Receipt::RosterCursor { at }),
     }
 }
 

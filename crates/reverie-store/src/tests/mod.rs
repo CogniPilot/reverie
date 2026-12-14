@@ -16,6 +16,7 @@ mod chat_cursors;
 mod chat_history;
 mod failures;
 mod locked_read;
+mod office_roster;
 mod owner_account;
 mod plan_usage_history;
 mod storage;

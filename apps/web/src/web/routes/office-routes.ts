@@ -5,6 +5,7 @@ import { z } from 'zod';
 import type { ChatroomService } from '../../chatroom-service.js';
 import type { ChatRoom } from '../../chatroom-store.js';
 import { OfficeAuthService } from '../../owner-auth/office.js';
+import { ownerMutationProof } from '../../owner-auth/native-account.js';
 import { OwnerAuthError } from '../../owner-auth/service.js';
 import { OWNER_COOKIE, SERVICE_HEADER, sameOrigin } from '../../owner-auth/policy.js';
 import { dispatchOfficeIdentity, ownerIdentityInFront } from '../../rust-front/owner-sessions.js';
@@ -99,7 +100,7 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
       const self = person(req),
         body = Profile.parse(req.body);
       if (self.primary) throw new OwnerAuthError('Edit the primary owner profile from the chat profile button', 409);
-      return { person: await auth.update(self.id, { name: body.name, avatar: body.avatar ?? undefined }) };
+      return { person: await auth.update(self.id, body, ownerMutationProof(req, auth), true) };
     })
   );
   app.post(
@@ -141,8 +142,8 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
       const self = person(req, true),
         input = Create.parse(req.body);
       validateRooms(input.rooms);
-      const result = await auth.create(input, self.id);
-      await auth.audit('office_account_created', {
+      const result = await auth.create(input, self.id, ownerMutationProof(req, auth));
+      if (!auth.nativeAccountCommands()) await auth.audit('office_account_created', {
         actor: self.id,
         person: result.person.id,
         role: result.person.role,
@@ -158,8 +159,8 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
         id = (req.params as { id: string }).id;
       if (!Object.keys(patch).length) throw new OwnerAuthError('Choose a change', 400);
       if (patch.rooms) validateRooms(patch.rooms);
-      const changed = await auth.update(id, patch);
-      await auth.audit('office_account_updated', { actor: self.id, person: id, fields: Object.keys(patch) });
+      const changed = await auth.update(id, patch, ownerMutationProof(req, auth));
+      if (!auth.nativeAccountCommands()) await auth.audit('office_account_updated', { actor: self.id, person: id, fields: Object.keys(patch) });
       return { person: changed };
     })
   );
@@ -168,8 +169,8 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
     handle(async (req) => {
       const self = person(req, true),
         id = (req.params as { id: string }).id;
-      const result = await auth.reset(id, self.id);
-      await auth.audit('office_account_reset', { actor: self.id, person: id });
+      const result = await auth.reset(id, self.id, ownerMutationProof(req, auth));
+      if (!auth.nativeAccountCommands()) await auth.audit('office_account_reset', { actor: self.id, person: id });
       return result;
     })
   );

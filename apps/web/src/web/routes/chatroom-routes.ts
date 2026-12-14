@@ -115,6 +115,7 @@ import { isMultiUserMode } from '../../config/multiuser.js';
 import { isSensitivePath } from '../sensitive-path.js';
 import { checkLinkedFile, LinkedFileError } from '../../chat-linked-files.js';
 import { NO_OWNER, ownerMark, type OwnerVerifier, type ServiceVerifier } from '../../owner-auth/marks.js';
+import { OwnerAuthError } from '../../owner-auth/service.js';
 import { OWNER_RANK, RolesStore, type Actor, type Permission } from '../../roles.js';
 
 class PhoneStatusForbidden extends Error {}
@@ -150,7 +151,7 @@ export function registerChatroomRoutes(
   roles: RolesStore = new RolesStore(''),
   /** A session id to its company employee id, if it has one. */
   employeeOf: (sessionId: string) => string | undefined = () => undefined,
-  host: { pendingStatus?: ServiceVerifier; human?: (req: FastifyRequest) => import('../../owner-auth/service.js').HumanIdentity | undefined; humanNames?: (room: ChatRoom) => readonly string[]; messageOwner?: (humanId: string | undefined) => boolean; readAt?: (id: string, roomId: string) => number | undefined; markRead?: (id: string, roomId: string, at?: number) => Promise<number> } = {}
+  host: { pendingStatus?: ServiceVerifier; human?: (req: FastifyRequest) => import('../../owner-auth/service.js').HumanIdentity | undefined; humanNames?: (room: ChatRoom) => readonly string[]; messageOwner?: (humanId: string | undefined) => boolean; readAt?: (id: string, roomId: string) => number | undefined; markRead?: (req: FastifyRequest, id: string, roomId: string, at?: number) => Promise<number> } = {}
 ): void {
   /** The session this request speaks as, or undefined for the user. */
   const caller = (req: FastifyRequest): string | undefined =>
@@ -764,11 +765,15 @@ export function registerChatroomRoutes(
       }
       const human = host.human?.(req);
       if (human && !human.primary && host.markRead) {
-        const at = await host.markRead(human.id, id, body.at);
+        const at = await host.markRead(req, human.id, id, body.at);
         return { success: true, data: { userReadAt: at, ...unreadFor({ ...room, userReadAt: at }, [human.name], human.id) } };
       }
       return { success: true, data: service.markRead(id, body.at) };
     } catch (err) {
+      if (err instanceof OwnerAuthError) {
+        if (err.retryAfterSeconds) reply.header('Retry-After', String(err.retryAfterSeconds));
+        return reply.code(err.status).send(createErrorResponse(ApiErrorCode.OPERATION_FAILED, err.message));
+      }
       return sendError(reply, err);
     }
   });
