@@ -364,7 +364,7 @@ export class DockerEmployeeRuntime {
     this.authentication = new DockerWorkerIdentityAuthentication(this.#key.instanceId, this.#key, {
       keyCurrent: () => this.current(),
       binding: (id) => this.#binding(id),
-      reconnecting: (id) => (this.viewRestoring(id) ? this.#selected(id)?.identity : undefined),
+      reconnecting: (id) => (this.viewRestoring(id) ? this.#selected(id)?.worker.binding() : undefined),
     });
   }
   current(): boolean {
@@ -467,71 +467,32 @@ export class DockerEmployeeRuntime {
    * look at the office's own terminal of it. `#binding` admits it only with that terminal; an office that just
    * started has none until the laptop's turn in the first restore, and says so instead (`reconnecting`).
    */
-  #selected(employeeId: string):
-    | {
-        attached: Attached;
-        employee: CompanyEmployee;
-        binding: DockerEmployeeBinding;
-        row: DockerEmployeeContinuationRecord;
-        identity: DockerWorkerIdentityBinding;
-      }
-    | undefined {
+  #selected(employeeId: string) {
     const attached = this.#attached;
     if (!attached || !this.current()) return;
-    const employee = attached.company.store.view().employees.find((e) => e.id === employeeId),
-      binding = employee?.dockerBinding;
-    if (
-      !employee ||
-      !binding ||
-      employee.owner !== undefined ||
-      employee.onVacation ||
-      employee.desiredRunning !== true ||
-      employee.bindingMigration
-    )
-      return;
-    const row = attached.store.record(employeeId),
-      subject = row && attached.store.existingSubject(employeeId, row);
-    if (
-      !subject ||
-      !row ||
-      row.credentialId !== binding.credentialId ||
-      row.destination?.containerId !== binding.containerId ||
-      row.request.sessionId !== employee.sessionId ||
-      row.request.sessionGeneration !== employee.sessionGeneration
-    )
-      return;
-    return {
-      attached,
-      employee,
-      binding,
-      row,
-      identity: {
-        employeeId,
-        owner: employee.owner,
-        sessionId: binding.sessionId,
-        sessionGeneration: binding.sessionGeneration,
-        containerId: binding.containerId,
-        credentialId: binding.credentialId,
-      },
-    };
+    const selected = attached.store.selectedWorker(employeeId);
+    return selected && { attached, ...selected };
   }
   #binding(employeeId: string): DockerWorkerIdentityBinding | undefined {
     const selected = this.#selected(employeeId);
     if (!selected) return;
-    const { attached, employee, binding, row } = selected,
-      session = attached.ctx.sessions.get(employee.sessionId);
-    if (
-      !session ||
-      session.owner !== employee.owner ||
-      session.docker?.containerName !== binding.containerId ||
-      session.docker?.continuation?.operationId !== binding.operationId ||
-      (session.providerDispatchHeld && !session.dockerContinuationViewCurrent) ||
-      session.terminalInputHeld ||
-      session.paneExit ||
-      (!attached.provider.ownsPreparing(session, row) && !(session.pid !== null && session.status !== 'stopped'))
-    )
-      return;
-    return selected.identity;
+    const { attached, row, worker } = selected,
+      identity = worker.binding(),
+      session = attached.ctx.sessions.get(identity.sessionId);
+    if (!session) return;
+    return worker.live({
+      sessionId: session.id,
+      ownerPresent: session.owner !== undefined,
+      containerId: session.docker?.containerName,
+      operationId: session.docker?.continuation?.operationId,
+      dispatchHeld: session.providerDispatchHeld,
+      continuationCurrent: session.dockerContinuationViewCurrent,
+      inputHeld: session.terminalInputHeld,
+      paneExited: !!session.paneExit,
+      originalPreparing: attached.provider.ownsPreparing(session, row),
+      hasProcess: session.pid !== null,
+      stopped: session.status === 'stopped',
+    }) ? identity : undefined;
   }
   attach(company: CompanyService, ctx: Context): void {
     if (this.#attached || !this.current()) throw Error('Boxed runtime composition is not current');

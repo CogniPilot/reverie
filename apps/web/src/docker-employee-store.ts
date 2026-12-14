@@ -24,6 +24,7 @@ import { CompanyService, CompanyError } from './company-service.js';
 import type { CompanyEmployee, CompanyState } from './company-types.js';
 import type { SessionState } from './types.js';
 import { ownerStopPending } from './owner-stop-journal.js';
+import { nativeOffice, type NativeSelectedWorker } from './owner-auth/native-module.js';
 import {
   DockerEmployeeResourcePolicy,
   type DockerEmployeeBinding,
@@ -34,25 +35,12 @@ import {
   type DockerContinuationStore,
   type DockerContinuationSubject,
 } from './docker-employee-continuation.js';
-function boundProviderRecord(employee: CompanyEmployee, row: DockerEmployeeContinuationRecord): boolean {
-  const binding = employee.dockerBinding,
-    destination = row.destination;
-  return Boolean(
-    employee.id === row.employeeId &&
-    employee.owner === row.owner &&
-    employee.sessionId === row.request.sessionId &&
-    employee.sessionGeneration === row.request.sessionGeneration &&
-    binding &&
-    destination &&
-    ['identity-ready', 'provider-issued', 'ready'].includes(row.phase) &&
-    binding.operationId === row.request.operationId &&
-    binding.credentialId === row.credentialId &&
-    binding.sessionId === row.request.sessionId &&
-    binding.sessionGeneration === row.request.sessionGeneration &&
-    binding.containerId === destination.containerId &&
-    binding.imageId === destination.imageId &&
-    binding.originalDigest === dockerContinuationDigest(destination) &&
-    binding.policyDigest === dockerContinuationDigest(row.policy)
+function providerPublication(employee: CompanyEmployee, row: DockerEmployeeContinuationRecord) {
+  const { id, owner, sessionId, sessionGeneration, dockerBinding, desiredRunning, onVacation, bindingMigration } = employee;
+  const { employeeId, owner: rowOwner, request, credentialId, phase, destination, policy } = row;
+  return nativeOffice().officeBoxedPublication(
+    JSON.stringify({ id, owner, sessionId, sessionGeneration, dockerBinding, desiredRunning, onVacation, bindingMigration }),
+    JSON.stringify({ employeeId, owner: rowOwner, request, credentialId, phase, destination, policy })
   );
 }
 function persistedRecord(row: DockerEmployeeContinuationRecord): DockerEmployeeContinuationRecord {
@@ -109,26 +97,35 @@ export class CompanyDockerContinuationStore implements DockerContinuationStore, 
   }
   /** Existing-provider correlation is not authority for another launch. */
   existingSubject(employeeId: string, row: DockerEmployeeContinuationRecord): DockerContinuationSubject | undefined {
+    return this.existingProvider(employeeId, row)?.subject;
+  }
+  selectedWorker(employeeId: string): { row: DockerEmployeeContinuationRecord; worker: NativeSelectedWorker } | undefined {
+    const row = this.record(employeeId);
+    if (!row) return;
+    const worker = this.existingProvider(employeeId, row)?.publication.selectedWorker();
+    return worker ? { row, worker } : undefined;
+  }
+  private existingProvider(employeeId: string, row: DockerEmployeeContinuationRecord) {
     const state = this.company.store.view(),
-      subject = this.subjectFromSnapshot(employeeId, state);
-    const rows = state.dockerEmployeeContinuations?.filter((value) => value.employeeId === employeeId) ?? [];
-    const employee = state.employees.find((value) => value.id === employeeId);
+      rows = state.dockerEmployeeContinuations?.filter((value) => value.employeeId === employeeId) ?? [],
+      employee = state.employees.find((value) => value.id === employeeId);
     if (
-      !subject ||
       !employee ||
       rows.length !== 1 ||
-      !isDeepStrictEqual(rows[0], row) ||
-      !['provider-issued', 'ready'].includes(row.phase) ||
-      !boundProviderRecord(employee, row)
+      !isDeepStrictEqual(rows[0], row)
     )
       return;
+    const publication = providerPublication(employee, row);
+    if (!publication?.providerReady()) return;
+    const subject = this.subjectFromSnapshot(employeeId, state);
+    if (!subject) return;
     const saved = this.saved(employee.sessionId);
     if (!saved) return;
     const matches =
       row.version !== 1
         ? row.providerSourceDigest === subject.providerSourceDigest
         : legacyDockerProviderSourceMatches(employee, saved, row.sourceDigest);
-    return matches ? subject : undefined;
+    return matches ? { subject, publication } : undefined;
   }
   private migrationSource(row: DockerEmployeeContinuationRecord, state: CompanyState) {
     const employees = state.employees.filter((value) => value.id === row.employeeId),
@@ -221,7 +218,7 @@ export class CompanyDockerContinuationStore implements DockerContinuationStore, 
         employee.sessionGeneration !== row.request.sessionGeneration
       )
         return false;
-      const bound = boundProviderRecord(employee, row);
+      const bound = providerPublication(employee, row);
       if (bound) return true;
       // Published destinations require their exact current binding, even if a
       // saved launch recipe still happens to be eligible. Earlier phases may

@@ -156,6 +156,35 @@ interface NativeWorkerRequest {
   currentIssuer(observe: () => string | undefined): boolean;
 }
 
+export interface NativeSelectedWorker {
+  binding(): {
+    employeeId: string;
+    sessionId: string;
+    sessionGeneration: number;
+    owner: undefined;
+    containerId: string;
+    credentialId: string;
+  };
+  live(terminal: {
+    sessionId: string;
+    ownerPresent: boolean;
+    containerId?: string;
+    operationId?: string;
+    dispatchHeld: boolean;
+    continuationCurrent: boolean;
+    inputHeld: boolean;
+    paneExited: boolean;
+    originalPreparing: boolean;
+    hasProcess: boolean;
+    stopped: boolean;
+  }): boolean;
+}
+
+interface NativeBoxedPublication {
+  providerReady(): boolean;
+  selectedWorker(): NativeSelectedWorker | null | undefined;
+}
+
 export interface NativeWorkerCredentials {
   issue(binding: string): string;
   present(request: string): NativeWorkerRequest | null | undefined;
@@ -215,6 +244,8 @@ interface OfficeModule {
   officeChatDatabaseBackup(source: string, destination: string): Promise<string>;
   OfficePendingDeliveries: { open(file: string, recover: boolean): NativePendingDeliveries };
   OfficeWorkerCredentials: new (instanceId: string, key: Uint8Array) => NativeWorkerCredentials;
+  officeDockerDigest(wire: string): string;
+  officeBoxedPublication(employee: string, row: string): NativeBoxedPublication | null | undefined;
   OfficeWorkerRequest: abstract new (...args: never[]) => NativeWorkerRequest;
   OfficeWorkerKey: { open(path: string): NativeWorkerKey; readonly prototype: NativeWorkerKey };
   admitOfficeRequest(input: OfficeRequest): unknown;
@@ -269,7 +300,7 @@ export function nativeOffice(): OfficeModule {
     'isOfficeAppPage', 'officeRouteMatches', 'officeAdminRoutes', 'officeStatusPage', 'officeCaller',
     'officeRelated', 'officeCoordinated', 'officeUpward', 'officeEmployeeListed', 'officeSessionAccess',
     'officeBoardCoordinator', 'officeBoardPermissions',
-    'OfficeWorkerCredentials', 'OfficeWorkerRequest', 'OfficeWorkerKey',
+    'OfficeWorkerCredentials', 'OfficeWorkerRequest', 'OfficeWorkerKey', 'officeDockerDigest', 'officeBoxedPublication',
     'officeChatRoomAccess', 'officeChatRoomCommand', 'officeChatPreparePost', 'officeChatAppendAudit', 'officeChatMutateMessage',
     'officeOwnerAppendAudit',
     'officeChatInteraction', 'officeChatPollOpen', 'officeChatPinnedIndices',

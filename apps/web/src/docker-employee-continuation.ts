@@ -18,20 +18,9 @@ import {
 import { dockerFailedWriterHold } from './docker-continuation-task.js';
 import { dockerRecoveryGuidance, type DockerRecoveryAction } from './docker-recovery-guidance.js';
 import type { DockerProviderExit } from './docker-provider-exit.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 export function dockerContinuationDigest(value: unknown): string {
-  return createHash('sha256')
-    .update(
-      JSON.stringify(value, (_key, item) =>
-        item && typeof item === 'object' && !Array.isArray(item)
-          ? Object.fromEntries(
-              Object.keys(item)
-                .sort()
-                .map((key) => [key, item[key]])
-            )
-          : item
-      )
-    )
-    .digest('hex');
+  return nativeOffice().officeDockerDigest(JSON.stringify(value));
 }
 export class DockerEmployeeContinuationError extends Error {
   constructor(

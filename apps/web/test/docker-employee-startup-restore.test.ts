@@ -1249,6 +1249,26 @@ async function startup(scenario: string) {
         2,
         'Healthy employee must use the actual canonical migration method'
       );
+      const { nativeOffice } = await import('../src/owner-auth/native-module.js');
+      const key = nativeOffice().OfficeWorkerKey.open('/fixture/data/docker-runtime');
+      const issuer = key.credentials();
+      try {
+        const row = state.dockerEmployeeContinuations.find((entry: { employeeId: string }) => entry.employeeId === eid);
+        const signed = issuer.issue(JSON.stringify({
+          employeeId: eid, sessionId: sid, sessionGeneration: row.request.sessionGeneration,
+          containerId: destinationId, credentialId: row.credentialId,
+        }));
+        const headers = { host: 'reverie:3000', 'x-reverie-worker-identity': signed, 'x-reverie-parent-session': sid };
+        const journal = await app.inject({ method: 'GET', url: '/api/agent/journal/map', headers });
+        assert.equal(journal.statusCode, 200, 'The installed worker can read its journal through the actual live selection');
+        const stale = await app.inject({ method: 'GET', url: '/api/agent/journal/map', headers: {
+          ...headers, 'x-reverie-parent-session': staleSid,
+        } });
+        assert.equal(stale.statusCode, 403);
+      } finally {
+        issuer.close();
+        key.close();
+      }
     }
     assert.equal(physical.mutations, 0, 'Startup must not create/start/dispatch any provider');
     internal.store.flush();

@@ -17,6 +17,7 @@ pub mod device_policy;
 mod digest;
 pub mod docker_profile;
 pub mod docker_worker_credential;
+pub mod docker_worker_selection;
 pub mod goal_custody;
 pub mod gpu_access;
 pub mod hands_prompt;

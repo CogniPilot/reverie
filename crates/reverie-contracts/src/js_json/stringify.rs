@@ -4,6 +4,15 @@ use super::{Object, Value};
 use std::fmt::Write;
 
 pub fn stringify(value: &Value, output: &mut String) {
+    write_value(value, output, false);
+}
+
+/// Apply a recursive UTF-16 key sort before ECMAScript property enumeration.
+pub fn stringify_sorted(value: &Value, output: &mut String) {
+    write_value(value, output, true);
+}
+
+fn write_value(value: &Value, output: &mut String, sorted: bool) {
     match value {
         Value::Null => output.push_str("null"),
         Value::Bool(true) => output.push_str("true"),
@@ -16,16 +25,16 @@ pub fn stringify(value: &Value, output: &mut String) {
                 if position > 0 {
                     output.push(',');
                 }
-                stringify(item, output);
+                write_value(item, output, sorted);
             }
             output.push(']');
         }
-        Value::Object(object) => stringify_object(object, output),
+        Value::Object(object) => stringify_object(object, output, sorted),
     }
 }
 
 /// Own keys in ECMAScript order: array indices ascending, then every other key in creation order.
-fn stringify_object(object: &Object, output: &mut String) {
+fn stringify_object(object: &Object, output: &mut String, sorted: bool) {
     let mut indexed: Vec<(u32, &Vec<u16>, &Value)> = Vec::new();
     let mut named: Vec<(&Vec<u16>, &Value)> = Vec::new();
     for (key, value) in object.entries() {
@@ -35,6 +44,9 @@ fn stringify_object(object: &Object, output: &mut String) {
         }
     }
     indexed.sort_unstable_by_key(|(index, _, _)| *index);
+    if sorted {
+        named.sort_unstable_by_key(|(key, _)| *key);
+    }
     output.push('{');
     let ordered = indexed
         .into_iter()
@@ -46,7 +58,7 @@ fn stringify_object(object: &Object, output: &mut String) {
         }
         quote(output, key);
         output.push(':');
-        stringify(value, output);
+        write_value(value, output, sorted);
     }
     output.push('}');
 }
