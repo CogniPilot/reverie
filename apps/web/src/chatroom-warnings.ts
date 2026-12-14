@@ -5,6 +5,7 @@
 import type { ChatMessage, ChatRoom } from './chatroom-store.js';
 import { roomLabel } from './chatroom-delivery.js';
 import { textMentions } from './chatroom-store.js';
+import { unreadMessagePage } from './chat-window.js';
 
 export interface PostWarning {
   /** What kind of heads-up this is, for a front end that wants to treat one differently. */
@@ -43,15 +44,6 @@ export function strayMentions(text: string, memberNames: readonly string[], owne
  * messages never count, and neither does anything outside this room.
  */
 type ReadableMessage = Pick<ChatMessage, 'id' | 'at' | 'from' | 'deleted'>;
-export function unreadMessages<T extends ReadableMessage>(
-  messages: readonly T[], selfId: string, seen?: { messageId: string; at: number }
-): T[] {
-  const index = seen ? messages.findIndex((m) => m.id === seen.messageId) : -1;
-  return messages.filter((m, i) =>
-    (!seen || (index >= 0 ? i > index : m.at > seen.at)) &&
-    !m.deleted && m.from.kind !== 'system' && !(m.from.kind === 'agent' && m.from.sessionId === selfId));
-}
-
 export function newerUnread(
   messages: readonly ReadableMessage[],
   selfId: string,
@@ -59,7 +51,7 @@ export function newerUnread(
   ownerName?: string
 ): { count: number; names: string[] } | null {
   if (!seen) return null;
-  const later = unreadMessages(messages, selfId, seen);
+  const later = unreadMessagePage(messages, selfId, seen).messages;
   const names = new Set<string>();
   let count = 0;
   for (const m of later) {
@@ -106,24 +98,4 @@ export function postWarnings(
     });
   }
   return warnings;
-}
-
-/** One message that crossed a guarded post, as the 409 refusal lists it. */
-export interface CrossingMessage { id: string; from: string; at: number; excerpt: string }
-
-/**
- * For a guarded post (`ifNoNewerThan` / `ifLatest`): the messages from others after `cursorId` in this room, oldest first,
- * or `undefined` when the cursor is not in the room's recent window (the caller re-reads). Own posts, system lines and deleted
- * messages never count, the same rule as the newer-unread heads-up.
- */
-export function messagesSince(
-  messages: readonly Pick<ChatMessage, 'id' | 'at' | 'from' | 'deleted' | 'text'>[],
-  cursorId: string,
-  isOwn: (from: ChatMessage['from']) => boolean
-): CrossingMessage[] | undefined {
-  const index = messages.findIndex((m) => m.id === cursorId);
-  if (index < 0) return undefined;
-  return messages.slice(index + 1)
-    .filter((m) => !m.deleted && m.from.kind !== 'system' && !isOwn(m.from))
-    .map((m) => ({ id: m.id, from: m.from.name, at: m.at, excerpt: m.text.slice(0, 200) }));
 }

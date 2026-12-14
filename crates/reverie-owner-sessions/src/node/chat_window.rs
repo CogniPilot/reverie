@@ -1,0 +1,186 @@
+//! Recent chat policies over a projection of the Office's live room window.
+use napi_derive::napi;
+use reverie_core::chat_window::{
+    Cursor, Message, OwnerHistory, ReadPlan, RoomAccess, Sender, crossing, read_plan,
+    recent_indices, room_access, unread_page,
+};
+
+#[napi]
+pub fn office_chat_room_access(
+    can_see_company: bool,
+    agent: bool,
+    joined: bool,
+    public: bool,
+) -> String {
+    match room_access(can_see_company, agent, joined, public) {
+        RoomAccess::Read => "read",
+        RoomAccess::Hidden => "hidden",
+        RoomAccess::JoinFirst => "join-first",
+    }
+    .to_owned()
+}
+
+#[napi(object)]
+pub struct OfficeHistoryFacts {
+    pub verified: bool,
+    pub agent: bool,
+    pub parent_header: bool,
+    pub service_header: bool,
+    pub own_room: bool,
+    pub personal_dm: bool,
+}
+
+#[napi]
+pub fn office_chat_owner_history(facts: OfficeHistoryFacts) -> bool {
+    OwnerHistory {
+        verified: facts.verified,
+        agent: facts.agent,
+        parent_header: facts.parent_header,
+        service_header: facts.service_header,
+        own_room: facts.own_room,
+        personal_dm: facts.personal_dm,
+    }
+    .enabled()
+}
+
+#[napi(object)]
+pub struct OfficeChatReadPlan {
+    pub kind: String,
+    pub limit: Option<f64>,
+}
+
+#[napi]
+pub fn office_chat_read_plan(
+    unread: bool,
+    exact_session: bool,
+    since_provided: bool,
+    limit: Option<f64>,
+) -> OfficeChatReadPlan {
+    let (kind, limit) = match read_plan(unread, exact_session, since_provided, limit) {
+        ReadPlan::Recent { limit } => ("recent", Some(limit)),
+        ReadPlan::Unread { limit } => ("unread", Some(limit as f64)),
+        ReadPlan::ExactSessionRequired => ("exact-session-required", None),
+        ReadPlan::InvalidUnreadLimit => ("invalid-unread-limit", None),
+    };
+    OfficeChatReadPlan {
+        kind: kind.to_owned(),
+        limit,
+    }
+}
+
+fn positions(indices: Vec<usize>) -> napi::Result<Vec<u32>> {
+    indices
+        .into_iter()
+        .map(|index| {
+            u32::try_from(index)
+                .map_err(|_| napi::Error::from_reason("Chat message position out of range"))
+        })
+        .collect()
+}
+
+#[napi]
+pub fn office_chat_recent(
+    times: Vec<f64>,
+    since: Option<f64>,
+    limit: Option<f64>,
+) -> napi::Result<Vec<u32>> {
+    positions(recent_indices(&times, since, limit))
+}
+
+#[napi(object)]
+pub struct OfficeChatSender {
+    pub kind: String,
+    pub id: Option<String>,
+}
+
+impl OfficeChatSender {
+    fn sender(&self) -> Sender<'_> {
+        match self.kind.as_str() {
+            "agent" => self.id.as_deref().map_or(Sender::Other, Sender::Agent),
+            "user" | "human" => Sender::Person(self.id.as_deref().unwrap_or("owner")),
+            "system" => Sender::System,
+            _ => Sender::Other,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct OfficeChatMessage {
+    pub id: String,
+    pub at: f64,
+    pub from: OfficeChatSender,
+    pub deleted: bool,
+}
+
+impl OfficeChatMessage {
+    fn row(&self) -> Message<'_> {
+        Message {
+            id: &self.id,
+            at: self.at,
+            sender: self.from.sender(),
+            deleted: self.deleted,
+        }
+    }
+}
+
+#[napi(object)]
+pub struct OfficeChatCursor {
+    pub message_id: String,
+    pub at: f64,
+}
+
+#[napi(object)]
+pub struct OfficeUnreadPage {
+    pub indices: Vec<u32>,
+    pub more: bool,
+}
+
+#[napi]
+pub fn office_chat_unread(
+    messages: Vec<OfficeChatMessage>,
+    session: String,
+    seen: Option<OfficeChatCursor>,
+    limit: Option<u32>,
+) -> napi::Result<OfficeUnreadPage> {
+    let rows: Vec<_> = messages.iter().map(OfficeChatMessage::row).collect();
+    let cursor = seen.as_ref().map(|seen| Cursor {
+        id: &seen.message_id,
+        at: seen.at,
+    });
+    let page = unread_page(
+        &rows,
+        &session,
+        cursor,
+        limit.map_or(usize::MAX, |limit| limit as usize),
+    );
+    Ok(OfficeUnreadPage {
+        indices: positions(page.indices)?,
+        more: page.more,
+    })
+}
+
+#[napi(object)]
+pub struct OfficeChatCrossing {
+    pub count: u32,
+    pub latest: Vec<u32>,
+}
+
+#[napi]
+pub fn office_chat_crossing(
+    messages: Vec<OfficeChatMessage>,
+    cursor: String,
+    from: OfficeChatSender,
+    after: Option<f64>,
+) -> napi::Result<Option<OfficeChatCrossing>> {
+    let rows: Vec<_> = messages.iter().map(OfficeChatMessage::row).collect();
+    crossing(&rows, &cursor, from.sender(), after)
+        .map(|found| {
+            let count = u32::try_from(found.count)
+                .map_err(|_| napi::Error::from_reason("Chat crossing count out of range"))?;
+            Ok(OfficeChatCrossing {
+                count,
+                latest: positions(found.latest)?,
+            })
+        })
+        .transpose()
+}

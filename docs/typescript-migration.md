@@ -111,6 +111,7 @@ effect to its owner before retiring a service.
 | Session relations and Board grants | Recorded ancestry, watcher lineage for upward input, room-seat authority, keeper/admin list matching, grant precedence and effective Board permissions | Move observation of live session, company and room state and the watcher file to the Rust application service |
 | Request principals and worker credentials | Select the caller in precedence order. Share the boxed worker credential signer, verifier and installed digest with the native resource helper | Move live credential observations, key-file custody, request binding and revocation to the standalone service |
 | Service authentication | The Rust handler checks named service tokens against the private account file and returns a generation-bound principal through the internal channel | Move request custody and the remaining human and employee authenticators into the native server |
+| Recent chat reads and guarded posting | Same-company room admission, own-DM history selection, recent tail and unread windows, cursor continuity and crossings that refuse a stale post | Move room state, message projection, acknowledgements and durable delivery into the Rust application service |
 | Last seen and digest positions | Reading, validating, locking, committing and replaying the two existing JSON documents | Move the in-memory advance rules, eviction and batching into the Rust service. Retire the subprocess adapter |
 
 The web service launches the native chat adapter once per feed read or

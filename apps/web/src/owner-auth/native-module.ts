@@ -38,6 +38,32 @@ export type CredentialEvidence =
 
 type ReadSessionId = (id: string) => string | undefined;
 
+export interface OfficeChatSender {
+  kind: string;
+  id?: string;
+}
+
+export interface OfficeChatMessage {
+  id: string;
+  at: number;
+  from: OfficeChatSender;
+  deleted: boolean;
+}
+
+export interface OfficeChatCursor {
+  messageId: string;
+  at: number;
+}
+
+export interface OfficeHistoryFacts {
+  verified: boolean;
+  agent: boolean;
+  parentHeader: boolean;
+  serviceHeader: boolean;
+  ownRoom: boolean;
+  personalDm: boolean;
+}
+
 interface OfficeModule {
   OwnerSessions: new () => { dispatch(request: string): string };
   OfficeWorkerCredentials: new (instanceId: string, key: Uint8Array) => {
@@ -54,6 +80,13 @@ interface OfficeModule {
   officeRouteMatches(group: string, method: string, route?: string): boolean;
   officeAdminRoutes(): string[];
   officeStatusPage(): string;
+  officeChatRoomAccess(canSeeCompany: boolean, agent: boolean, joined: boolean, publicRoom: boolean): unknown;
+  officeChatOwnerHistory(facts: OfficeHistoryFacts): boolean;
+  officeChatReadPlan(unread: boolean, exactSession: boolean, sinceProvided: boolean, limit?: number): unknown;
+  officeChatRecent(times: number[], since?: number, limit?: number): number[];
+  officeChatUnread(messages: OfficeChatMessage[], session: string, cursor?: OfficeChatCursor, limit?: number): { indices: number[]; more: boolean };
+  officeChatCrossing(messages: OfficeChatMessage[], cursor: string, from: OfficeChatSender, after?: number):
+    { count: number; latest: number[] } | null | undefined;
   officeCaller(read: (source: CredentialSource) => CredentialEvidence): unknown;
   officeRelated(caller: string, target: string, recorded: ReadSessionId): boolean;
   officeCoordinated(caller: string, target: string, rooms: OfficeRoomObservation[]): boolean;
@@ -83,6 +116,8 @@ export function nativeOffice(): OfficeModule {
     'officeRelated', 'officeCoordinated', 'officeUpward', 'officeEmployeeListed', 'officeSessionAccess',
     'officeBoardCoordinator', 'officeBoardPermissions',
     'OfficeWorkerCredentials', 'officeWorkerBindingsMatch', 'officeWorkerDigestMatches',
+    'officeChatRoomAccess', 'officeChatOwnerHistory', 'officeChatReadPlan',
+    'officeChatRecent', 'officeChatUnread', 'officeChatCrossing',
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }

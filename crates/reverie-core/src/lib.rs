@@ -1,6 +1,7 @@
 //! Checked domain values. No wire decoder, process authority or host effects.
 pub mod capacity;
 pub mod chat_images;
+pub mod chat_window;
 pub mod command_telemetry;
 pub mod decimal;
 pub mod device_policy;

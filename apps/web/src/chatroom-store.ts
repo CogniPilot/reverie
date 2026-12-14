@@ -27,6 +27,7 @@
  * - `userReadAt` is the user's read cursor; `unreadFor()` counts what came after it.
  */
 
+import { recentMessages } from './chat-window.js';
 import { AVATAR_URL } from './agent-avatars.js';
 import type { RoomOverride } from './roles.js';
 import { randomUUID } from 'node:crypto';
@@ -923,10 +924,7 @@ export class ChatroomStore {
 
   messages(roomId: string, options: { since?: number; limit?: number } = {}): ChatMessage[] {
     const room = this.require(roomId);
-    const since = options.since ?? 0;
-    const list = room.messages.filter((m) => m.at > since);
-    const limit = options.limit ?? 200;
-    return list.slice(Math.max(0, list.length - limit)).map(shownMessage);
+    return recentMessages(room.messages, options.since, options.limit).map(shownMessage);
   }
 
   toJSON(): ChatRoom[] {

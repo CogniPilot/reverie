@@ -76,7 +76,8 @@ function isReactionEmoji(raw: string): boolean {
   );
 }
 import type { ChatroomService } from '../../chatroom-service.js';
-import { messagesSince, newerUnread, postWarnings, unreadMessages } from '../../chatroom-warnings.js';
+import { newerUnread, postWarnings } from '../../chatroom-warnings.js';
+import { chatOwnerHistory, chatReadPlan, chatRoomAccess, crossingMessages, unreadMessagePage } from '../../chat-window.js';
 import type { SessionPort } from '../ports/session-port.js';
 import {
   canAccessOwned,
@@ -261,13 +262,13 @@ export function registerChatroomRoutes(
     // A room belongs to its members: an agent that is not one sees nothing of it (a direct message or a private channel is not even
     // there for it). A public channel says how to get in, and still shows nothing of what is said in it.
     const self = caller(req);
-    if (!room || !canAccessOwned(getAuthUser(req), room.owner)) throw new ChatroomError(`No chatroom ${id}`, 'NOT_FOUND');
-    if (self && !room.members.some((m) => m.sessionId === self)) {
-      if (isPublicRoom(room)) {
-        throw new ChatroomError(`You are not in "${room.name}": join it first with reverie agent chat join ${room.id}`, 'NOT_FOUND');
-      }
-      throw new ChatroomError(`No chatroom ${id}`, 'NOT_FOUND');
+    if (!room) throw new ChatroomError(`No chatroom ${id}`, 'NOT_FOUND');
+    const access = chatRoomAccess(canAccessOwned(getAuthUser(req), room.owner), Boolean(self),
+      room.members.some(member => member.sessionId === self), isPublicRoom(room));
+    if (access === 'join-first') {
+      throw new ChatroomError(`You are not in "${room.name}": join it first with reverie agent chat join ${room.id}`, 'NOT_FOUND');
     }
+    if (access === 'hidden') throw new ChatroomError(`No chatroom ${id}`, 'NOT_FOUND');
     return room;
   };
 
@@ -288,14 +289,14 @@ export function registerChatroomRoutes(
    * Unread counts belong to the room's owner. In multi-user mode an admin lists every user's rooms,
    * but cannot clear their unread (the read call is a no-op for them), so those rooms report none.
    */
-  const ownsHistoryView = (req: FastifyRequest, room: ChatRoom): boolean =>
-    verifiedOwner(req) &&
-    !caller(req) &&
-    req.headers['x-reverie-parent-session'] === undefined &&
-    req.headers['x-reverie-service-token'] === undefined &&
-    room.owner === ownerFor(req) &&
-    isDm(room) &&
-    room.dm.includes('user');
+  const ownsHistoryView = (req: FastifyRequest, room: ChatRoom): boolean => chatOwnerHistory({
+    verified: verifiedOwner(req),
+    agent: Boolean(caller(req)),
+    parentHeader: req.headers['x-reverie-parent-session'] !== undefined,
+    serviceHeader: req.headers['x-reverie-service-token'] !== undefined,
+    ownRoom: room.owner === ownerFor(req),
+    personalDm: isDm(room) && room.dm.includes('user'),
+  });
   const historyViewer = (req: FastifyRequest): string => host.human?.(req)?.id ?? 'owner';
   const ownedView = (req: FastifyRequest, room: ChatRoom, options: { since?: number; limit?: number } = {}) => {
     const view = ownsHistoryView(req, room)
@@ -1429,24 +1430,25 @@ export function registerChatroomRoutes(
     try {
       const room = roomOrFail(req, id);
       const self = caller(req);
-      if (unread && (!self || req.headers['x-reverie-parent-session'] !== self))
-        return forbid(reply, 'Exact agent session required');
-      const limit = parseNumber(q.limit) ?? 50;
-      if (unread && (q.since !== undefined || !Number.isSafeInteger(limit) || limit < 1))
+      const plan = chatReadPlan(unread, Boolean(self && req.headers['x-reverie-parent-session'] === self),
+        q.since !== undefined, parseNumber(q.limit));
+      if (plan.kind === 'exact-session-required') return forbid(reply, 'Exact agent session required');
+      if (plan.kind === 'invalid-unread-limit')
         return reply.code(400).send({ success: false, error: 'Use a positive limit with the current room cursor.' });
       const previous = self ? service.lastSeen(self, id) : undefined;
-      const view = ownedView(req, room, unread
+      const view = ownedView(req, room, plan.kind === 'unread'
         ? { since: previous ? previous.at - 1 : undefined, limit: room.messages.length }
-        : { since: parseNumber(q.since), limit });
-      const list = unread && self ? unreadMessages(view.messages, self, previous) : view.messages;
-      const page = unread ? list.slice(0, Math.min(limit, 200)) : list;
+        : { since: parseNumber(q.since), limit: plan.limit });
+      const { messages: page, more } = plan.kind === 'unread' && self
+        ? unreadMessagePage(view.messages, self, previous, plan.limit)
+        : { messages: view.messages, more: false };
       // An agent that reads the room has seen what it was given: its seen-marker moves to the newest message returned.
       if (self) service.acknowledgeAgentRead(self, room.id, page);
       const messages = self ? page.map(message => agentMessage(message, service.phoneAccepts(self, id, message.id), host.messageOwner ?? (() => false))) : page;
       if (self) reply.header('Cache-Control', 'no-store');
       return { success: true, data: { messages, members: view.members, timeZone: service.displayTimeZone(room.owner),
         ...(self ? { cursor: service.lastSeen(self, id) ?? null, previousCursor: previous ?? null } : {}),
-        ...(unread ? { more: list.length > page.length, source: 'recent-only' } : {}) } };
+        ...(unread ? { more, source: 'recent-only' } : {}) } };
     } catch (err) {
       return sendError(reply, err);
     }
@@ -1501,23 +1503,20 @@ export function registerChatroomRoutes(
           return reply.code(409).send({ success: false, errorCode: 'CHAT_NO_READ_MARK',
             error: 'No read position in this room yet; read it, then post again' });
         }
-        // One identity per writer: an agent by its session, a person by account (the owner when no humanId is set).
-        const writer = (f: ChatSender) => f.kind === 'agent' ? `agent:${f.sessionId}`
-          : f.kind === 'user' || f.kind === 'human' ? `person:${f.humanId ?? 'owner'}` : undefined;
-        const poster = writer(from);
-        const own = (by: ChatSender) => poster !== undefined && writer(by) === poster;
-        // The owner's cleared DM history stays cleared: hidden messages are neither a cursor nor listed. Agents keep all of it.
+        // The owner's cleared DM history stays cleared. Hidden messages neither establish the cursor nor cross it.
         const all = service.room(id)?.messages ?? [];
         const after = ownsHistoryView(req, room) ? service.ownerHistoryAfter(room, historyViewer(req)) : -1;
-        const newer = messagesSince(after < 0 ? all : all.filter((m) => m.at > after), cursor, own);
-        if (!newer || newer.length) {
-          const shown = (newer ?? []).slice(-5);
+        const newer = crossingMessages(all, cursor, from, after < 0 ? undefined : after);
+        if (!newer || newer.count) {
+          const shown = (newer?.latest ?? []).map(message => ({
+            id: message.id, from: message.from.name, at: message.at, excerpt: message.text.slice(0, 200),
+          }));
           return reply.code(409).send({
             success: false,
             errorCode: 'CHAT_NEWER_MESSAGES',
-            error: newer ? `${newer.length} newer message${newer.length === 1 ? '' : 's'} arrived since you read; read them, then post again`
+            error: newer ? `${newer.count} newer message${newer.count === 1 ? '' : 's'} arrived since you read; read them, then post again`
               : 'That message is not in this room\'s recent history; read the room, then post again',
-            data: { newer: shown, more: (newer?.length ?? 0) > shown.length },
+            data: { newer: shown, more: (newer?.count ?? 0) > shown.length },
           });
         }
       }
