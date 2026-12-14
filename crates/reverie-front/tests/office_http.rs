@@ -16,6 +16,7 @@ use std::{
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     process::Stdio,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::{
@@ -28,6 +29,7 @@ use tokio::{
 const INVITED: &str = "00000000-0000-4000-8000-000000000001";
 const PASSWORD: &str = "fixture password";
 const LIMIT: Duration = Duration::from_secs(10);
+static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture(PathBuf);
 
@@ -37,7 +39,9 @@ impl Fixture {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let path = std::env::temp_dir().join(format!("rvo-{}-{suffix}", std::process::id()));
+        let index = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let path =
+            std::env::temp_dir().join(format!("rvo-{}-{suffix}-{index}", std::process::id()));
         DirBuilder::new().mode(0o700).create(&path).unwrap();
         Self(path)
     }
