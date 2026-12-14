@@ -22,12 +22,12 @@ import { buildMentionFeed, readMentionHistory, type MentionCursor, type MentionF
 export const STALE_MIN_AGE_MS = 72 * 60 * 60 * 1000;
 
 import { ChatroomNoticeState, noticeDigest, type NoticeAttention, type NoticeRecipient, type NoticeSource } from './chatroom-notice-state.js';
-import { nativeOffice, type ChatHistoryRequest, type ExactReadBinding } from './owner-auth/native-module.js';
+import { nativeOffice, type ChatHistoryRequest, type ExactReadBinding, type NativeChatCursors, type OfficeChatCursor } from './owner-auth/native-module.js';
 import { DEFAULT_EMPLOYEE_ALERT_MODE, EmployeeAlertModes, type AlertMode, type AlertState } from './employee-alert-mode.js';
 import { isOwnerMark } from './owner-auth/marks.js';
 import { chmodSync, constants as fsConstants, copyFileSync, existsSync, promises as fs, renameSync, statSync } from 'node:fs';
 import { StoreHold } from './held-store.js';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   ChatroomError,
   ChatroomStore,
@@ -54,7 +54,6 @@ import {
   type ChatRoom,
   type ChatSender,
 } from './chatroom-store.js';
-import { LastSeenStore, type SeenMark } from './chatroom-last-seen.js';
 import { PendingDeliveryStore } from './chatroom-pending-delivery.js';
 import { ChatArchive, zoneWeek } from './chat-archive.js';
 import { ChatDb, ChatDbRefusal, ChatDbSyncError, importLegacy, readArchive, type JournalLine } from './chat-db.js';
@@ -203,7 +202,6 @@ interface DigestScan {
   possibleAnswers: Map<string, string>;
 }
 
-const BOARD_CURSOR = '\0board';
 
 export interface ChatMemberView extends ChatMember {
   name: string;
@@ -349,10 +347,10 @@ export class ChatroomService {
   private persistChain: Promise<void> = Promise.resolve();
   private messageListeners = new Set<(room: ChatRoom, message: ChatMessage) => void>();
 
-  /** What each agent session has seen of each room (chatroom-last-seen.ts), next to the rooms file. */
-  readonly seen: LastSeenStore;
+  /** What each agent session has seen of each room, persisted next to the rooms file. */
+  readonly seen: NativeChatCursors;
   /** Each agent's digest cursor (by employee, else session): FYIs it covered are not repeated. Not a read marker. */
-  readonly digestCursors: LastSeenStore;
+  readonly digestCursors: NativeChatCursors;
   private pendingStore: PendingDeliveryStore | undefined;
   private deliveryReady: boolean;
   private deliveryStart: Promise<void> | undefined;
@@ -415,8 +413,10 @@ export class ChatroomService {
     });
     this.deliveryReady = !deps.deferDeliveryRecovery;
     this.archive = new ChatArchive(deps.archiveDir ?? join(dirname(deps.file), 'chat-archive'));
-    this.seen = new LastSeenStore(deps.file ? join(dirname(deps.file), 'chat-last-seen.json') : undefined);
-    this.digestCursors = new LastSeenStore(deps.file ? join(dirname(deps.file), 'chat-digest-cursor.json') : undefined);
+    const root = deps.file ? resolve(dirname(deps.file)) : undefined;
+    const Cursors = nativeOffice().OfficeChatCursors;
+    this.seen = new Cursors(root && join(root, 'chat-last-seen.json'));
+    this.digestCursors = new Cursors(root && join(root, 'chat-digest-cursor.json'), true);
     this.delivery = new ChatroomDelivery({
       wakeReferences: deps.wakeReferences,
       getSession: deps.getSession,
@@ -493,21 +493,17 @@ export class ChatroomService {
     });
   }
 
-  /** Move a member's seen-marker for a room to this message (if newer). Unknown rooms or messages are ignored. */
-  markSeen(sessionId: string, roomId: string, messageId: string): void {
-    const room = this.store?.get(roomId);
-    const message = room?.messages.find((m) => m.id === messageId);
-    if (!room || !message) return;
-    this.seen.advanceWhen(sessionId, roomId, { messageId, at: message.at }, current => {
-      if (!current || current.at !== message.at) return !current || current.at < message.at;
-      const previous = room.messages.findIndex(m => m.id === current.messageId);
-      return previous >= 0 && previous < room.messages.indexOf(message);
-    });
+  /** Record the identities the session received, using the live room order. */
+  markSeen(sessionId: string, roomId: string, received: string | string[]): void {
+    const room = this.store.get(roomId);
+    if (!room) return;
+    const ids = typeof received === 'string' ? [received] : received;
+    if (ids.length) this.seen.seen(sessionId, roomId, room.messages, ids);
   }
 
   /** The newest message of this room the session is known to have seen (submitted to its prompt or read via the API). */
-  lastSeen(sessionId: string, roomId: string): SeenMark | undefined {
-    return this.seen.get(sessionId, roomId);
+  lastSeen(sessionId: string, roomId: string): OfficeChatCursor | undefined {
+    return this.seen.get(sessionId, roomId) ?? undefined;
   }
 
   displayTimeZone(owner?: string): string { return displayTimeZone(this.deps.timeZone?.(owner)); }
@@ -537,13 +533,8 @@ export class ChatroomService {
         const mark = this.digestCursors.get(key, room.id);
         if (mark) rooms[room.id] = { at: mark.at, id: mark.messageId };
       }
-      const board = this.digestCursors.get(key, BOARD_CURSOR);
-      let boardIds: string[] = [];
-      try {
-        const parsed: unknown = board ? JSON.parse(board.messageId) : [];
-        if (Array.isArray(parsed)) boardIds = parsed.filter((k): k is string => typeof k === 'string');
-      } catch { /* an unreadable stored set only repeats that millisecond's cards */ }
-      if (Object.keys(rooms).length || board) from = { rooms, ...(board ? { boardAt: board.at, boardIds } : {}) };
+      const board = this.digestCursors.board(key);
+      if (Object.keys(rooms).length || board) from = { rooms, ...(board ? { boardAt: board.at, boardIds: board.versions } : {}) };
     }
     const scan: DigestScan = { candidates: [], rooms: [], possibleAnswers: new Map() };
     const summary = this.turnSummary(sessionId, undefined, undefined, scan);
@@ -568,16 +559,13 @@ export class ChatroomService {
     }, now, this.deps.timeZone?.(session.owner) ?? 'UTC');
     if (since === undefined) {
       const covered = decodeDigestCursor(digest.cursor);
-      // Room order is (time, id): a newer message in the same millisecond still moves the cursor.
-      for (const [roomId, mark] of Object.entries(covered.rooms))
-        this.digestCursors.advanceWhen(key, roomId, { messageId: mark.id, at: mark.at }, (current) =>
-          !current || mark.at > current.at || (mark.at === current.at && mark.id.localeCompare(current.messageId) > 0));
-      // The Board cursor is the newest card time covered plus the card versions seen at that millisecond.
-      if (covered.boardAt !== undefined) {
-        const board = { messageId: JSON.stringify(covered.boardIds ?? []), at: covered.boardAt };
-        this.digestCursors.advanceWhen(key, BOARD_CURSOR, board, (current) =>
-          !current || board.at > current.at || (board.at === current.at && board.messageId !== current.messageId));
+      for (const [roomId, mark] of Object.entries(covered.rooms)) {
+        const previous = this.digestCursors.get(key, roomId);
+        const tiedAfter = previous?.at === mark.at && mark.id.localeCompare(previous.messageId) > 0 ? previous.messageId : undefined;
+        this.digestCursors.digestRoom(key, roomId, { messageId: mark.id, at: mark.at }, tiedAfter);
       }
+      if (covered.boardAt !== undefined)
+        this.digestCursors.digestBoard(key, covered.boardAt, covered.boardIds ?? []);
     }
     return digest;
   }
@@ -1058,7 +1046,7 @@ export class ChatroomService {
       return !promptDelivery || !queued || answered || !isAddressedVoiceTurn(room, message, sessionId, this.nameOf);
     });
     this.delivery.acknowledgeRead(sessionId, roomId, acknowledged.map((m) => m.id));
-    for (const message of messages) this.markSeen(sessionId, roomId, message.id);
+    this.markSeen(sessionId, roomId, messages.map(message => message.id));
   }
 
   private retired: RetiredSession[] = [];

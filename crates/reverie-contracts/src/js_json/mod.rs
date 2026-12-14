@@ -5,7 +5,7 @@ mod parse;
 mod stringify;
 
 pub use parse::{ParseError, parse};
-pub use stringify::{number, quote, stringify};
+pub use stringify::{array_index, number, quote, stringify};
 
 use std::collections::HashMap;
 

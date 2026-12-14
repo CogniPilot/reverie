@@ -117,11 +117,10 @@ effect to its owner before retiring a service.
 | Chat database and message lifecycle | Opens, validates and backs up installed SQLite. Owns the committed window, rollback, archive transaction, full-text projection and bounded reads. Plans posts, edits, deletions, restores, polls, pins and reactions. Writes the existing audit log before publishing audited changes | Move live message projections, HTTP authorization and delivery orchestration into the Rust application |
 | Weekly chat archive and recovery | Rust owns live journal records, compensating voids, compaction fencing, overflow retries, journal inspection and replay, database import and rebuild, and startup receipt reconciliation. Rebuilt databases retain the receipts needed on restart | Move owner-calendar projection and legacy baseline publication into Rust. Move application alerts and retry scheduling to the Rust service |
 | Pending terminal deliveries | Validate and reopen the existing SQLite queue, preserve unknown or corrupt databases, and commit queued and uncertain delivery receipts atomically | Move delivery decisions and terminal effects into the Rust application service |
-| Last seen and digest positions | Reading, validating, locking, committing and replaying the two existing JSON documents | Move the in-memory advance rules, eviction and batching into the Rust service. Retire the subprocess adapter |
+| Last seen and digest positions | Rust owns the in-memory cursors, advance rules, eviction, save batching, and guarded publication of the two existing JSON documents | Supply room observations and retire the locale comparator when the full digest moves to the standalone Rust service |
 
-The web service launches the native chat adapter once per feed read or
-debounced save. It keeps reads in memory if a cursor document is invalid,
-has changed unexpectedly or lacks private storage permissions. Confirm
+The native cursor store keeps new reads in memory if a cursor document is
+invalid, has changed unexpectedly or lacks private storage permissions. Confirm
 the directory is private (0700) and both files are owner-only (0600) before
 deploying the cursor change. Preserve the original documents on a refusal.
 

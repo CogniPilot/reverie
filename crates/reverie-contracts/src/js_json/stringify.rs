@@ -52,7 +52,7 @@ fn stringify_object(object: &Object, output: &mut String) {
 }
 
 /// The canonical decimal spelling of an integer in `0 ..= 2^32 - 2`, the array-index keys.
-fn array_index(key: &[u16]) -> Option<u32> {
+pub fn array_index(key: &[u16]) -> Option<u32> {
     if key.is_empty() || key.len() > 10 || (key.len() > 1 && key[0] == u16::from(b'0')) {
         return None;
     }

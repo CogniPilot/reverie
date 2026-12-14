@@ -3,7 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ChatroomService } from '../../src/chatroom-service.js';
-import { LastSeenStore } from '../../src/chatroom-last-seen.js';
+import { nativeOffice } from '../../src/owner-auth/native-module.js';
 import type { ChatMessage, ChatRoom } from '../../src/chatroom-store.js';
 import { registerChatTurnSummary } from '../../src/web/routes/chat-turn-summary.js';
 import { createRouteTestHarness } from './_route-test-utils.js';
@@ -692,7 +692,7 @@ it('digest cursor review fixes: same-millisecond messages and cards, bound after
     expect(rest.cardsAfter).toBe(0);
     // An awaited stop writes the cursor file at once.
     await f.service.stop();
-    const reloaded = new LastSeenStore(join(dirname(deps.file as string), 'chat-digest-cursor.json'));
+    const reloaded = new (nativeOffice().OfficeChatCursors)(join(dirname(deps.file as string), 'chat-digest-cursor.json'), true);
     await reloaded.load();
     expect(reloaded.get('employee-' + A, f.room.id)).toEqual({ messageId: 'same-b', at: t });
   } finally {

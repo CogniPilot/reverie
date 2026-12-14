@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { placeholderHoldsPrompt, promptStillInComposer, SubmitVerifier, type SubmitOutcome } from '../src/session-submit-verifier.js';
 import { ChatroomDelivery, type DeliveredMessage, type DeliverySession } from '../src/chatroom-delivery.js';
-import { LastSeenStore } from '../src/chatroom-last-seen.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 
 const FOOTER = 'GPT-6.1-Sol high · /owned/fixture';
 const LINE = '[Reverie chat "general"] "Reviewer" (coordinator): "@Verifier BLOCKING review: please fix the exporter before the commit"';
@@ -147,35 +147,39 @@ describe('delivery receipts', () => {
   });
 });
 
-describe('LastSeenStore', () => {
+describe('native chat cursors', () => {
+  const create = (file: string, digest?: boolean) => new (nativeOffice().OfficeChatCursors)(file, digest);
+
   it('only moves forward, survives a restart, and forgets a deleted room', async () => {
     const file = join(mkdtempSync(join(tmpdir(), 'seen-')), 'chat-last-seen.json');
-    const a = new LastSeenStore(file);
-    expect(a.advance('s1', 'r1', { messageId: 'm2', at: 200 })).toBe(true);
-    expect(a.advance('s1', 'r1', { messageId: 'm1', at: 100 })).toBe(false); // older: ignored
-    a.advance('s1', 'r2', { messageId: 'x', at: 50 });
+    const a = create(file);
+    const timeline = [{ id: 'm1', at: 100 }, { id: 'm2', at: 200 }];
+    expect(a.seen('s1', 'r1', timeline, ['m2'])).toBe(true);
+    expect(a.seen('s1', 'r1', timeline, ['m1'])).toBe(false);
+    a.seen('s1', 'r2', [{ id: 'x', at: 50 }], ['x']);
     await a.flush();
     expect(JSON.parse(readFileSync(file, 'utf-8')).s1.r1.messageId).toBe('m2');
-    const b = new LastSeenStore(file);
+    const b = create(file);
     await b.load();
     expect(b.get('s1', 'r1')).toEqual({ messageId: 'm2', at: 200 });
     b.forget(undefined, 'r2');
-    expect(b.get('s1', 'r2')).toBeUndefined();
+    expect(b.get('s1', 'r2') ?? undefined).toBeUndefined();
     expect(b.get('s1', 'r1')).toBeDefined();
     await b.flush();
-    const c = new LastSeenStore(file);
+    const c = create(file);
     await c.load();
-    expect(c.get('s1', 'r2')).toBeUndefined();
+    expect(c.get('s1', 'r2') ?? undefined).toBeUndefined();
     expect(c.get('s1', 'r1')).toBeDefined();
   });
 
   it('holds a stale writer without rolling back another session', async () => {
     const file = join(mkdtempSync(join(tmpdir(), 'seen-')), 'chat-last-seen.json');
-    const a = new LastSeenStore(file);
-    const b = new LastSeenStore(file);
+    const a = create(file);
+    const b = create(file);
     await Promise.all([a.load(), b.load()]);
-    a.advance('s', 'r', { messageId: 'a', at: 100 });
-    b.advance('s', 'r', { messageId: 'b', at: 200 });
+    const timeline = [{ id: 'a', at: 100 }, { id: 'b', at: 200 }];
+    a.seen('s', 'r', timeline, ['a']);
+    b.seen('s', 'r', timeline, ['b']);
     await b.flush();
     await a.flush();
     expect(JSON.parse(readFileSync(file, 'utf-8')).s.r.messageId).toBe('b');
@@ -184,12 +188,12 @@ describe('LastSeenStore', () => {
   it('starts empty on a missing file and preserves an unreadable snapshot', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'seen-'));
     const file = join(dir, 'chat-digest-cursor.json');
-    const s = new LastSeenStore(file);
+    const s = create(file, true);
     await s.load();
-    expect(s.get('s', 'r')).toBeUndefined();
+    expect(s.get('s', 'r') ?? undefined).toBeUndefined();
     writeFileSync(file, 'broken', { mode: 0o600 });
     await s.load();
-    s.advance('s', 'r', { messageId: 'x', at: 123 });
+    s.digestRoom('s', 'r', { messageId: 'x', at: 123 });
     await s.flush();
     expect(readFileSync(file, 'utf-8')).toBe('broken');
   });

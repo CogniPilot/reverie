@@ -57,6 +57,17 @@ export interface OfficeChatCursor {
   at: number;
 }
 
+export interface NativeChatCursors {
+  load(): Promise<void>;
+  flush(): Promise<void>;
+  get(session: string, room: string): OfficeChatCursor | null | undefined;
+  board(session: string): { at: number; versions: string[] } | null | undefined;
+  seen(session: string, room: string, timeline: { id: string; at: number }[], received: string[]): boolean;
+  digestRoom(session: string, room: string, mark: OfficeChatCursor, tiedAfter?: string): boolean;
+  digestBoard(session: string, at: number, versions: string[]): boolean;
+  forget(session?: string, room?: string): void;
+}
+
 export interface OfficeHistoryFacts {
   verified: boolean;
   agent: boolean;
@@ -137,6 +148,7 @@ interface NativeChatReads {
 interface OfficeModule {
   OwnerSessions: new () => { dispatch(request: string): string };
   OfficeChatRegistry: new () => NativeChatRegistry;
+  OfficeChatCursors: new (file?: string, digest?: boolean) => NativeChatCursors;
   OfficeChatReads: new () => NativeChatReads;
   OfficeChatArchive: new (directory: string) => NativeChatArchive;
   OfficeChatDatabase: { open(file: string): NativeChatDatabase };
@@ -213,7 +225,7 @@ export function nativeOffice(): OfficeModule {
     'OfficePendingDeliveries',
     'OfficeChatDatabase', 'officeChatDatabaseCheck', 'officeChatDatabaseBackup',
     'officeChatDatabaseImport', 'officeChatDatabaseRebuild', 'officeChatJournalAudit',
-    'OfficeChatArchive', 'OfficeChatRegistry', 'OfficeChatReads',
+    'OfficeChatArchive', 'OfficeChatRegistry', 'OfficeChatReads', 'OfficeChatCursors',
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }

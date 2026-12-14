@@ -1,5 +1,4 @@
 //! Hand off to the harness and model already selected by the Office session.
-mod chat_cursors;
 mod claude_launch;
 mod hands_launch;
 mod mention_page;
@@ -165,7 +164,6 @@ fn main() -> ExitCode {
             return reverie_office_cli::chat::protocol_entry();
         }
         Some("--plan-report") if raw.next().is_none() => return plan_report::entry(),
-        Some("--chat-cursors") => return chat_cursors::entry(raw.collect()),
         Some("--owner-account") => return owner_account::entry(raw.collect()),
         Some("--owner-credential") => return owner_credential::entry(&raw.collect::<Vec<_>>()),
         Some("--password-scrypt") if raw.next().is_none() => return password::entry(),
