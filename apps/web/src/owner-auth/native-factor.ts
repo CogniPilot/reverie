@@ -31,7 +31,12 @@ export async function manageOwnerFactor(
     ['manage', accountPath, String(Math.round(waitSeconds * 1000))],
     {
       expected: { accountId: expected.accountId, epoch: expected.epoch, active },
-      action: { ...action, code: action.code === undefined ? undefined : Buffer.from(action.code.trim(), 'utf8').toString('utf8') },
+      action: {
+        kind: action.kind,
+        code: action.code === undefined ? undefined : Buffer.from(action.code.trim(), 'utf8').toString('utf8'),
+        pending: action.kind === 'confirm' ? action.pending : undefined,
+      },
+      password: action.kind === 'disable' ? action.password : undefined,
       nowMs,
     },
   );

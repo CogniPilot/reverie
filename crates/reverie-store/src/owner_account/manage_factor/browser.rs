@@ -35,7 +35,7 @@ pub struct Attempt<'a> {
 }
 
 impl Input {
-    fn action(self, change: Change, path: &Path) -> Result<Action> {
+    fn action(&self, change: Change, path: &Path) -> Result<Action> {
         let units = prefix(self.code.as_deref(), 16);
         let text = Zeroizing::new(String::from_utf16_lossy(&units));
         let code = text
@@ -50,10 +50,7 @@ impl Input {
                 code,
             },
             Change::Rotate => Action::Rotate { code },
-            Change::Disable => Action::Disable {
-                code,
-                password: self.password,
-            },
+            Change::Disable => Action::Disable { code },
         })
     }
 }
@@ -84,6 +81,7 @@ pub fn apply(
         },
         now_ms: attempt.now_ms,
         action: attempt.input.action(attempt.change, path)?,
+        password: attempt.input.password,
     };
     guard::apply(path, wait, request, Some(attempt.retry_bucket), permitted)
 }

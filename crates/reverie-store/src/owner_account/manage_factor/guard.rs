@@ -35,9 +35,9 @@ fn credential(input: &[u8]) -> Result<&RawValue> {
 }
 
 fn password_proof(path: &Path, request: &Request) -> Result<PasswordProof> {
-    let Action::Disable { password, .. } = &request.action else {
+    if !matches!(&request.action, Action::Disable { .. }) {
         return Ok(PasswordProof::NotRequired);
-    };
+    }
     let previous = read_account(path)?;
     let Some(bytes) = previous.existing() else {
         return Ok(PasswordProof::Refused(Outcome::Changed));
@@ -47,7 +47,7 @@ fn password_proof(path: &Path, request: &Request) -> Result<PasswordProof> {
         return Ok(PasswordProof::Refused(Outcome::Changed));
     }
     let current = credential(bytes)?;
-    let units = prefix(password.as_deref(), 1024);
+    let units = prefix(request.password.as_deref(), 1024);
     let text = Zeroizing::new(String::from_utf16_lossy(&units));
     if !password::verify_installed(text.as_bytes(), current) {
         return Ok(PasswordProof::Refused(Outcome::WrongPassword));

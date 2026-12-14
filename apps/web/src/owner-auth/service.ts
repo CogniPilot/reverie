@@ -26,9 +26,7 @@ import type { BrowserInputIdentity } from '../browser-input-identity.js';
 import { z } from 'zod';
 import type { Socket } from 'node:net';
 import { normalizeUsername, isValidUsername } from '../user-store.js';
-import {
-  sha256,
-} from './crypto.js';
+import { sha256 } from './crypto.js';
 import type { FactorAction } from './native-factor.js';
 import type { RememberedDevice } from './native-device.js';
 import { appendOwnerAudit } from './native-audit.js';

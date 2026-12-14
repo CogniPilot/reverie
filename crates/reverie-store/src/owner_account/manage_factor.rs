@@ -23,6 +23,7 @@ pub struct Request {
     expected: Expected,
     now_ms: u64,
     action: Action,
+    password: Option<Box<RawValue>>,
 }
 
 #[derive(Deserialize)]
@@ -48,7 +49,6 @@ enum Action {
     },
     Disable {
         code: String,
-        password: Option<Box<RawValue>>,
     },
 }
 
@@ -281,6 +281,19 @@ mod tests {
             now,
             None,
         )
+    }
+
+    #[test]
+    fn disable_wire_preserves_the_original_password_code_units() {
+        let request: Request = serde_json::from_str(
+            r#"{
+            "expected":{"epoch":3},"nowMs":90000,
+            "action":{"kind":"disable","code":"969429"},"password":"synthetic\ud800"
+        }"#,
+        )
+        .unwrap();
+        assert!(matches!(request.action, Action::Disable { .. }));
+        assert_eq!(request.password.unwrap().get(), r#""synthetic\ud800""#);
     }
 
     #[test]
