@@ -1,10 +1,10 @@
 import type { ChatRoom } from './chatroom-store.js';
-import { ownerMade } from './owner-auth/relations.js';
+import { observeRooms } from './owner-auth/relations.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 /** The existing active owner-made membership relation, never an employee title. */
 export function isBoardCoordinator(rooms: readonly ChatRoom[], sessionId: string): boolean {
-  return rooms.some(room => !room.archivedAt && room.members.some(member =>
-    member.sessionId === sessionId && member.role === 'coordinator' && ownerMade(member)));
+  return nativeOffice().officeBoardCoordinator(sessionId, observeRooms(rooms, sessionId));
 }
 
 /** Owner-selected Board grants. Absence retains the existing owner-made membership policy. */
@@ -24,13 +24,10 @@ export function effectiveBoardPermissions(
   employee: { permissions?: BoardPermissionFlags } | undefined,
   ownerMadeCoordinator: boolean
 ): EffectiveBoardPermissions {
-  if (!employee) return { editBoardIssues: false, manageBoard: false, manageDecisions: false };
-  const permissions = employee.permissions;
-  const manageBoard = permissions?.manageBoard ?? ownerMadeCoordinator;
-  const manageDecisions = permissions?.manageDecisions ?? ownerMadeCoordinator;
-  return {
-    editBoardIssues: manageBoard || (permissions?.editBoardIssues ?? true),
-    manageBoard,
-    manageDecisions,
-  };
+  const flags = employee?.permissions;
+  return nativeOffice().officeBoardPermissions(employee && {
+    editBoardIssues: flags?.editBoardIssues ?? undefined,
+    manageBoard: flags?.manageBoard ?? undefined,
+    manageDecisions: flags?.manageDecisions ?? undefined,
+  }, ownerMadeCoordinator);
 }

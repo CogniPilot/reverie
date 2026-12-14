@@ -43,7 +43,7 @@ import {
   delegatedSessionStartCaller,
 } from './delegated-session-create.js';
 import type { OwnerAuthService } from './service.js';
-import type { Relations } from './relations.js';
+import { sessionAccess, type Relations } from './relations.js';
 import { goalRouteAction, type GoalAction } from '../goal-route-policy.js';
 import { credentiallessTransportCurrent, recheckTransportAuthentication } from '../web/middleware/auth.js';
 import { Session } from '../session.js';
@@ -412,34 +412,20 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
     }
     if (caller.kind === 'agent' && admission.sessionScope !== 'unscoped') {
       const target = (req.params as { id?: string } | undefined)?.id;
-      const self = caller.session;
-      // A stopped session's persisted record counts too: ending it retires its restore record.
-      if (target && target !== self && deps.relations.known(target)) {
-        // Full control only over itself and its recorded descendants; everything else is input only.
-        const input = admission.sessionScope === 'input';
-        const grant = deps.relations.related(self, target)
-          ? 'related'
-          : !input
-            ? undefined
-            : deps.relations.coordinated(self, target)
-              ? 'coordinated'
-              : deps.relations.keeper(self)
-                ? 'keeper'
-                : deps.relations.upward(self, target)
-                  ? 'upward'
-                  : undefined;
-        if (!grant) {
-          return deny(
-            403,
-            input
-              ? 'An agent may send input only to itself, sessions it spawned, its parent or coordinator, or members the owner placed in a room it coordinates'
-              : 'An agent may read or end only itself and sessions it spawned',
-            'not_related'
-          );
-        }
-        if (grant === 'keeper' || grant === 'upward') {
-          auditHourly(grant + '_action', `${self} ${key} ${target}`, { caller: self, route: key, target });
-        }
+      const callerSession = caller.session;
+      const input = admission.sessionScope === 'input';
+      const grant = sessionAccess(deps.relations, callerSession, target, input);
+      if (grant === 'denied') {
+        return deny(
+          403,
+          input
+            ? 'An agent may send input only to itself, sessions it spawned, its parent or coordinator, or members the owner placed in a room it coordinates'
+            : 'An agent may read or end only itself and sessions it spawned',
+          'not_related'
+        );
+      }
+      if (grant === 'keeper' || grant === 'upward') {
+        auditHourly(grant + '_action', `${callerSession} ${key} ${target}`, { caller: callerSession, route: key, target });
       }
     }
   });
