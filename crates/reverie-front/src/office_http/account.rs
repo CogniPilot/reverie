@@ -5,11 +5,15 @@ use reverie_contracts::js_json::{self, Value};
 use reverie_core::chat_message::trim;
 use reverie_owner_sessions::OfficeSessions;
 use reverie_store::owner_account::{
+    Revision,
     challenge::{self, Challenges},
     devices,
     factor::{Factor, Outcome},
     login,
-    office_identity::signin::{self, Candidate},
+    office_identity::{
+        self,
+        signin::{self, Candidate},
+    },
     password, retry,
 };
 use serde::Deserialize;
@@ -115,6 +119,27 @@ impl Accounts {
             root,
             sessions,
             challenges: Challenges::default(),
+        }
+    }
+
+    pub(super) fn revoke_device(
+        &self,
+        scope: String,
+        revision: Revision,
+        id: String,
+    ) -> Result<(), Problem> {
+        match store(office_identity::revoke_device(
+            &self.root,
+            &scope,
+            revision,
+            id,
+            now_ms(),
+            LOCK_WAIT,
+        ))? {
+            devices::Receipt::Revoked => Ok(()),
+            devices::Receipt::Absent => Err(Problem::new(404, "No such device")),
+            devices::Receipt::Changed => Err(CHANGED),
+            _ => Err(Problem::UNAVAILABLE),
         }
     }
 

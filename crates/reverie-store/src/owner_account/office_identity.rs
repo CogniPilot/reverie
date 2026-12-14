@@ -1,5 +1,5 @@
 //! Fresh identity observations from the installed owner and invited-account stores.
-use super::{invalid, read_account};
+use super::{Policy, Revision, devices, invalid, read_account, status};
 use crate::error::{Result, StoreFault, need};
 use crate::private_document::Document;
 use crate::private_fs::{Directory, owned_stamp};
@@ -7,10 +7,15 @@ use reverie_contracts::js_json::{self, Value};
 use reverie_core::chat_message::trim;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 use uuid::Uuid;
 
+mod profile;
 pub mod signin;
+pub use profile::{PrimaryProfile, primary_profile};
 
 const PEOPLE_LIMIT: usize = 24;
 const PEOPLE_BYTES: usize = 8 * 1024 * 1024;
@@ -161,7 +166,7 @@ fn read_person(root: &Path, scope: &str) -> Result<Option<Person>> {
     Ok(person.filter(|person| !person.disabled))
 }
 
-fn account_path(root: &Path, scope: &str) -> PathBuf {
+pub(super) fn account_path(root: &Path, scope: &str) -> PathBuf {
     let root = if scope == "owner" {
         root.to_owned()
     } else {
@@ -172,6 +177,54 @@ fn account_path(root: &Path, scope: &str) -> PathBuf {
 
 /// Read one already-resolved human scope. No lookup uses a browser-supplied path.
 pub fn read(root: &Path, scope: &str) -> Result<Option<OfficeIdentity>> {
+    read_with(root, scope, |identity, _, _| Ok(identity))
+}
+
+pub struct StatusObservation {
+    pub identity: OfficeIdentity,
+    pub revision: Revision,
+    pub policy: Policy,
+    pub details: status::Details,
+}
+
+/// Use one account snapshot for both token admission and sensitive status fields.
+pub fn read_status(root: &Path, scope: &str, now: u64) -> Result<Option<StatusObservation>> {
+    read_with(root, scope, |identity, account, bytes| {
+        let (policy, details) = status::observed(bytes, now)?;
+        let revision = Revision {
+            account_id: account.account_id,
+            epoch: account.epoch,
+        };
+        Ok(StatusObservation {
+            identity,
+            revision,
+            policy,
+            details,
+        })
+    })
+}
+
+/// Revoke a device in the already admitted browser's current account.
+pub fn revoke_device(
+    root: &Path,
+    scope: &str,
+    revision: Revision,
+    id: String,
+    now: u64,
+    wait: Duration,
+) -> Result<devices::Receipt> {
+    if scope != "owner" && read_person(root, scope)?.is_none() {
+        return Ok(devices::Receipt::Changed);
+    }
+    let request = devices::Request::new(revision, now, devices::Action::Revoke { id });
+    devices::dispatch(&account_path(root, scope), wait, &request)
+}
+
+fn read_with<T>(
+    root: &Path,
+    scope: &str,
+    project: impl FnOnce(OfficeIdentity, Account, &[u8]) -> Result<T>,
+) -> Result<Option<T>> {
     let person = if scope == "owner" {
         None
     } else {
@@ -203,13 +256,14 @@ pub fn read(root: &Path, scope: &str) -> Result<Option<OfficeIdentity>> {
         || (account.username.encode_utf16().collect(), Role::Owner, None),
         |person| (person.name, person.role, person.avatar),
     );
-    Ok(Some(OfficeIdentity {
+    let identity = OfficeIdentity {
         name,
         role,
         avatar,
-        username: account.username,
+        username: account.username.clone(),
         account_id,
         epoch: account.epoch,
         must_change: account.must_change,
-    }))
+    };
+    project(identity, account, bytes).map(Some)
 }

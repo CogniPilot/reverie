@@ -75,7 +75,11 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
     };
   const text = (value: unknown, max = 1024): string => String(value ?? '').slice(0, max);
 
-  app.get('/api/owner/status', async (req) => ({ success: true, data: { ...service.status(req.cookies?.[OWNER_COOKIE]), identity: service.identity(req.cookies?.[OWNER_COOKIE]) } }));
+  app.get('/api/owner/status', handle(async (req) => {
+    const token = req.cookies?.[OWNER_COOKIE];
+    const status = await service.status(token);
+    return { ...status, identity: status.signedIn ? service.identity(token) : undefined };
+  }));
 
   app.post(
     '/api/owner/setup',
@@ -215,7 +219,7 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
     '/api/owner/devices',
     handle(async (req) => {
       owner(req);
-      return { devices: accountFor(req).devices() };
+      return { devices: await accountFor(req).devices() };
     })
   );
 

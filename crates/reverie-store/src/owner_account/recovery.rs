@@ -65,7 +65,7 @@ pub(super) fn issue() -> Result<Vec<IssuedCode>> {
 
 #[derive(Deserialize)]
 struct Account<'a> {
-    #[serde(borrow)]
+    #[serde(default, borrow)]
     recovery: Vec<&'a RawValue>,
 }
 
@@ -91,6 +91,14 @@ impl SavedCode<'_> {
         let timestamp = serde_json::from_str::<Option<f64>>(token.get()).map_err(|_| invalid())?;
         Ok(timestamp.is_some_and(|value| value != 0.0))
     }
+}
+
+pub(super) fn remaining(input: &[u8]) -> Result<usize> {
+    let account: Account<'_> = serde_json::from_slice(input).map_err(|_| invalid())?;
+    account.recovery.iter().try_fold(0, |count, entry| {
+        let saved: SavedCode<'_> = serde_json::from_str(entry.get()).map_err(|_| invalid())?;
+        Ok(count + usize::from(!saved.used()?))
+    })
 }
 
 fn mark(input: &[u8], entry: &RawValue, previous: Option<&RawValue>, now: u64) -> Result<Vec<u8>> {

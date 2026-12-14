@@ -14,7 +14,7 @@ export function runNativeCredential(
     const child = execFile(ownerNativeBinary(), [command, ...args], {
       env: { PATH: process.env.PATH },
       timeout: command === '--owner-credential' && args[0] !== 'login' ? 15_000 : undefined,
-      maxBuffer: 2048,
+      maxBuffer: command === '--owner-credential' && args[0] === 'status' ? 64 * 1024 : 2048,
     }, (error, stdout) => {
       if (error) {
         reject(Error(error.code === 75

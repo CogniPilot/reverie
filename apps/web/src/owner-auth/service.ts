@@ -806,9 +806,10 @@ export class OwnerAuthService {
     throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
   }
 
-  devices(): Array<Omit<OwnerAccount['devices'][number], 'hash'>> {
-    const now = this.now();
-    return (this.account()?.devices ?? []).filter((d) => d.expiresAt > now).map(({ hash: _hash, ...rest }) => rest);
+  async devices() {
+    const details = await this.deps.store.readStatus(this.requireAccount(), this.now());
+    if (!details) throw new OwnerAuthError('The owner account changed; try again', 409);
+    return details.devices;
   }
 
   async revokeDevice(id: string, ip: string): Promise<boolean> {
@@ -819,21 +820,20 @@ export class OwnerAuthService {
     return true;
   }
 
-  status(token: string | undefined) {
+  async status(token: string | undefined) {
     const account = this.account();
     const session = this.session(token);
+    const details = session && account ? await this.deps.store.readStatus(account, this.now()) : undefined;
     return {
       configured: !!account,
       setupAvailable: this.setupAvailable(),
       policy: this.policy(),
-      signedIn: !!session,
-      ...(session && account
+      signedIn: !!details,
+      ...(details && account
         ? {
             username: account.username,
             mustChange: account.mustChange,
-            twoFactor: !!account.totp,
-            recoveryCodesLeft: account.recovery.filter((r) => !r.usedAt).length,
-            devices: this.devices(),
+            ...details,
           }
         : {}),
     };

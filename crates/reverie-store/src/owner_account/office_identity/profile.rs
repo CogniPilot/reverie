@@ -1,0 +1,72 @@
+//! Project the primary display name and avatar from the installed company settings.
+use super::{Document, RawValue, Value, invalid, js_json, owned_stamp};
+use crate::{error::Result, private_fs::Directory};
+use serde::Deserialize;
+use std::path::Path;
+
+#[derive(Default)]
+pub struct PrimaryProfile {
+    pub name: Option<Vec<u16>>,
+    pub avatar: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Company {
+    #[serde(default)]
+    settings: Vec<Settings>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Settings {
+    owner: Option<String>,
+    owner_name: Option<Box<RawValue>>,
+    owner_avatar: Option<String>,
+}
+
+fn name(raw: &RawValue) -> Option<Vec<u16>> {
+    let Value::String(name) = js_json::parse(raw.get(), 1).ok()? else {
+        return None;
+    };
+    (1..=100).contains(&name.len()).then_some(name)
+}
+
+fn avatar(path: &str) -> bool {
+    let Some((key, version)) = path
+        .strip_prefix("/api/owner-avatar/")
+        .and_then(|path| path.split_once("?v="))
+    else {
+        return false;
+    };
+    key.len() == 32
+        && key
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        && (1..=16).contains(&version.len())
+        && version.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+pub fn primary_profile(root: &Path) -> Result<PrimaryProfile> {
+    let file = Document {
+        name: "company.json",
+        lock: "company.json.lock",
+        temporary: ".company-",
+        bound: 64 * 1024 * 1024,
+        stamp: owned_stamp,
+    };
+    let file = file.read_from(Directory::open_owner_writable(root)?)?;
+    let Some(bytes) = file.existing() else {
+        return Ok(PrimaryProfile::default());
+    };
+    let company: Company = serde_json::from_slice(bytes).map_err(|_| invalid())?;
+    let settings = company
+        .settings
+        .into_iter()
+        .find(|entry| entry.owner.is_none());
+    Ok(
+        settings.map_or_else(PrimaryProfile::default, |entry| PrimaryProfile {
+            name: entry.owner_name.as_deref().and_then(name),
+            avatar: entry.owner_avatar.filter(|path| avatar(path)),
+        }),
+    )
+}

@@ -200,7 +200,22 @@ fn account(username: &str, epoch: u64) -> Value {
 async fn native_owner_cookie_requires_origin_and_expires_across_epoch_and_restart() {
     let data = Fixture::new();
     data.write("owner-auth.json", account("owner", 1));
+    let avatar = "/api/owner-avatar/0123456789abcdef0123456789abcdef?v=9";
+    data.write(
+        "company.json",
+        json!({"settings":[
+            {"owner":INVITED,"ownerName":"Another owner"},
+            {"ownerName":"Office Owner","ownerAvatar":avatar},
+        ]}),
+    );
     let running = Running::start(&data.0).await;
+    let logged_out = running.call("GET", "/api/owner/status", "", &[]).await;
+    assert_eq!(
+        logged_out.json["data"],
+        json!({
+            "configured":true,"setupAvailable":false,"signedIn":false,"policy":"enforce",
+        })
+    );
     assert_eq!(running.me("").await.status, 401);
     let login = running.login(" Owner ", PASSWORD).await;
     assert_eq!(
@@ -208,10 +223,21 @@ async fn native_owner_cookie_requires_origin_and_expires_across_epoch_and_restar
         json!({ "success":true, "data":{"next":"done"} })
     );
     let cookie = login.cookie();
+    let me = running.me(&cookie).await;
     assert_eq!(
-        running.me(&cookie).await.json["data"]["person"]["primary"],
-        true
+        me.json["data"]["person"],
+        json!({
+            "id":"owner","username":"owner","name":"Office Owner","avatar":avatar,"role":"owner","primary":true,
+        })
     );
+    let signed_in = running
+        .call("GET", "/api/owner/status", "", &[("cookie", &cookie)])
+        .await;
+    assert_eq!(
+        signed_in.json["data"]["identity"],
+        me.json["data"]["person"]
+    );
+    assert_eq!(signed_in.json["data"]["signedIn"], true);
     for proof in [
         "x-reverie-worker-identity",
         "x-reverie-parent-session",
@@ -273,7 +299,11 @@ async fn native_owner_cookie_requires_origin_and_expires_across_epoch_and_restar
 #[tokio::test]
 async fn native_invited_signin_requires_factor_and_rechecks_roster() {
     let data = Fixture::new();
-    data.write("owner-auth.json", account("owner", 1));
+    let foreign_device = "foreign-device";
+    let mut primary = account("owner", 1);
+    primary["devices"] = json!([{"id":foreign_device,"hash":"fixture-secret-hash","label":"Owner only",
+        "createdAt":1,"lastSeenAt":1,"expiresAt":9_000_000_000_000_u64}]);
+    data.write("owner-auth.json", primary);
     let name = format!("people/{INVITED}/owner-auth.json");
     let mut invited = account("invited", 1);
     invited["totp"] =
@@ -349,10 +379,62 @@ async fn native_invited_signin_requires_factor_and_rechecks_roster() {
         meta["expiresAt"].as_u64().unwrap() - meta["createdAt"].as_u64().unwrap(),
         2_592_000_000
     );
+    verify_device_management(&running, &cookie, device, &correct, meta, foreign_device).await;
     data.roster(true);
     assert_eq!(running.me(&cookie).await.status, 401);
     assert_eq!(running.login("invited", PASSWORD).await.status, 401);
     running.stop().await;
+}
+
+async fn verify_device_management(
+    running: &Running,
+    cookie: &str,
+    device: &str,
+    login: &str,
+    meta: &Value,
+    foreign_device: &str,
+) {
+    let status = running
+        .call("GET", "/api/owner/status", "", &[("cookie", cookie)])
+        .await;
+    let account = &status.json["data"];
+    assert_eq!(account["username"], "invited");
+    assert_eq!(account["twoFactor"], true);
+    assert_eq!(account["recoveryCodesLeft"], 0);
+    let listed = running
+        .call("GET", "/api/owner/devices", "", &[("cookie", cookie)])
+        .await;
+    assert_eq!(listed.json["data"]["devices"], account["devices"]);
+    assert_eq!(account["devices"][0]["label"], meta["label"]);
+    assert!(account["devices"][0].get("hash").is_none());
+    let id = account["devices"][0]["id"].as_str().unwrap();
+    let path = format!("/api/owner/devices/{id}");
+    let origin = format!("http://{}", running.authority);
+    let proof = [("cookie", cookie), ("origin", &origin)];
+    let cross_account = format!("/api/owner/devices/{foreign_device}");
+    assert_eq!(
+        running
+            .call("DELETE", &cross_account, "", &proof)
+            .await
+            .status,
+        404
+    );
+    assert_eq!(
+        running
+            .call("DELETE", &path, "", &[("cookie", cookie)])
+            .await
+            .status,
+        403
+    );
+    assert_eq!(
+        running.call("DELETE", &path, "", &proof).await.json["data"]["revoked"],
+        true
+    );
+    let headers = [("cookie", device), ("content-type", "application/json")];
+    let again = running
+        .call("POST", "/api/owner/login", login, &headers)
+        .await;
+    assert_eq!(again.json["data"]["next"], "second-factor");
 }
 
 #[tokio::test]
@@ -366,6 +448,14 @@ async fn native_http_bounds_reject_foreign_authority_and_persist_retry() {
     assert_eq!(login.json["data"]["next"], "change-password");
     let cookie = login.cookie();
     assert_eq!(running.me(&cookie).await.status, 403);
+    let status = running
+        .call("GET", "/api/owner/status", "", &[("cookie", &cookie)])
+        .await;
+    assert_eq!(status.json["data"]["mustChange"], true);
+    let devices = running
+        .call("GET", "/api/owner/devices", "", &[("cookie", &cookie)])
+        .await;
+    assert_eq!(devices.status, 403);
     let wrong_host = running
         .call("GET", "/api/office/me", "", &[("host", "external.invalid")])
         .await;

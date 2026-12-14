@@ -2,7 +2,7 @@
 use crate::error::{Result, StoreError, StoreFault, need};
 use crate::private_document::{Document, Snapshot};
 use crate::private_fs::{Directory, owned_stamp};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{fs::File, io, path::Path, time::Duration};
 
 pub mod challenge;
@@ -16,6 +16,7 @@ pub mod password;
 mod recovery;
 pub mod retry;
 mod service;
+pub mod status;
 mod totp;
 pub use service::{ServicePrincipal, verify_service};
 
@@ -30,7 +31,7 @@ pub struct Revision {
     epoch: u64,
 }
 
-#[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Policy {
     Off,
@@ -55,6 +56,18 @@ impl Policy {
             Self::Enforce => b"enforce\n",
         }
     }
+}
+
+fn observed_policy(root: &Path) -> Result<Policy> {
+    let file = Files::new("owner-auth.json", "owner-auth.json.lock");
+    let marker = file
+        .marker
+        .read_from(Directory::open_owner_writable(root)?)?;
+    Ok(marker
+        .existing()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|text| Policy::parse(text.trim()))
+        .unwrap_or(Policy::Enforce))
 }
 
 pub enum Operation {

@@ -121,7 +121,31 @@ struct SavedDevice<'a> {
     expires_at: u64,
 }
 
-fn saved(label: &RawValue, now: u64) -> Result<(String, Box<RawValue>)> {
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceView {
+    id: String,
+    label: Box<RawValue>,
+    created_at: u64,
+    last_seen_at: u64,
+    expires_at: u64,
+}
+
+pub(super) fn list(input: &[u8], now: u64) -> Result<Vec<DeviceView>> {
+    #[derive(Deserialize)]
+    struct Account {
+        #[serde(default)]
+        devices: Vec<DeviceView>,
+    }
+    let mut account: Account = serde_json::from_slice(input).map_err(|_| invalid())?;
+    account.devices.retain(|device| device.expires_at > now);
+    for device in &account.devices {
+        validate_label(&device.label)?;
+    }
+    Ok(account.devices)
+}
+
+fn validate_label(label: &RawValue) -> Result<()> {
     use reverie_contracts::js_json::{self, Value};
     let Value::String(label_units) = js_json::parse(label.get(), 1).map_err(|_| invalid())? else {
         return Err(invalid());
@@ -129,6 +153,11 @@ fn saved(label: &RawValue, now: u64) -> Result<(String, Box<RawValue>)> {
     if !(1..=80).contains(&label_units.len()) {
         return Err(invalid());
     }
+    Ok(())
+}
+
+fn saved(label: &RawValue, now: u64) -> Result<(String, Box<RawValue>)> {
+    validate_label(label)?;
     let id = random_uuid()?;
     let mut bytes = Zeroizing::new([0; 32]);
     getrandom::getrandom(bytes.as_mut()).map_err(|_| invalid())?;

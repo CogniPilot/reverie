@@ -110,6 +110,9 @@ impl Office {
         let proof = self.site.admit(request.headers())?;
         match (request.method(), request.uri().path()) {
             (&Method::GET, "/api/office/me") => self.me(proof.token).await,
+            (&Method::GET, "/api/owner/status") => self.status(proof.token).await,
+            (&Method::GET, "/api/owner/devices") => self.devices(proof.token).await,
+            (&Method::DELETE, path) => self.revoke_device(proof, path).await,
             (&Method::POST, "/api/owner/login") => {
                 let device = proof.device.map(str::to_owned);
                 let input = read_json(request).await?;
@@ -133,22 +136,79 @@ impl Office {
         Ok(response(status, body))
     }
 
-    async fn login(
+    async fn status(&self, token: Option<&str>) -> Result<Reply, Problem> {
+        let mut sessions = self.sessions.lock().await;
+        let output = owner_identity::account_status(&self.reader, &mut sessions, token)
+            .await
+            .map_err(|_| Problem::UNAVAILABLE)?;
+        serialize_success(output)
+    }
+
+    async fn devices(&self, token: Option<&str>) -> Result<Reply, Problem> {
+        #[derive(Serialize)]
+        struct DeviceList {
+            devices: Vec<devices::DeviceView>,
+        }
+        let current = self.device_access(token).await?;
+        serialize_success(DeviceList {
+            devices: current.account.details.devices,
+        })
+    }
+
+    async fn device_access(
         &self,
-        verify: impl FnOnce(&mut Accounts) -> Result<Login, Problem> + Send + 'static,
-    ) -> Result<Reply, Problem> {
+        token: Option<&str>,
+    ) -> Result<owner_identity::CurrentStatus, Problem> {
+        let mut sessions = self.sessions.lock().await;
+        let current = owner_identity::current_status(&self.reader, &mut sessions, token)
+            .await
+            .map_err(|_| Problem::UNAVAILABLE)?
+            .ok_or(Problem::new(401, "Sign in as the owner"))?;
+        if current.restricted {
+            return Err(Problem::new(403, "Change the one-time password first"));
+        }
+        Ok(current)
+    }
+
+    async fn revoke_device(&self, proof: BrowserHeaders<'_>, path: &str) -> Result<Reply, Problem> {
+        let id = path
+            .strip_prefix("/api/owner/devices/")
+            .filter(|id| !id.is_empty() && id.len() <= 64 && !id.contains('/'))
+            .ok_or(Problem::new(404, "Office route is unavailable"))?;
+        if !proof.same_origin {
+            return Err(Problem::ORIGIN);
+        }
+        let current = self.device_access(proof.token).await?;
+        let id = id.to_owned();
+        self.run_account(move |auth| {
+            auth.revoke_device(current.scope, current.account.revision, id)
+        })
+        .await?;
+        Ok(success(json!({ "revoked": true })))
+    }
+
+    async fn run_account<T: Send + 'static>(
+        &self,
+        run: impl FnOnce(&mut Accounts) -> Result<T, Problem> + Send + 'static,
+    ) -> Result<T, Problem> {
         let mut auth = self
             .auth
             .clone()
             .try_lock_owned()
             .map_err(|_| Problem::retry(false, 1))?;
         // The guard stays with the filesystem and scrypt work even if a client disconnects.
-        let work = tokio::task::spawn_blocking(move || verify(&mut auth));
-        let login = timeout(FRONT_TIMEOUT, work)
+        let work = tokio::task::spawn_blocking(move || run(&mut auth));
+        timeout(FRONT_TIMEOUT, work)
             .await
             .map_err(|_| Problem::UNAVAILABLE)?
-            .map_err(|_| Problem::UNAVAILABLE)??;
-        match login {
+            .map_err(|_| Problem::UNAVAILABLE)?
+    }
+
+    async fn login(
+        &self,
+        verify: impl FnOnce(&mut Accounts) -> Result<Login, Problem> + Send + 'static,
+    ) -> Result<Reply, Problem> {
+        match self.run_account(verify).await? {
             Login::Challenge(challenge) => Ok(success(
                 json!({ "next": "second-factor", "challenge": challenge }),
             )),
@@ -227,6 +287,20 @@ fn with_cookie(reply: &mut Reply, cookie: String) -> Result<(), Problem> {
 
 fn success(data: serde_json::Value) -> Reply {
     json_reply(200, &json!({ "success": true, "data": data }))
+}
+
+fn serialize_success(data: impl Serialize) -> Result<Reply, Problem> {
+    #[derive(Serialize)]
+    struct ApiResponse<T> {
+        success: bool,
+        data: T,
+    }
+    let body = serde_json::to_string(&ApiResponse {
+        success: true,
+        data,
+    })
+    .map_err(|_| Problem::UNAVAILABLE)?;
+    Ok(response(200, body))
 }
 
 fn json_reply(status: u16, value: &impl Serialize) -> Reply {

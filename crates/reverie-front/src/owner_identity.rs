@@ -3,18 +3,21 @@ use crate::owner_streams::OwnerStreams;
 use reverie_contracts::js_json::{self, Value};
 use reverie_core::office_access::{self, Route};
 use reverie_owner_sessions::{BrowserAccess, BrowserTicket, OfficeSessions};
-use reverie_store::owner_account::office_identity;
+use reverie_store::owner_account::office_identity::{self, PrimaryProfile};
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
 use std::{
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::Semaphore;
 
 const READ_TIMEOUT: Duration = Duration::from_millis(750);
+
+mod status;
+pub(crate) use status::{CurrentStatus, account_status, current_status};
 
 pub(super) struct Reader {
     root: Option<PathBuf>,
@@ -33,18 +36,32 @@ impl Reader {
         &self,
         scope: String,
     ) -> Result<Option<office_identity::OfficeIdentity>, ()> {
+        self.read_from(move |root| Ok(office_identity::read(root, &scope).ok().flatten()))
+            .await
+    }
+
+    async fn profile(&self) -> PrimaryProfile {
+        self.read_from(|root| office_identity::primary_profile(root).map_err(|_| ()))
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn read_from<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&Path) -> Result<T, ()> + Send + 'static,
+    ) -> Result<T, ()> {
         let root = self.root.clone().ok_or(())?;
         let permit = self.slot.clone().try_acquire_owned().map_err(|_| ())?;
         let work = tokio::task::spawn_blocking(move || {
             // A blocked filesystem read keeps its slot even if the HTTP caller times out.
             let _permit = permit;
-            let root = root.canonicalize().ok()?;
-            office_identity::read(&root, &scope).ok().flatten()
+            let root = root.canonicalize().map_err(|_| ())?;
+            read(&root)
         });
         tokio::time::timeout(READ_TIMEOUT, work)
             .await
             .map_err(|_| ())?
-            .map_err(|_| ())
+            .map_err(|_| ())?
     }
 }
 
@@ -157,6 +174,15 @@ struct Profile {
     avatar: Option<String>,
 }
 
+impl Profile {
+    fn parsed(self) -> PrimaryProfile {
+        PrimaryProfile {
+            name: self.name.as_deref().and_then(profile_name),
+            avatar: self.avatar.filter(|avatar| !avatar.is_empty()),
+        }
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 struct LimitedQuery {
@@ -217,28 +243,8 @@ struct LiveBrowser {
 }
 
 impl LiveBrowser {
-    fn project(self, profile: Profile) -> Person {
-        let primary = self.ticket.scope() == "owner";
-        let (name, avatar) = if primary {
-            (
-                profile
-                    .name
-                    .as_deref()
-                    .and_then(profile_name)
-                    .unwrap_or(self.identity.name),
-                profile.avatar.filter(|avatar| !avatar.is_empty()),
-            )
-        } else {
-            (self.identity.name, self.identity.avatar)
-        };
-        Person {
-            id: self.ticket.scope().to_owned(),
-            username: self.identity.username,
-            name,
-            role: self.identity.role.name(),
-            primary,
-            avatar,
-        }
+    fn project(self, profile: PrimaryProfile) -> Person {
+        Person::project(self.ticket.scope(), self.identity, profile)
     }
 
     fn receipt(self, view: BrowserView) -> BrowserReceipt {
@@ -246,7 +252,7 @@ impl LiveBrowser {
         let role = self.identity.role.name();
         let restricted = self.restricted;
         let (person, limited) = match view {
-            BrowserView::Identity(profile) => (Some(self.project(profile)), None),
+            BrowserView::Identity(profile) => (Some(self.project(profile.parsed())), None),
             BrowserView::Admission(query)
                 if self.identity.role == office_identity::Role::Limited =>
             {
@@ -276,6 +282,28 @@ struct Person {
     avatar: Option<String>,
 }
 
+impl Person {
+    fn project(
+        scope: &str,
+        identity: office_identity::OfficeIdentity,
+        profile: PrimaryProfile,
+    ) -> Self {
+        let primary = scope == "owner";
+        let (name, avatar) = if primary {
+            (profile.name.unwrap_or(identity.name), profile.avatar)
+        } else {
+            (identity.name, identity.avatar)
+        };
+        Self {
+            id: scope.to_owned(),
+            username: identity.username,
+            name,
+            role: identity.role.name(),
+            primary,
+            avatar,
+        }
+    }
+}
 #[derive(Serialize)]
 struct Data {
     person: Person,
@@ -326,19 +354,20 @@ pub(super) async fn identify_http(
     sessions: &mut OfficeSessions,
     token: Option<&str>,
 ) -> Response {
-    identify(
-        reader,
-        sessions,
-        IdentityQuery {
-            token: token.and_then(|token| serde_json::value::to_raw_value(token).ok()),
-            mixed_identity: false,
-            cross_site: false,
-            blocked_scopes: Vec::new(),
-            primary_name: None,
-            primary_avatar: None,
-        },
-    )
-    .await
+    let browser = match observe(reader, sessions, token, &[], true).await {
+        Ok(Some(browser)) => browser,
+        Ok(None) => return Response::missing(),
+        Err(()) => return Response::refuse(503, "Office identity is unavailable"),
+    };
+    if browser.restricted {
+        return Response::refuse(403, "Change the one-time password first");
+    }
+    let profile = if browser.ticket.scope() == "owner" {
+        reader.profile().await
+    } else {
+        PrimaryProfile::default()
+    };
+    identified(browser, profile)
 }
 
 pub(super) async fn answer(
@@ -394,7 +423,7 @@ async fn track(
     match observe(
         reader,
         sessions,
-        Some(&query.token),
+        browser_token(&query.token).as_deref(),
         &query.blocked_scopes,
         false,
     )
@@ -428,7 +457,7 @@ async fn browser(
     match observe(
         reader,
         sessions,
-        query.token.as_deref(),
+        query.token.as_deref().and_then(browser_token).as_deref(),
         &query.blocked_scopes,
         query.touch,
     )
@@ -466,14 +495,11 @@ fn profile_name(raw: &RawValue) -> Option<Vec<u16>> {
 async fn observe(
     reader: &Reader,
     sessions: &mut OfficeSessions,
-    token: Option<&RawValue>,
+    token: Option<&str>,
     blocked_scopes: &[String],
     touch: bool,
 ) -> Result<Option<LiveBrowser>, ()> {
-    let Some(ticket) = token
-        .and_then(browser_token)
-        .and_then(|token| sessions.browser(&token, now_ms()))
-    else {
+    let Some(ticket) = token.and_then(|token| sessions.browser(token, now_ms())) else {
         return Ok(None);
     };
     if blocked_scopes.iter().any(|scope| scope == ticket.scope()) {
@@ -483,19 +509,30 @@ async fn observe(
     let Some(identity) = reader.read(scope.clone()).await? else {
         return Ok(None);
     };
-    let access = sessions.admit_browser(
-        &ticket,
-        now_ms(),
-        identity.epoch,
-        identity.account_id,
-        identity.must_change,
-        touch,
-    );
-    Ok(access.map(|access| LiveBrowser {
+    let access = admit(sessions, &ticket, &identity, touch);
+    Ok(access.map(|restricted| LiveBrowser {
         ticket,
         identity,
-        restricted: matches!(access, BrowserAccess::Restricted),
+        restricted,
     }))
+}
+
+fn admit(
+    sessions: &mut OfficeSessions,
+    ticket: &BrowserTicket,
+    identity: &office_identity::OfficeIdentity,
+    touch: bool,
+) -> Option<bool> {
+    sessions
+        .admit_browser(
+            ticket,
+            now_ms(),
+            identity.epoch,
+            identity.account_id,
+            identity.must_change,
+            touch,
+        )
+        .map(|access| matches!(access, BrowserAccess::Restricted))
 }
 
 async fn identify(
@@ -506,7 +543,7 @@ async fn identify(
     let browser = match observe(
         reader,
         sessions,
-        query.token.as_deref(),
+        query.token.as_deref().and_then(browser_token).as_deref(),
         &query.blocked_scopes,
         true,
     )
@@ -525,14 +562,22 @@ async fn identify(
     if query.cross_site {
         return Response::refuse(403, "Requests must come from this console");
     }
+    identified(
+        browser,
+        Profile {
+            name: query.primary_name,
+            avatar: query.primary_avatar,
+        }
+        .parsed(),
+    )
+}
+
+fn identified(browser: LiveBrowser, profile: PrimaryProfile) -> Response {
     Response {
         status: 200,
         error: None,
         data: Some(Data {
-            person: browser.project(Profile {
-                name: query.primary_name,
-                avatar: query.primary_avatar,
-            }),
+            person: browser.project(profile),
         }),
     }
 }
