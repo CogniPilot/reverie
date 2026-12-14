@@ -1,4 +1,5 @@
-use super::{Batch, IndexText, MessageRecord, RoomRecord, Store};
+use super::{Batch, IndexText, JournalOutcome, JournalPlan, MessageRecord, RoomRecord, Store};
+use crate::{chat_archive::Archive, chat_journal::audit_json};
 use std::{env, fs, path::PathBuf};
 
 struct Fixture(PathBuf);
@@ -84,4 +85,86 @@ fn the_pinned_writer_refuses_a_replaced_database_before_writing() {
     fs::write(&file, "Replacement").unwrap();
     assert!(store.commit(&change("foreign", "other")).is_err());
     assert_eq!(fs::read_to_string(&file).unwrap(), "Replacement");
+}
+
+#[test]
+fn failed_second_week_voids_earlier_appends_without_creating_a_receipt() {
+    let f = Fixture::new();
+    let root = f.0.join("archive");
+    let archive = Archive::new(root.clone());
+    let mut store = Store::open(&f.0.join("chat.db")).unwrap();
+    let blocked = root.join("2026-W41.jsonl");
+    fs::create_dir_all(&blocked).unwrap();
+    let mut batch = change("lost", "ignored");
+    batch.rooms.push(RoomRecord {
+        id: "second".into(),
+        data: r#"{"id":"second"}"#.into(),
+    });
+    let plan: JournalPlan = serde_json::from_str(
+        r#"{
+        "at":14,"defaultWeek":"2026-W42","rooms":[
+            {"id":"room","week":"2026-W40","name":[]},
+            {"id":"second","week":"2026-W41","name":[]}
+        ]
+    }"#,
+    )
+    .unwrap();
+    let outcome = store.commit_journaled(&archive, batch, &plan).unwrap();
+    assert!(matches!(outcome, JournalOutcome::Rejected { .. }));
+    assert_eq!(store.counts().unwrap().rooms, 0);
+    assert_eq!(store.counts().unwrap().messages, 0);
+    fs::remove_dir(blocked).unwrap();
+    let outcome: serde_json::Value =
+        serde_json::from_str(&audit_json(&root, true, false).unwrap()).unwrap();
+    let lines = outcome["lines"].as_array().unwrap();
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.last().unwrap()["kind"], "void");
+    assert!(lines.iter().all(|line| line["txn"] == lines[0]["txn"]));
+    let id = lines[0]["txn"].as_str().unwrap().to_owned();
+    assert!(store.committed_txns(&[id]).unwrap().is_empty());
+    assert_eq!(
+        audit_json(&root, true, true).unwrap(),
+        r#"{"torn":0,"lines":[]}"#
+    );
+}
+
+#[test]
+fn live_journal_preserves_json_stringify_bytes_and_shares_the_database_receipt() {
+    let f = Fixture::new();
+    let root = f.0.join("archive");
+    let archive = Archive::new(root.clone());
+    let mut store = Store::open(&f.0.join("chat.db")).unwrap();
+    let mut batch = change("voice", "ignored");
+    batch.rooms[0].data = r#"{"id":"room","name":"Voice\ud800🦀"}"#.into();
+    batch.messages[0].data =
+        r#"{"id":"post","roomId":"room","at":1.5,"text":"voice\udc00"}"#.into();
+    let plan: JournalPlan = serde_json::from_str(
+        r#"{
+        "at":1.25,"defaultWeek":"2026-W40","rooms":[
+            {"id":"room","week":"2026-W40","name":[86,111,105,99,101,55296,55358,56704]}
+        ]
+    }"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        store.commit_journaled(&archive, batch, &plan).unwrap(),
+        JournalOutcome::Committed
+    ));
+    let txn: String = store
+        .db
+        .query_row("SELECT id FROM txns", [], |row| row.get(0))
+        .unwrap();
+    let expected = format!(
+        concat!(
+            r#"{{"kind":"room","txn":"{}","roomId":"room","archivedAt":1.25,"data":{{"id":"room","name":"Voice\ud800🦀"}}}}"#,
+            "\n",
+            r#"{{"txn":"{}","roomId":"room","room":"Voice\ud800🦀","archivedAt":1.25,"message":{{"id":"post","roomId":"room","at":1.5,"text":"voice\udc00"}}}}"#,
+            "\n",
+        ),
+        txn, txn,
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("2026-W40.jsonl")).unwrap(),
+        expected
+    );
 }

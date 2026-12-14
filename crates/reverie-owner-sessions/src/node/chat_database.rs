@@ -1,10 +1,20 @@
 //! Node transport for the native chat database. These requests carry values, never SQL.
+use super::chat_archive::OfficeChatArchive;
 use napi::{Env, Status, Task, bindgen_prelude::AsyncTask};
 use napi_derive::napi;
-use reverie_store::chat_database::{self, Batch, Cursor, NoticeBudget, SearchCursor, Store};
+use reverie_store::chat_archive::{Archive, Week};
+use reverie_store::chat_database::{
+    self, Batch, Cursor, JournalPlan, NoticeBudget, SearchCursor, Store,
+};
 use reverie_store::chat_history::Source;
 use serde::{Deserialize, Serialize};
-use std::{fmt::Display, path::Path};
+use std::{fmt::Display, path::Path, sync::Arc};
+
+#[derive(Deserialize)]
+struct JournaledRequest {
+    batch: Batch,
+    plan: JournalPlan,
+}
 
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "camelCase", rename_all_fields = "camelCase")]
@@ -75,14 +85,35 @@ impl OfficeChatDatabase {
     }
 
     #[napi]
-    pub fn orphan_transactions(&self, directory: String) -> napi::Result<AsyncTask<Maintenance>> {
+    pub fn commit_journaled(
+        &mut self,
+        archive: &OfficeChatArchive,
+        request: String,
+    ) -> napi::Result<String> {
+        let request: JournaledRequest = serde_json::from_str(&request).map_err(native_error)?;
+        let store = self
+            .store
+            .as_mut()
+            .ok_or_else(|| native_error("Chat database is closed"))?;
+        reply(store.commit_journaled(archive.selected(), request.batch, &request.plan))
+    }
+
+    #[napi]
+    pub fn recover_journal(
+        &self,
+        archive: &OfficeChatArchive,
+        week: String,
+        at: f64,
+    ) -> napi::Result<AsyncTask<Maintenance>> {
         let store = self
             .store
             .as_ref()
             .ok_or_else(|| native_error("Chat database is closed"))?;
-        Ok(AsyncTask::new(Maintenance::Orphans {
+        Ok(AsyncTask::new(Maintenance::RecoverJournal {
             source: store.history_source().clone(),
-            directory,
+            archive: archive.selected().clone(),
+            week: Week::parse(&week).map_err(native_error)?,
+            at,
         }))
     }
 }
@@ -190,9 +221,19 @@ pub fn office_chat_journal_audit(
 }
 
 pub enum Maintenance {
-    Check { file: String },
-    Backup { source: String, destination: String },
-    Orphans { source: Source, directory: String },
+    Check {
+        file: String,
+    },
+    Backup {
+        source: String,
+        destination: String,
+    },
+    RecoverJournal {
+        source: Source,
+        archive: Arc<Archive>,
+        week: Week,
+        at: f64,
+    },
 }
 
 impl Task for Maintenance {
@@ -209,10 +250,12 @@ impl Task for Maintenance {
                 Path::new(source),
                 Path::new(destination),
             )),
-            Self::Orphans { source, directory } => reply(chat_database::orphan_transactions(
+            Self::RecoverJournal {
                 source,
-                Path::new(directory),
-            )),
+                archive,
+                week,
+                at,
+            } => reply(chat_database::recover_archive(source, archive, week, *at)),
         }
     }
 

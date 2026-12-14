@@ -5,36 +5,16 @@ mod tests;
 pub use legacy::{ImportReport, import_legacy};
 
 use super::{
-    Batch, Counts, Error, IndexText, MessageRecord, RoomRecord, Source, Store, WriteMode,
-    check_current, connect, create_private, observed_txns,
+    Batch, Counts, Error, IndexText, MessageRecord, RoomRecord, Store, WriteMode, create_private,
 };
-use crate::chat_journal::{
-    Journal, Kind, field, number, time_order, truthy, units, unvoided_transactions,
-};
+use crate::chat_journal::{Journal, Kind, field, number, time_order, truthy, units};
 use indexmap::IndexMap;
 use reverie_contracts::js_json::{self, Value};
-use rusqlite::OpenFlags;
 use serde::Serialize;
 use std::{fs, io, path::Path};
 
 type Key = Vec<u16>;
 type Messages<'a> = IndexMap<Key, IndexMap<Key, &'a Value>>;
-
-/// Check receipts without borrowing the write connection or holding a SQLite
-/// read transaction while parsing the archive.
-pub fn orphan_transactions(source: &Source, archive: &Path) -> Result<Vec<String>, Error> {
-    let ids = unvoided_transactions(archive)?;
-    if ids.is_empty() {
-        return Ok(ids);
-    }
-    let (reader, selected) = connect(&source.path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    if selected != *source {
-        return Err(Error::Replaced);
-    }
-    let missing = observed_txns(&reader, &ids, false)?;
-    check_current(&source.path, source, &reader)?;
-    Ok(missing)
-}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

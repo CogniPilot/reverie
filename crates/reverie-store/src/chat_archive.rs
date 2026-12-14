@@ -15,7 +15,10 @@ use std::{
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 pub use sweep::{SweepIssue, SweepReport};
@@ -62,6 +65,7 @@ pub struct Archive {
     root: PathBuf,
     last_at: Mutex<Option<HashMap<String, f64>>>,
     swept_on: Mutex<Option<String>>,
+    recovery_pending: AtomicBool,
 }
 
 impl Archive {
@@ -70,6 +74,7 @@ impl Archive {
             root,
             last_at: Mutex::new(None),
             swept_on: Mutex::new(None),
+            recovery_pending: AtomicBool::new(false),
         }
     }
 
@@ -78,24 +83,25 @@ impl Archive {
         if lines.is_empty() {
             return Ok(());
         }
-        let dir = Directory::create_and_lock(&self.root)?;
-        let path = self.root.join(week.plain());
-        let mut opened = open_append(&path)?;
-        let mut entry = Vec::new();
-        if needs_separator(&mut opened.file)? {
-            entry.push(b'\n');
+        self.writer()?.append(week, lines)
+    }
+
+    pub(crate) fn writer(&self) -> io::Result<Writer<'_>> {
+        Ok(Writer::new(self, Directory::create_and_lock(&self.root)?))
+    }
+
+    pub(crate) fn existing_writer(&self) -> io::Result<Option<Writer<'_>>> {
+        match Directory::open_exclusive(&self.root) {
+            Ok(directory) => Ok(Some(Writer::new(self, directory))),
+            Err(error) if error.kind() == io::ErrorKind::NotFound && !self.recovery_pending() => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
         }
-        for line in lines {
-            entry.extend_from_slice(line.as_bytes());
-            entry.push(b'\n');
-        }
-        opened.file.write_all(&entry)?;
-        opened.file.sync_all()?;
-        if opened.created {
-            // Durably publish the name before the database can refer to it.
-            dir.sync()?;
-        }
-        dir.check_current()
+    }
+
+    pub(crate) fn recovery_pending(&self) -> bool {
+        self.recovery_pending.load(Ordering::Acquire)
     }
 
     /// The old JSON room store still uses archive positions to retry a partial drop.
@@ -109,6 +115,72 @@ impl Archive {
             self.append(&week, &week_plan.lines)?;
             last_at.extend(week_plan.newest);
         }
+        Ok(())
+    }
+}
+
+pub(crate) struct Writer<'a> {
+    archive: &'a Archive,
+    directory: Directory,
+    may_have_written: bool,
+}
+
+impl<'a> Writer<'a> {
+    fn new(archive: &'a Archive, directory: Directory) -> Self {
+        Self {
+            archive,
+            directory,
+            may_have_written: false,
+        }
+    }
+
+    pub(crate) fn plain_files(&self) -> io::Result<ArchiveReader> {
+        open_files(&self.directory, true)
+    }
+
+    pub(crate) fn append(&mut self, week: &Week, lines: &[String]) -> io::Result<()> {
+        let path = self.archive.root.join(week.plain());
+        let mut opened = open_append(&path)?;
+        let mut entry = Vec::new();
+        if needs_separator(&mut opened.file)? {
+            entry.push(b'\n');
+        }
+        for line in lines {
+            entry.extend_from_slice(line.as_bytes());
+            entry.push(b'\n');
+        }
+        self.may_have_written = true;
+        opened.file.write_all(&entry)?;
+        opened.file.sync_all()?;
+        if opened.created {
+            // Durably publish the name before the database can refer to it.
+            self.directory.sync()?;
+        }
+        self.directory.check_current()
+    }
+
+    pub(crate) fn may_have_written(&self) -> bool {
+        self.may_have_written
+    }
+
+    pub(crate) fn hold_for_recovery(&self) {
+        // Set under the same directory lock used to publish packed weeks.
+        self.archive.recovery_pending.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn finish_recovery(&self, flush: bool) -> io::Result<()> {
+        self.directory.check_current()?;
+        // If an earlier append wrote bytes before a sync failure, make those
+        // files durable before allowing their receipts to be packed again.
+        if flush {
+            for (_, file, _) in self.plain_files()?.0 {
+                file.sync_all()?;
+            }
+            self.directory.sync()?;
+        }
+        self.archive
+            .recovery_pending
+            .store(false, Ordering::Release);
         Ok(())
     }
 }
@@ -232,6 +304,10 @@ pub fn read_files(root: &Path, plain_only: bool) -> io::Result<ArchiveReader> {
     let Some(dir) = Directory::open_shared(root)? else {
         return Ok(ArchiveReader(Vec::new().into_iter()));
     };
+    open_files(&dir, plain_only)
+}
+
+fn open_files(dir: &Directory, plain_only: bool) -> io::Result<ArchiveReader> {
     let opened = dir
         .entries(plain_only)?
         .into_iter()
@@ -240,7 +316,6 @@ pub fn read_files(root: &Path, plain_only: bool) -> io::Result<ArchiveReader> {
             Ok((entry, file, len))
         })
         .collect::<io::Result<Vec<_>>>()?;
-    drop(dir);
     Ok(ArchiveReader(opened.into_iter()))
 }
 

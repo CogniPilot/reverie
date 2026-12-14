@@ -15,6 +15,7 @@ pub(super) enum IssueKind {
     AlreadyPacked,
     Mismatch,
     Changed,
+    RecoveryPending,
 }
 
 #[derive(Serialize)]
@@ -27,24 +28,33 @@ pub struct SweepIssue {
 pub struct SweepReport {
     packed: Vec<String>,
     issues: Vec<SweepIssue>,
+    deferred: bool,
 }
 
 impl Archive {
     pub fn sweep(&self, day: &str, week: &Week) -> io::Result<SweepReport> {
         let mut last_day = self.swept_on.lock().map_err(|_| poisoned())?;
         let mut report = SweepReport::default();
+        if self.recovery_pending() {
+            report.deferred = true;
+            return Ok(report);
+        }
         if last_day.as_deref() == Some(day) {
             return Ok(report);
         }
-        if let Some(dir) = Directory::open_shared(&self.root)? {
-            let entries = dir.entries(true)?;
-            drop(dir);
-            for entry in entries.into_iter().take_while(|entry| &entry.week < week) {
-                let file = entry.name();
-                match pack(&self.root, &file, compress)? {
-                    None => report.packed.push(file),
-                    Some(kind) => report.issues.push(SweepIssue { file, kind }),
+        let entries = Directory::open_shared(&self.root)?
+            .map(|dir| dir.entries(true))
+            .transpose()?
+            .unwrap_or_default();
+        for entry in entries.into_iter().take_while(|entry| &entry.week < week) {
+            let file = entry.name();
+            match pack(self, &file, compress)? {
+                None => report.packed.push(file),
+                Some(IssueKind::RecoveryPending) => {
+                    report.deferred = true;
+                    return Ok(report);
                 }
+                Some(kind) => report.issues.push(SweepIssue { file, kind }),
             }
         }
         *last_day = Some(day.to_owned());
@@ -109,10 +119,11 @@ impl Plain {
 }
 
 pub(super) fn pack(
-    root: &Path,
+    archive: &Archive,
     name: &str,
     compress: impl FnOnce(&mut File, u64, &mut File) -> io::Result<()>,
 ) -> io::Result<Option<IssueKind>> {
+    let root = &archive.root;
     let path = root.join(name);
     let mut target = OsString::from(name);
     target.push(".gz");
@@ -129,17 +140,20 @@ pub(super) fn pack(
     if !same_bytes(&mut plain.file, plain.generation.len, &mut staged.file) {
         return Ok(Some(IssueKind::Mismatch));
     }
-    publish(root, &path, &target, &plain, &staged)
+    publish(archive, &path, &target, &plain, &staged)
 }
 
 fn publish(
-    root: &Path,
+    archive: &Archive,
     path: &Path,
     target: &Path,
     plain: &Plain,
     staged: &Staged,
 ) -> io::Result<Option<IssueKind>> {
-    let dir = Directory::open_exclusive(root)?;
+    let dir = Directory::open_exclusive(&archive.root)?;
+    if archive.recovery_pending() {
+        return Ok(Some(IssueKind::RecoveryPending));
+    }
     if dir.identity() != plain.root
         || !matches!(fs::symlink_metadata(path), Ok(metadata) if Generation::from(&metadata) == plain.generation)
     {

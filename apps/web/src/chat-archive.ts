@@ -1,5 +1,5 @@
 /** Coordinates the native weekly archive with the office's room and calendar views. */
-import { nativeOffice, type NativeChatArchive } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeChatArchive, type NativeChatDatabase } from './owner-auth/native-module.js';
 import type { ChatMessage, ChatRoom } from './chatroom-store.js';
 
 const DAY_MS = 86_400_000;
@@ -35,7 +35,10 @@ export function zoneWeek(at: number, timeZone?: string): string {
 interface SweepReport {
   packed: string[];
   issues: Array<{ file: string; kind: 'alreadyPacked' | 'mismatch' | 'changed' }>;
+  deferred: boolean;
 }
+
+type JournalOutcome = { status: 'committed' } | { status: 'rejected' | 'held'; reason: string };
 
 const issueText: Record<SweepReport['issues'][number]['kind'], (file: string) => string> = {
   alreadyPacked: (file) => `${file}.gz already exists; leaving ${file} as it is`,
@@ -46,6 +49,7 @@ const issueText: Record<SweepReport['issues'][number]['kind'], (file: string) =>
 export class ChatArchive {
   private archive: NativeChatArchive | undefined;
   private latestSweep: { day: string; done: Promise<string[]> } | undefined;
+  private recovery: Promise<string[]> | undefined;
 
   constructor(readonly dir: string) {}
 
@@ -71,9 +75,19 @@ export class ChatArchive {
     }
   }
 
-  /** Append the database's second record before committing the same change. */
+  /** Append the baseline for a newly imported database. */
   appendSync(week: string, lines: string[]): void {
     if (lines.length) this.native().append(week, lines);
+  }
+
+  commit(database: NativeChatDatabase, request: unknown): JournalOutcome {
+    return JSON.parse(database.commitJournaled(this.native(), JSON.stringify(request))) as JournalOutcome;
+  }
+
+  recover(database: NativeChatDatabase, week: string, at: number): Promise<string[]> {
+    return this.recovery ??= database.recoverJournal(this.native(), week, at)
+      .then((result) => JSON.parse(result) as string[])
+      .finally(() => { this.recovery = undefined; });
   }
 
   sweep(now: number, timeZone?: string): Promise<string[]> {
@@ -85,6 +99,7 @@ export class ChatArchive {
     const run = (this.latestSweep?.done.catch(() => undefined) ?? Promise.resolve()).then(async () => {
       const result = JSON.parse(await this.native().sweep(day, week)) as SweepReport;
       for (const issue of result.issues) console.warn(`[chat-archive] ${issueText[issue.kind](issue.file)}`);
+      if (result.deferred && this.latestSweep?.done === run) this.latestSweep = undefined;
       return result.packed;
     });
     this.latestSweep = { day, done: run };
@@ -95,6 +110,6 @@ export class ChatArchive {
   }
 
   async idle(): Promise<void> {
-    await this.latestSweep?.done.catch(() => undefined);
+    await Promise.allSettled([this.latestSweep?.done, this.recovery]);
   }
 }

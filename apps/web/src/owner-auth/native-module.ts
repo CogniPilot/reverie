@@ -67,7 +67,8 @@ export interface OfficeHistoryFacts {
 
 export interface NativeChatDatabase {
   dispatch(request: string): string;
-  orphanTransactions(directory: string): Promise<string>;
+  commitJournaled(archive: NativeChatArchive, request: string): string;
+  recoverJournal(archive: NativeChatArchive, week: string, at: number): Promise<string>;
   close(): void;
 }
 

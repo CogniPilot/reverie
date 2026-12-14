@@ -6,7 +6,7 @@ import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, writeSync, closeSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, rmdirSync, statSync, writeFileSync, writeSync, closeSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
@@ -32,7 +32,7 @@ let errors: ReturnType<typeof vi.spyOn>;
 let routed: ChatroomService;
 let alerts: string[];
 
-function service(): ChatroomService {
+function service(timeZone: (owner: string | undefined) => string = () => ZONE): ChatroomService {
   return new ChatroomService({
     file,
     database: dbFile,
@@ -40,7 +40,7 @@ function service(): ChatroomService {
     getSession: () => undefined,
     broadcast: () => {},
     now: () => clock++,
-    timeZone: () => ZONE,
+    timeZone,
     alert: (text) => {
       alerts.push(text);
     },
@@ -56,9 +56,18 @@ function legacyRoom(id: string, messages: ChatMessage[], extra: Partial<ChatRoom
   return { id, name: `room-${id}`, createdAt: 1, userReadAt: 0, members: [{ sessionId: 's1', role: 'member', joinedAt: 1 } as never], messages, ...extra };
 }
 
-function writes(db: ChatDb) {
-  const boundary = db as unknown as { commitBatch: (batch: unknown) => void };
-  return { boundary, commit: boundary.commitBatch.bind(boundary) };
+function rejectChatWrites(): () => void {
+  chatFixtureSql(dbFile, `
+    CREATE TRIGGER reject_message BEFORE INSERT ON messages BEGIN SELECT RAISE(ABORT, 'fixture rejects message'); END;
+    CREATE TRIGGER reject_rename BEFORE UPDATE ON rooms BEGIN SELECT RAISE(ABORT, 'fixture rejects rename'); END;
+  `);
+  return () => { chatFixtureSql(dbFile, 'DROP TRIGGER reject_message; DROP TRIGGER reject_rename;'); };
+}
+
+function weekBoundaryService(): ChatroomService {
+  // Still Sunday in the office's default zone, Monday for the room's owner.
+  clock = Date.UTC(2026, 9, 18, 11);
+  return service((owner) => owner ? 'Pacific/Kiritimati' : 'UTC');
 }
 
 function open<T>(path: string, fn: (db: ChatDb) => T): T {
@@ -296,16 +305,7 @@ describe('chat database', () => {
     await s.init();
     const room = s.createRoom('r', undefined);
     s.post(room.id, { kind: 'user', name: 'Owner' }, 'kept', 'all', { deliver: false });
-    const db = (s as unknown as { db: ChatDb }).db;
-    const { boundary, commit } = writes(db);
-    let fail = true;
-    boundary.commitBatch = (batch) => {
-      if (fail) {
-        fail = false;
-        throw new Error('disk I/O error');
-      }
-      commit(batch);
-    };
+    const restoreWrites = rejectChatWrites();
     expect(() => s.post(room.id, { kind: 'user', name: 'Owner' }, 'lost', 'all', { deliver: false })).toThrow(
       expect.objectContaining({ code: 'UNAVAILABLE' })
     );
@@ -313,10 +313,10 @@ describe('chat database', () => {
     expect(s.room(room.id)).toBe(s.rooms()[0]);
     expect(errors).toHaveBeenCalledWith(expect.stringContaining('commit failed'), expect.anything());
     // A failed rename goes back too.
-    fail = true;
     expect(() => s.renameRoom(room.id, 'renamed')).toThrow(expect.objectContaining({ code: 'UNAVAILABLE' }));
     expect(s.rooms()[0].name).toBe('r');
 
+    restoreWrites();
     s.post(room.id, { kind: 'user', name: 'Owner' }, 'again', 'all', { deliver: false });
     await s.stop();
     const again = service();
@@ -335,26 +335,26 @@ describe('chat database', () => {
   });
 
   it('if the void line cannot be written either, writes stop (fail closed), reads go on, and writes reopen by themselves', async () => {
-    const s = service();
+    const s = weekBoundaryService();
     await s.init();
-    const room = s.createRoom('r', undefined);
-    s.post(room.id, { kind: 'user', name: 'Owner' }, 'kept', 'all', { deliver: false });
-    const db = (s as unknown as { db: ChatDb }).db;
+    const room = s.createRoom('r', 'east');
     const archive = (s as unknown as { archive: ChatArchive }).archive;
-    const { boundary, commit } = writes(db);
-    boundary.commitBatch = () => { throw new Error('disk I/O error'); };
-    const append = archive.appendSync.bind(archive);
-    archive.appendSync = (week: string, lines: string[]) => {
-      if (lines.some((l) => l.includes('"kind":"void"'))) throw new Error('ENOSPC');
-      append(week, lines);
-    };
+    s.post(room.id, { kind: 'user', name: 'Owner' }, 'kept', 'all', { deliver: false });
+    await archive.idle();
+    const restoreWrites = rejectChatWrites();
+    const blocked = join(archiveDir, '2026-W42.jsonl');
+    mkdirSync(blocked, { mode: 0o700 });
     expect(() => s.post(room.id, { kind: 'user', name: 'Owner' }, 'lost', 'all', { deliver: false })).toThrow(expect.objectContaining({ code: 'UNAVAILABLE' }));
     expect(errors).toHaveBeenCalledWith(expect.stringContaining('WRITES CLOSED'), expect.anything());
     await vi.waitFor(() => expect(alerts).toEqual([expect.stringMatching(/^Chat is read-only/)]));
     // Until a retry has voided it, the archive holds a txn the database never committed: a rebuild would bring back
     // the lost post, so no write is taken.
-    const lost = readArchive(archiveDir).lines.find((l) => l.kind === undefined && l.message.text === 'lost')!;
-    expect(readArchive(archiveDir, { standingOnly: true }).lines).toContainEqual(lost);
+    const lost = readFileSync(join(archiveDir, '2026-W43.jsonl'), 'utf8').trim().split('\n')
+      .map((line) => JSON.parse(line) as { txn: string; message?: { text: string } })
+      .find((line) => line.message?.text === 'lost')!;
+    expect(lost.txn).toBeTruthy();
+    expect(await archive.sweep(Date.UTC(2026, 9, 26), 'UTC')).toEqual([]);
+    expect(existsSync(join(archiveDir, '2026-W43.jsonl.gz'))).toBe(false);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(console, 'log').mockImplementation(() => {});
     await new Promise((resolve) => setTimeout(resolve, 120));
@@ -363,8 +363,8 @@ describe('chat database', () => {
     // The disk is fine again: the next retry voids that txn (the database never committed it), logs it, and writes open
     // again without a restart.
     errors.mockClear();
-    boundary.commitBatch = commit;
-    archive.appendSync = append;
+    restoreWrites();
+    rmdirSync(blocked);
     await vi.waitFor(() => expect(alerts.at(-1)).toMatch(/^Chat works again/), { timeout: 5_000 });
     expect(alerts.join('\n')).not.toMatch(/restart/i);
     expect(errors).toHaveBeenCalledWith(expect.stringContaining(`voided 1 archive txn(s) the database never committed (writes closed or a crash mid-commit): ${lost.txn}`));
@@ -373,7 +373,7 @@ describe('chat database', () => {
     await s.stop();
     const lines = readArchive(archiveDir).lines;
     expect(lines.filter((l) => l.kind === 'void').map((l) => l.txn)).toEqual([lost.txn]);
-    expect(readArchive(archiveDir, { standingOnly: true }).lines).not.toContainEqual(lost);
+    expect(readArchive(archiveDir, { standingOnly: true }).lines).not.toContainEqual(expect.objectContaining({ txn: lost.txn }));
     rebuildFromArchive(archiveDir, join(dir, 'rebuilt.db'));
     expect(open(dbFile, (live) => open(join(dir, 'rebuilt.db'), (rebuilt) => compareDbs(live, rebuilt)))).toEqual({ rooms: [], messages: [] });
     expect(open(join(dir, 'rebuilt.db'), (d) => d.counts().messages)).toBe(2);
@@ -440,34 +440,27 @@ describe('chat database', () => {
   });
 
   it('a void that still cannot be written at start keeps writes closed until a retry can write it', async () => {
-    const s = service();
+    const s = weekBoundaryService();
     await s.init();
-    const room = s.createRoom('r', undefined);
-    const db = (s as unknown as { db: ChatDb }).db;
-    writes(db).boundary.commitBatch = () => { throw new Error('database is locked'); };
-    const archive = (s as unknown as { archive: ChatArchive }).archive;
-    const append = archive.appendSync.bind(archive);
-    archive.appendSync = (week: string, lines: string[]) => {
-      if (lines.some((l) => l.includes('"kind":"void"'))) throw new Error('ENOSPC');
-      append(week, lines);
-    };
-    expect(() => s.post(room.id, { kind: 'user', name: 'Owner' }, 'lost', 'all', { deliver: false })).toThrow(expect.objectContaining({ code: 'UNAVAILABLE' }));
-    db.close();
-
-    // The disk is still full at the restart.
-    const spy = vi.spyOn(ChatArchive.prototype, 'appendSync').mockImplementation(() => {
-      throw new Error('ENOSPC');
-    });
+    const room = s.createRoom('r', 'east');
+    await s.stop();
+    new ChatArchive(archiveDir).appendSync('2026-W43', [JSON.stringify({
+      roomId: room.id, room: room.name, txn: 'crash-before-receipt', archivedAt: clock,
+      message: msg(room.id, 'lost', clock, 'lost'),
+    })]);
+    const blocked = join(archiveDir, '2026-W42.jsonl');
+    mkdirSync(blocked, { mode: 0o700 });
     errors.mockClear();
-    const restarted = service();
+    const restarted = weekBoundaryService();
     await restarted.init();
     expect(errors).toHaveBeenCalledWith(expect.stringContaining('WRITES CLOSED: the archive has txn(s)'), expect.anything());
     await vi.waitFor(() => expect(alerts.at(-1)).toMatch(/^Chat is read-only/));
     expect(() => restarted.post(room.id, { kind: 'user', name: 'Owner' }, 'x', 'all', { deliver: false })).toThrow(/read-only for now/);
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     vi.spyOn(console, 'log').mockImplementation(() => {});
-    spy.mockRestore();
+    rmdirSync(blocked);
     await vi.waitFor(() => expect(alerts.at(-1)).toMatch(/^Chat works again/), { timeout: 5_000 });
+    expect(readArchive(archiveDir, { standingOnly: true }).lines).not.toContainEqual(expect.objectContaining({ txn: 'crash-before-receipt' }));
     restarted.post(room.id, { kind: 'user', name: 'Owner' }, 'x', 'all', { deliver: false });
     await restarted.stop();
   });
@@ -497,13 +490,11 @@ describe('chat database', () => {
     });
     await routed.init();
     const room = routed.createRoom('r', undefined);
-    const db = (routed as unknown as { db: ChatDb }).db;
-    writes(db).boundary.commitBatch = () => {
-      throw new Error('disk full');
-    };
+    const restoreWrites = rejectChatWrites();
     const res = await harness.app.inject({ method: 'POST', url: `/api/chatrooms/${room.id}/messages`, payload: { text: 'hi' } });
     expect(res.statusCode).toBe(503);
     expect(routed.rooms()[0].messages).toEqual([]);
+    restoreWrites();
     await routed.stop();
     await harness.app.close();
   });

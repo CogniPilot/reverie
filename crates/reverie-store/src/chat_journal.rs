@@ -99,12 +99,11 @@ fn blank(line: &str) -> bool {
 }
 
 fn scan(
-    dir: &Path,
-    plain_only: bool,
+    files: chat_archive::ArchiveReader,
     mut visit: impl FnMut(Record, &str) -> Result<(), Error>,
 ) -> Result<usize, Error> {
     let mut torn = 0;
-    for file in chat_archive::read_files(dir, plain_only)? {
+    for file in files {
         for line in file?.split('\n').filter(|line| !blank(line)) {
             let Some(record) = decode_line(line)? else {
                 torn += 1;
@@ -138,7 +137,7 @@ pub(crate) struct Journal {
 impl Journal {
     pub(crate) fn read(dir: &Path) -> Result<Self, Error> {
         let mut entries = Vec::new();
-        let torn = scan(dir, false, |record, _| {
+        let torn = scan(chat_archive::read_files(dir, false)?, |record, _| {
             entries.push(record);
             Ok(())
         })?;
@@ -184,7 +183,7 @@ struct AuditLine {
 /// retains all ECMAScript numbers and escaped UTF-16 in the inspection view.
 pub fn audit_json(dir: &Path, plain_only: bool, standing_only: bool) -> Result<String, Error> {
     let mut lines = Vec::new();
-    let torn = scan(dir, plain_only, |record, raw| {
+    let torn = scan(chat_archive::read_files(dir, plain_only)?, |record, raw| {
         lines.push(AuditLine {
             at: record.at,
             kind: record.kind,
@@ -215,11 +214,13 @@ pub fn audit_json(dir: &Path, plain_only: bool, standing_only: bool) -> Result<S
 /// Keep the first chronological appearance of each candidate receipt while
 /// collecting voids from the active plain journals. Packed weeks can predate
 /// the database receipt history after an upgrade or an old archive rebuild.
-pub(crate) fn unvoided_transactions(dir: &Path) -> Result<Vec<String>, Error> {
+pub(crate) fn unvoided_transactions(
+    files: chat_archive::ArchiveReader,
+) -> Result<Vec<String>, Error> {
     let mut voided = HashSet::new();
     let mut positions = HashMap::new();
     let mut ordinal = 0;
-    scan(dir, true, |record, _| {
+    scan(files, |record, _| {
         if record.txn().is_none() && truthy(field(&record.value, "txn")) {
             return Err(Error::Limit(
                 "Chat journal has a non-string transaction identity",

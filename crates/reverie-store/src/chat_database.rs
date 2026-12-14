@@ -1,17 +1,17 @@
 //! The installed chat database, shared by Office transport and maintenance.
 mod backup;
+mod journaled;
 mod read;
 mod recovery;
 #[cfg(test)]
 mod tests;
 
 pub use backup::{backup, check_file};
+pub use journaled::{JournalOutcome, JournalPlan, recover_archive};
 pub use read::{
     Contents, Cursor, HistoryWindow, NoticeBudget, NoticePage, SearchCursor, SearchPage, StoredRoom,
 };
-pub use recovery::{
-    ImportReport, RebuildReport, import_legacy, orphan_transactions, rebuild_from_archive,
-};
+pub use recovery::{ImportReport, RebuildReport, import_legacy, rebuild_from_archive};
 
 use crate::chat_history::{self, Source};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};

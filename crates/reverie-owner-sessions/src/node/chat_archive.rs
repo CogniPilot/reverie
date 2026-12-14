@@ -10,6 +10,12 @@ pub struct OfficeChatArchive {
     archive: Arc<Archive>,
 }
 
+impl OfficeChatArchive {
+    pub(super) fn selected(&self) -> &Arc<Archive> {
+        &self.archive
+    }
+}
+
 #[napi]
 impl OfficeChatArchive {
     #[napi(constructor)]

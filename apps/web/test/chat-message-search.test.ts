@@ -80,10 +80,9 @@ describe('indexed channel search', () => {
       const page = db.searchMessages(['a', 'b'], 'needle');
       expect(page.hits).toHaveLength(2); expect(page.hits[0].roomId).toBe('b');
       expect(page.hits.every(hit => hit.text.length <= 2000)).toBe(true);
-      const prepare = vi.spyOn(db.db, 'prepare');
       expect(() => db.historyWindow('a', 'same', { older: 5, newer: 5, include: true })).toThrow('bounded response');
-      expect(prepare.mock.calls.some(([query]) => query.startsWith('SELECT data'))).toBe(false);
-      prepare.mockRestore();
+      expect(db.historyWindow('a', 'same', { older: 5, newer: 5, include: false })?.messages).toEqual([]);
+      expect(db.historyWindow('b', 'same', { older: 0, newer: 0, include: true })?.messages).toHaveLength(1);
       expect(db.searchMessages(['a', 'b'], 'needle', { at: 1, id: 'same', roomId: 'b' }).hits.map(hit => hit.roomId)).toEqual(['a']);
       db.sync([a], 1000);
       // The route supplies only current room IDs; retained removed-room DB rows never expand that set.
@@ -152,7 +151,9 @@ describe('human search route', () => {
       expect((await h.app.inject({ method: 'GET', url: `/api/chatrooms/search?q=needle&roomId=${a.id}`, cookies })).json().data.hits.map((hit: { id: string }) => hit.id)).toEqual([own.id]);
       expect((await h.app.inject({ method: 'GET', url: `/api/chatrooms/search?q=needle&roomId=${b.id}`, cookies })).statusCode).toBe(404);
       expect((await h.app.inject({ method: 'GET', url: `/api/chatrooms/${b.id}/history/anything?page=around`, cookies })).statusCode).toBe(404);
-      const feature = await h.app.inject({ method: 'GET', url: '/api/chatrooms', cookies }); expect(feature.json().data.features.search).toBe(true);
+      const feature = await h.app.inject({ method: 'GET', url: '/api/chatrooms', cookies });
+      expect(feature.statusCode).toBe(200);
+      expect(feature.json().data.features.search).toBe(true);
       // Real limited-account policy executes before the route even when global owner enforcement is off.
       const originalSession = auth.session.bind(auth);
       const sessionFixture = vi.spyOn(auth, 'session').mockImplementation(token => token === 'synthetic-limited' ? { restricted: false, role: 'limited' } : originalSession(token));

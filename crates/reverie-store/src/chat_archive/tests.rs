@@ -53,7 +53,7 @@ fn keeps_the_plain_file_when_an_append_lands_during_compression() {
     let archive = Archive::new(f.0.clone());
     let week = Week::parse("2026-W40").unwrap();
     archive.append(&week, &["one".to_owned()]).unwrap();
-    let outcome = pack(&f.0, &week.plain(), |source, len, staged| {
+    let outcome = pack(&archive, &week.plain(), |source, len, staged| {
         archive.append(&week, &["two".to_owned()])?;
         compress(source, len, staged)
     })
@@ -64,12 +64,29 @@ fn keeps_the_plain_file_when_an_append_lands_during_compression() {
 }
 
 #[test]
+fn an_unresolved_write_fences_publication_of_an_already_staged_week() {
+    let f = Fixture::new();
+    let archive = Archive::new(f.0.clone());
+    let week = Week::parse("2026-W40").unwrap();
+    archive.append(&week, &["in doubt".to_owned()]).unwrap();
+    let outcome = pack(&archive, &week.plain(), |source, len, staged| {
+        compress(source, len, staged)?;
+        archive.writer()?.hold_for_recovery();
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(outcome, Some(IssueKind::RecoveryPending));
+    assert_eq!(fs::read(f.0.join(week.plain())).unwrap(), b"in doubt\n");
+    assert_eq!(fs::read_dir(&f.0).unwrap().count(), 1);
+}
+
+#[test]
 fn keeps_the_plain_file_when_the_staged_bytes_do_not_match() {
     let f = Fixture::new();
     let archive = Archive::new(f.0.clone());
     let week = Week::parse("2026-W40").unwrap();
     archive.append(&week, &["original".to_owned()]).unwrap();
-    let outcome = pack(&f.0, &week.plain(), |_, _, staged| {
+    let outcome = pack(&archive, &week.plain(), |_, _, staged| {
         let mut encoder = GzEncoder::new(staged, Compression::default());
         encoder.write_all(b"not the original\n")?;
         encoder.finish()?;
@@ -88,7 +105,7 @@ fn publication_never_replaces_a_competing_gzip_name() {
     let week = Week::parse("2026-W40").unwrap();
     let packed = f.0.join("2026-W40.jsonl.gz");
     archive.append(&week, &["original".to_owned()]).unwrap();
-    let outcome = pack(&f.0, &week.plain(), |source, len, staged| {
+    let outcome = pack(&archive, &week.plain(), |source, len, staged| {
         compress(source, len, staged)?;
         fs::write(&packed, b"competing")
     })

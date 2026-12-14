@@ -19,6 +19,7 @@
  */
 
 import fs from 'node:fs';
+import type { ChatArchive } from './chat-archive.js';
 import { nativeOffice, type NativeChatDatabase } from './owner-auth/native-module.js';
 import { shownMessage, type ChatMessage, type ChatRoom } from './chatroom-store.js';
 
@@ -40,18 +41,10 @@ export async function integrityCheckOffThread(file: string): Promise<Array<{ int
   }
 }
 
-/**
- * A sync that wrote nothing to the database. `journaled`: its lines (all carrying one `txn`) did
- * reach the archive files, so a `void` line for that txn must follow.
- */
+/** The native coordinator could not accept the write. Held writes require reconciliation. */
 export class ChatDbSyncError extends ChatDbError {
-  constructor(
-    message: string,
-    readonly changes: SyncChanges,
-    readonly journaled: boolean,
-    options?: { cause?: unknown }
-  ) {
-    super(message, options);
+  constructor(message: string, readonly held: boolean) {
+    super(message);
   }
 }
 
@@ -69,10 +62,31 @@ export type JournalLine =
   | { kind: 'room-deleted'; txn?: string; roomId: string; archivedAt: number }
   | { kind: 'void'; txn: string; archivedAt: number };
 
-export interface SyncChanges {
+interface SyncChanges {
   rooms: RoomRow[];
   messages: Array<{ room: ChatRoom; message: ChatMessage }>;
   deletedRooms: string[];
+}
+
+interface JournalCommit {
+  archive: ChatArchive;
+  at: number;
+  defaultWeek: string;
+  weekFor(owner: string | undefined): string;
+}
+
+function journalPlan(changes: SyncChanges, journal: JournalCommit) {
+  const changed = new Map<string, RoomRow>();
+  for (const room of changes.rooms) changed.set(room.id, room);
+  for (const { room } of changes.messages) changed.set(room.id, room);
+  const weeks = new Map<string | undefined, string>([[undefined, journal.defaultWeek]]);
+  const rooms = [...changed.values()].map((room) => {
+    const week = weeks.get(room.owner) ?? journal.weekFor(room.owner);
+    weeks.set(room.owner, week);
+    const name = Array.from({ length: room.name.length }, (_, i) => room.name.charCodeAt(i));
+    return { id: room.id, week, name };
+  });
+  return { at: journal.at, defaultWeek: journal.defaultWeek, rooms };
 }
 
 function roomRow(room: ChatRoom): RoomRow {
@@ -99,7 +113,6 @@ interface StoredBatch {
   rooms: RoomRecord[];
   messages: MessageRecord[];
   deletedRooms: string[];
-  txn?: string;
 }
 interface HistoryCursor { at: number; id: string }
 type SearchCursor = HistoryCursor & { roomId: string };
@@ -153,10 +166,6 @@ export class ChatDb {
     }
   }
 
-  private commitBatch(batch: StoredBatch): void {
-    this.request({ op: 'commit', batch });
-  }
-
   searchMessages(rooms: string[], query: string, before?: SearchCursor): SearchPage {
     return this.request({ op: 'search', rooms, query: Buffer.from(query).toString('utf8'), before });
   }
@@ -175,9 +184,9 @@ export class ChatDb {
     return { ...value, messages: value.messages.map(raw => shownMessage(JSON.parse(raw) as ChatMessage)) };
   }
 
-  async orphanTransactions(directory: string): Promise<string[]> {
+  async recoverJournal(archive: ChatArchive, week: string, at: number): Promise<string[]> {
     try {
-      return JSON.parse(await this.storage.orphanTransactions(directory)) as string[];
+      return await archive.recover(this.storage, week, at);
     } catch (error) {
       throw new ChatDbError((error as Error).message, { cause: error });
     }
@@ -205,6 +214,8 @@ export class ChatDb {
 
   loadRooms(window: number): ChatRoom[] {
     const rooms = this.request<StoredRoom[]>({ op: 'rooms', limit: window }).map(roomView);
+    this.savedRooms.clear();
+    this.savedMessages.clear();
     for (const room of rooms) {
       this.savedRooms.set(room.id, JSON.stringify(roomRow(room)));
       this.savedMessages.set(room.id, new Map(room.messages.map(message => [message.id, JSON.stringify(message)])));
@@ -213,14 +224,10 @@ export class ChatDb {
   }
 
   /**
-   * Write what changed in `rooms` since the last sync, in one transaction; `journal` (the archive's
-   * second copy) sees the changes first, and if it throws nothing is written. Once committed, each
-   * room's messages past `window` leave memory (they stay in the database). With `touched`, only those
-   * rooms are compared (a full compare stringifies every message held); removed rooms are always found.
-   * `txn` (the id on the journaled lines) is recorded in the same transaction, so after a crash or a
-   * failed void the archive's txns can be checked against what was committed. Returns the changes.
+   * Compare the selected rooms, always detect removals, and send changes to the native store.
+   * Trim messages from the in-memory window after the store accepts the batch.
    */
-  sync(rooms: readonly ChatRoom[], window: number, journal?: (changes: SyncChanges) => void, touched?: ReadonlySet<string>, txn?: string): SyncChanges {
+  sync(rooms: readonly ChatRoom[], window: number, journal?: JournalCommit, touched?: ReadonlySet<string>): void {
     const changes: SyncChanges = { rooms: [], messages: [], deletedRooms: [] };
     const roomJson = new Map<string, string>();
     const messageJson: string[] = [];
@@ -246,20 +253,16 @@ export class ChatDb {
     for (const id of this.savedRooms.keys()) if (!live.has(id)) changes.deletedRooms.push(id);
 
     if (changes.rooms.length || changes.messages.length || changes.deletedRooms.length) {
-      try {
-        journal?.(changes);
-      } catch (err) {
-        throw new ChatDbSyncError(`chat archive append failed: ${(err as Error).message}`, changes, false, { cause: err });
-      }
-      try {
-        this.commitBatch({
-          rooms: [...roomJson].map(([id, data]) => ({ id, data })),
-          messages: changes.messages.map(({ room, message }, i) => storedMessage(room.id, message, messageJson[i])),
-          deletedRooms: changes.deletedRooms,
-          txn,
-        });
-      } catch (err) {
-        throw new ChatDbSyncError(`chat database commit failed: ${(err as Error).message}`, changes, true, { cause: err });
+      const batch: StoredBatch = {
+        rooms: [...roomJson].map(([id, data]) => ({ id, data })),
+        messages: changes.messages.map(({ room, message }, i) => storedMessage(room.id, message, messageJson[i])),
+        deletedRooms: changes.deletedRooms,
+      };
+      if (journal) {
+        const outcome = journal.archive.commit(this.storage, { batch, plan: journalPlan(changes, journal) });
+        if (outcome.status !== 'committed') throw new ChatDbSyncError(outcome.reason, outcome.status === 'held');
+      } else {
+        this.request({ op: 'commit', batch });
       }
       for (const [id, json] of roomJson) this.savedRooms.set(id, json);
       changes.messages.forEach(({ room, message }, i) => {
@@ -280,7 +283,6 @@ export class ChatDb {
       const saved = this.savedMessages.get(room.id);
       for (const message of room.messages.splice(0, over)) saved?.delete(message.id);
     }
-    return changes;
   }
 
   /** The rooms as last committed, each with the messages memory held then: what memory goes back to when a sync fails. */

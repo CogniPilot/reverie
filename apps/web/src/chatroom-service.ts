@@ -57,7 +57,7 @@ import {
 import { LastSeenStore, type SeenMark } from './chatroom-last-seen.js';
 import { PendingDeliveryStore } from './chatroom-pending-delivery.js';
 import { ChatArchive, zoneWeek } from './chat-archive.js';
-import { ChatDb, ChatDbRefusal, ChatDbSyncError, importLegacy, readArchive, type JournalLine, type SyncChanges } from './chat-db.js';
+import { ChatDb, ChatDbRefusal, ChatDbSyncError, importLegacy, readArchive, type JournalLine } from './chat-db.js';
 import { sharedAttachmentPath } from './shared-attachments.js';
 import { ChatroomDelivery, buildBriefing, paneAcceptsChat, modePollsChat, roomLabel, senderLabel, wakeRecipients, isAddressedVoiceTurn, renderForRecipient, DELIVERY_WAIT_TEXT, replyHintFor, pollSummary, attachmentLabels, type DeliverySession, type DeliveryWaitReason } from './chatroom-delivery.js';
 import { quoteForPane, quotedCutPoint, QUOTE_CLOSE } from './pane-quote.js';
@@ -1241,7 +1241,10 @@ export class ChatroomService {
     try {
       if (this.reopen.delivery) await this.reopenDelivery();
       if (this.reopen.archive) {
-        await this.voidOrphanTxns();
+        await this.recoverJournal();
+        if (this.stopping) return;
+        // A transaction with an uncertain receipt may have committed.
+        this.store.reset(this.db!.loadRooms(MAX_MESSAGES_PER_ROOM));
         this.reopen.archive = false;
       }
     } catch (error) {
@@ -1376,8 +1379,7 @@ export class ChatroomService {
         // Logged by syncDatabase.
       }
     }
-    // Any commit above, the last full compare included, may have started a gzip sweep that is still
-    // writing into the archive directory.
+    // Wait for native archive maintenance, including a sweep from the final compare.
     await this.archive.idle();
     this.db?.close();
     this.db = undefined;
@@ -1514,7 +1516,7 @@ export class ChatroomService {
 
   private async voidOrphans(): Promise<void> {
     try {
-      await this.voidOrphanTxns();
+      await this.recoverJournal();
     } catch (err) {
       if (this.stopping) return;
       const reason = 'the archive has txn(s) the database did not commit, and they could not be voided';
@@ -1524,14 +1526,14 @@ export class ChatroomService {
   }
 
   /** Reconcile the active journals before accepting another database write. */
-  private async voidOrphanTxns(): Promise<void> {
+  private async recoverJournal(): Promise<void> {
+    if (this.stopping) return;
     const db = this.db!;
-    const orphans = await db.orphanTransactions(this.archive.dir);
+    const now = this.now();
+    const orphans = await db.recoverJournal(this.archive, zoneWeek(now, this.deps.timeZone?.(undefined)), now);
     if (this.stopping) return;
     if (this.db !== db || !db.historyCurrent()) throw new Error('Chat database changed during journal recovery');
     if (!orphans.length) return;
-    const now = this.now();
-    this.appendJournal(orphans.map((txn) => ({ kind: 'void', txn, archivedAt: now })), now);
     console.error(`[chatroom] voided ${orphans.length} archive txn(s) the database never committed (writes closed or a crash mid-commit): ${orphans.join(', ')}`);
   }
 
@@ -1577,11 +1579,8 @@ export class ChatroomService {
   }
 
   /**
-   * Commit what changed (in `roomId` only, when given) to the database, its copy to the archive files
-   * first, under one txn id; the window trims after. If it cannot be committed, memory goes back to
-   * what is (no one may read what a restart would lose), a `void` line for the txn follows its archive
-   * lines, and the caller gets UNAVAILABLE (503). If even the void line cannot be written, the archive
-   * holds a change the database does not, so writes stop until a restart (fail closed).
+   * Publish a change in memory after the native commit. An unresolved receipt
+   * holds writes until journal recovery finishes.
    */
   private syncDatabase(roomId?: string): void {
     const now = this.now();
@@ -1590,45 +1589,26 @@ export class ChatroomService {
       this.store.reset(db.committed());
       throw new ChatroomError(`Chat is read-only for now: ${this.writesClosed}`, 'UNAVAILABLE');
     }
-    const txn = randomUUID();
+    const timeZone = this.deps.timeZone?.(undefined);
     try {
-      db.sync(this.store.list(), MAX_MESSAGES_PER_ROOM, (changes) => this.journal(changes, now, txn), roomId ? new Set([roomId]) : undefined, txn);
+      db.sync(this.store.list(), MAX_MESSAGES_PER_ROOM, {
+        archive: this.archive,
+        at: now,
+        defaultWeek: zoneWeek(now, timeZone),
+        weekFor: (owner) => zoneWeek(now, this.deps.timeZone?.(owner)),
+      }, roomId ? new Set([roomId]) : undefined);
     } catch (err) {
       this.store.reset(db.committed());
-      if (err instanceof ChatDbSyncError && err.journaled) {
-        try {
-          this.appendJournal([{ kind: 'void', txn, archivedAt: now }], now);
-        } catch (voidErr) {
-          const reason = `the archive has txn ${txn}, which the database did not commit, and it could not be voided`;
-          console.error(`[chatroom] WRITES CLOSED: ${reason}. Chat stays readable; the office tries again by itself.`, voidErr);
-          this.holdWrites(reason, 'archive', CLOSED_ALERT);
-        }
+      if (err instanceof ChatDbSyncError && err.held) {
+        const reason = 'the archive has an unresolved transaction';
+        console.error(`[chatroom] WRITES CLOSED: ${reason}. Chat stays readable; the office tries again by itself.`, err);
+        this.holdWrites(reason, 'archive', CLOSED_ALERT);
+        throw new ChatroomError('Chat is read-only while the office checks whether that change was saved.', 'UNAVAILABLE');
       }
       console.error('[chatroom] chat database commit failed; the change was undone in memory:', err);
       throw new ChatroomError('The chat database could not save that change, so nothing was kept. Try again.', 'UNAVAILABLE');
     }
-    void this.archive.sweep(now, this.deps.timeZone?.(undefined)).catch((err) => console.warn('[chat-archive] gzip of ended weeks failed (kept as plain files):', err));
-  }
-
-  private journal(changes: SyncChanges, now: number, txn: string): void {
-    const lines: JournalLine[] = [];
-    for (const data of changes.rooms) lines.push({ kind: 'room', txn, roomId: data.id, archivedAt: now, data });
-    for (const { room, message } of changes.messages) lines.push({ txn, roomId: room.id, room: room.name, archivedAt: now, message });
-    for (const roomId of changes.deletedRooms) lines.push({ kind: 'room-deleted', txn, roomId, archivedAt: now });
-    this.appendJournal(lines, now);
-  }
-
-  /** Lines to the week file of `now` in the zone of each room's owner (a removed room's: the default zone). */
-  private appendJournal(lines: JournalLine[], now: number): void {
-    const byWeek = new Map<string, string[]>();
-    for (const line of lines) {
-      const owner = line.kind === 'room' ? line.data.owner : line.kind === 'void' ? undefined : this.store.get(line.roomId)?.owner;
-      const week = zoneWeek(now, this.deps.timeZone?.(owner));
-      const group = byWeek.get(week) ?? [];
-      group.push(JSON.stringify(line));
-      byWeek.set(week, group);
-    }
-    for (const [week, group] of byWeek) this.archive.appendSync(week, group);
+    void this.archive.sweep(now, timeZone).catch((err) => console.warn('[chat-archive] gzip of ended weeks failed (kept as plain files):', err));
   }
 
   /** Messages whose author was already told how car mode played them (see playbackNotice), oldest first. */
