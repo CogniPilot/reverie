@@ -3,6 +3,8 @@ import { createHash } from 'node:crypto';
 import {
   DockerWorkerIdentityAuthentication,
   DOCKER_WORKER_IDENTITY_HEADER,
+  captureDockerWorkerPlanRequestContinuation,
+  requireDockerWorkerPlanRequestContinuation,
   type DockerWorkerIdentityBinding,
   type DockerWorkerIdentityRequest,
 } from '../src/docker-worker-identity.js';
@@ -203,6 +205,18 @@ describe('bound Docker callback identity', () => {
     expect(identity.current()).toBe(false);
     expect(f.auth.capture(f.request)).toBeUndefined();
     expect(() => f.auth.issue(binding, () => true)).toThrow('provisioning refused');
+  });
+  it('retains a plan continuation through a selection change and revokes it when the issuer evidence changes', () => {
+    const f = fixture();
+    const identity = f.auth.capture(f.request)!;
+    const continuation = captureDockerWorkerPlanRequestContinuation(identity);
+    f.select(undefined);
+    expect(identity.current()).toBe(false);
+    expect(() => requireDockerWorkerPlanRequestContinuation(continuation)).not.toThrow();
+    f.request.headers.authorization = 'synthetic';
+    expect(() => requireDockerWorkerPlanRequestContinuation(continuation)).toThrow('issuer changed');
+    delete f.request.headers.authorization;
+    expect(() => requireDockerWorkerPlanRequestContinuation(continuation)).toThrow('issuer changed');
   });
   it('requires the original provisioning action before and after signing', () => {
     const f = fixture();

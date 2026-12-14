@@ -23,6 +23,8 @@ import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { ownerFor } from '../src/web/route-helpers.js';
 import type { SessionPort } from '../src/web/ports/session-port.js';
 import { registerBoardRoutes } from '../src/web/routes/board-routes.js';
+import { registerEmployeeJournalRoutes } from '../src/web/routes/employee-journal-routes.js';
+import { EmployeeJournalStore } from '../src/employee-journal.js';
 import { BoardStore } from '../src/board-store.js';
 import { CompanyStore } from '../src/company-store.js';
 import { CompanyService } from '../src/company-service.js';
@@ -51,7 +53,7 @@ async function fixture(
   policy: 'off' | 'log' | 'enforce',
   password = true,
   register = true,
-  transport: { requireMachineProof?: boolean; basePath?: string; owner?: boolean; board?: boolean } = {}
+  transport: { requireMachineProof?: boolean; basePath?: string; owner?: boolean; board?: boolean; journal?: boolean } = {}
 ) {
   if (password) process.env.REVERIE_PASSWORD = 'synthetic-password';
   else delete process.env.REVERIE_PASSWORD;
@@ -66,7 +68,7 @@ async function fixture(
   const basePath = transport.basePath ?? '';
   const ctx = {
     sessions: new Map([
-      [binding.sessionId, { id: binding.sessionId, owner: undefined }],
+      [binding.sessionId, { id: binding.sessionId, owner: undefined, ...(transport.journal ? { pid: 123 } : {}) }],
       [stranger, { id: stranger, owner: undefined }],
     ]),
   } as unknown as SessionPort;
@@ -148,6 +150,24 @@ async function fixture(
       audit: async () => unavailable(),
     });
   }
+  if (transport.journal) {
+    const journal = EmployeeJournalStore.open(':memory:');
+    app.addHook('onClose', async () => journal.close());
+    const employee = EmployeeSchema.parse({
+      id: binding.employeeId, sessionId: binding.sessionId, sessionGeneration: binding.sessionGeneration,
+      name: 'Synthetic employee', icon: 'S', position: 'Employee', expertise: ['testing'], createdAt: 1,
+    });
+    registerEmployeeJournalRoutes(app, ctx, {
+      verifiedOwner: () => false,
+      agentSession: (request) => {
+        const caller = callerOf(request, { service, ctx });
+        return caller.kind === 'agent' ? caller.session : undefined;
+      },
+      company: () => ({ employees: [employee] }),
+      journal: () => journal,
+      visibleMessage: () => { throw new Error('No fixture message is visible'); },
+    });
+  }
   await app.ready();
   const headers = { [DOCKER_WORKER_IDENTITY_HEADER]: token, 'x-reverie-parent-session': binding.sessionId };
   return {
@@ -163,6 +183,16 @@ async function fixture(
   };
 }
 describe('actual boxed worker transport', () => {
+  it('serves the Rust startup brief only while the signed worker has its current live selection', async () => {
+    const f = await fixture('enforce', true, true, { requireMachineProof: true, journal: true });
+    const url = '/api/agent/memory-brief';
+    const brief = await f.app.inject({ url, headers: f.headers });
+    expect(brief.statusCode).toBe(200);
+    expect(brief.json().data.text).toContain('you are Synthetic employee');
+    expect((await f.app.inject({ url, headers: { 'x-reverie-parent-session': binding.sessionId } })).statusCode).toBe(403);
+    f.revoke();
+    expect((await f.app.inject({ url, headers: f.headers })).statusCode).toBe(403);
+  });
   it.each(['off', 'log', 'enforce'] as const)(
     'requires actual machine proof for boxed parent hints under policy %s',
     async (policy) => {

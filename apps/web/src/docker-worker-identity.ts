@@ -4,8 +4,7 @@ import { isMultiUserMode } from './config/multiuser.js';
 import { nativeOffice } from './owner-auth/native-module.js';
 
 export const DOCKER_WORKER_IDENTITY_HEADER = 'x-reverie-worker-identity';
-const FORBIDDEN_HEADERS = ['authorization', 'x-reverie-service-token', 'x-reverie-recovery-assertion'];
-const FORBIDDEN_COOKIES = ['reverie_owner', 'reverie_session'];
+const PARENT_HEADER = 'x-reverie-parent-session';
 /** What a laptop is answered, with 503, while the office that just started has not attached its terminal of that
  * laptop yet. The worker client waits on exactly this text (cli-agent.ts), so it names the cause and what to do. */
 export const DOCKER_WORKER_IDENTITY_RECONNECTING =
@@ -110,21 +109,17 @@ function bindingWire(binding: DockerWorkerIdentityBinding): string {
   return JSON.stringify({ employeeId, sessionId, sessionGeneration, owner, containerId, credentialId });
 }
 
-function sameBinding(left: DockerWorkerIdentityBinding, right: DockerWorkerIdentityBinding): boolean {
-  return nativeOffice().officeWorkerBindingsMatch(bindingWire(left), bindingWire(right));
-}
-
-function header(request: DockerWorkerIdentityRequest, name: string): string | undefined {
-  const keys = Object.keys(request.headers).filter((key) => key.toLowerCase() === name);
-  if (keys.length !== 1) return undefined;
-  const value = request.headers[keys[0]!];
-  return typeof value === 'string' ? value : undefined;
-}
-function unmixed(request: DockerWorkerIdentityRequest): boolean {
-  return (
-    !Object.keys(request.headers).some((key) => FORBIDDEN_HEADERS.includes(key.toLowerCase())) &&
-    !FORBIDDEN_COOKIES.some((key) => request.cookies?.[key] !== undefined)
-  );
+function requestWire(request: DockerWorkerIdentityRequest, keyCurrent: boolean): string {
+  const headers = Object.keys(request.headers).map((name) => {
+    const lower = name.toLowerCase();
+    const value = lower === DOCKER_WORKER_IDENTITY_HEADER || lower === PARENT_HEADER ? request.headers[name] : undefined;
+    return [name, typeof value === 'string' ? value : null];
+  });
+  return JSON.stringify({
+    headers,
+    browser: request.cookies?.reverie_owner !== undefined || request.cookies?.reverie_session !== undefined,
+    keyCurrent,
+  });
 }
 
 /** The application supplies an actually provisioned private instance key. There
@@ -144,16 +139,20 @@ export class DockerWorkerIdentityAuthentication {
   /** Internal provisioning under an already captured real action. A token has no
    * usable identity until the canonical live binding selects this credentialId. */
   issue(binding: DockerWorkerIdentityBinding, stillCurrent: () => boolean): string {
+    return this.provision(stillCurrent, () => this.#credentials.issue(bindingWire(binding)));
+  }
+
+  private provision<T>(stillCurrent: () => boolean, operation: () => T): T {
     const current = () => !this.#closed && this.ports.keyCurrent() && stillCurrent();
     if (!current()) throw Error('Docker worker provisioning refused');
-    let token: string;
+    let result: T;
     try {
-      token = this.#credentials.issue(bindingWire(binding));
+      result = operation();
     } catch {
       throw Error('Docker worker provisioning refused');
     }
     if (!current()) throw Error('Docker worker provisioning changed');
-    return token;
+    return result;
   }
 
   /** Read-only verification of the original installed credential. Reproducing
@@ -161,8 +160,7 @@ export class DockerWorkerIdentityAuthentication {
    * The caller must independently retain the exact published canonical binding. */
   matchesIssuedDigest(binding: DockerWorkerIdentityBinding, digest: string, stillCurrent: () => boolean): boolean {
     if (!/^[a-f0-9]{64}$/.test(digest)) return false;
-    const token = this.issue(binding, stillCurrent);
-    const matches = nativeOffice().officeWorkerDigestMatches(token, digest);
+    const matches = this.provision(stillCurrent, () => this.#credentials.matchesDigest(bindingWire(binding), digest));
     if (this.#closed || !this.ports.keyCurrent() || !stillCurrent())
       throw Error('Original worker credential verification changed');
     return matches;
@@ -171,39 +169,13 @@ export class DockerWorkerIdentityAuthentication {
   /** Possession authenticates this one current worker, never an employee grant. */
   capture(request: DockerWorkerIdentityRequest): DockerWorkerRequestIdentity | undefined {
     try {
-      const presented = this.presented(request);
-      if (!presented) return undefined;
-      const { token, binding, parent, parentKeys } = presented;
-      let revoked = false,
-        issuerRevoked = false;
-      const issuerCurrent = () => {
-        if (issuerRevoked) return false;
-        try {
-          if (
-            this.#closed ||
-            !this.ports.keyCurrent() ||
-            !unmixed(request) ||
-            header(request, DOCKER_WORKER_IDENTITY_HEADER) !== token ||
-            header(request, 'x-reverie-parent-session') !== parent ||
-            Object.keys(request.headers).filter((key) => key.toLowerCase() === 'x-reverie-parent-session').length !==
-              parentKeys.length
-          )
-            issuerRevoked = true;
-        } catch {
-          issuerRevoked = true;
-        }
-        return !issuerRevoked;
-      };
-      const check = () => {
-        if (revoked) return false;
-        try {
-          const selected = this.ports.binding(binding.employeeId);
-          if (!issuerCurrent() || !selected || !sameBinding(binding, selected)) revoked = true;
-        } catch {
-          revoked = true;
-        }
-        return !revoked;
-      };
+      const proof = this.requestProof(request);
+      if (!proof) return undefined;
+      const claims = JSON.parse(proof.binding()) as Omit<DockerWorkerIdentityBinding, 'owner'> & { owner: string | null };
+      const binding = { ...claims, owner: claims.owner ?? undefined };
+      const observe = () => this.observe(request);
+      const issuerCurrent = () => proof.currentIssuer(observe);
+      const check = () => proof.current(() => this.selected(binding.employeeId), observe);
       return check() ? new DockerWorkerRequestIdentity(issuedIdentity, binding, check, issuerCurrent) : undefined;
     } catch {
       return undefined;
@@ -215,9 +187,11 @@ export class DockerWorkerIdentityAuthentication {
    * told to try again shortly; nothing is admitted on it. */
   reconnecting(request: DockerWorkerIdentityRequest): boolean {
     try {
-      const presented = this.presented(request),
-        selected = presented && this.ports.reconnecting?.(presented.binding.employeeId);
-      return !!presented && !!selected && sameBinding(presented.binding, selected);
+      const proof = this.requestProof(request);
+      if (!proof) return false;
+      const { employeeId } = JSON.parse(proof.binding()) as DockerWorkerIdentityBinding;
+      const selected = this.ports.reconnecting?.(employeeId);
+      return !!selected && proof.matches(bindingWire(selected));
     } catch {
       return false;
     }
@@ -228,22 +202,28 @@ export class DockerWorkerIdentityAuthentication {
     this.#credentials.close();
   }
 
-  /** The credential a request presents, verified as this instance's own and unmixed; whether it is the selected
-   * one is its callers' question. */
-  private presented(request: DockerWorkerIdentityRequest) {
-    const token = header(request, DOCKER_WORKER_IDENTITY_HEADER);
-    if (this.#closed || !token || token.length > 2048 || !unmixed(request) || !this.ports.keyCurrent())
-      return undefined;
-    const wire = this.#credentials.decode(token);
-    if (wire === null || wire === undefined) return undefined;
-    const decoded = JSON.parse(wire) as Omit<DockerWorkerIdentityBinding, 'owner'> & { owner: string | null };
-    const binding = Object.freeze({ ...decoded, owner: decoded.owner ?? undefined });
-    const parent = header(request, 'x-reverie-parent-session');
-    const parentKeys = Object.keys(request.headers).filter((key) => key.toLowerCase() === 'x-reverie-parent-session');
-    if (parentKeys.length > 1 || (parentKeys.length === 1 && parent !== binding.sessionId)) return undefined;
-    return { token, binding, parent, parentKeys };
+  private requestProof(request: DockerWorkerIdentityRequest) {
+    const facts = this.observe(request);
+    return facts === undefined ? undefined : this.#credentials.present(facts);
   }
 
+  private observe(request: DockerWorkerIdentityRequest): string | undefined {
+    try {
+      return requestWire(request, !this.#closed && this.ports.keyCurrent());
+    } catch {
+      return undefined;
+    }
+  }
+
+  private selected(employeeId: string): string | undefined {
+    try {
+      const current = this.ports.binding(employeeId);
+      return current === undefined ? undefined : bindingWire(current);
+    } catch {
+      // Invalid JSON records an unavailable selection without presenting a binding.
+      return '';
+    }
+  }
 }
 
 const verifiedRequests = new WeakMap<object, DockerWorkerRequestIdentity>();

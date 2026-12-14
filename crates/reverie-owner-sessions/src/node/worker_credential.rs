@@ -1,9 +1,8 @@
-//! Node transport for the Rust worker credential issuer.
-use napi::bindgen_prelude::Uint8Array;
+//! Node transport for the Rust worker credential issuer and request proof.
+use crate::worker_requests::{RequestEvidence, WorkerRequest, WorkerRequests};
+use napi::bindgen_prelude::{Function, Uint8Array};
 use napi_derive::napi;
-use reverie_contracts::docker_worker_credential::{
-    WorkerBinding, WorkerCredentialIssuer, hex32, token_matches_digest,
-};
+use reverie_contracts::docker_worker_credential::{WorkerBinding, hex32};
 
 fn invalid() -> napi::Error {
     napi::Error::from_reason("Docker worker credential refused")
@@ -11,15 +10,14 @@ fn invalid() -> napi::Error {
 
 #[napi]
 pub struct OfficeWorkerCredentials {
-    issuer: Option<WorkerCredentialIssuer>,
+    issuer: Option<WorkerRequests>,
 }
 
 #[napi]
 impl OfficeWorkerCredentials {
     #[napi(constructor)]
     pub fn new(instance_id: String, key: Uint8Array) -> napi::Result<Self> {
-        let issuer =
-            WorkerCredentialIssuer::new(instance_id, key.as_ref()).map_err(|_| invalid())?;
+        let issuer = WorkerRequests::new(instance_id, key.as_ref()).map_err(|_| invalid())?;
         Ok(Self {
             issuer: Some(issuer),
         })
@@ -29,21 +27,26 @@ impl OfficeWorkerCredentials {
     pub fn issue(&self, wire: String) -> napi::Result<String> {
         let issuer = self.issuer.as_ref().ok_or_else(invalid)?;
         let binding: WorkerBinding = serde_json::from_str(&wire).map_err(|_| invalid())?;
-        issuer
-            .issue(&binding)
-            .map(|token| token.to_string())
-            .map_err(|_| invalid())
+        issuer.issue(&binding).map_err(|_| invalid())
     }
 
     #[napi]
-    pub fn decode(&self, token: String) -> napi::Result<Option<String>> {
-        let binding = self
+    pub fn present(&self, wire: String) -> Option<OfficeWorkerRequest> {
+        let request = self
             .issuer
-            .as_ref()
-            .and_then(|issuer| issuer.decode(&token));
-        binding
-            .map(|binding| serde_json::to_string(&binding).map_err(|_| invalid()))
-            .transpose()
+            .as_ref()?
+            .present(&serde_json::from_str(&wire).ok()?)?;
+        Some(OfficeWorkerRequest { request })
+    }
+
+    #[napi]
+    pub fn matches_digest(&self, wire: String, digest: String) -> napi::Result<bool> {
+        let issuer = self.issuer.as_ref().ok_or_else(invalid)?;
+        let binding: WorkerBinding = serde_json::from_str(&wire).map_err(|_| invalid())?;
+        let digest = hex32(&digest).ok_or_else(invalid)?;
+        issuer
+            .matches_digest(&binding, &digest)
+            .map_err(|_| invalid())
     }
 
     #[napi]
@@ -53,14 +56,50 @@ impl OfficeWorkerCredentials {
 }
 
 #[napi]
-pub fn office_worker_bindings_match(left: String, right: String) -> bool {
-    let Ok(left) = serde_json::from_str::<WorkerBinding>(&left) else {
-        return false;
-    };
-    serde_json::from_str::<WorkerBinding>(&right).is_ok_and(|right| right.valid() && left == right)
+pub struct OfficeWorkerRequest {
+    request: WorkerRequest,
 }
 
 #[napi]
-pub fn office_worker_digest_matches(token: String, observed: String) -> bool {
-    hex32(&observed).is_some_and(|digest| token_matches_digest(&token, &digest))
+impl OfficeWorkerRequest {
+    #[napi]
+    pub fn binding(&self) -> napi::Result<String> {
+        serde_json::to_string(self.request.binding()).map_err(|_| invalid())
+    }
+
+    #[napi]
+    pub fn matches(&self, wire: String) -> bool {
+        serde_json::from_str(&wire).is_ok_and(|binding| self.request.matches(&binding))
+    }
+
+    #[napi]
+    pub fn current(
+        &self,
+        selected: Function<'_, (), Option<String>>,
+        observe: Function<'_, (), Option<String>>,
+    ) -> bool {
+        self.request.current(
+            || {
+                let wire = selected.call(()).map_err(|_| ())?;
+                wire.as_deref()
+                    .map(serde_json::from_str)
+                    .transpose()
+                    .map_err(|_| ())
+            },
+            || evidence(&observe),
+        )
+    }
+
+    #[napi]
+    pub fn current_issuer(&self, observe: Function<'_, (), Option<String>>) -> bool {
+        self.request.current_issuer(|| evidence(&observe))
+    }
+}
+
+fn evidence(observe: &Function<'_, (), Option<String>>) -> Option<RequestEvidence> {
+    observe
+        .call(())
+        .ok()
+        .flatten()
+        .and_then(|wire| serde_json::from_str(&wire).ok())
 }

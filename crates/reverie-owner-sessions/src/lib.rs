@@ -7,6 +7,7 @@ use std::fmt;
 use uuid::Uuid;
 
 mod office;
+pub mod worker_requests;
 pub use office::{BrowserAccess, BrowserTicket, MAX_OFFICE_FRAME, OfficeSessions};
 
 #[cfg(feature = "node-addon")]

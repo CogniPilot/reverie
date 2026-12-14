@@ -149,6 +149,13 @@ export interface NativeEmployeeCaller { readonly index: number }
 export interface NativeJournalReply { status: number; body: string }
 export interface NativeJournalRequest { refusal(): NativeJournalReply | null | undefined }
 
+interface NativeWorkerRequest {
+  binding(): string;
+  matches(binding: string): boolean;
+  current(selected: () => string | undefined, observe: () => string | undefined): boolean;
+  currentIssuer(observe: () => string | undefined): boolean;
+}
+
 interface EmployeeObservation {
   id: string;
   session: string;
@@ -192,11 +199,11 @@ interface OfficeModule {
   OfficePendingDeliveries: { open(file: string, recover: boolean): NativePendingDeliveries };
   OfficeWorkerCredentials: new (instanceId: string, key: Uint8Array) => {
     issue(binding: string): string;
-    decode(token: string): string | null | undefined;
+    present(request: string): NativeWorkerRequest | null | undefined;
+    matchesDigest(binding: string, digest: string): boolean;
     close(): void;
   };
-  officeWorkerBindingsMatch(left: string, right: string): boolean;
-  officeWorkerDigestMatches(token: string, observed: string): boolean;
+  OfficeWorkerRequest: abstract new (...args: never[]) => NativeWorkerRequest;
   admitOfficeRequest(input: OfficeRequest): unknown;
   admitLimitedRequest(route: OfficeRoute, restricted: boolean, mixedIdentity: boolean, sameOrigin: boolean, upgrade: boolean): unknown;
   classifyOfficeRoute(route: OfficeRoute): unknown;
@@ -249,7 +256,7 @@ export function nativeOffice(): OfficeModule {
     'isOfficeAppPage', 'officeRouteMatches', 'officeAdminRoutes', 'officeStatusPage', 'officeCaller',
     'officeRelated', 'officeCoordinated', 'officeUpward', 'officeEmployeeListed', 'officeSessionAccess',
     'officeBoardCoordinator', 'officeBoardPermissions',
-    'OfficeWorkerCredentials', 'officeWorkerBindingsMatch', 'officeWorkerDigestMatches',
+    'OfficeWorkerCredentials', 'OfficeWorkerRequest',
     'officeChatRoomAccess', 'officeChatRoomCommand', 'officeChatPreparePost', 'officeChatAppendAudit', 'officeChatMutateMessage',
     'officeOwnerAppendAudit',
     'officeChatInteraction', 'officeChatPollOpen', 'officeChatPinnedIndices',
