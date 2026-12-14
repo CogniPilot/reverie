@@ -1457,6 +1457,9 @@ export class WebServer extends EventEmitter {
       const clientId =
         typeof query.clientId === 'string' && SSE_CLIENT_ID_RE.test(query.clientId) ? query.clientId : undefined;
 
+      const binding = subscriptionBinding(req);
+      if (binding.kind === 'owner') ownerAuth.track(req.cookies[OWNER_COOKIE]!, req.raw.socket);
+
       // Carry over the headers the security hook already set on this reply.
       //
       // writeHead goes straight to the Node response and bypasses Fastify's header
@@ -1484,7 +1487,7 @@ export class WebServer extends EventEmitter {
       // Track tunnel clients — cloudflared proxies locally so req.ip is always
       // 127.0.0.1; detect tunnel traffic via Cf-Connecting-Ip header instead.
       const isRemote = !!req.headers['cf-connecting-ip'];
-      this.sse.addBoundClient(reply, sessionFilter, isRemote, clientId, subscriptionBinding(req), query.streamNonce, readAdmission);
+      this.sse.addBoundClient(reply, sessionFilter, isRemote, clientId, binding, query.streamNonce, readAdmission);
       this.clientChurn.streamOpened(clientId ?? `peer:${churnPeer(req)}`, churnPeer(req));
 
       // Send initial state

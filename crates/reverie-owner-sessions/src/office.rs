@@ -21,9 +21,11 @@ struct Frame<'a> {
 #[derive(Default)]
 pub struct OfficeSessions {
     accounts: HashMap<String, Sessions>,
+    revocations: u64,
 }
 
 /// Candidate selected by an exact browser credential. It still needs a fresh account observation.
+#[derive(Clone, PartialEq, Eq)]
 pub struct BrowserTicket {
     scope: String,
     key: String,
@@ -78,16 +80,33 @@ impl OfficeSessions {
         let Some(key) = token_key(token) else {
             return Vec::new();
         };
-        self.accounts
+        let scopes: Vec<_> = self
+            .accounts
             .iter_mut()
             .filter_map(|(scope, sessions)| sessions.live.remove(&key).map(|_| scope.clone()))
-            .collect()
+            .collect();
+        if !scopes.is_empty() {
+            self.revocations = self.revocations.wrapping_add(1);
+        }
+        scopes
+    }
+
+    /// A changed sequence tells the transport owner to check tracked sessions after an explicit revocation.
+    pub fn revocations(&self) -> u64 {
+        self.revocations
+    }
+
+    pub fn browser_is_live(&self, ticket: &BrowserTicket, now: u64) -> bool {
+        self.accounts
+            .get(&ticket.scope)
+            .and_then(|account| account.live.get(&ticket.key))
+            .is_some_and(|session| session.live_at(now))
     }
 
     /// Bind the token to the installed account. Background checks can leave the idle deadline alone.
     pub fn admit_browser(
         &mut self,
-        ticket: BrowserTicket,
+        ticket: &BrowserTicket,
         now: u64,
         epoch: u64,
         account_id: Option<Uuid>,
@@ -114,16 +133,24 @@ impl OfficeSessions {
         ) {
             Receipt::Current { restricted: false } => Some(BrowserAccess::Full),
             Receipt::Current { restricted: true } => Some(BrowserAccess::Restricted),
-            _ => None,
+            _ => {
+                self.revocations = self.revocations.wrapping_add(1);
+                None
+            }
         }
     }
 
     fn run(&mut self, scope: &str, request: Request) -> Result<Receipt, Error> {
         if matches!(request, Request::Clear) {
-            self.accounts.remove(scope);
+            if self.accounts.remove(scope).is_some() {
+                self.revocations = self.revocations.wrapping_add(1);
+            }
             return Ok(Receipt::Cleared);
         }
         if let Some(sessions) = self.accounts.get_mut(scope) {
+            if matches!(&request, Request::Revoke { key } if sessions.live.contains_key(key)) {
+                self.revocations = self.revocations.wrapping_add(1);
+            }
             return sessions.run(request);
         }
         if let Request::Issue { now_ms, .. } = &request {
@@ -221,18 +248,18 @@ mod tests {
         let ticket = sessions.browser(token, 2).unwrap();
         assert!(
             sessions
-                .admit_browser(ticket, 2, 1, Some(Uuid::nil()), false, true)
+                .admit_browser(&ticket, 2, 1, Some(Uuid::nil()), false, true)
                 .is_none()
         );
         let ticket = sessions.browser(token, 2).unwrap();
         assert!(matches!(
-            sessions.admit_browser(ticket, 2, 1, None, true, true),
+            sessions.admit_browser(&ticket, 2, 1, None, true, true),
             Some(BrowserAccess::Restricted)
         ));
         let ticket = sessions.browser(token, 2).unwrap();
         assert!(
             sessions
-                .admit_browser(ticket, 2, 2, None, false, true)
+                .admit_browser(&ticket, 2, 2, None, false, true)
                 .is_none()
         );
         assert!(sessions.browser(token, 2).is_none());
@@ -246,7 +273,7 @@ mod tests {
         let deadline = super::super::IDLE_MS + 1;
         let ticket = sessions.browser(token, deadline - 1).unwrap();
         assert!(matches!(
-            sessions.admit_browser(ticket, deadline - 1, 1, None, false, false),
+            sessions.admit_browser(&ticket, deadline - 1, 1, None, false, false),
             Some(BrowserAccess::Full)
         ));
         assert!(sessions.browser(token, deadline + 1).is_none());

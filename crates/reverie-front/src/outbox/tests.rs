@@ -1,4 +1,17 @@
 use super::*;
+
+#[test]
+fn a_full_control_queue_can_still_report_a_transport_abort() {
+    let mut outbox = Outbox::new(std::num::NonZeroU64::MIN, 1);
+    let reason = reverie_contracts::route_frames_v2::AbortReason::PeerReset;
+    assert!(matches!(
+        outbox.control(1, Body::Credit(1)),
+        Err(QueueError::ControlFull)
+    ));
+    outbox.control(1, Body::Abort(reason)).unwrap();
+    assert_eq!(outbox.pop().unwrap().frame().body, Body::Abort(reason));
+    assert_eq!(outbox.control_bytes(), 0);
+}
 use crate::budget::BytePool;
 use reverie_contracts::route_frames_v2::{AbortReason, Signal};
 use std::num::{NonZeroU32, NonZeroU64};

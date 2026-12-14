@@ -11,7 +11,8 @@ import { isMultiUserMode } from '../config/multiuser.js';
 import { bootstrap, resetPassword } from './admin.js';
 import { OwnerAuthStore } from './store.js';
 import { sha256 } from './crypto.js';
-import { dispatchOfficeBrowser, ownerIdentityInFront, revokeOfficeBrowser, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
+import { dispatchOfficeBrowser, ownerIdentityInFront, revokeOfficeBrowser, trackOfficeBrowserStream, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
+import { ChannelSocket } from '../rust-front/channel-socket.js';
 import type { BrowserRouteObservation } from './route-policy.js';
 import {
   OwnerAuthService,
@@ -308,6 +309,18 @@ export class OfficeAuthService extends OwnerAuthService {
     return child === this ? super.status(token) : child.status(token);
   }
   override track(token: string, socket: Socket): void {
+    if (ownerIdentityInFront() && socket instanceof ChannelSocket) {
+      let status: ReturnType<typeof trackOfficeBrowserStream>;
+      try {
+        status = trackOfficeBrowserStream(token, socket.id, [...this.accessChanging]);
+      } catch {
+        throw browserUnavailable();
+      }
+      if (status === 'unavailable') throw browserUnavailable();
+      if (status === 'refused')
+        throw Object.assign(new OwnerAuthError('Current unrestricted owner stream authorization is required', 403), { statusCode: 403 });
+      return;
+    }
     const child = this.forSession(token);
     if (child === this) super.track(token, socket);
     else child.track(token, socket);
@@ -407,7 +420,7 @@ export class OfficeAuthService extends OwnerAuthService {
     const child = this.children.get(id);
     if (!child) throw new OwnerAuthError('No such person', 404);
     const result = await resetPassword(child.store, this.clock(), actor);
-    child.closeEnded();
+    child.invalidateSessions();
     for (const [key, lease] of this.leases) if (lease.id === id) this.leases.delete(key);
     return { oneTimePassword: result };
   }

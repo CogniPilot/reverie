@@ -6,6 +6,7 @@ use crate::{
     channel::{Channel, Incoming},
     network::{Client, NetworkEvent, Transport},
     outbox::{ChargedData, Outbox, StreamPacket},
+    owner_streams::OwnerStreams,
     tls::{
         TlsBudget, TlsFiles,
         pending::{Accepted, Pending},
@@ -71,6 +72,7 @@ struct State {
     maximum: usize,
     table: ConnTable,
     clients: BTreeMap<u64, Client>,
+    owner_streams: OwnerStreams,
     listeners: [Option<Bound>; 2],
     binding: [bool; 2],
     binds: JoinSet<BindResult>,
@@ -93,6 +95,7 @@ impl State {
             maximum,
             table: ConnTable::new(Side::Front, maximum),
             clients: BTreeMap::new(),
+            owner_streams: OwnerStreams::default(),
             listeners: [None, None],
             binding: [false, false],
             binds: JoinSet::new(),
@@ -407,6 +410,7 @@ impl State {
         self.outbox.control(id, open).map_err(io::Error::other)?;
         self.clients
             .insert(id, Client::start(id, socket, events.clone()));
+        self.owner_streams.open(id);
         self.queue_grant(id);
         Ok(())
     }
@@ -599,7 +603,14 @@ impl State {
         self.remove(id).await;
         Ok(())
     }
+    async fn revoke_owner_stream(&mut self, id: u64) -> io::Result<()> {
+        if self.clients.contains_key(&id) {
+            self.abort(id).await?;
+        }
+        Ok(())
+    }
     async fn remove(&mut self, id: u64) {
+        self.owner_streams.closed(id);
         self.outbox.discard_connection(id);
         self.grants.retain(|queued| *queued != id);
         self.readers.retain(|queued| *queued != id);
@@ -655,7 +666,8 @@ impl State {
         self.listeners = [None, None];
         self.binds.abort_all();
         while self.binds.join_next().await.is_some() {}
-        for client in self.clients.into_values() {
+        for (id, client) in self.clients {
+            self.owner_streams.closed(id);
             client.close().await;
         }
     }
@@ -740,9 +752,11 @@ pub(crate) async fn run_supervised(
     signals: watch::Receiver<Option<ShutdownRequest>>,
     loss: watch::Receiver<bool>,
     tls_files: Option<TlsFiles>,
+    owner_streams: OwnerStreams,
 ) -> io::Result<SessionEnd> {
     let mut state = State::new(generation, MAX_CONNECTIONS, DIRECTION_BYTES)?;
     state.tls_files = tls_files;
+    state.owner_streams = owner_streams;
     run_owned(channel, state, signals, Some(loss)).await
 }
 async fn run_owned(
@@ -795,6 +809,10 @@ async fn drive(
             return Ok(SessionEnd::GenerationLost);
         }
         state.retire_drained().await;
+        if let Some(id) = state.owner_streams.take_close() {
+            state.revoke_owner_stream(id).await?;
+            continue;
+        }
         state.pump(channel)?;
         let event = tokio::select! {
             biased;
@@ -819,6 +837,7 @@ enum Event {
     Bound(Option<Result<BindResult, tokio::task::JoinError>>),
     Handshake(Option<Accepted>),
     Network(Option<NetworkEvent>),
+    RevokeOwnerStream(u64),
     Wake,
     Signal(bool),
     Deadline,
@@ -838,6 +857,7 @@ async fn next_event(
         bound = state.binds.join_next(), if !state.binds.is_empty() => Event::Bound(bound),
         accepted = state.handshakes.next(), if state.handshakes.len() > 0 => Event::Handshake(accepted),
         event = network.recv() => Event::Network(event),
+        id = state.owner_streams.next_close() => Event::RevokeOwnerStream(id),
         () = state.incoming.changed() => Event::Wake,
         () = state.outgoing.changed() => Event::Wake,
         changed = signals.changed(), if control.signals_open => Event::Signal(changed.is_ok()),
@@ -852,6 +872,7 @@ async fn handle_event(
     event: Event,
 ) -> io::Result<Option<SessionEnd>> {
     match event {
+        Event::RevokeOwnerStream(id) => state.revoke_owner_stream(id).await?,
         Event::Input(input) => {
             let Incoming { frame, receipt } =
                 input.ok_or_else(|| fault("channel reader stopped"))?;

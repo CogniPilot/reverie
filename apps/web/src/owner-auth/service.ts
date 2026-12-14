@@ -641,14 +641,19 @@ export class OwnerAuthService {
     this.closeEnded();
   }
 
+  /** The account writer has invalidated this session generation. */
+  invalidateSessions(): void {
+    this.sessions.clear();
+    this.closeEnded();
+  }
+
   /** Every session, pending sign-in and remembered device ends, here and in other browsers. */
   async logoutEverywhere(ip?: string): Promise<void> {
     await this.deps.store.update((account) => {
       account.epoch++;
       account.devices = [];
     });
-    this.sessions.clear();
-    this.closeEnded();
+    this.invalidateSessions();
     await this.audit('logout_everywhere', { ip });
   }
 
@@ -698,8 +703,7 @@ export class OwnerAuthService {
         a.devices = a.devices.filter((d) => d.id === keepDevice);
         return a;
       });
-      this.sessions.clear();
-      this.closeEnded();
+      this.invalidateSessions();
       await this.succeed(updated, bucket);
       await this.audit('password_changed', { ip, kept_device: !!keepDevice });
       return this.newSession(updated);

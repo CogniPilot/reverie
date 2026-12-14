@@ -392,7 +392,8 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
       adminGrant: caller.kind === 'agent' && officeRouteMatches('admin', req.method, route) && deps.relations.admin(caller.session),
       delegatedHire,
     });
-    if (admission.trackOwner && originalToken && (upgrade || String(req.headers.accept ?? '').includes('text/event-stream')))
+    if (admission.trackOwner && admission.action === 'allow' && caller.kind === 'owner'
+      && originalToken && (upgrade || String(req.headers.accept ?? '').includes('text/event-stream')))
       deps.service.track(originalToken, req.raw.socket as Socket);
 
     if (admission.admin && caller.kind === 'agent') {

@@ -168,11 +168,12 @@ impl Outbox {
         {
             return Ok(());
         }
-        if bytes > self.control_limit.saturating_sub(self.control_bytes) {
-            return Err(QueueError::ControlFull);
-        }
         if matches!(frame.body, Body::Abort(_)) {
+            // The session enqueues one abort per retained connection. When this
+            // uses the reserve, ConnOpen stays blocked until the writer drains it.
             self.discard_connection(id);
+        } else if bytes > self.control_limit.saturating_sub(self.control_bytes) {
+            return Err(QueueError::ControlFull);
         }
         self.control_bytes += bytes;
         self.controls.push_back(frame);

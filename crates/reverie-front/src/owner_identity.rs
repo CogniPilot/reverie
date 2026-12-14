@@ -1,7 +1,8 @@
 //! The installed front resolves browser credentials against the existing account and roster.
+use crate::owner_streams::OwnerStreams;
 use reverie_contracts::js_json::{self, Value};
 use reverie_core::office_access::{self, Route};
-use reverie_owner_sessions::{BrowserAccess, OfficeSessions};
+use reverie_owner_sessions::{BrowserAccess, BrowserTicket, OfficeSessions};
 use reverie_store::owner_account::office_identity;
 use serde::{Deserialize, Serialize, Serializer};
 use serde_json::value::RawValue;
@@ -28,7 +29,10 @@ impl Reader {
         }
     }
 
-    async fn read(&self, scope: String) -> Result<Option<office_identity::OfficeIdentity>, ()> {
+    pub(super) async fn read(
+        &self,
+        scope: String,
+    ) -> Result<Option<office_identity::OfficeIdentity>, ()> {
         let root = self.root.clone().ok_or(())?;
         let permit = self.slot.clone().try_acquire_owned().map_err(|_| ())?;
         let work = tokio::task::spawn_blocking(move || {
@@ -51,6 +55,23 @@ pub(super) struct Frame {
     identity: Option<IdentityQuery>,
     browser: Option<BrowserQuery>,
     logout: Option<BrowserLogout>,
+    track: Option<StreamQuery>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct StreamQuery {
+    token: Box<RawValue>,
+    connection: String,
+    blocked_scopes: Vec<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+enum StreamReceipt {
+    Tracked,
+    Refused,
+    Unavailable,
 }
 
 #[derive(Deserialize)]
@@ -167,14 +188,14 @@ enum BrowserReceipt {
 }
 
 struct LiveBrowser {
-    scope: String,
+    ticket: BrowserTicket,
     identity: office_identity::OfficeIdentity,
     restricted: bool,
 }
 
 impl LiveBrowser {
     fn project(self, profile: Profile) -> Person {
-        let primary = self.scope == "owner";
+        let primary = self.ticket.scope() == "owner";
         let (name, avatar) = if primary {
             (
                 profile
@@ -188,7 +209,7 @@ impl LiveBrowser {
             (self.identity.name, self.identity.avatar)
         };
         Person {
-            id: self.scope,
+            id: self.ticket.scope().to_owned(),
             username: self.identity.username,
             name,
             role: self.identity.role.name(),
@@ -198,7 +219,7 @@ impl LiveBrowser {
     }
 
     fn receipt(self, view: BrowserView) -> BrowserReceipt {
-        let id = self.scope.clone();
+        let id = self.ticket.scope().to_owned();
         let role = self.identity.role.name();
         let restricted = self.restricted;
         let (person, limited) = match view {
@@ -263,23 +284,69 @@ impl Response {
 pub(super) async fn answer(
     reader: &Reader,
     sessions: &mut OfficeSessions,
+    streams: Option<&OwnerStreams>,
     frame: Frame,
 ) -> io::Result<String> {
-    match (frame.version, frame.identity, frame.browser, frame.logout) {
-        (1, Some(query), None, None) => {
+    match (
+        frame.version,
+        frame.identity,
+        frame.browser,
+        frame.logout,
+        frame.track,
+    ) {
+        (1, Some(query), None, None, None) => {
             serde_json::to_string(&identify(reader, sessions, query).await)
                 .map_err(io::Error::other)
         }
-        (1, None, Some(query), None) => {
+        (1, None, Some(query), None, None) => {
             serde_json::to_string(&browser(reader, sessions, query).await).map_err(io::Error::other)
         }
-        (1, None, None, Some(logout)) => {
+        (1, None, None, Some(logout), None) => {
             serde_json::to_string(&logout.apply(sessions)).map_err(io::Error::other)
+        }
+        (1, None, None, None, Some(query)) => {
+            serde_json::to_string(&track(reader, sessions, streams, query).await)
+                .map_err(io::Error::other)
         }
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Invalid Office browser frame",
         )),
+    }
+}
+
+async fn track(
+    reader: &Reader,
+    sessions: &mut OfficeSessions,
+    streams: Option<&OwnerStreams>,
+    query: StreamQuery,
+) -> StreamReceipt {
+    let Some(streams) = streams else {
+        return StreamReceipt::Unavailable;
+    };
+    let Ok(id) = query.connection.parse::<u64>() else {
+        return StreamReceipt::Refused;
+    };
+    match observe(
+        reader,
+        sessions,
+        Some(&query.token),
+        &query.blocked_scopes,
+        false,
+    )
+    .await
+    {
+        Ok(Some(browser))
+            if !browser.restricted && browser.identity.role == office_identity::Role::Owner =>
+        {
+            if streams.bind(id, browser.ticket) {
+                StreamReceipt::Tracked
+            } else {
+                StreamReceipt::Refused
+            }
+        }
+        Ok(_) => StreamReceipt::Refused,
+        Err(()) => StreamReceipt::Unavailable,
     }
 }
 
@@ -307,7 +374,7 @@ async fn browser(
     }
 }
 
-fn now_ms() -> u64 {
+pub(super) fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
@@ -351,7 +418,7 @@ async fn observe(
         return Ok(None);
     };
     let access = sessions.admit_browser(
-        ticket,
+        &ticket,
         now_ms(),
         identity.epoch,
         identity.account_id,
@@ -359,7 +426,7 @@ async fn observe(
         touch,
     );
     Ok(access.map(|access| LiveBrowser {
-        scope,
+        ticket,
         identity,
         restricted: matches!(access, BrowserAccess::Restricted),
     }))
@@ -430,7 +497,7 @@ mod tests {
             let frame = serde_json::from_str(&json!({
                 "version":1,"browser":{"token":cookie,"view":"session","touch":false,"blockedScopes":blocked}
             }).to_string()).unwrap();
-            let result = answer(&reader, &mut sessions, frame).await.unwrap();
+            let result = answer(&reader, &mut sessions, None, frame).await.unwrap();
             let result: serde_json::Value = serde_json::from_str(&result).unwrap();
             assert_eq!(result["outcome"], expected);
         }

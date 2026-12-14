@@ -3,6 +3,7 @@
 use crate::{
     channel::Channel,
     owner_sessions::SessionLane,
+    owner_streams::OwnerStreams,
     process::{FrontChild, InstalledChild},
     session::{self, SessionEnd, ShutdownRequest},
 };
@@ -88,8 +89,9 @@ async fn run_configured(
     data: Option<PathBuf>,
 ) -> io::Result<i32> {
     let mut child = FrontChild::spawn(spec, data.as_deref())?;
+    let owner_streams = OwnerStreams::default();
     let _owner_sessions = match child.take_owner_sessions() {
-        Ok(socket) => SessionLane::start(socket, data),
+        Ok(socket) => SessionLane::start(socket, data, owner_streams.clone()),
         Err(error) => {
             let _ = child.reap_by(Instant::now()).await;
             return Err(error);
@@ -109,6 +111,7 @@ async fn run_configured(
         received.clone(),
         lost,
         tls,
+        owner_streams,
     )));
     tokio::select! {
         status = child.wait() => {

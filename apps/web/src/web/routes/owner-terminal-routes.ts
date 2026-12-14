@@ -55,11 +55,13 @@ export function registerOwnerTerminalRoutes(app: FastifyInstance,
   });
   app.get('/ws/owner-terminals/:reference', {websocket: true}, (socket: WebSocket, request) => {
     const reference = (request.params as {reference: string}).reference;
-    try { if (!runtime || active || !UUID.test(reference)) throw new Error(); current(request, reference); }
+    try {
+      if (!runtime || active || !UUID.test(reference)) throw new Error();
+      current(request, reference);
+      // Track the admitted transport even when the general owner policy is off.
+      auth.track(request.cookies!.reverie_owner!, request.raw.socket);
+    }
     catch { socket.close(4003, 'Owner terminal unavailable'); return; }
-    // Explicit even when general owner policy is off. Actual physical socket,
-    // never a JSON object or browser-provided connection/session identity.
-    auth.track(request.cookies!.reverie_owner!, request.raw.socket);
     active = socket;
     let ended = false, queued = 0, bytes = 0, timer: NodeJS.Timeout | undefined;
     let tail = Promise.resolve();

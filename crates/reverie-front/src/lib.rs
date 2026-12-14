@@ -9,6 +9,10 @@ pub mod outbox;
 mod owner_identity;
 #[cfg(unix)]
 mod owner_sessions;
+#[cfg(target_os = "linux")]
+mod owner_stream_probe;
+#[cfg(unix)]
+mod owner_streams;
 #[cfg(unix)]
 pub mod process;
 #[cfg(unix)]

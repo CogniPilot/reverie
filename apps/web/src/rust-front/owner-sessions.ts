@@ -88,6 +88,11 @@ export function revokeOfficeBrowser(token: string, sameOrigin: boolean) {
   return LogoutReceipt.parse(dispatch({ logout: { token, sameOrigin } }));
 }
 
+const BrowserStreamReceipt = z.enum(['tracked', 'refused', 'unavailable']);
+export function trackOfficeBrowserStream(token: string, connection: bigint, blockedScopes: string[]) {
+  return BrowserStreamReceipt.parse(dispatch({ track: { token, connection: connection.toString(), blockedScopes } }));
+}
+
 function dispatch(message: object): unknown {
   if (failed) throw new Error('Owner session channel unavailable');
   const body = Buffer.from(JSON.stringify({ version: 1, ...message }));
