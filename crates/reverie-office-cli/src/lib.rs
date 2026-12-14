@@ -118,7 +118,7 @@ enum Channels {
 enum Chat {
     /// Read recent messages, your next unread page, or one exact message by ID.
     #[command(
-        after_help = "Examples\n  reverie chat read 'Office' --unread\n  reverie chat read --room 'Office' --message ID --part 2\n  reverie chat read 'Office' --session-stdin --json\n\nUnread and exact reads require a laptop identity. A history page can advance\nthe employee's room cursor. Use --acknowledge only to confirm an exact read."
+        after_help = "Examples\n  reverie chat read 'Office' --unread\n  reverie chat read --room 'Office' --message ID --part 2\n  reverie chat read 'Office' --session-stdin --shared-office --json\n\nShared Office reads require a human session and include recent channel history.\nUnread and exact reads require a laptop identity. A history page can advance\nthe employee's room cursor. Use --acknowledge only to confirm an exact read."
     )]
     Read(chat::Options),
 }
@@ -338,6 +338,14 @@ fn chat_command(
     mut request: impl FnMut(OfficeRequest<'_>) -> std::result::Result<String, ReadError>,
 ) -> ExitCode {
     options.json = json;
+    if options.shared_office && !human {
+        return chat_failure(
+            json,
+            "human_session",
+            "Pipe a human session with --session-stdin",
+            3,
+        );
+    }
     if human && (options.unread || options.message.is_some()) {
         return chat_failure(
             json,

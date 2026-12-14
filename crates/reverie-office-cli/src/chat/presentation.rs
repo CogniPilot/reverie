@@ -53,7 +53,9 @@ fn line(message: &Object, zone: &TimeZone, view: &View, members: &Value) -> Stri
     };
     let recipients = recipients(message, members);
     let _ = write!(line, " {from}{recipients}: ");
-    if wire::object(message.get("deleted")).is_some() {
+    if message.get("deleted") == Some(&Value::Bool(true))
+        || wire::object(message.get("deleted")).is_some()
+    {
         line.push_str("[deleted]");
         return line;
     }

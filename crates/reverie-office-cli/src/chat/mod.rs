@@ -27,6 +27,9 @@ pub struct Options {
     /// Read the next unread page. The server advances your own room cursor.
     #[arg(long, conflicts_with = "message")]
     pub unread: bool,
+    /// Use the shared human Office channels and their recent history.
+    #[arg(long, conflicts_with_all = ["unread", "message"])]
+    pub shared_office: bool,
     /// Maximum number of messages in a history page.
     #[arg(short = 'n', long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..))]
     pub limit: u32,
@@ -49,6 +52,7 @@ impl Default for Options {
             target: None,
             room: None,
             unread: false,
+            shared_office: false,
             limit: 30,
             message: None,
             part: None,
@@ -125,7 +129,9 @@ impl ReadFlow {
             .as_deref()
             .is_some_and(|id| !segment_allowed(id));
         let message = options.message.is_some();
-        let error = if options.unread && message {
+        let error = if options.shared_office && (options.unread || message) {
+            Some("Shared Office reads show recent channel history")
+        } else if options.unread && message {
             Some("Choose either --unread or --message")
         } else if options.acknowledge && !message {
             Some("--acknowledge requires --message")
@@ -144,10 +150,13 @@ impl ReadFlow {
             (
                 Phase::Directory,
                 Event::Request(Request {
-                    path: "/api/v1/chatrooms".to_owned(),
-                    query: options
-                        .selector()
-                        .is_none()
+                    path: if options.shared_office {
+                        "/api/office/rooms"
+                    } else {
+                        "/api/v1/chatrooms"
+                    }
+                    .to_owned(),
+                    query: (!options.shared_office && options.selector().is_none())
                         .then(|| ("member", "self".to_owned())),
                     body: None,
                 }),
@@ -167,6 +176,7 @@ impl ReadFlow {
                 }
             }
             Phase::History(room) => match data {
+                Ok(data) if self.options.shared_office => self.shared_history(room, data),
                 Ok(data) if self.options.message.is_some() => self.exact(room, data),
                 Ok(data) if wire::messages(&data).is_some() => self.display(room, data, None),
                 Ok(_) => failed("Unrecognized chat history response"),
@@ -189,17 +199,26 @@ impl ReadFlow {
     }
 
     fn request_history(&mut self, room: discovery::Room) -> Event {
-        let prefix = format!("/api/v1/chatrooms/{}", escape_component(&room.id));
-        let request = if let Some(id) = self.options.message.as_deref() {
+        let id = escape_component(&room.id);
+        let request = if self.options.shared_office {
             Request {
-                path: format!("{prefix}/messages/{}", escape_component(id)),
+                path: format!("/api/office/rooms/{id}"),
+                query: None,
+                body: None,
+            }
+        } else if let Some(message) = self.options.message.as_deref() {
+            Request {
+                path: format!(
+                    "/api/v1/chatrooms/{id}/messages/{}",
+                    escape_component(message)
+                ),
                 query: None,
                 body: None,
             }
         } else {
             Request {
                 path: format!(
-                    "{prefix}/{}",
+                    "/api/v1/chatrooms/{id}/{}",
                     if self.options.unread {
                         "unread"
                     } else {
@@ -212,6 +231,24 @@ impl ReadFlow {
         };
         self.phase = Phase::History(room);
         Event::Request(request)
+    }
+
+    fn shared_history(&mut self, room: discovery::Room, mut data: Object) -> Event {
+        if wire::object(data.get("room"))
+            .and_then(|record| wire::text(record, "id"))
+            .as_deref()
+            != Some(&room.id)
+        {
+            return failed("The shared Office response did not match the selected channel");
+        }
+        let key: Vec<_> = "messages".encode_utf16().collect();
+        let Some(Value::Array(mut messages)) = data.remove(&key) else {
+            return failed("Unrecognized chat history response");
+        };
+        let omit = messages.len().saturating_sub(self.options.limit as usize);
+        messages.drain(..omit);
+        data.insert(key, Value::Array(messages));
+        self.display(room, data, None)
     }
 
     fn exact(&mut self, room: discovery::Room, mut data: Object) -> Event {

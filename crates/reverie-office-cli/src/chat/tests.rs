@@ -3,6 +3,28 @@ use super::*;
 const DIRECTORY: &str = r#"{"success":true,"data":{"rooms":[{"id":"room","name":"Office"}]}}"#;
 const MESSAGE: &str = r#"{"success":true,"data":{"message":{"id":"example","text":"hello\ud800"},"readToken":"sample-receipt"}}"#;
 
+#[test]
+fn shared_office_history_matches_the_selected_room_and_honors_display_limit() {
+    let (mut flow, first) = ReadFlow::start(Options {
+        target: Some("Office".into()),
+        shared_office: true,
+        limit: 1,
+        ..Options::default()
+    });
+    assert!(matches!(first, Event::Request(request) if request.path == "/api/office/rooms"));
+    let next = flow.received(200, DIRECTORY);
+    assert!(matches!(next, Event::Request(request) if request.path == "/api/office/rooms/room"));
+    let Event::Display(view) = flow.received(200, r#"{"success":true,"data":{
+        "room":{"id":"room"},"messages":[{"text":"omitted"},{"id":"latest","deleted":true,"text":""}]
+    }}"#) else {
+        panic!("expected shared room view");
+    };
+    assert!(render(&view).contains("[deleted]"));
+    let json = output_json(view, false);
+    assert!(json.contains("latest"));
+    assert!(!json.contains("omitted"));
+}
+
 fn exact(acknowledge: bool, part: Option<u32>) -> ReadFlow {
     let (mut flow, request) = ReadFlow::start(Options {
         message: Some("example".to_owned()),

@@ -3,6 +3,7 @@ mod account;
 mod headers;
 pub(crate) mod mutations;
 mod people;
+mod rooms;
 mod setup;
 
 use self::{
@@ -128,6 +129,9 @@ impl Office {
             return self.people(route, request).await;
         }
         let proof = self.site.admit(request.headers())?;
+        if let Some(route) = rooms::Route::at(request.method(), request.uri()) {
+            return self.office_room(route, proof).await;
+        }
         if let (&Method::POST, Some(change)) =
             (request.method(), factor_change(request.uri().path()))
         {

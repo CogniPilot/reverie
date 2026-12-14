@@ -30,7 +30,20 @@ const Update = z
   .strict();
 const Profile = z.object({ name: z.string().trim().min(1).max(80), avatar: Avatar.nullable() }).strict();
 const RoomName = z.strictObject({ id: z.string(), name: z.string() });
-const RoomList = z.strictObject({ rooms: z.array(RoomName.extend({ topic: z.string() })) });
+const Room = RoomName.extend({ topic: z.string() });
+const RoomList = z.strictObject({ rooms: z.array(Room) });
+const Attendance = z.strictObject({ people: z.array(z.strictObject({
+  id: z.string(), name: z.string(), role: z.enum(['owner', 'limited']), avatar: z.string().optional(), online: z.boolean(),
+})) });
+const Heartbeat = z.strictObject({ present: z.literal(true) });
+const RoomDetail = Attendance.extend({
+  room: Room,
+  agents: z.array(z.strictObject({ sessionId: z.string(), name: z.string().optional() })),
+  messages: z.array(z.strictObject({
+    id: z.string(), at: z.number(), text: z.string(), deleted: z.boolean(),
+    from: z.strictObject({ kind: z.string(), name: z.string(), humanId: z.string().optional(), access: z.string().optional() }),
+  })).max(200),
+});
 const RosterList = z.strictObject({
   self: z.strictObject({
     id: z.string(), name: z.string(), username: z.string(), role: z.literal('owner'), primary: z.boolean(),
@@ -119,6 +132,8 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
   app.post(
     '/api/office/presence',
     handle((req) => {
+      const native = auth.nativeAccountCommands();
+      if (native) return sendRosterCommand(native, ownerMutationProof(req, auth), 'officeHeartbeat', undefined, Heartbeat);
       person(req);
       auth.heartbeat(token(req)!);
       return { present: true };
@@ -127,9 +142,11 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
   app.get(
     '/api/office/presence',
     handle((req) => {
+      const id = (req.query as { roomId?: string }).roomId;
+      const native = auth.nativeAccountCommands();
+      if (native) return sendRosterCommand(native, ownerMutationProof(req, auth), 'readOfficeAttendance', id, Attendance);
       const self = person(req),
-        id = (req.query as { roomId?: string }).roomId;
-      const found = id ? chat.room(id) : undefined;
+        found = id ? chat.room(id) : undefined;
       if (!found || (self.role === 'limited' && !auth.canRead(self, found)))
         throw new OwnerAuthError('No such channel', 404);
       return { people: auth.members(found) };
@@ -205,8 +222,14 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
   );
   app.get(
     '/api/office/rooms/:id',
-    handle((req) => {
-      const found = room(req, (req.params as { id: string }).id);
+    handle(async (req) => {
+      const id = (req.params as { id: string }).id;
+      const native = auth.nativeAccountCommands();
+      if (native) {
+        const detail = await sendRosterCommand(native, ownerMutationProof(req, auth), 'readOfficeRoom', id, RoomDetail);
+        return { ...detail, agents: detail.agents.map((agent) => ({ name: chat.nameOf(agent.sessionId) })) };
+      }
+      const found = room(req, id);
       // No goals, memories, pending prompts, delivery state, file paths/attachments or user read cursors.
       return {
         room: { id: found.id, name: found.name, topic: found.topic || '' },

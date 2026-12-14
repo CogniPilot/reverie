@@ -87,6 +87,8 @@ Plans reads use the same visibility checks as the Plans page. With `--json`,
 account by exact label or ID. Quote labels with spaces.
 The People command uses an owner session and lists invited human accounts
 and the channels eligible for grants.
+Read the same shared channel history as a human browser with
+`reverie chat read "Office" --session-stdin --shared-office`.
 On a boxed employee laptop, use `reverie plans` or
 `reverie plans show "Codex Gmail"`. The installed HTTP Office connection uses
 the native command and the laptop's bound identity.

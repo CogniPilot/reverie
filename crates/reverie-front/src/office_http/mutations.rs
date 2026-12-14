@@ -7,6 +7,7 @@ use super::{
         roster::{EditCommand, InviteCommand, Invited, Reset},
     },
     people::{self, Rooms, Roster},
+    rooms::{self, Attendance, Detail, Presence, RoomId},
     run_account,
     setup::Gate,
     valid_device_id,
@@ -16,6 +17,7 @@ use crate::{
     owner_sessions::SessionRegistry,
     owner_streams::OwnerStreams,
 };
+use reverie_store::chat_database::office_rooms::Member;
 use reverie_store::owner_account::{
     credential_changes,
     manage_factor::browser::{Change, Input as FactorInput},
@@ -36,6 +38,7 @@ use tokio::{
 const MAX_REQUEST: usize = 24 * 1024;
 const MAX_REPLY: usize = 64 * 1024;
 const MAX_CATALOG_REPLY: usize = 2 * 1024 * 1024;
+const MAX_ROOM_REPLY: usize = 16 * 1024 * 1024;
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(crate) struct MutationLane(JoinHandle<()>);
@@ -59,6 +62,9 @@ enum Operation {
     RevokeDevice,
     ListOfficeRoster,
     ListOfficeRooms,
+    ReadOfficeRoom,
+    ReadOfficeAttendance,
+    OfficeHeartbeat,
     InvitePerson,
     EditPerson,
     ResetPerson,
@@ -76,6 +82,9 @@ enum Command {
 enum Observation {
     Roster,
     Rooms,
+    Detail(Option<RoomId>),
+    Attendance(Option<RoomId>),
+    Heartbeat,
 }
 
 enum BrowserCommand {
@@ -124,6 +133,9 @@ enum Receipt {
     Login(Login),
     Roster(Roster),
     Rooms(Rooms),
+    Detail(Detail<Member>),
+    Attendance(Attendance),
+    Presence(Presence),
     Invited(Invited),
     Reset(Reset),
     RosterSaved {
@@ -159,7 +171,9 @@ impl Operation {
                 Self::SignIn
                 | Self::CompleteSignIn
                 | Self::ListOfficeRoster
-                | Self::ListOfficeRooms,
+                | Self::ListOfficeRooms
+                | Self::ReadOfficeRoom
+                | Self::ReadOfficeAttendance,
                 false,
             ) => Ok(()),
             (Self::FirstSetup, false) => Err(Problem::new(
@@ -181,6 +195,13 @@ impl Operation {
             (Self::CompleteSignIn, Some(input), None) => decode(input).map(Command::CompleteSignIn),
             (Self::ListOfficeRoster, None, None) => Ok(Command::Observe(Observation::Roster)),
             (Self::ListOfficeRooms, None, None) => Ok(Command::Observe(Observation::Rooms)),
+            (Self::ReadOfficeRoom, Some(input), None) => {
+                Ok(Command::Observe(Observation::Detail(decode_room(input))))
+            }
+            (Self::ReadOfficeAttendance, input, None) => Ok(Command::Observe(
+                Observation::Attendance(input.and_then(decode_room)),
+            )),
+            (Self::OfficeHeartbeat, None, None) => Ok(Command::Observe(Observation::Heartbeat)),
             (Self::InvitePerson, Some(input), None) => Ok(Command::Browser(
                 BrowserCommand::InvitePerson(decode(input)?),
             )),
@@ -220,6 +241,10 @@ impl Operation {
 fn decode<T: DeserializeOwned>(input: &RawValue) -> Result<T, Problem> {
     serde_json::from_str(input.get())
         .map_err(|_| Problem::new(400, "Invalid Office account request"))
+}
+
+fn decode_room(input: &RawValue) -> Option<RoomId> {
+    serde_json::from_str(input.get()).ok()
 }
 
 impl From<Problem> for Receipt {
@@ -311,6 +336,17 @@ impl Service {
             Observation::Rooms => people::room_view(&self.reader, &self.sessions, browser)
                 .await
                 .map(Receipt::Rooms),
+            Observation::Detail(id) => rooms::detail(&self.reader, &self.sessions, browser, id)
+                .await
+                .map(Receipt::Detail),
+            Observation::Attendance(id) => {
+                rooms::attendance(&self.reader, &self.sessions, browser, id)
+                    .await
+                    .map(Receipt::Attendance)
+            }
+            Observation::Heartbeat => rooms::heartbeat(&self.sessions, browser)
+                .await
+                .map(Receipt::Presence),
         }
     }
 
@@ -436,6 +472,7 @@ async fn serve(socket: &mut UnixStream, service: &Service) -> io::Result<()> {
 fn serialize_reply(receipt: &Receipt) -> io::Result<zeroize::Zeroizing<Vec<u8>>> {
     let encoded = zeroize::Zeroizing::new(serde_json::to_vec(receipt).map_err(io::Error::other)?);
     let limit = match receipt {
+        Receipt::Detail(_) => MAX_ROOM_REPLY,
         Receipt::Roster(_) | Receipt::Rooms(_) => MAX_CATALOG_REPLY,
         _ => MAX_REPLY,
     };

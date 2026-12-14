@@ -95,6 +95,45 @@ fn granted_channel_catalog_keeps_order_without_reading_ungranted_rooms() {
     assert!(super::office_rooms::list(&fixture.0).is_err());
 }
 
+#[test]
+fn office_history_reads_the_latest_two_hundred_and_preserves_javascript_text() {
+    let fixture = Fixture::new();
+    let store = Store::open(&fixture.0.join("chat.db")).unwrap();
+    store
+        .db
+        .execute(
+            "INSERT INTO rooms VALUES (?1, ?2)",
+            [
+                "room",
+                r#"{"id":"room","name":"Office","createdAt":10,"members":[]}"#,
+            ],
+        )
+        .unwrap();
+    for at in 0..203 {
+        let id = format!("m{at:03}");
+        let message = format!(
+            r#"{{"id":"{id}","roomId":"room","at":{at},"text":"Message \ud800","from":{{"kind":"human","name":"Guest","humanId":"guest","access":"limited","sessionId":"internal"}}}}"#
+        );
+        store
+            .db
+            .execute(
+                "INSERT INTO messages VALUES ('room',?1,?2,?3)",
+                rusqlite::params![id, at, message],
+            )
+            .unwrap();
+    }
+    let page = super::office_rooms::history(&fixture.0, "room")
+        .unwrap()
+        .unwrap();
+    let wire = serde_json::to_string(&page.messages).unwrap();
+    assert_eq!(page.messages.len(), 200);
+    assert!(wire.starts_with(r#"[{"id":"m003","at":3"#));
+    assert!(wire.contains(r#""id":"m202","at":202"#));
+    assert!(wire.contains(r#""text":"Message \ud800""#));
+    assert!(wire.contains(r#""humanId":"guest","access":"limited""#));
+    assert!(!wire.contains("internal"));
+}
+
 fn change(text: &str, txn: &str) -> Batch {
     let data = format!(
         r#"{{"id":"post","roomId":"room","at":1.5,"text":"{text}","from":{{"name":"Owner"}}}}"#

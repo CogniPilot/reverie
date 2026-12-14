@@ -1,5 +1,7 @@
 //! Ordinary human-facing channels from one read-only snapshot of the installed database.
+mod history;
 use super::{Error, Source, check_version};
+pub use history::{History, Member, Message, history};
 use reverie_contracts::js_json::{self, Value};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -97,6 +99,13 @@ fn read_selected(db: &Connection, ids: &HashSet<String>) -> Result<Vec<Room>, Er
 }
 
 fn named(db: &Connection, id: &str) -> Result<Option<(f64, i64, Room)>, Error> {
+    let Some((sequence, raw)) = named_record(db, id)? else {
+        return Ok(None);
+    };
+    Ok(project(id, &raw)?.map(|(created, room)| (created, sequence, room)))
+}
+
+fn named_record(db: &Connection, id: &str) -> Result<Option<(i64, String)>, Error> {
     let raw: Option<(i64, Option<String>)> = db.prepare_cached(
         "SELECT rowid, CASE WHEN length(CAST(data AS BLOB)) <= ?1 THEN data END FROM rooms WHERE id = ?2",
     )?.query_row(params![MAX_ROW_BYTES, id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?;
@@ -104,7 +113,23 @@ fn named(db: &Connection, id: &str) -> Result<Option<(f64, i64, Room)>, Error> {
         return Ok(None);
     };
     let raw = raw.ok_or(Error::Limit("Office chat room metadata is too large"))?;
-    Ok(project(id, &raw)?.map(|(created, room)| (created, sequence, room)))
+    Ok(Some((sequence, raw)))
+}
+
+pub enum Visibility {
+    Missing,
+    Ordinary,
+    Unlisted,
+}
+
+pub fn visibility(root: &Path, id: &str) -> Result<Visibility, Error> {
+    read_catalog(root, Visibility::Missing, |db| {
+        match named_record(db, id)? {
+            Some((_, data)) if project(id, &data)?.is_some() => Ok(Visibility::Ordinary),
+            Some(_) => Ok(Visibility::Unlisted),
+            None => Ok(Visibility::Missing),
+        }
+    })
 }
 
 fn read_rooms(db: &Connection) -> Result<Vec<Room>, Error> {

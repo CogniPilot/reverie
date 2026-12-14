@@ -111,17 +111,21 @@ fn public(root: &Path, person: Person) -> Result<PublicPerson> {
         .transpose()
         .map_err(|_| invalid())?
         .map_or_else(String::new, |login| login.username);
-    let mut name = String::new();
-    js_json::quote(&mut name, &person.name);
     Ok(PublicPerson {
         id: person.id,
         username,
-        name: RawValue::from_string(name).map_err(|_| invalid())?,
+        name: name_json(&person.name)?,
         role: person.role,
         rooms: person.rooms,
         disabled: person.disabled,
         avatar: person.avatar,
     })
+}
+
+fn name_json(units: &[u16]) -> Result<Box<RawValue>> {
+    let mut name = String::new();
+    js_json::quote(&mut name, units);
+    RawValue::from_string(name).map_err(|_| invalid())
 }
 
 pub enum RoomAccess {
@@ -135,14 +139,72 @@ pub fn room_access(root: &Path, scope: &str) -> Result<Option<RoomAccess>> {
     }
     Ok(read_person(root, scope)?.map(|person| match person.role {
         Role::Owner => RoomAccess::All,
-        Role::Limited => RoomAccess::Granted(
-            person
-                .rooms
-                .iter()
-                .filter_map(|raw| serde_json::from_str(raw.get()).ok())
-                .collect(),
-        ),
+        Role::Limited => RoomAccess::Granted(grants(&person).collect()),
     }))
+}
+
+#[derive(Serialize)]
+pub struct Attendee {
+    pub id: String,
+    name: Box<RawValue>,
+    role: Role,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    avatar: Option<String>,
+}
+
+pub struct Attendance {
+    pub owner: bool,
+    pub people: Vec<Attendee>,
+}
+
+/// Resolve the caller and attendee identities from one roster document.
+pub fn attendance(root: &Path, scope: &str, room: &str) -> Result<Option<Attendance>> {
+    let people = read_people(root)?;
+    let owner = if scope == "owner" {
+        true
+    } else {
+        let Some(caller) = find(&people, scope)?.map(|index| &people[index]) else {
+            return Ok(None);
+        };
+        if !allowed(caller, room) {
+            return Ok(None);
+        }
+        caller.role == Role::Owner
+    };
+    let mut attendees = Vec::new();
+    if let Some(account) = super::read(root, "owner")? {
+        let profile = super::primary_profile(root).unwrap_or_default();
+        attendees.push(Attendee {
+            id: "owner".into(),
+            name: name_json(&profile.name.unwrap_or(account.name))?,
+            role: Role::Owner,
+            avatar: profile.avatar,
+        });
+    }
+    for person in people.into_iter().filter(|person| allowed(person, room)) {
+        attendees.push(Attendee {
+            id: person.id,
+            name: name_json(&person.name)?,
+            role: person.role,
+            avatar: person.avatar,
+        });
+    }
+    Ok(Some(Attendance {
+        owner,
+        people: attendees,
+    }))
+}
+
+fn allowed(person: &Person, room: &str) -> bool {
+    !person.disabled
+        && (person.role == Role::Owner || grants(person).any(|granted| granted == room))
+}
+
+fn grants(person: &Person) -> impl Iterator<Item = String> + '_ {
+    person
+        .rooms
+        .iter()
+        .filter_map(|raw| serde_json::from_str(raw.get()).ok())
 }
 
 impl Patch {

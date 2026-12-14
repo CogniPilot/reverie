@@ -8,6 +8,7 @@ use uuid::Uuid;
 
 pub const MAX_OFFICE_FRAME: usize = super::MAX_FRAME_BYTES + 128;
 const MAX_ACCOUNTS: usize = 25;
+const PRESENCE_MS: u64 = 65_000;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -167,6 +168,36 @@ impl OfficeSessions {
                 .is_some_and(|session| session.live_at(now))
     }
 
+    /// Update the attendance of an already admitted human browser.
+    pub fn heartbeat(&mut self, ticket: &BrowserTicket, now: u64) -> bool {
+        if self.access_changing(&ticket.scope) {
+            return false;
+        }
+        let Some(session) = self
+            .accounts
+            .get_mut(&ticket.scope)
+            .and_then(|account| account.live.get_mut(&ticket.key))
+            .filter(|session| !session.restricted && session.live_at(now))
+        else {
+            return false;
+        };
+        session.presence_at = Some(now);
+        true
+    }
+
+    pub fn present(&self, scope: &str, now: u64) -> bool {
+        !self.access_changing(scope)
+            && self.accounts.get(scope).is_some_and(|account| {
+                account.live.values().any(|session| {
+                    !session.restricted
+                        && session.live_at(now)
+                        && session
+                            .presence_at
+                            .is_some_and(|at| now.saturating_sub(at) <= PRESENCE_MS)
+                })
+            })
+    }
+
     /// Bind the token to the installed account. Background checks can leave the idle deadline alone.
     pub fn admit_browser(
         &mut self,
@@ -274,6 +305,27 @@ mod tests {
                 }
             }
         }).to_string()).unwrap()
+    }
+
+    #[test]
+    fn presence_expires_and_follows_exact_browser_revocations() {
+        let mut sessions = OfficeSessions::default();
+        let first: Value = serde_json::from_str(&issue(&mut sessions, "owner", 10)).unwrap();
+        let second: Value = serde_json::from_str(&issue(&mut sessions, "owner", 11)).unwrap();
+        let first = first["token"].as_str().unwrap();
+        let second = second["token"].as_str().unwrap();
+        let first_ticket = sessions.browser(first, 12).unwrap();
+        let second_ticket = sessions.browser(second, 12).unwrap();
+        assert!(!sessions.present("owner", 12));
+        assert!(sessions.heartbeat(&first_ticket, 12));
+        assert!(sessions.heartbeat(&second_ticket, 13));
+        sessions.revoke_browser(first);
+        assert!(!sessions.heartbeat(&first_ticket, 14));
+        assert!(sessions.present("owner", 13 + PRESENCE_MS));
+        assert!(!sessions.present("owner", 14 + PRESENCE_MS));
+        assert!(sessions.browser_is_live(&second_ticket, 14 + PRESENCE_MS));
+        sessions.clear_browser_scope("owner");
+        assert!(!sessions.heartbeat(&second_ticket, 14 + PRESENCE_MS));
     }
 
     #[test]
