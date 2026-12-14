@@ -6,7 +6,7 @@ use crate::{
         Operation, Policy,
         audit::{self, CredentialEvent},
         factor::{self, Attempt, Factor, Outcome},
-        office_identity, retry, status, transact, verify_service,
+        office_identity, retry, setup, status, transact, verify_service,
     },
     private_fs::{CloseRole, Directory},
 };
@@ -49,7 +49,13 @@ fn owner_audit_appends_installed_records_and_refuses_untrusted_destinations() {
     use serde_json::{Value, json};
     let tree = Tree::new();
     let path = tree.root.join("owner-auth-audit.jsonl");
-    audit::append_credential(&tree.root, "owner", 1, CredentialEvent::OwnerSetup).unwrap();
+    audit::append_credential(
+        &tree.root,
+        "owner",
+        1,
+        CredentialEvent::OwnerSetup { ip: None },
+    )
+    .unwrap();
     let entry = r#"{"event":"password_changed","nowMs":2,"detail":{"kept_device":true}}"#;
     audit::append_request(&path, entry).unwrap();
     let content = fs::read_to_string(&path).unwrap();
@@ -82,7 +88,13 @@ fn owner_audit_appends_installed_records_and_refuses_untrusted_destinations() {
 fn owner_audit_keeps_a_torn_predecessor_and_one_readable_new_record() {
     let tree = Tree::new();
     let path = tree.root.join("owner-auth-audit.jsonl");
-    audit::append_credential(&tree.root, "owner", 1, CredentialEvent::OwnerSetup).unwrap();
+    audit::append_credential(
+        &tree.root,
+        "owner",
+        1,
+        CredentialEvent::OwnerSetup { ip: None },
+    )
+    .unwrap();
     let mut previous = fs::read(&path).unwrap();
     previous.extend_from_slice(br#"{"event":"incomplete"#);
     fs::write(&path, &previous).unwrap();
@@ -223,6 +235,19 @@ fn service_tokens_are_verified_against_the_current_generation() {
         .unwrap()
     );
     assert!(verify_service(&account, token).unwrap().is_none());
+}
+
+#[test]
+fn setup_closed_before_publication_leaves_pristine_storage() {
+    let tree = Tree::new();
+    let request = serde_json::from_str(
+        r#"{"nowMs":1,"input":{"username":"fixture","password":"SafePass!27_forTest","confirmation":"SafePass!27_forTest"}}"#,
+    )
+    .unwrap();
+    let receipt =
+        setup::claim_primary(&tree.root, Duration::from_secs(1), &request, || false).unwrap();
+    assert!(matches!(receipt, setup::Receipt::AlreadyClaimed));
+    assert!(setup::primary_is_unclaimed(&tree.root).unwrap());
 }
 
 #[test]

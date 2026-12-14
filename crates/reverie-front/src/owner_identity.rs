@@ -33,7 +33,10 @@ pub(super) struct Reader {
 
 impl Reader {
     pub(super) fn new(root: Option<PathBuf>) -> Self {
-        let setup = Gate::from_environment();
+        Self::for_installation(root, Gate::from_environment())
+    }
+
+    pub(super) fn for_installation(root: Option<PathBuf>, setup: Gate) -> Self {
         let policy = if setup.enabled() {
             Policy::Enforce
         } else {

@@ -40,7 +40,7 @@ impl Gate {
         self.may_open()
     }
 
-    fn may_open(&self) -> bool {
+    pub(crate) fn may_open(&self) -> bool {
         self.enabled && !self.seen.load(Ordering::Acquire)
     }
 

@@ -30,7 +30,12 @@ struct Lane {
 }
 
 impl Lane {
-    fn new(data: Option<PathBuf>, streams: OwnerStreams, sessions: SessionRegistry) -> Self {
+    fn new(
+        data: Option<PathBuf>,
+        streams: OwnerStreams,
+        sessions: SessionRegistry,
+        #[cfg(target_os = "linux")] setup: crate::owner_identity::Gate,
+    ) -> Self {
         #[cfg(not(target_os = "linux"))]
         let _ = (data, streams);
         #[cfg(target_os = "linux")]
@@ -40,7 +45,7 @@ impl Lane {
         Self {
             sessions,
             #[cfg(target_os = "linux")]
-            identity: crate::owner_identity::Reader::new(data),
+            identity: crate::owner_identity::Reader::for_installation(data, setup),
             #[cfg(target_os = "linux")]
             streams,
             #[cfg(target_os = "linux")]
@@ -133,12 +138,17 @@ impl SessionLane {
         data: Option<PathBuf>,
         streams: OwnerStreams,
         sessions: SessionRegistry,
+        #[cfg(target_os = "linux")] setup: crate::owner_identity::Gate,
     ) -> Self {
         Self(tokio::spawn(async move {
-            if serve(&mut socket, Lane::new(data, streams, sessions))
-                .await
-                .is_err()
-            {
+            let lane = Lane::new(
+                data,
+                streams,
+                sessions,
+                #[cfg(target_os = "linux")]
+                setup,
+            );
+            if serve(&mut socket, lane).await.is_err() {
                 let _ =
                     reverie_diagnostics::stderr(b"reverie-front: owner session channel failed\n");
             }

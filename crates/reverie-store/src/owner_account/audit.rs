@@ -40,7 +40,10 @@ struct PairedEvent<'a> {
 #[derive(Serialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum CredentialEvent<'a> {
-    OwnerSetup,
+    OwnerSetup {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        ip: Option<std::net::IpAddr>,
+    },
     LoginOk {
         restricted: bool,
         remembered: bool,

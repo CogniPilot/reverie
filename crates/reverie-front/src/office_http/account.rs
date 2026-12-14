@@ -140,19 +140,25 @@ impl Accounts {
         }
     }
 
-    pub(super) fn setup(&mut self, input: setup::Input) -> Result<String, Problem> {
+    pub(super) fn setup(
+        &mut self,
+        input: setup::Input,
+        source: Option<IpAddr>,
+    ) -> Result<String, Problem> {
         if !self.setup.available(&self.root) {
             return Err(CLAIMED);
         }
-        self.setup_attempts.admit()?;
+        self.setup_attempts.admit(source)?;
         let request = setup::Request {
             input,
             now_ms: now_ms(),
         };
-        match store(setup::claim_primary(&self.root, LOCK_WAIT, &request))? {
+        let receipt =
+            setup::claim_primary(&self.root, LOCK_WAIT, &request, || self.setup.may_open());
+        match store(receipt)? {
             setup::Receipt::Claimed { account_id } => {
                 self.setup.close();
-                self.audit("owner", CredentialEvent::OwnerSetup);
+                self.audit("owner", CredentialEvent::OwnerSetup { ip: source });
                 let revision = setup::revision(account_id);
                 let account = store(signin::current(&self.root, "owner".to_owned()))?
                     .filter(|account| account.revision == revision)

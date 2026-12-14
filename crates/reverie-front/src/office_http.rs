@@ -186,7 +186,9 @@ impl Office {
 
     async fn first_setup(&self, request: Request<Incoming>) -> Result<Reply, Problem> {
         let input = read_json(request).await?;
-        let token = self.run_account(move |auth| auth.setup(input)).await?;
+        let token = self
+            .run_account(move |auth| auth.setup(input, None))
+            .await?;
         let mut reply = success(json!({ "created": true }));
         with_cookie(
             &mut reply,

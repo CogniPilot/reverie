@@ -27,7 +27,7 @@ function accountReadProof(req: FastifyRequest) {
 }
 
 const mutationRefusal = z.strictObject({ status: z.number().int().min(400).max(599), error: z.string(), retryAfter: z.number().int().positive().optional() });
-const passwordMutation = z.strictObject({ session: z.string().regex(/^[A-Za-z0-9_-]{43}$/) });
+const sessionReceipt = z.strictObject({ session: z.string().regex(/^[A-Za-z0-9_-]{43}$/) });
 const logoutMutation = z.strictObject({ signedOut: z.literal(true) });
 const recoveryMutation = z.strictObject({ recoveryCodes });
 const disableFactorMutation = z.strictObject({ twoFactor: z.literal(false) });
@@ -134,6 +134,14 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
   app.post(
     '/api/owner/setup',
     handle(async (req, reply, body) => {
+      if (mutations) {
+        const { username, password, confirmation } = body;
+        const result = mutationResult(sessionReceipt, await mutations.send({
+          ...mutationProof(req), operation: 'firstSetup', input: { username, password, confirmation },
+        }));
+        setSession(req, reply, result.session);
+        return { created: true };
+      }
       if (
         !sameOrigin(req) ||
         req.headers['x-reverie-parent-session'] !== undefined ||
@@ -190,7 +198,7 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
       const input = { current: text(body.current), next: text(body.next, 2048), username: body.username as string | undefined, code: body.code === undefined ? undefined : text(body.code, 16) };
       const deviceCookie = req.cookies?.[DEVICE_COOKIE];
       if (mutations) {
-        const result = mutationResult(passwordMutation, await mutations.send({
+        const result = mutationResult(sessionReceipt, await mutations.send({
           ...mutationProof(req), operation: 'changePassword', input, deviceCookie,
         }));
         setSession(req, reply, result.session);

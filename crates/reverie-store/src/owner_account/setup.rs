@@ -72,6 +72,15 @@ pub fn revision(account_id: String) -> Revision {
 }
 
 pub fn claim(path: &Path, wait: Duration, request: &Request) -> Result<Receipt> {
+    claim_if(path, wait, request, || true)
+}
+
+fn claim_if(
+    path: &Path,
+    wait: Duration,
+    request: &Request,
+    guard: impl FnOnce() -> bool,
+) -> Result<Receipt> {
     if !is_unclaimed(path)? {
         return Ok(Receipt::AlreadyClaimed);
     }
@@ -101,13 +110,20 @@ pub fn claim(path: &Path, wait: Duration, request: &Request) -> Result<Receipt> 
         "recovery":[], "devices":[], "services":[], "throttles":{}, "keepers":[], "admins":[],
     });
     let bytes = serde_json::to_vec(&record).map_err(|_| invalid())?;
-    if transact(path, Operation::Claim, wait, |_| Ok(Some(bytes)))? {
+    if transact(path, Operation::Claim, wait, |_| {
+        Ok(guard().then_some(bytes))
+    })? {
         Ok(Receipt::Claimed { account_id })
     } else {
         Ok(Receipt::AlreadyClaimed)
     }
 }
 
-pub fn claim_primary(root: &Path, wait: Duration, request: &Request) -> Result<Receipt> {
-    claim(&account_path(root, "owner"), wait, request)
+pub fn claim_primary(
+    root: &Path,
+    wait: Duration,
+    request: &Request,
+    guard: impl FnOnce() -> bool,
+) -> Result<Receipt> {
+    claim_if(&account_path(root, "owner"), wait, request, guard)
 }

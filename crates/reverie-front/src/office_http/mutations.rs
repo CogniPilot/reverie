@@ -10,6 +10,7 @@ use crate::{
 use reverie_store::owner_account::{
     credential_changes,
     manage_factor::browser::{Change, Input as FactorInput},
+    setup,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
@@ -38,6 +39,7 @@ struct Service {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Operation {
+    FirstSetup,
     ChangePassword,
     LogoutEverywhere,
     ChangeAuthenticator,
@@ -45,6 +47,11 @@ enum Operation {
 }
 
 enum Command {
+    Setup(setup::Input),
+    Browser(BrowserCommand),
+}
+
+enum BrowserCommand {
     Password {
         input: credential_changes::Input,
         device_cookie: Option<String>,
@@ -78,7 +85,7 @@ struct Request {
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Receipt {
-    Updated {
+    Session {
         session: String,
     },
     SignedOut {
@@ -104,18 +111,25 @@ impl Operation {
         device_cookie: Option<String>,
     ) -> Result<Command, Problem> {
         match (self, input, device_cookie) {
-            (Self::ChangePassword, Some(input), device_cookie) => Ok(Command::Password {
-                input: decode(input)?,
-                device_cookie,
-            }),
-            (Self::LogoutEverywhere, None, None) => Ok(Command::LogoutEverywhere),
-            (Self::ChangeAuthenticator, Some(input), None) => decode(input).map(Command::Factor),
+            (Self::FirstSetup, Some(input), None) => decode(input).map(Command::Setup),
+            (Self::ChangePassword, Some(input), device_cookie) => {
+                Ok(Command::Browser(BrowserCommand::Password {
+                    input: decode(input)?,
+                    device_cookie,
+                }))
+            }
+            (Self::LogoutEverywhere, None, None) => {
+                Ok(Command::Browser(BrowserCommand::LogoutEverywhere))
+            }
+            (Self::ChangeAuthenticator, Some(input), None) => {
+                Ok(Command::Browser(BrowserCommand::Factor(decode(input)?)))
+            }
             (Self::RevokeDevice, Some(input), None) => {
                 let id: String = decode(input)?;
                 if !valid_device_id(&id) {
                     return Err(Problem::new(404, "No such device"));
                 }
-                Ok(Command::RevokeDevice(id))
+                Ok(Command::Browser(BrowserCommand::RevokeDevice(id)))
             }
             _ => Err(Problem::new(400, "Invalid Office account request")),
         }
@@ -146,28 +160,58 @@ impl Service {
             return Err(Problem::new(403, "Use your human login"));
         }
         if !request.same_origin {
-            return Err(Problem::ORIGIN);
+            return Err(match request.operation {
+                Operation::FirstSetup => {
+                    Problem::new(403, "Setup must come from this console in your browser")
+                }
+                _ => Problem::ORIGIN,
+            });
         }
         let command = request
             .operation
             .command(request.input.as_deref(), request.device_cookie)?;
-        let token = request.token.as_deref().and_then(browser_token);
+        let source = request
+            .source
+            .as_deref()
+            .and_then(|value| value.parse().ok());
+        match command {
+            Command::Setup(input) => {
+                let session =
+                    run_account(&self.accounts, move |auth| auth.setup(input, source)).await?;
+                Ok(Receipt::Session { session })
+            }
+            Command::Browser(command) => {
+                self.dispatch_browser(
+                    request.token.as_deref(),
+                    &request.blocked_scopes,
+                    command,
+                    source,
+                )
+                .await
+            }
+        }
+    }
+
+    async fn dispatch_browser(
+        &self,
+        token: Option<&RawValue>,
+        blocked_scopes: &[String],
+        command: BrowserCommand,
+        source: Option<IpAddr>,
+    ) -> Result<Receipt, Problem> {
+        let token = token.and_then(browser_token);
         let browser = owner_identity::mutation_status(
             &self.reader,
             &self.sessions,
             token.as_deref(),
-            &request.blocked_scopes,
+            blocked_scopes,
         )
         .await?;
-        if browser.restricted && !matches!(&command, Command::Password { .. }) {
+        if browser.restricted && !matches!(&command, BrowserCommand::Password { .. }) {
             return Err(owner_identity::ReadRefusal::Restricted.into());
         }
         let sessions = self.sessions.clone();
         let streams = self.streams.clone();
-        let source = request
-            .source
-            .as_deref()
-            .and_then(|address| address.parse::<IpAddr>().ok());
         run_account(&self.accounts, move |auth| {
             let previous = sessions.blocking_lock().revocations();
             let result = apply(auth, browser, command, source);
@@ -185,25 +229,25 @@ impl Service {
 fn apply(
     auth: &mut Accounts,
     browser: owner_identity::CurrentStatus,
-    command: Command,
+    command: BrowserCommand,
     source: Option<IpAddr>,
 ) -> Result<Receipt, Problem> {
     match command {
-        Command::Password {
+        BrowserCommand::Password {
             input,
             device_cookie,
         } => {
             let session = auth.change_password(browser, input, device_cookie, source)?;
-            Ok(Receipt::Updated { session })
+            Ok(Receipt::Session { session })
         }
-        Command::LogoutEverywhere => {
+        BrowserCommand::LogoutEverywhere => {
             auth.sign_out_everywhere(browser, source)?;
             Ok(Receipt::SignedOut { signed_out: true })
         }
-        Command::Factor(factor) => auth
+        BrowserCommand::Factor(factor) => auth
             .change_factor(browser, factor.change, factor.input, source)
             .map(Receipt::Factor),
-        Command::RevokeDevice(id) => {
+        BrowserCommand::RevokeDevice(id) => {
             auth.revoke_device(browser, id, source)?;
             Ok(Receipt::Revoked { revoked: true })
         }
@@ -216,14 +260,11 @@ impl MutationLane {
         root: PathBuf,
         sessions: SessionRegistry,
         streams: OwnerStreams,
+        setup: Gate,
     ) -> Self {
         let service = Service {
-            reader: Reader::new(Some(root.clone())),
-            accounts: Arc::new(Mutex::new(Accounts::new(
-                root,
-                sessions.clone(),
-                Gate::from_environment(),
-            ))),
+            reader: Reader::for_installation(Some(root.clone()), setup.clone()),
+            accounts: Arc::new(Mutex::new(Accounts::new(root, sessions.clone(), setup))),
             sessions,
             streams,
         };
@@ -320,6 +361,7 @@ mod tests {
             std::env::temp_dir(),
             SessionRegistry::default(),
             OwnerStreams::default(),
+            Gate::from_environment(),
         );
         let invalid = exchange(&mut peer, b"{").await;
         assert_eq!(invalid["status"], 400);

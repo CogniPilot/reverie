@@ -92,6 +92,8 @@ async fn run_configured(
     let owner_streams = OwnerStreams::default();
     let sessions = crate::owner_sessions::SessionRegistry::default();
     #[cfg(target_os = "linux")]
+    let setup = crate::owner_identity::Gate::from_environment();
+    #[cfg(target_os = "linux")]
     let _owner_mutations = match child.take_owner_mutations() {
         Ok(socket) => socket.zip(data.clone()).map(|(socket, root)| {
             crate::office_http::mutations::MutationLane::start(
@@ -99,6 +101,7 @@ async fn run_configured(
                 root,
                 sessions.clone(),
                 owner_streams.clone(),
+                setup.clone(),
             )
         }),
         Err(error) => {
@@ -107,7 +110,14 @@ async fn run_configured(
         }
     };
     let _owner_sessions = match child.take_owner_sessions() {
-        Ok(socket) => SessionLane::start(socket, data, owner_streams.clone(), sessions),
+        Ok(socket) => SessionLane::start(
+            socket,
+            data,
+            owner_streams.clone(),
+            sessions,
+            #[cfg(target_os = "linux")]
+            setup,
+        ),
         Err(error) => {
             let _ = child.reap_by(Instant::now()).await;
             return Err(error);
