@@ -1,13 +1,16 @@
-use super::{Error, Journal, outcome};
+mod view;
+
+use super::{Error, Journal, draft, outcome, write::VisibleMessage};
 use regex::Regex;
+use reverie_contracts::js_json::Value;
 use rusqlite::{Connection, OptionalExtension, Params, Row, params};
-use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde::Deserialize;
 use std::{collections::HashSet, sync::LazyLock};
 
 const PAGE: i64 = 20;
 const RECALL_POOL: usize = 20;
 const RECALL_RESULTS: usize = 2;
+const OUTCOMES_SHOWN: usize = 3;
 const OPEN_PROMISES: usize = 3;
 const ENTRY_COLUMNS: &str = "j.id, j.employee_id, j.room_id, j.turn_id, j.committed_ms, j.payload_hash, j.payload, j.project,
     EXISTS(SELECT 1 FROM journal_links l WHERE l.target_id = j.id AND l.kind = 'supersedes')";
@@ -38,6 +41,7 @@ struct ReadScope {
 #[derive(Deserialize)]
 pub struct ReadRequest {
     scope: ReadScope,
+    now: i64,
     #[serde(flatten)]
     query: ReadQuery,
 }
@@ -54,48 +58,106 @@ enum ReadQuery {
     },
     Map {
         query: Option<String>,
-        before: Option<i64>,
+        before: Option<f64>,
     },
     OwnerPage {
-        before: Option<i64>,
+        before: Option<f64>,
     },
     Receipt {
         turn_id: String,
     },
-    Brief,
-    Outcomes {
-        id: i64,
+    Brief {
+        limit: f64,
     },
-    SupersededBy {
-        id: i64,
+    Highlights {
+        limit: f64,
     },
 }
 
 impl Journal {
-    pub fn read(&self, request: ReadRequest) -> Result<Value, Error> {
-        let ReadRequest { scope, query } = request;
+    pub fn read(
+        &self,
+        request: ReadRequest,
+        mut observe: impl FnMut(&str, &str) -> Result<Option<VisibleMessage>, Error>,
+    ) -> Result<String, Error> {
+        let ReadRequest { scope, now, query } = request;
+        scope.validate()?;
+        let snapshot = self.db.unchecked_transaction()?;
         let store = Read {
-            db: &self.db,
+            db: &snapshot,
             scope: &scope,
+            now,
         };
-        match query {
-            ReadQuery::Recall { query } => serialize(store.recall(&query)?),
-            ReadQuery::Map { query, before } => serialize(store.page(query.as_deref(), before)?),
-            ReadQuery::OwnerPage { before } => serialize(store.page(None, before)?),
-            ReadQuery::Receipt { turn_id } => store.receipt(&turn_id),
-            ReadQuery::Brief => store.brief(),
-            ReadQuery::Outcomes { id } => store.outcomes(id),
-            ReadQuery::SupersededBy { id } => serialize(store.superseded_by(id)?),
-        }
+        let response = match query {
+            ReadQuery::Recall { query } => {
+                validate_search(&query)?;
+                store.recall_view(&query, &mut observe)
+            }
+            ReadQuery::Map { query, before } => {
+                if let Some(query) = query.as_deref() {
+                    validate_search(query)?;
+                }
+                store.map_view(query.as_deref(), cursor(before)?)
+            }
+            ReadQuery::OwnerPage { before } => store.owner_page(cursor(before)?),
+            ReadQuery::Receipt { turn_id } => store.receipt_view(&turn_id),
+            ReadQuery::Brief { limit } => store.brief_view(limit.clamp(0.0, 20.0) as u8),
+            ReadQuery::Highlights { limit } => store.highlights(highlight_limit(limit)?),
+        }?;
+        snapshot.commit()?;
+        Ok(response)
     }
+}
+
+fn highlight_limit(limit: f64) -> Result<u8, Error> {
+    draft::positive_id(&Value::Number(limit))
+        .filter(|limit| *limit <= 10)
+        .map(|limit| limit as u8)
+        .ok_or(Error::InvalidRead("limit must be 1 to 10"))
+}
+
+fn cursor(before: Option<f64>) -> Result<Option<i64>, Error> {
+    before
+        .map(|value| {
+            draft::positive_id(&Value::Number(value))
+                .ok_or(Error::InvalidRead("before must be an entry id"))
+        })
+        .transpose()
+}
+
+fn validate_search(query: &str) -> Result<(), Error> {
+    let units: Vec<_> = query.encode_utf16().collect();
+    if units.len() > 300 || reverie_core::chat_message::trim(&units).is_empty() {
+        return Err(Error::InvalidRead("bounded query required"));
+    }
+    Ok(())
 }
 
 struct Read<'a> {
     db: &'a Connection,
     scope: &'a ReadScope,
+    now: i64,
 }
 
 impl ReadScope {
+    fn validate(&self) -> Result<(), Error> {
+        if self
+            .project
+            .as_ref()
+            .is_some_and(|project| !draft::name(&project.encode_utf16().collect::<Vec<_>>(), true))
+        {
+            return Err(Error::InvalidRead("project id"));
+        }
+        if self
+            .room_id
+            .as_ref()
+            .is_some_and(|room| !draft::name(&room.encode_utf16().collect::<Vec<_>>(), false))
+        {
+            return Err(Error::InvalidRead("room id"));
+        }
+        Ok(())
+    }
+
     fn for_search(&self) -> Search<'_> {
         match self.project.as_deref() {
             Some(project) => Search {
@@ -128,7 +190,6 @@ struct Search<'a> {
     fts: &'static str,
 }
 
-#[derive(Serialize)]
 struct Entry {
     id: i64,
     employee_id: String,
@@ -317,9 +378,9 @@ impl Read<'_> {
         )
     }
 
-    fn receipt(&self, turn: &str) -> Result<Value, Error> {
+    fn receipt(&self, turn: &str) -> Result<(Vec<Entry>, Vec<Attempt>), Error> {
         if !super::draft::name(&turn.encode_utf16().collect::<Vec<_>>(), false) {
-            return Err(Error::InvalidObservation);
+            return Err(Error::InvalidRead("turn message id required"));
         }
         let entries = collect(self.db,
             &format!("SELECT {ENTRY_COLUMNS} FROM journal_entries j WHERE j.owner = ?1 AND j.employee_id = ?2
@@ -331,34 +392,57 @@ impl Read<'_> {
             "SELECT at_ms, outcome, gates, entry_id FROM journal_attempts WHERE owner = ? AND employee_id = ? AND turn_id = ?
              ORDER BY id DESC LIMIT 10",
             params![self.scope.owner, self.scope.employee_id, turn],
-            |row| Ok(json!({
-                "at_ms": row.get::<_, i64>(0)?, "outcome": row.get::<_, String>(1)?,
-                "gates": row.get::<_, String>(2)?, "entry_id": row.get::<_, Option<i64>>(3)?,
-            })),
+            |row| Ok(Attempt {
+                at_ms: row.get(0)?, outcome: row.get(1)?, gates: row.get(2)?, entry_id: row.get(3)?,
+            }),
         )?;
-        Ok(json!({ "entries": entries, "attempts": attempts }))
+        Ok((entries, attempts))
     }
 
-    fn outcomes(&self, id: i64) -> Result<Value, Error> {
-        if self.scope.project.is_some()
-            || self.entry(id)?.is_none_or(|entry| entry.project.is_some())
-        {
-            return Ok(json!({ "all": [], "superseded": false }));
-        }
-        let all = collect(self.db,
-            &format!("SELECT o.entry_id, o.status, j.committed_ms FROM journal_outcomes o JOIN journal_entries j ON j.id = o.entry_id
-              WHERE o.target_id = ?4 AND {PRIVATE_ROOM} ORDER BY o.entry_id DESC"),
-            params![self.scope.owner, self.scope.employee_id, self.scope.room_id, id],
+    fn outcomes(&self, id: i64, promise: bool) -> Result<OutcomeData, Error> {
+        let scope = params![
+            self.scope.owner,
+            self.scope.employee_id,
+            self.scope.room_id,
+            id
+        ];
+        let source = format!(
+            "FROM journal_outcomes o JOIN journal_entries j ON j.id = o.entry_id WHERE o.target_id = ?4 AND {PRIVATE_ROOM}"
+        );
+        let total = self
+            .db
+            .query_row(&format!("SELECT COUNT(*) {source}"), scope, |row| {
+                row.get(0)
+            })?;
+        let recent = collect(
+            self.db,
+            &format!(
+                "SELECT o.entry_id, o.status, j.committed_ms {source} ORDER BY o.entry_id DESC LIMIT {OUTCOMES_SHOWN}"
+            ),
+            scope,
             outcome_row,
         )?;
-        let close = self.effective_close(id)?;
-        let superseded: bool = self.db.query_row(
+        let close = if promise {
+            self.effective_close(id)?
+        } else {
+            None
+        };
+        let superseded = self.has_scoped_correction(id)?;
+        Ok(OutcomeData {
+            recent,
+            total,
+            close,
+            superseded,
+        })
+    }
+
+    fn has_scoped_correction(&self, id: i64) -> Result<bool, Error> {
+        Ok(self.db.query_row(
             &format!("SELECT EXISTS(SELECT 1 FROM journal_links l JOIN journal_entries j ON j.id = l.entry_id
               WHERE l.target_id = ?4 AND l.kind = 'supersedes' AND {PRIVATE_ROOM})"),
             params![self.scope.owner, self.scope.employee_id, self.scope.room_id, id],
             |row| row.get(0),
-        )?;
-        Ok(json!({ "all": all, "close": close, "superseded": superseded }))
+        )?)
     }
 
     fn effective_close(&self, id: i64) -> Result<Option<(i64, String, i64)>, Error> {
@@ -372,9 +456,6 @@ impl Read<'_> {
     }
 
     fn superseded_by(&self, id: i64) -> Result<Vec<i64>, Error> {
-        if self.entry(id)?.is_none() {
-            return Ok(Vec::new());
-        }
         collect(
             self.db,
             "SELECT entry_id FROM journal_links WHERE target_id = ? AND kind = 'supersedes' ORDER BY entry_id",
@@ -383,14 +464,8 @@ impl Read<'_> {
         )
     }
 
-    fn brief(&self) -> Result<Value, Error> {
-        let scope = params![self.scope.owner, self.scope.employee_id];
-        let total: i64 = self.db.query_row(
-            "SELECT COUNT(*) FROM journal_entries WHERE owner = ? AND employee_id = ?",
-            scope,
-            |row| row.get(0),
-        )?;
-        let rows = collect(self.db,
+    fn brief_rows(&self, limit: u8) -> Result<Vec<(Entry, bool)>, Error> {
+        collect(self.db,
             &format!("WITH recent AS (
                SELECT id FROM journal_entries j WHERE j.owner = ?1 AND j.employee_id = ?2
                  AND NOT EXISTS (SELECT 1 FROM journal_links l WHERE l.target_id = j.id AND l.kind = 'supersedes')
@@ -399,8 +474,17 @@ impl Read<'_> {
              SELECT {ENTRY_COLUMNS}, EXISTS(SELECT 1 FROM journal_entries j WHERE {OPEN} AND j.id = recent.id)
                FROM recent JOIN journal_entries j ON j.id = recent.id
                ORDER BY CASE json_extract(j.payload, '$.draft.annotations.importance')
-                 WHEN 'keystone' THEN 3 WHEN 'important' THEN 2 WHEN 'notable' THEN 1 ELSE 0 END DESC, j.id DESC"),
-            scope, |row| Ok((Entry::read(row)?, row.get::<_, bool>(9)?)),
+                 WHEN 'keystone' THEN 3 WHEN 'important' THEN 2 WHEN 'notable' THEN 1 ELSE 0 END DESC, j.id DESC LIMIT ?3"),
+            params![self.scope.owner, self.scope.employee_id, limit], |row| Ok((Entry::read(row)?, row.get::<_, bool>(9)?)),
+        )
+    }
+
+    fn brief_summary(&self) -> Result<BriefSummary, Error> {
+        let scope = params![self.scope.owner, self.scope.employee_id];
+        let total: i64 = self.db.query_row(
+            "SELECT COUNT(*) FROM journal_entries WHERE owner = ? AND employee_id = ?",
+            scope,
+            |row| row.get(0),
         )?;
         let open_total: i64 = self.db.query_row(
             &format!("SELECT COUNT(*) FROM journal_entries j WHERE {OPEN}"),
@@ -417,7 +501,11 @@ impl Read<'_> {
             scope,
             Entry::read,
         )?;
-        Ok(json!({ "total": total, "rows": rows, "open": open, "openTotal": open_total }))
+        Ok(BriefSummary {
+            total,
+            open,
+            open_total,
+        })
     }
 }
 
@@ -425,8 +513,26 @@ fn outcome_row(row: &Row<'_>) -> rusqlite::Result<(i64, String, i64)> {
     Ok((row.get(0)?, row.get(1)?, row.get(2)?))
 }
 
-fn serialize(value: impl Serialize) -> Result<Value, Error> {
-    Ok(serde_json::to_value(value)?)
+struct Attempt {
+    at_ms: i64,
+    outcome: String,
+    gates: String,
+    entry_id: Option<i64>,
+}
+
+struct BriefSummary {
+    total: i64,
+    open: Vec<Entry>,
+    open_total: i64,
+}
+
+type OutcomeRow = (i64, String, i64);
+
+struct OutcomeData {
+    recent: Vec<OutcomeRow>,
+    total: i64,
+    close: Option<OutcomeRow>,
+    superseded: bool,
 }
 
 fn collect<T>(

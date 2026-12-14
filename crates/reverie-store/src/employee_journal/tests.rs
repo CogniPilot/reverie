@@ -77,9 +77,47 @@ fn failed_audit_insert_rolls_back_entry_and_search_index_before_retry() {
     assert_eq!(table_count(&store, "journal_entries"), 1);
     assert_eq!(table_count(&store, "journal_fts"), 1);
     let matched = store.read(serde_json::from_value::<super::ReadRequest>(
-        serde_json::json!({"scope":{"owner":"owner","employeeId":"employee"},"kind":"recall","query":"private"}),
-    ).unwrap()).unwrap();
-    assert_eq!(matched.as_array().map(Vec::len), Some(1));
+        serde_json::json!({"scope":{"owner":"owner","employeeId":"employee"},"now":NOW,"kind":"recall","query":"private"}),
+    ).unwrap(), read).unwrap();
+    let Ok(reverie_contracts::js_json::Value::Array(entries)) =
+        reverie_contracts::js_json::parse(&matched, 32)
+    else {
+        panic!("invalid journal view {matched}");
+    };
+    assert_eq!(entries.len(), 1);
+    assert!(matched.contains(r#"🦊\ud800"#), "{matched}");
+}
+
+#[test]
+fn recall_applies_the_budget_to_escaped_bytes_after_the_first_result() {
+    let store = Journal::open(":memory:".as_ref()).unwrap();
+    for id in ["older", "newer"] {
+        let mut entry = request();
+        entry.turn_id = id.to_owned();
+        entry.draft = RawValue::from_string(
+            serde_json::json!({
+                "text": "\u{1}".repeat(1024), "tags": ["decision"], "sources": [{"ref": "fixture report"}]
+            }).to_string()
+        ).unwrap();
+        let saved = store
+            .save(entry, |room, id| {
+                let mut turn = read(room, "m")?.unwrap();
+                turn.id = id.to_owned();
+                Ok(Some(turn))
+            })
+            .unwrap();
+        assert!(matches!(saved, SaveReply::Committed(_)));
+    }
+    let selected = store.read(
+        serde_json::from_value(serde_json::json!({
+            "scope":{"owner":"owner","employeeId":"employee"},"now":NOW,"kind":"recall","query":"decision"
+        })).unwrap(),
+        |_, _| panic!("references don't request chat observations"),
+    ).unwrap();
+    let entries: Vec<Value> = serde_json::from_str(&selected).unwrap();
+    assert_eq!(entries.len(), 1, "escaped texts exceed the combined budget");
+    assert_eq!(entries[0]["turnId"], "newer");
+    assert!(selected.len() > 6 * 1024);
 }
 
 #[test]

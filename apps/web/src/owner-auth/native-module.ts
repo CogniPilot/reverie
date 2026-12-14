@@ -145,28 +145,11 @@ interface NativeChatReads {
   clear(): void;
 }
 
-interface NativeJournalSource {
-  quote?: string;
-  message?: string;
-  at?: number;
-}
-
-interface NativeJournalReview {
-  sources: {
-    status: 'checked' | 'unverified';
-    detail: string;
-    quote?: string;
-    quoteWithheld?: true;
-  }[];
-  windowFailure?: number;
-  quoteFailure?: number;
-}
-
 export interface NativeEmployeeJournal {
   close(): void;
   save(encoded: string, read: (encodedTarget: string) => string | undefined): string;
   importLegacy(encoded: string): string;
-  read(encoded: string): string;
+  read(encoded: string, observe: (encodedTarget: string) => string | undefined): string;
 }
 
 interface OfficeModule {
@@ -181,8 +164,6 @@ interface OfficeModule {
   officeChatJournalAudit(directory: string, plainOnly: boolean, standingOnly: boolean): string;
   officeJournalDraft(encoded: string): string | undefined;
   OfficeEmployeeJournal: { open(file: string): NativeEmployeeJournal };
-  officeJournalSources(sources: NativeJournalSource[], read: boolean, turnAt: number | undefined,
-    sharedWithAnother: boolean): NativeJournalReview;
   officeChatDatabaseCheck(file: string): Promise<string>;
   officeChatDatabaseBackup(source: string, destination: string): Promise<string>;
   OfficePendingDeliveries: { open(file: string, recover: boolean): NativePendingDeliveries };
@@ -254,7 +235,7 @@ export function nativeOffice(): OfficeModule {
     'officeChatRecent', 'officeChatUnread', 'officeChatCrossing',
     'OfficePendingDeliveries',
     'OfficeChatDatabase', 'officeChatDatabaseCheck', 'officeChatDatabaseBackup',
-    'officeChatDatabaseImport', 'officeChatDatabaseRebuild', 'officeChatJournalAudit', 'officeJournalSources',
+    'officeChatDatabaseImport', 'officeChatDatabaseRebuild', 'officeChatJournalAudit',
     'officeJournalDraft', 'OfficeEmployeeJournal',
     'OfficeChatArchive', 'OfficeChatRegistry', 'OfficeChatReads', 'OfficeChatCursors',
   ] as const) {

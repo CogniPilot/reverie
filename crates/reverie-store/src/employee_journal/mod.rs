@@ -1,4 +1,5 @@
 //! Employee journal records and the installed SQLite contract.
+mod citation;
 mod draft;
 mod import;
 mod outcome;
@@ -36,6 +37,7 @@ pub enum Error {
     Json(serde_json::Error),
     InvalidStoredPayload,
     InvalidObservation,
+    InvalidRead(&'static str),
 }
 
 impl fmt::Display for Error {
@@ -46,6 +48,7 @@ impl fmt::Display for Error {
             Self::Json(error) => error.fmt(formatter),
             Self::InvalidStoredPayload => formatter.write_str("Invalid stored journal payload"),
             Self::InvalidObservation => formatter.write_str("Invalid journal chat observation"),
+            Self::InvalidRead(message) => formatter.write_str(message),
         }
     }
 }

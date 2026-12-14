@@ -1,9 +1,9 @@
-use super::{Error, Journal, draft, payload};
+use super::{Error, Journal, citation, draft, payload};
 use reverie_contracts::{
     journal_intent,
     js_json::{self, Object, Value},
 };
-use reverie_core::journal_source::{Observation, Verdict};
+use reverie_core::journal_source::Verdict;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -267,11 +267,11 @@ fn review(
     let mut checks = Vec::with_capacity(sources.len());
     let mut late = None;
     let mut mismatch = None;
+    let mut read: Option<&mut citation::Observer<'_>> = Some(&mut read);
     for source in sources {
-        let mut source = payload::object(source)
-            .ok_or(Error::InvalidStoredPayload)?
-            .clone();
-        let (id, verdict) = check_source(&source, turn_at, &mut read)?;
+        let check = citation::check(source, &mut read, Some(turn_at))?;
+        let id = &check.id;
+        let verdict = check.verdict;
         if verdict.window_failure() && late.is_none() {
             late = Some(Refused::new(
                 403,
@@ -286,9 +286,7 @@ fn review(
                 "JOURNAL_SOURCE_QUOTE",
             ));
         }
-        payload::set(&mut source, "status", payload::string(verdict.status()));
-        payload::set(&mut source, "detail", payload::string(verdict.detail()));
-        checks.push(payload::raw(&Value::Object(source))?);
+        checks.push(check.render(false)?);
     }
     if let Some(error) = late {
         return Ok(Err(error));
@@ -299,29 +297,6 @@ fn review(
     }
     progress.pass();
     Ok(Ok(checks))
-}
-
-fn check_source(
-    source: &Object,
-    turn_at: f64,
-    read: &mut impl FnMut(&str, &str) -> Result<Option<VisibleMessage>, Error>,
-) -> Result<(String, Verdict), Error> {
-    let Some(quote) = source.get("quote").and_then(draft::units) else {
-        return Ok((String::new(), Observation::Reference.assess()));
-    };
-    let id = field(source, "id")?;
-    let room = field(source, "roomId")?;
-    let message = read(&room, &id)?;
-    let observation = match &message {
-        Some(message) => Observation::Message {
-            text: &message.text,
-            quote,
-            at: message.at,
-            turn_at: Some(turn_at),
-        },
-        None => Observation::Unavailable,
-    };
-    Ok((id, observation.assess()))
 }
 
 fn field(object: &Object, name: &str) -> Result<String, Error> {
