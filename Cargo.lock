@@ -1813,11 +1813,9 @@ dependencies = [
  "reverie-office-cli",
  "reverie-store",
  "reverie-time-zone",
- "scrypt",
  "serde",
  "serde_json",
  "shlex",
- "subtle",
  "zeroize",
 ]
 
@@ -1950,6 +1948,7 @@ dependencies = [
  "sha2 0.10.9",
  "tokio",
  "tokio-rustls",
+ "zeroize",
 ]
 
 [[package]]
@@ -2394,6 +2393,7 @@ dependencies = [
  "reverie-contracts",
  "reverie-core",
  "rusqlite",
+ "scrypt",
  "serde",
  "serde_json",
  "sha1",

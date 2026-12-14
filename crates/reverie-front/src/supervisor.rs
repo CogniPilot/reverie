@@ -19,8 +19,8 @@ use tokio::{
     time::Instant,
 };
 
-struct Signals {
-    received: watch::Receiver<Option<ShutdownRequest>>,
+pub(crate) struct Signals {
+    pub(crate) received: watch::Receiver<Option<ShutdownRequest>>,
     task: JoinHandle<()>,
 }
 struct OwnedSession(JoinHandle<io::Result<SessionEnd>>);
@@ -30,7 +30,7 @@ impl Drop for OwnedSession {
     }
 }
 impl Signals {
-    fn start() -> io::Result<Self> {
+    pub(crate) fn start() -> io::Result<Self> {
         // Register before spawning the child so startup signals are retained.
         let mut term = signal(SignalKind::terminate())?;
         let mut int = signal(SignalKind::interrupt())?;

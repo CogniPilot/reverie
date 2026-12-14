@@ -111,6 +111,7 @@ effect to its owner before retiring a service.
 | Browser sessions | The installed Rust front owns token issuance, expiry, revocation and resource-registration continuity for the primary and invited accounts. It resolves the shared HTTP browser principal against the current account and roster, admits limited browsers and revokes the exact credential at sign-out | Move invitation and account changes and the remaining caller observations into the native service |
 | Owner browser streams | Rust binds an admitted owner session to the accepted transport and closes it on sign-out or account revocation. Completed SSE responses release their binding for connection reuse. The front rechecks the account and roster without refreshing the browser idle deadline | Move stream request parsing and subscription state into the Rust HTTP service |
 | Office self-identity | The Rust front returns the `/api/office/me` identity from the same browser observation used by shared HTTP admission. The web adapter supplies request headers, in-flight roster change scopes and the primary display profile | Move the remaining profile and human routes into the native service |
+| Standalone Office HTTP | The packaged front can bind loopback and serve password sign-in, authenticator or recovery-code verification, identity and sign-out without a Node process. It uses the installed account files, roster, retry state and browser-session implementation | Connect the website to the native endpoints. Move account setup and management, primary display settings, new remembered devices, audit publication and the other caller kinds before changing the default launcher |
 | HTTP route access | Exact route matching, browser and limited-account admission, owner origin requirements, restricted credentials, service exclusions, admin route grants and agent session scope. Fastify supplies observed credentials and maps decisions to HTTP responses | Move live identity, delegated grant observation and HTTP transport into the standalone Rust service |
 | Session relations and Board grants | Recorded ancestry, watcher lineage for upward input, room-seat authority, keeper/admin list matching, grant precedence and effective Board permissions | Move observation of live session, company and room state and the watcher file to the Rust application service |
 | Request principals and worker credentials | Select the caller in precedence order. Share the boxed worker credential signer, verifier and installed digest with the native resource helper | Move live credential observations, key-file custody, request binding and revocation to the standalone service |
@@ -125,6 +126,15 @@ The native cursor store keeps new reads in memory if a cursor document is
 invalid, has changed unexpectedly or lacks private storage permissions. Confirm
 the directory is private (0700) and both files are owner-only (0600) before
 deploying the cursor change. Preserve the original documents on a refusal.
+
+For isolated qualification, start the checked Linux package with
+`reverie-front --office-listen 127.0.0.1:0 --data-dir /absolute/fixture-directory`.
+Use a synthetic directory with the installed account format. The front prints
+the bound URL and can serve TLS with the same paired certificate and key flags
+as the installed launcher. The login endpoints return the normal browser
+session cookie. Supply it through standard input to `reverie whoami --session-stdin --json`
+with `REVERIE_API_URL` set to that URL. Send the listener's origin to sign out.
+The existing office launcher still starts its full application through Fastify.
 
 ## Merge plan
 

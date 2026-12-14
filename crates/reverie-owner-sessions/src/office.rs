@@ -1,5 +1,5 @@
 //! One front generation owns the browser sessions of the primary and invited humans.
-use super::{Error, Observed, Receipt, Request, Sessions};
+use super::{Account, Error, Observed, Receipt, Request, Sessions};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
@@ -43,6 +43,31 @@ pub enum BrowserAccess {
 }
 
 impl OfficeSessions {
+    /// Issue a browser credential from an application-verified installed account snapshot.
+    pub fn issue_browser(
+        &mut self,
+        scope: &str,
+        now: u64,
+        account: &RawValue,
+    ) -> Result<Option<String>, Error> {
+        if !valid_scope(scope) || account.get().len() > super::MAX_FRAME_BYTES {
+            return Err(Error::Input);
+        }
+        let account: Account = serde_json::from_str(account.get()).map_err(|_| Error::Input)?;
+        let observed_epoch = Some(account.epoch);
+        match self.run(
+            scope,
+            Request::Issue {
+                now_ms: now,
+                account,
+                observed_epoch,
+            },
+        )? {
+            Receipt::Issued { token } => Ok(Some(token)),
+            _ => Ok(None),
+        }
+    }
+
     /// Dispatch a bounded observation from this generation's private console channel.
     pub fn dispatch(&mut self, wire: &str) -> Result<String, Error> {
         if wire.len() > MAX_OFFICE_FRAME {

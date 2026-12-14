@@ -1,22 +1,25 @@
 //! The service supplies these installed paths; public protocol frames cannot
 //! choose a command, environment overlay or executable path.
 use clap::Parser;
-use std::{ffi::OsString, path::PathBuf};
+use std::{ffi::OsString, net::SocketAddr, path::PathBuf};
 
 #[derive(Parser)]
 #[command(
     version,
-    about = "Own Reverie's network listeners and supervise its TypeScript service",
-    long_about = "Own Reverie's network listeners and browser sessions and supervise one installed TypeScript service.\n\nThe child receives the private stream channel on fd 3 and the browser-session channel on fd 4. Its original arguments pass unchanged after --. The child serves HTTP routes. The outer service manager owns restart and deployment.\n\nSupply paired --tls-cert and --tls-key paths to bind HTTPS. The front reads them when the child requests TLS and refuses the bind if either file is missing or invalid. The front requires Unix.",
+    about = "Own Reverie's network listeners and browser sessions",
+    long_about = "Own Reverie's network listeners and browser sessions. With --office-listen, serve the standalone Office sign-in and identity API on a Linux loopback address. Use --data-dir to select the installed data directory.\n\nWith --node and --entrypoint, supervise the installed TypeScript service. The child receives the private stream channel on fd 3, the browser-session channel on fd 4 and its original arguments after --. The outer service manager owns restart and deployment.\n\nSupply paired --tls-cert and --tls-key paths to bind HTTPS. The front refuses a TLS bind if either file is missing or invalid. The front requires Unix.",
     after_help = "Service invocation:\n  reverie-front --node /installed/bin/node --entrypoint /installed/reverie/cli.js -- web --port 3000\n\nExit status follows the child (128 + signal when signalled); 70 reports a front failure. Diagnostics go to stderr. This is an installed service entrypoint, not an owner configuration or deployment command."
 )]
 struct Arguments {
     /// Node executable selected by the installing service
-    #[arg(long, value_name = "PATH")]
-    node: PathBuf,
+    #[arg(long, value_name = "PATH", required_unless_present = "office_listen")]
+    node: Option<PathBuf>,
     /// Installed JavaScript entrypoint for the TypeScript service
-    #[arg(long, value_name = "PATH")]
-    entrypoint: PathBuf,
+    #[arg(long, value_name = "PATH", required_unless_present = "office_listen")]
+    entrypoint: Option<PathBuf>,
+    /// Serve the native Office sign-in and identity API on this loopback address
+    #[arg(long, value_name = "ADDRESS:PORT", requires = "data_dir", conflicts_with_all = ["node", "entrypoint", "arguments"])]
+    office_listen: Option<SocketAddr>,
     /// Absolute Office data directory selected by the installing service
     #[arg(long, value_name = "PATH")]
     data_dir: Option<PathBuf>,
@@ -32,7 +35,7 @@ struct Arguments {
 }
 #[cfg(unix)]
 fn main() {
-    let arguments = Arguments::parse();
+    let mut arguments = Arguments::parse();
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -43,7 +46,7 @@ fn main() {
             std::process::exit(70);
         }
     };
-    let tls = match (arguments.tls_cert, arguments.tls_key) {
+    let tls = match (arguments.tls_cert.take(), arguments.tls_key.take()) {
         (Some(cert), Some(key)) => match reverie_front::tls::TlsFiles::new(cert, key) {
             Ok(files) => Some(files),
             Err(error) => {
@@ -53,15 +56,7 @@ fn main() {
         },
         _ => None,
     };
-    let result = runtime.block_on(reverie_front::supervisor::run_installed(
-        reverie_front::process::InstalledChild {
-            node: arguments.node,
-            entrypoint: arguments.entrypoint,
-            arguments: arguments.arguments,
-        },
-        tls,
-        arguments.data_dir,
-    ));
+    let result = runtime.block_on(run(arguments, tls));
     let code = match result {
         Ok(code) => code,
         Err(error) => {
@@ -70,6 +65,36 @@ fn main() {
         }
     };
     finish_runtime(runtime, code);
+}
+
+#[cfg(unix)]
+async fn run(
+    arguments: Arguments,
+    tls: Option<reverie_front::tls::TlsFiles>,
+) -> std::io::Result<i32> {
+    if let Some(address) = arguments.office_listen {
+        #[cfg(target_os = "linux")]
+        return reverie_front::office_http::run(
+            address,
+            arguments.data_dir.expect("required by Clap"),
+            tls,
+        )
+        .await;
+        #[cfg(not(target_os = "linux"))]
+        return Err(std::io::Error::other(format!(
+            "Native Office HTTP at {address} requires Linux"
+        )));
+    }
+    reverie_front::supervisor::run_installed(
+        reverie_front::process::InstalledChild {
+            node: arguments.node.expect("required by Clap"),
+            entrypoint: arguments.entrypoint.expect("required by Clap"),
+            arguments: arguments.arguments,
+        },
+        tls,
+        arguments.data_dir,
+    )
+    .await
 }
 #[cfg(unix)]
 fn finish_runtime(runtime: tokio::runtime::Runtime, code: i32) -> ! {

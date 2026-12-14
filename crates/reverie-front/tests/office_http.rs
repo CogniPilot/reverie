@@ -1,0 +1,347 @@
+//! Exercise the standalone binary with the installed account format and no child runtime.
+#![cfg(target_os = "linux")]
+
+use http_body_util::{BodyExt, Full};
+use hyper::{HeaderMap, Request, body::Bytes, client::conn::http1};
+use hyper_util::rt::TokioIo;
+use reverie_store::owner_account::password::{Cost, derive_installed};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, DirBuilder, OpenOptions},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::TcpStream,
+    process::{Child, Command},
+    time::timeout,
+};
+
+const INVITED: &str = "00000000-0000-4000-8000-000000000001";
+const PASSWORD: &str = "fixture password";
+const LIMIT: Duration = Duration::from_secs(10);
+
+struct Fixture(PathBuf);
+
+impl Fixture {
+    fn new() -> Self {
+        let suffix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("rvo-{}-{suffix}", std::process::id()));
+        DirBuilder::new().mode(0o700).create(&path).unwrap();
+        Self(path)
+    }
+
+    fn write(&self, name: &str, value: Value) {
+        let path = self.0.join(name);
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(path.parent().unwrap())
+            .unwrap();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap();
+        write!(file, "{value}").unwrap();
+    }
+
+    fn roster(&self, disabled: bool) {
+        self.write("office-people.json", json!({
+            "version":1, "people":[{"id":INVITED,"role":"limited","name":"Invited Human","rooms":[],"disabled":disabled}]
+        }));
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Running {
+    child: Child,
+    authority: String,
+}
+
+struct Reply {
+    status: u16,
+    headers: HeaderMap,
+    json: Value,
+}
+
+impl Reply {
+    fn cookie(&self) -> String {
+        let value = self.headers["set-cookie"].to_str().unwrap();
+        assert!(value.contains("HttpOnly") && value.contains("SameSite=Strict"));
+        value.split(';').next().unwrap().to_owned()
+    }
+}
+
+impl Running {
+    async fn start(root: &Path) -> Self {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_reverie-front"))
+            .args(["--office-listen", "127.0.0.1:0", "--data-dir"])
+            .arg(root)
+            .env_clear()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let mut output = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        timeout(LIMIT, output.read_line(&mut line))
+            .await
+            .unwrap()
+            .unwrap();
+        let authority = line.trim().strip_prefix("http://").unwrap().to_owned();
+        Self { child, authority }
+    }
+
+    async fn call(&self, method: &str, path: &str, body: &str, headers: &[(&str, &str)]) -> Reply {
+        timeout(LIMIT, self.send(method, path, body, headers))
+            .await
+            .unwrap()
+    }
+
+    async fn send(&self, method: &str, path: &str, body: &str, headers: &[(&str, &str)]) -> Reply {
+        let tcp = TcpStream::connect(&self.authority).await.unwrap();
+        let (mut http, conn) = http1::handshake(TokioIo::new(tcp)).await.unwrap();
+        let conn = tokio::spawn(conn);
+        let mut request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("connection", "close");
+        if !headers.iter().any(|(name, _)| *name == "host") {
+            request = request.header("host", &self.authority);
+        }
+        for (key, value) in headers {
+            request = request.header(*key, *value);
+        }
+        let body = Full::new(Bytes::copy_from_slice(body.as_bytes()));
+        let (parts, body) = http
+            .send_request(request.body(body).unwrap())
+            .await
+            .unwrap()
+            .into_parts();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        conn.await.unwrap().unwrap();
+        Reply {
+            status: parts.status.as_u16(),
+            headers: parts.headers,
+            json: serde_json::from_slice(&bytes).unwrap(),
+        }
+    }
+
+    async fn post(&self, path: &str, body: Value) -> Reply {
+        self.call(
+            "POST",
+            path,
+            &body.to_string(),
+            &[("content-type", "application/json")],
+        )
+        .await
+    }
+
+    async fn login(&self, username: &str, password: &str) -> Reply {
+        self.post(
+            "/api/owner/login",
+            json!({ "username": username, "password": password }),
+        )
+        .await
+    }
+
+    async fn me(&self, cookie: &str) -> Reply {
+        self.call("GET", "/api/office/me", "", &[("cookie", cookie)])
+            .await
+    }
+
+    async fn stop(mut self) {
+        use nix::{
+            sys::signal::{Signal, kill},
+            unistd::Pid,
+        };
+        kill(
+            Pid::from_raw(i32::try_from(self.child.id().unwrap()).unwrap()),
+            Signal::SIGTERM,
+        )
+        .unwrap();
+        assert!(
+            timeout(LIMIT, self.child.wait())
+                .await
+                .unwrap()
+                .unwrap()
+                .success()
+        );
+    }
+}
+
+fn account(username: &str, epoch: u64) -> Value {
+    let cost: Cost = serde_json::from_value(json!({ "N":16, "r":1, "p":1 })).unwrap();
+    let password = derive_installed(PASSWORD.as_bytes(), cost).unwrap();
+    json!({
+        "version":1, "username":username, "epoch":epoch, "passwordChangedAt":1, "mustChange":false,
+        "password":password, "policy":"enforce", "devices":[], "recovery":[]
+    })
+}
+
+#[tokio::test]
+async fn native_owner_cookie_requires_origin_and_expires_across_epoch_and_restart() {
+    let data = Fixture::new();
+    data.write("owner-auth.json", account("owner", 1));
+    let running = Running::start(&data.0).await;
+    assert_eq!(running.me("").await.status, 401);
+    let login = running.login(" Owner ", PASSWORD).await;
+    assert_eq!(
+        login.json,
+        json!({ "success":true, "data":{"next":"done"} })
+    );
+    let cookie = login.cookie();
+    assert_eq!(
+        running.me(&cookie).await.json["data"]["person"]["primary"],
+        true
+    );
+    let no_origin = running
+        .call("POST", "/api/owner/logout", "", &[("cookie", &cookie)])
+        .await;
+    assert_eq!(no_origin.status, 403);
+    let cross_origin = running
+        .call(
+            "POST",
+            "/api/owner/logout",
+            "",
+            &[("cookie", &cookie), ("origin", "http://external.invalid")],
+        )
+        .await;
+    assert_eq!(cross_origin.status, 403);
+    assert_eq!(running.me(&cookie).await.status, 200);
+    let origin = format!("http://{}", running.authority);
+    let logout = running
+        .call(
+            "POST",
+            "/api/owner/logout",
+            "",
+            &[("cookie", &cookie), ("origin", &origin)],
+        )
+        .await;
+    assert_eq!(logout.json["data"]["signedOut"], true);
+    assert!(
+        logout.headers["set-cookie"]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    assert_eq!(running.me(&cookie).await.status, 401);
+
+    let stale = running.login("owner", PASSWORD).await.cookie();
+    data.write("owner-auth.json", account("owner", 2));
+    assert_eq!(running.me(&stale).await.status, 401);
+    let restarted = running.login("owner", PASSWORD).await.cookie();
+    running.stop().await;
+    let new = Running::start(&data.0).await;
+    assert_eq!(new.me(&restarted).await.status, 401);
+    new.stop().await;
+}
+
+#[tokio::test]
+async fn native_invited_signin_requires_factor_and_rechecks_roster() {
+    let data = Fixture::new();
+    data.write("owner-auth.json", account("owner", 1));
+    let name = format!("people/{INVITED}/owner-auth.json");
+    let mut invited = account("invited", 1);
+    invited["totp"] =
+        json!({ "secret":"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", "enabledAt":1, "lastStep":0 });
+    let hash = format!("{:x}", Sha256::digest(b"k7qm2xfa9d3p"));
+    invited["recovery"] = json!([{ "hash":hash }]);
+    data.write(&name, invited);
+    data.roster(false);
+    let running = Running::start(&data.0).await;
+    let password = running.login("invited", PASSWORD).await;
+    assert_eq!(password.json["data"]["next"], "second-factor");
+    assert!(!password.headers.contains_key("set-cookie"));
+    let challenge = password.json["data"]["challenge"].as_str().unwrap();
+    let proof = running
+        .post(
+            "/api/owner/login/second-factor",
+            json!({
+                "challenge":challenge,"recoveryCode":"K7QM-2XFA-9D3P"
+            }),
+        )
+        .await;
+    let cookie = proof.cookie();
+    assert_eq!(
+        running.me(&cookie).await.json["data"]["person"],
+        json!({
+            "id":INVITED, "username":"invited", "name":"Invited Human", "primary":false, "role":"limited"
+        })
+    );
+    let replay = running
+        .post(
+            "/api/owner/login/second-factor",
+            json!({
+                "challenge":challenge,"recoveryCode":"K7QM-2XFA-9D3P"
+            }),
+        )
+        .await;
+    assert_eq!(replay.status, 401);
+    data.roster(true);
+    assert_eq!(running.me(&cookie).await.status, 401);
+    assert_eq!(running.login("invited", PASSWORD).await.status, 401);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn native_http_bounds_reject_foreign_authority_and_persist_retry() {
+    let data = Fixture::new();
+    let mut restricted = account("owner", 1);
+    restricted["mustChange"] = json!(true);
+    data.write("owner-auth.json", restricted);
+    let running = Running::start(&data.0).await;
+    let login = running.login("owner", PASSWORD).await;
+    assert_eq!(login.json["data"]["next"], "change-password");
+    let cookie = login.cookie();
+    assert_eq!(running.me(&cookie).await.status, 403);
+    let wrong_host = running
+        .call("GET", "/api/office/me", "", &[("host", "external.invalid")])
+        .await;
+    assert_eq!(wrong_host.status, 421);
+    let mixed = running
+        .call(
+            "GET",
+            "/api/office/me",
+            "",
+            &[("cookie", &cookie), ("x-reverie-parent-session", "foreign")],
+        )
+        .await;
+    assert_eq!(mixed.status, 403);
+    let large = running
+        .call(
+            "POST",
+            "/api/owner/login",
+            &"x".repeat(17_000),
+            &[("content-type", "application/json")],
+        )
+        .await;
+    assert_eq!(large.status, 413);
+    for _ in 0..3 {
+        assert_eq!(running.login("wrong", PASSWORD).await.status, 401);
+    }
+    let throttled = running.login("owner", PASSWORD).await;
+    assert_eq!(throttled.status, 429);
+    assert!(throttled.headers.contains_key("retry-after"));
+    let raw: Value =
+        serde_json::from_slice(&fs::read(data.0.join("owner-auth.json")).unwrap()).unwrap();
+    assert!(raw["throttles"]["src:loopback"].is_object());
+    running.stop().await;
+}

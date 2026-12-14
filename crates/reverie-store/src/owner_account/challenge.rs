@@ -1,5 +1,5 @@
 //! The private owner sign-in challenges for one native handler generation.
-use super::{factor, invalid, read_account};
+use super::{Revision, factor, invalid, read_account};
 use crate::error::Result;
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -15,13 +15,6 @@ const TTL_MS: u64 = 5 * 60 * 1_000;
 const MAX_CHALLENGES: usize = 256;
 const TOKEN_LENGTH: usize = 43;
 
-#[derive(Deserialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Owner {
-    account_id: Option<String>,
-    epoch: u64,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Snapshot<'a> {
@@ -36,7 +29,7 @@ struct Snapshot<'a> {
 pub struct Request {
     subject: String,
     account: PathBuf,
-    expected: Owner,
+    expected: Revision,
     now_ms: u64,
     lock_wait_ms: u64,
     action: Action,
@@ -44,7 +37,7 @@ pub struct Request {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "snake_case", tag = "kind")]
-enum Action {
+pub enum Action {
     Issue {
         bucket: String,
     },
@@ -56,6 +49,26 @@ enum Action {
         factor: factor::Factor,
         code: String,
     },
+}
+
+impl Request {
+    pub fn new(
+        subject: String,
+        account: PathBuf,
+        expected: Revision,
+        now_ms: u64,
+        lock_wait_ms: u64,
+        action: Action,
+    ) -> Self {
+        Self {
+            subject,
+            account,
+            expected,
+            now_ms,
+            lock_wait_ms,
+            action,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -73,7 +86,7 @@ pub enum Receipt {
 struct Live {
     subject: String,
     path: PathBuf,
-    owner: Owner,
+    owner: Revision,
     bucket: String,
     expires_at: u64,
     secret: Zeroizing<String>,
@@ -81,7 +94,7 @@ struct Live {
 }
 
 impl Live {
-    fn belongs_to(&self, path: &Path, owner: &Owner, subject: &str) -> bool {
+    fn belongs_to(&self, path: &Path, owner: &Revision, subject: &str) -> bool {
         self.path == path && &self.owner == owner && self.subject == subject
     }
 }

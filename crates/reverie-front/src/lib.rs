@@ -4,6 +4,8 @@ pub mod budget;
 pub mod channel;
 #[cfg(unix)]
 mod network;
+#[cfg(target_os = "linux")]
+pub mod office_http;
 pub mod outbox;
 #[cfg(target_os = "linux")]
 mod owner_identity;

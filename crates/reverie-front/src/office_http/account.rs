@@ -1,0 +1,272 @@
+//! Coordinate installed account verification, retries, and browser issuance.
+use super::Problem;
+use crate::owner_identity::now_ms;
+use reverie_core::chat_message::trim;
+use reverie_owner_sessions::OfficeSessions;
+use reverie_store::owner_account::{
+    challenge::{self, Challenges},
+    factor::{Factor, Outcome},
+    login,
+    office_identity::signin::{self, Candidate},
+    password, retry,
+};
+use serde::Deserialize;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::Mutex;
+use zeroize::{Zeroize, Zeroizing};
+
+const LOCK_WAIT_MS: u64 = 500;
+const LOCK_WAIT: Duration = Duration::from_millis(LOCK_WAIT_MS);
+const LOOPBACK: &str = "src:loopback";
+const EXPIRED: Problem = Problem::new(401, "The sign-in expired; enter the password again");
+const CHANGED: Problem = Problem::new(409, "The owner account or authenticator changed; try again");
+const INVALID: Problem = Problem::new(401, "Incorrect username, password, or code");
+
+#[derive(Deserialize)]
+pub(super) struct Password {
+    username: String,
+    password: String,
+}
+
+impl Drop for Password {
+    fn drop(&mut self) {
+        self.password.zeroize();
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SecondFactor {
+    challenge: String,
+    code: Option<String>,
+    recovery_code: Option<String>,
+    #[serde(default)]
+    remember: bool,
+}
+
+impl Drop for SecondFactor {
+    fn drop(&mut self) {
+        self.code.zeroize();
+        self.recovery_code.zeroize();
+    }
+}
+
+impl SecondFactor {
+    fn proof(&mut self) -> Result<(Factor, String), Problem> {
+        if self.remember {
+            return Err(Problem::new(
+                400,
+                "Creating a remembered device is unavailable on this listener",
+            ));
+        }
+        if let Some(code) = self.code.take() {
+            let code = Zeroizing::new(code);
+            return Ok((Factor::Totp, js_prefix(&code, 16).trim().to_owned()));
+        }
+        self.recovery_code
+            .take()
+            .map(|code| {
+                let code = Zeroizing::new(code);
+                (Factor::Recovery, js_prefix(&code, 32))
+            })
+            .ok_or(Problem::new(
+                400,
+                "Give a code from the authenticator app or a recovery code",
+            ))
+    }
+}
+
+pub(super) enum Login {
+    Challenge(String),
+    Session { token: String, restricted: bool },
+}
+
+pub(super) struct Accounts {
+    root: PathBuf,
+    sessions: Arc<Mutex<OfficeSessions>>,
+    challenges: Challenges,
+}
+
+impl Accounts {
+    pub(super) fn new(root: PathBuf, sessions: Arc<Mutex<OfficeSessions>>) -> Self {
+        Self {
+            root,
+            sessions,
+            challenges: Challenges::default(),
+        }
+    }
+
+    pub(super) fn password(
+        &mut self,
+        input: Password,
+        cookie: Option<String>,
+    ) -> Result<Login, Problem> {
+        let username = String::from_utf16_lossy(trim(
+            &input.username.encode_utf16().take(64).collect::<Vec<_>>(),
+        ))
+        .to_lowercase();
+        let account = store(signin::select(&self.root, &username))?
+            .ok_or(Problem::new(401, "Sign in first"))?;
+        let bucket = match &cookie {
+            Some(value) => store(login::lookup_device(
+                &account.path,
+                &login::DeviceLookup::new(account.revision.clone(), value.clone(), now_ms()),
+            ))?
+            .map_or_else(|| LOOPBACK.to_owned(), |id| format!("dev:{id}")),
+            None => LOOPBACK.to_owned(),
+        };
+        let request = login::Request::new(
+            account.revision.clone(),
+            username,
+            cookie,
+            bucket.clone(),
+            now_ms(),
+        );
+        let password = Zeroizing::new(js_prefix(&input.password, 1024));
+        let decision = store(login::authenticate(
+            &account.path,
+            LOCK_WAIT,
+            &request,
+            |record| password::verify_installed(password.as_bytes(), record),
+        ))?;
+        match decision {
+            login::Receipt::Deferred {
+                retry_after_seconds,
+                locked,
+            } => Err(Problem::retry(locked, retry_after_seconds)),
+            login::Receipt::Changed => Err(CHANGED),
+            login::Receipt::Invalid => Err(failed(&account, &bucket)?),
+            login::Receipt::Expired => Err(Problem::new(
+                401,
+                "The one-time password expired; ask the host for a new one",
+            )),
+            login::Receipt::SecondFactor => self.issue_challenge(&account, bucket),
+            login::Receipt::Verified { .. } => self.finish(&account, &bucket),
+        }
+    }
+
+    fn issue_challenge(&mut self, account: &Candidate, bucket: String) -> Result<Login, Problem> {
+        self.current(account)?;
+        match self.challenge(account, challenge::Action::Issue { bucket })? {
+            challenge::Receipt::Issued { challenge } => Ok(Login::Challenge(challenge)),
+            challenge::Receipt::Changed => Err(CHANGED),
+            challenge::Receipt::Full => Err(Problem::new(
+                429,
+                "Too many pending sign-ins; try again later",
+            )),
+            _ => Err(Problem::UNAVAILABLE),
+        }
+    }
+
+    pub(super) fn second_factor(&mut self, mut input: SecondFactor) -> Result<Login, Problem> {
+        let (factor, code) = input.proof()?;
+        let challenge = js_prefix(&input.challenge, 128);
+        let challenge::Receipt::Route { subject } = self.challenges.resolve(&challenge, now_ms())
+        else {
+            return Err(EXPIRED);
+        };
+        let account = store(signin::current(&self.root, subject))?.ok_or(EXPIRED)?;
+        let action = challenge::Action::Inspect {
+            challenge: challenge.clone(),
+        };
+        let challenge::Receipt::Active { bucket } = self.challenge(&account, action)? else {
+            return Err(EXPIRED);
+        };
+        admit(&account, &bucket)?;
+        match self.challenge(
+            &account,
+            challenge::Action::Verify {
+                challenge,
+                factor,
+                code,
+            },
+        )? {
+            challenge::Receipt::Verified {
+                result: Outcome::Accepted,
+            } => self.finish(&account, &bucket),
+            challenge::Receipt::Verified {
+                result: Outcome::Changed,
+            } => Err(CHANGED),
+            challenge::Receipt::Verified { .. } => Err(failed(&account, &bucket)?),
+            challenge::Receipt::Expired => Err(EXPIRED),
+            _ => Err(Problem::UNAVAILABLE),
+        }
+    }
+
+    fn challenge(
+        &mut self,
+        account: &Candidate,
+        action: challenge::Action,
+    ) -> Result<challenge::Receipt, Problem> {
+        store(self.challenges.dispatch(challenge::Request::new(
+            account.scope.clone(),
+            account.path.clone(),
+            account.revision.clone(),
+            now_ms(),
+            LOCK_WAIT_MS,
+            action,
+        )))
+    }
+
+    fn current(&self, account: &Candidate) -> Result<Candidate, Problem> {
+        store(signin::current(&self.root, account.scope.clone()))?
+            .filter(|current| account.unchanged(current))
+            .ok_or(CHANGED)
+    }
+
+    fn finish(&self, account: &Candidate, bucket: &str) -> Result<Login, Problem> {
+        match retry(account, bucket, retry::Action::Success)? {
+            retry::Receipt::Cleared => {}
+            retry::Receipt::Changed => return Err(CHANGED),
+            _ => return Err(Problem::UNAVAILABLE),
+        }
+        let current = self.current(account)?;
+        let mut sessions = self.sessions.blocking_lock();
+        let token = store(sessions.issue_browser(&current.scope, now_ms(), current.session()))?
+            .ok_or(Problem::retry(false, 1))?;
+        Ok(Login::Session {
+            token,
+            restricted: current.must_change,
+        })
+    }
+}
+
+fn js_prefix(text: &str, length: usize) -> String {
+    String::from_utf16_lossy(&text.encode_utf16().take(length).collect::<Vec<_>>())
+}
+
+fn retry(
+    account: &Candidate,
+    bucket: &str,
+    action: retry::Action,
+) -> Result<retry::Receipt, Problem> {
+    store(retry::dispatch(
+        &account.path,
+        LOCK_WAIT,
+        &retry::Request::new(&account.revision, bucket.to_owned(), now_ms(), action),
+    ))
+}
+
+fn admit(account: &Candidate, bucket: &str) -> Result<(), Problem> {
+    match retry(account, bucket, retry::Action::Admit)? {
+        retry::Receipt::Admitted => Ok(()),
+        retry::Receipt::Deferred {
+            retry_after_seconds,
+            locked,
+        } => Err(Problem::retry(locked, retry_after_seconds)),
+        retry::Receipt::Changed => Err(CHANGED),
+        _ => Err(Problem::UNAVAILABLE),
+    }
+}
+
+fn failed(account: &Candidate, bucket: &str) -> Result<Problem, Problem> {
+    match retry(account, bucket, retry::Action::Failure)? {
+        retry::Receipt::Failed { .. } => Ok(INVALID),
+        retry::Receipt::Changed => Err(CHANGED),
+        _ => Err(Problem::UNAVAILABLE),
+    }
+}
+
+fn store<T>(result: Result<T, impl std::error::Error>) -> Result<T, Problem> {
+    result.map_err(|_| Problem::UNAVAILABLE)
+}

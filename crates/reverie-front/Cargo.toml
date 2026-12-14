@@ -22,8 +22,12 @@ serde.workspace = true
 serde_json.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 reverie-core.workspace = true
 reverie-store.workspace = true
+zeroize = "=1.9.1"
 
 [dev-dependencies]
 hyper.workspace = true

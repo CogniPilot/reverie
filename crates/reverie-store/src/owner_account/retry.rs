@@ -83,7 +83,7 @@ fn backoff(base: u64, power: u64, limit: u64) -> u64 {
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Action {
+pub enum Action {
     Admit,
     Failure,
     Success,
@@ -97,6 +97,18 @@ pub struct Request {
     bucket: String,
     now_ms: u64,
     action: Action,
+}
+
+impl Request {
+    pub fn new(revision: &super::Revision, bucket: String, now_ms: u64, action: Action) -> Self {
+        Self {
+            account_id: revision.account_id.clone(),
+            epoch: revision.epoch,
+            bucket,
+            now_ms,
+            action,
+        }
+    }
 }
 
 #[derive(Deserialize)]

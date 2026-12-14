@@ -11,6 +11,7 @@ mod fields;
 pub mod login;
 pub mod manage_factor;
 pub mod office_identity;
+pub mod password;
 mod recovery;
 pub mod retry;
 mod service;
@@ -19,6 +20,14 @@ pub use service::{ServicePrincipal, verify_service};
 
 pub const MAX_ACCOUNT_BYTES: usize = 1024 * 1024;
 const MARKER: &str = "owner-auth.policy";
+
+/// Generation of an installed account. Legacy accounts can predate account IDs.
+#[derive(Clone, Deserialize, Eq, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Revision {
+    account_id: Option<String>,
+    epoch: u64,
+}
 
 #[derive(Clone, Copy, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "lowercase")]

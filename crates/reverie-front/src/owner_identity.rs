@@ -282,7 +282,7 @@ struct Data {
 }
 
 #[derive(Serialize)]
-struct Response {
+pub(super) struct Response {
     status: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
     data: Option<Data>,
@@ -291,6 +291,23 @@ struct Response {
 }
 
 impl Response {
+    pub(super) fn into_http(self) -> serde_json::Result<(u16, String)> {
+        #[derive(Serialize)]
+        struct ApiResponse {
+            success: bool,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            data: Option<Data>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            error: Option<&'static str>,
+        }
+        let body = ApiResponse {
+            success: self.data.is_some(),
+            data: self.data,
+            error: self.error,
+        };
+        Ok((self.status, serde_json::to_string(&body)?))
+    }
+
     fn refuse(status: u16, error: &'static str) -> Self {
         Self {
             status,
@@ -302,6 +319,26 @@ impl Response {
     fn missing() -> Self {
         Self::refuse(401, "Sign in first")
     }
+}
+
+pub(super) async fn identify_http(
+    reader: &Reader,
+    sessions: &mut OfficeSessions,
+    token: Option<&str>,
+) -> Response {
+    identify(
+        reader,
+        sessions,
+        IdentityQuery {
+            token: token.and_then(|token| serde_json::value::to_raw_value(token).ok()),
+            mixed_identity: false,
+            cross_site: false,
+            blocked_scopes: Vec::new(),
+            primary_name: None,
+            primary_avatar: None,
+        },
+    )
+    .await
 }
 
 pub(super) async fn answer(

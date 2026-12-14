@@ -7,8 +7,10 @@ use reverie_contracts::js_json::{self, Value};
 use reverie_core::chat_message::trim;
 use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use uuid::Uuid;
+
+pub mod signin;
 
 const PEOPLE_LIMIT: usize = 24;
 const PEOPLE_BYTES: usize = 8 * 1024 * 1024;
@@ -128,7 +130,7 @@ pub struct OfficeIdentity {
     pub must_change: bool,
 }
 
-fn read_person(root: &Path, scope: &str) -> Result<Option<Person>> {
+fn read_people(root: &Path) -> Result<Vec<Person>> {
     let file = Document {
         name: "office-people.json",
         lock: "office-people.json.lock",
@@ -138,7 +140,7 @@ fn read_person(root: &Path, scope: &str) -> Result<Option<Person>> {
     };
     let snapshot = file.read_from(Directory::open_owner_writable(root)?)?;
     let Some(bytes) = snapshot.existing() else {
-        return Ok(None);
+        return Ok(Vec::new());
     };
     let roster: People = serde_json::from_slice(bytes).map_err(|_| invalid())?;
     need(
@@ -147,8 +149,11 @@ fn read_person(root: &Path, scope: &str) -> Result<Option<Person>> {
             && roster.people.iter().all(Person::valid),
         StoreFault::StoreBound,
     )?;
-    let mut matching = roster
-        .people
+    Ok(roster.people)
+}
+
+fn read_person(root: &Path, scope: &str) -> Result<Option<Person>> {
+    let mut matching = read_people(root)?
         .into_iter()
         .filter(|person| person.id == scope);
     let person = matching.next();
@@ -156,10 +161,19 @@ fn read_person(root: &Path, scope: &str) -> Result<Option<Person>> {
     Ok(person.filter(|person| !person.disabled))
 }
 
+fn account_path(root: &Path, scope: &str) -> PathBuf {
+    let root = if scope == "owner" {
+        root.to_owned()
+    } else {
+        root.join("people").join(scope)
+    };
+    root.join("owner-auth.json")
+}
+
 /// Read one already-resolved human scope. No lookup uses a browser-supplied path.
 pub fn read(root: &Path, scope: &str) -> Result<Option<OfficeIdentity>> {
-    let (path, person) = if scope == "owner" {
-        (root.join("owner-auth.json"), None)
+    let person = if scope == "owner" {
+        None
     } else {
         need(
             scope.len() == 36 && Uuid::parse_str(scope).is_ok(),
@@ -168,12 +182,9 @@ pub fn read(root: &Path, scope: &str) -> Result<Option<OfficeIdentity>> {
         let Some(person) = read_person(root, scope)? else {
             return Ok(None);
         };
-        (
-            root.join("people").join(scope).join("owner-auth.json"),
-            Some(person),
-        )
+        Some(person)
     };
-    let account = read_account(&path)?;
+    let account = read_account(&account_path(root, scope))?;
     let Some(bytes) = account.existing() else {
         return Ok(None);
     };

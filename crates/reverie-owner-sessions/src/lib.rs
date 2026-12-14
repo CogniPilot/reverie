@@ -13,7 +13,8 @@ pub use office::{BrowserAccess, BrowserTicket, MAX_OFFICE_FRAME, OfficeSessions}
 pub mod node;
 
 const IDLE_MS: u64 = 12 * 60 * 60 * 1_000;
-const MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
+pub const MAX_AGE_SECONDS: u64 = 7 * 24 * 60 * 60;
+const MAX_AGE_MS: u64 = MAX_AGE_SECONDS * 1_000;
 const CAPACITY: usize = 128;
 const MAX_FRAME_BYTES: usize = 16 * 1024;
 

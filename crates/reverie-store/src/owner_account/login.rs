@@ -1,6 +1,6 @@
 //! Decide owner password sign-in against the installed account.
 use super::{
-    Operation,
+    Operation, Revision,
     factor::Authenticator,
     fields::{encode, read_fields, set},
     invalid, read_account, retry, transact,
@@ -17,15 +17,8 @@ use subtle::ConstantTimeEq;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct Expected {
-    account_id: Option<String>,
-    epoch: u64,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct DeviceLookup {
-    expected: Expected,
+    expected: Revision,
     cookie: String,
     now_ms: u64,
 }
@@ -33,11 +26,39 @@ pub struct DeviceLookup {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Request {
-    expected: Expected,
+    expected: Revision,
     username: String,
     cookie: Option<String>,
     bucket: String,
     now_ms: u64,
+}
+
+impl DeviceLookup {
+    pub fn new(expected: Revision, cookie: String, now_ms: u64) -> Self {
+        Self {
+            expected,
+            cookie,
+            now_ms,
+        }
+    }
+}
+
+impl Request {
+    pub fn new(
+        expected: Revision,
+        username: String,
+        cookie: Option<String>,
+        bucket: String,
+        now_ms: u64,
+    ) -> Self {
+        Self {
+            expected,
+            username,
+            cookie,
+            bucket,
+            now_ms,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -68,7 +89,7 @@ struct Device {
 }
 
 impl Account<'_> {
-    fn matches(&self, expected: &Expected) -> bool {
+    fn matches(&self, expected: &Revision) -> bool {
         self.account_id == expected.account_id && self.epoch == expected.epoch
     }
 
