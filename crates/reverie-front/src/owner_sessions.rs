@@ -31,18 +31,7 @@ impl Lane {
     async fn dispatch(&mut self, wire: &str) -> io::Result<String> {
         #[cfg(target_os = "linux")]
         if let Ok(frame) = serde_json::from_str::<crate::owner_identity::Frame>(wire) {
-            if frame.version == 1 {
-                return crate::owner_identity::answer(
-                    &self.identity,
-                    &mut self.sessions,
-                    frame.identity,
-                )
-                .await;
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Unsupported Office identity frame",
-            ));
+            return crate::owner_identity::answer(&self.identity, &mut self.sessions, frame).await;
         }
         self.sessions.dispatch(wire).map_err(io::Error::other)
     }

@@ -152,7 +152,7 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
   app.post(
     '/api/owner/logout',
     handle(async (req, reply) => {
-      service.logout(req.cookies?.[OWNER_COOKIE]);
+      service.logout(req.cookies?.[OWNER_COOKIE], sameOrigin(req));
       clear(reply);
       return { signedOut: true };
     })

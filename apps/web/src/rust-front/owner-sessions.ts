@@ -1,6 +1,7 @@
 /** Synchronous application adapter for the installed front's private descriptor. */
 import { closeSync, readSync, writeSync } from 'node:fs';
 import { z } from 'zod';
+import { officeRouteActionReceipt, type BrowserRouteObservation } from '../owner-auth/route-policy.js';
 
 const FD = 4;
 const MAX_FRAME = 16 * 1024 + 128;
@@ -47,19 +48,44 @@ interface OfficeIdentityQuery {
   primaryAvatar?: string;
 }
 
+const person = z.object({
+  id: z.string(), username: z.string(), name: z.string(),
+  role: z.enum(['owner', 'limited']), primary: z.boolean(), avatar: z.string().optional(),
+});
+
 const IdentityReceipt = z.union([
   z.object({
     status: z.literal(200),
-    data: z.object({ person: z.object({
-      id: z.string(), username: z.string(), name: z.string(),
-      role: z.enum(['owner', 'limited']), primary: z.boolean(), avatar: z.string().optional(),
-    }) }),
+    data: z.object({ person }),
   }),
   z.object({ status: z.union([z.literal(401), z.literal(403), z.literal(503)]), error: z.string() }),
 ]);
 
 export function dispatchOfficeIdentity(identity: OfficeIdentityQuery): z.infer<typeof IdentityReceipt> {
   return IdentityReceipt.parse(dispatch({ identity }));
+}
+
+export type OfficeBrowserView = 'session' | { identity: { name?: string; avatar?: string } } | { admission: BrowserRouteObservation };
+
+const BrowserReceipt = z.discriminatedUnion('outcome', [
+  z.object({ outcome: z.literal('absent') }),
+  z.object({ outcome: z.literal('unavailable') }),
+  z.object({
+    outcome: z.literal('current'), id: z.string(), role: z.enum(['owner', 'limited']), restricted: z.boolean(),
+    person: person.optional(), limited: officeRouteActionReceipt.optional(),
+  }),
+]);
+
+export function dispatchOfficeBrowser(token: string, blockedScopes: string[], touch: boolean, view: OfficeBrowserView) {
+  return BrowserReceipt.parse(dispatch({ browser: { token, blockedScopes, touch, view } }));
+}
+
+const LogoutReceipt = z.discriminatedUnion('outcome', [
+  z.object({ outcome: z.literal('crossOrigin') }),
+  z.object({ outcome: z.literal('revoked'), scopes: z.array(z.string()).max(25) }),
+]);
+export function revokeOfficeBrowser(token: string, sameOrigin: boolean) {
+  return LogoutReceipt.parse(dispatch({ logout: { token, sameOrigin } }));
 }
 
 function dispatch(message: object): unknown {

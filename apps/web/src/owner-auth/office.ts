@@ -11,9 +11,12 @@ import { isMultiUserMode } from '../config/multiuser.js';
 import { bootstrap, resetPassword } from './admin.js';
 import { OwnerAuthStore } from './store.js';
 import { sha256 } from './crypto.js';
+import { dispatchOfficeBrowser, ownerIdentityInFront, revokeOfficeBrowser, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
+import type { BrowserRouteObservation } from './route-policy.js';
 import {
   OwnerAuthService,
   OwnerAuthError,
+  type BrowserAdmission,
   type OwnerAuthDeps,
   type HumanIdentity,
   type OwnerSession,
@@ -39,6 +42,10 @@ const PersonSchema = z
   .strict();
 export type OfficePerson = z.infer<typeof PersonSchema>;
 const PeopleSchema = z.object({ version: z.literal(1), people: z.array(PersonSchema).max(24) }).strict();
+
+function browserUnavailable() {
+  return Object.assign(new OwnerAuthError('Office browser authentication is unavailable', 503), { statusCode: 503 });
+}
 
 export class OfficeAuthService extends OwnerAuthService {
   private people: OfficePerson[];
@@ -120,51 +127,69 @@ export class OfficeAuthService extends OwnerAuthService {
   }
 
   override forSession(token: string | undefined): OwnerAuthService {
-    if (!token || super.session(token)) return this;
-    for (const p of this.people)
-      if (!p.disabled && !this.accessChanging.has(p.id)) {
-        const child = this.children.get(p.id)!;
-        if (child.session(token)) return child;
-      }
-    return this;
+    if (!ownerIdentityInFront()) return this.localBrowser(token, true)?.account ?? this;
+    const browser = this.nativeBrowser(token, true, 'session');
+    if (!browser || browser.id === 'owner') return this;
+    const account = this.children.get(browser.id);
+    if (!account) throw browserUnavailable();
+    return account;
   }
 
   override session(token: string | undefined, touch = true): OwnerSession | undefined {
+    if (!ownerIdentityInFront()) return this.localBrowser(token, touch)?.session;
+    const browser = this.nativeBrowser(token, touch, 'session');
+    return browser && { role: browser.role, restricted: browser.restricted };
+  }
+
+  override browserAdmission(token: string | undefined, route: BrowserRouteObservation): BrowserAdmission {
+    if (!ownerIdentityInFront()) return super.browserAdmission(token, route);
+    const browser = this.nativeBrowser(token, true, { admission: route });
+    if (!browser) return { session: undefined };
+    if (browser.role === 'limited' && browser.limited === undefined) throw browserUnavailable();
+    return { session: { role: browser.role, restricted: browser.restricted }, limited: browser.limited };
+  }
+
+  private localBrowser(token: string | undefined, touch: boolean) {
     const primary = super.session(token, touch);
-    if (primary) return { ...primary, role: 'owner' };
+    if (primary) return { account: this, person: undefined, session: { ...primary, role: 'owner' as const } };
     if (!token) return undefined;
-    for (const p of this.people)
-      if (!p.disabled && !this.accessChanging.has(p.id)) {
-        const session = this.children.get(p.id)?.session(token, touch);
-        if (session) return { ...session, role: p.role };
+    for (const person of this.people)
+      if (!person.disabled && !this.accessChanging.has(person.id)) {
+        const account = this.children.get(person.id);
+        const session = account?.session(token, touch);
+        if (account && session) return { account, person, session: { ...session, role: person.role } };
       }
     return undefined;
   }
 
-  override identity(token: string | undefined): HumanIdentity | undefined {
-    if (super.session(token)) {
-      const profile = this.primaryProfile(),
-        username = this.account()!.username;
-      return {
-        id: 'owner',
-        username,
-        name: profile.name || username,
-        role: 'owner',
-        primary: true,
-        ...(profile.avatar ? { avatar: profile.avatar } : {}),
-      };
+  private nativeBrowser(token: string | undefined, touch: boolean, view: OfficeBrowserView) {
+    if (!token) return undefined;
+    let receipt: ReturnType<typeof dispatchOfficeBrowser>;
+    try {
+      receipt = dispatchOfficeBrowser(token, [...this.accessChanging], touch, view);
+    } catch {
+      throw browserUnavailable();
     }
-    for (const p of this.people)
-      if (!p.disabled && !this.accessChanging.has(p.id) && this.children.get(p.id)?.session(token))
-        return {
-          id: p.id,
-          username: this.children.get(p.id)!.account()!.username,
-          name: p.name,
-          role: p.role,
-          primary: false,
-          ...(p.avatar ? { avatar: p.avatar } : {}),
-        };
-    return undefined;
+    if (receipt.outcome === 'unavailable') throw browserUnavailable();
+    return receipt.outcome === 'current' ? receipt : undefined;
+  }
+
+  override identity(token: string | undefined): HumanIdentity | undefined {
+    if (!token) return undefined;
+    if (ownerIdentityInFront()) {
+      const browser = this.nativeBrowser(token, true, { identity: this.primaryProfile() });
+      if (browser && !browser.person) throw browserUnavailable();
+      return browser?.person;
+    }
+    const browser = this.localBrowser(token, true);
+    if (!browser) return undefined;
+    const { account, person } = browser;
+    const username = account.account()!.username;
+    const profile = person ?? this.primaryProfile();
+    return {
+      id: person?.id ?? 'owner', username, name: profile.name || username, role: browser.session.role,
+      primary: !person, ...(profile.avatar ? { avatar: profile.avatar } : {}),
+    };
   }
 
   /** In-flight access changes and the current company projection for the native identity endpoint. */
@@ -292,11 +317,25 @@ export class OfficeAuthService extends OwnerAuthService {
     for (const child of this.children.values()) count += child.closeEnded();
     return count;
   }
-  override logout(token: string | undefined): void {
-    const child = this.forSession(token);
-    if (child === this) super.logout(token);
-    else child.logout(token);
-    if (token) this.leases.delete(sha256(token));
+  override logout(token: string | undefined, sameConsole = true): void {
+    if (!token) return;
+    if (ownerIdentityInFront()) {
+      let receipt: ReturnType<typeof revokeOfficeBrowser>;
+      try {
+        receipt = revokeOfficeBrowser(token, sameConsole);
+      } catch {
+        throw browserUnavailable();
+      }
+      if (receipt.outcome === 'crossOrigin') throw new OwnerAuthError('Requests must come from this console', 403);
+      for (const scope of receipt.scopes)
+        if (scope === 'owner') super.closeEnded();
+        else this.children.get(scope)?.closeEnded();
+    } else {
+      const child = this.forSession(token);
+      if (child === this) super.logout(token);
+      else child.logout(token);
+    }
+    this.leases.delete(sha256(token));
   }
 
   usernameAvailable(username: string, token?: string): boolean {

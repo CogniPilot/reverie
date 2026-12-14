@@ -2,23 +2,31 @@
 import { z } from 'zod';
 import { nativeOffice, type CredentialEvidence, type CredentialSource, type OfficeRequest, type OfficeRoute } from './native-module.js';
 
-const action = z.enum([
+export const officeRouteActionReceipt = z.enum([
   'allow', 'cross-origin', 'account-page', 'office-page', 'sign-in-page', 'restricted',
   'mixed-identity', 'limited', 'board-service', 'routine-service', 'unauthenticated', 'owner-only',
 ]);
 const scope = z.enum(['public', 'agent', 'service', 'owner']);
 const admission = z.strictObject({
-  action, admin: z.boolean(), trackOwner: z.boolean(), sessionScope: z.enum(['unscoped', 'related', 'input']),
+  action: officeRouteActionReceipt, admin: z.boolean(), trackOwner: z.boolean(), sessionScope: z.enum(['unscoped', 'related', 'input']),
 });
 
 export type RouteClass = z.infer<typeof scope>;
+export type OfficeRouteAction = z.infer<typeof officeRouteActionReceipt>;
+
+export interface BrowserRouteObservation {
+  route: OfficeRoute;
+  mixedIdentity: boolean;
+  sameOrigin: boolean;
+  upgrade: boolean;
+}
 
 export function admitOfficeRequest(input: OfficeRequest) {
   return admission.parse(nativeOffice().admitOfficeRequest(input));
 }
 
 export function admitLimitedRequest(route: OfficeRoute, restricted: boolean, mixedIdentity: boolean, sameOrigin: boolean, upgrade: boolean) {
-  return action.parse(nativeOffice().admitLimitedRequest(route, restricted, mixedIdentity, sameOrigin, upgrade));
+  return officeRouteActionReceipt.parse(nativeOffice().admitLimitedRequest(route, restricted, mixedIdentity, sameOrigin, upgrade));
 }
 
 export function classifyOfficeRoute(route: OfficeRoute): RouteClass {

@@ -1,7 +1,7 @@
 import { guardedCallback } from '../utils/guarded-callback.js';
 import { dockerWorkerIdentityOf, dockerWorkerIdentityPresented } from '../docker-worker-identity.js';
 import {
-  admitLimitedRequest, admitOfficeRequest, classifyOfficeRoute, isOfficeAppPage, officeRouteMatches, selectOfficeCaller, type RouteClass,
+  admitOfficeRequest, classifyOfficeRoute, isOfficeAppPage, officeRouteMatches, selectOfficeCaller, type RouteClass,
 } from './route-policy.js';
 /**
  * @fileoverview Who may call what, once an owner account exists.
@@ -42,7 +42,7 @@ import {
   hasDelegatedSessionCreate,
   delegatedSessionStartCaller,
 } from './delegated-session-create.js';
-import type { OwnerAuthService } from './service.js';
+import type { OwnerAuthService, OwnerSession } from './service.js';
 import { sessionAccess, type Relations } from './relations.js';
 import { goalRouteAction, type GoalAction } from '../goal-route-policy.js';
 import { credentiallessTransportCurrent, recheckTransportAuthentication } from '../web/middleware/auth.js';
@@ -108,7 +108,13 @@ export interface PolicyDeps {
   now?: () => number;
 }
 
-export function callerOf(req: FastifyRequest, deps: Pick<PolicyDeps, 'service' | 'ctx'>): Caller {
+type CallerDeps = Pick<PolicyDeps, 'service' | 'ctx'>;
+
+export function callerOf(req: FastifyRequest, deps: CallerDeps): Caller {
+  return resolveCaller(req, deps);
+}
+
+function resolveCaller(req: FastifyRequest, deps: CallerDeps, observedBrowser?: OwnerSession): Caller {
   const caller = selectOfficeCaller(source => {
     switch (source) {
       case 'worker': {
@@ -117,7 +123,7 @@ export function callerOf(req: FastifyRequest, deps: Pick<PolicyDeps, 'service' |
           : { kind: dockerWorkerIdentityPresented(req) ? 'refused' : 'absent' };
       }
       case 'browser': {
-        const session = deps.service.session(req.cookies?.[OWNER_COOKIE]);
+        const session = observedBrowser ?? deps.service.session(req.cookies?.[OWNER_COOKIE]);
         return session ? { kind: 'browser', limited: session.role === 'limited', restricted: session.restricted }
           : { kind: 'absent' };
       }
@@ -325,14 +331,13 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
       })
     );
     // Limited accounts remain limited even when an operator changes the owner policy to off/log.
-    const signedIn = deps.service.session(req.cookies?.[OWNER_COOKIE]);
-    if (signedIn?.role === 'limited') {
-      const action = admitLimitedRequest({
-        method: req.method, matched: req.routeOptions?.url, path: decodedPath(req.url ?? ''), acceptsHtml: false,
-      }, signedIn.restricted,
-        req.headers['x-reverie-parent-session'] !== undefined || req.headers[SERVICE_HEADER] !== undefined,
-        sameOrigin(req), Boolean(req.headers.upgrade));
-      switch (action) {
+    const { session: signedIn, limited } = deps.service.browserAdmission(originalToken, {
+      route: { method: req.method, matched: req.routeOptions?.url, path: decodedPath(req.url ?? ''), acceptsHtml: false },
+      mixedIdentity: req.headers['x-reverie-parent-session'] !== undefined || req.headers[SERVICE_HEADER] !== undefined,
+      sameOrigin: sameOrigin(req), upgrade: Boolean(req.headers.upgrade),
+    });
+    if (limited !== undefined) {
+      switch (limited) {
         case 'allow': return;
         case 'mixed-identity': return refuse(reply, 403, 'A human login cannot act as an agent or service');
         case 'cross-origin': return refuse(reply, 403, 'Requests must come from this console');
@@ -362,7 +367,7 @@ export function registerOwnerPolicy(app: FastifyInstance, deps: PolicyDeps): voi
     const route = req.routeOptions?.url;
     const rawUrl = req.url ?? '';
     const capability = deps.isCapabilityRequest(req);
-    const caller = callerOf(req, deps);
+    const caller = resolveCaller(req, deps, signedIn);
     callers.set(req, caller);
     const delegatedHire = caller.kind === 'agent' && claimDelegatedSessionCreate(req, caller.session);
     if (policy === 'off') return;

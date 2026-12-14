@@ -59,14 +59,7 @@ impl OfficeSessions {
 
     /// Find the one resident account for this credential before touching the filesystem.
     pub fn browser(&self, token: &str, now: u64) -> Option<BrowserTicket> {
-        if token.len() != 43
-            || !token
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
-        {
-            return None;
-        }
-        let key = format!("{:x}", Sha256::digest(token.as_bytes()));
+        let key = token_key(token)?;
         let mut matching = self.accounts.iter().filter(|(_, account)| {
             account
                 .live
@@ -80,7 +73,18 @@ impl OfficeSessions {
         })
     }
 
-    /// Bind the token to the account that is currently installed and touch its idle deadline.
+    /// Revoke the exact credential even when the account store cannot currently vouch for it.
+    pub fn revoke_browser(&mut self, token: &str) -> Vec<String> {
+        let Some(key) = token_key(token) else {
+            return Vec::new();
+        };
+        self.accounts
+            .iter_mut()
+            .filter_map(|(scope, sessions)| sessions.live.remove(&key).map(|_| scope.clone()))
+            .collect()
+    }
+
+    /// Bind the token to the installed account. Background checks can leave the idle deadline alone.
     pub fn admit_browser(
         &mut self,
         ticket: BrowserTicket,
@@ -88,6 +92,7 @@ impl OfficeSessions {
         epoch: u64,
         account_id: Option<Uuid>,
         must_change: bool,
+        touch: bool,
     ) -> Option<BrowserAccess> {
         let sessions = self.accounts.get_mut(&ticket.scope)?;
         let session = sessions.live.get(&ticket.key)?;
@@ -105,7 +110,7 @@ impl OfficeSessions {
             &ticket.key,
             now,
             Some(Observed { epoch, must_change }),
-            true,
+            touch,
         ) {
             Receipt::Current { restricted: false } => Some(BrowserAccess::Full),
             Receipt::Current { restricted: true } => Some(BrowserAccess::Restricted),
@@ -144,6 +149,14 @@ impl OfficeSessions {
         }
         Ok(result)
     }
+}
+
+fn token_key(token: &str) -> Option<String> {
+    (token.len() == 43
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')))
+    .then(|| format!("{:x}", Sha256::digest(token.as_bytes())))
 }
 
 fn valid_scope(scope: &str) -> bool {
@@ -208,16 +221,51 @@ mod tests {
         let ticket = sessions.browser(token, 2).unwrap();
         assert!(
             sessions
-                .admit_browser(ticket, 2, 1, Some(Uuid::nil()), false)
+                .admit_browser(ticket, 2, 1, Some(Uuid::nil()), false, true)
                 .is_none()
         );
         let ticket = sessions.browser(token, 2).unwrap();
         assert!(matches!(
-            sessions.admit_browser(ticket, 2, 1, None, true),
+            sessions.admit_browser(ticket, 2, 1, None, true, true),
             Some(BrowserAccess::Restricted)
         ));
         let ticket = sessions.browser(token, 2).unwrap();
-        assert!(sessions.admit_browser(ticket, 2, 2, None, false).is_none());
+        assert!(
+            sessions
+                .admit_browser(ticket, 2, 2, None, false, true)
+                .is_none()
+        );
         assert!(sessions.browser(token, 2).is_none());
+    }
+
+    #[test]
+    fn browser_rechecks_leave_the_idle_deadline_untouched() {
+        let mut sessions = OfficeSessions::default();
+        let receipt: Value = serde_json::from_str(&issue(&mut sessions, "owner", 1)).unwrap();
+        let token = receipt["token"].as_str().unwrap();
+        let deadline = super::super::IDLE_MS + 1;
+        let ticket = sessions.browser(token, deadline - 1).unwrap();
+        assert!(matches!(
+            sessions.admit_browser(ticket, deadline - 1, 1, None, false, false),
+            Some(BrowserAccess::Full)
+        ));
+        assert!(sessions.browser(token, deadline + 1).is_none());
+    }
+
+    #[test]
+    fn revocation_removes_only_the_exact_browser_credential() {
+        let mut sessions = OfficeSessions::default();
+        let scope = Uuid::from_u128(1).hyphenated().to_string();
+        let owner: Value = serde_json::from_str(&issue(&mut sessions, "owner", 1)).unwrap();
+        let invited: Value = serde_json::from_str(&issue(&mut sessions, &scope, 1)).unwrap();
+        let token = invited["token"].as_str().unwrap();
+        assert_eq!(sessions.revoke_browser(token), [scope]);
+        assert!(sessions.revoke_browser(token).is_empty());
+        assert!(sessions.browser(token, 2).is_none());
+        assert!(
+            sessions
+                .browser(owner["token"].as_str().unwrap(), 2)
+                .is_some()
+        );
     }
 }

@@ -1,5 +1,6 @@
-//! The self-identity endpoint reads the existing account and roster, never a second account store.
+//! The installed front resolves browser credentials against the existing account and roster.
 use reverie_contracts::js_json::{self, Value};
+use reverie_core::office_access::{self, Route};
 use reverie_owner_sessions::{BrowserAccess, OfficeSessions};
 use reverie_store::owner_account::office_identity;
 use serde::{Deserialize, Serialize, Serializer};
@@ -46,19 +47,177 @@ impl Reader {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Frame {
-    pub version: u8,
-    pub identity: Query,
+    version: u8,
+    identity: Option<IdentityQuery>,
+    browser: Option<BrowserQuery>,
+    logout: Option<BrowserLogout>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
-pub(super) struct Query {
+struct BrowserLogout {
+    token: Box<RawValue>,
+    same_origin: bool,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+enum LogoutReceipt {
+    CrossOrigin,
+    Revoked { scopes: Vec<String> },
+}
+
+impl BrowserLogout {
+    fn apply(self, sessions: &mut OfficeSessions) -> LogoutReceipt {
+        if !self.same_origin {
+            return LogoutReceipt::CrossOrigin;
+        }
+        let scopes = browser_token(&self.token)
+            .map_or_else(Vec::new, |token| sessions.revoke_browser(&token));
+        LogoutReceipt::Revoked { scopes }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct IdentityQuery {
     token: Option<Box<RawValue>>,
     mixed_identity: bool,
     cross_site: bool,
     blocked_scopes: Vec<String>,
     primary_name: Option<Box<RawValue>>,
     primary_avatar: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct BrowserQuery {
+    token: Option<Box<RawValue>>,
+    blocked_scopes: Vec<String>,
+    touch: bool,
+    view: BrowserView,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum BrowserView {
+    Session,
+    Identity(Profile),
+    Admission(LimitedQuery),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Profile {
+    name: Option<Box<RawValue>>,
+    avatar: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct LimitedQuery {
+    route: MatchedRoute,
+    mixed_identity: bool,
+    same_origin: bool,
+    upgrade: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct MatchedRoute {
+    method: String,
+    matched: Option<String>,
+    path: Option<String>,
+    accepts_html: bool,
+}
+
+impl LimitedQuery {
+    fn admit(&self, restricted: bool) -> &'static str {
+        let route = Route {
+            method: &self.route.method,
+            matched: self.route.matched.as_deref(),
+            path: self.route.path.as_deref(),
+            accepts_html: self.route.accepts_html,
+        };
+        office_access::limited(
+            route,
+            restricted,
+            self.mixed_identity,
+            self.same_origin,
+            self.upgrade,
+        )
+        .name()
+    }
+}
+
+#[derive(Serialize)]
+#[serde(tag = "outcome", rename_all = "camelCase")]
+enum BrowserReceipt {
+    Absent,
+    Unavailable,
+    Current {
+        id: String,
+        role: &'static str,
+        restricted: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        person: Option<Person>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        limited: Option<&'static str>,
+    },
+}
+
+struct LiveBrowser {
+    scope: String,
+    identity: office_identity::OfficeIdentity,
+    restricted: bool,
+}
+
+impl LiveBrowser {
+    fn project(self, profile: Profile) -> Person {
+        let primary = self.scope == "owner";
+        let (name, avatar) = if primary {
+            (
+                profile
+                    .name
+                    .as_deref()
+                    .and_then(profile_name)
+                    .unwrap_or(self.identity.name),
+                profile.avatar.filter(|avatar| !avatar.is_empty()),
+            )
+        } else {
+            (self.identity.name, self.identity.avatar)
+        };
+        Person {
+            id: self.scope,
+            username: self.identity.username,
+            name,
+            role: self.identity.role.name(),
+            primary,
+            avatar,
+        }
+    }
+
+    fn receipt(self, view: BrowserView) -> BrowserReceipt {
+        let id = self.scope.clone();
+        let role = self.identity.role.name();
+        let restricted = self.restricted;
+        let (person, limited) = match view {
+            BrowserView::Identity(profile) => (Some(self.project(profile)), None),
+            BrowserView::Admission(query)
+                if self.identity.role == office_identity::Role::Limited =>
+            {
+                (None, Some(query.admit(restricted)))
+            }
+            _ => (None, None),
+        };
+        BrowserReceipt::Current {
+            id,
+            role,
+            restricted,
+            person,
+            limited,
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -104,10 +263,48 @@ impl Response {
 pub(super) async fn answer(
     reader: &Reader,
     sessions: &mut OfficeSessions,
-    query: Query,
+    frame: Frame,
 ) -> io::Result<String> {
-    let reply = identify(reader, sessions, query).await;
-    serde_json::to_string(&reply).map_err(io::Error::other)
+    match (frame.version, frame.identity, frame.browser, frame.logout) {
+        (1, Some(query), None, None) => {
+            serde_json::to_string(&identify(reader, sessions, query).await)
+                .map_err(io::Error::other)
+        }
+        (1, None, Some(query), None) => {
+            serde_json::to_string(&browser(reader, sessions, query).await).map_err(io::Error::other)
+        }
+        (1, None, None, Some(logout)) => {
+            serde_json::to_string(&logout.apply(sessions)).map_err(io::Error::other)
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Invalid Office browser frame",
+        )),
+    }
+}
+
+fn browser_token(raw: &RawValue) -> Option<String> {
+    serde_json::from_str(raw.get()).ok()
+}
+
+async fn browser(
+    reader: &Reader,
+    sessions: &mut OfficeSessions,
+    query: BrowserQuery,
+) -> BrowserReceipt {
+    match observe(
+        reader,
+        sessions,
+        query.token.as_deref(),
+        &query.blocked_scopes,
+        query.touch,
+    )
+    .await
+    {
+        Ok(Some(browser)) => browser.receipt(query.view),
+        Ok(None) => BrowserReceipt::Absent,
+        Err(()) => BrowserReceipt::Unavailable,
+    }
 }
 
 fn now_ms() -> u64 {
@@ -133,40 +330,61 @@ fn profile_name(raw: &RawValue) -> Option<Vec<u16>> {
     (!units.is_empty()).then_some(units)
 }
 
-async fn identify(reader: &Reader, sessions: &mut OfficeSessions, query: Query) -> Response {
-    let Some(ticket) = query
-        .token
-        .as_deref()
-        .and_then(|token| serde_json::from_str::<String>(token.get()).ok())
+async fn observe(
+    reader: &Reader,
+    sessions: &mut OfficeSessions,
+    token: Option<&RawValue>,
+    blocked_scopes: &[String],
+    touch: bool,
+) -> Result<Option<LiveBrowser>, ()> {
+    let Some(ticket) = token
+        .and_then(browser_token)
         .and_then(|token| sessions.browser(&token, now_ms()))
     else {
-        return Response::missing();
+        return Ok(None);
     };
-    if query
-        .blocked_scopes
-        .iter()
-        .any(|scope| scope == ticket.scope())
-    {
-        return Response::missing();
+    if blocked_scopes.iter().any(|scope| scope == ticket.scope()) {
+        return Ok(None);
     }
     let scope = ticket.scope().to_owned();
-    let identity = match reader.read(scope.clone()).await {
-        Ok(Some(identity)) => identity,
-        Ok(None) => return Response::missing(),
-        Err(()) => return Response::refuse(503, "Office identity is unavailable"),
+    let Some(identity) = reader.read(scope.clone()).await? else {
+        return Ok(None);
     };
-    match sessions.admit_browser(
+    let access = sessions.admit_browser(
         ticket,
         now_ms(),
         identity.epoch,
         identity.account_id,
         identity.must_change,
-    ) {
-        Some(BrowserAccess::Full) => {}
-        Some(BrowserAccess::Restricted) => {
-            return Response::refuse(403, "Change the one-time password first");
-        }
-        None => return Response::missing(),
+        touch,
+    );
+    Ok(access.map(|access| LiveBrowser {
+        scope,
+        identity,
+        restricted: matches!(access, BrowserAccess::Restricted),
+    }))
+}
+
+async fn identify(
+    reader: &Reader,
+    sessions: &mut OfficeSessions,
+    query: IdentityQuery,
+) -> Response {
+    let browser = match observe(
+        reader,
+        sessions,
+        query.token.as_deref(),
+        &query.blocked_scopes,
+        true,
+    )
+    .await
+    {
+        Ok(Some(browser)) => browser,
+        Ok(None) => return Response::missing(),
+        Err(()) => return Response::refuse(503, "Office identity is unavailable"),
+    };
+    if browser.restricted {
+        return Response::refuse(403, "Change the one-time password first");
     }
     if query.mixed_identity {
         return Response::refuse(403, "Use your human login");
@@ -174,31 +392,47 @@ async fn identify(reader: &Reader, sessions: &mut OfficeSessions, query: Query) 
     if query.cross_site {
         return Response::refuse(403, "Requests must come from this console");
     }
-    let primary = scope == "owner";
-    let (name, avatar) = if primary {
-        (
-            query
-                .primary_name
-                .as_deref()
-                .and_then(profile_name)
-                .unwrap_or(identity.name),
-            query.primary_avatar.filter(|avatar| !avatar.is_empty()),
-        )
-    } else {
-        (identity.name, identity.avatar)
-    };
     Response {
         status: 200,
         error: None,
         data: Some(Data {
-            person: Person {
-                id: scope,
-                username: identity.username,
-                name,
-                role: identity.role.name(),
-                primary,
-                avatar,
-            },
+            person: browser.project(Profile {
+                name: query.primary_name,
+                avatar: query.primary_avatar,
+            }),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn browser_probe_distinguishes_account_reader_failure_from_an_absent_proof() {
+        let mut sessions = OfficeSessions::default();
+        let now = now_ms();
+        let issued = sessions.dispatch(&json!({
+            "version":1, "scope":"owner",
+            "request":{"op":"issue","nowMs":now,"observedEpoch":3,
+                "account":{"version":1,"username":"fixture","epoch":3,"passwordChangedAt":1,
+                    "mustChange":false,"password":{"algo":"scrypt","N":32768,"r":8,"p":1,"salt":"00","hash":"11"}}},
+        }).to_string()).unwrap();
+        let issued: serde_json::Value = serde_json::from_str(&issued).unwrap();
+        let token = issued["token"].as_str().unwrap();
+        let reader = Reader::new(None);
+        for (cookie, blocked, expected) in [
+            (token, vec!["owner"], "absent"),
+            ("invalid", Vec::new(), "absent"),
+            (token, Vec::new(), "unavailable"),
+        ] {
+            let frame = serde_json::from_str(&json!({
+                "version":1,"browser":{"token":cookie,"view":"session","touch":false,"blockedScopes":blocked}
+            }).to_string()).unwrap();
+            let result = answer(&reader, &mut sessions, frame).await.unwrap();
+            let result: serde_json::Value = serde_json::from_str(&result).unwrap();
+            assert_eq!(result["outcome"], expected);
+        }
     }
 }

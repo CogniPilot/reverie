@@ -1940,6 +1940,7 @@ dependencies = [
  "libc",
  "nix",
  "reverie-contracts",
+ "reverie-core",
  "reverie-diagnostics",
  "reverie-owner-sessions",
  "reverie-store",

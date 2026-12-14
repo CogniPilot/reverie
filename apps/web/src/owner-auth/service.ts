@@ -35,6 +35,7 @@ import { resolveNativeChallenge, type ChallengeAction } from './native-challenge
 import type { RouteChannel } from '../rust-routes/channel.js';
 import { nativeRouteChannel } from '../rust-routes/config.js';
 import { NativeOwnerSessions } from './native-sessions.js';
+import { admitLimitedRequest, type BrowserRouteObservation, type OfficeRouteAction } from './route-policy.js';
 import type { OwnerAccount, OwnerAuthStore, OwnerPolicy } from './store.js';
 
 const MessageOwnerAccountSchema = z.object({
@@ -132,6 +133,11 @@ export interface HumanIdentity {
 export interface OwnerSession {
   restricted: boolean;
   role?: 'owner' | 'limited';
+}
+
+export interface BrowserAdmission {
+  session: OwnerSession | undefined;
+  limited?: OfficeRouteAction;
 }
 
 /** Stable account provenance only. This is not a host or employee grant. */
@@ -576,6 +582,13 @@ export class OwnerAuthService {
     return token ? this.sessionByHash(sha256(token), touch) : undefined;
   }
 
+  browserAdmission(token: string | undefined, input: BrowserRouteObservation): BrowserAdmission {
+    const session = this.session(token);
+    if (session?.role !== 'limited') return { session };
+    const { route, mixedIdentity, sameOrigin, upgrade } = input;
+    return { session, limited: admitLimitedRequest(route, session.restricted, mixedIdentity, sameOrigin, upgrade) };
+  }
+
   private sessionByHash(key: string, touch: boolean): OwnerSession | undefined {
     return this.sessions.lookup(key, this.now(), this.account(), touch);
   }
@@ -622,7 +635,7 @@ export class OwnerAuthService {
     return closed;
   }
 
-  logout(token: string | undefined): void {
+  logout(token: string | undefined, _sameConsole = true): void {
     if (!token) return;
     this.sessions.revoke(sha256(token));
     this.closeEnded();
