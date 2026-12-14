@@ -1,4 +1,4 @@
-{ pkgs, kokoro, voiceVerifier, laptopTools }:
+{ pkgs, backendNativeCli, kokoro, voiceVerifier, laptopTools }:
 let
   kokoroPins = builtins.fromJSON (builtins.readFile ../crates/reverie-kokoro/model-files.json);
   whisperModel = pkgs.fetchurl (builtins.fromJSON (builtins.readFile ../scripts/voice-ci/whisper-model.json));
@@ -6,6 +6,7 @@ let
   kokoroVoices = pkgs.fetchurl kokoroPins.voices;
 in pkgs.mkShell {
   packages = [
+    backendNativeCli
     kokoro
     voiceVerifier
     laptopTools

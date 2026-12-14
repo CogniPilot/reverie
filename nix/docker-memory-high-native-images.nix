@@ -1,5 +1,5 @@
 # Test-only namespaced images. The default production factories are unchanged.
-{ pkgs, src, namePrefix }:
+{ pkgs, src, namePrefix, backendNativeCli }:
 assert builtins.match "reverie-ci-memory-high-[0-9a-f]{32}" namePrefix != null;
 let
   helper = import ./docker-resource-helper.nix { inherit pkgs src; };
@@ -13,7 +13,9 @@ let
     memoryHighOnly = true;
   };
   console = (import ./package.nix { inherit pkgs src; }).console;
-  originalWriter = import ./docker-original-writer-canary.nix { inherit pkgs console; };
+  originalWriter = import ./docker-original-writer-canary.nix {
+    inherit pkgs console backendNativeCli;
+  };
   manifest = pkgs.writeText "memory-high-native-inputs.json" (builtins.toJSON {
     version = 1;
     purpose = "reverie-ci-memory-high-images-v1";
@@ -26,6 +28,6 @@ in pkgs.linkFarm "reverie-ci-memory-high-images" [
   { name = "baseline.tar.gz"; path = baseline; }
   { name = "writer.tar.gz"; path = writer; }
   { name = "manifest.json"; path = manifest; }
-  { name = "original-writer.mjs"; path = originalWriter + "/original-writer.mjs"; }
+  { name = "original-writer"; path = originalWriter + "/bin/reverie-original-writer-canary"; }
   { name = "original-writer.meta.json"; path = originalWriter + "/original-writer.meta.json"; }
 ]

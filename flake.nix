@@ -390,9 +390,8 @@
         let pkgs = pkgsFor system; in {
           voice-ci = import ./nix/voice-ci.nix {
             inherit pkgs;
-            kokoro = self.packages.${system}.kokoro;
+            inherit (self.packages.${system}) backendNativeCli kokoro laptopTools;
             voiceVerifier = self.packages.${system}.voiceCiVerifier;
-            laptopTools = self.packages.${system}.laptopTools;
           };
           # The same Rust as CI (.github/workflows: toolchain 1.95.0), so local clippy, rustfmt and
           # tests run the toolchain CI runs. A nixpkgs update that moves it fails here, not in review.

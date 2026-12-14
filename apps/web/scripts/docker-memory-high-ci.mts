@@ -78,7 +78,15 @@ assert.equal(locked.locked.path, archived.path);
 assert.match(locked.locked.narHash, /^sha256-[A-Za-z0-9+/]+=*$/u);
 assert.ok(locked.url.startsWith('path:' + archived.path + '?'));
 save('locked-source', { path: locked.path, lockedReference: locked.url, narHash: locked.locked.narHash });
-const expression = `let source = builtins.getFlake ${JSON.stringify(locked.url)}; in import (source.outPath + "/nix/docker-memory-high-native-images.nix") { pkgs = import source.inputs.nixpkgs { system = "x86_64-linux"; }; src = source.outPath; namePrefix = ${JSON.stringify(prefix)}; }`;
+const expression = `
+  let source = builtins.getFlake ${JSON.stringify(locked.url)};
+  in import (source.outPath + "/nix/docker-memory-high-native-images.nix") {
+    pkgs = import source.inputs.nixpkgs { system = "x86_64-linux"; };
+    src = source.outPath;
+    namePrefix = ${JSON.stringify(prefix)};
+    backendNativeCli = source.packages.x86_64-linux.backendNativeCli;
+  }
+`;
 const out = path.join(evidence, 'images');
 run(
   'build-images',
@@ -141,11 +149,10 @@ run('actual-native', process.execPath, [
   ids[1],
   path.join(evidence, 'native'),
 ]);
-const originalReader = fs.realpathSync(path.join(out, 'original-writer.mjs'));
+const originalReader = fs.realpathSync(path.join(out, 'original-writer'));
 assert.ok(originalReader.startsWith('/nix/store/'));
 assert.ok(fs.statSync(originalReader).isFile());
-const originalReply = run('actual-original-helper', process.execPath, [
-  originalReader,
+const originalReply = run('actual-original-helper', originalReader, [
   ids[0],
   ids[1],
   path.join(evidence, 'original-helper'),
