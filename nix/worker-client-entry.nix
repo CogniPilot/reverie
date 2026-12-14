@@ -1,7 +1,10 @@
 { pkgs, src }:
 let workspace = import ./rust-workspace-source.nix {
   inherit pkgs src;
-  members = [ "reverie-worker-client-entry" "reverie-office-cli" "reverie-http" ];
+  members = [
+    "reverie-worker-client-entry" "reverie-office-cli" "reverie-http"
+    "reverie-contracts" "reverie-core" "reverie-time-zone"
+  ];
 };
 in pkgs.pkgsStatic.rustPlatform.buildRustPackage {
   pname = "reverie-worker-client-entry";

@@ -161,6 +161,9 @@ fn main() -> ExitCode {
         Some("--hands-launch") => return hands_launch::entry(raw.collect()),
         Some("--persistent-ids") => return persistent_ids::entry(raw),
         Some("--office") => return office::client_entry(raw),
+        Some("--office-chat-read-protocol") if raw.next().is_none() => {
+            return reverie_office_cli::chat::protocol_entry();
+        }
         Some("--plan-report") if raw.next().is_none() => return plan_report::entry(),
         Some("--chat-cursors") => return chat_cursors::entry(raw.collect()),
         Some("--owner-account") => return owner_account::entry(raw.collect()),

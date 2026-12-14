@@ -93,6 +93,7 @@ effect to its owner before retiring a service.
 | Path | Rust owns now across the migration branches | Remaining work |
 | --- | --- | --- |
 | Office reads | Clap commands for identity, channels, human inbox and employee lookup use the existing authenticated transport | Port server identity and visibility checks. Exercise an installed employee capsule |
+| Terminal chat reads | Clap handles current, unread and exact chat reads. The existing agent command sends and displays the same Rust workflow, including explicit exact-read acknowledgement | Move laptop TLS and local attachment presentation into the native client, then retire the transitional agent transport |
 | Plans terminal reads | Host and boxed HTTP laptop clients share the Rust Plans command and scoped endpoint. MCP uses the same Rust report. A repeated label asks for a plan ID | Move HTTPS laptop certificate handling into the native client and retire the transitional transport |
 | Channel directory | Room membership filters, company scope, reply lookup candidates and public discovery use one framed Rust handler | Move authenticated caller resolution, reply visibility and the room store into Rust |
 | Room lifecycle | Live room registry and reconciliation, channel and direct-message creation, pair lookup, sidebar order, channel settings, read-cursor advance, membership transitions and profile validation | Replace the web service's room and member projections with native state and move route authorization and delivery into the standalone Rust application |

@@ -779,7 +779,7 @@ let
   launcher = pkgs.writeShellScript "reverie-launcher" ''
     case "''${1:-}" in
       office) shift; exec ${backendNativeCli}/bin/reverie-backend --office "$@" ;;
-      whoami|channels|inbox|employees) exec ${backendNativeCli}/bin/reverie-backend --office "$@" ;;
+      whoami|channels|inbox|employees|chat) exec ${backendNativeCli}/bin/reverie-backend --office "$@" ;;
     esac
     export PATH=${installClis}/bin:${runtime}/bin:$PATH
     export REVERIE_MANAGED_INSTALL=nix

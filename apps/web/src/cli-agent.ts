@@ -2,6 +2,7 @@ import {registerDockerEmployeeContinuationCommands} from './docker-employee-cont
 import { legacyThreadBinding } from './legacy-thread-binding.js';
 import { matchesPattern } from './config/cli-registry/patterns.js';
 import { isChatRaster, localImageFiles } from './chat-image-paths.js';
+import { runChatRead } from './cli-agent-chat-read.js';
 /**
  * @fileoverview `reverie agent …` — session-to-session verbs for the agent running
  * inside a Reverie session, in every CLI mode.
@@ -69,7 +70,7 @@ import { GLYPH, palette, table } from './cli-style.js';
 import { getErrorMessage } from './types.js';
 import { CODEX_REASONING_EFFORTS } from './types/session.js';
 import { stripAnsi as stripAnsiSequences } from './utils/regex-patterns.js';
-import { CHAT_MESSAGE_PART_CHARS, quoteChatBody, quoteForPane, type ChatBodyOptions } from './pane-quote.js';
+import { quoteChatBody, quoteForPane, type ChatBodyOptions } from './pane-quote.js';
 import { pronounsProblem, pronounsProposal } from './pronouns.js';
 import { agentPlanRequest, agentRequestPlanMove, agentPlanMoveAction, agentPendingPlanMoves, agentPlanRecovery } from './cli-plan-request.js';
 import { registerGoalCommands } from './cli-goal.js';
@@ -1814,54 +1815,29 @@ async function withLocalImages(deps: AgentDeps, roomId: string, messages: ChatMe
 
 /** `agent chat read` — recent history. */
 export async function agentChatRead(deps: AgentDeps, options: { room?: string; limit: number; message?: string; part?: number; acknowledge?: boolean; unread?: boolean }): Promise<number> {
-  if (options.unread && options.message) return fail(deps, 'Choose either --unread or --message');
-  if (options.acknowledge && !options.message) return fail(deps, '--acknowledge requires --message');
-  if (options.part !== undefined) {
-    if (!options.message) return fail(deps, '--part requires --message');
-    if (deps.json) return fail(deps, '--part cannot be combined with --json');
-    if (!Number.isSafeInteger(options.part) || options.part < 1) return fail(deps, '--part must be a positive integer');
-  }
-  const target = await resolveChatRoom(deps, options.room);
-  if ('error' in target) return fail(deps, target.error, target.code);
-  if (options.message) {
-    const path = `/api/v1/chatrooms/${encodeURIComponent(target.room.id)}/messages/${encodeURIComponent(options.message)}`;
-    const exact = await deps.request(deps.ctx, { method: 'GET', path });
-    if (!exact.json?.success) return fail(deps, describeFailure(exact));
-    const data = exact.json.data as { message?: ChatMessageRow; readToken?: string; timeZone?: string } | undefined;
-    if (data?.message?.id !== options.message || typeof data.readToken !== 'string') return fail(deps, 'Unrecognized exact-message response; nothing acknowledged');
-    const parts = Math.max(1, Math.ceil(Array.from(data.message.text).length / CHAT_MESSAGE_PART_CHARS));
-    if (options.part !== undefined && options.part > parts) return fail(deps, `--part must be between 1 and ${parts}`);
-    data.message = (await withLocalImages(deps, target.room.id, [data.message]))[0];
-    // Explicit acknowledgement follows receipt of this exact response, never a guessed timestamp or text match.
-    if (!deps.json) deps.io.out(formatChatMessage(data.message, target.room.members ?? [], target.room.id, data.timeZone, { full: true, part: options.part }));
-    if (options.acknowledge) {
-      const ack = await deps.request(deps.ctx, { method: 'POST', path: path + '/read-ack', body: { readToken: data.readToken } });
-      const confirmed = ack.json?.success && (ack.json.data as { acknowledged?: string } | undefined)?.acknowledged === options.message;
-      if (!confirmed) {
-        if (deps.json) { emitJson(deps, { message: data.message, acknowledgementConfirmed: false }); return EXIT.error; }
-        return fail(deps, 'Acknowledgement not confirmed; inspect delivery-status before retrying');
-      }
+  if (options.part !== undefined && (!Number.isSafeInteger(options.part) || options.part < 1 || options.part > 0xffffffff))
+    return fail(deps, '--part must be a positive integer');
+  type Page = { messages?: ChatMessageRow[]; message?: ChatMessageRow; members?: ChatMemberRow[]; timeZone?: string; more?: boolean };
+  let exact: ChatMessageRow | undefined;
+  const result = await runChatRead<Page>(deps, options, async view => {
+    const { data, roomId, part } = view;
+    if (view.exact && data.message) {
+      exact = (await withLocalImages(deps, roomId, [data.message]))[0];
+      if (!deps.json) deps.io.out(formatChatMessage(exact, view.members as ChatMemberRow[], roomId, data.timeZone, { full: true, part }));
+      return;
     }
-    if (deps.json) emitJson(deps, { message: data.message, acknowledgementConfirmed: !!options.acknowledge });
-    return EXIT.ok;
-  }
-  const res = await deps.request(deps.ctx, {
-    method: 'GET',
-    path: `/api/v1/chatrooms/${encodeURIComponent(target.room.id)}/${options.unread ? 'unread' : 'messages'}`,
-    query: { limit: options.limit },
+    data.messages = await withLocalImages(deps, roomId, data.messages ?? []);
+    if (deps.json) return emitJson(deps, data);
+    if (data.messages.length === 0) deps.io.out(palette.muted(options.unread ? '(no unread messages in recent history)' : '(no messages yet)'));
+    for (const message of data.messages) deps.io.out(formatChatMessage(message, data.members ?? [], roomId, data.timeZone));
+    if (data.more) deps.io.out('More unread messages remain. Run the same command for the next page.');
   });
-  if (!res.json?.success) return fail(deps, describeFailure(res));
-  const data = (res.json.data ?? {}) as { messages?: ChatMessageRow[]; members?: ChatMemberRow[]; timeZone?: string; more?: boolean };
-  data.messages = await withLocalImages(deps, target.room.id, data.messages ?? []);
-  if (deps.json) {
-    emitJson(deps, data);
-    return EXIT.ok;
+  if (result.kind === 'installed') return result.status;
+  if (deps.json && exact) {
+    emitJson(deps, { message: exact, acknowledgementConfirmed: result.acknowledged });
+    return result.error ? EXIT.error : EXIT.ok;
   }
-  const messages = data.messages;
-  if (messages.length === 0) deps.io.out(palette.muted(options.unread ? '(no unread messages in recent history)' : '(no messages yet)'));
-  for (const m of messages) deps.io.out(formatChatMessage(m, data.members ?? [], target.room.id, data.timeZone));
-  if (data.more) deps.io.out('More unread messages remain. Run the same command for the next page.');
-  return EXIT.ok;
+  return result.error ? fail(deps, result.error) : EXIT.ok;
 }
 
 /** One bounded read-only owner-attention history page; never advances seen or ACKs. */

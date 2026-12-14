@@ -1,19 +1,18 @@
-//! Read Office Plans directly from a boxed laptop's HTTP connection.
+//! Read Office data directly from a boxed laptop's HTTP connection.
 use bytes::Bytes;
-use http::{Request, Uri};
+use http::{Method, Request, Uri};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper_util::rt::TokioIo;
 use reverie_http::{TimedIo, http1_builder, send_response};
-use reverie_office_cli::{Origin, ReadError, ReadRequest};
-use serde_json::Value;
+use reverie_office_cli::{OfficeRequest, Origin, ReadError};
 use std::{env, ffi::OsString, path::Path, process::ExitCode, time::Duration};
 use tokio::net::TcpStream;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) fn plans(args: &[OsString]) -> Option<ExitCode> {
-    let command = plans_arguments(args)?;
+pub(super) fn commands(args: &[OsString]) -> Option<ExitCode> {
+    let command = office_arguments(args)?;
     let api_url = env::var("REVERIE_API_URL").unwrap_or_default();
     let api_url = api_url.trim();
     if !api_url.is_empty() && !api_url.starts_with("http://") {
@@ -34,18 +33,18 @@ pub(super) fn plans(args: &[OsString]) -> Option<ExitCode> {
     ))
 }
 
-fn plans_arguments(args: &[OsString]) -> Option<&[OsString]> {
+fn office_arguments(args: &[OsString]) -> Option<&[OsString]> {
     let args = if args.first().is_some_and(|arg| arg == "office") {
         &args[1..]
     } else {
         args
     };
     args.first()
-        .is_some_and(|arg| arg == "plans")
+        .is_some_and(|arg| arg == "plans" || arg == "chat")
         .then_some(args)
 }
 
-fn read(request: ReadRequest<'_>) -> Result<Value, ReadError> {
+fn read(request: OfficeRequest<'_>) -> Result<String, ReadError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -57,7 +56,7 @@ fn read(request: ReadRequest<'_>) -> Result<Value, ReadError> {
     })
 }
 
-async fn exchange(input: ReadRequest<'_>) -> Result<Value, ReadError> {
+async fn exchange(input: OfficeRequest<'_>) -> Result<String, ReadError> {
     let uri: Uri = input.url.parse().map_err(|_| ReadError::Unavailable)?;
     let authority = uri.authority().ok_or(ReadError::Unavailable)?;
     let stream = TcpStream::connect((authority.host(), authority.port_u16().unwrap_or(80)))
@@ -68,7 +67,14 @@ async fn exchange(input: ReadRequest<'_>) -> Result<Value, ReadError> {
         .await
         .map_err(|_| ReadError::Unavailable)?;
 
-    let mut request = Request::get(uri.path_and_query().ok_or(ReadError::Unavailable)?.as_str())
+    let method = if input.body.is_some() {
+        Method::POST
+    } else {
+        Method::GET
+    };
+    let mut request = Request::builder()
+        .method(method)
+        .uri(uri.path_and_query().ok_or(ReadError::Unavailable)?.as_str())
         .header("Host", authority.as_str())
         .header("Accept", "application/json")
         .header("Accept-Encoding", "identity")
@@ -76,8 +82,13 @@ async fn exchange(input: ReadRequest<'_>) -> Result<Value, ReadError> {
     for (name, value) in input.headers {
         request = request.header(*name, value.as_str());
     }
+    if input.body.is_some() {
+        request = request.header("Content-Type", "application/json");
+    }
     let request = request
-        .body(Full::new(Bytes::new()))
+        .body(Full::new(Bytes::copy_from_slice(
+            input.body.unwrap_or_default().as_bytes(),
+        )))
         .map_err(|_| ReadError::Unavailable)?;
     let driver = tokio::spawn(connection);
     let reply = send_response(&mut sender, request, false).await;
@@ -88,7 +99,7 @@ async fn exchange(input: ReadRequest<'_>) -> Result<Value, ReadError> {
                 .await
                 .map_err(|_| ReadError::Unavailable);
             bytes.and_then(|body| {
-                serde_json::from_slice(&body.to_bytes()).map_err(|_| ReadError::Unavailable)
+                String::from_utf8(body.to_bytes().to_vec()).map_err(|_| ReadError::Unavailable)
             })
         }
         Ok(reply) => Err(ReadError::Status(reply.status().as_u16())),
@@ -127,12 +138,13 @@ mod tests {
             write!(stream, "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{target}/capture\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
             request.join("\r\n") + "\r\n"
         });
-        let result = read(ReadRequest {
+        let result = read(OfficeRequest {
             url: &url,
             headers: &[
                 ("X-Reverie-Parent-Session", "session-1".into()),
                 ("X-Reverie-Worker-Identity", "fixture".into()),
             ],
+            body: None,
         });
         assert!(matches!(result, Err(ReadError::Status(307))));
         let request = server.join().unwrap().to_ascii_lowercase();

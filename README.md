@@ -62,12 +62,13 @@ independently testable pull requests for the service, browser and CLI.
 
 ## Office from a terminal
 
-The Nix launcher dispatches these read-only commands to Rust. Run
+The Nix launcher dispatches these Office commands to Rust. Run
 `reverie office --help` for authentication and exit codes.
 
 ```console
 reverie whoami
 reverie channels list --json
+reverie chat read "Office" --limit 10
 reverie employees list
 reverie employees show "Casey Lee"
 reverie office plans show "Codex Gmail"
@@ -86,6 +87,12 @@ account by exact label or ID. Quote labels with spaces.
 On a boxed employee laptop, use `reverie plans` or
 `reverie plans show "Codex Gmail"`. The installed HTTP Office connection uses
 the native command and the laptop's bound identity.
+
+An employee can read the next page with `reverie chat read "Office" --unread`
+on that same HTTP connection. Use `--message ID` for one exact message,
+including archived history, and `--acknowledge` to confirm its delivery.
+Recent and unread employee history pages advance the room cursor.
+`reverie chat read --help` lists examples and JSON options.
 
 For focused web tests outside the packaged checks, build
 `nix build .#checks.x86_64-linux.webTestClients`. Use its

@@ -1,4 +1,5 @@
-//! Read-only public Office commands. The server resolves identity and visibility.
+//! Public Office commands. The server resolves identity and visibility.
+pub mod chat;
 mod employee;
 mod identity;
 use clap::{Parser, Subcommand};
@@ -19,7 +20,7 @@ use std::{
 #[command(
     name = "reverie",
     about = "Inspect your Office without opening a browser",
-    after_help = "Start here\n  reverie whoami                     Check the authenticated session\n  reverie channels list --json        Find channel names and IDs\n  reverie employees list              Check directory access\n  reverie employees show 'Casey Lee'  Look up one exact name\n  reverie inbox --session-stdin       Read human unread counts from the API\n  reverie office plans                Inspect visible provider quotas\n\nAuthentication\n  Set REVERIE_API_URL to HTTPS or loopback HTTP. A laptop uses its installed\n  identity. Humans pipe the reverie_owner token with --session-stdin. Never put\n  credentials on the command line. Reads do not acknowledge messages.\n\nAutomation\n  Most commands emit a versioned JSON result. Plans keeps its existing account\n  list and account object formats. See reverie office plans --help."
+    after_help = "Start here\n  reverie whoami                       Check the authenticated session\n  reverie channels list --json         Find channel names and IDs\n  reverie chat read 'Office' --unread  Read the next employee history page\n  reverie employees list               Check directory access\n  reverie inbox --session-stdin        Read human unread counts from the API\n  reverie office plans                 Inspect visible provider quotas\n\nAuthentication\n  Set REVERIE_API_URL to HTTPS or loopback HTTP. A laptop uses its installed\n  identity. Humans pipe the reverie_owner token with --session-stdin. Never put\n  credentials on the command line. Exact reads only acknowledge with --acknowledge.\n\nAutomation\n  Most commands emit a versioned JSON result. Plans keeps its existing account\n  list and account object formats. See reverie office plans --help."
 )]
 struct Args {
     /// Emit a single machine-readable JSON result.
@@ -47,6 +48,9 @@ enum Action {
         #[command(subcommand)]
         command: Channels,
     },
+    /// Read a conversation using your authenticated Office identity.
+    #[command(subcommand)]
+    Chat(Chat),
     /// List channels with unread messages or mentions for this human, without marking them read.
     Inbox,
     /// Read usage and resets for the subscription plans your Office identity can see.
@@ -102,6 +106,15 @@ enum Channels {
     List,
 }
 
+#[derive(Subcommand)]
+enum Chat {
+    /// Read recent messages, your next unread page, or one exact message by ID.
+    #[command(
+        after_help = "Examples\n  reverie chat read 'Office' --unread\n  reverie chat read --room 'Office' --message ID --part 2\n  reverie chat read 'Office' --session-stdin --json\n\nUnread and exact reads require a laptop identity. A history page can advance\nthe employee's room cursor. Use --acknowledge only to confirm an exact read."
+    )]
+    Read(chat::Options),
+}
+
 #[derive(Deserialize, Serialize)]
 struct Person {
     id: String,
@@ -148,10 +161,11 @@ pub enum Origin<'a> {
     },
 }
 
-/// One authenticated API read issued by a supported Office command.
-pub struct ReadRequest<'a> {
+/// One authenticated request issued by a supported Office command.
+pub struct OfficeRequest<'a> {
     pub url: &'a str,
     pub headers: &'a [(&'static str, String)],
+    pub body: Option<&'a str>,
 }
 
 pub enum ReadError {
@@ -266,11 +280,7 @@ fn base_url(url: &str, worker: bool) -> Result<&str> {
     Ok(base)
 }
 
-fn run(
-    args: &Args,
-    origin: Origin<'_>,
-    read: impl FnOnce(ReadRequest<'_>) -> std::result::Result<Value, ReadError>,
-) -> Result<(Value, String)> {
+fn connection(human: bool, origin: Origin<'_>) -> Result<(String, Credentials)> {
     let configured;
     let base = match &origin {
         Origin::Host => {
@@ -279,7 +289,89 @@ fn run(
         }
         Origin::Worker { api_url, .. } => base_url(api_url, true)?,
     };
-    let Credentials { session, headers } = credentials(args.session_stdin, origin)?;
+    Ok((base.to_owned(), credentials(human, origin)?))
+}
+
+fn chat_command(
+    mut options: chat::Options,
+    json: bool,
+    human: bool,
+    origin: Origin<'_>,
+    mut request: impl FnMut(OfficeRequest<'_>) -> std::result::Result<String, ReadError>,
+) -> ExitCode {
+    options.json = json;
+    if human && (options.unread || options.message.is_some()) {
+        return chat_failure(
+            json,
+            "human_session",
+            "Unread and exact reads require a laptop identity",
+            3,
+        );
+    }
+    let (mut flow, mut event) = chat::ReadFlow::start(options);
+    let (base, credentials) = match connection(human, origin) {
+        Ok(connection) => connection,
+        Err((code, message)) => return chat_failure(json, code, message, 3),
+    };
+    let mut view = None;
+    let mut stdout = io::stdout().lock();
+    loop {
+        event = match event {
+            chat::Event::Request(step) => match request(OfficeRequest {
+                url: &format!("{base}{}", step.suffix()),
+                headers: &credentials.headers,
+                body: step.body.as_deref(),
+            }) {
+                Ok(raw) => flow.received(200, &raw),
+                Err(ReadError::Status(status)) => flow.received(status, ""),
+                Err(ReadError::Unavailable) => flow.received(0, ""),
+            },
+            chat::Event::Display(page) => {
+                if json {
+                    view = Some(page);
+                } else if writeln!(stdout, "{}", chat::render(&page))
+                    .and_then(|()| stdout.flush())
+                    .is_err()
+                {
+                    return ExitCode::from(4);
+                }
+                flow.displayed()
+            }
+            chat::Event::Done {
+                error,
+                acknowledged,
+            } => {
+                if let Some(error) = error {
+                    drop(stdout);
+                    return chat_failure(json, "chat_read_failed", &error, 4);
+                }
+                if let Some(view) = view
+                    && writeln!(stdout, "{}", chat::output_json(view, acknowledged)).is_err()
+                {
+                    return ExitCode::from(4);
+                }
+                return ExitCode::SUCCESS;
+            }
+        };
+    }
+}
+
+fn chat_failure(as_json: bool, code: &str, message: &str, status: u8) -> ExitCode {
+    if as_json {
+        let error = json!({"version":1,"success":false,"error":{"code":code,"message":message}});
+        let _ = writeln!(io::stdout().lock(), "{error}");
+    } else {
+        eprintln!("reverie: {message}");
+    }
+    ExitCode::from(status)
+}
+
+fn run(
+    args: &Args,
+    origin: Origin<'_>,
+    request: impl FnOnce(OfficeRequest<'_>) -> std::result::Result<String, ReadError>,
+) -> Result<(Value, String)> {
+    let (base, Credentials { session, headers }) = connection(args.session_stdin, origin)?;
     let plans_path;
     let path: &str = match (&args.command, &session) {
         (Action::Plans { command }, _) => {
@@ -298,11 +390,19 @@ fn run(
         (_, None) => "/api/v1/chatrooms",
     };
     // Never redirect a session credential or substitute another identity.
-    let value = match read(ReadRequest {
+    let outcome = request(OfficeRequest {
         url: &format!("{base}{path}"),
         headers: &headers,
-    }) {
-        Ok(v) if v["success"] == true => v,
+        body: None,
+    });
+    let value = match outcome {
+        Ok(text) => {
+            let value: Value = serde_json::from_str(&text).map_err(|_| INVALID)?;
+            if value["success"] != true {
+                return Err(INVALID);
+            }
+            value
+        }
         Err(ReadError::Status(401 | 403)) => {
             return Err(("refused", "Office refused this identity or action"));
         }
@@ -389,7 +489,7 @@ fn project(action: &Action, session: Option<&str>, data: &Value) -> Result<(Valu
 pub fn entry(
     raw: impl Iterator<Item = OsString>,
     origin: Origin<'_>,
-    read: impl FnOnce(ReadRequest<'_>) -> std::result::Result<Value, ReadError>,
+    request: impl FnMut(OfficeRequest<'_>) -> std::result::Result<String, ReadError>,
 ) -> ExitCode {
     let argv: Vec<_> = std::iter::once(OsString::from("reverie"))
         .chain(raw)
@@ -403,8 +503,11 @@ pub fn entry(
         }
         Err(error) => error.exit(),
     };
+    if let Action::Chat(Chat::Read(options)) = args.command {
+        return chat_command(options, args.json, args.session_stdin, origin, request);
+    }
     let plans = matches!(args.command, Action::Plans { .. });
-    let (text, code) = match run(&args, origin, read) {
+    let (text, code) = match run(&args, origin, request) {
         Ok((data, text)) => (
             match (args.json, plans) {
                 (false, _) => text,

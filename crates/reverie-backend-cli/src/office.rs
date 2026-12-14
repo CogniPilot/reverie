@@ -72,7 +72,7 @@ fn headers(id: Option<&str>, default_user: &str) -> Result<String> {
     Ok(headers)
 }
 
-fn curl(url: &str, timeout: &str) -> Result<Child> {
+fn curl(url: &str, timeout: &str, post: bool) -> Result<Child> {
     Command::new(CURL)
         .args([
             "-q",
@@ -82,13 +82,16 @@ fn curl(url: &str, timeout: &str) -> Result<Child> {
             "=http,https",
             "--max-time",
             timeout,
-            "--header",
-            "@-",
             "--write-out",
             "\\n%{http_code}\\n%{redirect_url}",
             "--url",
             url,
         ])
+        .args(if post {
+            ["--config", "-"]
+        } else {
+            ["--header", "@-"]
+        })
         .env_remove("REVERIE_PASSWORD")
         .env_remove("SSLKEYLOGFILE")
         .stdin(Stdio::piped())
@@ -120,7 +123,7 @@ fn exchange(child: &mut Child, headers: &str) -> Result<Vec<u8>> {
 }
 
 enum Response {
-    Data(Value),
+    Data(String),
     Redirect(String),
 }
 
@@ -151,9 +154,22 @@ impl FetchError {
 
 type FetchResult<T> = std::result::Result<T, FetchError>;
 
-fn request(url: &str, headers: &str, timeout: &str) -> FetchResult<Response> {
-    let mut child = curl(url, timeout)?;
-    let response = exchange(&mut child, headers);
+fn post_input(headers: &str, body: &str) -> String {
+    fn quoted(value: &str) -> String {
+        value.replace('\\', "\\\\").replace('"', "\\\"")
+    }
+    let mut config = String::from("header = \"Content-Type: application/json\"\n");
+    for header in headers.lines() {
+        config.push_str(&format!("header = \"{}\"\n", quoted(header)));
+    }
+    config.push_str(&format!("data-binary = \"{}\"\n", quoted(body)));
+    config
+}
+
+fn request(url: &str, headers: &str, timeout: &str, body: Option<&str>) -> FetchResult<Response> {
+    let mut child = curl(url, timeout, body.is_some())?;
+    let config = body.map(|body| post_input(headers, body));
+    let response = exchange(&mut child, config.as_deref().unwrap_or(headers));
     if response.is_err() {
         let _ = child.kill();
     }
@@ -168,8 +184,7 @@ fn request(url: &str, headers: &str, timeout: &str) -> FetchResult<Response> {
     let mut fields = response.rsplitn(3, '\n');
     match (fields.next(), fields.next(), fields.next()) {
         (Some(_), Some(status), Some(body)) if status.starts_with('2') => {
-            let value = serde_json::from_str(body).map_err(|_| "invalid Reverie API response")?;
-            Ok(Response::Data(value))
+            Ok(Response::Data(body.to_owned()))
         }
         (Some(location), Some("301" | "302" | "303" | "307" | "308"), Some(_))
             if !location.is_empty() =>
@@ -191,7 +206,7 @@ pub(super) fn client_entry(raw: impl Iterator<Item = OsString>) -> ExitCode {
             .iter()
             .map(|(name, value)| format!("{name}: {value}\n"))
             .collect();
-        match request(read.url, &headers, "10") {
+        match request(read.url, &headers, "10", read.body) {
             Ok(Response::Data(value)) => Ok(value),
             Err(FetchError::Http(status)) => Err(ReadError::Status(status)),
             _ => Err(ReadError::Unavailable),
@@ -208,8 +223,11 @@ fn get(base: &str, id: Option<&str>, path: &str, user: &str, timeout: &str) -> F
     let mut url = format!("{base}{path}");
     let headers = headers(id, user)?;
     for _ in 0..=MAX_REDIRECTS {
-        match request(&url, &headers, timeout)? {
-            Response::Data(value) => return Ok(value),
+        match request(&url, &headers, timeout, None)? {
+            Response::Data(raw) => {
+                return serde_json::from_str(&raw)
+                    .map_err(|_| "invalid Reverie API response".into());
+            }
             Response::Redirect(next) => {
                 if !origin_matches(&origin, &http_uri(&next)?) {
                     return Err("Reverie API redirected to a different origin".into());
