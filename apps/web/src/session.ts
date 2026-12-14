@@ -1,7 +1,6 @@
 import { guardedCallback } from './utils/guarded-callback.js';
 import { DockerPlanLocalClient } from './docker-plan-local-client.js';
 import { dockerProviderHookPolicy } from './docker-employee-provider-hooks.js';
-import type { DockerEmployeeProviderRecipe } from './docker-employee-provider-recipe.js';
 import { DockerEmployeeProviderView } from './docker-employee-engine.js';
 import { DockerViewerPane } from './docker-viewer-pane.js';
 import { dockerPlanSourceRetirementMatches, requireDockerPlanSourceRetirement } from './docker-plan-source-retirement.js';
@@ -3339,7 +3338,7 @@ export class Session extends EventEmitter {
       claudeSessionChain: this._claudeSessionChain.length > 0 ? [...this._claudeSessionChain] : undefined,
       __envOverrides: this.getEnvOverridesForPersist(),
       __customModel: this.getCustomModelForPersist(),
-    } satisfies DockerEmployeeProviderRecipe;
+    };
   }
   /** Complete Session-owned disk snapshot; this must never be used by API/SSE serializers. */
   toPersistedState(): SessionState {

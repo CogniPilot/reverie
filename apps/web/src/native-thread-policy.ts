@@ -1,6 +1,7 @@
-/** Pure native identifier/config codecs. Reading a thread grants no restoration authority. */
+/** Node transport for the native provider thread codecs. */
 import type { CodexConfig, SessionState } from './types.js';
 import { THREAD_STATE_BINDINGS, type ThreadStateProfileName } from './config/cli-registry/profiles.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 export type NativeThreadState = Partial<
   Pick<SessionState, 'id' | 'claudeSessionChain' | 'resumeSessionId' | 'codexConfig' | 'openCodeConfig'>
@@ -11,58 +12,54 @@ export interface ThreadRestoreLaunchConfig {
 }
 export interface NativeThreadProfile {
   readonly name: ThreadStateProfileName;
-  readonly kind: 'conversation-chain' | 'nested-resume' | 'forkable-continue';
+  readonly kind: (typeof THREAD_STATE_BINDINGS)[ThreadStateProfileName]['kind'];
   read(state: NativeThreadState): string | undefined;
-  /** Rebuild projection: native config IDs are never replaced by a logical plan target. */
   project(state: NativeThreadState, target: string): ThreadRestoreLaunchConfig;
 }
+
+function threadWire({ id, claudeSessionChain, resumeSessionId, codexConfig, openCodeConfig }: NativeThreadState): string {
+  return JSON.stringify({ id, claudeSessionChain, resumeSessionId, codexConfig, openCodeConfig });
+}
+
+function threadProfile(name: ThreadStateProfileName): Readonly<NativeThreadProfile> {
+  return Object.freeze({
+    name,
+    kind: THREAD_STATE_BINDINGS[name].kind,
+    read(state: NativeThreadState): string | undefined {
+      const wire = nativeOffice().officeNativeThreadRead(name, threadWire(state));
+      return wire == null ? undefined : JSON.parse(wire) as string;
+    },
+    project(state: NativeThreadState, target: string): ThreadRestoreLaunchConfig {
+      const config = JSON.parse(
+        nativeOffice().officeNativeThreadLaunch(name, threadWire(state), JSON.stringify(target))
+      ) as ThreadRestoreLaunchConfig;
+      // Restore the existing own properties whose undefined values JSON omits.
+      const codexConfig = name === 'nested-resume-v1'
+        ? { ...state.codexConfig, ...config.codexConfig, resumeSessionId: config.codexConfig?.resumeSessionId }
+        : state.codexConfig;
+      return { resumeSessionId: config.resumeSessionId, codexConfig };
+    },
+  });
+}
+
+export const NATIVE_THREAD_PROFILES = Object.freeze({
+  'conversation-chain-v1': threadProfile('conversation-chain-v1'),
+  'nested-resume-v1': threadProfile('nested-resume-v1'),
+  'forkable-continue-v1': threadProfile('forkable-continue-v1'),
+});
+
 export function conversationChainTarget(
   state: Pick<SessionState, 'id' | 'claudeSessionChain' | 'resumeSessionId'>
 ): string;
 export function conversationChainTarget(state: NativeThreadState): string | undefined;
 export function conversationChainTarget(state: NativeThreadState): string | undefined {
-  const chain = state.claudeSessionChain;
-  const tail = Array.isArray(chain) && chain.length > 0 ? chain[chain.length - 1] : undefined;
-  return tail || state.resumeSessionId || state.id;
+  return NATIVE_THREAD_PROFILES['conversation-chain-v1'].read(state);
 }
-function nestedResume(state: NativeThreadState): string | undefined {
-  const binding = THREAD_STATE_BINDINGS['nested-resume-v1'];
-  const thread = state[binding.field]?.[binding.key] || state.resumeSessionId;
-  return typeof thread === 'string' && thread.trim().length > 0 ? thread : undefined;
+
+export function nativeRebootSelection(
+  state: NativeThreadState,
+  protocol: { profile?: ThreadStateProfileName; reboot?: string }
+): { profile: ThreadStateProfileName; target: string } | undefined {
+  const wire = nativeOffice().officeNativeRebootSelection(threadWire(state), JSON.stringify(protocol));
+  return wire == null ? undefined : JSON.parse(wire) as { profile: ThreadStateProfileName; target: string };
 }
-function forkableContinue(state: NativeThreadState): string | undefined {
-  const binding = THREAD_STATE_BINDINGS['forkable-continue-v1'];
-  if (state[binding.field]?.[binding.forkKey] === true) return undefined;
-  const thread = state[binding.field]?.[binding.key];
-  return typeof thread === 'string' && thread.length > 0 ? thread : undefined;
-}
-export function conversationLaunchConfig(state: NativeThreadState, target: string): ThreadRestoreLaunchConfig {
-  return { resumeSessionId: target, codexConfig: state.codexConfig };
-}
-export const NATIVE_THREAD_PROFILES: Readonly<Record<ThreadStateProfileName, Readonly<NativeThreadProfile>>> =
-  Object.freeze({
-    'conversation-chain-v1': Object.freeze({
-      name: 'conversation-chain-v1',
-      kind: 'conversation-chain',
-      read: conversationChainTarget,
-      project: conversationLaunchConfig,
-    }),
-    'nested-resume-v1': Object.freeze({
-      name: 'nested-resume-v1',
-      kind: 'nested-resume',
-      read: nestedResume,
-      project: (state: NativeThreadState) => {
-        const binding = THREAD_STATE_BINDINGS['nested-resume-v1'];
-        return {
-          resumeSessionId: undefined,
-          [binding.field]: { ...state[binding.field], [binding.key]: nestedResume(state) },
-        };
-      },
-    }),
-    'forkable-continue-v1': Object.freeze({
-      name: 'forkable-continue-v1',
-      kind: 'forkable-continue',
-      read: forkableContinue,
-      project: (state: NativeThreadState) => ({ resumeSessionId: undefined, codexConfig: state.codexConfig }),
-    }),
-  });

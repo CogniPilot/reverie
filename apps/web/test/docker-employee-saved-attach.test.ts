@@ -1,4 +1,4 @@
-import { DOCKER_EMPLOYEE_PROVIDER_RECIPE_FIELDS } from '../src/docker-employee-provider-recipe.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import type { ClaudeMode } from '../src/types.js';
 /** Actual private Engine capture over controlled OS replies, real saved StateStore
  * and Session. No installed/native/provider acceptance; no view/receipt DTO grant. */
@@ -1965,7 +1965,7 @@ describe('in-place Docker existing-view renewal', () => {
   it('covers exactly the complete owning fingerprint field inventory', async () => {
     const f = await running();
     expect(Object.keys(f.session.providerRecipeState()).sort()).toEqual(
-      [...DOCKER_EMPLOYEE_PROVIDER_RECIPE_FIELDS].sort()
+      nativeOffice().officeDockerRecipeFields().sort()
     );
   });
   it('projects the same persisted recipe without consulting a view callback', async () => {

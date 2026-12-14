@@ -28,6 +28,10 @@ pub struct Object {
 }
 
 impl Object {
+    pub fn set(&mut self, key: &str, value: Value) {
+        self.insert(key.encode_utf16().collect(), value);
+    }
+
     pub fn insert(&mut self, key: Vec<u16>, value: Value) {
         match self.index.get(&key) {
             Some(&position) => self.entries[position].1 = value,
@@ -58,6 +62,10 @@ impl Object {
             }
         }
         Some(value)
+    }
+
+    pub fn remove_named(&mut self, key: &str) -> Option<Value> {
+        self.remove(&key.encode_utf16().collect::<Vec<_>>())
     }
 
     /// Entries in creation order (not the order `JSON.stringify` writes them).

@@ -1,10 +1,6 @@
 import { EphemeralRestoration, allowedEphemeralTransition } from './docker-ephemeral-data.js';
 import { retainedDockerPoolTasks } from './docker-shared-pool-lineage.js';
-import {
-  dockerEmployeeSourceDigest,
-  dockerEmployeeProviderSourceDigest,
-  legacyDockerProviderSourceMatches,
-} from './docker-employee-source-correlation.js';
+import { dockerEmployeeSource, dockerEmployeeProviderSourceDigest, legacyDockerProviderSourceMatches } from './docker-employee-source-correlation.js';
 export {
   dockerEmployeeSourceDigest,
   dockerEmployeeProviderSourceDigest,
@@ -84,13 +80,14 @@ export class CompanyDockerContinuationStore implements DockerContinuationStore, 
       return;
     if (saved.docker && (!employee.dockerBinding || saved.docker.containerName !== employee.dockerBinding.containerId))
       return;
+    const source = dockerEmployeeSource(employee, saved);
     return {
       employeeId,
       sessionId: employee.sessionId,
       sessionGeneration: employee.sessionGeneration,
       owner: employee.owner,
-      sourceDigest: dockerEmployeeSourceDigest(employee, saved),
-      providerSourceDigest: dockerEmployeeProviderSourceDigest(employee, saved),
+      sourceDigest: source.launchDigest(),
+      providerSourceDigest: source.providerDigest(),
       onVacation: employee.onVacation,
       desiredRunning: employee.desiredRunning,
     };
@@ -155,8 +152,9 @@ export class CompanyDockerContinuationStore implements DockerContinuationStore, 
       initial.dockerEmployeeContinuations?.flatMap((row) => {
         if (row.employeeId !== employeeId || row.version !== 1) return [];
         const source = this.migrationSource(row, initial);
-        if (!source || !legacyDockerProviderSourceMatches(source.employee, source.saved, row.sourceDigest)) return [];
-        return [{ row, providerSourceDigest: dockerEmployeeProviderSourceDigest(source.employee, source.saved) }];
+        if (!source) return [];
+        const fingerprints = dockerEmployeeSource(source.employee, source.saved);
+        return fingerprints.legacyMatches(row.sourceDigest) ? [{ row, providerSourceDigest: fingerprints.providerDigest() }] : [];
       }) ?? [];
     if (!plans.length) return 0;
     const matches = (plan: (typeof plans)[number], state: CompanyState) => {

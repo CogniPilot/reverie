@@ -15,6 +15,7 @@ pub mod relations;
 pub mod worker_credential;
 pub mod worker_key;
 pub mod worker_selection;
+pub mod worker_source;
 use napi_derive::napi;
 
 #[napi]

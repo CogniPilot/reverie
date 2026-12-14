@@ -14,11 +14,13 @@ mod tests;
 /// enumeration follows the UTF-16 sort, including in nested object values.
 pub fn digest(wire: &str) -> Result<String, js_json::ParseError> {
     let value = js_json::parse(wire, 128)?;
-    let mut canonical = String::with_capacity(wire.len());
-    js_json::stringify_sorted(&value, &mut canonical);
-    Ok(crate::digest::hex(
-        &Sha256::digest(canonical.as_bytes()).into(),
-    ))
+    Ok(digest_value(&value))
+}
+
+pub(crate) fn digest_value(value: &js_json::Value) -> String {
+    let mut canonical = String::new();
+    js_json::stringify_sorted(value, &mut canonical);
+    crate::digest::hex(&Sha256::digest(canonical.as_bytes()).into())
 }
 
 #[derive(Deserialize)]
