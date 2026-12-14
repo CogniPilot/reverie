@@ -228,14 +228,22 @@ describe('owner view boundary', () => {
         await page.shell.selectRoom(f.dm.id);
         expect(page.document.body.textContent).toContain(f.old.text);
       }
-      const first = pages[0];
+      const [first, second] = pages;
+      const firstRefresh = vi.spyOn(first.shell, 'refreshRooms');
+      const secondRefresh = vi.spyOn(second.shell, 'refreshRooms');
       first.shell.clearDmHistory(f.dm.id);
       first.document.querySelector('dialog [aria-label="Clear history"]').click();
       await vi.waitFor(() => expect(first.app._chatRoom.messages).toEqual([]));
       const change = f.events.find((event) => event.data.action === 'history-cleared')!;
       expect(change).toBeDefined();
-      pages[1].app._onChatroomChanged(change.data);
-      expect(pages[1].app._chatRoom.messages).toEqual([]);
+      second.app._onChatroomChanged(change.data);
+      expect(second.app._chatRoom.messages).toEqual([]);
+      // Both devices render their room lists asynchronously after clearing the feed.
+      await vi.waitFor(() => {
+        expect(firstRefresh).toHaveBeenCalled();
+        expect(secondRefresh).toHaveBeenCalled();
+      });
+      await Promise.all([firstRefresh.mock.results[0].value, secondRefresh.mock.results[0].value]);
       for (const page of pages) expect(page.document.body.textContent).not.toContain(f.old.text);
       const agent = await f.get('/messages', { cookies: {}, headers: { 'x-reverie-parent-session': A } });
       expect(agent.json().data.messages[0].text).toBe(f.old.text);
