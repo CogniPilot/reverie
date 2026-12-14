@@ -1,6 +1,6 @@
 //! Adapt observations from the Office chat reader to native citation policy.
 use super::employee::OfficeEmployeeCaller;
-use napi::bindgen_prelude::Function;
+use napi::bindgen_prelude::{Function, Utf16String};
 use napi_derive::napi;
 use reverie_store::employee_journal;
 
@@ -88,6 +88,33 @@ impl OfficeEmployeeJournal {
             })
             .map_err(store_error)?;
         Ok(reply.into())
+    }
+
+    #[napi]
+    pub fn agent_brief(
+        &self,
+        caller: &OfficeEmployeeCaller,
+        command: &OfficeJournalRequest,
+        name: Utf16String,
+        now: f64,
+        rendered_at: f64,
+        resume: Function<'_, (), Option<String>>,
+    ) -> napi::Result<OfficeJournalReply> {
+        let request = match &command.request {
+            Ok(request) => request,
+            Err(refused) => return refused.agent_reply().map(Into::into).map_err(store_error),
+        };
+        self.store()?
+            .agent_brief(
+                &caller.selected,
+                request,
+                &name,
+                now as i64,
+                rendered_at as i64,
+                || resume.call(()).ok().flatten(),
+            )
+            .map(Into::into)
+            .map_err(store_error)
     }
 
     #[napi]

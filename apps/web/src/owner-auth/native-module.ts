@@ -165,6 +165,8 @@ export interface NativeEmployeeJournal {
   read(encoded: string, observe: (encodedTarget: string) => string | undefined): string;
   agent(caller: NativeEmployeeCaller, request: NativeJournalRequest, now: number,
     observe: (encodedTarget: string) => string | undefined): NativeJournalReply;
+  agentBrief(caller: NativeEmployeeCaller, request: NativeJournalRequest, name: string, now: number,
+    renderedAt: number, resume: () => string | undefined): NativeJournalReply;
 }
 
 interface OfficeModule {

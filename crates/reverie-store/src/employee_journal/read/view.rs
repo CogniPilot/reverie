@@ -1,4 +1,6 @@
 //! Journal API response assembly. Stored text is JSON-encoded without replacing UTF-16 surrogates.
+mod briefing;
+
 use super::{Attempt, Entry, Error, OUTCOMES_SHOWN, OutcomeRow, PAGE, Read};
 use crate::employee_journal::{citation, draft, payload, timestamp};
 use reverie_contracts::js_json::{self, Object, Value};
@@ -99,11 +101,18 @@ struct ScopedState {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Highlight {
+    #[serde(flatten)]
+    metadata: HighlightMetadata,
+    text: Box<RawValue>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HighlightMetadata {
     entry_id: i64,
     committed_at: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     importance: Option<Box<RawValue>>,
-    text: Box<RawValue>,
 }
 
 #[derive(Serialize)]
@@ -127,9 +136,16 @@ struct Brief {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct OpenPromise {
+    #[serde(flatten)]
+    metadata: PromiseMetadata,
+    text: Box<RawValue>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PromiseMetadata {
     entry_id: i64,
     committed_at: String,
-    text: Box<RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     due: Option<String>,
     overdue: bool,
@@ -334,6 +350,10 @@ impl Read<'_> {
     }
 
     pub(super) fn brief_view(&self, limit: u8) -> Result<String, Error> {
+        encode(self.brief(limit)?)
+    }
+
+    fn brief(&self, limit: u8) -> Result<Brief, Error> {
         let summary = self.brief_summary()?;
         let open = summary
             .open
@@ -345,7 +365,7 @@ impl Read<'_> {
             .iter()
             .map(|(row, open)| BriefEntry::new(row, *open))
             .collect::<Result<_, _>>()?;
-        encode(Brief {
+        Ok(Brief {
             total: summary.total,
             entries,
             open,
@@ -472,9 +492,11 @@ impl<'a> Draft<'a> {
 impl Highlight {
     fn new(row: &Entry, draft: &Draft<'_>) -> Result<Self, Error> {
         Ok(Self {
-            entry_id: row.id,
-            committed_at: timestamp(row.committed_ms)?,
-            importance: draft.metadata("importance").map(payload::raw).transpose()?,
+            metadata: HighlightMetadata {
+                entry_id: row.id,
+                committed_at: timestamp(row.committed_ms)?,
+                importance: draft.metadata("importance").map(payload::raw).transpose()?,
+            },
             text: draft.text()?,
         })
     }
@@ -497,11 +519,13 @@ impl OpenPromise {
         let saved = document(row)?;
         let draft = Draft::from_saved(&saved)?;
         Ok(Self {
-            entry_id: row.id,
-            committed_at: timestamp(row.committed_ms)?,
+            metadata: PromiseMetadata {
+                entry_id: row.id,
+                committed_at: timestamp(row.committed_ms)?,
+                due: draft.metadata("due").and_then(payload::text),
+                overdue: overdue(&draft, now)?,
+            },
             text: draft.text()?,
-            due: draft.metadata("due").and_then(payload::text),
-            overdue: overdue(&draft, now)?,
         })
     }
 }

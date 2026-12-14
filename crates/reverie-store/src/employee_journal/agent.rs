@@ -19,7 +19,12 @@ enum Operation {
     Map(Map),
     Receipt(Receipt),
     Source(Source),
+    Brief(Empty),
 }
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Empty {}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -128,7 +133,7 @@ struct Success<T> {
 }
 
 impl AgentReply {
-    fn success(data: impl Serialize) -> Result<Self, Error> {
+    pub(super) fn success(data: impl Serialize) -> Result<Self, Error> {
         Ok(Self {
             status: 200,
             body: serde_json::to_string(&Success {
@@ -144,6 +149,10 @@ impl AgentRequest {
         let operation: Operation = serde_json::from_str(wire).map_err(|_| invalid())?;
         operation.validate()?;
         Ok(Self(operation))
+    }
+
+    pub(super) fn is_brief(&self) -> bool {
+        matches!(self.0, Operation::Brief(_))
     }
 }
 
@@ -266,14 +275,8 @@ impl Journal {
         now: i64,
         mut observe: impl FnMut(&str, &str) -> Result<Option<String>, Error>,
     ) -> Result<AgentReply, Error> {
-        let scope = super::read::ReadScope {
-            owner: actor.owner().unwrap_or_default().to_owned(),
-            employee_id: actor.employee().to_owned(),
-            room_id: None,
-            project: None,
-        };
         let mut request = super::read::ReadRequest {
-            scope,
+            scope: super::read::ReadScope::employee(actor),
             now,
             query: read_query(operation)?,
         };

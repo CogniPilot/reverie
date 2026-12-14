@@ -158,6 +158,15 @@ struct Read<'a> {
 }
 
 impl ReadScope {
+    pub(super) fn employee(actor: &reverie_core::office_access::employee::Caller) -> Self {
+        Self {
+            owner: actor.owner().unwrap_or_default().to_owned(),
+            employee_id: actor.employee().to_owned(),
+            room_id: None,
+            project: None,
+        }
+    }
+
     fn validate(&self) -> Result<(), Error> {
         if self
             .project

@@ -15,7 +15,7 @@ import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { EmployeeSchema, type CompanyEmployee } from '../src/company-types.js';
 import { EmployeeJournalStore } from '../src/employee-journal.js';
 import type { ChatMessage } from '../src/chatroom-store.js';
-import { registerEmployeeJournalRoutes } from '../src/web/routes/employee-journal-routes.js';
+import { registerEmployeeJournalRoutes, type EmployeeJournalRouteDeps } from '../src/web/routes/employee-journal-routes.js';
 import type { SessionPort } from '../src/web/ports/session-port.js';
 
 const SID = '11111111-1111-4111-8111-111111111111';
@@ -26,6 +26,7 @@ describe('employee journal routes', () => {
   let employees: CompanyEmployee[]; let store: EmployeeJournalStore;
   let messages: ChatMessage[]; let members: Set<string>; let started: string[];
   let session: { id: string; owner: undefined; pid: number | null };
+  let resume: EmployeeJournalRouteDeps['resume'];
   const hire = (id: string, sessionId: string) => EmployeeSchema.parse({ id, name: id, icon: 'A', position: 'Engineer', expertise: ['Testing'],
     sessionId, sessionGeneration: 1, createdAt: 1, desiredRunning: true });
   const post = (id: string, text: string, at: number, from: ChatMessage['from'] = { kind: 'user', name: 'Owner' }) =>
@@ -40,13 +41,17 @@ describe('employee journal routes', () => {
     session = { id: SID, owner: undefined, pid: 123 };
     const ctx = { sessions: new Map([[SID, session], [OTHER, { id: OTHER, owner: undefined, pid: 456 }]]) } as unknown as SessionPort;
     store = EmployeeJournalStore.open(':memory:', () => Date.parse('2026-10-30T04:00:00Z'));
-    messages = []; members = new Set([SID, OTHER]); started = [];
+    messages = []; members = new Set([SID, OTHER]); started = []; resume = undefined;
     post('m-source', 'Please use exact UTC times in every record.', 100);
     post('m-turn', 'Remember this: records carry exact UTC times.', 200);
     app = Fastify(); await app.register(cookie); registerOwnerRoutes(app, service, false);
     registerEmployeeJournalRoutes(app, ctx, { verifiedOwner: ownerVerifier({ service, ctx }),
       agentSession: request => { const caller = callerOf(request, { service, ctx }); return caller.kind === 'agent' ? caller.session : undefined; },
       company: () => ({ employees }), journal: () => store, sessionStarted: (id) => started.push(id),
+      resume: (sessionId, employeeId) => {
+        if (!resume) throw new Error('resume observations unavailable');
+        return resume(sessionId, employeeId);
+      },
       visibleMessage: (sessionId, roomId, messageId) => {
         const message = messages.find(row => row.roomId === roomId && row.id === messageId);
         if (!members.has(sessionId) || !message) throw new Error('not visible');
@@ -137,6 +142,31 @@ describe('employee journal routes', () => {
     expect((await app.inject({ url: '/api/agent/journal/receipt/m-turn', headers: as(OTHER) })).json().data.status).toBe('not_found');
     session.pid = null; expect((await app.inject({ url: '/api/agent/journal/map', headers: as(SID) })).statusCode).toBe(403);
     session.pid = 123; employees[0]!.onVacation = true; expect((await save()).statusCode).toBe(403);
+  });
+
+  it('combines the current journal checkpoint and scoped resume observations in the startup brief', async () => {
+    const activeCard = { id: 'i-current', title: 'Current work \uD800', status: 'in-progress' };
+    const requests = [{ roomId: ROOM, messageId: 'm-request', state: 'pending' }];
+    resume = (sessionId, employeeId) => {
+      if (sessionId !== SID || employeeId !== 'employee-one') throw new Error('no observations');
+      return { activeCard, requests, lastRecordedCompletion: { id: 'i-done', at: 42 }, boardAvailable: true, pending: 3 };
+    };
+    expect((await save()).statusCode).toBe(200);
+    const view = await app.inject({ url: '/api/agent/memory-brief', headers: as(SID) });
+    expect(view.statusCode).toBe(200);
+    const { text, resume: state, open } = view.json().data;
+    expect(state).toEqual({ activeCard, requests, lastRecordedCompletion: { id: 'i-done', at: 42 }, boardAvailable: true, pending: 3, checkpoint: 1 });
+    expect(open[0]).toMatchObject({ entryId: 1 });
+    expect(open[0].text).toBeUndefined();
+    const lines = text.split('\n');
+    expect(lines).toContain('Journal #1.');
+    expect(lines).toContain('Last done "i-done".');
+    expect(lines).toContain(`pending room/message ${JSON.stringify([ROOM, 'm-request'])}`);
+    expect(lines).toContain(JSON.stringify(activeCard.title));
+    const other = await app.inject({ url: '/api/agent/memory-brief', headers: as(OTHER) });
+    expect(other.statusCode).toBe(200);
+    expect(other.json().data.resume).toBeUndefined();
+    expect(other.json().data.text).not.toContain('m-request');
   });
 
   it('returns gate records on refusal and reads sources only as the session can see them', async () => {

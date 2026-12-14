@@ -184,6 +184,10 @@ export class EmployeeJournalStore {
     });
   }
 
+  agentBrief(caller: NativeEmployeeCaller, request: NativeJournalRequest, name: string, resume: () => unknown): NativeJournalReply {
+    return this.db.agentBrief(caller, request, name, this.now(), Date.now(), () => JSON.stringify(resume()));
+  }
+
   private read<T>(scope: Scope, query: ReadQuery, read?: ReadVisibleMessage): T {
     return decodeResult(this.db.read(JSON.stringify({ scope, now: this.now(), ...query }), observation(read)));
   }

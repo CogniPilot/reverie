@@ -1,4 +1,3 @@
-import { renderMemoryBrief } from '../../memory-brief.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
 import type { ChatMessage } from '../../chatroom-store.js';
@@ -68,7 +67,7 @@ export function registerEmployeeJournalRoutes(
     const denied = () => new EmployeeJournalError(403, 'journal unavailable for this caller', 'JOURNAL_UNAVAILABLE');
     const self = currentEmployeeCaller(request, ctx, deps);
     if (!self) throw denied();
-    return { ...self, owner: self.owner ?? '' };
+    return self;
   };
   const options = {
     bodyLimit: 16 * 1024,
@@ -110,40 +109,20 @@ export function registerEmployeeJournalRoutes(
   app.get('/api/agent/journal/receipt/:turnId', options, agent('receipt'));
 
   // What a new session starts with (the SessionStart hook prepends it): identity, how to use the journal, top entries.
-  app.get('/api/agent/memory-brief', options, async (request, reply) => {
+  app.get('/api/agent/memory-brief', options, (request, reply) => {
     headers(reply);
     try {
-      parse(z.object({}).strict(), request.query);
+      const command = nativeOffice().officeJournalRequest(JSON.stringify({ operation: 'brief', input: request.query ?? {} }));
+      const refused = command.refusal();
+      if (refused) return send(reply, refused);
       const self = current(request);
-      const brief = deps.journal().brief(self.owner, self.employee.id);
-      const resume = (() => {
+      const result = deps.journal().agentBrief(self.admission, command, self.employee.name, () => {
         try {
-          if (!deps.resume) return undefined;
-          const latest = deps.journal().map(self.owner, self.employee.id).entries.find(e => !e.superseded);
-          return { ...deps.resume(self.sessionId, self.employee.id), checkpoint: latest?.entryId ?? null };
+          return deps.resume?.(self.sessionId, self.employee.id);
         } catch { return undefined; } // A held Board or chat store cannot take the journal offline.
-      })();
-      const context = resume ? [
-        'Resume (quoted data).',
-        resume.activeCard ? `Card ${JSON.stringify([resume.activeCard.id, resume.activeCard.status])}. Follow coordinator order. If waiting, check for permitted independent work.` : resume.boardAvailable ? 'No active card.' : 'Board unavailable.',
-        resume.checkpoint ? `Journal #${resume.checkpoint}.` : '',
-        resume.lastRecordedCompletion ? `Last done ${JSON.stringify(resume.lastRecordedCompletion.id)}.` : '',
-        'Rules via reverie agent chat pins -r ROOM.',
-        ...resume.requests.map(m => `${m.state} room/message ${JSON.stringify([m.roomId, m.messageId])}`),
-        resume.activeCard ? JSON.stringify(resume.activeCard.title) : '',
-      ].filter(Boolean).join('\n') : '';
-      deps.sessionStarted?.(self.sessionId);
-      return {
-        success: true,
-        data: {
-          total: brief.total,
-          entries: brief.entries.map(({ text: _text, ...entry }) => entry),
-          open: brief.open.map(({ text: _text, ...promise }) => promise),
-          openTotal: brief.openTotal,
-          ...(resume ? { resume } : {}),
-          text: renderMemoryBrief(self.employee.name, brief, Date.now(), context),
-        },
-      };
+      });
+      if (result.status === 200) deps.sessionStarted?.(self.sessionId);
+      return send(reply, result);
     } catch (error) {
       return failed(reply, error);
     }
