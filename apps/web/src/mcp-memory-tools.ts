@@ -6,7 +6,7 @@
  * can select another agent's store. Ordinary opt-in recalls in-process (legacy-recall.ts).
  * Final-runtime bootstrap can supply a checked native bridge.
  * Tool arguments select neither an executable nor caller scope.
- * Hard floors always run in-process (memory-floors.ts).
+ * Installed memory checks hard floors through the native bridge, with only its captured policy settings.
  *
  * Scope: with `project`, the shared project store; without it, the caller's private store.
  *
@@ -215,8 +215,7 @@ export function createMemoryTools(
   config: BridgeMemoryToolsConfig,
   runner?: BridgeRunner,
   journal?: JournalPort,
-  access?: InstalledMemoryAccess,
-  screen?: MemoryScreen
+  access?: InstalledMemoryAccess
 ): MemoryToolSet;
 export function createMemoryTools(
   config: InProcessMemoryToolsConfig,
@@ -228,14 +227,13 @@ export function createMemoryTools(
   config: MemoryToolsConfig,
   port?: BridgeRunner | LegacyRecall,
   journal?: JournalPort,
-  policy?: InstalledMemoryAccess | MemoryScreen,
-  bridgeScreen?: MemoryScreen
+  policy?: InstalledMemoryAccess | MemoryScreen
 ): MemoryToolSet {
   const bridgeConfig = config.native ? config : undefined;
   const bridgeRunner = (bridgeConfig ? (port as BridgeRunner | undefined) : undefined) ?? runMemoryBridge;
   const legacyRecaller = (!bridgeConfig ? (port as LegacyRecall | undefined) : undefined) ?? defaultRecall;
   const access = bridgeConfig ? (policy as InstalledMemoryAccess | undefined) : undefined;
-  const screen = (bridgeConfig ? bridgeScreen : (policy as MemoryScreen | undefined)) ?? screenMemoryText;
+  const localScreen = (!bridgeConfig ? policy as MemoryScreen | undefined : undefined) ?? screenMemoryText;
   const enabled = Boolean(config.instance || config.installed);
 
   /** Only what the bridge needs: never forward this process's room or session credentials to it. */
@@ -264,6 +262,18 @@ export function createMemoryTools(
     return (JSON.parse(done.out.join('\n')) as { data: unknown }).data;
   }
 
+  async function hardFloor(text: string, signal?: AbortSignal): Promise<string | undefined> {
+    try {
+      if (!bridgeConfig) return localScreen(text, process.env.HOME ?? '/tmp');
+      const reply = await bridge(bridgeConfig, JSON.stringify({ action: 'screen', text }), signal);
+      if (reply.code !== 0) return undefined;
+      const { floor } = JSON.parse(reply.stdout) as { floor?: unknown };
+      return typeof floor === 'string' ? floor : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /** Remember, through the journal only: refuse with the exact command when the caller's turn is missing. */
   async function remember(args: Record<string, unknown>, signal?: AbortSignal): Promise<ToolResult> {
     const refuse = (why: string) =>
@@ -278,16 +288,10 @@ export function createMemoryTools(
     if (!field('quote') && !field('source')) missing.push('quote or source');
     if (missing.length)
       return refuse(`memory_remember needs ${missing.join(', ')} from the message you are acting on.`);
-    // The same hard floors the old store applied, checked in-process without writing anything; fail closed.
-    let floor = 'unchecked';
-    try {
-      floor = screen(field('text'), process.env.HOME ?? '/tmp');
-    } catch {
-      /* stays unchecked */
-    }
+    const floor = await hardFloor(field('text'), signal);
     if (floor !== '')
       return failure(
-        floor === 'unchecked'
+        floor === undefined
           ? 'Memory save failed: the hard-floor check did not run; nothing was saved.'
           : 'Memory save failed: memory is empty or crossed a hard floor'
       );
@@ -332,7 +336,7 @@ export function createMemoryTools(
     const source = args.source;
     if (source !== undefined && (typeof source !== 'string' || source.length > 256))
       return 'source must be text, at most 256 characters';
-    // The journal checks the rest (room, turn, tag and a source) in remember(); nothing goes to the bridge.
+    // The journal checks room, turn, tag and source in remember().
     return { action: 'remember', text: text.trim(), ...scope };
   }
 
