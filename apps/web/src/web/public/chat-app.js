@@ -2465,8 +2465,12 @@ class ReverieChatApp {
     if ([...previous].some(([sid, id]) => current.get(sid) !== id)) {
       const active = this.app.activeSessionId;
       const employeeId = previous.get(active);
-      if (this.view === 'debug' && employeeId && current.get(active) !== employeeId &&
-          [...current.values()].includes(employeeId)) {
+      if (
+        this.view === 'debug' &&
+        employeeId &&
+        current.get(active) !== employeeId &&
+        [...current.values()].includes(employeeId)
+      ) {
         // Do not redirect keystrokes from an open terminal to another process.
         this.toast('This employee moved to a new session. Open Debug from the updated roster.');
       }

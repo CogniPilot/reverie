@@ -440,7 +440,7 @@ async function sameClipboardFile(a, b) {
   const chunk = 64 * 1024;
   try {
     for (let start = 0; start < a.size; start += chunk) {
-      const [left, right] = await Promise.all([a, b].map(file => file.slice(start, start + chunk).arrayBuffer()));
+      const [left, right] = await Promise.all([a, b].map((file) => file.slice(start, start + chunk).arrayBuffer()));
       const bytes = new Uint8Array(right);
       if (!new Uint8Array(left).every((value, i) => value === bytes[i])) return false;
     }

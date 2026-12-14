@@ -516,47 +516,64 @@
         const list = document.getElementById('activityList');
         if (!list) return;
         const build = B.capabilities?.build;
-        document.getElementById('officeVersion').textContent = build ? 'Office ' + build.version + ' · ' + (build.revision?.slice(0, 12) || 'revision unavailable') : '';
-        const rows = roster().filter(r => !r.onVacation);
-        const needsHelp = r => r.inputHeld || r.state === 'gone' || (r.state === 'idle' && r.activeCards?.length === 0);
+        document.getElementById('officeVersion').textContent = build
+          ? 'Office ' + build.version + ' · ' + (build.revision?.slice(0, 12) || 'revision unavailable')
+          : '';
+        const rows = roster().filter((r) => !r.onVacation);
+        const needsHelp = (r) =>
+          r.inputHeld || r.state === 'gone' || (r.state === 'idle' && r.activeCards?.length === 0);
         const flagged = rows.filter(needsHelp).length;
         document.getElementById('activitySummary').textContent = `Employee activity · ${flagged} to check`;
-        const contents = rows.sort((a,b) => Number(needsHelp(b)) - Number(needsHelp(a))).map(r => {
-          const { next, waiting, deferred } = r.assignmentSummary || {};
-          const cards = [
-            r.activeCards?.length ? r.activeCards.join(', ') : 'No card in progress',
-            next && 'Next by due date ' + next,
-            waiting && waiting + ' waiting',
-            deferred && deferred + ' queued',
-          ].filter(Boolean).join(' · ');
-          const output = r.lastOutputAt ? when(r.lastOutputAt) : 'unobserved';
-          let wake;
-          if (r.state === 'gone' && B.capabilities?.company?.recoverEmployees) {
-            wake = document.createElement('button');
-            wake.className = 'btn';
-            wake.dataset.wake = r.id;
-            wake.disabled = waking.has(r.id);
-            wake.textContent = 'Wake';
-          }
-          return `<li><b>${esc(r.name)}</b> · ${esc(r.state)} · last output ${esc(output)} · ${esc(cards)}
+        const contents = rows
+          .sort((a, b) => Number(needsHelp(b)) - Number(needsHelp(a)))
+          .map((r) => {
+            const { next, waiting, deferred } = r.assignmentSummary || {};
+            const cards = [
+              r.activeCards?.length ? r.activeCards.join(', ') : 'No card in progress',
+              next && 'Next by due date ' + next,
+              waiting && waiting + ' waiting',
+              deferred && deferred + ' queued',
+            ]
+              .filter(Boolean)
+              .join(' · ');
+            const output = r.lastOutputAt ? when(r.lastOutputAt) : 'unobserved';
+            let wake;
+            if (r.state === 'gone' && B.capabilities?.company?.recoverEmployees) {
+              wake = document.createElement('button');
+              wake.className = 'btn';
+              wake.dataset.wake = r.id;
+              wake.disabled = waking.has(r.id);
+              wake.textContent = 'Wake';
+            }
+            return `<li><b>${esc(r.name)}</b> · ${esc(r.state)} · last output ${esc(output)} · ${esc(cards)}
             ${r.inputHeld ? '<b>Input on hold</b>' : ''}
             ${wake?.outerHTML || ''}</li>`;
-        }).join('');
+          })
+          .join('');
         if (list.dataset.last === contents) return;
         list.dataset.last = contents;
         list.innerHTML = contents;
-        for (const button of list.querySelectorAll('[data-wake]')) button.onclick = async () => {
-          const id = button.dataset.wake, status = document.getElementById('activityStatus');
-          if (waking.has(id)) return;
-          waking.add(id);
-          button.disabled = true;
-          try {
-            const result = await post('/api/company/employees/' + encodeURIComponent(id) + '/wake', {});
-            const recovery = result.data?.recovery;
-            status.textContent = recovery?.awakened?.length ? 'Wake acknowledged.' : 'Wake unconfirmed. Check People for the current state.';
-          } catch (error) { status.textContent = 'Wake unconfirmed. ' + error.message; }
-          finally { waking.delete(id); button.disabled = false; await load(false, true); }
-        };
+        for (const button of list.querySelectorAll('[data-wake]'))
+          button.onclick = async () => {
+            const id = button.dataset.wake,
+              status = document.getElementById('activityStatus');
+            if (waking.has(id)) return;
+            waking.add(id);
+            button.disabled = true;
+            try {
+              const result = await post('/api/company/employees/' + encodeURIComponent(id) + '/wake', {});
+              const recovery = result.data?.recovery;
+              status.textContent = recovery?.awakened?.length
+                ? 'Wake acknowledged.'
+                : 'Wake unconfirmed. Check People for the current state.';
+            } catch (error) {
+              status.textContent = 'Wake unconfirmed. ' + error.message;
+            } finally {
+              waking.delete(id);
+              button.disabled = false;
+              await load(false, true);
+            }
+          };
       }
 
       /* ---------- KPIs ---------- */
@@ -1034,10 +1051,14 @@
           summary.textContent = 'Details';
         }
         return `<div class="card"><div>${esc(i.title)}</div>
-    ${summary ? `<details>${summary.outerHTML}
+    ${
+      summary
+        ? `<details>${summary.outerHTML}
       ${i.description ? `<div style="white-space:pre-wrap;overflow-wrap:anywhere">${esc(i.description)}</div>` : ''}
-      ${i.acceptance?.length ? `<b>Acceptance checks</b><ul>${i.acceptance.map(check => `<li>${esc(check)}</li>`).join('')}</ul>` : ''}
-    </details>` : ''}
+      ${i.acceptance?.length ? `<b>Acceptance checks</b><ul>${i.acceptance.map((check) => `<li>${esc(check)}</li>`).join('')}</ul>` : ''}
+    </details>`
+        : ''
+    }
     <div class="meta2"><span class="chip">${esc(ownerName(i))}</span>${late ? `<span class="chip" style="color:var(--bad);border-color:var(--bad)">overdue ${Math.max(1, Math.round((now - i.end) / H))}h</span>` : ''}
     ${Number.isFinite(i.end) ? `<span class="chip">due ${esc(dayLbl(i.end))}</span>` : ''}${ms ? `<span class="chip">◆ ${esc(ms)}</span>` : ''}
     ${(i.tags || []).map((t) => `<span class="chip">#${esc(t)}</span>`).join('')}</div>
@@ -1248,7 +1269,14 @@
       }
       function cards() {
         // Focus and polling can refresh other panels between pointerdown and click.
-        const key = JSON.stringify([B.decisions, B.polls, B.pollNotes, B.structuredDecisionWrites, cardErr, [...savingChoices]]);
+        const key = JSON.stringify([
+          B.decisions,
+          B.polls,
+          B.pollNotes,
+          B.structuredDecisionWrites,
+          cardErr,
+          [...savingChoices],
+        ]);
         if (cardsKey === key) return;
         cardsKey = key;
         const open = (B.decisions || []).filter((d) => !d.clearedAt).sort((a, b) => a.at - b.at);
@@ -1287,7 +1315,7 @@
         const root = document.getElementById('sec-decisions');
         for (const id of savingChoices) {
           const card = root.querySelector(`[data-key="${CSS.escape('d:' + id)}"]`);
-          card?.querySelectorAll('button').forEach(button => (button.disabled = true));
+          card?.querySelectorAll('button').forEach((button) => (button.disabled = true));
           card?.setAttribute('aria-busy', 'true');
         }
         root.querySelectorAll('[data-decide]').forEach(
@@ -1308,7 +1336,7 @@
                 // Close on the audited write receipt, without waiting for the full Board read.
                 const item = result.data?.item;
                 if (B && item?.id === id && item.clearedAt && result.data.rev >= B.rev)
-                  B.decisions = B.decisions.map(d => d.id === id ? item : d);
+                  B.decisions = B.decisions.map((d) => (d.id === id ? item : d));
               } catch (e) {
                 cardErr[key] = 'Choice not saved: ' + e.message;
               } finally {
