@@ -22,7 +22,7 @@
 
 import fs from 'node:fs';
 import { join } from 'node:path';
-import { ChatDb, backupChatDb, compareDbs, importLegacy, rebuildFromArchive, sqlite } from './chat-db.js';
+import { ChatDb, backupChatDb, compareDbs, importLegacy, rebuildFromArchive } from './chat-db.js';
 
 function arg(args: string[], name: string): string {
   const i = args.indexOf(`--${name}`);
@@ -32,25 +32,24 @@ function arg(args: string[], name: string): string {
 }
 
 function smoke(): void {
-  const db = new (sqlite().DatabaseSync)(':memory:');
-  try {
-    db.exec("CREATE VIRTUAL TABLE t USING fts5(text); INSERT INTO t(text) VALUES ('hello durable world');");
-    const hit = db.prepare("SELECT snippet(t, 0, '[', ']', '…', 8) AS s FROM t WHERE t MATCH ?").get('"dura"*');
-    if (hit?.s !== 'hello [durable] world') throw new Error(`fts5 snippet returned ${JSON.stringify(hit)}`);
-  } finally {
-    db.close();
-  }
   const dir = fs.mkdtempSync(join(process.env.TMPDIR || '/tmp', 'chat-db-smoke-'));
-  const file = join(dir, 'smoke.db');
-  const db2 = ChatDb.open(file);
   try {
-    const mode = db2.db.prepare('PRAGMA journal_mode').get()?.journal_mode;
-    if (mode !== 'wal') throw new Error(`journal_mode is ${String(mode)}`);
+    const db = ChatDb.open(join(dir, 'smoke.db'));
+    try {
+      db.sync([{
+        id: 'r', name: 'smoke', createdAt: 0, userReadAt: 0, members: [],
+        messages: [{ id: 'm', roomId: 'r', at: 1, from: { kind: 'user', name: 'Owner' }, to: 'all', text: 'hello durable world' }],
+      }], 1);
+      if (db.journalMode() !== 'wal') throw new Error('chat database did not use WAL');
+      const hit = db.searchMessages(['r'], 'dura').hits[0];
+      if (hit?.text !== 'hello durable world') throw new Error(`fts5 snippet returned ${JSON.stringify(hit)}`);
+    } finally {
+      db.close();
+    }
   } finally {
-    db2.close();
+    fs.rmSync(dir, { recursive: true });
   }
-  fs.rmSync(dir, { recursive: true });
-  console.log(`ok: node ${process.version}, node:sqlite with WAL and FTS5`);
+  console.log('ok: native chat database with WAL and FTS5');
 }
 
 async function main(argv: string[]): Promise<number> {

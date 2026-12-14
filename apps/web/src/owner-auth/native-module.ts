@@ -65,8 +65,16 @@ export interface OfficeHistoryFacts {
   personalDm: boolean;
 }
 
+export interface NativeChatDatabase {
+  dispatch(request: string): string;
+  close(): void;
+}
+
 interface OfficeModule {
   OwnerSessions: new () => { dispatch(request: string): string };
+  OfficeChatDatabase: { open(file: string): NativeChatDatabase };
+  officeChatDatabaseCheck(file: string): Promise<string>;
+  officeChatDatabaseBackup(source: string, destination: string): Promise<string>;
   OfficePendingDeliveries: { open(file: string, recover: boolean): NativePendingDeliveries };
   OfficeWorkerCredentials: new (instanceId: string, key: Uint8Array) => {
     issue(binding: string): string;
@@ -121,6 +129,7 @@ export function nativeOffice(): OfficeModule {
     'officeChatRoomAccess', 'officeChatOwnerHistory', 'officeChatReadPlan',
     'officeChatRecent', 'officeChatUnread', 'officeChatCrossing',
     'OfficePendingDeliveries',
+    'OfficeChatDatabase', 'officeChatDatabaseCheck', 'officeChatDatabaseBackup',
   ] as const) {
     if (typeof candidate[name] !== 'function') throw new Error('Invalid native Office authority module');
   }

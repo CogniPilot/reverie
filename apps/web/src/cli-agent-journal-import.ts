@@ -12,7 +12,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AgentDeps } from './cli-agent.js';
 import { AGENT_EXIT } from './agent-exit-codes.js';
-import { sqlite } from './chat-db.js';
+import { sqlite } from './node-sqlite.js';
 import { JOURNAL_IMPORT_BATCH, JOURNAL_PROJECT_SAVES_PER_DAY, JOURNAL_TEXT_BYTES, type JournalImportItem, type JournalImportOutcome } from './employee-journal.js';
 
 const PROJECT = /^[a-z0-9][a-z0-9_-]{0,63}$/;

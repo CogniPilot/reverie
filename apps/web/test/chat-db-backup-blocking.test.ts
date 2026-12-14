@@ -1,14 +1,16 @@
 /**
  * The nightly backup of chat.db must not freeze the office. It ran SQLite's full integrity check twice on the event
  * loop, on the live database and on the copy: 4.9 to 6.9 s with nothing else served, every night at 03:30 UTC. Both
- * checks now run on a worker thread. Measured here on a synthetic database by the longest gap between ticks of a 5 ms
+ * checks now run on a native worker. Measured here on a synthetic database by the longest gap between ticks of a 5 ms
  * timer while the backup runs, against the time one check takes on the event loop.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ChatDb, ChatDbError, backupChatDb, integrityCheckOffThread, sqlite } from '../src/chat-db.js';
+import { ChatDb, ChatDbError, backupChatDb, integrityCheckOffThread } from '../src/chat-db.js';
+
+import { sqlite } from '../src/node-sqlite.js';
 
 let dir: string;
 beforeEach(() => {
@@ -21,11 +23,12 @@ afterEach(() => {
 
 /** A chat database of `n` messages, written straight into its tables. */
 function seed(file: string, n: number): void {
-  const db = ChatDb.open(file);
+  ChatDb.open(file).close();
+  const db = new (sqlite().DatabaseSync)(file);
   try {
-    db.db.exec('BEGIN');
-    db.db.prepare("INSERT INTO rooms(id, data) VALUES ('r', '{}')").run();
-    const insert = db.db.prepare('INSERT INTO messages(room_id, id, at, data) VALUES (?, ?, ?, ?)');
+    db.exec('BEGIN');
+    db.prepare("INSERT INTO rooms(id, data) VALUES ('r', '{}')").run();
+    const insert = db.prepare('INSERT INTO messages(room_id, id, at, data) VALUES (?, ?, ?, ?)');
     const body = 'x'.repeat(400);
     for (let i = 0; i < n; i++)
       insert.run(
@@ -39,7 +42,7 @@ function seed(file: string, n: number): void {
           text: body + i,
         })
       );
-    db.db.exec('COMMIT');
+    db.exec('COMMIT');
   } finally {
     db.close();
   }

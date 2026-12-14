@@ -14,6 +14,7 @@ import { ChatroomService } from '../src/chatroom-service.js';
 import { MAX_MESSAGES_PER_ROOM, type ChatMessage, type ChatRoom } from '../src/chatroom-store.js';
 import { ChatDb, backupChatDb, compareDbs, importLegacy, readArchive, rebuildFromArchive, standingLines } from '../src/chat-db.js';
 import { ChatArchive } from '../src/chat-archive.js';
+import { chatFixtureSql } from './helpers/chat-fixture-sql.js';
 import { ChatFileStore } from '../src/chatroom-files.js';
 import { registerChatroomRoutes } from '../src/web/routes/chatroom-routes.js';
 import { createRouteTestHarness } from './routes/_route-test-utils.js';
@@ -53,6 +54,11 @@ function msg(roomId: string, id: string, at: number, text = id): ChatMessage {
 
 function legacyRoom(id: string, messages: ChatMessage[], extra: Partial<ChatRoom> = {}): ChatRoom {
   return { id, name: `room-${id}`, createdAt: 1, userReadAt: 0, members: [{ sessionId: 's1', role: 'member', joinedAt: 1 } as never], messages, ...extra };
+}
+
+function writes(db: ChatDb) {
+  const boundary = db as unknown as { commitBatch: (batch: unknown) => void };
+  return { boundary, commit: boundary.commitBatch.bind(boundary) };
 }
 
 function open<T>(path: string, fn: (db: ChatDb) => T): T {
@@ -202,11 +208,9 @@ describe('chat database', () => {
     const good = join(dir, 'good.db');
     await backupChatDb(dbFile, good);
     // An index that no longer matches its table: the file opens and reads, only the check sees it.
-    open(dbFile, (db) =>
-      db.db.exec(`PRAGMA writable_schema = ON;
+    chatFixtureSql(dbFile, `PRAGMA writable_schema = ON;
         UPDATE sqlite_schema SET sql = 'CREATE INDEX messages_room_at ON messages(room_id, id, at)' WHERE name = 'messages_room_at';
-        PRAGMA writable_schema = OFF;`)
-    );
+        PRAGMA writable_schema = OFF;`);
     const corrupt = readFileSync(dbFile);
     vi.spyOn(console, 'log').mockImplementation(() => {});
     const held = service();
@@ -236,11 +240,9 @@ describe('chat database', () => {
     const room = s.createRoom('r', undefined);
     for (let i = 0; i < 300; i++) s.post(room.id, { kind: 'user', name: 'Owner' }, `filler ${i} ${'x'.repeat(200)}`, 'all', { deliver: false });
     await s.stop();
-    open(dbFile, (db) =>
-      db.db.exec(`PRAGMA writable_schema = ON;
+    chatFixtureSql(dbFile, `PRAGMA writable_schema = ON;
         UPDATE sqlite_schema SET sql = 'CREATE INDEX messages_room_at ON messages(room_id, id, at)' WHERE name = 'messages_room_at';
-        PRAGMA writable_schema = OFF;`)
-    );
+        PRAGMA writable_schema = OFF;`);
     const exits: number[] = [];
     const exit = ((code: number) => {
       exits.push(code);
@@ -295,14 +297,14 @@ describe('chat database', () => {
     const room = s.createRoom('r', undefined);
     s.post(room.id, { kind: 'user', name: 'Owner' }, 'kept', 'all', { deliver: false });
     const db = (s as unknown as { db: ChatDb }).db;
-    const exec = db.db.exec.bind(db.db);
+    const { boundary, commit } = writes(db);
     let fail = true;
-    db.db.exec = (sql: string) => {
-      if (sql === 'COMMIT' && fail) {
+    boundary.commitBatch = (batch) => {
+      if (fail) {
         fail = false;
         throw new Error('disk I/O error');
       }
-      return exec(sql);
+      commit(batch);
     };
     expect(() => s.post(room.id, { kind: 'user', name: 'Owner' }, 'lost', 'all', { deliver: false })).toThrow(
       expect.objectContaining({ code: 'UNAVAILABLE' })
@@ -339,11 +341,8 @@ describe('chat database', () => {
     s.post(room.id, { kind: 'user', name: 'Owner' }, 'kept', 'all', { deliver: false });
     const db = (s as unknown as { db: ChatDb }).db;
     const archive = (s as unknown as { archive: ChatArchive }).archive;
-    const exec = db.db.exec.bind(db.db);
-    db.db.exec = (sql: string) => {
-      if (sql === 'COMMIT') throw new Error('disk I/O error');
-      return exec(sql);
-    };
+    const { boundary, commit } = writes(db);
+    boundary.commitBatch = () => { throw new Error('disk I/O error'); };
     const append = archive.appendSync.bind(archive);
     archive.appendSync = (week: string, lines: string[]) => {
       if (lines.some((l) => l.includes('"kind":"void"'))) throw new Error('ENOSPC');
@@ -364,7 +363,7 @@ describe('chat database', () => {
     // The disk is fine again: the next retry voids that txn (the database never committed it), logs it, and writes open
     // again without a restart.
     errors.mockClear();
-    db.db.exec = exec;
+    boundary.commitBatch = commit;
     archive.appendSync = append;
     await vi.waitFor(() => expect(alerts.at(-1)).toMatch(/^Chat works again/), { timeout: 5_000 });
     expect(alerts.join('\n')).not.toMatch(/restart/i);
@@ -393,11 +392,7 @@ describe('chat database', () => {
     await s.init();
     const room = s.createRoom('r', undefined);
     const db = (s as unknown as { db: ChatDb }).db;
-    const exec = db.db.exec.bind(db.db);
-    db.db.exec = (sql: string) => {
-      if (sql === 'BEGIN IMMEDIATE') throw new Error('database is locked');
-      return exec(sql);
-    };
+    writes(db).boundary.commitBatch = () => { throw new Error('database is locked'); };
     const archive = (s as unknown as { archive: ChatArchive }).archive;
     const append = archive.appendSync.bind(archive);
     archive.appendSync = (week: string, lines: string[]) => {
@@ -451,7 +446,7 @@ describe('chat database', () => {
     await routed.init();
     const room = routed.createRoom('r', undefined);
     const db = (routed as unknown as { db: ChatDb }).db;
-    db.db.exec = () => {
+    writes(db).boundary.commitBatch = () => {
       throw new Error('disk full');
     };
     const res = await harness.app.inject({ method: 'POST', url: `/api/chatrooms/${room.id}/messages`, payload: { text: 'hi' } });

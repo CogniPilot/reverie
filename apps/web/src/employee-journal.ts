@@ -7,7 +7,7 @@
  */
 import fs from 'node:fs';
 import { createHash } from 'node:crypto';
-import { sqlite, type SqlDatabase } from './chat-db.js';
+import { sqlite, type SqlDatabase } from './node-sqlite.js';
 
 export const JOURNAL_TEXT_BYTES = 1024;
 export const JOURNAL_QUOTE_BYTES = 256;

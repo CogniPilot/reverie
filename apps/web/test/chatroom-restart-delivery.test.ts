@@ -7,7 +7,7 @@ import { ChatroomService, type ChatSessionLike } from '../src/chatroom-service.j
 import { PendingDeliveryStore } from '../src/chatroom-pending-delivery.js';
 import { ChatroomDelivery, MAX_PENDING_PER_SESSION, type DeliverySession } from '../src/chatroom-delivery.js';
 import { wakePayload } from './helpers/wake-payload.js';
-import { sqlite } from '../src/chat-db.js';
+import { sqlite } from '../src/node-sqlite.js';
 import ts from 'typescript';
 import { runInNewContext } from 'node:vm';
 import { typeAndSubmit, writeGateActive, writeGateOpen, pastesInsteadOfKeys } from '../src/submit-settle.js';

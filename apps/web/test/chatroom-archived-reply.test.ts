@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { chatFixtureSql } from './helpers/chat-fixture-sql.js';
 import { ChatDb } from '../src/chat-db.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -63,10 +64,11 @@ describe('replies beyond the recent-message window', () => {
       // stop flushes pending state, waits archive gzip and closes every DB.
       await close();
     }
-    const db = ChatDb.open(join(seedDirectory, 'chat.db'));
+    const file = join(seedDirectory, 'chat.db');
+    const checkpoint = chatFixtureSql(file, 'PRAGMA wal_checkpoint(TRUNCATE)', { rows: true });
+    expect(checkpoint[0]?.busy).toBe(0);
+    const db = ChatDb.open(file);
     try {
-      const checkpoint = db.db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get();
-      expect(checkpoint?.busy).toBe(0);
       seedCounts = db.counts();
       expect(seedCounts.rooms).toBe(2);
       // Membership events also legitimately occupy history rows.

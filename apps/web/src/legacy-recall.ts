@@ -15,7 +15,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
-import { sqlite } from './chat-db.js';
+import { sqlite } from './node-sqlite.js';
 import { pyStrip } from './memory-floors.js';
 import { cosine, hashedEmbedder, pickEmbedder, remaining, type Embedder, type LlamaOptions } from './memory-embed.js';
 import { crPow, pyFloatRepr } from './python-float.js';

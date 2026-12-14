@@ -7,12 +7,13 @@ import { createMockSession } from '../mocks/index.js';
 import { ChatroomService } from '../../src/chatroom-service.js';
 import { ChatFileStore } from '../../src/chatroom-files.js';
 import { registerChatroomRoutes } from '../../src/web/routes/chatroom-routes.js';
-import { ChatDb, readArchive, standingLines } from '../../src/chat-db.js';
+import { type ChatDb, readArchive, standingLines } from '../../src/chat-db.js';
 import { OwnerAuthStore } from '../../src/owner-auth/store.js';
 import { OwnerAuthService } from '../../src/owner-auth/service.js';
 import { OWNER_COOKIE } from '../../src/owner-auth/policy.js';
 import { ownerVerifier } from '../../src/owner-auth/marks.js';
 import { createHarness } from '../helpers/chat-app-harness.mjs';
+import { chatFixtureSql } from '../helpers/chat-fixture-sql.js';
 
 const A = '0000002d-0035-4000-8000-000000000047';
 const B = '00000038-0043-4000-8000-000000000060';
@@ -114,14 +115,7 @@ for (const database of [true, false])
         pending = f.service.delivery.pendingFor(A),
         seen = f.service.lastSeen(A, f.dm.id);
       let rows: unknown;
-      const snapshot = () => {
-        const db = ChatDb.open(f.dbFile);
-        try {
-          return db.db.prepare('SELECT room_id,id,at,data FROM messages ORDER BY rowid').all();
-        } finally {
-          db.close();
-        }
-      };
+      const snapshot = () => chatFixtureSql(f.dbFile, 'SELECT room_id,id,at,data FROM messages ORDER BY rowid', { rows: true });
       if (database) rows = snapshot();
       const response = await f.clear();
       expect(response.statusCode).toBe(200);

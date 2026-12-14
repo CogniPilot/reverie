@@ -13,7 +13,7 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { Command } from 'commander';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { sqlite } from '../src/chat-db.js';
+import { sqlite } from '../src/node-sqlite.js';
 import { registerAgentCommands, type AgentDeps, type RequestOptions } from '../src/cli-agent.js';
 import { agentJournalRecall, agentJournalSave, type JournalSaveOptions } from '../src/cli-agent-journal.js';
 import { agentMemory, budgeted, JOURNAL_BUDGET_MS, JOURNAL_RESPONSE_MAX, MEMORY_INPUT_MAX, readInput, sessionJournal, type MemoryCliDeps } from '../src/cli-agent-memory.js';

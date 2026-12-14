@@ -1,7 +1,12 @@
 //! Read one consistent snapshot of the installed chat database.
 use reverie_core::mentions::Cursor;
 use rusqlite::{Connection, FileControl, OpenFlags, Transaction, params};
-use std::{fs, io, os::unix::fs::MetadataExt, path::PathBuf, time::Duration};
+use std::{
+    fs, io,
+    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 const ROWS_PER_ROOM: i64 = 2000;
 const FORWARD: &str = "SELECT data FROM messages INDEXED BY messages_room_at WHERE room_id = ?1
@@ -31,6 +36,7 @@ impl From<rusqlite::Error> for Error {
 }
 
 /// The database already selected by the application. The HTTP request supplies no path.
+#[derive(PartialEq, Eq)]
 pub struct Source {
     pub path: PathBuf,
     pub device: u64,
@@ -38,6 +44,22 @@ pub struct Source {
 }
 
 impl Source {
+    pub(crate) fn select(path: &Path) -> io::Result<Self> {
+        let path = path.canonicalize()?;
+        let metadata = fs::symlink_metadata(&path)?;
+        if !metadata.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "chat database is not a regular file",
+            ));
+        }
+        Ok(Self {
+            path,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        })
+    }
+
     fn check_path(&self) -> Result<(), Error> {
         if !self.path.is_absolute() || self.path.canonicalize()? != self.path {
             return Err(Error::Replaced);
@@ -49,7 +71,7 @@ impl Source {
         Ok(())
     }
 
-    fn check_connection(&self, connection: &Connection) -> Result<(), Error> {
+    pub(crate) fn check_connection(&self, connection: &Connection) -> Result<(), Error> {
         self.check_path()?;
         let mut moved = 1;
         connection.file_control(Some("main"), FileControl::HasMoved(&mut moved))?;

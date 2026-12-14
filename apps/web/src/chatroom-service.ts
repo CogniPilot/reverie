@@ -961,9 +961,7 @@ export class ChatroomService {
 
   /** One indexed, room-scoped historical identity; never scans or restores the recent window. */
   private historicalMessage(roomId: string, messageId: string): ChatMessage | undefined {
-    const row = this.db?.db.prepare('SELECT data FROM messages WHERE room_id = ? AND id = ?').get(roomId, messageId);
-    if (!row) return undefined;
-    const message = JSON.parse(String(row.data)) as ChatMessage | null;
+    const message = this.db?.message(roomId, messageId);
     return message?.id === messageId && message.roomId === roomId ? message : undefined;
   }
 

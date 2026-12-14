@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { ChatDb } from '../src/chat-db.js';
 import { ChatroomService } from '../src/chatroom-service.js';
 import type { ChatMessage, ChatRoom } from '../src/chatroom-store.js';
+import { chatFixtureSql } from './helpers/chat-fixture-sql.js';
 import { createMockSession } from './mocks/index.js';
 
 const A = '0000002d-0035-4000-8000-000000000047',
@@ -88,17 +89,14 @@ it('uses durable owner/reply indexes and bounded cursors, with no sort or peer-h
   const next = f.db.noticeHistory('room', { rows: 1000, bytes: 8 * 1024 * 1024 }, first.before);
   expect(next.messages.map((m) => m.id)).toEqual(['q1']);
   expect(next.complete).toBe(true);
+  const file = join(f.directory, 'chat.db');
   const plans = [
-    f.db.db
-      .prepare(
-        "EXPLAIN QUERY PLAN SELECT data FROM messages INDEXED BY messages_owner_notice WHERE room_id=? AND json_extract(data,'$.from.kind')='user' AND json_extract(data,'$.from.mark') IN ('owner_typed','owner_spoken') AND (at,id)<(?,?) ORDER BY at DESC,id DESC LIMIT ?"
-      )
-      .all('room', 2, 'q4', 3),
-    f.db.db
-      .prepare(
-        "EXPLAIN QUERY PLAN SELECT data FROM messages INDEXED BY messages_notice_reply WHERE room_id=? AND json_extract(data,'$.from.kind')='agent' AND json_extract(data,'$.replyTo') IS NOT NULL AND json_extract(data,'$.replyTo') IN (SELECT value FROM json_each(?)) LIMIT ?"
-      )
-      .all('room', '["q1"]', 3),
+    chatFixtureSql(file,
+      "EXPLAIN QUERY PLAN SELECT data FROM messages INDEXED BY messages_owner_notice WHERE room_id=? AND json_extract(data,'$.from.kind')='user' AND json_extract(data,'$.from.mark') IN ('owner_typed','owner_spoken') AND (at,id)<(?,?) ORDER BY at DESC,id DESC LIMIT ?",
+      { rows: true, parameters: ['room', 2, 'q4', 3] }),
+    chatFixtureSql(file,
+      "EXPLAIN QUERY PLAN SELECT data FROM messages INDEXED BY messages_notice_reply WHERE room_id=? AND json_extract(data,'$.from.kind')='agent' AND json_extract(data,'$.replyTo') IS NOT NULL AND json_extract(data,'$.replyTo') IN (SELECT value FROM json_each(?)) LIMIT ?",
+      { rows: true, parameters: ['room', '["q1"]', 3] }),
   ];
   expect(JSON.stringify(plans[0])).toContain('USING INDEX messages_owner_notice');
   expect(JSON.stringify(plans[1])).toContain('USING INDEX messages_notice_reply');
@@ -132,7 +130,7 @@ it('retains explicit handling of an archived owner request without any delivery 
   expect(ack).not.toHaveBeenCalled();
   q.text = '@Reviewer changed archived request';
   q.edited = { at: 2000 };
-  f.db.db.prepare('UPDATE messages SET data=? WHERE room_id=? AND id=?').run(JSON.stringify(q), 'room', q.id);
+  chatFixtureSql(join(f.directory, 'chat.db'), 'UPDATE messages SET data=? WHERE room_id=? AND id=?', { parameters: [JSON.stringify(q), 'room', q.id] });
   expect(f.service.turnSummary(A).messages).toContainEqual(
     expect.objectContaining({ messageId: q.id, attention: { disposition: 'pending' } })
   );
@@ -149,7 +147,7 @@ it('recognizes a valid archived linked answer and reopens after that answer is e
   f.service.markSeen(A, 'room', 'p1000');
   expect(f.service.turnSummary(A).messages).not.toContainEqual(expect.objectContaining({ messageId: q.id }));
   answer.edited = { at: 2000 };
-  f.db.db.prepare('UPDATE messages SET data=? WHERE room_id=? AND id=?').run(JSON.stringify(answer), 'room', answer.id);
+  chatFixtureSql(join(f.directory, 'chat.db'), 'UPDATE messages SET data=? WHERE room_id=? AND id=?', { parameters: [JSON.stringify(answer), 'room', answer.id] });
   expect(f.service.turnSummary(A).messages).toContainEqual(
     expect.objectContaining({ messageId: q.id, attention: { disposition: 'pending' } })
   );
@@ -194,11 +192,13 @@ it('refuses a historical page for a no-longer-live caller instead of returning f
 it('refuses a future database schema before creating any new notice index', async () => {
   const f = await fixture([owner('q')]);
   await f.service.stop();
-  f.db.db.exec('DROP INDEX messages_owner_notice; DROP INDEX messages_notice_reply;');
-  f.db.db.prepare("UPDATE meta SET value='2' WHERE key='schema_version'").run();
-  expect(() => ChatDb.open(join(f.directory, 'chat.db'))).toThrow('has schema 2');
-  expect(f.db.db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND name IN ('messages_owner_notice','messages_notice_reply')").all()).toEqual([]);
-  expect(f.db.db.prepare("SELECT value FROM meta WHERE key='schema_version'").get()!.value).toBe('2');
+  f.db.close();
+  const file = join(f.directory, 'chat.db');
+  chatFixtureSql(file, `DROP INDEX messages_owner_notice; DROP INDEX messages_notice_reply;
+    UPDATE meta SET value='2' WHERE key='schema_version';`);
+  expect(() => ChatDb.open(file)).toThrow('has schema 2');
+  expect(chatFixtureSql(file, "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('messages_owner_notice','messages_notice_reply')", { rows: true })).toEqual([]);
+  expect(chatFixtureSql(file, "SELECT value FROM meta WHERE key='schema_version'", { rows: true })[0]?.value).toBe('2');
 });
 
 

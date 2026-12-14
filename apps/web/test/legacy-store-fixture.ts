@@ -8,7 +8,7 @@ import http from 'node:http';
 import type { AddressInfo } from 'node:net';
 import path from 'node:path';
 import { expect } from 'vitest';
-import { sqlite } from '../src/chat-db.js';
+import { sqlite } from '../src/node-sqlite.js';
 import { hashedEmbedder } from '../src/memory-embed.js';
 
 export interface FixtureRow {
