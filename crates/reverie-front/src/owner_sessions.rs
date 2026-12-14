@@ -2,7 +2,7 @@
 use crate::owner_streams::OwnerStreams;
 #[cfg(target_os = "linux")]
 use crate::{owner_identity::now_ms, owner_stream_probe::ProbeTask};
-use reverie_owner_sessions::{MAX_OFFICE_FRAME, OfficeSessions};
+use reverie_owner_sessions::{Error as SessionError, MAX_OFFICE_FRAME, OfficeSessions};
 use std::{io, path::PathBuf, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -12,6 +12,9 @@ use tokio::{
 };
 
 const FRAME_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const SESSION_UNAVAILABLE: &str = r#"{"outcome":"unavailable"}"#;
+#[cfg(test)]
+mod tests;
 #[cfg(target_os = "linux")]
 pub(crate) const SESSION_LOCK_WAIT: Duration = Duration::from_millis(125);
 
@@ -21,6 +24,7 @@ pub(super) struct SessionLane(JoinHandle<()>);
 
 struct Lane {
     sessions: SessionRegistry,
+    reported_refusal: bool,
     #[cfg(target_os = "linux")]
     identity: crate::owner_identity::Reader,
     #[cfg(target_os = "linux")]
@@ -44,6 +48,7 @@ impl Lane {
             .map(|root| ProbeTask::start(Some(root.clone()), streams.clone()));
         Self {
             sessions,
+            reported_refusal: false,
             #[cfg(target_os = "linux")]
             identity: crate::owner_identity::Reader::for_installation(data, setup),
             #[cfg(target_os = "linux")]
@@ -63,7 +68,7 @@ impl Lane {
                 return Ok(frame
                     .as_ref()
                     .map_or(
-                        crate::owner_identity::SESSION_UNAVAILABLE,
+                        SESSION_UNAVAILABLE,
                         crate::owner_identity::Frame::unavailable,
                     )
                     .to_owned());
@@ -79,7 +84,7 @@ impl Lane {
                     )
                     .await
                 }
-                Err(_) => sessions.dispatch(wire).map_err(io::Error::other),
+                Err(_) => dispatch_registry(&mut sessions, wire),
             };
             if sessions.primary_registered() {
                 self.identity.close_setup();
@@ -92,11 +97,17 @@ impl Lane {
             reply
         }
         #[cfg(not(target_os = "linux"))]
-        self.sessions
-            .lock()
-            .await
-            .dispatch(wire)
-            .map_err(io::Error::other)
+        {
+            let mut sessions = self.sessions.lock().await;
+            dispatch_registry(&mut sessions, wire)
+        }
+    }
+
+    fn report_refusal(&mut self, error: &io::Error) {
+        if !self.reported_refusal {
+            self.reported_refusal = true;
+            report("request refused", error.kind());
+        }
     }
 
     async fn read_prefix(
@@ -148,9 +159,8 @@ impl SessionLane {
                 #[cfg(target_os = "linux")]
                 setup,
             );
-            if serve(&mut socket, lane).await.is_err() {
-                let _ =
-                    reverie_diagnostics::stderr(b"reverie-front: owner session channel failed\n");
+            if let Err(error) = serve(&mut socket, lane).await {
+                report("channel failed", error.kind());
             }
         }))
     }
@@ -169,7 +179,7 @@ async fn serve(socket: &mut UnixStream, mut lane: Lane) -> io::Result<()> {
     while lane.read_prefix(socket, &mut prefix[..1]).await? == 1 {
         tokio::time::timeout(FRAME_TIMEOUT, request(socket, &mut lane, &mut prefix))
             .await
-            .map_err(io::Error::other)??;
+            .map_err(|_| io::ErrorKind::TimedOut)??;
     }
     Ok(())
 }
@@ -185,8 +195,31 @@ async fn request(socket: &mut UnixStream, lane: &mut Lane, prefix: &mut [u8; 4])
     }
     let mut body = vec![0; size];
     socket.read_exact(&mut body).await?;
-    let wire = std::str::from_utf8(&body).map_err(io::Error::other)?;
-    let reply = lane.dispatch(wire).await?;
+    // A complete frame has a known boundary even when its request is refused.
+    // Keep the lane so the child can still use the shared session registry.
+    let result = match std::str::from_utf8(&body) {
+        Ok(wire) => lane.dispatch(wire).await,
+        Err(_) => Err(io::ErrorKind::InvalidData.into()),
+    };
+    let reply = match &result {
+        Ok(reply) => reply.as_str(),
+        Err(error) => {
+            lane.report_refusal(error);
+            SESSION_UNAVAILABLE
+        }
+    };
     socket.write_u32(reply.len() as u32).await?;
     socket.write_all(reply.as_bytes()).await
+}
+
+fn dispatch_registry(sessions: &mut OfficeSessions, wire: &str) -> io::Result<String> {
+    sessions.dispatch(wire).map_err(|error| match error {
+        SessionError::Input => io::ErrorKind::InvalidData.into(),
+        _ => io::Error::other(error),
+    })
+}
+
+fn report(context: &str, kind: io::ErrorKind) {
+    let message = format!("reverie-front: owner session {context} ({kind})\n");
+    let _ = reverie_diagnostics::stderr(message.as_bytes());
 }

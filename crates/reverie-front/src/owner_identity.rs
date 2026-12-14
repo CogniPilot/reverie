@@ -119,14 +119,12 @@ pub(super) struct Frame {
     access_change: Option<AccessChange>,
 }
 
-pub(super) const SESSION_UNAVAILABLE: &str = r#"{"outcome":"unavailable"}"#;
-
 impl Frame {
     pub(super) fn unavailable(&self) -> &'static str {
         if self.identity.is_some() || self.account_read.is_some() {
             r#"{"status":503,"error":"Office authentication is unavailable"}"#
         } else {
-            SESSION_UNAVAILABLE
+            crate::owner_sessions::SESSION_UNAVAILABLE
         }
     }
 }
