@@ -1,5 +1,6 @@
 //! Own the live room index while the web transport still holds room projections.
 mod exact;
+mod page;
 
 use super::chat_read::OfficeExactReadKey;
 use super::chat_window::new_chat_id;
@@ -9,6 +10,7 @@ use napi::bindgen_prelude::{
 };
 use napi::{Error, Result};
 use napi_derive::napi;
+pub use page::OfficeChatHistoryRequest;
 use reverie_contracts::chat_room::{Directory, DirectoryOutcome, directory_command};
 use reverie_contracts::js_json::{Object as Record, Value};
 use reverie_core::chat_room::{DirectoryKind, Room};
@@ -47,6 +49,16 @@ impl OfficeChatRegistry {
         history: Function<'env, (), Option<Object<'env>>>,
     ) -> Result<Object<'env>> {
         exact::read(env, self.lookup(env, &key.room_id)?, &key, session, history)
+    }
+
+    #[napi]
+    pub fn history_page<'env>(
+        &self,
+        env: &'env Env,
+        id: Utf16String,
+        request: OfficeChatHistoryRequest,
+    ) -> Result<Object<'env>> {
+        page::read(env, &self.require(env, &id)?, request)
     }
 
     #[napi]

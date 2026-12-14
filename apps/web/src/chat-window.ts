@@ -5,11 +5,6 @@ import {
 } from './owner-auth/native-module.js';
 
 const access = z.enum(['read', 'hidden', 'join-first']);
-const plan = z.union([
-  z.strictObject({ kind: z.literal('recent'), limit: z.number() }),
-  z.strictObject({ kind: z.literal('unread'), limit: z.number().int().positive().max(200) }),
-  z.strictObject({ kind: z.enum(['exact-session-required', 'invalid-unread-limit']), limit: z.undefined().optional() }),
-]);
 
 export function chatRoomAccess(canSeeCompany: boolean, agent: boolean, joined: boolean, publicRoom: boolean) {
   return access.parse(nativeOffice().officeChatRoomAccess(canSeeCompany, agent, joined, publicRoom));
@@ -17,10 +12,6 @@ export function chatRoomAccess(canSeeCompany: boolean, agent: boolean, joined: b
 
 export function chatOwnerHistory(facts: OfficeHistoryFacts): boolean {
   return nativeOffice().officeChatOwnerHistory(facts);
-}
-
-export function chatReadPlan(unread: boolean, exactSession: boolean, sinceProvided: boolean, limit?: number) {
-  return plan.parse(nativeOffice().officeChatReadPlan(unread, exactSession, sinceProvided, limit));
 }
 
 function select<T>(messages: readonly T[], indices: readonly number[]): T[] {

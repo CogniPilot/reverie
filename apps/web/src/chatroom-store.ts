@@ -28,7 +28,7 @@
  */
 
 import { recentMessages } from './chat-window.js';
-import { nativeOffice, type ExactReadKey } from './owner-auth/native-module.js';
+import { nativeOffice, type ChatHistoryRequest, type ExactReadKey } from './owner-auth/native-module.js';
 import type { RoomOverride } from './roles.js';
 import fs from 'node:fs/promises';
 import { dirname } from 'node:path';
@@ -577,6 +577,11 @@ export class ChatroomStore {
     return roomResult<ChatMessage>(this.rooms.exact(
       key, session, () => this.historicalMessage?.(key.roomId, key.messageId),
     ));
+  }
+
+  historyPage(roomId: string, request: ChatHistoryRequest) {
+    const page = this.rooms.historyPage(roomId, request);
+    return page.kind === 'page' ? { ...page, messages: page.messages.map(shownMessage) } : page;
   }
 
   /** Hold the observed message while Rust validates, audits and prepares its replacement. */

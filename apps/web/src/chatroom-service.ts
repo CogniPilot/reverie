@@ -22,7 +22,7 @@ import { buildMentionFeed, readMentionHistory, type MentionCursor, type MentionF
 export const STALE_MIN_AGE_MS = 72 * 60 * 60 * 1000;
 
 import { ChatroomNoticeState, noticeDigest, type NoticeAttention, type NoticeRecipient, type NoticeSource } from './chatroom-notice-state.js';
-import { nativeOffice, type ExactReadBinding } from './owner-auth/native-module.js';
+import { nativeOffice, type ChatHistoryRequest, type ExactReadBinding } from './owner-auth/native-module.js';
 import { DEFAULT_EMPLOYEE_ALERT_MODE, EmployeeAlertModes, type AlertMode, type AlertState } from './employee-alert-mode.js';
 import { isOwnerMark } from './owner-auth/marks.js';
 import { chmodSync, constants as fsConstants, copyFileSync, existsSync, promises as fs, renameSync, statSync } from 'node:fs';
@@ -1822,10 +1822,10 @@ export class ChatroomService {
     return phoneAlertAllows(mode, message, name, unique, sessionId);
   }
 
-  view(room: ChatRoom, options: { since?: number; limit?: number } = {}): ChatRoomView {
+  private memberViews(room: ChatRoom): ChatMemberView[] {
     const focus = this.memberFocus(room);
     this.focusShown.set(room.id, focusSignature(focus));
-    const members = room.members.map((m): ChatMemberView => {
+    return room.members.map((m): ChatMemberView => {
       const s = this.deps.getSession(m.sessionId);
       const name = this.nameOf(m.sessionId);
       // A live name is kept on the membership too, so it survives a restart of the console.
@@ -1851,6 +1851,21 @@ export class ChatroomService {
         ...focus.get(m.sessionId),
       };
     });
+  }
+
+  readHistoryPage(room: ChatRoom, request: ChatHistoryRequest, historyViewer?: string) {
+    const historyAfter = historyViewer === undefined ? undefined : this.ownerHistoryAfter(room, historyViewer);
+    const page = this.store.historyPage(room.id, { ...request, historyAfter });
+    if (page.kind !== 'page') return page;
+    return {
+      ...page,
+      members: this.memberViews(room),
+      messages: page.messages.map(message => this.messageIdentity(room, message)),
+    };
+  }
+
+  view(room: ChatRoom, options: { since?: number; limit?: number } = {}): ChatRoomView {
+    const members = this.memberViews(room);
     const last = room.messages[room.messages.length - 1];
     return {
       id: room.id,

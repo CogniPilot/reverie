@@ -5,8 +5,8 @@ use reverie_contracts::{chat_message, chat_post, chat_room, js_json};
 use reverie_core::chat_interaction::{ordered_pins, poll_open};
 use reverie_core::chat_room::{avatar_url, normalize_icon};
 use reverie_core::chat_window::{
-    Cursor, Message, OwnerHistory, ReadPlan, RoomAccess, Sender, crossing, read_plan,
-    recent_indices, room_access, unread_page,
+    Cursor, Message, OwnerHistory, RoomAccess, Sender, crossing, recent_indices, room_access,
+    unread_page,
 };
 use reverie_core::ids::NativeOperationId;
 
@@ -133,31 +133,6 @@ pub fn office_chat_owner_history(facts: OfficeHistoryFacts) -> bool {
     .enabled()
 }
 
-#[napi(object)]
-pub struct OfficeChatReadPlan {
-    pub kind: String,
-    pub limit: Option<f64>,
-}
-
-#[napi]
-pub fn office_chat_read_plan(
-    unread: bool,
-    exact_session: bool,
-    since_provided: bool,
-    limit: Option<f64>,
-) -> OfficeChatReadPlan {
-    let (kind, limit) = match read_plan(unread, exact_session, since_provided, limit) {
-        ReadPlan::Recent { limit } => ("recent", Some(limit)),
-        ReadPlan::Unread { limit } => ("unread", Some(limit as f64)),
-        ReadPlan::ExactSessionRequired => ("exact-session-required", None),
-        ReadPlan::InvalidUnreadLimit => ("invalid-unread-limit", None),
-    };
-    OfficeChatReadPlan {
-        kind: kind.to_owned(),
-        limit,
-    }
-}
-
 fn positions(indices: Vec<usize>) -> napi::Result<Vec<u32>> {
     indices
         .into_iter()
@@ -203,7 +178,7 @@ pub struct OfficeChatMessage {
 }
 
 impl OfficeChatMessage {
-    fn row(&self) -> Message<'_> {
+    pub(super) fn row(&self) -> Message<'_> {
         Message {
             id: &self.id,
             at: self.at,

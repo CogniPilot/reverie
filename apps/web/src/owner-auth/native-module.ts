@@ -94,7 +94,23 @@ export interface NativeChatRegistry {
   reconcile(rooms: ChatRoom[]): Array<[ChatRoom, ChatRoom]>;
   directory(request: string): unknown;
   exact(key: ExactReadKey, session: object | undefined, history: () => ChatMessage | undefined): unknown;
+  historyPage(roomId: string, request: ChatHistoryRequest): NativeChatHistoryPage;
 }
+
+export interface ChatHistoryRequest {
+  unread: boolean;
+  exactSession: boolean;
+  sinceProvided: boolean;
+  since?: number;
+  limit?: number;
+  reader?: string;
+  seen?: OfficeChatCursor;
+  historyAfter?: number;
+}
+
+export type NativeChatHistoryPage =
+  | { kind: 'page'; messages: ChatMessage[]; more: boolean }
+  | { kind: 'exact-session-required' | 'invalid-unread-limit' };
 
 export interface ExactReadKey {
   sessionId: string;
@@ -156,7 +172,6 @@ interface OfficeModule {
   officeChatAppendAudit(file: string, record: string): Promise<string>;
   officeChatMutateMessage(file: string, request: string): Promise<string>;
   officeChatOwnerHistory(facts: OfficeHistoryFacts): boolean;
-  officeChatReadPlan(unread: boolean, exactSession: boolean, sinceProvided: boolean, limit?: number): unknown;
   officeChatRecent(times: number[], since?: number, limit?: number): number[];
   officeChatUnread(messages: OfficeChatMessage[], session: string, cursor?: OfficeChatCursor, limit?: number): { indices: number[]; more: boolean };
   officeChatCrossing(messages: OfficeChatMessage[], cursor: string, from: OfficeChatSender, after?: number):
@@ -193,7 +208,7 @@ export function nativeOffice(): OfficeModule {
     'officeChatRoomAccess', 'officeChatRoomCommand', 'officeChatPreparePost', 'officeChatAppendAudit', 'officeChatMutateMessage',
     'officeChatInteraction', 'officeChatPollOpen', 'officeChatPinnedIndices',
     'officeChatNormalizeIcon', 'officeAgentAvatarUrl',
-    'officeChatOwnerHistory', 'officeChatReadPlan',
+    'officeChatOwnerHistory',
     'officeChatRecent', 'officeChatUnread', 'officeChatCrossing',
     'OfficePendingDeliveries',
     'OfficeChatDatabase', 'officeChatDatabaseCheck', 'officeChatDatabaseBackup',

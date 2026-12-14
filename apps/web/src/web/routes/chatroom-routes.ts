@@ -77,7 +77,7 @@ function isReactionEmoji(raw: string): boolean {
 }
 import type { ChatroomService } from '../../chatroom-service.js';
 import { newerUnread, postWarnings } from '../../chatroom-warnings.js';
-import { chatOwnerHistory, chatReadPlan, chatRoomAccess, crossingMessages, unreadMessagePage } from '../../chat-window.js';
+import { chatOwnerHistory, chatRoomAccess, crossingMessages } from '../../chat-window.js';
 import type { SessionPort } from '../ports/session-port.js';
 import {
   canAccessOwned,
@@ -1428,23 +1428,22 @@ export function registerChatroomRoutes(
     try {
       const room = roomOrFail(req, id);
       const self = caller(req);
-      const plan = chatReadPlan(unread, Boolean(self && req.headers['x-reverie-parent-session'] === self),
-        q.since !== undefined, parseNumber(q.limit));
-      if (plan.kind === 'exact-session-required') return forbid(reply, 'Exact agent session required');
-      if (plan.kind === 'invalid-unread-limit')
-        return reply.code(400).send({ success: false, error: 'Use a positive limit with the current room cursor.' });
       const previous = self ? service.lastSeen(self, id) : undefined;
-      const view = ownedView(req, room, plan.kind === 'unread'
-        ? { since: previous ? previous.at - 1 : undefined, limit: room.messages.length }
-        : { since: parseNumber(q.since), limit: plan.limit });
-      const { messages: page, more } = plan.kind === 'unread' && self
-        ? unreadMessagePage(view.messages, self, previous, plan.limit)
-        : { messages: view.messages, more: false };
+      const result = service.readHistoryPage(room, {
+        unread, exactSession: Boolean(self && req.headers['x-reverie-parent-session'] === self),
+        sinceProvided: q.since !== undefined, since: parseNumber(q.since), limit: parseNumber(q.limit),
+        reader: self, seen: previous,
+      }, ownsHistoryView(req, room) ? historyViewer(req) : undefined);
+      if (result.kind !== 'page') {
+        if (result.kind === 'exact-session-required') return forbid(reply, 'Exact agent session required');
+        return reply.code(400).send({ success: false, error: 'Use a positive limit with the current room cursor.' });
+      }
+      const { messages: page, members, more } = result;
       // An agent that reads the room has seen what it was given: its seen-marker moves to the newest message returned.
       if (self) service.acknowledgeAgentRead(self, room.id, page);
       const messages = self ? page.map(message => agentMessage(message, service.phoneAccepts(self, id, message.id), host.messageOwner ?? (() => false))) : page;
       if (self) reply.header('Cache-Control', 'no-store');
-      return { success: true, data: { messages, members: view.members, timeZone: service.displayTimeZone(room.owner),
+      return { success: true, data: { messages, members, timeZone: service.displayTimeZone(room.owner),
         ...(self ? { cursor: service.lastSeen(self, id) ?? null, previousCursor: previous ?? null } : {}),
         ...(unread ? { more, source: 'recent-only' } : {}) } };
     } catch (err) {
