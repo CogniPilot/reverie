@@ -1,6 +1,7 @@
 //! Standalone browser authentication and Office identity over the installed data store.
 mod account;
 mod headers;
+mod setup;
 
 use self::{
     account::{Accounts, Login},
@@ -90,16 +91,22 @@ struct Office {
     reader: owner_identity::Reader,
     sessions: Arc<Mutex<OfficeSessions>>,
     auth: Arc<Mutex<Accounts>>,
+    setup: setup::Gate,
 }
 
 impl Office {
-    fn new(address: SocketAddr, root: PathBuf, tls: bool) -> Self {
+    fn new(address: SocketAddr, root: PathBuf, tls: bool, setup: setup::Gate) -> Self {
         let sessions = Arc::new(Mutex::new(OfficeSessions::default()));
         Self {
             site: Site::new(address, tls),
             reader: owner_identity::Reader::new(Some(root.clone())),
-            auth: Arc::new(Mutex::new(Accounts::new(root, sessions.clone()))),
+            auth: Arc::new(Mutex::new(Accounts::new(
+                root,
+                sessions.clone(),
+                setup.clone(),
+            ))),
             sessions,
+            setup,
         }
     }
 
@@ -113,6 +120,12 @@ impl Office {
             (&Method::GET, "/api/owner/status") => self.status(proof.token).await,
             (&Method::GET, "/api/owner/devices") => self.devices(proof.token).await,
             (&Method::DELETE, path) => self.revoke_device(proof, path).await,
+            (&Method::POST, "/api/owner/setup") => {
+                if !proof.same_origin {
+                    return Err(Problem::ORIGIN);
+                }
+                self.first_setup(request).await
+            }
             (&Method::POST, "/api/owner/login") => {
                 let device = proof.device.map(str::to_owned);
                 let input = read_json(request).await?;
@@ -137,11 +150,31 @@ impl Office {
     }
 
     async fn status(&self, token: Option<&str>) -> Result<Reply, Problem> {
+        let setup = self.setup.clone();
+        let allowed = if setup.may_open() {
+            self.reader
+                .read_from(move |root| Ok(setup.available(root)))
+                .await
+                .unwrap_or(false)
+        } else {
+            false
+        };
         let mut sessions = self.sessions.lock().await;
         let output = owner_identity::account_status(&self.reader, &mut sessions, token)
             .await
             .map_err(|_| Problem::UNAVAILABLE)?;
-        serialize_success(output)
+        serialize_success(output.with_setup(allowed && self.setup.may_open()))
+    }
+
+    async fn first_setup(&self, request: Request<Incoming>) -> Result<Reply, Problem> {
+        let input = read_json(request).await?;
+        let token = self.run_account(move |auth| auth.setup(input)).await?;
+        let mut reply = success(json!({ "created": true }));
+        with_cookie(
+            &mut reply,
+            self.site.session_cookie(&token, MAX_AGE_SECONDS),
+        )?;
+        Ok(reply)
     }
 
     async fn devices(&self, token: Option<&str>) -> Result<Reply, Problem> {
@@ -366,6 +399,9 @@ pub async fn run(address: SocketAddr, root: PathBuf, tls: Option<TlsFiles>) -> i
         ));
     }
     let mut signals = Signals::start()?;
+    let setup =
+        setup::Gate::new(std::env::var_os("REVERIE_OWNER_SETUP").as_deref() == Some("1".as_ref()));
+    let startup_setup = setup.clone();
     let root = timeout(
         FRONT_TIMEOUT,
         tokio::task::spawn_blocking(move || {
@@ -376,6 +412,7 @@ pub async fn run(address: SocketAddr, root: PathBuf, tls: Option<TlsFiles>) -> i
                     "Office data must be a directory",
                 ));
             }
+            let _ = startup_setup.available(&root);
             Ok(root)
         }),
     )
@@ -388,7 +425,7 @@ pub async fn run(address: SocketAddr, root: PathBuf, tls: Option<TlsFiles>) -> i
     };
     let listener = TcpListener::bind(address).await?;
     let address = listener.local_addr()?;
-    let office = Arc::new(Office::new(address, root, tls.is_some()));
+    let office = Arc::new(Office::new(address, root, tls.is_some(), setup));
     reverie_diagnostics::stdout(format!("{}://{address}\n", office.site.scheme()).as_bytes())?;
     let mut tasks = JoinSet::new();
     loop {

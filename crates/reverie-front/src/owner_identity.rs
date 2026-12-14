@@ -46,7 +46,7 @@ impl Reader {
             .unwrap_or_default()
     }
 
-    async fn read_from<T: Send + 'static>(
+    pub(crate) async fn read_from<T: Send + 'static>(
         &self,
         read: impl FnOnce(&Path) -> Result<T, ()> + Send + 'static,
     ) -> Result<T, ()> {

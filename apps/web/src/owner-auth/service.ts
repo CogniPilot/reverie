@@ -32,6 +32,8 @@ import {
 } from './crypto.js';
 import type { FactorAction } from './native-factor.js';
 import type { RememberedDevice } from './native-device.js';
+import { passwordProblem } from './native-setup.js';
+export { passwordProblem } from './native-setup.js';
 import { resolveNativeChallenge, type ChallengeAction } from './native-challenge.js';
 import type { RouteChannel } from '../rust-routes/channel.js';
 import { nativeRouteChannel } from '../rust-routes/config.js';
@@ -63,31 +65,6 @@ export const OWNER_SCRYPT_PARAMS = { N: 32768, r: 8, p: 1 } as const;
 export const SESSION_MAX_MS = 7 * 24 * 60 * 60 * 1000;
 export const ONE_TIME_TTL_MS = 30 * 60 * 1000;
 export const MAX_CONCURRENT_VERIFICATIONS = 2;
-export const MIN_PASSWORD = 12;
-
-const WEAK_PARTS = ['password', 'passw0rd', 'qwerty', 'letmein', 'iloveyou', '123456', '111111', 'abc123'];
-
-/**
- * Why a new password is too weak, or undefined. At least 12 characters, at least 6 different
- * characters, an estimated 50+ bits for its character pools, no common weak fragment, and not the
- * username. (A long passphrase of plain words passes; "aaaaaaaaaaaa" and "Password1234!" do not.)
- */
-export function passwordProblem(password: string, username: string): string | undefined {
-  if (password.length < MIN_PASSWORD) return `Use at least ${MIN_PASSWORD} characters`;
-  if (password.length > 1024) return 'That password is too long';
-  const lower = password.toLowerCase();
-  if (username && lower.includes(username.toLowerCase())) return 'The password must not contain the username';
-  if (new Set(password).size < 6) return 'Use more different characters';
-  if (WEAK_PARTS.some((part) => lower.includes(part))) return 'That password contains a very common pattern';
-  let pool = 0;
-  if (/[a-z]/.test(password)) pool += 26;
-  if (/[A-Z]/.test(password)) pool += 26;
-  if (/[0-9]/.test(password)) pool += 10;
-  if (/[^a-zA-Z0-9]/.test(password)) pool += 33;
-  if (password.length * Math.log2(pool) < 50) return 'That password is too easy to guess; make it longer';
-  return undefined;
-}
-
 export class OwnerAuthError extends Error {
   constructor(
     message: string,
@@ -273,33 +250,18 @@ export class OwnerAuthService {
       throw new OwnerAuthError('Too many setup attempts; try again shortly', 429, 60);
     attempt.count++;
     this.setupSources.set(ip, attempt);
-    if (typeof username !== 'string' || !isValidUsername(username))
-      throw new OwnerAuthError('Usernames are 2-32 of a-z 0-9 _ - and start alphanumeric', 400);
-    const name = normalizeUsername(username);
-    if (typeof password !== 'string' || typeof confirmation !== 'string' || password !== confirmation)
-      throw new OwnerAuthError('The two passwords must match', 400);
-    const problem = passwordProblem(password, name);
-    if (problem) throw new OwnerAuthError(problem, 400);
     this.setupBusy = true;
     try {
-      const account: OwnerAccount = {
-        version: 1,
-        accountId: randomUUID(),
-        username: name,
-        password: await hashPassword(password, OWNER_SCRYPT_PARAMS),
-        mustChange: false,
-        passwordChangedAt: now,
-        recovery: [],
-        devices: [],
-        services: [],
-        throttles: {},
-        keepers: [],
-        admins: [],
-        epoch: 1,
-        policy: 'enforce',
-      };
-      if (!(await this.deps.store.claim(account)))
-        throw new OwnerAuthError('This installation has already been claimed', 409);
+      const receipt = await this.deps.store.claimOwner({ username, password, confirmation }, now);
+      switch (receipt.outcome) {
+        case 'already_claimed': throw new OwnerAuthError('This installation has already been claimed', 409);
+        case 'invalid_username': throw new OwnerAuthError('Usernames are 2-32 of a-z 0-9 _ - and start alphanumeric', 400);
+        case 'password_mismatch': throw new OwnerAuthError('The two passwords must match', 400);
+        case 'weak': throw new OwnerAuthError(receipt.reason, 400);
+      }
+      const account = this.deps.store.readCurrent();
+      if (!account || account.accountId !== receipt.accountId || account.epoch !== 1)
+        throw new OwnerAuthError('The owner account changed; sign in again', 409);
       this.lastGood = account;
       await this.audit('owner_setup', { ip });
       return this.newSession(account);
@@ -688,7 +650,7 @@ export class OwnerAuthService {
         throw new OwnerAuthError('Usernames are 2-32 of a-z 0-9 _ - and start alphanumeric', 400);
       const text = String(input.next ?? '');
       if (text === currentPassword) throw new OwnerAuthError('Choose a password different from the current one', 400);
-      const problem = passwordProblem(text, username);
+      const problem = await passwordProblem(text, username);
       if (problem) throw new OwnerAuthError(problem, 400);
       if (account.totp && !session.restricted) {
         if (!input.code) throw new OwnerAuthError('Enter a code from your authenticator app', 400);

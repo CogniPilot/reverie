@@ -223,8 +223,8 @@ describe('owner sign-in', () => {
       });
       expect(res.statusCode, weak).toBe(400);
     }
-    expect(passwordProblem('correct horse battery staple', USER)).toBeUndefined();
-    expect(passwordProblem(NEW_PASSWORD, USER)).toBeUndefined();
+    expect(await passwordProblem('correct horse battery staple', USER)).toBeUndefined();
+    expect(await passwordProblem(NEW_PASSWORD, USER)).toBeUndefined();
   });
 
   it('settings change: needs the current password and, with two-step on, a code; ends other sessions and devices only', async () => {

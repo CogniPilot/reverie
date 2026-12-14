@@ -90,10 +90,19 @@ impl Reply {
 
 impl Running {
     async fn start(root: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_reverie-front"))
+        Self::with_setup(root, false).await
+    }
+
+    async fn with_setup(root: &Path, setup: bool) -> Self {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_reverie-front"));
+        command
             .args(["--office-listen", "127.0.0.1:0", "--data-dir"])
             .arg(root)
-            .env_clear()
+            .env_clear();
+        if setup {
+            command.env("REVERIE_OWNER_SETUP", "1");
+        }
+        let mut child = command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .kill_on_drop(true)
@@ -162,6 +171,18 @@ impl Running {
         .await
     }
 
+    async fn setup(&self, username: &str, password: &str, confirmation: &str) -> Reply {
+        let origin = format!("http://{}", self.authority);
+        let body = json!({ "username":username, "password":password, "confirmation":confirmation });
+        self.call(
+            "POST",
+            "/api/owner/setup",
+            &body.to_string(),
+            &[("content-type", "application/json"), ("origin", &origin)],
+        )
+        .await
+    }
+
     async fn me(&self, cookie: &str) -> Reply {
         self.call("GET", "/api/office/me", "", &[("cookie", cookie)])
             .await
@@ -185,6 +206,103 @@ impl Running {
                 .success()
         );
     }
+}
+
+#[tokio::test]
+async fn first_setup_requires_opt_in_and_persists_a_single_owner_claim() {
+    const NAME: &str = "fixture-owner";
+    const PASSWORD: &str = "Synthetic green river 48";
+    let data = Fixture::new();
+    let prior = Running::start(&data.0).await;
+    assert_eq!(prior.setup(NAME, PASSWORD, PASSWORD).await.status, 409);
+    prior.stop().await;
+
+    let running = Running::with_setup(&data.0, true).await;
+    let status = running.call("GET", "/api/owner/status", "", &[]).await;
+    assert_eq!(status.json["data"]["setupAvailable"], true);
+    let without_origin = running
+        .post(
+            "/api/owner/setup",
+            json!({
+                "username":NAME, "password":PASSWORD, "confirmation":PASSWORD,
+            }),
+        )
+        .await;
+    assert_eq!(without_origin.status, 403);
+    let weak = running
+        .setup(NAME, "password12345678", "password12345678")
+        .await;
+    assert_eq!(
+        weak.json["error"],
+        "That password contains a very common pattern"
+    );
+    assert_eq!(running.setup(NAME, PASSWORD, "different").await.status, 400);
+    let origin = format!("http://{}", running.authority);
+    let raw = r#"{"username":" Fixture-Owner ","password":"Synthetic green river 48\udfff","confirmation":"Synthetic green river 48\udfff"}"#;
+    let setup = running
+        .call(
+            "POST",
+            "/api/owner/setup",
+            raw,
+            &[("content-type", "application/json"), ("origin", &origin)],
+        )
+        .await;
+    assert_eq!(setup.json["data"], json!({"created":true}));
+    let cookie = setup.cookie();
+    assert_eq!(
+        running.me(&cookie).await.json["data"]["person"]["username"],
+        NAME
+    );
+    let stored = fs::read_to_string(data.0.join("owner-auth.json")).unwrap();
+    assert!(!stored.contains(PASSWORD));
+    let stored: Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(stored["policy"], "enforce");
+    assert_eq!(stored["mustChange"], false);
+    assert_eq!(running.setup(NAME, PASSWORD, PASSWORD).await.status, 409);
+    running.stop().await;
+
+    let restarted = Running::with_setup(&data.0, true).await;
+    let status = restarted.call("GET", "/api/owner/status", "", &[]).await;
+    assert_eq!(status.json["data"]["setupAvailable"], false);
+    assert_eq!(restarted.me(&cookie).await.status, 401);
+    let raw = r#"{"username":"fixture-owner","password":"Synthetic green river 48\udfff"}"#;
+    let login = restarted
+        .call(
+            "POST",
+            "/api/owner/login",
+            raw,
+            &[("content-type", "application/json")],
+        )
+        .await;
+    assert_eq!(login.json["data"]["next"], "done");
+    let marker = data.0.join("owner-auth.policy");
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "enforce\n");
+    fs::remove_file(data.0.join("owner-auth.json")).unwrap();
+    assert_eq!(restarted.setup(NAME, PASSWORD, PASSWORD).await.status, 409);
+    fs::remove_file(marker).unwrap();
+    assert_eq!(restarted.setup(NAME, PASSWORD, PASSWORD).await.status, 409);
+    restarted.stop().await;
+}
+
+#[tokio::test]
+async fn setup_retries_are_bounded_before_any_account_write() {
+    let data = Fixture::new();
+    let running = Running::with_setup(&data.0, true).await;
+    for _ in 0..5 {
+        assert_eq!(running.setup("invalid name", "", "").await.status, 400);
+    }
+    let deferred = running
+        .setup(
+            "owner",
+            "Synthetic green river 48",
+            "Synthetic green river 48",
+        )
+        .await;
+    assert_eq!(deferred.status, 429);
+    assert_eq!(deferred.headers["retry-after"], "60");
+    assert!(!data.0.join("owner-auth.json").exists());
+    assert!(!data.0.join("owner-auth.policy").exists());
+    running.stop().await;
 }
 
 fn account(username: &str, epoch: u64) -> Value {

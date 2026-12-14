@@ -54,6 +54,13 @@ pub(crate) struct Status {
     identity: Option<Person>,
 }
 
+impl Status {
+    pub(crate) fn with_setup(mut self, allowed: bool) -> Self {
+        self.setup_available = allowed && !self.configured;
+        self
+    }
+}
+
 pub(crate) async fn account_status(
     reader: &Reader,
     sessions: &mut OfficeSessions,

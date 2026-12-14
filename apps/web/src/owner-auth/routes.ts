@@ -78,7 +78,9 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
   app.get('/api/owner/status', handle(async (req) => {
     const token = req.cookies?.[OWNER_COOKIE];
     const status = await service.status(token);
-    return { ...status, identity: status.signedIn ? service.identity(token) : undefined };
+    if (!status.signedIn) return status;
+    const identity = service.identity(token);
+    return identity ? { ...status, identity } : service.status(undefined);
   }));
 
   app.post(
@@ -219,7 +221,11 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
     '/api/owner/devices',
     handle(async (req) => {
       owner(req);
-      return { devices: await accountFor(req).devices() };
+      const account = accountFor(req);
+      const devices = await account.devices();
+      owner(req);
+      if (accountFor(req) !== account) throw new OwnerAuthError('The owner account changed; try again', 409);
+      return { devices };
     })
   );
 

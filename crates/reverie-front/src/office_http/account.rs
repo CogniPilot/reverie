@@ -1,5 +1,8 @@
 //! Coordinate installed account verification, retries, and browser issuance.
-use super::Problem;
+use super::{
+    Problem,
+    setup::{Attempts, CLAIMED, Gate},
+};
 use crate::owner_identity::now_ms;
 use reverie_contracts::js_json::{self, Value};
 use reverie_core::chat_message::trim;
@@ -14,9 +17,9 @@ use reverie_store::owner_account::{
         self,
         signin::{self, Candidate},
     },
-    password, retry,
+    password, retry, setup,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::value::RawValue;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
@@ -31,8 +34,19 @@ const INVALID: Problem = Problem::new(401, "Incorrect username, password, or cod
 
 #[derive(Deserialize)]
 pub(super) struct Password {
-    username: String,
-    password: String,
+    #[serde(deserialize_with = "wire_units")]
+    username: Vec<u16>,
+    #[serde(deserialize_with = "wire_units")]
+    password: Vec<u16>,
+}
+
+fn wire_units<'de, D: Deserializer<'de>>(de: D) -> Result<Vec<u16>, D::Error> {
+    use serde::de::Error as _;
+    let value = Box::<RawValue>::deserialize(de)?;
+    match js_json::parse(value.get(), 1) {
+        Ok(Value::String(units)) => Ok(units),
+        _ => Err(D::Error::custom("Expected an Office credential string")),
+    }
 }
 
 impl Drop for Password {
@@ -111,14 +125,51 @@ pub(super) struct Accounts {
     root: PathBuf,
     sessions: Arc<Mutex<OfficeSessions>>,
     challenges: Challenges,
+    setup: Gate,
+    setup_attempts: Attempts,
 }
 
 impl Accounts {
-    pub(super) fn new(root: PathBuf, sessions: Arc<Mutex<OfficeSessions>>) -> Self {
+    pub(super) fn new(root: PathBuf, sessions: Arc<Mutex<OfficeSessions>>, setup: Gate) -> Self {
         Self {
             root,
             sessions,
             challenges: Challenges::default(),
+            setup,
+            setup_attempts: Attempts::default(),
+        }
+    }
+
+    pub(super) fn setup(&mut self, input: setup::Input) -> Result<String, Problem> {
+        if !self.setup.available(&self.root) {
+            return Err(CLAIMED);
+        }
+        self.setup_attempts.admit()?;
+        let request = setup::Request {
+            input,
+            now_ms: now_ms(),
+        };
+        match store(setup::claim_primary(&self.root, LOCK_WAIT, &request))? {
+            setup::Receipt::Claimed { account_id } => {
+                self.setup.close();
+                let revision = setup::revision(account_id);
+                let account = store(signin::current(&self.root, "owner".to_owned()))?
+                    .filter(|account| account.revision == revision)
+                    .ok_or(CHANGED)?;
+                self.issue(&account)
+            }
+            setup::Receipt::AlreadyClaimed => {
+                self.setup.close();
+                Err(CLAIMED)
+            }
+            setup::Receipt::InvalidUsername => Err(Problem::new(
+                400,
+                "Usernames are 2-32 of a-z 0-9 _ - and start alphanumeric",
+            )),
+            setup::Receipt::PasswordMismatch => {
+                Err(Problem::new(400, "The two passwords must match"))
+            }
+            setup::Receipt::Weak { reason } => Err(Problem::new(400, reason.message())),
         }
     }
 
@@ -148,10 +199,10 @@ impl Accounts {
         input: Password,
         cookie: Option<String>,
     ) -> Result<Login, Problem> {
-        let username = String::from_utf16_lossy(trim(
-            &input.username.encode_utf16().take(64).collect::<Vec<_>>(),
-        ))
-        .to_lowercase();
+        let _ = self.setup.available(&self.root);
+        let username =
+            String::from_utf16_lossy(trim(&input.username[..input.username.len().min(64)]))
+                .to_lowercase();
         let account = store(signin::select(&self.root, &username))?
             .ok_or(Problem::new(401, "Sign in first"))?;
         let bucket = match &cookie {
@@ -169,7 +220,9 @@ impl Accounts {
             bucket.clone(),
             now_ms(),
         );
-        let password = Zeroizing::new(js_prefix(&input.password, 1024));
+        let password = Zeroizing::new(String::from_utf16_lossy(
+            &input.password[..input.password.len().min(1024)],
+        ));
         let decision = store(login::authenticate(
             &account.path,
             LOCK_WAIT,
@@ -273,12 +326,7 @@ impl Accounts {
             _ => return Err(Problem::UNAVAILABLE),
         }
         let current = self.current(account)?;
-        let token = store(self.sessions.blocking_lock().issue_browser(
-            &current.scope,
-            now_ms(),
-            current.session(),
-        ))?
-        .ok_or(Problem::retry(false, 1))?;
+        let token = self.issue(&current)?;
         let device = match label.map(|label| remember(account, label)).transpose() {
             Ok(device) => device,
             Err(problem) => {
@@ -291,6 +339,15 @@ impl Accounts {
             restricted: current.must_change,
             device,
         })
+    }
+
+    fn issue(&self, account: &Candidate) -> Result<String, Problem> {
+        store(self.sessions.blocking_lock().issue_browser(
+            &account.scope,
+            now_ms(),
+            account.session(),
+        ))?
+        .ok_or(Problem::retry(false, 1))
     }
 }
 

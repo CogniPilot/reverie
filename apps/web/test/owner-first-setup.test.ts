@@ -99,6 +99,22 @@ describe('first browser account claim', () => {
     }
   });
 
+  it('drops private status fields if the cookie is revoked while reading the account', async () => {
+    const response = await claim();
+    const owner = response.cookies.find((entry) => entry.name === OWNER_COOKIE)!.value;
+    const readStatus = store.readStatus.bind(store);
+    vi.spyOn(store, 'readStatus').mockImplementationOnce(async (...args) => {
+      const details = await readStatus(...args);
+      service.logout(owner);
+      return details;
+    });
+    const result = await app.inject({ url: '/api/owner/status', cookies: { [OWNER_COOKIE]: owner } });
+    expect(result.statusCode).toBe(200);
+    expect(result.json().data).toEqual({
+      configured: true, setupAvailable: false, signedIn: false, policy: 'enforce',
+    });
+  });
+
   it('permits exactly one concurrent host bootstrap without force', async () => {
     const result = await Promise.allSettled([
       admin.bootstrap(store, 'first-operator'),

@@ -2,7 +2,7 @@
 use super::password;
 use reverie_store::{
     StoreError, StoreFault,
-    owner_account::{devices, factor, login, manage_factor, retry, status},
+    owner_account::{devices, factor, login, manage_factor, retry, setup, status},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -52,6 +52,15 @@ fn send(value: impl Serialize) -> Result<()> {
 }
 
 fn command(args: &[OsString]) -> Result<()> {
+    if let [mode] = args
+        && mode == "password-policy"
+    {
+        return send(
+            read::<setup::PolicyRequest>()?
+                .check()
+                .map_err(store_error)?,
+        );
+    }
     let [mode, path, wait] = args else {
         return Err(ExitCode::from(2));
     };
@@ -80,6 +89,7 @@ fn command(args: &[OsString]) -> Result<()> {
             return send(devices::dispatch(path, wait, &read()?).map_err(store_error)?);
         }
         Some("status") => return send(status::read(path, &read()?).map_err(store_error)?),
+        Some("setup") => return send(setup::claim(path, wait, &read()?).map_err(store_error)?),
         Some("manage") => {
             return send(manage_factor::manage(path, wait, &read()?).map_err(store_error)?);
         }

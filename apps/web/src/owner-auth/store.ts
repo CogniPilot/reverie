@@ -24,6 +24,7 @@ import { ownerRetry, type RetryAction } from './native-retry.js';
 import { lookupLoginDevice, verifyOwnerLogin, type PasswordAttempt } from './native-login.js';
 import { nativeChallenge, type ChallengeAction } from './native-challenge.js';
 import { editOwnerDevice, readOwnerStatus, type DeviceAction } from './native-device.js';
+import { claimOwner, type SetupInput } from './native-setup.js';
 import type { RouteChannel } from '../rust-routes/channel.js';
 
 const LOCK_WAIT_SECONDS = 10;
@@ -254,7 +255,7 @@ export class OwnerAuthStore {
   }
 
   /** First browser registration competes under the same cross-process lock as every account writer. */
-  claim(account: OwnerAccount): Promise<boolean> {
-    return this.enqueue(async () => (await this.transaction('claim')).submit(JSON.stringify(account, null, 2) + '\n'));
+  claimOwner(input: SetupInput, nowMs: number) {
+    return this.enqueue(async () => claimOwner(await this.nativeAccountPath(true), this.lockWaitSeconds, input, nowMs));
   }
 }

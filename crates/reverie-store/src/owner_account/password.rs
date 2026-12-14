@@ -17,6 +17,12 @@ pub struct Cost {
     p: u32,
 }
 
+pub const OWNER_COST: Cost = Cost {
+    n: 32_768,
+    r: 8,
+    p: 1,
+};
+
 impl Cost {
     fn parameters(self) -> Option<Params> {
         if self.n < 2 || !self.n.is_power_of_two() {

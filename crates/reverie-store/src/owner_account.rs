@@ -16,6 +16,7 @@ pub mod password;
 mod recovery;
 pub mod retry;
 mod service;
+pub mod setup;
 pub mod status;
 mod totp;
 pub use service::{ServicePrincipal, verify_service};
@@ -206,6 +207,14 @@ fn account_location(path: &Path) -> Result<(&str, &Path)> {
         .ok_or_else(invalid)?;
     need(name != MARKER, StoreFault::InvalidPath)?;
     Ok((name, path.parent().ok_or_else(invalid)?))
+}
+
+pub fn is_unclaimed(path: &Path) -> Result<bool> {
+    let (name, root) = account_location(path)?;
+    let dir = Directory::open_owner_writable(root)?;
+    let result = (|| Ok(dir.stamp(MARKER)?.is_none() && dir.stamp(name)?.is_none()))();
+    let result = crate::error::finalized(result, dir.check());
+    crate::error::finalized(result, dir.close())
 }
 
 fn read_account(path: &Path) -> Result<Snapshot> {
