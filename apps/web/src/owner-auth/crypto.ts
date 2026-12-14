@@ -1,22 +1,7 @@
 /**
- * @fileoverview Owner token helpers and the authenticator enrollment URL.
+ * @fileoverview Owner token helpers.
  */
 import { createHash, randomBytes } from 'node:crypto';
-
-const TOTP_STEP_SECONDS = 30;
-const TOTP_DIGITS = 6;
-
-export function otpauthUrl(secretBase32: string, account: string, issuer = 'Reverie'): string {
-  const label = encodeURIComponent(`${issuer}:${account}`);
-  const query = new URLSearchParams({
-    secret: secretBase32,
-    issuer,
-    algorithm: 'SHA1',
-    digits: String(TOTP_DIGITS),
-    period: String(TOTP_STEP_SECONDS),
-  });
-  return `otpauth://totp/${label}?${query.toString()}`;
-}
 
 export function randomToken(bytes = 32): string {
   return randomBytes(bytes).toString('base64url');

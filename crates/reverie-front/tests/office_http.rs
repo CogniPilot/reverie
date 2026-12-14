@@ -1,6 +1,9 @@
 //! Exercise the standalone binary with the installed account format and no child runtime.
 #![cfg(target_os = "linux")]
 
+#[path = "office_http/factors.rs"]
+mod factors;
+
 use http_body_util::{BodyExt, Full};
 use hyper::{HeaderMap, Request, body::Bytes, client::conn::http1};
 use hyper_util::rt::TokioIo;

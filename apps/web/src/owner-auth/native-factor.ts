@@ -9,12 +9,13 @@ type Pending = OwnerAccount['totpPending'];
 export type FactorAction =
   | { kind: 'begin'; code?: string }
   | { kind: 'confirm'; code: string; pending?: Pending }
-  | { kind: 'rotate' | 'disable'; code: string };
+  | { kind: 'rotate'; code: string }
+  | { kind: 'disable'; code: string; password: string };
 
 const recoveryCodes = z.array(z.string().regex(/^[a-z2-9]{4}-[a-z2-9]{4}-[a-z2-9]{4}$/)).length(10);
-const refusal = z.enum(['changed', 'needs_code', 'bad_code', 'reused_code', 'not_enabled', 'restart_enrollment']);
+const refusal = z.enum(['changed', 'needs_code', 'bad_code', 'reused_code', 'wrong_password', 'not_enabled', 'restart_enrollment']);
 const managementReceipt = z.union([
-  z.strictObject({ outcome: z.literal('begun'), secret: z.string().regex(/^[A-Z2-7]{32}$/) }),
+  z.strictObject({ outcome: z.literal('begun'), secret: z.string().regex(/^[A-Z2-7]{32}$/), url: z.string(), qr: z.string() }),
   z.strictObject({ outcome: z.literal('confirmed'), codes: recoveryCodes, replaced: z.boolean() }),
   z.strictObject({ outcome: z.literal('rotated'), codes: recoveryCodes }),
   z.strictObject({ outcome: z.literal('disabled') }),

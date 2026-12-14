@@ -69,7 +69,10 @@ pub enum Receipt {
     ReusedCode,
 }
 
-fn prefix(raw: Option<&RawValue>, maximum: usize) -> Zeroizing<Vec<u16>> {
+pub(in crate::owner_account) fn prefix(
+    raw: Option<&RawValue>,
+    maximum: usize,
+) -> Zeroizing<Vec<u16>> {
     let mut value = Zeroizing::new(setup::units(raw).unwrap_or_default());
     // Clear the discarded portion before shortening the zeroized buffer.
     use zeroize::Zeroize as _;
@@ -148,7 +151,7 @@ fn prepare(
     }))
 }
 
-fn elapsed(now: u64, started: Instant) -> u64 {
+pub(in crate::owner_account) fn elapsed(now: u64, started: Instant) -> u64 {
     now.saturating_add(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
 }
 

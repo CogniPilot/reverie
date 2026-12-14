@@ -25,9 +25,8 @@ import type { ServerResponse } from 'node:http';
 import type { BrowserInputIdentity } from '../browser-input-identity.js';
 import { z } from 'zod';
 import type { Socket } from 'node:net';
-import { verifyPasswordHash, normalizeUsername, isValidUsername } from '../user-store.js';
+import { normalizeUsername, isValidUsername } from '../user-store.js';
 import {
-  otpauthUrl,
   sha256,
 } from './crypto.js';
 import type { FactorAction } from './native-factor.js';
@@ -674,6 +673,8 @@ export class OwnerAuthService {
       case 'bad_code':
       case 'reused_code':
         return this.fail(account, bucket, event, receipt.outcome, ip);
+      case 'wrong_password':
+        return this.fail(account, bucket, event, 'bad_password', ip);
       case 'changed':
         throw new OwnerAuthError('The owner account or authenticator changed; try again', 409);
       case 'needs_code':
@@ -687,13 +688,13 @@ export class OwnerAuthService {
     }
   }
 
-  async startTotp(token: string | undefined, code: string | undefined, ip: string): Promise<{ secret: string; url: string }> {
+  async startTotp(token: string | undefined, code: string | undefined, ip: string): Promise<{ secret: string; url: string; qr: string }> {
     const bucket = this.sessionBucket(token);
     return this.attempt(bucket, false, async (account) => {
       const receipt = await this.manageFactor(account, { kind: 'begin', code: code || undefined }, bucket, 'totp_replace_failed', ip);
       if (receipt.outcome !== 'begun') throw new Error('Unexpected authenticator enrollment response');
       await this.succeed(account, bucket);
-      return { secret: receipt.secret, url: otpauthUrl(receipt.secret, account.username) };
+      return { secret: receipt.secret, url: receipt.url, qr: receipt.qr };
     });
   }
 
@@ -723,10 +724,7 @@ export class OwnerAuthService {
   async disableTotp(token: string | undefined, password: string, code: string, ip: string): Promise<void> {
     const bucket = this.sessionBucket(token);
     return this.attempt(bucket, true, async (account) => {
-      if (!(await verifyPasswordHash(String(password ?? ''), account.password))) {
-        return this.fail(account, bucket, 'totp_disable_failed', 'bad_password', ip);
-      }
-      const receipt = await this.manageFactor(account, { kind: 'disable', code }, bucket, 'totp_disable_failed', ip);
+      const receipt = await this.manageFactor(account, { kind: 'disable', code, password }, bucket, 'totp_disable_failed', ip);
       if (receipt.outcome !== 'disabled') throw new Error('Unexpected authenticator removal response');
       await this.succeed(account, bucket);
       await this.audit('totp_disabled', { ip });

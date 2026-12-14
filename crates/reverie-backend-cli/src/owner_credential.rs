@@ -104,7 +104,7 @@ fn command(args: &[OsString]) -> Result<()> {
             );
         }
         Some("manage") => {
-            return send(manage_factor::manage(path, wait, &read()?).map_err(store_error)?);
+            return send(manage_factor::manage(path, wait, read()?).map_err(store_error)?);
         }
         Some("consume-totp") => factor::Factor::Totp,
         Some("consume-recovery") => factor::Factor::Recovery,

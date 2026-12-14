@@ -1,7 +1,7 @@
 /**
  * @fileoverview The owner sign-in and account pages. Self-contained (no chat-app bundle), sized
  * for a phone, light and dark. All server text is inserted with textContent; the only markup taken
- * from the server is the QR code SVG that `qrcode` generates for the enrolment URL.
+ * from the server is the QR code SVG generated for the enrollment URL.
  */
 
 const STYLE = `

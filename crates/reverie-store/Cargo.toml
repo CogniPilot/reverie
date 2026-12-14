@@ -25,6 +25,7 @@ sha2.workspace = true
 subtle = "=2.6.1"
 uuid.workspace = true
 zeroize = "=1.9.1"
+qrcode = { version = "=0.14.1", default-features = false, features = ["svg"] }
 
 [lints]
 workspace = true

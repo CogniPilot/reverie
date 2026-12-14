@@ -34,6 +34,7 @@ const CHANGED: Problem = Problem::new(409, "The owner account or authenticator c
 const INVALID: Problem = Problem::new(401, "Incorrect username, password, or code");
 
 mod credentials;
+mod factors;
 
 #[derive(Deserialize)]
 pub(super) struct Password {

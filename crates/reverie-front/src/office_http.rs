@@ -11,14 +11,17 @@ use crate::{owner_identity, supervisor::Signals, tls::TlsFiles};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{
     Method, Request, Response, StatusCode,
-    body::{Bytes, Incoming},
+    body::{Body, Bytes, Incoming},
     header,
     server::conn::http1,
     service::service_fn,
 };
 use hyper_util::rt::{TokioIo, TokioTimer};
 use reverie_owner_sessions::{MAX_AGE_SECONDS, OfficeSessions};
-use reverie_store::owner_account::devices;
+use reverie_store::owner_account::{
+    devices,
+    manage_factor::browser::{Change, Input as FactorInput},
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use std::{convert::Infallible, io, net::SocketAddr, path::PathBuf, sync::Arc, time::Duration};
@@ -115,6 +118,15 @@ impl Office {
             return Err(Problem::new(400, "Use an Office request path"));
         }
         let proof = self.site.admit(request.headers())?;
+        if let (&Method::POST, Some(change)) =
+            (request.method(), factor_change(request.uri().path()))
+        {
+            if !proof.same_origin {
+                return Err(Problem::ORIGIN);
+            }
+            let browser = self.device_access(proof.token).await?;
+            return self.factor(browser, change, request).await;
+        }
         match (request.method(), request.uri().path()) {
             (&Method::GET, "/api/office/me") => self.me(proof.token).await,
             (&Method::GET, "/api/owner/status") => self.status(proof.token).await,
@@ -237,6 +249,23 @@ impl Office {
         Ok(reply)
     }
 
+    async fn factor(
+        &self,
+        browser: owner_identity::CurrentStatus,
+        change: Change,
+        request: Request<Incoming>,
+    ) -> Result<Reply, Problem> {
+        let input = if matches!(change, Change::Begin) && request.body().is_end_stream() {
+            FactorInput::default()
+        } else {
+            read_json(request).await?
+        };
+        let result = self
+            .run_account(move |auth| auth.change_factor(browser, change, input))
+            .await?;
+        serialize_success(result)
+    }
+
     async fn logout_everywhere(&self, proof: BrowserHeaders<'_>) -> Result<Reply, Problem> {
         if !proof.same_origin {
             return Err(Problem::ORIGIN);
@@ -328,6 +357,16 @@ impl Office {
         let mut reply = success(json!({ "signedOut": true }));
         with_cookie(&mut reply, self.site.session_cookie("", 0))?;
         Ok(reply)
+    }
+}
+
+fn factor_change(path: &str) -> Option<Change> {
+    match path {
+        "/api/owner/2fa/start" => Some(Change::Begin),
+        "/api/owner/2fa/confirm" => Some(Change::Confirm),
+        "/api/owner/2fa/disable" => Some(Change::Disable),
+        "/api/owner/recovery-codes" => Some(Change::Rotate),
+        _ => None,
     }
 }
 

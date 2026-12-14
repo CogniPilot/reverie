@@ -1,13 +1,19 @@
 //! Own enrollment, recovery-code rotation and authenticator removal as single account edits.
 use super::{
-    Operation,
     factor::{Authenticator, Identity, Step},
-    fields::{Fields, encode, read_fields, set},
-    invalid, recovery, totp, transact,
+    fields::{Fields, read_fields, set},
+    invalid, recovery, totp,
 };
 use crate::error::Result;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::{borrow::Cow, path::Path, time::Duration};
+
+pub mod browser;
+mod enrollment;
+mod guard;
+
+pub use enrollment::Enrollment;
 
 const ENROLLMENT_TTL_MS: u64 = 10 * 60 * 1_000;
 
@@ -42,16 +48,18 @@ enum Action {
     },
     Disable {
         code: String,
+        password: Option<Box<RawValue>>,
     },
 }
 
 #[derive(Serialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
 pub enum Outcome {
-    Begun { secret: String },
+    Begun(Enrollment),
     Confirmed { codes: Vec<String>, replaced: bool },
     Rotated { codes: Vec<String> },
     Disabled,
+    WrongPassword,
     Changed,
     NeedsCode,
     BadCode,
@@ -65,6 +73,7 @@ pub enum Outcome {
 struct Snapshot<'a> {
     account_id: Option<String>,
     epoch: u64,
+    username: String,
     #[serde(borrow)]
     totp: Option<Authenticator<'a>>,
     #[serde(borrow)]
@@ -95,11 +104,7 @@ struct RecoveryHash<'a> {
     hash: &'a str,
 }
 
-type Edit = (Outcome, Option<Vec<u8>>);
-
-fn commit(outcome: Outcome, fields: &Fields) -> Result<Edit> {
-    Ok((outcome, Some(encode(fields)?)))
-}
+type Edit = (Outcome, Option<Fields>);
 
 pub(super) fn set_step(fields: &mut Fields, step: u64) -> Result<()> {
     let raw = fields.get("totp").ok_or_else(invalid)?;
@@ -150,7 +155,8 @@ fn begin(input: &[u8], account: &Snapshot<'_>, code: Option<&str>, now_ms: u64) 
             created_at: now_ms,
         },
     )?;
-    commit(Outcome::Begun { secret }, &fields)
+    let enrollment = Enrollment::new(secret, &account.username)?;
+    Ok((Outcome::Begun(enrollment), Some(fields)))
 }
 
 fn confirm(
@@ -181,13 +187,13 @@ fn confirm(
     )?;
     fields.shift_remove("totpPending");
     let codes = issue_codes(&mut fields)?;
-    commit(
+    Ok((
         Outcome::Confirmed {
             codes,
             replaced: account.totp.is_some(),
         },
-        &fields,
-    )
+        Some(fields),
+    ))
 }
 
 fn verified_edit(
@@ -206,7 +212,7 @@ fn verified_edit(
     };
     let mut fields = read_fields(input)?;
     let outcome = action(&mut fields, step)?;
-    commit(outcome, &fields)
+    Ok((outcome, Some(fields)))
 }
 
 fn next(input: Option<&[u8]>, request: &Request) -> Result<Edit> {
@@ -227,7 +233,7 @@ fn next(input: Option<&[u8]>, request: &Request) -> Result<Edit> {
                 codes: issue_codes(fields)?,
             })
         }),
-        Action::Disable { code } => verified_edit(input, &account, code, now, |fields, _| {
+        Action::Disable { code, .. } => verified_edit(input, &account, code, now, |fields, _| {
             fields.shift_remove("totp");
             fields.shift_remove("totpPending");
             set(fields, "recovery", &[] as &[String; 0])?;
@@ -238,19 +244,14 @@ fn next(input: Option<&[u8]>, request: &Request) -> Result<Edit> {
 }
 
 /// Commit a guarded authenticator change before returning a secret or one-time codes.
-pub fn manage(path: &Path, wait: Duration, request: &Request) -> Result<Outcome> {
-    let mut outcome = Outcome::Changed;
-    transact(path, Operation::Edit, wait, |account| {
-        let (receipt, updated) = next(account, request)?;
-        outcome = receipt;
-        Ok(updated)
-    })?;
-    Ok(outcome)
+pub fn manage(path: &Path, wait: Duration, request: Request) -> Result<Outcome> {
+    guard::apply(path, wait, request, None, || true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::owner_account::fields::encode;
 
     const SECRET: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
     const FUTURE: &str = r#"\ud800"#;
@@ -268,7 +269,7 @@ mod tests {
 
     fn draft(created_at: u64) -> String {
         format!(
-            r#"{{"epoch":3,"totpPending":{{"secret":"{SECRET}","createdAt":{created_at}}},"future":"{FUTURE}"}}"#
+            r#"{{"epoch":3,"username":"owner","totpPending":{{"secret":"{SECRET}","createdAt":{created_at}}},"future":"{FUTURE}"}}"#
         )
     }
 
@@ -293,7 +294,7 @@ mod tests {
         else {
             panic!("confirmation should reveal the new recovery codes");
         };
-        let saved = read_fields(&updated.unwrap()).unwrap();
+        let saved = updated.unwrap();
         assert_eq!(saved["future"].get(), format!(r#""{FUTURE}""#));
         assert!(!saved.contains_key("totpPending"));
         let factor = read_fields(saved["totp"].get().as_bytes()).unwrap();
@@ -322,7 +323,7 @@ mod tests {
     #[test]
     fn changing_recovery_codes_and_removing_totp_each_require_a_fresh_step() {
         let input = format!(
-            r#"{{"epoch":3,"totp":{{"secret":"{SECRET}","enabledAt":10,"lastStep":1,"future":123}},"devices":[{{}}]}}"#
+            r#"{{"epoch":3,"username":"owner","totp":{{"secret":"{SECRET}","enabledAt":10,"lastStep":1,"future":123}},"devices":[{{}}]}}"#
         );
         let rotate = request(
             serde_json::json!({"kind":"rotate","code":"359152"}),
@@ -332,7 +333,7 @@ mod tests {
         let (outcome, rotated) = next(Some(input.as_bytes()), &rotate).unwrap();
         assert!(matches!(outcome, Outcome::Rotated { codes } if codes.len() == 10));
         let rotated = rotated.unwrap();
-        let document = read_fields(&rotated).unwrap();
+        let document = &rotated;
         let factor = read_fields(document["totp"].get().as_bytes()).unwrap();
         assert_eq!(factor["lastStep"].get(), "2");
         assert_eq!(factor["future"].get(), "123");
@@ -341,6 +342,7 @@ mod tests {
             60_000,
             Some(10),
         );
+        let rotated = encode(&rotated).unwrap();
         let (outcome, updated) = next(Some(&rotated), &replay).unwrap();
         assert!(matches!(outcome, Outcome::ReusedCode));
         assert!(updated.is_none());
@@ -351,7 +353,7 @@ mod tests {
         );
         let (outcome, reset) = next(Some(&rotated), &disable).unwrap();
         assert!(matches!(outcome, Outcome::Disabled));
-        let reset = read_fields(&reset.unwrap()).unwrap();
+        let reset = reset.unwrap();
         assert!(!reset.contains_key("totp"));
         assert_eq!(reset["devices"].get(), "[]");
         assert_eq!(reset["recovery"].get(), "[]");

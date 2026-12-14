@@ -93,7 +93,7 @@ impl Accounts {
         }
     }
 
-    fn require_live(&self, ticket: &BrowserTicket) -> Result<(), Problem> {
+    pub(super) fn require_live(&self, ticket: &BrowserTicket) -> Result<(), Problem> {
         self.sessions
             .blocking_lock()
             .browser_is_live(ticket, now_ms())

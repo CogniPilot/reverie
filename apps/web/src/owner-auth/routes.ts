@@ -179,14 +179,11 @@ export function registerOwnerRoutes(app: FastifyInstance, service: OwnerAuthServ
     '/api/owner/2fa/start',
     handle(async (req, _reply, body) => {
       owner(req);
-      const { secret, url } = await accountFor(req).startTotp(
+      return accountFor(req).startTotp(
         req.cookies?.[OWNER_COOKIE],
         body.code === undefined ? undefined : text(body.code, 16),
         req.ip
       );
-      const QRCode = await import('qrcode');
-      const qr: string = await QRCode.toString(url, { type: 'svg', margin: 2, width: 220 });
-      return { secret, url, qr };
     })
   );
 

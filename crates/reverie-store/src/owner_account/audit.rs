@@ -62,6 +62,22 @@ pub enum CredentialEvent<'a> {
         reason: &'static str,
     },
     LogoutEverywhere,
+    TotpEnabled,
+    TotpReplaced,
+    TotpDisabled,
+    RecoveryRegenerated,
+    TotpReplaceFailed {
+        reason: &'static str,
+    },
+    TotpEnrolFailed {
+        reason: &'static str,
+    },
+    TotpDisableFailed {
+        reason: &'static str,
+    },
+    RecoveryRegenerateFailed {
+        reason: &'static str,
+    },
     DeviceRevoked {
         device: &'a str,
     },

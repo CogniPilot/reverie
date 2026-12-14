@@ -37,7 +37,9 @@ tokio = { workspace = true, features = ["test-util"] }
 sha2.workspace = true
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
+hmac.workspace = true
 nix = { workspace = true, features = ["signal", "process"] }
+sha1 = "=0.10.6"
 
 [lints]
 workspace = true
