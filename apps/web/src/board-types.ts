@@ -13,9 +13,6 @@ export const ISSUE_STATUSES = ['triage', 'todo', 'doing', 'blocked', 'done', 'wo
 export type IssueStatus = (typeof ISSUE_STATUSES)[number];
 export const LINK_KINDS = ['github-issue', 'github-pr', 'report', 'other'] as const;
 
-/** Caps: a write past one is refused (409), never made room for by dropping older entries. */
-export const BOARD_LIMITS = { issues: 4_000, milestones: 200, wins: 500, blockers: 500, decisions: 500, receipts: 20, marks: 100 };
-
 const text = (max: number) => z.string().trim().min(1).max(max);
 const id = z.string().regex(/^[A-Za-z0-9_.:-]{1,64}$/, 'An id is 1-64 letters, digits or _ . : -');
 const ms = z.number().int().nonnegative();
@@ -70,8 +67,12 @@ export const MilestoneSchema = z
   .strict();
 export type Milestone = z.infer<typeof MilestoneSchema>;
 
-export const WinSchema = z.object({ id, at: ms, who: text(100), text: text(500) }).strict();
-export type Win = z.infer<typeof WinSchema>;
+export interface Win {
+  id: string;
+  at: number;
+  who: string;
+  text: string;
+}
 
 export const BlockerSchema = z
   .object({
@@ -94,68 +95,62 @@ export const RecommendationSchema = z
 export type Recommendation = z.infer<typeof RecommendationSchema>;
 
 /** The card text for a decision or a poll: a short summary, the recommendation and the trade-off of going the other way. */
-export const CardNoteFields = {
-  summary: z.string().trim().max(300).optional(),
-  recommendation: RecommendationSchema.optional(),
-  tradeoff: z.string().trim().max(300).optional(),
-};
-export const PollNoteSchema = z.object({ ...CardNoteFields, updatedAt: ms, updatedBy: z.string().max(100) }).strict();
-export type PollNote = z.infer<typeof PollNoteSchema>;
+interface CardNote {
+  summary?: string;
+  recommendation?: Recommendation;
+  tradeoff?: string;
+}
+
+export interface PollNote extends CardNote {
+  updatedAt: number;
+  updatedBy: string;
+}
 
 export const DecisionOptionsSchema = z.array(text(200)).min(2, 'Give at least two decision options (CLI: repeat --option)').max(10)
   .refine(options => new Set(options.map(option => option.toLowerCase())).size === options.length, 'Decision options must be distinct');
 
-export const DecisionSchema = z
-  .object({
-    id,
-    text: text(500),
-    where: z.string().trim().max(200).default(''),
-    ...CardNoteFields,
-    // Optional only for legacy stored/imported cards. New requests require choices.
-    options: DecisionOptionsSchema.optional(),
-    chosen: text(200).optional(),
-    at: ms,
-    clearedAt: ms.optional(),
-    clearedBy: z.string().max(100).optional(),
-  })
-  .strict();
-export type Decision = z.infer<typeof DecisionSchema>;
+export interface Decision extends CardNote {
+  id: string;
+  text: string;
+  where: string;
+  options?: string[];
+  chosen?: string;
+  at: number;
+  clearedAt?: number;
+  clearedBy?: string;
+}
 
-export const AgentNoteSchema = z
-  .object({
-    focus: z.string().trim().max(500).default(''),
-    receipts: z.array(text(300)).max(BOARD_LIMITS.receipts).default([]),
-    updatedAt: ms,
-    updatedBy: z.string().max(100),
-  })
-  .strict();
-export type AgentNote = z.infer<typeof AgentNoteSchema>;
+export interface AgentNote {
+  focus: string;
+  receipts: string[];
+  updatedAt: number;
+  updatedBy: string;
+}
 
 export const MarkSchema = z.object({ t: ms, label: text(100) }).strict();
 export type Mark = z.infer<typeof MarkSchema>;
 
 /** content.json's `plans` map: a plan label -> the account's human name and who runs on it. */
-export const PlanNoteSchema = z.object({ name: z.string().max(100).default(''), who: z.string().max(300).default('') }).strict();
-export type PlanNote = z.infer<typeof PlanNoteSchema>;
+export interface PlanNote {
+  name: string;
+  who: string;
+}
 
-export const BoardStateSchema = z
-  .object({
-    version: z.literal(1),
-    rev: z.number().int().nonnegative(),
-    issues: z.array(IssueSchema).max(BOARD_LIMITS.issues),
-    milestones: z.array(MilestoneSchema).max(BOARD_LIMITS.milestones),
-    wins: z.array(WinSchema).max(BOARD_LIMITS.wins),
-    blockers: z.array(BlockerSchema).max(BOARD_LIMITS.blockers),
-    decisions: z.array(DecisionSchema).max(BOARD_LIMITS.decisions),
-    /** Keyed by member (employee) id. */
-    agents: z.record(z.string(), AgentNoteSchema),
-    marks: z.array(MarkSchema).max(BOARD_LIMITS.marks),
-    plans: z.record(z.string(), PlanNoteSchema),
-    /** Card notes for chat polls, keyed `roomId:messageId` (the poll itself stays in the chat room). */
-    pollNotes: z.record(z.string(), PollNoteSchema).default({}),
-  })
-  .strict();
-export type BoardState = z.infer<typeof BoardStateSchema>;
+/** The stored Board view decoded by the native store. */
+export interface BoardState {
+  version: 1;
+  rev: number;
+  issues: Issue[];
+  milestones: Milestone[];
+  wins: Win[];
+  blockers: Blocker[];
+  decisions: Decision[];
+  agents: Record<string, AgentNote>;
+  marks: Mark[];
+  plans: Record<string, PlanNote>;
+  /** Card notes for chat polls, keyed `roomId:messageId`. */
+  pollNotes: Record<string, PollNote>;
+}
 
 export const emptyBoard = (): BoardState => ({
   version: 1,

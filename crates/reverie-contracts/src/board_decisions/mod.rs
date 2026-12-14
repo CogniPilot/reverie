@@ -1,6 +1,6 @@
 //! Existing Board decision keys and the transitions that consume them.
 mod command;
-mod schema;
+pub(crate) mod schema;
 pub use command::Command;
 
 use crate::js_json::{self, Object, Value};

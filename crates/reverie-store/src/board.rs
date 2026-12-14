@@ -4,7 +4,7 @@ use crate::{
     private_document::{Document, Snapshot},
     private_fs::{self, Directory},
 };
-use serde::Deserialize;
+use reverie_contracts::board_state::{Draft, State};
 use std::{
     ffi::OsStr,
     fs::{self, DirBuilder},
@@ -28,8 +28,8 @@ const DOCUMENT: Document<'static> = Document {
     stamp: private_fs::owned_stamp,
 };
 
-/// One observation from the current Board writer. The installing application
-/// still validates the full Board schema and authorizes/audits each change.
+/// One observation from the current Board writer. The application supplies
+/// authorization and audit before this revision can publish a checked draft.
 pub struct Revision {
     requested_root: PathBuf,
     actual_root: PathBuf,
@@ -38,23 +38,15 @@ pub struct Revision {
     rev: u64,
 }
 
-#[derive(Deserialize)]
-struct Header {
-    version: f64,
-    rev: f64,
+/// The decoded view is separate from the exact original bytes retained for CAS.
+pub struct Opened {
+    pub revision: Revision,
+    pub view: Option<String>,
 }
 
-fn revision(raw: &[u8]) -> Result<u64> {
+fn read_state(raw: &[u8]) -> Result<State> {
     let raw = std::str::from_utf8(raw).map_err(|_| StoreError::Refused(StoreFault::PrivateFile))?;
-    let header: Header =
-        serde_json::from_str(raw).map_err(|_| StoreError::Refused(StoreFault::PrivateFile))?;
-    need(
-        header.version == 1.0
-            && (0.0..=MAX_REVISION as f64).contains(&header.rev)
-            && header.rev.fract() == 0.0,
-        StoreFault::PrivateFile,
-    )?;
-    Ok(header.rev as u64)
+    State::parse(raw).map_err(|_| StoreError::Refused(StoreFault::PrivateFile))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -64,7 +56,7 @@ pub enum RevisionRefusal {
 }
 
 impl Revision {
-    pub fn load(file: &Path) -> Result<Self> {
+    pub fn load(file: &Path) -> Result<Opened> {
         need(
             file.is_absolute() && file.file_name() == Some(OsStr::new(FILE)),
             StoreFault::InvalidPath,
@@ -76,24 +68,22 @@ impl Revision {
         let dir = Directory::open_owner_writable(&actual_root)?;
         let result = (|| {
             let previous = DOCUMENT.load(&dir)?;
-            let rev = previous.existing().map(revision).transpose()?.unwrap_or(0);
+            let state = previous.existing().map(read_state).transpose()?;
+            let rev = state.as_ref().map_or(0, State::rev);
             check_requested_root(root, &actual_root)?;
-            Ok(Self {
-                requested_root: root.to_owned(),
-                actual_root,
-                root_identity: dir.identity(),
-                previous,
-                rev,
+            Ok(Opened {
+                revision: Self {
+                    requested_root: root.to_owned(),
+                    actual_root,
+                    root_identity: dir.identity(),
+                    previous,
+                    rev,
+                },
+                view: state.map(State::into_json),
             })
         })();
         let result = finalized(result, dir.check());
         finalized(result, dir.close())
-    }
-
-    pub fn contents(&self) -> Option<&str> {
-        self.previous
-            .existing()
-            .and_then(|raw| std::str::from_utf8(raw).ok())
     }
 
     pub fn rev(&self) -> u64 {
@@ -116,13 +106,13 @@ impl Revision {
 
     /// Publish the audited, schema-checked draft only over the observed file.
     /// A post-publication error is uncertain and requires a fresh observation.
-    pub fn publish(&self, draft: &str) -> Result<Self> {
+    pub fn publish(&self, draft: &Draft) -> Result<Self> {
         let rev = self
             .next(None)
             .map_err(|_| StoreError::Refused(StoreFault::StoreBound))?;
-        let bytes = draft.as_bytes();
+        let bytes = draft.as_str().as_bytes();
         need(bytes.len() <= MAX_BYTES, StoreFault::StoreBound)?;
-        need(revision(bytes)? == rev, StoreFault::Changed)?;
+        need(draft.rev() == rev, StoreFault::Changed)?;
         let dir = Directory::open_owner_writable(&self.actual_root)?;
         DOCUMENT.transact(dir, WAIT, |dir, lock, attempted| {
             need(

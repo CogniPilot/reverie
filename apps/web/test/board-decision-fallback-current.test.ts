@@ -1,12 +1,10 @@
 /** Current-schema decision fallback: inject-only routes and synthetic task-owned board files. */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
-import { createHash } from 'node:crypto';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BoardStore } from '../src/board-store.js';
-import { DecisionSchema } from '../src/board-types.js';
 import { registerBoardRoutes, type BoardDeps } from '../src/web/routes/board-routes.js';
 import type { ChatRoom } from '../src/chatroom-store.js';
 import type { SessionPort } from '../src/web/ports/session-port.js';
@@ -92,12 +90,12 @@ it('allows unrelated Board activity but rejects changes to the displayed decisio
     method: 'POST', url: '/api/board/decisions/pending/choose', payload: { option: 'Hold', ifDecision },
   });
   const original = await read();
-  const previousKey = () => createHash('sha256').update(JSON.stringify(DecisionSchema.parse(store.snapshot().decisions[1]))).digest('hex');
-  expect(original).toBe(previousKey());
+  // These keys were issued by the old Board serializer.
+  expect(original).toBe('a6b591aaa2678088995b48eec0e2658c2d62357fcccbd66d5f30de0745e62051');
   await store.update({}, state => { state.decisions[1].text = 'Different question'; });
   expect((await choose(original)).statusCode).toBe(409);
   const updated = await read();
-  expect(updated).toBe(previousKey());
+  expect(updated).toBe('71a7b8df74f414ea27b8e8422902bd24287909ad080439e9277197056263c899');
   await store.update({}, state => { state.decisions[0].text = 'Unrelated edit'; });
   expect((await choose(updated)).statusCode).toBe(200);
   expect((await choose(updated)).statusCode).toBe(409);

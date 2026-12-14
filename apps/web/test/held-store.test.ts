@@ -49,6 +49,37 @@ describe('StoreHold', () => {
 });
 
 describe('stores that cannot be read', () => {
+  it('loads prior Board defaults and rejects invalid drafts before audit', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'held-board-schema-'));
+    const file = join(dir, 'board.json');
+    const oldBoard = {
+      version: 1, rev: 4, issues: [{ id: 'retained', title: ' Old card ', status: 'todo', createdAt: 1, updatedAt: 1 }],
+      milestones: [], wins: [], blockers: [], decisions: [], agents: {}, marks: [], plans: {},
+    };
+    const beforeSave = vi.fn(async () => {});
+    try {
+      writeFileSync(file, JSON.stringify(oldBoard), { mode: 0o600 });
+      const board = new BoardStore(file);
+      await board.init();
+      expect(board.issue('retained')).toMatchObject({ title: 'Old card', tags: [], links: [], scale: 'day' });
+      expect(board.committed().pollNotes).toEqual({});
+      await expect(board.update({ beforeSave }, (draft) => {
+        draft.marks.push({ t: 0, label: '   ' });
+      })).rejects.toMatchObject({ status: 400, message: expect.stringContaining('marks.0.label') });
+      expect(beforeSave).not.toHaveBeenCalled();
+      expect(readFileSync(file, 'utf8')).toBe(JSON.stringify(oldBoard));
+      await expect(board.update({ beforeSave }, (draft) => {
+        draft.marks.push({ t: 0, label: 'Milestone' });
+      })).resolves.toMatchObject({ rev: 5 });
+      expect(beforeSave).toHaveBeenCalledOnce();
+      const reopened = new BoardStore(file);
+      await reopened.init();
+      expect(reopened.snapshot()).toEqual(board.snapshot());
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('refuses a changed Board generation after audit and reloads the winning revision', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'held-board-race-'));
     const file = join(dir, 'board.json');

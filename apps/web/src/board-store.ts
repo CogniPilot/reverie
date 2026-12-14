@@ -1,5 +1,5 @@
 import { resolve } from 'node:path';
-import { BoardStateSchema, emptyBoard, type BoardState, type Issue } from './board-types.js';
+import { emptyBoard, type BoardState, type Issue } from './board-types.js';
 import { nativeOffice, type NativeBoardIssues, type NativeBoardRevision } from './owner-auth/native-module.js';
 
 export class BoardError extends Error {
@@ -11,7 +11,7 @@ export class BoardError extends Error {
   }
 }
 
-/** Serializes the installed Board's draft validation and audit around the native publication. */
+/** Serializes the installed Board's authorization and audit around the native store. */
 export class BoardStore {
   private state: BoardState = emptyBoard();
   private version?: NativeBoardRevision;
@@ -49,8 +49,8 @@ export class BoardStore {
   private async load(): Promise<NativeBoardRevision> {
     try {
       const version = await nativeOffice().officeLoadBoard(resolve(this.file));
-      const contents = version.contents();
-      this.state = contents == null ? emptyBoard() : BoardStateSchema.parse(JSON.parse(contents));
+      const view = version.takeLoadedView();
+      this.state = view == null ? emptyBoard() : JSON.parse(view) as BoardState;
       this.version = version;
       this.unreadable = false;
       return version;
@@ -100,17 +100,13 @@ export class BoardStore {
       const next = structuredClone(this.state);
       const result = mutate(next);
       next.rev = revision;
-      const checked = BoardStateSchema.safeParse(next);
-      if (!checked.success) {
-        const issue = checked.error.issues[0];
-        // A full list is refused, never trimmed to make room.
-        const full = issue?.code === 'too_big';
-        throw new BoardError(full ? `The board is full at ${issue.path.join('.')}; nothing was written` : `Invalid board change: ${issue?.path.join('.')}: ${issue?.message}`, full ? 409 : 400);
-      }
       const wire = JSON.stringify(next);
+      const draft = await version.prepare(wire);
+      const problem = draft.problem();
+      if (problem) throw new BoardError(problem.message, problem.status);
       await options.beforeSave?.(next);
       try {
-        this.version = await version.publish(wire);
+        this.version = await draft.publish();
       } catch (error) {
         throw this.publicationError(error);
       }

@@ -77,9 +77,10 @@ pub(super) fn only(object: &Object, allowed: &[&str], path: &str) -> Result<()> 
         .entries()
         .iter()
         .filter(|(key, _)| {
-            !allowed
-                .iter()
-                .any(|field| key.iter().copied().eq(field.encode_utf16()))
+            !key.iter().copied().eq("__proto__".encode_utf16())
+                && !allowed
+                    .iter()
+                    .any(|field| key.iter().copied().eq(field.encode_utf16()))
         })
         .map(|(key, _)| format!("{:?}", String::from_utf16_lossy(key)))
         .collect::<Vec<_>>();
@@ -111,7 +112,7 @@ pub(super) fn optional(
     Ok(())
 }
 
-pub(super) fn note(source: &Object, allow_null: bool) -> Result<Object> {
+pub(crate) fn note(source: &Object, allow_null: bool) -> Result<Object> {
     let mut result = Object::default();
     optional(source, &mut result, "summary", |value| {
         note_line(value, "summary", allow_null)
@@ -156,7 +157,7 @@ fn recommendation(value: &Value, optional_author: bool) -> Result<Value> {
 }
 
 /// This field order and these defaults are part of existing decision keys.
-pub(super) fn canonical(source: &Object) -> Result<Object> {
+pub(crate) fn canonical(source: &Object) -> Result<Object> {
     let mut result = Object::default();
     result.set("id", id(required(source, "id", "id")?)?);
     leading(source, &mut result)?;

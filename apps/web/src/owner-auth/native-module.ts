@@ -209,9 +209,14 @@ export interface NativeBoardIssues {
 }
 
 export interface NativeBoardRevision {
-  contents(): string | null | undefined;
+  takeLoadedView(): string | null | undefined;
   next(expected?: number): { revision?: number; error?: string };
-  publish(draft: string): Promise<NativeBoardRevision>;
+  prepare(wire: string): Promise<NativeBoardDraft>;
+}
+
+interface NativeBoardDraft {
+  problem(): { status: number; message: string } | null | undefined;
+  publish(): Promise<NativeBoardRevision>;
 }
 
 export interface NativeWorkerCredentials {

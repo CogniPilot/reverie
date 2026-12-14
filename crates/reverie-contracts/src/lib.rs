@@ -3,6 +3,7 @@ pub mod autoenv;
 pub mod autoenv_environment;
 pub mod board_decisions;
 pub mod board_issues;
+pub mod board_state;
 pub mod broker_control;
 pub mod broker_laptop;
 pub mod broker_reply;
