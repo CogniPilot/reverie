@@ -83,7 +83,7 @@ let
       cp -r ${consoleFixture "apps/web/scripts"} build-fixtures/plan-office-source/apps/web/scripts
       cp -r ${consoleFixture "apps/web/packages"} build-fixtures/plan-office-source/apps/web/packages
       mkdir -p build-fixtures/plan-office-source/apps/web/src/config/cli-registry
-      cp ${consoleFixture "apps/web/src/config/cli-registry/claude-launch.json"} build-fixtures/plan-office-source/apps/web/src/config/cli-registry/
+      cp ${consoleFixture "apps/web/src/config/cli-registry/claude-launch.json"} build-fixtures/plan-office-source/apps/web/src/config/cli-registry/claude-launch.json
       cp -r ${consoleSkill} build-fixtures/plan-office-source/skills/reverie
 
     '';
@@ -93,6 +93,9 @@ let
     nativeCheckInputs = [ pkgs.nix pkgs.git pkgs.tmux pkgs.curl pkgs.which pkgs.procps (lib.getBin pkgs.util-linux) backendNativeCli ] ++ lib.optionals pkgs.stdenv.isLinux [ pkgs.bubblewrap ];
     checkPhase = ''
       runHook preCheck
+      # The phase bodies are needed by stdenv, but together with the usual environment they
+      # exceed the native terminal lane's frame when inherited by a test shell session.
+      export -n checkPhase preCheck installPhase
       export NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=${rustRouteHandler}/bin/reverie-route-handler
       export NIX_REVERIE_TEST_OWNER_STORE=${backendNativeCli}/bin/reverie-backend
       export NIX_REVERIE_TEST_WORKER_CLIENT=${workerClientEntry}/bin/reverie-worker-client-entry
@@ -105,7 +108,10 @@ let
       export NIX_TEST_VIEWER_FIXTURE=${workerWebFixtures}/bin/reverie-viewer-fixture
       export NIX_TEST_VIEWER_WORKSPACES=${leaseCli}/bin/reverie-workspaces
       export NIX_TEST_HANDS_ADMISSION=${lib.getExe adminMemory}
-      ${lib.optionalString pkgs.stdenv.isLinux "export LOCALE_ARCHIVE=${pkgs.glibcLocales}/lib/locale/locale-archive"}
+      ${lib.optionalString pkgs.stdenv.isLinux ''
+        export LOCALE_ARCHIVE=${pkgs.glibcLocales}/lib/locale/locale-archive
+        export LC_ALL=C.UTF-8
+      ''}
       # Test files side by side (config/vitest.ci.config.ts): a quarter of the build's cores, at least two as on the
       # four-core CI runner and at most eight. test/setup.ts gives each file its own HOME, temp and tmux socket
       # directory, and every server binds port 0 (test/test-ports-guard.test.ts).

@@ -118,7 +118,8 @@ jobs:
   image:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 180
+    # The cold flake build and package checks took over two hours before the Office rehearsal.
+    timeout-minutes: 240
     permissions:
       contents: read
     steps:

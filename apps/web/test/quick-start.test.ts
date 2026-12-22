@@ -407,7 +407,7 @@ describe('Agent skill injection (agentSkillEnabled)', () => {
       body: JSON.stringify({ caseName: shellCase, mode: 'shell' }),
     });
     const data = await response.json();
-    expect(data.success).toBe(true);
+    expect(data.success, JSON.stringify(data)).toBe(true);
     expect(existsSync(join(CASES_DIR, shellCase, '.claude', 'skills', 'reverie'))).toBe(false);
   });
 });

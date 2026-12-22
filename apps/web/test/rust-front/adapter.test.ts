@@ -524,6 +524,20 @@ describe('connection rules, the receive pool and the writer', () => {
     expect(front.finish(10)).toBe(first);
   });
 
+  it('ignores a connection that arrives after the outgoing channel has finished', async () => {
+    const { fake, front } = await app();
+    const errors: Error[] = [];
+    fake.channel.on('error', (error: Error) => errors.push(error));
+    front.unbind('main');
+    await front.finish(2000);
+    fake.open();
+    await sleep(20);
+    expect(fake.frames.at(-1)?.body.kind).toBe('unbind');
+    expect(front.openConnections).toBe(0);
+    expect(errors).toEqual([]);
+    fake.peer.end();
+  });
+
   it('flushStreams() resolves true once stream queues are handed off, and false at its deadline', async () => {
     const { fake, front } = await app();
     expect(await front.flushStreams(10)).toBe(true);

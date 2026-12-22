@@ -2,6 +2,7 @@ import { guardedCallback } from './utils/guarded-callback.js';
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
 import { nativeOffice, type ConversationChange, type HookAdmission, type NativeCompactionReport, type NativeInputIdentity, type NativeReplayInput, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay } from './owner-auth/native-module.js';
 import { FrontTerminalRecording, stageReplayCapture, terminalRecording } from './rust-front/terminal-recording.js';
+import { TerminalLaneFault } from './rust-front/terminal-lane-fault.js';
 import { FrontAttachment, type AttachmentDisplay, type AttachmentPolicy, type HookSignal, type MuxInputClaim, type MuxInputEnd, type MuxInputTicket, type RawInputOutcome, type RawInputReceiptTag } from './rust-front/terminal-attachments.js';
 import type { NewlineSequence } from './config/cli-registry/types.js';
 import type { Effected } from './rust-front/tmux-effects.js';
@@ -4474,8 +4475,14 @@ export class Session extends EventEmitter {
             // Claude mode: wait for ❯ prompt
             this._promptCheckInterval = setInterval(() => {
               // Wait for the prompt character (❯) which means Claude is fully initialized
-              const bufferValue = this._terminalBuffer.value;
-              if (bufferValue.includes('❯') || bufferValue.includes('\u276f')) {
+              let bufferValue: string;
+              try {
+                bufferValue = this._terminalBuffer.value;
+              } catch (error) {
+                if (!(error instanceof TerminalLaneFault) || error.statusCode !== 503) throw error;
+                return;
+              }
+              if (bufferValue.includes('❯')) {
                 if (this._promptCheckInterval) {
                   clearInterval(this._promptCheckInterval);
                   this._promptCheckInterval = null;
@@ -4698,9 +4705,7 @@ export class Session extends EventEmitter {
       }
       this._pendingCleanData = '';
       // If using mux, mark the session as detached but don't kill it
-      if (this._muxSession && this._mux) {
-        this._mux.setAttached(this.id, false);
-      }
+      this._recordMuxDetach();
       // COD-118: if the breaker tripped, surface an error state and block the NEXT
       // respawn so recovery/reconnect callers stop looping. Still emit 'exit' below
       // for normal cleanup. Cleared by an explicit user restart (resetRespawnBreaker()).
@@ -5665,7 +5670,8 @@ export class Session extends EventEmitter {
       if (data || display) this._handleTerminalOutput(data, display);
     });
 
-    this.ptyProcess.onExit(({ exitCode }) => {
+    client.onExit(({ exitCode }) => {
+      if (this.ptyProcess !== client) return;
       console.log('[Session] Shell PTY exited with code:', exitCode);
       this.ptyProcess = null;
       this._pid = null;
@@ -5680,9 +5686,7 @@ export class Session extends EventEmitter {
         this.activityTimeout = null;
       }
       // If using mux, mark the session as detached but don't kill it
-      if (this._muxSession && this._mux) {
-        this._mux.setAttached(this.id, false);
-      }
+      this._recordMuxDetach();
       this.emit('exit', exitCode);
     });
 
@@ -5693,6 +5697,16 @@ export class Session extends EventEmitter {
       this._isWorking = false;
       this.emit('idle');
     }, 500);
+  }
+
+  private _recordMuxDetach(): void {
+    if (!this._muxSession || !this._mux) return;
+    try {
+      this._mux.setAttached(this.id, false);
+    } catch (error) {
+      // The owner can exit before its PTY's exit callback has run.
+      if (!(error instanceof TerminalLaneFault) || error.statusCode !== 503) throw error;
+    }
   }
 
   /**

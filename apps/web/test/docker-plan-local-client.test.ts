@@ -8,9 +8,83 @@ import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as pty from 'node-pty';
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { DockerPlanLocalClient, type DockerLocalClient } from '../src/docker-plan-local-client.js';
+import { DockerPlanLocalClient, FrontDockerPlanLocalClient, type DockerLocalClient } from '../src/docker-plan-local-client.js';
 import type { TerminalMultiplexer, MuxSession } from '../src/mux-interface.js';
+import { FrontAttachment } from '../src/rust-front/terminal-attachments.js';
+import { TerminalLane } from '../src/rust-front/terminals.js';
 import { Session } from '../src/session.js';
+
+describe('website client attached through the Rust front', () => {
+  function attached() {
+    const owner = new TerminalLane();
+    vi.spyOn(owner, 'endAttachment').mockResolvedValue(undefined);
+    const attachment = new FrontAttachment(42, 1, '/dev/pts/2', true, owner, () => {}, () => {});
+    const confirm = vi.spyOn(attachment, 'confirmClient').mockImplementation(() => {});
+    const row: MuxSession = {
+      sessionId: '1234abcd', muxName: 'reverie-1234abcd', pid: 100,
+      createdAt: 1, workingDir: '/tmp', mode: 'shell', attached: true,
+    };
+    const getSession = vi.fn(() => row);
+    const detach = vi.fn(async () => true);
+    const gone = vi.fn(async () => true);
+    const mux = { getSession, detachViewerClient: detach, viewerClientGone: gone } as unknown as TerminalMultiplexer;
+    const client = new FrontDockerPlanLocalClient(attachment, mux, row);
+    const current = vi.fn();
+    const identity = { pid: 42, tty: '/dev/pts/2' };
+    return { attachment, confirm, row, getSession, detach, gone, mux, client, current, identity };
+  }
+
+  it('checks the same attachment on both sides of the owner pairing', () => {
+    const f = attached();
+    const pair = vi.fn();
+    f.client.requireAttached(f.attachment, f.mux, f.row, f.current, pair);
+    expect(pair).toHaveBeenCalledExactlyOnceWith(f.identity);
+    expect(f.confirm).toHaveBeenCalledTimes(2);
+    expect(f.confirm.mock.invocationCallOrder[0]).toBeLessThan(pair.mock.invocationCallOrder[0]);
+    expect(f.confirm.mock.invocationCallOrder[1]).toBeGreaterThan(pair.mock.invocationCallOrder[0]);
+    expect(() => f.client.requireAttached(null, f.mux, f.row, f.current, pair)).toThrow('unconfirmed');
+    f.getSession.mockReturnValueOnce({ ...f.row });
+    expect(() => f.client.requireAttached(f.attachment, f.mux, f.row, f.current, pair)).toThrow('unconfirmed');
+    f.row.workingDir = '/changed';
+    expect(() => f.client.requireAttached(f.attachment, f.mux, f.row, f.current, pair)).toThrow('unconfirmed');
+    expect(pair).toHaveBeenCalledTimes(1);
+  });
+
+  it('waits for the front exit before verifying that the owner no longer lists the detached client', async () => {
+    const f = attached();
+    const pending = f.client.detach(f.attachment, f.mux, f.row, f.current);
+    expect(f.confirm).toHaveBeenCalledOnce();
+    expect(f.detach).toHaveBeenCalledExactlyOnceWith(f.row, f.identity);
+    expect(f.gone).not.toHaveBeenCalled();
+    await f.attachment.end();
+    await pending;
+    expect(f.gone).toHaveBeenCalledExactlyOnceWith(f.row, f.identity);
+    await f.client.detach(null, f.mux, f.row, f.current);
+    expect(f.detach).toHaveBeenCalledOnce();
+    expect(f.gone).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports a refused detach, an unconfirmed front exit and a client the owner still lists', async () => {
+    const f = attached();
+    await expect(f.client.detach(null, f.mux, f.row, f.current)).rejects.toThrow('unconfirmed');
+    f.detach.mockResolvedValueOnce(false);
+    await expect(f.client.detach(f.attachment, f.mux, f.row, f.current)).rejects.toThrow('unconfirmed');
+    expect(f.gone).not.toHaveBeenCalled();
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+    try {
+      const pending = f.client.detach(f.attachment, f.mux, f.row, f.current);
+      const refusal = expect(pending).rejects.toThrow('unconfirmed');
+      await vi.advanceTimersByTimeAsync(2100);
+      await refusal;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(f.gone).not.toHaveBeenCalled();
+    await f.attachment.end();
+    f.gone.mockResolvedValueOnce(false);
+    await expect(f.client.detach(null, f.mux, f.row, f.current)).rejects.toThrow('unconfirmed');
+  });
+});
 
 /** The census the terminal owner reads (`reverie_host::tmux_observation::viewer::CLIENT_FORMAT`). */
 const CLIENT_FORMAT =

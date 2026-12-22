@@ -242,10 +242,16 @@ describe('reverie web behind the native front', () => {
     expect(frontBinary({ CARGO_TARGET_DIR: 'elsewhere' }, workspace)).toBe(moved);
   });
 
-  it('finds this checkout\'s Cargo workspace from the source tree, and none from an installed copy', () => {
-    const workspace = frontWorkspace();
-    expect(workspace && existsSync(join(workspace, 'crates', 'reverie-front', 'Cargo.toml'))).toBe(true);
-    expect(frontWorkspace(tmpdir())).toBeNull();
+  it('finds the Cargo workspace above a source tree and none above an installed copy', () => {
+    const root = mkdtempSync(join(tmpdir(), 'front-source-'));
+    const workspace = join(root, 'checkout');
+    const source = join(workspace, 'apps', 'web', 'src', 'rust-front');
+    const installed = join(root, 'package', 'dist', 'rust-front');
+    for (const directory of [source, installed, join(workspace, 'crates', 'reverie-front')])
+      mkdirSync(directory, { recursive: true });
+    writeFileSync(join(workspace, 'Cargo.toml'), '[workspace]\n');
+    expect(frontWorkspace(source)).toBe(workspace);
+    expect(frontWorkspace(installed)).toBeNull();
   });
 
   it('replaces the process with the front, marking its child, or refuses when it cannot', () => {
