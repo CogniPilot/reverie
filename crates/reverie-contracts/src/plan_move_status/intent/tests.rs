@@ -173,8 +173,13 @@ fn preparation(intent: &MoveIntent) -> Json {
 }
 
 fn account(id: &str) -> Json {
-    json!({"id":id, "provider":"openai", "configDir":"/synthetic",
-        "realDir":"/synthetic", "profileId":id, "profile":{"id":id,"label":"Synthetic","provider":"openai"}})
+    let directory = if cfg!(windows) {
+        r"C:\synthetic"
+    } else {
+        "/synthetic"
+    };
+    json!({"id":id, "provider":"openai", "configDir":directory,
+        "realDir":directory, "profileId":id, "profile":{"id":id,"label":"Synthetic","provider":"openai"}})
 }
 
 #[test]

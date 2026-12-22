@@ -22,11 +22,16 @@ import type { ChatMessage, ChatRoom } from '../chatroom-store.js';
 import type { PaneExit, SessionColor, SessionNameSource } from '../types/index.js';
 import type { PaneLiveness } from '../signal-target.js';
 import type { UsageLimitDetection } from '../usage-limit-patterns.js';
-import type { ModelLimitReading } from '../employee-model-policy.js';
+import type { ModelLimitReading, PaneRefusal } from '../employee-model-policy.js';
 import type { SubscriptionProfile } from '../subscription-profiles.js';
+import type { SessionContextReset } from '../session.js';
+import type { DockerPlanCandidateRelease } from '../docker-plan-candidate-release.js';
+import type { OwedHandoffState, OwedHandoffResult } from '../plan-move-owed-handoff.js';
+import type { PaneTurn } from '../pane-turn-outcome.js';
+import type { PlanMovePhase, PlanMoveSourceViewRetirement, PlanMoveOwedHandoff } from '../plan-move.js';
 import type { ScreenLimit } from '../plan-limit-policy.js';
 import type { MuxSession } from '../mux-interface.js';
-import type { FirstRunScanEnd, FirstRunScanLimits, FirstRunScanStep, StartupScreenStatus } from '../session-first-run-screens.js';
+import type { DecisionAge, FirstRunScanEnd, FirstRunScanLimits, FirstRunScanStep, StartupScreenStatus } from '../session-first-run-screens.js';
 import type { DockerWorkerGpu } from '../docker-worker-gpu.js';
 import type { DockerTaskFailure } from '../docker-continuation-task.js';
 import type { NativeSessionWaits, ParsedWaitSignals, WaitSignal } from '../web/session-wait-registry.js';
@@ -78,7 +83,7 @@ interface NativeFirstRunScan {
   read(now: number, screen: string, options: NativeScreenOptions): FirstRunScanStep;
   startup(now: number, screen: string, options: NativeScreenOptions): StartupScreenStatus | null | undefined;
   observeDecision(now: number, scope: string | undefined, screen: string | undefined,
-    options: NativeScreenOptions, boxedReport?: string): import('../session-first-run-screens.js').DecisionAge | null | undefined;
+    options: NativeScreenOptions, boxedReport?: string): DecisionAge | null | undefined;
   refund(id: string): void;
 }
 
@@ -174,7 +179,7 @@ export interface NativePlanAccountSnapshot {
 
 export interface NativePlanMoveRetentionObservation {
   id: string;
-  phase: import('../plan-move.js').PlanMovePhase;
+  phase: PlanMovePhase;
 }
 
 export interface NativePlanAbandonmentKey {
@@ -186,7 +191,7 @@ export interface NativePlanAbandonmentKey {
 export interface NativePlanAbandonmentRecord {
   key: NativePlanAbandonmentKey;
   requestDigest: string | undefined;
-  phase: import('../plan-move.js').PlanMovePhase;
+  phase: PlanMovePhase;
   docker: boolean;
   resource: boolean;
   ownerAbandoned: boolean;
@@ -208,7 +213,7 @@ interface NativePlanContinuationRequest {
 
 interface NativePlanContinuationResult {
   lease?: NativePlanMoveLease | null;
-  phase?: import('../plan-move.js').PlanMovePhase | null;
+  phase?: PlanMovePhase | null;
   mode?: NativePlanMoveMode | null;
   refusal?: { message: string; status: number } | null;
 }
@@ -220,9 +225,9 @@ type NativePlanRetryStep =
 
 type NativePlanRetryResult =
   | { kind: 'attempt'; attempt: {
-    phase: import('../plan-move.js').PlanMovePhase;
+    phase: PlanMovePhase;
     error?: string;
-    retirement?: import('../plan-move.js').PlanMoveSourceViewRetirement;
+    retirement?: PlanMoveSourceViewRetirement;
   } }
   | { kind: 'waited' }
   | { kind: 'journal'; journal: string }
@@ -300,12 +305,12 @@ interface NativePlanMoveCursor {
 
 interface NativePlanMoveStep {
   action: NativePlanMoveAction;
-  phase?: import('../plan-move.js').PlanMovePhase | null;
+  phase?: PlanMovePhase | null;
 }
 
 type NativePlanMoveEffectReply =
   | { kind: 'observed'; observation: NativePlanMoveCursor }
-  | { kind: 'retired'; retirement?: import('../plan-move.js').PlanMoveSourceViewRetirement }
+  | { kind: 'retired'; retirement?: PlanMoveSourceViewRetirement }
   | { kind: 'refused' };
 
 export interface NativeRecoveryComposer {
@@ -1201,12 +1206,12 @@ export interface NativePlanMoveLease {
     mode: NativePlanMoveMode,
     initial: NativePlanMoveCursor,
     effect: (step: NativePlanMoveStep) => Promise<NativePlanMoveEffectReply>
-  ): Promise<import('../plan-move.js').PlanMoveSourceViewRetirement | null | undefined>;
+  ): Promise<PlanMoveSourceViewRetirement | null | undefined>;
   drivePlanRetries(
     original: string,
     mode: NativePlanMoveMode,
     effect: (step: NativePlanRetryStep) => Promise<NativePlanRetryResult>
-  ): Promise<import('../plan-move.js').PlanMoveSourceViewRetirement | null | undefined>;
+  ): Promise<PlanMoveSourceViewRetirement | null | undefined>;
   settle(): NativePlanMoveLease | null | undefined;
   close(): void;
 }
@@ -1444,7 +1449,7 @@ interface OfficeModule {
   officeComposerIdleRefusal(
     screen: string | undefined,
     glyph: string
-  ): import('../employee-model-policy.js').PaneRefusal | null | undefined;
+  ): PaneRefusal | null | undefined;
   officeClaudeChipHoldsPrompt(composer: string, prompt: string, allowOpaque: boolean): boolean | null;
   officePlaceholderHoldsPrompt(composer: string, prompt: string, allowOpaque: boolean): boolean;
   officePromptStillInComposer(screen: string, prompt: string, glyph: string, allowOpaque: boolean): boolean | null;
@@ -1649,7 +1654,7 @@ interface OfficeModule {
     now: number;
   }): string | null | undefined;
   officeProviderBottomRows(screen: string): string;
-  officePaneTurns(screen: string | null | undefined, glyph: string): import('../pane-turn-outcome.js').PaneTurn[];
+  officePaneTurns(screen: string | null | undefined, glyph: string): PaneTurn[];
   officePaneAccountRefusal(text: string): string | null | undefined;
   officePaneFailedAtOnce(acted: boolean, hasErrors: boolean): boolean;
   officeUsageLimitPause(cleanData: string, now: number): UsageLimitDetection | null | undefined;
@@ -1659,17 +1664,17 @@ interface OfficeModule {
   officeProviderAccountLimit(screen: string, now: number): ScreenLimit | null | undefined;
   officeProviderScreenUsage(screen: string, now: number): 'limit' | 'extra-usage' | 'clear';
   officePlanExtraUsageHoldMs(): number;
-  OfficePlanMoveWatch: new (phase: import('../plan-move.js').PlanMovePhase, overrides?: string) => {
+  OfficePlanMoveWatch: new (phase: PlanMovePhase, overrides?: string) => {
     readonly checkMs: number;
     progress(elapsedMs: number): void;
-    check(phase: import('../plan-move.js').PlanMovePhase, elapsedMs: number, overrides?: string): {
+    check(phase: PlanMovePhase, elapsedMs: number, overrides?: string): {
       action: 'wait' | 'interrupt' | 'release';
       reason: string;
       graceMs: number;
     };
   };
   officePlanMoveView(facts: {
-    phase: import('../plan-move.js').PlanMovePhase;
+    phase: PlanMovePhase;
     inFlight: boolean;
     resourceIntent: boolean;
     adoptingExisting: boolean;
@@ -1744,14 +1749,14 @@ interface OfficeModule {
   OfficePlanMoveHandoffs: new (file: string) => {
     initialize(now: number): void;
     owed(
-      candidates: readonly import('../plan-move.js').PlanMoveOwedHandoff[],
+      candidates: readonly PlanMoveOwedHandoff[],
       employee: string, session: string, now: number
-    ): import('../plan-move-owed-handoff.js').OwedHandoffState | null | undefined;
+    ): OwedHandoffState | null | undefined;
     deliver(
-      candidates: readonly import('../plan-move.js').PlanMoveOwedHandoff[],
+      candidates: readonly PlanMoveOwedHandoff[],
       request: { moveId: string; employeeId: string; sessionId: string; now: number },
       effect: (step: NativeOwedHandoffEffect) => Promise<NativeOwedHandoffEvidence>
-    ): Promise<import('../plan-move-owed-handoff.js').OwedHandoffResult>;
+    ): Promise<OwedHandoffResult>;
   };
   officePlanMoveHandoffDigest(text: string): string;
   /** When the Plans page's sign-in of `accountId` last ended signed in, as the Rust Office recorded it under `root`. */
@@ -1777,7 +1782,7 @@ interface OfficeModule {
     file: string, id: string, owner: string | undefined, phase: 'dispatching' | 'not-started'
   ): Promise<void>;
   officePlanMoveFailureAction(mode: NativePlanMoveMode, failure: {
-    phase: import('../plan-move.js').PlanMovePhase;
+    phase: PlanMovePhase;
     released: boolean;
     completedBefore: boolean;
     ownerCancelled: boolean;
@@ -1794,13 +1799,13 @@ interface OfficeModule {
   }, effect: (event: {
     action: 'list' | 'inspect' | 'stop' | 'provider' | 'check-tools';
     arguments?: string[] | null;
-  }) => Promise<NativePlanCandidateEvidence>): Promise<import('../docker-plan-candidate-release.js').DockerPlanCandidateRelease>;
+  }) => Promise<NativePlanCandidateEvidence>): Promise<DockerPlanCandidateRelease>;
   officeReconcilePlanRequest(
     phase: 'executing' | 'recovery-required',
     request: NativePlanRequestMoveIdentity,
     observed?: {
       identity: NativePlanRequestMoveIdentity;
-      phase: import('../plan-move.js').PlanMovePhase;
+      phase: PlanMovePhase;
       adoptedExisting: boolean;
       sourceCleanupVerified: boolean;
       progressChanged: boolean;
@@ -1848,11 +1853,11 @@ interface OfficeModule {
   officeReadPlanMoveJournal(file: string): Promise<Buffer | null | undefined>;
   officeLoadPlanMoveStartup(file: string): Promise<{
     wire: string;
-    changes: { index: number; phase: import('../plan-move.js').PlanMovePhase; reason?: string | null }[];
+    changes: { index: number; phase: PlanMovePhase; reason?: string | null }[];
   }>;
   officePlanMoveRestartPhases(
-    observed: { phase: import('../plan-move.js').PlanMovePhase; resource: boolean }[]
-  ): { phase: import('../plan-move.js').PlanMovePhase; reason?: string | null }[];
+    observed: { phase: PlanMovePhase; resource: boolean }[]
+  ): { phase: PlanMovePhase; reason?: string | null }[];
   officePlanRecoveryReceipt(file: string, id: string, action: 'pending' | 'confirm', record?: string): Promise<boolean>;
   OfficePlanMoveJournal: new (file: string, capacity: NativePlanMoveCapacity) => {
     requireCurrent(id: string, epoch: string, seedDigest: string, readCompleted: boolean, validate: (wire: string) => void): void;
@@ -1866,7 +1871,7 @@ interface OfficeModule {
   officeRulesRoom(room: { name: string; owner?: string; direct: boolean; archived: boolean }, owner?: string): boolean;
   officeRulesContent(messages: { kind: string; deleted: boolean; pinned: boolean }[]): { messages: number; hasPins: boolean };
   OfficeRulesReminders: new () => {
-    observe(employee: string, session: string, reset: import('../session.js').SessionContextReset): void;
+    observe(employee: string, session: string, reset: SessionContextReset): void;
     pending(employee: string): boolean;
     conversationAt(employee: string): number;
     due(employee: string, eligible: boolean, now: number): { cause: ContextResetCause; at: number; revision: number } | null | undefined;
