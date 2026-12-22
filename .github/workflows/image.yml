@@ -521,9 +521,9 @@ jobs:
   native-hooks:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    # The cold worker-image build includes native compilation and console
-    # checks before hook acceptance starts. Keep that work inside the gate.
-    timeout-minutes: 120
+    # Cold native compilation and console checks can consume two hours before
+    # the worker image reaches hook acceptance.
+    timeout-minutes: 200
     permissions:
       contents: read
     steps:
@@ -895,8 +895,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.coverage == 'true'
     runs-on: ubuntu-24.04
-    # The full default suite measured 43 minutes before dependency/environment setup.
-    timeout-minutes: 90
+    # A cold native test client build took 70 minutes before the default suite.
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
