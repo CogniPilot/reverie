@@ -957,7 +957,7 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
   };
   const docker = (label: string, argv: string[], timeout?: number) =>
     run(label, 'docker', ['--host', 'unix:///var/run/docker.sock', ...argv], timeout);
-  const build = (label: string, expression: string, output: string) =>
+  const build = (label: string, expression: string, output: string, timeout = 45 * 60_000) =>
     run(
       label,
       'nix',
@@ -969,14 +969,14 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
         'internal-json',
         '--no-write-lock-file',
         '--max-jobs',
-        '1',
+        '2',
         '--cores',
         '2',
         '--out-link',
         output,
         '-L',
       ],
-      2700000
+      timeout
     );
   try {
     const head = run('head', 'git', ['rev-parse', 'HEAD']).trim();
@@ -1003,7 +1003,7 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
     assert.ok(String(locked.url).startsWith('path:' + archived.path + '?'));
     const expression = `let source = builtins.getFlake ${JSON.stringify(locked.url)}; pkgs = import source.inputs.nixpkgs { system = "x86_64-linux"; }; src = import (source.outPath + "/nix/source-filter.nix") { lib = pkgs.lib; src = source.outPath; }; in import (source.outPath + "/nix/ci-plan-office-inputs.nix") { inherit pkgs src; dependencyConsole = source.packages.x86_64-linux.console; imageNamespace = ${JSON.stringify(namespace)}; }`;
     const stage = path.join(evidence, 'inputs');
-    build('build-fixture-inputs', '(' + expression + ').stage', stage);
+    build('build-fixture-inputs', '(' + expression + ').stage', stage, 125 * 60_000);
     const metadata = object(JSON.parse(fs.readFileSync(path.join(stage, 'metadata.json'), 'utf8')));
     const ids: Record<string, string> = {};
     const load = (role: string, archive: string) => {

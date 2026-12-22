@@ -711,7 +711,11 @@ it('requires every supported scenario on PR/main and permits closed quoted manua
     on: {
       workflow_dispatch: { inputs: { plan_office_scenario: { type: string; default: string; options: string[] } } };
     };
-    jobs: { image: { steps: Array<{ run?: string; env?: Record<string, string> }> } };
+    jobs: {
+      'plan-office': { steps: Array<{ run?: string; env?: Record<string, string> }> };
+      'publish-image': { needs: string[] };
+      'release-assets': { needs: string[] };
+    };
   };
   const input = workflow.on.workflow_dispatch.inputs.plan_office_scenario;
   expect(input.type).toBe('choice');
@@ -728,12 +732,14 @@ it('requires every supported scenario on PR/main and permits closed quoted manua
   expect(planOfficeCiSelections(['--ci', '--scenario', 'all'], env, 'linux', 'x64')).toEqual(PLAN_OFFICE_CI_SCENARIOS);
   for (const choice of PLAN_OFFICE_CI_SCENARIOS)
     expect(planOfficeCiSelections(['--ci', '--scenario', choice], env, 'linux', 'x64')).toEqual([choice]);
-  const office = workflow.jobs.image.steps.find((step) => step.run?.includes('scripts/plan-office-ci.mts'))!;
+  const office = workflow.jobs['plan-office'].steps.find((step) => step.run?.includes('scripts/plan-office-ci.mts'))!;
   expect(office.env?.PLAN_OFFICE_SCENARIO).toBe(
     "${{ github.event_name == 'workflow_dispatch' && inputs.plan_office_scenario || 'all' }}"
   );
   expect(office.run).toContain('--ci --scenario "$PLAN_OFFICE_SCENARIO"');
   expect(office.run).not.toContain('${{');
+  for (const release of ['publish-image', 'release-assets'] as const)
+    expect(workflow.jobs[release].needs).toEqual(expect.arrayContaining(['image', 'plan-office']));
   for (const hostile of [
     '$(touch /tmp/forbidden)',
     'ordinary-self; echo leaked',

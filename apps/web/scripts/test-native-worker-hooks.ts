@@ -265,7 +265,7 @@ async function exercise(root: string) {
     listener.listen(join(root, 'request.sock'), resolve);
   });
   await fs.chmod(join(root, 'request.sock'), 0o600);
-  const server = new WebServer(0, false, true, '127.0.0.1', 'native-hook-fixture');
+  let server!: InstanceType<typeof WebServer>;
   let ownerCookie = '';
   try {
     await fs.writeFile(
@@ -275,7 +275,12 @@ async function exercise(root: string) {
     );
     // The packaged front serves this console and answers the owner's sign-in below.
     process.env.NIX_REVERIE_TEST_FRONT = front;
-    await startBehindFront(server);
+    await startBehindFront({
+      start: async (channel) => {
+        server = new WebServer(0, false, true, '127.0.0.1', 'native-hook-fixture');
+        await server.start(channel);
+      },
+    });
     const origin = 'http://127.0.0.1:' + server.boundPort;
     const fetchOwned = (path: string, method = 'GET', body?: unknown) =>
       fetch(origin + path, {
@@ -534,7 +539,7 @@ async function exercise(root: string) {
     );
     for (const socket of sockets) socket.destroy();
     await listenerClosed;
-    await server.stop();
+    await server?.stop();
     await command(tmux, ['-L', process.env.REVERIE_TMUX_SOCKET!, 'kill-server']).catch(() => undefined);
   }
 }
