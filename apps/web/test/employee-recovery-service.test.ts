@@ -18,6 +18,7 @@ import { ResourceOwnerAuthority } from '../src/resource-owner-authority.js';
 import { ResourceNativeClient, OriginalStoppedRecovery } from '../src/resource-native-client.js';
 import { EmployeeRecoveryAttempt } from '../src/employee-recovery-attempt.js';
 import { CompanyStore } from '../src/company-store.js';
+import * as canonicalStateLock from '../src/canonical-state-lock.js';
 import { CompanyService } from '../src/company-service.js';
 import { PlanMoves, type PlanMoveInput, type PlanMoveRecord } from '../src/plan-move.js';
 import { planMoveExecutor } from '../src/plan-move-runtime.js';
@@ -589,8 +590,7 @@ it('staged/counterfeit admission and a noop lock cannot mint the actual Store ac
     expect(() =>
       store.consumeEmployeeRecoveryAcknowledgement(Object.create(EmployeeRecoveryAttempt.prototype))
     ).toThrow();
-    const privatePort = store as unknown as { locked: () => Promise<undefined> };
-    const skipped = vi.spyOn(privatePort, 'locked').mockResolvedValue(undefined);
+    const skipped = vi.spyOn(canonicalStateLock, 'withCanonicalStateLock').mockResolvedValue(undefined);
     try {
       await expect(attempt.reserve()).rejects.toThrow('did not acknowledge');
     } finally {

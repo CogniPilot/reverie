@@ -101,6 +101,9 @@ const ALLOWED_BRANCHES: Record<string, Allowance> = {
   "web/server.ts::mode === 'deepseek'": allow(1, 'legacy <Mode>Config plumbing (session recovery)'),
   "web/server.ts::mode === 'omp'": allow(1, 'legacy <Mode>Config plumbing (session recovery)'),
 
+  "session.ts::mode !== 'claude'": allow(1, 'the boxed recovery journal identifies a Claude session'),
+  "session.ts::mode === 'claude'": allow(1, 'the boxed recovery pane proof names that same provider identity'),
+
   // --- Claude's remote/docker command construction ---
   "tmux-manager.ts::mode === 'claude'": allow(
     2,

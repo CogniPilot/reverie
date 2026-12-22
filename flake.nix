@@ -262,6 +262,7 @@
             viewer-lease = packages.leaseCli;
             admin-memory = packages.reverie.runtime.adminMemory;
             reverie-backend = packages.backendNativeCli;
+            reverie-front = packages.rustFront;
             worker-client-entry = packages.console.workerClientEntry;
             route-handler = packages.rustRouteHandler;
           };

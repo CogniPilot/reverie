@@ -106,7 +106,8 @@ fn owned_slave(master: u32, pid: u32) -> io::Result<(File, Client, u32)> {
     if !device.file_type().is_char_device()
         || device.uid() != crate::native::uid()
         || device.rdev() != client.device
-        || nix::sys::statfs::fstatfs(&terminal)?.filesystem_type().0 != libc::DEVPTS_SUPER_MAGIC
+        || nix::sys::statfs::fstatfs(&terminal)?.filesystem_type()
+            != nix::sys::statfs::DEVPTS_SUPER_MAGIC
         || master_index(master)? != index
         || Client::read(pid)? != client
     {

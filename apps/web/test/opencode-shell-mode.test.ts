@@ -277,6 +277,6 @@ describe('who gets the guard', () => {
     expect(writes).toHaveLength(1);
     expect(writes[0].data).toBe(`${WAKE_LINE}\r`);
     expect(writes[0].options).toEqual({ opencodeGuard: true, requireEmptyComposer: true, requireIdle: true,
-      onIdleRefused: expect.any(Function), onOutcome: expect.any(Function) });
+      onIdleRefused: expect.any(Function), onOutcome: expect.any(Function), writeGate: expect.any(Function) });
   });
 });

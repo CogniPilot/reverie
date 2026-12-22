@@ -4781,14 +4781,12 @@ export class Session extends EventEmitter {
     // The next read is measured from this one, so it lands outside the throttle.
     this._scheduleFirstRunRead();
 
-    if (!this._mux || !this._muxSession) {
-      this._applyFirstRunFrame(this._terminalBuffer.tail(FIRST_RUN_SCAN_BYTES));
-      return;
-    }
     // This runs from a timer: a pane that cannot be read is simply read again on the next one.
     let frame: string | null | Promise<string | null | undefined>;
     try {
-      frame = this._readPaneStatus();
+      frame = this._mux && this._muxSession
+        ? this._readPaneStatus()
+        : this._terminalBuffer.tail(FIRST_RUN_SCAN_BYTES);
     } catch {
       return;
     }

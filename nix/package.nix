@@ -66,6 +66,10 @@ let
       # test/test-suite-partition.test.ts reads the npm test commands below from this copy.
       mkdir -p test/fixtures/nix-package
       cp ${consoleFixture "nix/package.nix"} test/fixtures/nix-package/package.nix
+      mkdir -p build-fixtures/pane-activity/tests/fixtures build-fixtures/pane-activity/registry
+      cp ${consoleFixture "crates/reverie-pane-activity/tests/fixtures/pane-frames.json"} build-fixtures/pane-activity/tests/fixtures/pane-frames.json
+      cp ${consoleFixture "crates/reverie-pane-activity/tests/fixtures/pane-verdicts.json"} build-fixtures/pane-activity/tests/fixtures/pane-verdicts.json
+      cp ${consoleFixture "crates/reverie-pane-activity/registry/stock-patterns.json"} build-fixtures/pane-activity/registry/stock-patterns.json
       # Pure CI image construction tests need their real owning monorepo layout
       # inside this flattened web derivation, not /build/../nix or a stub tree.
       # Copied workspace package tests are build-input DATA, outside test discovery.
@@ -92,6 +96,7 @@ let
       export NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=${rustRouteHandler}/bin/reverie-route-handler
       export NIX_REVERIE_TEST_OWNER_STORE=${backendNativeCli}/bin/reverie-backend
       export NIX_REVERIE_TEST_WORKER_CLIENT=${workerClientEntry}/bin/reverie-worker-client-entry
+      export NIX_TEST_PANE_ACTIVITY_CRATE="$PWD/build-fixtures/pane-activity"
       # Every test server is served by this front, as the installed one is (test/helpers/front.ts).
       export NIX_REVERIE_TEST_FRONT=${rustFront}/bin/reverie-front
       export NIX_TEST_RECOVERY_LEDGER=${lib.getExe recoveryLedger}
@@ -110,7 +115,7 @@ let
       export NIX_TEST_FILE_WORKERS=$fileWorkers
       # Exercise the plan journal's import order before the long batches. A broken
       # schema here prevents recovery, even when the TypeScript build succeeds.
-      npm test -- test/test-suite-partition.test.ts test/test-selection.test.ts test/plan-move-owed-handoff.test.ts test/docker-refusal-code-leaf.test.ts
+      npm test -- test/test-suite-partition.test.ts test/test-selection.test.ts test/plan-move-owed-handoff.test.ts test/docker-refusal-code-leaf.test.ts test/pane-activity-parity.test.ts
       # From here every command runs even after one fails. The phase then fails once and lists each failed
       # command, so one run shows every failing batch and its files instead of only the first.
       checkFailures="$NIX_BUILD_TOP/reverie-console-check-failures"

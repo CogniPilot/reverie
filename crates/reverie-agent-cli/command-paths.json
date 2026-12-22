@@ -49,6 +49,7 @@
     "agent docker-policy",
     "agent escalation",
     "agent escalation close",
+    "agent escalation copy-decision",
     "agent escalation input",
     "agent escalation plan-choice",
     "agent escalation plan-move",

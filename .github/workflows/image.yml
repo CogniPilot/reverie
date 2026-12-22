@@ -922,8 +922,10 @@ jobs:
           echo "derivation=$(basename "$derivation" .drv)" >> "$GITHUB_OUTPUT"
           backend_bin=$(realpath "$RUNNER_TEMP/clients/reverie-backend/bin")
           echo "$backend_bin" >> "$GITHUB_PATH"
-          echo "NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=$RUNNER_TEMP/clients/route-handler/bin/reverie-route-handler" >> "$GITHUB_ENV"
-          echo "NIX_REVERIE_TEST_OWNER_STORE=$RUNNER_TEMP/clients/reverie-backend/bin/reverie-backend" >> "$GITHUB_ENV"
+          echo "NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=$(realpath "$RUNNER_TEMP/clients/route-handler/bin/reverie-route-handler")" >> "$GITHUB_ENV"
+          echo "NIX_REVERIE_TEST_OWNER_STORE=$(realpath "$backend_bin/reverie-backend")" >> "$GITHUB_ENV"
+          echo "NIX_REVERIE_TEST_FRONT=$(realpath "$RUNNER_TEMP/clients/reverie-front/bin/reverie-front")" >> "$GITHUB_ENV"
+          echo "NIX_REVERIE_TEST_WORKER_CLIENT=$(realpath "$RUNNER_TEMP/clients/worker-client-entry/bin/reverie-worker-client-entry")" >> "$GITHUB_ENV"
       - name: Save the native clients before the web coverage run
         if: github.ref == 'refs/heads/main'
         continue-on-error: true

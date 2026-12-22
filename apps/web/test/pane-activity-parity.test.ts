@@ -32,7 +32,7 @@ import {
 import { isTrustDialogScreen, trustDialogNextKey } from '../src/session-trust-dialog.js';
 import { CLAUDE_WORKING_LINE_PATTERN } from '../src/utils/regex-patterns.js';
 
-const CRATE = resolve(import.meta.dirname, '../../../crates/reverie-pane-activity');
+const CRATE = process.env.NIX_TEST_PANE_ACTIVITY_CRATE ?? resolve(import.meta.dirname, '../../../crates/reverie-pane-activity');
 const FRAMES_FILE = resolve(CRATE, 'tests/fixtures/pane-frames.json');
 const VERDICTS_FILE = resolve(CRATE, 'tests/fixtures/pane-verdicts.json');
 const STOCK_FILE = resolve(CRATE, 'registry/stock-patterns.json');

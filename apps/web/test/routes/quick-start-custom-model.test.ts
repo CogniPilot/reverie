@@ -353,7 +353,7 @@ describe('POST /api/quick-start: customModel (one-shot custom-model launch)', ()
     expect(res.json().errorCode).toBe('INVALID_INPUT');
   });
 
-  it('refuses customModel for a remote case', async () => {
+  it('refuses a retired remote case before applying customModel', async () => {
     await writeRemoteHosts(getDataDir(), [{
       id: 'synthetic-remote', label: 'Synthetic remote', host: '192.0.2.1', username: 'synthetic',
     }]);
@@ -366,8 +366,8 @@ describe('POST /api/quick-start: customModel (one-shot custom-model launch)', ()
       mode: 'claude',
       customModel: { endpointId: 'ep1', modelId: 'qwen3' },
     });
-    expect(res.json()).toMatchObject({success: false, errorCode: 'INVALID_INPUT'});
-    expect(res.json().error).toContain('not supported for remote cases');
+    expect(res.statusCode).toBe(410);
+    expect(res.json()).toMatchObject({success: false, errorCode: 'OPERATION_FAILED', error: 'Remote SSH sessions are retired'});
     expect([...ctx.sessions.keys()]).toEqual(before);
     expect(Session.prototype.startInteractive).not.toHaveBeenCalled();
     expect(restartSpy).not.toHaveBeenCalled();

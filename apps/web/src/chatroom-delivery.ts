@@ -428,7 +428,7 @@ export type DeliveryWaitReason =
 export const DELIVERY_WAIT_TEXT: Readonly<Record<DeliveryWaitReason, string>> = {
   paused: 'paused while its plan moves',
   delivery_unavailable: 'chat delivery is unavailable on the server',
-  hook_unavailable: 'its provider’s notification hook has stopped answering',
+  hook_unavailable: "its provider's notification hook has stopped answering",
   not_running: 'its runtime is not running',
   dialog_open: 'a dialog is open in its terminal',
   working: 'busy with a turn',

@@ -596,6 +596,20 @@ describe('Session first-run screen scan', () => {
   /** How long the scan waits before it reads the pane again by itself. */
   const READ_MS = FIRST_RUN_RETRY_MS + 100;
 
+  it('retries an unavailable direct recording without answering until it can read', () => {
+    vi.useFakeTimers();
+    const session = new Session({ workingDir: '/tmp', mode: 'claude' });
+    const internals = session as unknown as { _armFirstRunScan(): void; _terminalBuffer: { tail(size: number): string } };
+    const read = vi.spyOn(internals._terminalBuffer, 'tail')
+      .mockImplementationOnce(() => { throw new Error('Office terminals are unavailable'); })
+      .mockReturnValue(COMPOSER);
+    internals._armFirstRunScan();
+    vi.advanceTimersByTime(READ_MS);
+    expect(read).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(READ_MS * 2);
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
   /**
    * A session whose pane renders `screen()`, recording every key that reaches the
    * pane. Nothing here feeds the session PTY output: the scan has to drive itself.
