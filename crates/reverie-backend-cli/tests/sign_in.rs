@@ -92,7 +92,13 @@ impl Office {
             Some(session) => command.env("REVERIE_SESSION_ID", session),
             None => command.env_remove("REVERIE_SESSION_ID"),
         };
-        let mut child = command
+        // A refused command can exit before reading stdin. Fill the pipe before starting it.
+        let stdin = input.map_or_else(Stdio::null, |input| {
+            let (reader, mut writer) = std::io::pipe().unwrap();
+            writer.write_all(input.as_bytes()).unwrap();
+            Stdio::from(reader)
+        });
+        let output = command
             .arg("--office")
             .args(args)
             .env("REVERIE_API_URL", format!("{}/", self.origin()))
@@ -101,20 +107,9 @@ impl Office {
             .env("NO_PROXY", "127.0.0.1")
             .env("no_proxy", "127.0.0.1")
             .env_remove("REVERIE_WORKER_IDENTITY_FILE")
-            .stdin(if input.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stdin(stdin)
+            .output()
             .unwrap();
-        if let Some(input) = input {
-            let mut stdin = child.stdin.take().unwrap();
-            stdin.write_all(input.as_bytes()).unwrap();
-        }
-        let output = child.wait_with_output().unwrap();
         let requests = office
             .join()
             .unwrap_or_else(|_| panic!("the Office exchange failed: {output:?}"));
