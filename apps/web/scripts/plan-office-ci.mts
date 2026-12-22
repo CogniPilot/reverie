@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import { randomBytes, randomUUID, createHash } from 'node:crypto';
-import { spawnSync } from 'node:child_process';
+import { spawnSync, type SpawnSyncOptionsWithStringEncoding } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { requirePlanOfficeViewerAcceptance } from './plan-office-viewer-acceptance.mts';
 import { isDockerRefusalCode } from '../src/docker-refusal-code.ts';
@@ -14,7 +14,7 @@ import { isDockerRefusalCode } from '../src/docker-refusal-code.ts';
 import {
   readPlanOfficeStartupDiagnostic,
   projectPlanOfficeStartupDiagnostic,
-  readPlanOfficeBuildDiagnostic,
+  readPlanOfficeBuildDiagnosticFile,
   projectPlanOfficeBuildDiagnostic,
 } from '../test/helpers/plan-office-startup-diagnostic.ts';
 
@@ -908,6 +908,23 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
     });
   return result;
 }
+/** Keep Nix's verbose stderr in runner-private storage. JSON replies and the
+ * other child commands still use their existing bounded pipes. */
+export function spawnPlanOfficeCiChild(
+  program: string,
+  argv: string[],
+  options: SpawnSyncOptionsWithStringEncoding,
+  stderrFile?: string
+) {
+  if (!stderrFile) return spawnSync(program, argv, options);
+  const stderr = fs.openSync(stderrFile, 'wx', 0o600);
+  try {
+    return spawnSync(program, argv, { ...options, stdio: ['pipe', 'pipe', stderr] });
+  } finally {
+    fs.closeSync(stderr);
+  }
+}
+
 export async function runPlanOfficeCi(args: readonly string[], env = process.env) {
   const selection = requireHostedPlanOffice(args, env);
   assert.ok(process.getuid!() > 0 && process.getgid!() > 0);
@@ -921,26 +938,33 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
   const published = createPlanOfficeCiPublishedDirectory(source, selection);
   let serial = 0,
     lastStage = 'admission';
-  let lastChild: unknown;
+  let lastChild: Json | undefined;
   let ownedEmployeeIds: string[] = [];
   const run = (label: string, program: string, argv: string[], timeout = 120000) => {
     lastStage = label;
+    lastChild = undefined;
     console.log('Plan office: ' + label);
     const key = String(++serial).padStart(3, '0') + '-' + label;
     save(path.join(evidence, key + '-intent.json'), { program, argv });
-    const result = spawnSync(program, argv, {
-      cwd: source,
-      encoding: 'utf8',
-      timeout,
-      maxBuffer: 32 * 1024 * 1024,
-      env: { ...env, DOCKER_CONFIG: dockerConfig, DOCKER_HOST: 'unix:///var/run/docker.sock' },
-    });
+    const stderrFile =
+      label === 'build-fixture-inputs' || label === 'build-control'
+        ? path.join(evidence, key + '-stderr.log')
+        : undefined;
+    const result = spawnPlanOfficeCiChild(
+      program,
+      argv,
+      {
+        cwd: source,
+        encoding: 'utf8',
+        timeout,
+        maxBuffer: 32 * 1024 * 1024,
+        env: { ...env, DOCKER_CONFIG: dockerConfig, DOCKER_HOST: 'unix:///var/run/docker.sock' },
+      },
+      stderrFile
+    );
     lastChild = {
       ...planOfficeCiSpawnDiagnostic(result),
       ...(label === 'actual-' + selection ? { startup: readPlanOfficeStartupDiagnostic(result.stdout, instance) } : {}),
-      ...(label === 'build-fixture-inputs' || label === 'build-control'
-        ? { build: readPlanOfficeBuildDiagnostic(result.stderr, instance) }
-        : {}),
     };
     // Raw replies can contain synthetic passwords/tokens. They stay outside artifacts and console logs.
     save(path.join(evidence, key + '-result.json'), {
@@ -948,8 +972,11 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
       signal: result.signal,
       errorName: result.error?.name,
       stdout: result.stdout,
-      stderr: result.stderr,
+      ...(stderrFile ? { stderrFile } : { stderr: result.stderr }),
     });
+    if (stderrFile && (result.error || result.signal || result.status !== 0)) {
+      lastChild = { ...lastChild, build: readPlanOfficeBuildDiagnosticFile(stderrFile, instance) };
+    }
     assert.equal(result.error, undefined, label + ' outcome unconfirmed');
     assert.equal(result.signal, null, label + ' interrupted');
     assert.equal(result.status, 0, label + ' failed; private raw replies are not published');

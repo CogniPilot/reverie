@@ -35,8 +35,9 @@ permissions:
   contents: read
 
 concurrency:
-  # Manual acceptance scenarios run independently of automatic CI.
-  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.plan_office_scenario || 'all' }}
+  # Preserve the acceptance evidence of an earlier manual candidate while a
+  # follow-up commit runs. Repeating the same commit and scenario still supersedes it.
+  group: ci-${{ github.event_name }}-${{ github.ref }}-${{ inputs.plan_office_scenario || 'all' }}${{ github.event_name == 'workflow_dispatch' && format('-{0}', github.sha) || '' }}
   # Once a tagged release starts, let it finish publishing its artifacts.
   cancel-in-progress: ${{ github.event_name != 'release' }}
 

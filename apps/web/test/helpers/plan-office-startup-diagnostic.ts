@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { stripVTControlCharacters } from 'node:util';
 
 /** Closed CI observations only. A checkpoint records entry, never an effect's
@@ -364,18 +365,19 @@ export function projectPlanOfficeBuildDiagnostic(value: unknown, instance?: stri
     return undefined;
   }
 }
+const nixRecordBytes = 256 * 1024;
+
 /** Structured records from this one Nix child only. The zero instance belongs
  * to inert Node build/import smoke; Nix reports are correlated with the CI run.
  * No reported error proves effects, their absence, permission or retry safety. */
-export function readPlanOfficeBuildDiagnostic(stderr: unknown, instance?: string) {
-  if (typeof stderr !== 'string' || Buffer.byteLength(stderr) > 32 * 1024 ** 2 || !stderr.endsWith('\n'))
-    return undefined;
-  const frames = [];
-  let nix: ReturnType<typeof projectPlanOfficeNixDiagnostic>,
+function projectNixLog(lines: Iterable<string>, instance?: string) {
+  let builder: ReturnType<typeof readPlanOfficeStartupDiagnostic>,
+    importSmoke: ReturnType<typeof readPlanOfficeStartupDiagnostic>,
+    nix: ReturnType<typeof projectPlanOfficeNixDiagnostic>,
     firstBuilder: ReturnType<typeof projectPlanOfficeNixDiagnostic>,
     reports: 'one' | 'multiple' = 'one';
-  for (const line of stderr.split('\n')) {
-    if (!line.startsWith('@nix ') || Buffer.byteLength(line) > 256 * 1024) continue;
+  for (const line of lines) {
+    if (!line.startsWith('@nix ') || Buffer.byteLength(line) > nixRecordBytes) continue;
     try {
       const record = JSON.parse(line.slice(5));
       if (!record || typeof record !== 'object' || Array.isArray(record)) continue;
@@ -395,18 +397,22 @@ export function readPlanOfficeBuildDiagnostic(stderr: unknown, instance?: string
       )
         continue;
       const frame = readPlanOfficeStartupDiagnostic(record.fields[0] + '\n', '0'.repeat(32));
-      if (frame) frames.push(frame);
+      if (!frame) continue;
+      if ((PLAN_OFFICE_BUILD_STAGES as readonly string[]).includes(frame.stage)) {
+        if (builder) return undefined;
+        builder = frame;
+      } else {
+        if (importSmoke) return undefined;
+        importSmoke = frame;
+      }
     } catch {
       /* Malformed or partial records supply no diagnostic authority. */
     }
   }
-  const builders = frames.filter((frame) => (PLAN_OFFICE_BUILD_STAGES as readonly string[]).includes(frame.stage));
-  const imports = frames.filter((frame) => !(PLAN_OFFICE_BUILD_STAGES as readonly string[]).includes(frame.stage));
-  if (builders.length > 1 || imports.length > 1) return undefined;
   return projectPlanOfficeBuildDiagnostic(
     {
-      ...(builders.length ? { builder: builders[0] } : {}),
-      ...(builders.length && imports.length ? { importSmoke: imports[0] } : {}),
+      ...(builder ? { builder } : {}),
+      ...(builder && importSmoke ? { importSmoke } : {}),
       ...(nix ? { nix } : {}),
       ...(firstBuilder && nix !== firstBuilder
         ? {
@@ -419,4 +425,42 @@ export function readPlanOfficeBuildDiagnostic(stderr: unknown, instance?: string
     },
     instance
   );
+}
+
+export function readPlanOfficeBuildDiagnostic(stderr: unknown, instance?: string) {
+  if (typeof stderr !== 'string' || Buffer.byteLength(stderr) > 32 * 1024 ** 2 || !stderr.endsWith('\n'))
+    return undefined;
+  return projectNixLog(stderr.split('\n'), instance);
+}
+
+/** Scan complete records from the closed private log, retaining at most one
+ * bounded line even when a builder emits an oversized record. */
+function* readNixLogLines(file: string) {
+  const fd = fs.openSync(file, 'r');
+  const chunk = Buffer.alloc(64 * 1024);
+  const line = Buffer.alloc(nixRecordBytes);
+  let length = 0;
+  try {
+    for (let bytes = fs.readSync(fd, chunk); bytes > 0; bytes = fs.readSync(fd, chunk)) {
+      const input = chunk.subarray(0, bytes);
+      for (let start = 0; start < bytes;) {
+        const newline = input.indexOf(0x0a, start);
+        const end = newline === -1 ? bytes : newline;
+        const nextLength = length + end - start;
+        if (nextLength <= line.length) input.copy(line, length, start, end);
+        length = Math.min(nextLength, line.length + 1);
+        if (newline !== -1) {
+          if (length <= line.length) yield line.toString('utf8', 0, length);
+          length = 0;
+        }
+        start = end + 1;
+      }
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function readPlanOfficeBuildDiagnosticFile(file: string, instance: string) {
+  return projectNixLog(readNixLogLines(file), instance);
 }

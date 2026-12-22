@@ -13,6 +13,7 @@ import {
   readPlanOfficeStartupDiagnostic,
   projectPlanOfficeStartupDiagnostic,
   readPlanOfficeBuildDiagnostic,
+  readPlanOfficeBuildDiagnosticFile,
   projectPlanOfficeBuildDiagnostic,
   projectPlanOfficeNixDiagnostic,
 } from './helpers/plan-office-startup-diagnostic.js';
@@ -31,6 +32,7 @@ import {
   planOfficeCiFailureDiagnostic,
   readPlanOfficeCiFailureState,
   requirePlanOfficeCiTeamAcceptance,
+  spawnPlanOfficeCiChild,
 } from '../scripts/plan-office-ci.mjs';
 const instance = 'a'.repeat(32),
   namespace = planOfficeCiNamespace(instance);
@@ -459,6 +461,47 @@ it.each(['fixture-image', 'other-derivation'] as const)(
     expect(JSON.stringify(result)).not.toMatch(/HOSTILE_AUTH_TOKEN|\/nix\/store|tar\.gz|\.drv/);
   }
 );
+it('spools build logs beyond the pipe limit and retains the first builder failure in closed diagnostics', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-build-log-'));
+  const file = path.join(root, 'build.stderr');
+  const token = 'PRIVATE_BUILD_TEXT';
+  const drv = '/nix/store/' + 'c'.repeat(32) + '-reverie-ci-plan-office-runtime.drv';
+  const first = nixRecord({ action: 'msg', level: 0, msg: `builder for '${drv}' failed with exit code 1.\n${token}` });
+  const last = nixRecord({ action: 'msg', level: 0, msg: `Cannot build '${drv}'.\nReason: 1 dependency failed.` });
+  try {
+    const result = spawnPlanOfficeCiChild(
+      process.execPath,
+      [
+        '-e',
+        `const fs = require('node:fs');
+        fs.writeSync(2, process.argv[1]);
+        const line = Buffer.alloc(256 * 1024 + 32, 'x');
+        line[line.length - 1] = 10;
+        for (let index = 0; index < 129; index++) fs.writeSync(2, line);
+        fs.writeSync(2, process.argv[2]);
+        fs.writeSync(2, process.argv[1].trimEnd());
+        process.exitCode = 1;`,
+        first,
+        last,
+      ],
+      { encoding: 'utf8', maxBuffer: 32 * 1024 ** 2, timeout: 10000 },
+      file
+    );
+    expect(result.error).toBeUndefined();
+    expect(result.signal).toBeNull();
+    expect(result.status).toBe(1);
+    expect(result.stderr).toBeNull();
+    expect(fs.statSync(file).size).toBeGreaterThan(32 * 1024 ** 2);
+    expect(fs.statSync(file).mode & 0o077).toBe(0);
+    const diagnostic = readPlanOfficeBuildDiagnosticFile(file, instance);
+    expect(diagnostic).toEqual(readPlanOfficeBuildDiagnostic(first + last, instance));
+    expect(diagnostic?.firstBuilder?.component).toBe('fixture-runtime');
+    expect(JSON.stringify(diagnostic)).not.toContain(token);
+  } finally {
+    fs.unlinkSync(file);
+    fs.rmdirSync(root);
+  }
+});
 it('ignores ordinary logs, warnings, malformed or oversized records instead of inferring a Nix failure', () => {
   const msg = { action: 'msg', level: 0, msg: 'HOSTILE_AUTH_TOKEN' };
   for (const raw of [
@@ -711,12 +754,14 @@ it('requires every supported scenario on PR/main and permits closed quoted manua
     on: {
       workflow_dispatch: { inputs: { plan_office_scenario: { type: string; default: string; options: string[] } } };
     };
+    concurrency: { group: string };
     jobs: {
       'plan-office': { steps: Array<{ run?: string; env?: Record<string, string> }> };
       'publish-image': { needs: string[] };
       'release-assets': { needs: string[] };
     };
   };
+  expect(workflow.concurrency.group).toContain("github.event_name == 'workflow_dispatch' && format('-{0}', github.sha)");
   const input = workflow.on.workflow_dispatch.inputs.plan_office_scenario;
   expect(input.type).toBe('choice');
   expect(input.default).toBe('all');
