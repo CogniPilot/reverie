@@ -3,7 +3,7 @@
  * adapter; a fake SDK report and a completed API record are never that proof. */
 import assert from 'node:assert/strict';
 import { z } from 'zod';
-import { PlanRequestSchema } from '../../src/plan-request-data.js';
+import { PLAN_REQUEST_PHASES, parsePlanRequestRecord } from '../../src/plan-request-data.js';
 import { PlanOfficePermissionReceipt } from './plan-office-permission-probe.js';
 const uuid = z.string().uuid(),
   account = z.enum(['ci-plan-a', 'ci-plan-b']);
@@ -24,6 +24,7 @@ export const PlanOfficeMoveScenario = z
 export type PlanOfficeMoveScenario = z.infer<typeof PlanOfficeMoveScenario>;
 export const PlanOfficeSelfAcceptance = z.enum([
   'ordinary-self',
+  'self-provider-recovery',
   'self-roundtrip',
   'self-owner-force',
   'self-agent-force',
@@ -108,7 +109,7 @@ export async function runPlanOfficeSelfSequence(
     return { scenario, record };
   };
   const first = validate(await move('first'), 'first');
-  if (selection === 'ordinary-self') return { first };
+  if (selection === 'ordinary-self' || selection === 'self-provider-recovery') return { first };
   const returned = validate(await move('return', first), 'return');
   assert.notEqual(returned.scenario.id, first.scenario.id);
   assert.equal(returned.scenario.employeeId, first.scenario.employeeId);
@@ -129,6 +130,8 @@ export interface PlanOfficeMovePorts {
   /** Durable private wx+fsync+consuming-close completion before the request. */
   record(name: string, value: unknown): void;
   pause(): Promise<void>;
+  /** The recovery case reads the original operation while the provider is held. */
+  observeRecovery?(record: ApiRecord): Promise<void>;
   /** Must physically prove original closure, same employee/thread/material, real
    * selected account principal and target composer. No fake/native DTO substitute. */
   verifyCompleted(scenario: PlanOfficeMoveScenario, record: ApiRecord): Promise<void>;
@@ -156,7 +159,7 @@ const MoveRecord = z
 export function planOfficeMoveRecord(value: unknown, scenario: PlanOfficeMoveScenario) {
   const record = ['owner-force', 'agent-force'].includes(scenario.kind)
     ? MoveRecord.parse(value)
-    : PlanRequestSchema.parse(value);
+    : parsePlanRequestRecord(value);
   assert.equal(record.id, scenario.id);
   assert.equal(record.employeeId, scenario.employeeId);
   assert.equal('oldSession' in record ? record.oldSession : record.sessionId, scenario.sessionId);
@@ -240,7 +243,7 @@ export async function runPlanOfficeMoveScenario(unchecked: unknown, ports: PlanO
       assert.equal(reply.signal, null);
       assert.ok(Buffer.byteLength(reply.stdout) <= 65536);
       const value = z
-        .object({ success: z.literal(true), id: z.literal(scenario.id), phase: PlanRequestSchema.shape.phase })
+        .object({ success: z.literal(true), id: z.literal(scenario.id), phase: z.enum(PLAN_REQUEST_PHASES) })
         .passthrough()
         .parse(JSON.parse(reply.stdout));
       ports.record('request-' + scenario.id + '-returned', { channel: 'real-capsule', phase: value.phase });
@@ -259,7 +262,9 @@ export async function runPlanOfficeMoveScenario(unchecked: unknown, ports: PlanO
   }
   await ports.assertCurrent();
   const statusPath = '/api/plans/' + (forced ? 'moves' : 'requests') + '/' + scenario.id + '/status';
-  for (let index = 0; index < 180; index++) {
+  const recoveryDeadline = performance.now() + 30 * 60_000;
+  let previousPhase: unknown;
+  for (let index = 0; ports.observeRecovery ? performance.now() < recoveryDeadline : index < 180; index++) {
     await ports.assertCurrent();
     let reply: Awaited<ReturnType<typeof responseData>>;
     try {
@@ -284,7 +289,10 @@ export async function runPlanOfficeMoveScenario(unchecked: unknown, ports: PlanO
     assert.equal(reply.status, 200, 'Exact original status unavailable');
     assert.equal(reply.value.success, true);
     const record = planOfficeMoveRecord(reply.value.data, scenario);
-    ports.record('status-' + scenario.id + '-' + index, record);
+    if (!ports.observeRecovery || previousPhase !== record.phase || record.phase === 'completed')
+      ports.record('status-' + scenario.id + '-' + index, record);
+    previousPhase = record.phase;
+    if (ports.observeRecovery && record.phase !== 'completed') await ports.observeRecovery(record);
     if (record.phase === 'completed') {
       await ports.verifyCompleted(scenario, record);
       await ports.assertCurrent();
@@ -292,7 +300,8 @@ export async function runPlanOfficeMoveScenario(unchecked: unknown, ports: PlanO
       return record;
     }
     if (
-      ['failed', 'recovery-required', 'rejected', 'cancelled', 'expired', 'reauthorize-required'].includes(
+      (record.phase === 'recovery-required' && !ports.observeRecovery) ||
+      ['failed', 'rejected', 'cancelled', 'expired', 'reauthorize-required'].includes(
         record.phase as string
       )
     )

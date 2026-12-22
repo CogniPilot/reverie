@@ -49,6 +49,17 @@ describe('Session.shouldApplyInput (exactly-once input dedup)', () => {
     expect(s.shouldApplyInput('a', 6)).toBe(true);
   });
 
+  it('keeps UTF-16 client identities distinct across the native boundary', () => {
+    const s = makeSession();
+    expect(s.shouldApplyInput('client-\uD800', Number.MAX_SAFE_INTEGER)).toBe(true);
+    expect(s.lastInputSeq('client-\uD800')).toBe(Number.MAX_SAFE_INTEGER);
+    expect(s.shouldApplyInput('client-\uFFFD', 0)).toBe(true);
+    expect(s.inputSeqSpent('client-\uFFFD', 0)).toBe(true);
+    s.forgetInputSeq('client-\uFFFD', 0);
+    expect(s.shouldApplyInput('client-\uFFFD', 0)).toBe(true);
+    expect(s.inputSeqSpent('client-\uD800', Number.MAX_SAFE_INTEGER)).toBe(true);
+  });
+
   it('tolerates a seq gap (skips never collapse a new seq to a duplicate)', () => {
     const s = makeSession();
     expect(s.shouldApplyInput('c', 1)).toBe(true);

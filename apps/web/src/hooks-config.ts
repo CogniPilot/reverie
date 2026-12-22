@@ -1142,7 +1142,7 @@ export async function refreshStaleReverieHooks(casePath: string): Promise<Settin
 /**
  * Hooks for the workspace a Claude session is about to run in. ONE decision point,
  * shared by every claude-session create path — the interactive routes, quick-start,
- * cron fires, legacy scheduled runs, the plan-orchestrator one-shots, and the boot
+ * cron fires, legacy scheduled runs, and the boot
  * recovery sweep — so the `workspaceHooksEnabled` setting cannot apply to some of
  * them only.
  *
@@ -1412,7 +1412,7 @@ export async function ensureStatusLineExporterScript(): Promise<string> {
  * no per-session state to lose — see the now-removed `Session._statusLineTelemetry`,
  * which WAS such a per-session field and went stale on every restart) and
  * apply uniformly across every claude session-creation path — interactive
- * create, cron, the Ralph Loop API, quick-start — with none of them needing
+ * create, cron, quick-start — with none of them needing
  * to thread a request-time flag through: they all already construct a
  * session via TmuxManager.createSession/respawnPane, which reads this at
  * spawn time.

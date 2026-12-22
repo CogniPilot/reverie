@@ -1,12 +1,17 @@
 //! Fixed employee journal operations. The caller comes from authenticated Office observations.
+mod mutation;
+pub use mutation::{AgentJournalWrite, JournalWriteKind};
+
 use super::{
     Error, ImportRequest, Journal, SaveReply, SaveRequest, VisibleMessage, draft, payload,
     timestamp, write::Refused,
 };
+use crate::chat_database::office_rooms::{AgentMessages, ChatProof};
 use reverie_contracts::js_json::{self, Object, Value};
 use reverie_core::{chat_message::trim, office_access::employee::Caller};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::value::RawValue;
+use std::path::Path;
 
 pub struct AgentRequest(Operation);
 
@@ -126,6 +131,17 @@ pub struct AgentReply {
     pub body: String,
 }
 
+pub struct ScopedAgentRead {
+    pub reply: AgentReply,
+    pub(super) proof: ChatProof,
+}
+
+impl ScopedAgentRead {
+    pub fn current(&self, root: &Path) -> bool {
+        self.proof.current(root)
+    }
+}
+
 #[derive(Serialize)]
 struct Success<T> {
     success: bool,
@@ -222,6 +238,53 @@ fn query(text: &str) -> bool {
 }
 
 impl Journal {
+    /// Agent receipts are independent of current chat visibility and can be
+    /// read without initializing or upgrading the on-disk journal.
+    pub fn agent_receipt(
+        path: &Path,
+        actor: &Caller,
+        turn_id: String,
+        now: i64,
+    ) -> Result<AgentReply, Error> {
+        let operation = Operation::Receipt(Receipt { turn_id });
+        if let Err(refusal) = operation.validate() {
+            return refusal.agent_reply();
+        }
+        let journal = Self::for_employee_read(path)?;
+        journal.agent_read(actor, &operation, now, |_, _| Ok(None))
+    }
+
+    /// Read employee journal data and citations through the authenticated worker's room scope.
+    pub fn agent_query(
+        root: &Path,
+        actor: &Caller,
+        request: &AgentRequest,
+        now: i64,
+    ) -> Result<ScopedAgentRead, Error> {
+        let path = root.join("employee-journal.db");
+        let (reply, proof) = match &request.0 {
+            Operation::Map(_) => (
+                Self::for_employee_read(&path)?.agent_read(actor, &request.0, now, |_, _| Ok(None)),
+                ChatProof::default(),
+            ),
+            Operation::Recall(_) => {
+                let journal = Self::for_employee_read(&path)?;
+                AgentMessages::observe(root, actor, |messages| {
+                    let citation = |room: &str, id: &str| Ok(messages.visible(room, id));
+                    journal.agent_read(actor, &request.0, now, citation)
+                })
+            }
+            Operation::Source(input) => AgentMessages::observe(root, actor, |messages| {
+                source(input, &mut |room, id| Ok(messages.visible(room, id)))
+            }),
+            _ => (invalid().agent_reply(), ChatProof::default()),
+        };
+        Ok(ScopedAgentRead {
+            reply: reply?,
+            proof,
+        })
+    }
+
     pub fn agent(
         &self,
         actor: &Caller,
@@ -229,40 +292,15 @@ impl Journal {
         now: i64,
         mut observe: impl FnMut(&str, &str) -> Result<Option<String>, Error>,
     ) -> Result<AgentReply, Error> {
-        let owner = actor.owner().unwrap_or_default();
-        let employee = actor.employee();
         match &request.0 {
             Operation::Source(input) => source(input, &mut observe),
             Operation::Save(input) => {
-                let reply = self.save(
-                    SaveRequest {
-                        owner: owner.to_owned(),
-                        employee_id: employee.to_owned(),
-                        now,
-                        room_id: input.room_id.clone(),
-                        turn_id: input.turn_id.clone(),
-                        project: input.project.clone(),
-                        draft: cloned_raw(input.draft.as_deref())?,
-                    },
-                    |room, id| observe_message(actor, room, id, &mut observe),
-                )?;
-                match reply {
-                    SaveReply::Committed(data) => AgentReply::success(data),
-                    SaveReply::Refused(refusal) => Ok(refusal.agent_reply()?),
-                }
+                save_reply(self.save(input.request(actor, now)?, |room, id| {
+                    observe_message(actor, room, id, &mut observe)
+                })?)
             }
             Operation::Import(input) => {
-                match self.import_legacy(ImportRequest::new(
-                    owner,
-                    employee,
-                    now,
-                    cloned_raw(Some(&input.items))?,
-                ))? {
-                    super::ImportReply::Imported { results } => {
-                        AgentReply::success(Imported { results })
-                    }
-                    super::ImportReply::Refused(refusal) => Ok(refusal.agent_reply()?),
-                }
+                import_reply(self.import_legacy(input.request(actor, now)?)?)
             }
             operation => self.agent_read(actor, operation, now, observe),
         }
@@ -303,6 +341,45 @@ impl Journal {
         } else {
             AgentReply::success(page)
         }
+    }
+}
+
+impl Save {
+    fn request(&self, actor: &Caller, now: i64) -> Result<SaveRequest, Error> {
+        Ok(SaveRequest {
+            owner: actor.owner().unwrap_or_default().to_owned(),
+            employee_id: actor.employee().to_owned(),
+            now,
+            room_id: self.room_id.clone(),
+            turn_id: self.turn_id.clone(),
+            project: self.project.clone(),
+            draft: cloned_raw(self.draft.as_deref())?,
+        })
+    }
+}
+
+impl Import {
+    fn request(&self, actor: &Caller, now: i64) -> Result<ImportRequest, Error> {
+        Ok(ImportRequest::new(
+            actor.owner().unwrap_or_default(),
+            actor.employee(),
+            now,
+            cloned_raw(Some(&self.items))?,
+        ))
+    }
+}
+
+fn save_reply(reply: SaveReply) -> Result<AgentReply, Error> {
+    match reply {
+        SaveReply::Committed(data) => AgentReply::success(data),
+        SaveReply::Refused(refusal) => refusal.agent_reply(),
+    }
+}
+
+fn import_reply(reply: super::ImportReply) -> Result<AgentReply, Error> {
+    match reply {
+        super::ImportReply::Imported { results } => AgentReply::success(Imported { results }),
+        super::ImportReply::Refused(refusal) => refusal.agent_reply(),
     }
 }
 
@@ -350,13 +427,7 @@ fn observe_message(
     };
     let message = Message::decode(&wire, room, id)?;
     let from_self = message.written_by(actor);
-    Ok(Some(VisibleMessage {
-        id: id.to_owned(),
-        room_id: room.to_owned(),
-        at: message.at,
-        text: message.text,
-        from_self,
-    }))
+    Ok(Some(message.visible(room, id, from_self)))
 }
 
 struct Message {
@@ -366,6 +437,16 @@ struct Message {
 }
 
 impl Message {
+    fn visible(self, room: &str, id: &str, from_self: bool) -> VisibleMessage {
+        VisibleMessage {
+            id: id.to_owned(),
+            room_id: room.to_owned(),
+            at: self.at,
+            text: self.text,
+            from_self,
+        }
+    }
+
     fn decode(wire: &str, room: &str, id: &str) -> Result<Self, Error> {
         let value = js_json::parse(wire, 32).map_err(|_| Error::InvalidObservation)?;
         let message = payload::object(&value).ok_or(Error::InvalidObservation)?;

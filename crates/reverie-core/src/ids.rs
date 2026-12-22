@@ -2,7 +2,7 @@
 use crate::ValueError;
 use std::fmt;
 
-fn canonical(value: &str) -> bool {
+pub(crate) fn canonical(value: &str) -> bool {
     value.len() == 36
         && value.bytes().enumerate().all(|(offset, byte)| {
             if [8, 13, 18, 23].contains(&offset) {

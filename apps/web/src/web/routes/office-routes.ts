@@ -8,7 +8,7 @@ import { OfficeAuthService } from '../../owner-auth/office.js';
 import { ownerMutationProof, sendRosterCommand } from '../../owner-auth/native-account.js';
 import { OwnerAuthError } from '../../owner-auth/service.js';
 import { OWNER_COOKIE, SERVICE_HEADER, sameOrigin } from '../../owner-auth/policy.js';
-import { dispatchOfficeIdentity, ownerIdentityInFront } from '../../rust-front/owner-sessions.js';
+import { ownerIdentityInFront } from '../../rust-front/owner-sessions.js';
 
 const Rooms = z.array(z.string().min(1).max(100)).max(50);
 const Avatar = z.string().regex(/^\/assets\/avatars\/pack-(?:0[1-9]|[1-9][0-9]|1[0-4][0-9]|15[01])\.png$/);
@@ -30,7 +30,7 @@ const Update = z
   .strict();
 const Profile = z.object({ name: z.string().trim().min(1).max(80), avatar: Avatar.nullable() }).strict();
 const RoomName = z.strictObject({ id: z.string(), name: z.string() });
-const Room = RoomName.extend({ topic: z.string() });
+const Room = RoomName.extend({ topic: z.string(), kind: z.literal('dm').optional() });
 const RoomList = z.strictObject({ rooms: z.array(Room) });
 const Attendance = z.strictObject({ people: z.array(z.strictObject({
   id: z.string(), name: z.string(), role: z.enum(['owner', 'limited']), avatar: z.string().optional(), online: z.boolean(),
@@ -38,6 +38,7 @@ const Attendance = z.strictObject({ people: z.array(z.strictObject({
 const Heartbeat = z.strictObject({ present: z.literal(true) });
 const RoomDetail = Attendance.extend({
   room: Room,
+  historyAfter: z.number().optional(),
   agents: z.array(z.strictObject({ sessionId: z.string(), name: z.string().optional() })),
   messages: z.array(z.strictObject({
     id: z.string(), at: z.number(), text: z.string(), deleted: z.boolean(),
@@ -104,22 +105,8 @@ export function registerOfficeRoutes(app: FastifyInstance, auth: OfficeAuthServi
         throw error;
       }
     };
-  app.get(
-    '/api/office/me',
-    handle((req) => {
-      if (!ownerIdentityInFront()) return { person: person(req) };
-      let receipt: ReturnType<typeof dispatchOfficeIdentity>;
-      try {
-        receipt = dispatchOfficeIdentity({
-          token: token(req), mixedIdentity: mixedIdentity(req), crossSite: crossSite(req), ...auth.identityObservations(),
-        });
-      } catch {
-        throw new OwnerAuthError('Office identity is unavailable', 503);
-      }
-      if (receipt.status !== 200) throw new OwnerAuthError(receipt.error, receipt.status);
-      return receipt.data;
-    })
-  );
+  // The paired front answers this read for every caller. A console without it names the person itself.
+  if (!ownerIdentityInFront()) app.get('/api/office/me', handle((req) => ({ person: person(req) })));
   app.put(
     '/api/office/me',
     handle(async (req) => {

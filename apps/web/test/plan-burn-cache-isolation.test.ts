@@ -33,16 +33,16 @@ it('does not reuse another PlanService instance accuracy history for the same ac
         costs.push({ at, cost: 2 * (at - NOW + 24 * H) / H });
     }
     const historyFile = join(home, 'plan-usage-history.json');
-    const costFile = join(home, 'costs.json');
+    const costFile = join(home, 'plan-agent-cost-history.json');
     writeFileSync(historyFile, JSON.stringify({ 'acct-anthropic-cache-review': usage }));
-    writeFileSync(costFile, JSON.stringify({ worker: costs }));
+    writeFileSync(costFile, JSON.stringify({ worker: costs }), { mode: 0o600 });
     const service = new PlanService({
       reader: { read: async p => ({ id: p.id, label: p.label, provider: p.provider,
         status: 'ready' as const, authState: 'signed-in' as const, updatedAt: NOW,
         usage: { sevenDay: { usedPercentage: populated ? 28 : 0, resetAt: RESET } } }) },
       sessions: () => [{ id: 'worker', name: 'Worker', mode: 'claude', status: 'idle',
         getEnvOverridesForPersist: () => ({ CLAUDE_CONFIG_DIR: account }) }],
-      coordinatorIds: () => [], historyRoot: home, costs: new PlanCostTracker(costFile), home, now: () => NOW,
+      coordinatorIds: () => [], historyRoot: home, costs: new PlanCostTracker(home), home, now: () => NOW,
     });
     services.push(service);
     return service;

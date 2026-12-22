@@ -43,11 +43,8 @@
  */
 
 import type { SessionState } from './types.js';
-import {nativeThreadProfile, rebootResumeTarget} from './utils/native-thread-profile.js';
-import { isCleanPaneExit } from './pane-exit-sweep.js';
-
-/** Session statuses a reboot restore may rebuild. `stopped` is the kill marker. */
-const RESTORABLE_STATUSES: ReadonlySet<string> = new Set(['idle', 'busy', 'error']);
+import { nativeThreadProfile, observedStockThreadProtocol } from './utils/native-thread-profile.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 /** Observations the reboot heuristic reads. Gathered by the caller, never here. */
 export interface RebootEvidence {
@@ -97,11 +94,7 @@ export interface RebootEvidence {
  * `isRunningInContainer()`) rather than a wider heuristic.
  */
 export function looksLikeHostReboot(evidence: RebootEvidence): boolean {
-  if (evidence.deadSessionCount === 0) return false;
-  if (evidence.livePaneCount > 0) return false;
-  if (evidence.newestPersistedActivityAt <= 0) return false;
-  const bootedAt = evidence.initStartedAt ?? evidence.now - evidence.uptimeSeconds * 1000;
-  return bootedAt > evidence.newestPersistedActivityAt;
+  return nativeOffice().officeSuggestsReboot(evidence);
 }
 
 /**
@@ -185,73 +178,29 @@ export function planRebootRestore(
 
   for (const sessionId of deadSessionIds) {
     const state = persisted[sessionId];
-    if (!state || state.id !== sessionId) {
-      // Only the record for the selected session can authorize rebuilding it.
+    if (!state) {
       skipped.push({ sessionId, reason: 'no-persisted-record' });
       continue;
     }
-    if (!RESTORABLE_STATUSES.has(state.status)) {
-      // A pinned kill was demoted to `stopped`. Reviving it would undo the kill.
-      skipped.push({ sessionId, reason: 'intentionally-ended' });
+    const mode = state.mode ?? 'claude';
+    const offer = nativeOffice().officeRebootOffer(
+      sessionId, JSON.stringify(state), JSON.stringify(observedStockThreadProtocol(mode)), options?.allowMissingPid === true,
+    );
+    if (typeof offer === 'string') {
+      skipped.push({ sessionId, reason: offer });
       continue;
     }
-    if (!options?.allowMissingPid && (state.pid === null || state.pid === undefined)) {
-      // No attach process when the record was last written: the session never
-      // started, or its pane died outright rather than its agent exiting inside a
-      // surviving pane. Either way there was nothing running to bring back.
-      //
-      // ⚠️ This does NOT catch a session the user ended with `/exit`. See the
-      // module header: that leaves the pid in place, because the pid is the tmux
-      // attach process and `remain-on-exit` keeps it alive. The `paneExit` check
-      // below catches it instead.
-      //
-      // Conservative on purpose. A session that somehow persisted no pid while
-      // genuinely running is not offered, and its conversation stays reachable
-      // from the Resume list, which is where every session would be without this
-      // feature.
-      skipped.push({ sessionId, reason: 'not-running' });
-      continue;
-    }
-    if (isCleanPaneExit(state.paneExit)) {
-      // The user ended the agent, and the clean-exit sweep would have closed the
-      // session had the power not gone first (Ark0N/Codeman#446). The same
-      // explicit-0 rule applies: an absent status is unknown, not clean.
-      skipped.push({ sessionId, reason: 'agent-exited' });
-      continue;
-    }
-    if (state.respawnBlocked === true) {
-      // The crash-loop breaker tripped on this pane. Re-creating it restarts the loop.
-      skipped.push({ sessionId, reason: 'respawn-blocked' });
-      continue;
-    }
-    if (state.remote || state.docker) {
-      // Both need another host or a container to be up, which a just-booted machine
-      // cannot promise. The remote reconnect watcher owns the remote case already.
-      skipped.push({ sessionId, reason: 'remote-or-docker' });
-      continue;
-    }
-    // Native representation and reboot eligibility are explicit, independent
-    // registry contracts. Transcript readability grants no restoration eligibility.
-    const resumeTarget = rebootResumeTarget(state);
-    if (resumeTarget === undefined) {
-      skipped.push({ sessionId, reason: 'unsupported-mode' });
-      continue;
-    }
-    if (!state.workingDir) {
-      skipped.push({ sessionId, reason: 'no-working-dir' });
-      continue;
-    }
-    if (!workspaceExists(state.workingDir)) {
+    if (!workspaceExists(offer.workingDir)) {
       skipped.push({ sessionId, reason: 'workspace-missing' });
       continue;
     }
     restore.push({
       sessionId,
       name: state.name,
-      workingDir: state.workingDir,
+      workingDir: offer.workingDir,
       owner: state.owner,
-      mode: state.mode ?? 'claude',
-      resumeConversationId: resumeTarget,
+      mode,
+      resumeConversationId: offer.target,
       state,
     });
   }

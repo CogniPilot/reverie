@@ -3,7 +3,7 @@ import { Session } from '../src/session.js';
 
 type SessionInternals = {
   _handleTerminalOutput(data: string): void;
-  _ptyRows: number;
+  terminalState: { recordPtySize(cols: number, rows: number): void };
 };
 
 function handleOutput(session: Session, data: string): void {
@@ -13,7 +13,7 @@ function handleOutput(session: Session, data: string): void {
 describe('Codex terminal output filtering', () => {
   it('keeps browser scrollback guards but skips Reverie row repair in hybrid render mode', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'codex', codexConfig: { renderMode: 'hybrid' } });
-    (session as unknown as SessionInternals)._ptyRows = 63;
+    (session as unknown as SessionInternals).terminalState.recordPtySize(120, 63);
 
     const emitted: string[] = [];
     session.on('terminal', (data) => emitted.push(data));
@@ -81,7 +81,7 @@ describe('Codex terminal output filtering', () => {
 
   it('passes native Codex TUI prompt/status redraws through without row repair', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'codex' });
-    (session as unknown as SessionInternals)._ptyRows = 63;
+    (session as unknown as SessionInternals).terminalState.recordPtySize(120, 63);
 
     const emitted: string[] = [];
     session.on('terminal', (data) => emitted.push(data));
@@ -108,7 +108,7 @@ describe('Codex terminal output filtering', () => {
 
   it('passes Codex advisory rows through without row repair', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'codex' });
-    (session as unknown as SessionInternals)._ptyRows = 63;
+    (session as unknown as SessionInternals).terminalState.recordPtySize(120, 63);
 
     const emitted: string[] = [];
     session.on('terminal', (data) => emitted.push(data));
@@ -125,7 +125,7 @@ describe('Codex terminal output filtering', () => {
 
   it('does not clear Codex resume-picker rows just because an option is selected', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'codex' });
-    (session as unknown as SessionInternals)._ptyRows = 63;
+    (session as unknown as SessionInternals).terminalState.recordPtySize(120, 63);
 
     const emitted: string[] = [];
     session.on('terminal', (data) => emitted.push(data));
@@ -147,7 +147,7 @@ describe('Codex terminal output filtering', () => {
 
   it('does not full-clear sparse Codex resume-picker navigation redraws', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'codex' });
-    (session as unknown as SessionInternals)._ptyRows = 63;
+    (session as unknown as SessionInternals).terminalState.recordPtySize(120, 63);
 
     const emitted: string[] = [];
     session.on('terminal', (data) => emitted.push(data));
@@ -170,7 +170,7 @@ describe('Codex terminal output filtering', () => {
 
   it('passes Codex UI rows through when the status band moves downward', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'codex' });
-    (session as unknown as SessionInternals)._ptyRows = 63;
+    (session as unknown as SessionInternals).terminalState.recordPtySize(120, 63);
 
     const emitted: string[] = [];
     session.on('terminal', (data) => emitted.push(data));
@@ -193,7 +193,7 @@ describe('Codex terminal output filtering', () => {
 
   it('does not full-clear the viewport for stable Codex UI rows at the same position', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'codex' });
-    (session as unknown as SessionInternals)._ptyRows = 63;
+    (session as unknown as SessionInternals).terminalState.recordPtySize(120, 63);
 
     const emitted: string[] = [];
     session.on('terminal', (data) => emitted.push(data));
@@ -209,7 +209,7 @@ describe('Codex terminal output filtering', () => {
 
   it('passes status-only Codex Working redraw rows through', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'codex' });
-    (session as unknown as SessionInternals)._ptyRows = 63;
+    (session as unknown as SessionInternals).terminalState.recordPtySize(120, 63);
 
     const emitted: string[] = [];
     session.on('terminal', (data) => emitted.push(data));
@@ -225,7 +225,7 @@ describe('Codex terminal output filtering', () => {
 
   it('passes Codex spinner Working rows that omit elapsed time parentheses through', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'codex' });
-    (session as unknown as SessionInternals)._ptyRows = 29;
+    (session as unknown as SessionInternals).terminalState.recordPtySize(120, 29);
 
     const emitted: string[] = [];
     session.on('terminal', (data) => emitted.push(data));
@@ -241,7 +241,7 @@ describe('Codex terminal output filtering', () => {
 
   it('does not treat ordinary gpt model mentions as Codex status rows', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'codex' });
-    (session as unknown as SessionInternals)._ptyRows = 63;
+    (session as unknown as SessionInternals).terminalState.recordPtySize(120, 63);
 
     const emitted: string[] = [];
     session.on('terminal', (data) => emitted.push(data));
@@ -257,7 +257,7 @@ describe('Codex terminal output filtering', () => {
 
   it('does not inject row erases during partial Working spinner ticks', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'codex' });
-    (session as unknown as SessionInternals)._ptyRows = 63;
+    (session as unknown as SessionInternals).terminalState.recordPtySize(120, 63);
 
     const emitted: string[] = [];
     session.on('terminal', (data) => emitted.push(data));

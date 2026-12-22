@@ -66,9 +66,12 @@ import {
 } from '../src/subagent-watcher.js';
 import * as fs from 'fs';
 import * as fsPromises from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'readline';
 import { execSync } from 'child_process';
 import { execFile as nodeExecFile } from 'node:child_process';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 
 /**
  * Flush the microtask queue to allow async scanForSubagents() to complete.
@@ -188,8 +191,17 @@ describe('SubagentWatcher', () => {
     mockStatAsync.mockImplementation(async (path: string) => mockStatSync(path));
     mockReadFile.mockImplementation(async (path: string) => mockReadFileSync(path));
 
-    // Create new watcher for each test
-    watcher = new SubagentWatcher();
+    // Watcher fixtures have one session per project, with an optional workflow.
+    watcher = new SubagentWatcher(async (root) => {
+      const projects = await mockReaddir(root) as string[];
+      return projects.flatMap((project) => {
+        const session = 'session1';
+        const path = join(root, project, session, 'subagents');
+        const workflows = join(path, 'workflows');
+        const nested = (mockReaddirSync(workflows) as string[]).filter((name) => name.startsWith('wf_'));
+        return [{ path, project, session }, ...nested.map((name) => ({ path: join(workflows, name), project, session }))];
+      });
+    });
   });
 
   afterEach(() => {
@@ -477,6 +489,25 @@ describe('SubagentWatcher', () => {
   });
 
   describe('Workflow-nested subagents (subagents/workflows/{wf}/)', () => {
+    it('discovers only flat and workflow directories in the native scan', async () => {
+      const real = await vi.importActual<typeof fs>('fs');
+      const root = real.mkdtempSync(join(tmpdir(), 'reverie-agent-sources-'));
+      const source = join(root, 'project1', 'session1', 'subagents');
+      const workflow = join(source, 'workflows', 'wf_test');
+      try {
+        real.mkdirSync(workflow, { recursive: true });
+        real.mkdirSync(join(source, 'workflows', 'layout.json'));
+        real.writeFileSync(join(source, 'workflows', 'journal.jsonl'), '');
+        real.mkdirSync(join(root, 'project1', 'without-subagents'));
+        expect(await nativeOffice().officeDiscoverSubagentDirectories(root)).toEqual([
+          { path: source, project: 'project1', session: 'session1' },
+          { path: workflow, project: 'project1', session: 'session1' },
+        ]);
+      } finally {
+        real.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
     // The Workflow tool nests its agents one level deeper than TUI Task subagents:
     // subagents/workflows/{workflowId}/agent-{id}.jsonl — plus a sibling journal.jsonl.
     // The flat subagents/ scan misses them; watchWorkflowDirs() descends one level.

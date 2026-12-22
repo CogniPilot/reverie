@@ -14,10 +14,10 @@ it.each(['before-verifier', 'inside-opencode'] as const)('retains the agent move
     sendInput: async (_id: string, data: string) => {
       const outcome = await typeIntoOpencode({ capture: screen,
         sleep: async () => { if (verifying && holdAt === 'inside-opencode' && !release) release = session.pauseCapacityRetry(); },
-        tmux: async (args: string[]) => {
-          if (args.includes('-l')) { composer += args.at(-1)!; keys.push('text'); }
-          if (args.at(-1) === 'Enter') keys.push(verifying ? 'lateVerifierEnter' : 'initialEnter');
-        } }, { target: 'reverie-owned-review', text: data.replace(/[\r\n]/g, ''), enter: data.includes('\r'),
+        write: async (command) => {
+          if (command.kind === 'literal') { composer += command.text; keys.push('text'); }
+          if (command.kind === 'enter') keys.push(verifying ? 'lateVerifierEnter' : 'initialEnter');
+        } }, { text: data.replace(/[\r\n]/g, ''), enter: data.includes('\r'),
           paste: false, buffer: 'owned', confirm: { glyph: '┃' } });
       return outcome !== 'not-written';
     } };

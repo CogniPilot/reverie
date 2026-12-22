@@ -19,10 +19,11 @@ vi.mock('node:fs', async (original) => {
 import {
   planProviderIsMain,
   planProviderLaunch,
+  planProviderResumeDecision,
   observedPlanFixtureCli,
   planFixtureStage,
 } from './fixtures/boxed-plan-provider.mjs';
-import { workerHookSettings } from '../src/worker-client-callback.js';
+import { boxedClaudeHookSettings } from '../src/owner-auth/native-module.js';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import Fastify from 'fastify';
@@ -45,7 +46,7 @@ const env = {
   REVERIE_SESSION_ID: sid,
   REVERIE_HOOK_GENERATION: '33333333-3333-4333-8333-333333333333',
 };
-const args = ['--dangerously-skip-permissions', '--settings', JSON.stringify(workerHookSettings()), '--resume', thread];
+const args = ['--dangerously-skip-permissions', '--settings', JSON.stringify(boxedClaudeHookSettings()), '--resume', thread];
 it('observes real HMAC route grant/revocation status without creating work or publishing hostile payloads', async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'team-probe-'));
   fs.chmodSync(root, 0o700);
@@ -245,6 +246,20 @@ it('parses ordinary actual managed settings and full resume thread without launc
   });
   expect(planProviderLaunch([...args.slice(0, -2), '--session-id', thread], env).providerThread).toBe(thread);
 });
+it('holds only a moved session that attempts to resume the original conversation', () => {
+  const destination = { ...env, REVERIE_SESSION_ID: '44444444-4444-4444-8444-444444444444' };
+  const scope = { originalSession: sid, conversation: thread };
+  expect(planProviderResumeDecision(planProviderLaunch(args, env), scope)).toBeUndefined();
+  expect(planProviderResumeDecision(planProviderLaunch(args, destination), undefined)).toBeUndefined();
+  expect(planProviderResumeDecision(planProviderLaunch(args, destination), scope))
+    .toContain(' ❯ 1. Exit Claude Code\n   2. Change login\n   3. Copy to new account and continue');
+  expect(planProviderResumeDecision(
+    planProviderLaunch([...args.slice(0, -2), '--session-id', thread], destination), scope
+  )).toBeUndefined();
+  expect(planProviderResumeDecision(
+    planProviderLaunch([...args.slice(0, -1), destination.REVERIE_SESSION_ID], destination), scope
+  )).toBeUndefined();
+});
 it('rejects duplicate or missing threads/settings and non-managed callback commands', () => {
   for (const invalid of [
     args.concat('--session-id', thread),
@@ -253,8 +268,8 @@ it('rejects duplicate or missing threads/settings and non-managed callback comma
     ['--resume', thread, '--settings', '{}'],
   ])
     expect(() => planProviderLaunch(invalid, env)).toThrow();
-  const settings = workerHookSettings();
-  settings.hooks.Stop[0]!.hooks[0]!.command = 'arbitrary caller command';
+  const settings = boxedClaudeHookSettings();
+  settings.hooks.Stop![0]!.hooks[0]!.command = 'arbitrary caller command';
   expect(() => planProviderLaunch(['--resume', thread, '--settings', JSON.stringify(settings)], env)).toThrow();
 });
 it('refuses missing actual session/generation and arbitrary HOME', () => {

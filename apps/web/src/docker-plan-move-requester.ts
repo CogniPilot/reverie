@@ -1,4 +1,4 @@
-import {isMultiUserMode}from'./config/multiuser.js';
+import { isMultiUserMode } from './config/multiuser.js';
 import { dockerProviderRuntimeRecipeDigest } from './docker-employee-source-correlation.js';
 import { PlanMoveStore } from './plan-move-store.js';
 /** Captured request authority for one protected boxed plan operation.
@@ -19,7 +19,7 @@ import type { AuthPort } from './web/ports/auth-port.js';
 import type { OwnerAuthService } from './owner-auth/service.js';
 import { PlanMoveError, type PlanMoveInput, type PlanMoveRecord } from './plan-move.js';
 import type { DockerPlanMoveJournalState } from './docker-plan-move-data.js';
-import { dockerContinuationDigest } from './docker-employee-continuation.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 const identifier = z.string().regex(/^[a-zA-Z0-9_-]{1,100}$/);
 const targetSchema = z
   .object({
@@ -55,13 +55,17 @@ export interface DockerPlanMoveRequesterScope {
   readonly choice?: NonNullable<DockerPlanMoveRequesterTarget['choice']>;
 }
 const origin = Symbol('actual Docker plan requester');
+type RequesterEvidence = InstanceType<ReturnType<typeof nativeOffice>['OfficePlanMoveRequesterEvidence']>;
+
 export class DockerPlanMoveRequester {
   readonly #scope: DockerPlanMoveRequesterScope;
+  readonly #evidence: RequesterEvidence;
   readonly #source: () => void;
   readonly #current: (record: Readonly<PlanMoveRecord>, state: Readonly<DockerPlanMoveJournalState>) => void;
   constructor(
     token: symbol,
     scope: DockerPlanMoveRequesterScope,
+    evidence: RequesterEvidence,
     source: () => void,
     current: (record: Readonly<PlanMoveRecord>, state: Readonly<DockerPlanMoveJournalState>) => void
   ) {
@@ -71,28 +75,26 @@ export class DockerPlanMoveRequester {
       requester: Object.freeze({ ...scope.requester }),
       ...(scope.choice ? { choice: Object.freeze({ ...scope.choice }) } : {}),
     });
+    this.#evidence = evidence;
     this.#source = source;
     this.#current = current;
     Object.freeze(this);
   }
   source(employeeId: string, owner: string | undefined): DockerPlanMoveRequesterScope {
     this.#source();
-    if (employeeId !== this.#scope.employeeId || owner !== this.#scope.owner)
+    if (!this.#evidence.matchesSubject(JSON.stringify({ employeeId, owner })))
       throw new PlanMoveError('Docker plan requester target changed', 403);
     return structuredClone(this.#scope);
   }
   reservation(input: Readonly<PlanMoveInput>, owner: string | undefined): DockerPlanMoveRequesterScope {
-    const scope = this.source(input.employeeId, owner),
-      choice = scope.choice;
-    if (
-      scope.purpose !== 'choice' ||
-      !choice ||
-      choice.moveId !== input.id ||
-      choice.toAccount !== input.toAccount ||
-      choice.forceBusy !== input.forceBusy ||
-      choice.returnToOffice !== input.returnToOffice ||
-      input.sessionId !== scope.sessionId
-    )
+    const scope = this.source(input.employeeId, owner);
+    if (!this.#evidence.matchesReservation(JSON.stringify({
+      sessionId: input.sessionId,
+      moveId: input.id,
+      toAccount: input.toAccount,
+      forceBusy: input.forceBusy,
+      returnToOffice: input.returnToOffice,
+    })))
       throw new PlanMoveError('A new Docker plan choice requires its exact request', 403);
     return scope;
   }
@@ -145,6 +147,37 @@ function supervisorAdmitted(
     (!target.choice || (target.choice.forceBusy && !target.choice.returnToOffice))
   );
 }
+
+function publishedBindingEvidence(state: Readonly<DockerPlanMoveJournalState>): string {
+  return JSON.stringify({
+    paid: !!state.paidDispatch,
+    published: !!state.companyPublication,
+    target: state.seed.target,
+    destination: state.work?.destination,
+    policy: state.work?.policy,
+  });
+}
+
+function journalEvidence(record: Readonly<PlanMoveRecord>, state: Readonly<DockerPlanMoveJournalState>): string {
+  const { seed } = state;
+  return JSON.stringify({
+    id: record.id,
+    subject: { employeeId: record.employeeId, owner: record.owner },
+    oldSession: record.oldSession,
+    newSession: record.newSession,
+    toAccount: record.toAccount,
+    choice: {
+      moveId: seed.moveId,
+      toAccount: seed.target.accountId,
+      forceBusy: seed.forceBusy,
+      returnToOffice: seed.returnToOffice,
+    },
+    sourceBinding: seed.source.binding,
+    sourceOwner: seed.source.record.owner,
+    targetSession: seed.target.sessionId,
+  });
+}
+
 function captureRequester(
   request: FastifyRequest | undefined,
   input: DockerPlanMoveRequesterTarget,
@@ -203,7 +236,6 @@ function captureRequester(
     throw new PlanMoveError('Coherent current Docker plan binding required', 403);
   const sourceBinding = structuredClone(original?.dockerReplacement?.seed.source.binding ?? employee.dockerBinding),
     sourceRecipe = dockerProviderRuntimeRecipeDigest(employee.runtimeRecipe);
-  const sourceKey = JSON.stringify([sourceBinding.sessionId, sourceBinding.sessionGeneration, sourceBinding]);
   const callerKey = caller && JSON.stringify([caller.sessionId, caller.sessionGeneration, caller.dockerBinding]);
   const scope: DockerPlanMoveRequesterScope = {
     requester: identity
@@ -227,6 +259,8 @@ function captureRequester(
     purpose: target.purpose,
     ...(target.choice ? { choice: target.choice } : {}),
   };
+  const Evidence = nativeOffice().OfficePlanMoveRequesterEvidence;
+  const evidence = new Evidence(JSON.stringify({ scope, sourceBinding, sourceRecipe }));
   const started = performance.now();
   let revoked = false;
   // Which check refused is logged once, as a fixed phrase and the move's employee: the error the move records
@@ -244,69 +278,52 @@ function captureRequester(
       if (!Number.isFinite(age) || age < 0 || age > 30 * 60_000) return refuse('older than thirty minutes');
       const current = find(employee.id);
       if (!current || current.owner !== owner || current.bindingMigration) return refuse('employee gone, owner changed or binding migrating');
-      const source =
-        JSON.stringify([current.sessionId, current.sessionGeneration, current.dockerBinding]) === sourceKey &&
-        dockerProviderRuntimeRecipeDigest(current.runtimeRecipe) === sourceRecipe;
-      const planned =
-        !!state?.paidDispatch &&
-        !!state.companyPublication &&
-        current.sessionId === state.seed.target.sessionId &&
-        current.sessionGeneration === state.seed.target.sessionGeneration &&
-        current.dockerBinding?.sessionId === state.seed.target.sessionId &&
-        current.dockerBinding.sessionGeneration === state.seed.target.sessionGeneration &&
-        current.dockerBinding.operationId === state.seed.target.operationId &&
-        current.dockerBinding.credentialId === state.seed.target.credentialId &&
-        current.dockerBinding.containerId === state.work?.destination?.containerId &&
-        current.dockerBinding.imageId === state.work.destination.imageId &&
-        current.dockerBinding.originalDigest === dockerContinuationDigest(state.work.destination) &&
-        current.dockerBinding.policyDigest === dockerContinuationDigest(state.work.policy) &&
-        dockerProviderRuntimeRecipeDigest(current.runtimeRecipe) === state.seed.target.templateDigest;
+      const recipe = dockerProviderRuntimeRecipeDigest(current.runtimeRecipe);
+      const binding = JSON.stringify({
+        sessionId: current.sessionId,
+        sessionGeneration: current.sessionGeneration,
+        binding: current.dockerBinding,
+        recipe,
+      });
+      const source = evidence.matchesSourceBinding(binding);
+      const planned = !source && !!state &&
+        evidence.matchesPublishedBinding(binding, publishedBindingEvidence(state));
       if (!source && !planned)
         return refuse(
           current.dockerBinding?.sessionId !== sourceBinding.sessionId ||
             current.sessionGeneration !== sourceBinding.sessionGeneration
             ? 'session or generation changed'
-            : dockerProviderRuntimeRecipeDigest(current.runtimeRecipe) !== sourceRecipe
+            : recipe !== sourceRecipe
               ? 'runtime recipe changed'
               : 'laptop binding changed'
         );
-      if (target.choice?.returnToOffice && identity) return refuse('an agent asked for a return to the office');
-      if (target.purpose === 'choice') {
-        const off = current.onVacation === true && current.desiredRunning === false;
-        const inOffice = !current.onVacation && current.desiredRunning === true;
-        if (target.choice?.returnToOffice) {
-          if (identity || !target.choice.forceBusy || (planned ? !inOffice : !off)) return refuse('attendance changed');
-        } else if (!inOffice && (identity || target.choice || !off)) return refuse('employee left the office');
-      }
+      const attendance = evidence.attendanceRefusal(
+        JSON.stringify({ onVacation: current.onVacation, desiredRunning: current.desiredRunning }), planned,
+      );
+      if (attendance) return refuse(attendance);
       if (!identity) {
         // No request: the supervisor's own switch and target stand where the owner's sign-in stands, and the
         // employee must still be meant to be running in the office.
         if (
           request
             ? !authenticatedPlanMover(request, auth.authSessions, ownerAuth)
-            : !supervisor!.current() || current.onVacation || current.desiredRunning !== true
+            : !supervisor!.current()
         )
           return refuse(request ? 'owner sign-in no longer valid' : 'supervisor switch off or employee not in office');
         return;
       }
       const delegate = find(identity.employeeId),
         self = identity.employeeId === employee.id;
-      if (
-        !delegate ||
-        delegate.owner !== owner ||
-        delegate.onVacation ||
-        delegate.desiredRunning !== true ||
-        delegate.bindingMigration ||
-        !(
-          delegate.permissions.managePlans ||
-          (self && delegate.permissions.moveOwnPlan) ||
-          (target.purpose === 'original' && delegate.permissions.recoverEmployees) ||
-          // An open supervisor escalation of this one employee, to the plan its agent recorded as its choice.
-          (!self &&
-            target.purpose === 'choice' &&
-            company.escalationPlanMove?.(delegate.sessionId, employee.id, target.choice?.toAccount) === true)
-        )
-      )
+      if (!delegate) return refuse('agent permission changed');
+      const permission = evidence.delegatePermission(JSON.stringify({
+        subject: { employeeId: delegate.id, owner: delegate.owner },
+        attendance: { onVacation: delegate.onVacation, desiredRunning: delegate.desiredRunning },
+        bindingMigration: !!delegate.bindingMigration,
+        permissions: delegate.permissions,
+      }));
+      if (permission !== 'granted' &&
+        (permission !== 'escalation' ||
+          company.escalationPlanMove?.(delegate.sessionId, employee.id, target.choice?.toAccount) !== true))
         return refuse('agent permission changed');
       requireDockerWorkerPlanRequestContinuation(issuer);
       if (self) {
@@ -325,29 +342,12 @@ function captureRequester(
   };
   const source = () => common(original?.dockerReplacement);
   const current = (record: Readonly<PlanMoveRecord>, state: Readonly<DockerPlanMoveJournalState>) => {
-    if (
-      record.id !== state.seed.moveId ||
-      record.owner !== owner ||
-      record.employeeId !== employee.id ||
-      record.oldSession !== scope.sessionId ||
-      state.seed.source.binding.sessionId !== scope.sessionId ||
-      state.seed.source.binding.sessionGeneration !== scope.sessionGeneration ||
-      state.seed.source.binding.containerId !== scope.containerId ||
-      dockerContinuationDigest(state.seed.source.binding) !== dockerContinuationDigest(sourceBinding) ||
-      state.seed.source.record.owner !== owner ||
-      record.newSession !== state.seed.target.sessionId ||
-      record.toAccount !== state.seed.target.accountId ||
-      (target.choice &&
-        (record.id !== target.choice.moveId ||
-          record.toAccount !== target.choice.toAccount ||
-          state.seed.forceBusy !== target.choice.forceBusy ||
-          state.seed.returnToOffice !== target.choice.returnToOffice))
-    )
+    if (!evidence.matchesJournal(journalEvidence(record, state)))
       return refuse('the move record no longer matches its request');
     common(state);
   };
   source();
-  return new DockerPlanMoveRequester(origin, scope, source, current);
+  return new DockerPlanMoveRequester(origin, scope, evidence, source, current);
 }
 
 /** New-choice/preview admission only; callers cannot pass historical row DATA. */

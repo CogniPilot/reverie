@@ -4,6 +4,7 @@ import { existsSync, rmSync, mkdirSync, mkdtempSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
+import { startBehindFront } from './helpers/front.js';
 const ORIGINAL_HOME = process.env.HOME;
 const TEST_HOME = mkdtempSync(join(tmpdir(), 'reverie-quick-start-'));
 const CASES_DIR = join(TEST_HOME, 'reverie-cases');
@@ -30,7 +31,7 @@ describe('Quick Start API', () => {
 
   beforeAll(async () => {
     server = await createTestServer();
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   }, 30000);
 
@@ -164,7 +165,7 @@ describe('Session Management', () => {
 
   beforeAll(async () => {
     server = await createTestServer();
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -208,7 +209,6 @@ describe('Session Management', () => {
       expect(data.success).toBe(true);
       expect(data.data).toHaveProperty('sessions');
       expect(data.data).toHaveProperty('scheduledRuns');
-      expect(data.data).toHaveProperty('respawnStatus');
       expect(data.data).toHaveProperty('timestamp');
       expect(Array.isArray(data.data.sessions)).toBe(true);
       expect(Array.isArray(data.data.scheduledRuns)).toBe(true);
@@ -223,7 +223,7 @@ describe('Case Management', () => {
 
   beforeAll(async () => {
     server = await createTestServer();
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -339,7 +339,7 @@ describe('Agent skill injection (agentSkillEnabled)', () => {
 
   beforeAll(async () => {
     server = await createTestServer();
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 

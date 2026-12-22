@@ -5,6 +5,7 @@ import { safeRmHomeTree } from './mocks/index.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import { startBehindFront } from './helpers/front.js';
 // Helper to parse SSE events
 function parseSSEEvents(text: string): Array<{ event: string; data: unknown }> {
   const events: Array<{ event: string; data: unknown }> = [];
@@ -39,7 +40,7 @@ describe('SSE Events', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -99,7 +100,7 @@ describe('SSE Events', () => {
       expect(initEvent).toBeDefined();
       expect((initEvent?.data as any).sessions).toBeDefined();
       expect((initEvent?.data as any).scheduledRuns).toBeDefined();
-      expect((initEvent?.data as any).respawnStatus).toBeDefined();
+      expect(initEvent?.data).not.toHaveProperty('respawnStatus');
       expect((initEvent?.data as any).timestamp).toBeDefined();
     });
 
@@ -159,7 +160,7 @@ describe('SSE Events', () => {
       expect(body.success).toBe(true);
       expect(body.data).toHaveProperty('sessions');
       expect(body.data).toHaveProperty('scheduledRuns');
-      expect(body.data).toHaveProperty('respawnStatus');
+      expect(body.data).not.toHaveProperty('respawnStatus');
       expect(body.data).toHaveProperty('timestamp');
     });
 
@@ -185,7 +186,7 @@ describe('SSE Event Types', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 

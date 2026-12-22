@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { ChatroomService } from '../src/chatroom-service.js';
-import { MAX_MESSAGES_PER_ROOM, type ChatMessage, type ChatRoom } from '../src/chatroom-store.js';
+import { chatWindowSize, type ChatMessage, type ChatRoom } from '../src/chatroom-store.js';
 import { ChatDb, backupChatDb, compareDbs, importLegacy, readArchive, rebuildFromArchive } from '../src/chat-db.js';
 import { ChatArchive } from '../src/chat-archive.js';
 import { chatFixtureSql } from './helpers/chat-fixture-sql.js';
@@ -22,6 +22,7 @@ import { startWebOrExit } from '../src/cli.js';
 
 const NOW = Date.UTC(2026, 9, 17, 18, 0);
 const ZONE = 'America/New_York';
+const MAX_MESSAGES_PER_ROOM = chatWindowSize();
 
 let dir: string;
 let file: string;
@@ -77,6 +78,13 @@ function open<T>(path: string, fn: (db: ChatDb) => T): T {
   } finally {
     db.close();
   }
+}
+
+function frozenCopies(): string[] {
+  return readdirSync(dir)
+    .filter((name) => /^chatrooms\.pre-sqlite-\d+\.json$/.test(name))
+    .sort()
+    .map((name) => join(dir, name));
 }
 
 beforeEach(() => {
@@ -168,7 +176,9 @@ describe('chat database', () => {
     // The baseline adds only what the archive did not already hold as imported: 'c' (newer in the file), 'd', 'x'.
     const baseline = readArchive(archiveDir).lines.flatMap((l) => (l.kind === undefined && l.archivedAt >= NOW ? [l.message.id] : []));
     expect(baseline.sort()).toEqual(['c', 'd', 'x']);
-    const frozen = join(dir, `chatrooms.pre-sqlite-${NOW}.json`);
+    const copies = frozenCopies();
+    expect(copies).toHaveLength(1);
+    const frozen = copies[0]!;
     expect(statSync(frozen).mode & 0o777).toBe(0o600);
     expect(readFileSync(frozen, 'utf-8')).toBe(readFileSync(file, 'utf-8'));
     expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`rollback copy: ${frozen}`));
@@ -196,15 +206,20 @@ describe('chat database', () => {
     expect(readdirSync(dir).some((n) => n.startsWith('chat.db.rejected-'))).toBe(true);
     expect(errors).toHaveBeenCalledWith(expect.stringContaining('did not match'), expect.arrayContaining([expect.stringContaining('repeats a message id')]));
     await s.stop();
+    const rejected = frozenCopies();
+    expect(rejected).toHaveLength(1);
     // Days on chatrooms.json later, a fixed file imports: the copy the log names is the one it imported, not the first attempt's.
     writeFileSync(file, JSON.stringify([legacyRoom('r1', [msg('r1', 'a', 1), msg('r1', 'b', 2)])]));
     clock = NOW + 3 * 86_400_000;
     const later = service();
     await later.init();
     await later.stop();
-    const frozen = join(dir, `chatrooms.pre-sqlite-${NOW + 3 * 86_400_000}.json`);
+    const copies = frozenCopies();
+    expect(copies).toHaveLength(2);
+    expect(copies[0]).toBe(rejected[0]);
+    const frozen = copies[1]!;
     expect(readFileSync(frozen, 'utf-8')).toBe(readFileSync(file, 'utf-8'));
-    expect(readFileSync(join(dir, `chatrooms.pre-sqlite-${NOW}.json`), 'utf-8')).not.toBe(readFileSync(file, 'utf-8'));
+    expect(readFileSync(rejected[0]!, 'utf-8')).not.toBe(readFileSync(file, 'utf-8'));
     expect(console.log).toHaveBeenCalledWith(expect.stringContaining(`rollback copy: ${frozen}`));
   });
 

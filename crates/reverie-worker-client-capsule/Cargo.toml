@@ -7,9 +7,9 @@ publish.workspace = true
 
 [dependencies]
 clap.workspace = true
-serde.workspace = true
 serde_json.workspace = true
 reverie-elf-bundle.workspace = true
+reverie-worker-client-manifest.workspace = true
 
 [lints]
 workspace = true

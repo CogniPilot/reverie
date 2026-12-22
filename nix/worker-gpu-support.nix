@@ -28,7 +28,7 @@ in pkgs.rustPlatform.buildRustPackage {
   doCheck = true;
   meta = {
     description = "Read-only selected employee GPU/CDI/image preflight";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
     mainProgram = "reverie-worker-gpu";
   };

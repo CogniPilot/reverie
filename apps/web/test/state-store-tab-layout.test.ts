@@ -131,4 +131,19 @@ describe('StateStore.commitTabLayoutProjection', () => {
     expect(store.getTabLayout('bob')).toEqual(ownerLayout(['b2', 'b1'], 2));
     expect(save).toHaveBeenCalledTimes(2);
   });
+
+  it('preserves a layout committed while an older projection was being computed', () => {
+    const original = ownerLayout(['a1']);
+    const store = createStore({ sessionOrder: ['a1'], tabLayouts: { alice: original } });
+    const save = vi.spyOn(store, 'save').mockImplementation(() => undefined);
+    const bob = ownerLayout(['b1']);
+    expect(() => store.commitTabLayoutProjection({ alice: ownerLayout(['a2'], 2) }, () => {
+      store.setTabLayout('bob', bob);
+      return ['a2'];
+    })).toThrow(/changed during projection/);
+    expect(store.getTabLayout('alice')).toEqual(original);
+    expect(store.getTabLayout('bob')).toEqual(bob);
+    expect(store.getSessionOrder()).toEqual(['a1']);
+    expect(save).toHaveBeenCalledTimes(1);
+  });
 });

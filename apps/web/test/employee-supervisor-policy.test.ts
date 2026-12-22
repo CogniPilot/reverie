@@ -129,9 +129,9 @@ describe('employee supervisor: classification', () => {
     ],
     [
       // No row of the table reports a decision any more. A reading that still says so is no reason to ask the owner.
-      'a session on a screen once left to the owner',
+      'a session on a screen whose choice is the owner\'s',
       observed({ session: { startupScreen: { label: 'a permissions prompt', kind: 'decision', answering: false } } }),
-      'stuck-first-run-screen',
+      'needs-owner',
     ],
     ['a laptop set-up that is still running', held('DOCKER_CONTINUATION_BUSY'), 'starting'],
     ['a laptop read that a busy box could not finish in time', held('DOCKER_RESOURCE_PROBE_DEADLINE'), 'starting'],
@@ -270,6 +270,17 @@ describe('employee supervisor: classification', () => {
     }
   });
 
+  it('sends again a create or a start that left nothing behind, instead of waiting on it for good', () => {
+    for (const [code, phase] of [
+      ['DOCKER_CONTINUATION_DESTINATION_NOT_CREATED', 'destination-issued'],
+      ['DOCKER_CONTINUATION_START_NOT_ISSUED', 'start-issued'],
+    ] as const)
+      expect(classifyEmployee(held(code, { phase, allowedActions: ['observe', 'continue'] }))).toMatchObject({
+        condition: 'held-retryable',
+        code,
+      });
+  });
+
   it('reads a local-model launch check by its prefix and keeps its own sentence', () => {
     const refusal = held('DOCKER_CONTINUATION_LOCAL_MODEL_SOCKET_NOT_MOUNTED', {
       phase: 'identity-ready',
@@ -282,6 +293,23 @@ describe('employee supervisor: classification', () => {
     });
     expect(supervisorCodeKind('DOCKER_CONTINUATION_LOCAL_MODEL_')).toBeUndefined();
     expect(supervisorCodeKind('DOCKER_CONTINUATION_LOCAL_MODEL_x; rm')).toBeUndefined();
+  });
+
+  it('asks the owner about a choice that is theirs, and never starts the agent again for it', () => {
+    const screen = {
+      label: "Claude's question about a conversation from another account",
+      kind: 'decision' as const,
+      answering: false,
+      proof: 'widget' as const,
+    };
+    expect(classifyEmployee(observed({ session: { startupScreen: screen } }))).toMatchObject({
+      condition: 'needs-owner',
+      code: 'owner-decision-screen',
+      needsHuman: expect.stringContaining('crossAccountResumeByEmployee'),
+    });
+    const held = observed({ session: { startupScreen: { ...screen, decisionAge: { heldMs: 15 * MINUTE, expired: true } } } });
+    const decision = assessEmployee(held, since(0, classifyEmployee(held).fingerprint), ON, 15 * MINUTE);
+    expect(decision.next).toMatchObject({ action: null, waitingFor: expect.stringContaining('same choice') });
   });
 
   it('asks for a sign-in only when the office itself is signed out of the plan, and names the plan', () => {
@@ -3671,6 +3699,30 @@ describe('employee supervisor: a plan move whose new laptop is up is finished be
     expect(kept.map(([, action]) => action)).not.toContain('abandon-move');
   });
 
+  // Otto, 2026-12-19: the new session was his live session on the target plan, signed out mid-session. The round's
+  // continues had been spent, so the abandon waited more than four hours for the next round while he sat at
+  // "Login expired" and the plan was signed in at the office.
+  it('closes it at once once the agent there is signed out, without waiting for a continue of its own', () => {
+    for (const extra of [
+      { signedOut: true },
+      { startupScreen: { label: "Claude's sign-in screen", kind: 'credential' as const, answering: false, proof: 'widget' as const } },
+    ]) {
+      const otto = up('The existing candidate is not at its verified composer', 'idle', { idleSince: START - 60 * MINUTE, ...extra });
+      const seen = rollSupervisorHistory(EMPTY_SUPERVISOR_HISTORY, classifyEmployee(otto), START - 5 * 60 * MINUTE);
+      const spent = resumeSupervisorHistory({
+        ...seen,
+        attempts: { 'continue-move': { count: 3, lastAt: START - 4 * 60 * MINUTE } },
+      });
+      const history = rollSupervisorHistory(spent, classifyEmployee(otto), START);
+      const result = assessEmployee(otto, history, ON, START);
+      expect(result.next).toMatchObject({ action: 'abandon-move' });
+      expect(result.next.at ?? START).toBeLessThanOrEqual(START);
+      // A fresh problem is closed within the abandon rung's own dwell, never continued first.
+      const actions = steps(() => up('The existing candidate is not at its verified composer', 'idle', extra), 30);
+      expect(actions[0]).toEqual([15, 'abandon-move']);
+    }
+  });
+
   it('asks nobody to abandon it by hand while repairs are switched off', () => {
     const off: SupervisorFlags = { ...ON, autoRepair: false };
     const seen = up('DOCKER_RESOURCE_PROBE_PROCESS_EXITED', 'working');
@@ -3835,6 +3887,11 @@ describe('employee supervisor: an agent that is not signed in', () => {
     // Stan's pane on 2026-12-06, and Vale's on 2026-12-05.
     expect(readSignedOutPane(pane(['● Login expired · Please run /login']))).toBe(true);
     expect(readSignedOutPane(pane(['● Goal cleared after an unrecoverable error.', ' '.repeat(60) + 'Not logged in · Run /login']))).toBe(true);
+  });
+  it("is read from the goal it dropped and from /login's code prompt (Otto, 2026-12-19)", () => {
+    expect(readSignedOutPane(pane(['● Goal cleared after an unrecoverable error (authentication failed)']))).toBe(true);
+    const login = [' Browser didn\'t open? Use the url below to sign in:', ' https://claude.ai/oauth/authorize?code=true', '', ' Paste code here if prompted >'];
+    expect(readSignedOutPane(login.join('\n'))).toBe(true);
   });
   it('is not read from history further up, from a pane at work, or from nothing', () => {
     const later = ['● Login expired · Please run /login', ...Array.from({ length: 6 }, (_, n) => '● step ' + n)];

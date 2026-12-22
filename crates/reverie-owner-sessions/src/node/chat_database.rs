@@ -7,8 +7,8 @@ use napi::{
 use napi_derive::napi;
 use reverie_store::chat_archive::{Archive, Week};
 use reverie_store::chat_database::{
-    self, Cursor, Journal, NoticeBudget, SearchCursor, Store, WindowInput, WindowMessage,
-    WindowRoom,
+    self, Cursor, Journal, NoticeBudget, Retirement, SearchCursor, Store, WindowInput,
+    WindowMessage, WindowRoom,
 };
 use reverie_store::chat_history::Source;
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,13 @@ pub struct OfficeChatWindowRoom {
     pub visible_ids: Option<Vec<String>>,
     /// Exact JSON.stringify records separated by LF, which cannot occur unescaped in a record.
     pub message_rows: Buffer,
+}
+
+#[napi(object)]
+pub struct OfficeRoomRetirement {
+    pub file: String,
+    pub expected: Option<String>,
+    pub wire: String,
 }
 
 impl OfficeChatWindow {
@@ -147,15 +154,45 @@ impl OfficeChatDatabase {
         window: OfficeChatWindow,
         at: f64,
         default_week: String,
+        retirement: Option<OfficeRoomRetirement>,
     ) -> napi::Result<String> {
-        reply(self.store_mut()?.sync_window(
-            window.view()?,
-            Some(Journal {
-                archive: archive.selected(),
-                at,
-                default_week,
-            }),
-        ))
+        let journal = Journal {
+            archive: archive.selected(),
+            at,
+            default_week,
+        };
+        let store = self.store_mut()?;
+        let input = window.view()?;
+        if let Some(retirement) = retirement {
+            return reply(store.commit_room_retirement(
+                input,
+                journal,
+                Retirement {
+                    file: Path::new(&retirement.file),
+                    expected: retirement.expected.as_deref(),
+                    wire: &retirement.wire,
+                },
+            ));
+        }
+        reply(store.sync_window(input, Some(journal)))
+    }
+
+    #[napi]
+    pub fn recover_room_retirement(
+        &mut self,
+        archive: &OfficeChatArchive,
+        file: String,
+        at: f64,
+        default_week: String,
+    ) -> napi::Result<Option<String>> {
+        let journal = Journal {
+            archive: archive.selected(),
+            at,
+            default_week,
+        };
+        self.store_mut()?
+            .recover_room_retirement(Path::new(&file), journal)
+            .map_err(store_error)
     }
 
     #[napi]

@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { homedir } from 'node:os';
 import { safeRmHomeTree } from './mocks/index.js';
 
+import { startBehindFront } from './helpers/front.js';
 const CASES_DIR = join(homedir(), 'reverie-cases');
 
 /**
@@ -18,7 +19,7 @@ describe('Integration Flows', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -263,7 +264,6 @@ describe('Integration Flows', () => {
       expect(statusData.data.sessions).toBeDefined();
       expect(Array.isArray(statusData.data.sessions)).toBe(true);
       expect(statusData.data.scheduledRuns).toBeDefined();
-      expect(statusData.data.respawnStatus).toBeDefined();
       expect(statusData.data.timestamp).toBeDefined();
 
       // Verify our session is in the list
@@ -282,7 +282,7 @@ describe('SSE Event Flow', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 

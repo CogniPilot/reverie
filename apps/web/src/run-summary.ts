@@ -6,8 +6,7 @@
  *
  * Features:
  * - Event timeline with severity levels
- * - Aggregated statistics (respawn cycles, tokens, active time, etc.)
- * - State stuck detection (warning when state doesn't change for extended periods)
+ * - Aggregated statistics (tokens, active time, etc.)
  * - Token milestone tracking (every 50k tokens)
  *
  * @module run-summary
@@ -22,7 +21,6 @@ import {
   RunSummaryStats,
   createInitialRunSummaryStats,
 } from './types.js';
-import { CLEANUP_CHECK_INTERVAL_MS } from './config/server-timing.js';
 
 /** Maximum events to keep per session (FIFO trimming) */
 const MAX_EVENTS = 1000;
@@ -32,12 +30,6 @@ const TRIM_TO_EVENTS = 800;
 
 /** Token milestone interval (track every N tokens) */
 const TOKEN_MILESTONE_INTERVAL = 50000;
-
-/** State stuck warning threshold (ms) */
-const STATE_STUCK_WARNING_MS = 10 * 60 * 1000; // 10 minutes
-
-/** State stuck check interval (ms) */
-const STATE_STUCK_CHECK_INTERVAL = CLEANUP_CHECK_INTERVAL_MS;
 
 /**
  * Tracks events and statistics for a session's run summary.
@@ -62,21 +54,12 @@ export class RunSummaryTracker {
   private events: RunSummaryEvent[] = [];
   private stats: RunSummaryStats;
 
-  // State tracking for stuck detection
-  private currentState: string | null = null;
-  private stateEnteredAt: number | null = null;
-  private stateStuckCheckTimer: NodeJS.Timeout | null = null;
-  private stateStuckWarned: boolean = false;
-
   // Token tracking for milestones
   private lastTokenMilestone: number = 0;
 
   // Active/idle time tracking
   private isCurrentlyActive: boolean = false;
   private lastStatusChangeAt: number;
-
-  // Respawn cycle tracking
-  private inRespawnCycle: boolean = false;
 
   constructor(sessionId: string, sessionName: string = '') {
     this.sessionId = sessionId;
@@ -85,9 +68,6 @@ export class RunSummaryTracker {
     this.lastUpdatedAt = this.startedAt;
     this.lastStatusChangeAt = this.startedAt;
     this.stats = createInitialRunSummaryStats();
-
-    // Start state stuck detection
-    this.startStateStuckDetection();
   }
 
   /**
@@ -119,37 +99,6 @@ export class RunSummaryTracker {
     }
 
     return event;
-  }
-
-  /**
-   * Record a state change (for respawn controller states).
-   */
-  recordStateChange(newState: string, details?: string): void {
-    const oldState = this.currentState;
-
-    // Check if entering or leaving a respawn cycle
-    if (newState === 'sending_update' && !this.inRespawnCycle) {
-      this.inRespawnCycle = true;
-      this.addEvent('respawn_cycle_started', 'info', 'Respawn cycle started', details);
-    } else if (newState === 'watching' && this.inRespawnCycle && oldState !== 'watching') {
-      this.inRespawnCycle = false;
-      this.stats.totalRespawnCycles++;
-      this.addEvent('respawn_cycle_completed', 'success', 'Respawn cycle completed', details);
-    }
-
-    // Record state transition
-    if (oldState && oldState !== newState) {
-      this.stats.stateTransitions++;
-      this.addEvent('respawn_state_change', 'info', `State: ${oldState} → ${newState}`, details, {
-        from: oldState,
-        to: newState,
-      });
-    }
-
-    // Update state tracking
-    this.currentState = newState;
-    this.stateEnteredAt = Date.now();
-    this.stateStuckWarned = false;
   }
 
   /**
@@ -222,21 +171,6 @@ export class RunSummaryTracker {
   }
 
   /**
-   * Record an AI idle check result.
-   */
-  recordAiCheckResult(verdict: string, confidence?: number): void {
-    this.stats.aiCheckCount++;
-    const isIdle = verdict === 'IDLE';
-    this.addEvent(
-      'ai_check_result',
-      isIdle ? 'success' : 'info',
-      `AI check: ${verdict}`,
-      confidence !== undefined ? `Confidence: ${confidence}%` : undefined,
-      { verdict, confidence }
-    );
-  }
-
-  /**
    * Record an auto-compact event.
    */
   recordAutoCompact(tokens: number, threshold: number): void {
@@ -260,15 +194,6 @@ export class RunSummaryTracker {
       `Tokens: ${this.formatTokens(tokens)} / Threshold: ${this.formatTokens(threshold)}`,
       { tokens, threshold }
     );
-  }
-
-  /**
-   * Record a Ralph completion detection.
-   */
-  recordRalphCompletion(phrase: string): void {
-    this.addEvent('ralph_completion', 'success', 'Ralph completion detected', `Phrase: ${phrase}`, {
-      phrase,
-    });
   }
 
   /**
@@ -372,39 +297,7 @@ export class RunSummaryTracker {
     this.sessionName = name;
   }
 
-  /**
-   * Stop tracking and clean up.
-   */
-  stop(): void {
-    if (this.stateStuckCheckTimer) {
-      clearInterval(this.stateStuckCheckTimer);
-      this.stateStuckCheckTimer = null;
-    }
-  }
-
   // ========== Private Methods ==========
-
-  private startStateStuckDetection(): void {
-    this.stateStuckCheckTimer = setInterval(() => {
-      if (!this.currentState || !this.stateEnteredAt || this.stateStuckWarned) {
-        return;
-      }
-
-      const timeInState = Date.now() - this.stateEnteredAt;
-      if (timeInState >= STATE_STUCK_WARNING_MS) {
-        this.stateStuckWarned = true;
-        const minutes = Math.floor(timeInState / 60000);
-        this.stats.warningCount++;
-        this.addEvent(
-          'state_stuck',
-          'warning',
-          `State stuck: ${this.currentState}`,
-          `In state for ${minutes}+ minutes`,
-          { state: this.currentState, durationMs: timeInState }
-        );
-      }
-    }, STATE_STUCK_CHECK_INTERVAL);
-  }
 
   private formatTokens(tokens: number): string {
     if (tokens >= 1000000) {

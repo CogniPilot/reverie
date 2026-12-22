@@ -4044,6 +4044,26 @@ describe('editing your own messages and pinning', () => {
     expect((h.document.querySelector('[data-msg-id="m5"] .ca-edited') as HTMLElement).textContent).toBe('(edited)');
   });
 
+  it('keeps typing focus and the caret in the edit box when the feed redraws', async () => {
+    const h = await createHarness({ sessions, rooms: rooms() });
+    item(h, 'm1', 'Edit message').click();
+    let box = h.document.querySelector('[data-msg-id="m1"] .ca-edit-input') as HTMLTextAreaElement;
+    box.focus();
+    box.value = 'half a thought';
+    box.dispatchEvent(new h.window.Event('input', { bubbles: true }));
+    box.setSelectionRange(4, 6);
+    h.app._chatApp.renderFeed(); // the room poll, every few seconds
+    box = h.document.querySelector('[data-msg-id="m1"] .ca-edit-input') as HTMLTextAreaElement;
+    expect(h.document.activeElement).toBe(box);
+    expect([box.selectionStart, box.selectionEnd]).toEqual([4, 6]);
+    // An edit box the person had left keeps its draft but does not take focus back.
+    box.blur();
+    h.app._chatApp.renderFeed();
+    box = h.document.querySelector('[data-msg-id="m1"] .ca-edit-input') as HTMLTextAreaElement;
+    expect(h.document.activeElement).not.toBe(box);
+    expect(box.value).toBe('half a thought');
+  });
+
   it('Escape cancels, an unchanged text sends nothing, an empty one is refused, and the draft survives a redraw', async () => {
     const h = await createHarness({ sessions, rooms: rooms() });
     item(h, 'm1', 'Edit message').click();

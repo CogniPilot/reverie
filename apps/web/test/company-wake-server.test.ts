@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { WebServer } from '../src/web/server.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { SseEvent } from '../src/web/sse-events.js';
 import type { Session } from '../src/session.js';
 import type { StateStore } from '../src/state-store.js';
@@ -10,7 +11,7 @@ type CleanupServer = {
   app: FastifyInstance;
   sessions: Map<string, Session>;
   store: StateStore;
-  cleaningUp: Set<string>;
+  cleaningUp: Pick<ReadonlySet<string>, 'has' | 'size'>;
   companyService: {setDesiredRunning: (...args: unknown[]) => Promise<void>};
   tabLayouts: Pick<TabLayoutService, 'markRestorationComplete'> & {withOwner: (owner: string, task: () => Promise<void>) => Promise<void>};
   cleanupSession: (id: string, kill: boolean, reason: string, expected: {session: Session; owner: string | undefined}) => Promise<void>;
@@ -24,8 +25,7 @@ function serverFixture() {
   const stop = vi.fn(async () => {});
   const runtime = { markClosing };
   const server = Object.assign(Object.create(WebServer.prototype), {
-    cleaningUp: new Set(),
-    killingSessions: new Set(),
+    cleaningUp: new (nativeOffice().OfficeSessionCleanupFlights)(),
     sessions: new Map([['runtime', runtime]]),
     companyService: { setDesiredRunning: save },
     _doCleanupSession: stop,

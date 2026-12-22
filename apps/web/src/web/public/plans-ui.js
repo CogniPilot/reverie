@@ -508,7 +508,7 @@ Object.assign(ReverieApp.prototype, {
     status.textContent = `${logins.length} sign-in${logins.length !== 1 ? 's' : ''} started.`;
     status.className = 'signin-status';
     for (const view of logins) this._addSignInPanel(view, state);
-    for (const err of errors) this._addSignInPanel({ state: 'failed', message: err }, state);
+    for (const err of errors) this._addSignInPanel({ ...err, state: 'failed', message: err.error }, state);
     if (logins.length) {
       state.timer = setInterval(() => this._pollSignInAll(), 1500);
       this._pollSignInAll();

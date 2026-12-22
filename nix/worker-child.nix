@@ -7,7 +7,7 @@ in
 pkgs.runCommand "reverie-worker-child-0.1.0" {
   meta = {
     description = "Fixed-purpose native in-worker launch record and pane lifecycle";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 } ''

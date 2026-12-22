@@ -54,8 +54,8 @@ disappear in the dashboard while it works.
   session.
 - **It will not** answer another session's permission prompt on your behalf. It surfaces the
   question instead.
-- **Deleting a case** (which erases a real directory of your code), bulk kills, respawn,
-  Ralph, cron, orchestrator, and settings writes all require you to ask, naming the target.
+- **Deleting a case** (which erases a real directory of your code), bulk kills, cron,
+  and settings writes all require you to ask, naming the target.
 
 Turning the setting back off **does not remove already-injected copies**, because a
 create-time sweep would yank the skill out from under other live sessions sharing that

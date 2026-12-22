@@ -4,7 +4,7 @@ use super::{
     office_identity,
 };
 use crate::owner_sessions::SESSION_LOCK_WAIT;
-use reverie_owner_sessions::{BrowserTicket, OfficeSessions};
+use reverie_owner_sessions::{BrowserInputScope, BrowserTicket, OfficeSessions};
 use reverie_store::owner_account::{Policy, devices::DeviceView, status};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -12,7 +12,7 @@ use std::io;
 use tokio::{sync::Mutex, time::timeout};
 
 // Fifty escaped device labels can exceed the normal request frame size.
-const MAX_READ_REPLY: usize = 64 * 1024;
+pub(super) const MAX_READ_REPLY: usize = 64 * 1024;
 
 pub(crate) struct CurrentStatus {
     pub(crate) scope: String,
@@ -33,6 +33,36 @@ pub(crate) async fn current_status(
     Ok(read_status(reader, ticket.scope())
         .await?
         .and_then(|account| admit_status(sessions, ticket, account)))
+}
+
+/// Combine a new account snapshot with the credential that originally opened the journal.
+pub(crate) async fn browser_input_scope(
+    reader: &Reader,
+    sessions: &Mutex<OfficeSessions>,
+    token: Option<&str>,
+) -> Result<Option<BrowserInputScope>, ()> {
+    let ticket = {
+        let mut sessions = timeout(SESSION_LOCK_WAIT, sessions.lock())
+            .await
+            .map_err(|_| ())?;
+        observed_ticket(&mut sessions, token, &[])
+    };
+    let Some(ticket) = ticket else {
+        return Ok(None);
+    };
+    let scope = ticket.scope().to_owned();
+    let current = reader
+        .read_from(move |root| office_identity::signin::current(root, scope).map_err(|_| ()))
+        .await?;
+    let Some(current) = current else {
+        return Ok(None);
+    };
+    let sessions = timeout(SESSION_LOCK_WAIT, sessions.lock())
+        .await
+        .map_err(|_| ())?;
+    sessions
+        .input_scope(&ticket, now_ms(), current.session())
+        .map_err(|_| ())
 }
 
 /// Mutation admission releases the shared session registry while it reads the account.
@@ -196,7 +226,6 @@ pub(crate) async fn devices(
 #[serde(rename_all = "camelCase")]
 enum View {
     Status,
-    Devices,
 }
 
 #[derive(Deserialize)]
@@ -243,9 +272,6 @@ impl Query {
                 .await
                 .map_err(|()| ReadRefusal::Unavailable),
             ),
-            View::Devices => {
-                reply(devices(reader, sessions, token.as_deref(), &self.blocked_scopes).await)
-            }
         }
     }
 }
@@ -264,10 +290,5 @@ fn reply<T: Serialize>(result: Result<T, ReadRefusal>) -> io::Result<String> {
             Receipt::Refused { status, error }
         }
     };
-    let reply = serde_json::to_string(&receipt).map_err(io::Error::other)?;
-    if reply.len() <= MAX_READ_REPLY {
-        return Ok(reply);
-    }
-    let (status, error) = ReadRefusal::Unavailable.http();
-    serde_json::to_string(&Receipt::<()>::Refused { status, error }).map_err(io::Error::other)
+    serde_json::to_string(&receipt).map_err(io::Error::other)
 }

@@ -13,7 +13,7 @@ let
   ancestors = file: let parts = lib.splitString "/" file; in
     lib.genList (count: lib.concatStringsSep "/" (lib.take (count + 1) parts)) (builtins.length parts - 1);
   selected = lib.genAttrs ([
-    "THIRD_PARTY_NOTICES.md" "apps/web/LICENSE"
+    "THIRD_PARTY_NOTICES.md" "LICENSE" "LICENSE-MIT" "NOTICE" "apps/web/LICENSE-Codeman"
     "apps/web/package.json" "apps/web/package-lock.json" "apps/web/tsconfig.json"
     "apps/web/scripts/build-worker-client.mts"
   ] ++ imported) (_: true);
@@ -48,6 +48,6 @@ let
 in pkgs.runCommand "reverie-worker-client-bundle" {} ''
   ${node}/bin/node --experimental-strip-types ${source}/apps/web/scripts/build-worker-client.mts \
     --entry ${source}/apps/web/src/worker-client-cli.ts \
-    --esbuild ${pkgs.esbuild}/bin/esbuild --node ${node}/bin/node --source ${source} \
+    --esbuild ${pkgs.esbuild}/bin/esbuild --source ${source} \
     --modules ${modules}/node_modules --output "$out"
 ''

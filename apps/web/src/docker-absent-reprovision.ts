@@ -48,6 +48,7 @@ import {
   requireReprovisionEphemeralLayout,
   requireReprovisionSource,
 } from './docker-absent-reprovision-source.js';
+import { dockerStorageHolderEnded } from './docker-leftover-cleanup-data.js';
 import {
   captureDockerAbsentSessionRetirement,
   dockerAbsentSessionReference,
@@ -56,6 +57,25 @@ function refuse(code: string, cause?: unknown): never {
   throw new DockerEmployeeContinuationError(code, 409, cause === undefined ? undefined : { cause });
 }
 const cid = /^[a-f0-9]{64}$/;
+/** The part of a storage holder's inspect that tells whether it ended and what it mounts. */
+const storageHolderInspect = z
+  .object({
+    Id: z.string(),
+    Name: z.string(),
+    State: z
+      .object({
+        Status: z.string(),
+        Running: z.boolean(),
+        Paused: z.boolean(),
+        Restarting: z.boolean(),
+        Dead: z.boolean(),
+        Pid: z.number(),
+      })
+      .passthrough(),
+    Config: z.object({ Labels: z.record(z.string(), z.string()).nullable() }).passthrough(),
+    Mounts: z.array(z.object({ Type: z.string(), RW: z.boolean() }).passthrough()).max(8),
+  })
+  .passthrough();
 export interface DockerAbsentReprovisionConfiguration {
   readonly deployment: string;
   readonly boxId: string;
@@ -703,15 +723,55 @@ export class DockerAbsentReprovision {
       refuse('DOCKER_REPROVISION_SOURCE_STARTED');
   }
   /** Storage holders are labelled by employee. Each one must already belong to
-   * this journal; they hold read-only directory handles and are left in place. */
+   * this journal; they hold read-only directory handles and are left in place.
+   *
+   * One that no record names is accounted for when it has ended (`#endedHolder`): it holds nothing open, so it
+   * stands in no laptop's way, and the owner's leftover cleanup removes exactly such holders. Every other unnamed
+   * holder still stops the rebuild. All of them stay in the returned listing, so the scope covers them. */
   async #helpers(employeeId: string, known: readonly string[]): Promise<string[]> {
     const listed = await this.#containers([
       'label=reverie.box.storage.employee=' + employeeId,
       'label=reverie.box.storage.box=' + this.configuration.boxId,
     ]);
-    const foreign = listed.filter((id) => !known.includes(id)).sort();
+    const current = new Set(
+      (this.company.store.snapshot().dockerEmployeeContinuations ?? [])
+        .filter((row) => row.employeeId === employeeId)
+        .map((row) => row.request.operationId)
+    );
+    const foreign: string[] = [];
+    for (const id of listed.filter((value) => !known.includes(value)).sort())
+      if (!(await this.#endedHolder(id, employeeId, current))) foreign.push(id);
     if (foreign.length) refuse('DOCKER_REPROVISION_HELPER_FOREIGN', { foreignHelpers: foreign });
     return listed.sort();
+  }
+  /** An unnamed storage holder of this employee and box, of no current operation, that ended or never started. */
+  async #endedHolder(id: string, employeeId: string, current: ReadonlySet<string>): Promise<boolean> {
+    let row: z.infer<typeof storageHolderInspect>;
+    try {
+      const rows = z.array(storageHolderInspect).length(1).parse(JSON.parse(await this.command.run(['container', 'inspect', id])));
+      row = rows[0]!;
+    } catch {
+      return false;
+    }
+    const labels = row.Config.Labels ?? {},
+      operation = labels['reverie.box.storage.operation'];
+    return (
+      row.Id === id &&
+      labels['reverie.box.storage.employee'] === employeeId &&
+      labels['reverie.box.storage.box'] === this.configuration.boxId &&
+      typeof operation === 'string' &&
+      !current.has(operation) &&
+      row.Name === '/reverie-boxed-storage-' + dockerContinuationDigest([this.configuration.boxId, 'storage-holder', operation]) &&
+      dockerStorageHolderEnded({
+        status: row.State.Status,
+        running: row.State.Running,
+        paused: row.State.Paused,
+        restarting: row.State.Restarting,
+        dead: row.State.Dead,
+        pid: row.State.Pid,
+      }) &&
+      row.Mounts.every((mount) => mount.Type === 'bind' && mount.RW === false)
+    );
   }
   /** Storage holders of the laptop records that this employee's plan moves replaced.
    *

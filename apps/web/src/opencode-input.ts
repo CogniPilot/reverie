@@ -13,6 +13,7 @@
  *  3. Before Enter, a pane whose footer says it is in shell mode gets Escape, which keeps the text and returns to normal mode.
  */
 import { markTypedUnsent, submitAndConfirm, waitForPasteSettle, writeGateOpen, type SubmitSettleIo, type TurnSignals } from './submit-settle.js';
+import type { NativeTerminalCommand } from './owner-auth/native-module.js';
 
 /** The fullwidth exclamation mark that stands in for "!". */
 export const FULLWIDTH_BANG = '！';
@@ -40,8 +41,8 @@ export function pasteDeliveryEnabled(env: Record<string, string | undefined> = p
 
 /** What typing needs from the multiplexer; injected so the sequence can be tested without tmux. */
 export interface OpencodeTypingIo {
-  /** Run one tmux command (arguments, not a shell string). `stdin` is given to the command. */
-  tmux(args: string[], stdin?: string): Promise<void>;
+  /** Issue one input operation on the admitted pane. */
+  write(command: NativeTerminalCommand): Promise<void>;
   /** The pane's visible text, or null when unknown. */
   capture(): string | null;
   /** The same read off the event loop, for the polls that only watch the pane (`SubmitSettleIo.captureAsync`). */
@@ -51,7 +52,6 @@ export interface OpencodeTypingIo {
 }
 
 export interface OpencodeTypingOptions {
-  target: string;
   /** Text without its Enter. */
   text: string;
   /** Press Enter after the text. */
@@ -106,19 +106,19 @@ export async function typeIntoOpencode(io: OpencodeTypingIo, opts: OpencodeTypin
   };
   if (text) {
     if (opts.paste) {
-      await io.tmux(['load-buffer', '-b', opts.buffer, '-'], text);
+      await io.write({ kind: 'stage', buffer: opts.buffer, text });
       // Staging the buffer types nothing; a gate that closed meanwhile gets nothing pasted (the buffer is dropped, unused).
       if (!writeGateOpen()) {
-        await io.tmux(['delete-buffer', '-b', opts.buffer]).catch(() => {});
+        await io.write({ kind: 'discard', buffer: opts.buffer }).catch(() => {});
         return 'not-written';
       }
-      await io.tmux(['paste-buffer', '-p', '-d', '-b', opts.buffer, '-t', opts.target]);
+      await io.write({ kind: 'paste', buffer: opts.buffer });
     } else {
-      await io.tmux(['send-keys', '-t', opts.target, '-l', text]);
+      await io.write({ kind: 'literal', text });
     }
   }
   if (!opts.enter) return 'sent';
-  const enterIo: SubmitSettleIo = { ...io, sendEnter: () => io.tmux(['send-keys', '-t', opts.target, 'Enter']) };
+  const enterIo: SubmitSettleIo = { ...io, sendEnter: () => io.write({ kind: 'enter' }) };
   // A long line is a paste to OpenCode: Enter waits for it to settle, or it is folded into the paste chip.
   await waitForPasteSettle(enterIo, text.length, opts.paste ? PASTE_SETTLE_MS : KEYS_SETTLE_MS);
   // A person who typed a leading "!" meant shell mode: leave it be.
@@ -127,7 +127,7 @@ export async function typeIntoOpencode(io: OpencodeTypingIo, opts: OpencodeTypin
       if (escapes >= MAX_ESCAPES) return 'blocked';
       if (!writeGateOpen()) return withheld();
       // Back to normal mode with the text kept; then, a beat later and only once the footer agrees, Enter.
-      await io.tmux(['send-keys', '-t', opts.target, 'Escape']);
+      await io.write({ kind: 'escape' });
       await io.sleep(ESCAPE_SETTLE_MS);
     }
   }

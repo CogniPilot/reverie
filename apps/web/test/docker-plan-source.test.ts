@@ -1,16 +1,34 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import vm from 'node:vm';
 import { spawnSync } from 'node:child_process';
-import { DOCKER_PLAN_INIT_PROGRAM } from '../src/docker-plan-source.js';
-import { dockerPlanSourceFixture as fixture } from './helpers/docker-plan-source-fixture.js';
+import { DOCKER_NATIVE_PROVIDER_PROBE } from '../src/docker-employee-provider-view-native.js';
+import { dockerPlanSourceFixture as fixture, PLAN_INIT_ROLE } from './helpers/docker-plan-source-fixture.js';
 const hex = (c: string) => c.repeat(64),
   uuid = (n: number) => n.toString().padStart(8, '0') + '-0000-4000-8000-000000000001';
 describe('native plan source observation independent of disposable viewer', () => {
+  it('uses the fixed native init role twice for its bound image', async () => {
+    const f = fixture(true, undefined, 'v1');
+    const proof = await f.reader.capture(f.row, f.binding, () => {}, true);
+    expect(proof.observation(f.row, f.binding)).toMatchObject({ init: { startTicks: '123' } });
+    const commands = vi.mocked(f.command.run).mock.calls.map(([args]) => args);
+    expect(commands.filter((args) => args.includes(PLAN_INIT_ROLE)).map((args) => args.slice(-3)))
+      .toEqual(Array.from({ length: 2 }, () => [f.binding.containerId, DOCKER_NATIVE_PROVIDER_PROBE, PLAN_INIT_ROLE]));
+    expect(commands.some((args) => args.includes('-e'))).toBe(false);
+  });
+  it('holds a labelled source when its declared native probe fails', async () => {
+    const f = fixture(true, undefined, 'v1');
+    const original = vi.mocked(f.command.run).getMockImplementation()!;
+    vi.mocked(f.command.run).mockImplementation(async (args) => {
+      if (args.includes(PLAN_INIT_ROLE)) throw Error('native unavailable');
+      return original(args);
+    });
+    await expect(f.reader.capture(f.row, f.binding, () => {}, true)).rejects.toThrow('DOCKER_PLAN_SOURCE_UNCONFIRMED');
+    expect(vi.mocked(f.command.run).mock.calls.some(([args]) => args.includes('-e'))).toBe(false);
+  });
   it('keeps actual dynamic-loader output from corrupting the fixed init JSON', async () => {
     const f = fixture();
     const original = vi.mocked(f.command.run).getMockImplementation()!;
     vi.mocked(f.command.run).mockImplementation(async (args) => {
-      if (!args.includes(DOCKER_PLAN_INIT_PROGRAM)) return original(args);
+      if (args.at(-1) !== PLAN_INIT_ROLE) return original(args);
       const env: Record<string, string> = {};
       for (let i = 1; args[i] === '--env'; i += 2) {
         const value = args[i + 1]!;
@@ -40,7 +58,7 @@ describe('native plan source observation independent of disposable viewer', () =
     const f = fixture();
     const original = vi.mocked(f.command.run).getMockImplementation()!;
     vi.mocked(f.command.run).mockImplementation(async (args) =>
-      args.includes(DOCKER_PLAN_INIT_PROGRAM) ? output : original(args)
+      args.at(-1) === PLAN_INIT_ROLE ? output : original(args)
     );
     const error = await f.reader.capture(f.row, f.binding, () => {}, true).catch((error: unknown) => error);
     expect(error).toMatchObject({ code: 'DOCKER_PLAN_SOURCE_UNCONFIRMED', message: 'DOCKER_PLAN_SOURCE_UNCONFIRMED' });
@@ -309,55 +327,4 @@ describe('native source fact origin after image qualification', () => {
       expect(f.command.create).not.toHaveBeenCalled();
     }
   );
-});
-
-describe('fixed init read program', () => {
-  function run(change?: string) {
-    let reads = 0,
-      output = '';
-    const fs = {
-      statfsSync: () => ({ type: change === 'proc' ? 0 : 0x9fa0 }),
-      lstatSync: (path: string) => ({
-        uid: 0,
-        mode: path.endsWith('/node') ? 0o555 : 0o755,
-        isDirectory: () => !path.endsWith('/node'),
-        isFile: () => path.endsWith('/node'),
-      }),
-      readFileSync: (path: string) => {
-        if (path.endsWith('/status'))
-          return (
-            'NoNewPrivs:\t' +
-            (change === 'nnp' ? '0' : '1') +
-            '\n' +
-            ['CapInh', 'CapPrm', 'CapEff', 'CapAmb']
-              .map((k) => k + ':\t' + (change === 'caps' ? '1' : '0000000000000000'))
-              .join('\n')
-          );
-        reads++;
-        return (
-          '1 (init) ' + ['S', ...Array<string>(18).fill('0'), change === 'birth' && reads > 1 ? '456' : '123'].join(' ')
-        );
-      },
-    };
-    vm.runInNewContext(DOCKER_PLAN_INIT_PROGRAM, {
-      require: (name: string) => {
-        if (name !== 'node:fs') throw Error('unexpected import');
-        return fs;
-      },
-      process: {
-        stdout: {
-          write: (s: string) => {
-            output += s;
-          },
-        },
-      },
-    });
-    return output;
-  }
-  it('reads exact procfs init birth twice without writes, tmux or provider dispatch', () => {
-    expect(run()).toBe('{"startTicks":"123"}\n');
-  });
-  it.each(['proc', 'nnp', 'caps', 'birth'])('refuses %s mismatch with no receipt', (change) => {
-    expect(() => run(change)).toThrow();
-  });
 });

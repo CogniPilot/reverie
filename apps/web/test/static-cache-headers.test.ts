@@ -22,6 +22,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 /**
  * Fetch and fully drain the body. Both halves matter for teardown: an unconsumed
  * body leaves undici holding the socket, and a pooled keep-alive socket makes
@@ -39,7 +40,7 @@ describe('static asset Cache-Control headers', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 

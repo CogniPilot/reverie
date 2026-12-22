@@ -1,4 +1,12 @@
 import { guardedCallback } from './utils/guarded-callback.js';
+import {
+  nativeOffice,
+  type NativePlanAbandonmentRecord,
+  type NativePlanMoveIntent,
+  type NativePlanMoveLease,
+  type NativePlanMovePreparationReply,
+  type NativePlanMovePreparationStep,
+} from './owner-auth/native-module.js';
 import type { PlanMoveDockerActor, PlanMoveDockerJournalStore } from './plan-move-docker.js';
 import { dockerPlanMoveNotIssuedOf } from './plan-move-store.js';
 import {
@@ -7,14 +15,14 @@ import {
 } from './docker-plan-disjoint-generation.js';
 import { dockerContinuationDigest } from './docker-employee-continuation.js';
 import type { DockerEmployeeContinuationRecord } from './docker-employee-continuation-data.js';
-import { dockerPlanMoveHandoffDigest, type DockerPlanMoveJournalState } from './docker-plan-move-data.js';
-import { createHash } from 'node:crypto';
+import type { DockerPlanMoveJournalState } from './docker-plan-move-data.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { assertResourceOperation, type ResourceOwnerBinding } from './resource-owner-authority.js';
 import { ResourceHistoricalSettlement } from './resource-native-client.js';
 import { accountReplacementProfile } from './utils/account-replacement-profile.js';
-import { reserveDockerPlanMove, runDockerPlanMove } from './plan-move-docker-runner.js';
+import { prepareDockerPlanSeed, runDockerPlanMove } from './plan-move-docker-runner.js';
 import { describeStartupScreen, type StartupScreenStatus } from './session-first-run-screens.js';
+import type { PlanMoveDestinationReservation } from './plan-move-destination.js';
 
 export type PlanMovePhase =
   | 'waiting'
@@ -126,6 +134,17 @@ export interface PlanMoveRecord {
   resourceOwnerScope?: string;
   resourcePhase?: PlanMoveResourcePhase;
 }
+function abandonmentEvidence(record: Readonly<PlanMoveRecord>): NativePlanAbandonmentRecord {
+  return {
+    key: { id: record.id, employee: record.employeeId, owner: record.owner },
+    requestDigest: record.requestDigest,
+    phase: record.phase,
+    docker: Boolean(record.dockerReplacement),
+    resource: Boolean(record.resourceIntent),
+    ownerAbandoned: record.dockerAbandonment?.reason === 'owner-abandoned',
+  };
+}
+
 export interface PlanMoveAbsentAbandonment {
   version: 1;
   reason: 'recorded-containers-absent';
@@ -150,9 +169,8 @@ export interface PlanMoveOwedHandoff {
   readonly employeeId: string;
   /** The session the move switched the employee to. */
   readonly sessionId: string;
-  /** The text the move would have typed, and the digest of the exact bytes. */
+  /** The text the move would have typed. */
   readonly text: string;
-  readonly digest: string;
   /** The move had begun to type it and never confirmed it. It must not be typed again. */
   readonly typed: boolean;
   /** When the move was closed. */
@@ -185,8 +203,11 @@ export interface PlanMovePort {
   withDecisionAuthority?(proof: unknown): PlanMoveExecutor;
   load(): Promise<PlanMoveRecord[]>;
   save(records: PlanMoveRecord[]): Promise<void>;
-  /** Move these finished records from the journal to its history file. Absent: the journal is never trimmed. */
-  archiveSettled?(ids: readonly string[]): Promise<void>;
+  /** Publish eligible history from the current journal. Returns only durably archived move IDs. */
+  archiveSettled?(
+    observations: readonly import('./owner-auth/native-module.js').NativePlanMoveRetentionObservation[],
+    activity: import('./owner-auth/native-module.js').NativePlanMoveActivity
+  ): Promise<readonly string[]>;
   snapshot(employeeId: string, owner?: string, purpose?: 'runtime-refresh'): Promise<PlanMoveSnapshot>;
   idle(sessionId: string, signal: AbortSignal): Promise<void>;
   create(input: PlanMoveInput, owner: string | undefined): Promise<string>;
@@ -273,7 +294,7 @@ export class PlanMoveAccountSnapshotChanged extends PlanMoveError {
 /** Deny-only: an uncertain operation never authorizes rollback, cleanup or another launch. */
 export class PlanMoveUnconfirmed extends PlanMoveError {}
 
-/** A step of a laptop move was given up by the step watch (`PLAN_MOVE_STEP_LIMITS`). What it had done is not known. */
+/** The step watch stopped waiting for a laptop move. Its last step may still have an effect. */
 export class PlanMoveStepTimedOut extends PlanMoveUnconfirmed {}
 
 /**
@@ -302,37 +323,6 @@ export interface PlanMoveStepLimits {
   readonly graceMs: number;
   readonly checkMs: number;
 }
-export const PLAN_MOVE_STEP_LIMITS: PlanMoveStepLimits = {
-  stallMs: 10 * 60_000,
-  phaseMs: {
-    waiting: 15 * 60_000,
-    creating: 15 * 60_000,
-    stopping: 15 * 60_000,
-    starting: 45 * 60_000,
-    checking: 45 * 60_000,
-  },
-  graceMs: 60_000,
-  checkMs: 15_000,
-};
-
-/** The sentence a move is held with once the step watch gave its step up. It says what is and is not known. */
-function stepTimedOutMessage(phase: PlanMovePhase, stalledMs: number | undefined, lastedMs: number): string {
-  const minutes = (ms: number) => Math.max(1, Math.round(ms / 60_000)),
-    step =
-      phase === 'recovery-required'
-        ? 'while it was being continued'
-        : phase === 'completed'
-          ? 'while the old terminal of the finished move was being retired'
-          : `in its “${phase}” step`;
-  return (
-    `The office stopped waiting for this move ${step}: ` +
-    (stalledMs !== undefined
-      ? `nothing came back from it for ${minutes(stalledMs)} minutes. `
-      : `that had lasted ${minutes(lastedMs)} minutes. `) +
-    'How far that step got is not known. The move is held as an office restart would leave it; nothing was repeated.'
-  );
-}
-
 /** What a candidate that is short of its composer was showing instead, when that is a screen the office can name. */
 export interface PlanMoveWaitingAt extends Pick<StartupScreenStatus, 'label' | 'kind' | 'answering'> {
   /** The owner-facing name of the session, e.g. "Stan's new session". */
@@ -372,11 +362,6 @@ export function planMoveTargetWorkingMessage(who: string): string {
   return `${who} is up and working on a turn; the move is finished at its next idle composer`;
 }
 
-/** How long a candidate's composer is waited for before the move asks for the owner. */
-export const PLAN_MOVE_COMPOSER_WAIT_MS = 120_000;
-/** How much longer it is waited for while the office is verifiably still answering a first-run screen. */
-export const PLAN_MOVE_FIRST_RUN_GRACE_MS = 60_000;
-
 /**
  * Whether a composer that was not ready may be read again, `elapsedMs` into the wait.
  *
@@ -385,37 +370,14 @@ export const PLAN_MOVE_FIRST_RUN_GRACE_MS = 60_000;
  * at the ordinary deadline, and the error that ends it names the screen.
  */
 export function planMoveComposerWaitContinues(error: PlanMoveComposerNotReady, elapsedMs: number): boolean {
-  if (elapsedMs < PLAN_MOVE_COMPOSER_WAIT_MS) return true;
-  return error.waitingAt?.answering === true && elapsedMs < PLAN_MOVE_COMPOSER_WAIT_MS + PLAN_MOVE_FIRST_RUN_GRACE_MS;
+  return nativeOffice().officePlanMoveComposerWait(elapsedMs, error.waitingAt?.answering === true);
 }
 
-/** How often, and after how long, a move that only lost a read is continued before it is held. */
-/** Journal size at which the oldest finished moves go to the history file, and the size that leaves. The store
- * refuses new moves at 100 records. */
-export const PLAN_MOVE_ARCHIVE_AT = 80;
-export const PLAN_MOVE_ARCHIVE_TO = 60;
-export const PLAN_MOVE_READ_RETRIES = 6;
-export const PLAN_MOVE_READ_RETRY_MS = 3_000;
-/** The move stopped at a read that timed out, came back empty or fell into a moment of change. */
-export function planMoveLostRead(error: string | undefined): boolean {
-  const text = error ?? '';
-  return (
-    /^(?:DOCKER_PLAN_SOURCE_UNCONFIRMED|DOCKER_RESOURCE_PROBE_DEADLINE|DOCKER_RESOURCE_OBSERVATION_CHANGED|Unexpected end of JSON input)$/.test(
-      text
-    ) ||
-    // Another laptop of the office went away while its first process was read.
-    /^Command failed: \/bin\/docker [^\n]* exec [a-f0-9]{64} \/bin\/cat \/proc\/1\/stat\s*$/.test(text) ||
-    // The Engine gave no answer for another laptop's record while the machine was busy; it said nothing, so no
-    // refusal is being retried.
-    /^Command failed: \/bin\/docker [^\n]* container inspect [a-f0-9]{64}\s*$/.test(text)
-  );
-}
 export class PlanMoves {
   readonly #recoveryOwner = true;
   private records = new Map<string, PlanMoveRecord>();
   private locked = new Set<string>();
-  private intents = new Set<string>();
-  private preparing = new Map<string, string>();
+  private readonly activity = new (nativeOffice().OfficePlanMoveActivity)();
   private coldLegacy = new Map<string, { raw: PlanMoveRecord; loaded: string }>();
   private aborts = new Map<string, AbortController>();
   private sourceRetirements = new Map<string, PlanMoveSourceViewRetirement>();
@@ -443,7 +405,7 @@ export class PlanMoves {
 
   constructor(
     private readonly port: PlanMovePort,
-    private readonly stepLimits: PlanMoveStepLimits = PLAN_MOVE_STEP_LIMITS
+    private readonly stepLimits?: PlanMoveStepLimits
   ) {}
 
   /**
@@ -460,20 +422,20 @@ export class PlanMoves {
   }
 
   private async readJournal(): Promise<void> {
-    const rows: Array<{ saved: PlanMoveRecord; record: PlanMoveRecord }> = [];
-    for (const saved of await this.port.load()) {
-      const record = {
+    const original = await this.port.load();
+    const observed = nativeOffice().officePlanMoveRestartPhases(
+      original.map(({ phase, resourceIntent }) => ({ phase, resource: resourceIntent !== undefined }))
+    );
+    const rows = original.map((saved, index) => {
+      const { phase, reason } = observed[index]!;
+      const record: PlanMoveRecord = {
         ...saved,
+        phase,
         ...(saved.resourceIntent ? { resourceIntent: resourceIntent(saved.resourceIntent) } : {}),
       };
-      if (record.resourceIntent || !['completed', 'failed'].includes(record.phase)) {
-        record.phase = 'recovery-required';
-        record.error ??= record.resourceIntent
-          ? 'Resource transactions require fresh native reconciliation after restart'
-          : 'The server restarted during this move; inspect both sessions before retrying';
-      }
-      rows.push({ saved, record });
-    }
+      if (reason != null) record.error ??= reason;
+      return { saved, record };
+    });
     for (const { saved, record } of rows) {
       if (record.phase === 'recovery-required') this.locked.add(record.employeeId);
       this.coldLegacy.set(record.id, { raw: structuredClone(saved), loaded: dockerContinuationDigest(record) });
@@ -486,38 +448,15 @@ export class PlanMoves {
    * journal cannot be read: no step can have started in this process before its journal was read.
    */
   stepsRunning(): boolean {
-    return this.aborts.size > 0 || this.intents.size > 0 || this.preparing.size > 0;
+    return this.activity.any();
   }
 
-  /**
-   * Keep room in the journal: once it holds PLAN_MOVE_ARCHIVE_AT records, the oldest finished moves go to the
-   * history file until PLAN_MOVE_ARCHIVE_TO remain. Each employee's newest finished move stays, and so does
-   * any move a step is still touching. A failure here leaves the journal as it was; the capacity check decides.
-   */
   private async archiveSettled(): Promise<void> {
-    if (!this.port.archiveSettled || this.records.size < PLAN_MOVE_ARCHIVE_AT) return;
-    const newest = new Map<string, PlanMoveRecord>();
-    for (const record of this.records.values())
-      if (['completed', 'failed'].includes(record.phase) && record.at >= (newest.get(record.employeeId)?.at ?? -1))
-        newest.set(record.employeeId, record);
-    const ids = [...this.records.values()]
-      .filter(
-        (record) =>
-          ['completed', 'failed'].includes(record.phase) &&
-          newest.get(record.employeeId) !== record &&
-          // A laptop rebuild finds the laptops an abandoned move left by this record, and an owed handoff is
-          // read from it; both stay until the rest of the office no longer reads them.
-          !record.dockerAbandonment &&
-          !(record.phase === 'failed' && record.dockerReplacement?.companyPublication) &&
-          !this.intents.has(record.id) &&
-          !this.aborts.has(record.id)
-      )
-      .sort((a, b) => a.at - b.at)
-      .slice(0, this.records.size - PLAN_MOVE_ARCHIVE_TO)
-      .map((record) => record.id);
-    if (!ids.length) return;
+    if (!this.port.archiveSettled || !nativeOffice().officePlanMoveRetentionNeeded(this.records.size)) return;
+    const observed = [...this.records.values()].map(({ id, phase }) => ({ id, phase }));
+    let ids: readonly string[];
     try {
-      await this.port.archiveSettled(ids);
+      ids = await this.port.archiveSettled(observed, this.activity);
     } catch {
       return;
     }
@@ -546,47 +485,29 @@ export class PlanMoves {
 
   private view(source: PlanMoveRecord): PlanMoveRecord {
     const {
-      dockerReplacement: _privateDockerJournal,
+      dockerReplacement: docker,
       dockerSettlementBudget: _privateSettlementBudget,
       restoredSource: _privateRestoredSource,
+      sourceViewRetirement: _storedRetirement,
+      handoffState: _storedHandoffState,
       ...record
     } = source;
-    delete record.sourceViewRetirement;
-    delete record.handoffState;
-    if (source.dockerReplacement) {
-      record.backend = 'docker';
-      const { companyPublication, handoff } = source.dockerReplacement;
-      if (companyPublication)
-        record.handoffState = handoff?.phase === 'submitted' ? 'delivered' : handoff ? 'unconfirmed' : 'owed';
-      const retirement = this.sourceRetirement(source);
-      if (retirement) record.sourceViewRetirement = retirement;
-      const idle = !this.aborts.has(record.id) && !this.intents.has(record.id);
-      record.allowedActions =
-        (record.phase === 'recovery-required' ||
-          (record.phase === 'completed' && retirement !== undefined && retirement.state !== 'completed')) &&
-        idle
-          ? // A held move can always be given up by its owner, whatever stopped it.
-            record.phase === 'recovery-required' && !record.resourceIntent && this.port.dockerJournal?.abandonOwner
-            ? ['continue-original', 'abandon']
-            : ['continue-original']
-          : [];
-    }
-    // A completion journal write is provisional while final native/audit fences
-    // are still pending. Readers must not turn that window into successful Apply.
-    if (record.phase === 'completed' && (this.aborts.has(record.id) || this.intents.has(record.id))) {
-      if (source.dockerReplacement) return { ...record, phase: 'checking' };
-      if (record.resourceIntent) return { ...record, phase: 'checking', resourcePhase: 'verifying' };
-      if (record.recoveryAction === 'adopt-existing') return { ...record, phase: 'checking' };
-    }
-    // An adoption keeps the held phase while its inspection and audit run: report it as checking, so a status read
-    // never offers a recovery that is already in flight.
-    if (
-      record.phase === 'recovery-required' &&
-      !record.resourceIntent &&
-      (this.aborts.has(record.id) || this.intents.has(record.id))
-    )
-      return { ...record, phase: 'checking' };
-    return { ...record };
+    const retirement = docker && this.sourceRetirement(source);
+    const projection = nativeOffice().officePlanMoveView({
+      phase: record.phase,
+      inFlight: this.activity.busy(record.id),
+      resourceIntent: Boolean(record.resourceIntent),
+      adoptingExisting: record.recoveryAction === 'adopt-existing',
+      docker: docker
+        ? {
+            companyPublished: Boolean(docker.companyPublication),
+            handoffSubmitted: docker.handoff ? docker.handoff.phase === 'submitted' : undefined,
+            retirementPending: retirement !== undefined && retirement.state !== 'completed',
+            canAbandon: Boolean(this.port.dockerJournal?.abandonOwner),
+          }
+        : undefined,
+    });
+    return { ...record, ...projection, ...(retirement && { sourceViewRetirement: retirement }) };
   }
 
   /** A viewer flight never completes/unlocks a move or permits provider creation. */
@@ -620,30 +541,29 @@ export class PlanMoves {
       record.newSession !== destination.sessionId ||
       record.sourceStopRequested !== true ||
       record.sourceCleanupVerified !== true ||
-      this.intents.has(record.id) ||
-      this.aborts.has(record.id)
+      this.activity.busy(record.id)
     )
       return simple(() => false);
     const fingerprint = JSON.stringify(record),
       id = record.id;
+    // The lease excludes adoption while the original journal remains held.
+    const lease = this.activity.reserve(id, employeeId, false);
+    if (!lease) return simple(() => false);
     const journalCurrent = () =>
       !closed &&
-      this.intents.has(id) &&
-      !this.aborts.has(id) &&
+      lease.current() &&
       this.records.get(id) === record &&
       JSON.stringify(record) === fingerprint &&
       this.locked.has(employeeId) &&
       [...this.records.values()].filter(
         (row) => row.employeeId === employeeId && !['completed', 'failed'].includes(row.phase)
       ).length === 1;
-    // Existing transaction single-flight excludes adoption while the original journal remains held.
-    this.intents.add(id);
     let runtimeCurrent: () => void,
       invalid = false;
     const close = () => {
       if (!closed) {
         closed = true;
-        this.intents.delete(id);
+        lease.close();
       }
     };
     const current = () => {
@@ -707,19 +627,18 @@ export class PlanMoves {
       !record ||
       record.owner !== owner ||
       record.phase !== 'recovery-required' ||
-      this.intents.has(record.id) ||
-      this.aborts.has(record.id) ||
+      this.activity.busy(record.id) ||
       performance.now() >= end
     )
       return simple(() => false);
     const fingerprint = JSON.stringify(record),
       id = record.id;
-    this.intents.add(id);
+    const lease = this.activity.reserve(id, employeeId, false);
+    if (!lease) return simple(() => false);
     const current = () =>
       !closed &&
       performance.now() < end &&
-      this.intents.has(id) &&
-      !this.aborts.has(id) &&
+      lease.current() &&
       this.locked.has(employeeId) &&
       this.records.get(id) === record &&
       JSON.stringify(record) === fingerprint &&
@@ -729,7 +648,7 @@ export class PlanMoves {
       close: () => {
         if (!closed) {
           closed = true;
-          this.intents.delete(id);
+          lease.close();
         }
       },
     });
@@ -756,11 +675,7 @@ export class PlanMoves {
   }
 
   private coldRows(employeeId: string, owner: string | undefined, ownId?: string): PlanMoveRecord[] {
-    if (
-      (this.preparing.has(employeeId) && this.preparing.get(employeeId) !== ownId) ||
-      [...this.aborts.keys()].some((id) => this.records.get(id)?.employeeId === employeeId)
-    )
-      this.assertUnlocked(employeeId, owner);
+    if (this.activity.takingLaptop(employeeId, ownId)) this.assertUnlocked(employeeId, owner);
     const rows = [...this.records.values()].filter(
       (row) => row.employeeId === employeeId && row.id !== ownId && !['completed', 'failed'].includes(row.phase)
     );
@@ -769,7 +684,7 @@ export class PlanMoves {
       rows.some(
         (row) =>
           !this.coldLegacy.has(row.id) ||
-          this.intents.has(row.id) ||
+          this.activity.busy(row.id) ||
           this.coldLegacy.get(row.id)!.loaded !== dockerContinuationDigest(row)
       )
     )
@@ -804,13 +719,12 @@ export class PlanMoves {
           (row) =>
             row.dockerReplacement ||
             row.phase !== 'recovery-required' ||
-            this.aborts.has(row.id) ||
-            this.intents.has(row.id)
+            this.activity.busy(row.id)
         )
         .map((row) => ({
           id: row.id,
           docker: !!row.dockerReplacement && row.owner === owner && !row.resourceIntent,
-          busy: this.aborts.has(row.id) || this.intents.has(row.id),
+          busy: this.activity.busy(row.id),
         }))
     );
   }
@@ -831,19 +745,37 @@ export class PlanMoves {
       throw new PlanMoveError('An open move for this employee requires its own recovery', 409);
     const closed: string[] = [];
     for (const { id } of open) {
-      const record = this.records.get(id)!;
+      const record = this.records.get(id);
       current();
-      const disk = await store.record(id);
-      current();
-      if (this.records.get(id) !== record || this.aborts.has(id) || this.intents.has(id) || !disk.dockerReplacement)
-        throw new PlanMoveError('The original Docker move flight changed', 409);
-      const saved = await store.abandonAbsent(id, disk.dockerReplacement, abandonment, current);
-      record.phase = saved.phase;
-      record.error = saved.error;
-      record.dockerReplacement = saved.dockerReplacement;
-      record.dockerSettlementBudget = saved.dockerSettlementBudget;
-      record.dockerAbandonment = saved.dockerAbandonment;
-      closed.push(id);
+      if (!record?.dockerReplacement || record.employeeId !== employeeId || record.owner !== owner || record.resourceIntent)
+        throw new PlanMoveError('The original Docker move changed', 409);
+      const lease = this.reserveActivity(record);
+      try {
+        const currentMove = () => {
+          current();
+          if (this.records.get(id) !== record || !lease.current())
+            throw new PlanMoveError('The original Docker move flight changed', 409);
+        };
+        const disk = await store.record(id);
+        currentMove();
+        if (
+          !disk.dockerReplacement ||
+          disk.employeeId !== employeeId ||
+          disk.owner !== owner ||
+          disk.requestDigest !== record.requestDigest ||
+          disk.resourceIntent
+        )
+          throw new PlanMoveError('The original Docker move changed', 409);
+        const saved = await store.abandonAbsent(id, disk.dockerReplacement, abandonment, currentMove);
+        record.phase = saved.phase;
+        record.error = saved.error;
+        record.dockerReplacement = saved.dockerReplacement;
+        record.dockerSettlementBudget = saved.dockerSettlementBudget;
+        record.dockerAbandonment = saved.dockerAbandonment;
+        closed.push(id);
+      } finally {
+        lease.close();
+      }
     }
     this.releaseLock(employeeId);
     return closed;
@@ -855,6 +787,12 @@ export class PlanMoves {
       )
     )
       this.locked.delete(employeeId);
+  }
+
+  private reserveActivity(record: PlanMoveRecord): NativePlanMoveLease {
+    const lease = this.activity.reserve(record.id, record.employeeId, false);
+    if (!lease) throw new PlanMoveError('The move is still active', 409);
+    return lease;
   }
 
   private assertUnlocked(employeeId: string, owner?: string): void {
@@ -889,7 +827,8 @@ export class PlanMoves {
     input: PlanMoveInput,
     owner?: string,
     executor: PlanMoveExecutor = this.port,
-    ownerAuthority?: ResourceOwnerBinding
+    ownerAuthority?: ResourceOwnerBinding,
+    destination?: PlanMoveDestinationReservation
   ): Promise<PlanMoveRecord> {
     // Capture references before the first await. No caller mutation may redirect
     // a queued transaction or silently turn a resource refresh into a plain one.
@@ -922,146 +861,124 @@ export class PlanMoves {
         (input.resourceOwnerScope !== undefined && typeof executor.completeResources !== 'function'))
     )
       throw new PlanMoveError('Resource refresh requires its fixed preparation and native verification actor', 503);
-    if (
-      (input.purpose !== undefined && input.purpose !== 'runtime-refresh') ||
-      (!input.purpose && input.runtimeDigest !== undefined)
-    )
-      throw new PlanMoveError('Unknown plan move purpose');
+    const intentWire = JSON.stringify(input);
+    const intent = nativeOffice().OfficePlanMoveIntent.parse(intentWire);
+    const purposeRefusal = intent.purposeRefusal();
+    if (purposeRefusal) throw new PlanMoveError(purposeRefusal);
     await this.init();
     checkOwnerScope();
-    const requestDigest = createHash('sha256')
-      .update(
-        JSON.stringify([
-          input.forceBusy,
-          ...(input.returnToOffice ? ['return-to-office'] : []),
-          input.handoff,
-          input.model ?? '',
-          input.targetMode ?? '',
-          ...(input.sessionGeneration === undefined ? [] : ['session-generation', input.sessionGeneration]),
-          ...(input.purpose ? [input.purpose, input.runtimeDigest] : []),
-          ...(input.resourceIntent
-            ? [
-                'resources-v1',
-                input.resourceIntent.operationId,
-                input.resourceIntent.reservationId,
-                input.resourceIntent.profileVersion,
-                input.resourceIntent.profileDigest,
-                input.resourceIntent.previewDigest,
-                ...(input.resourceOwnerScope === undefined ? [] : [input.resourceOwnerScope]),
-              ]
-            : []),
-        ])
-      )
-      .digest('hex');
-    const existing = this.records.get(input.id);
-    if (existing) {
-      if (
-        existing.owner !== owner ||
-        existing.employeeId !== input.employeeId ||
-        existing.oldSession !== input.sessionId ||
-        existing.toAccount !== input.toAccount ||
-        existing.fromAccount !== input.fromAccount ||
-        existing.purpose !== input.purpose ||
-        existing.requestDigest !== requestDigest
-      )
+    const existingMove = () => {
+      const existing = this.records.get(input.id);
+      if (!existing) return;
+      if (!intent.matchesRecord(JSON.stringify(existing), owner))
         throw new PlanMoveError('That move identifier belongs to another request');
       return this.view(existing);
-    }
-    if (this.intents.has(input.id)) throw new PlanMoveError('That move identifier is already being prepared');
+    };
+    const existing = existingMove();
+    if (existing) return existing;
+    if (this.activity.busy(input.id)) throw new PlanMoveError('That move identifier is already being prepared');
     let disjoint = await this.disjointAdmission(input.employeeId, owner, executor);
+    const concurrent = existingMove();
+    if (concurrent) return concurrent;
     if (!disjoint) this.assertUnlocked(input.employeeId, owner);
     if (disjoint)
       requireDockerPlanDisjointGeneration(disjoint, this.coldRows(input.employeeId, owner), input.employeeId, owner);
+    const lease = this.activity.reserve(input.id, input.employeeId, true);
+    if (!lease) throw new PlanMoveError('That move identifier or employee already has an active move');
     this.locked.add(input.employeeId);
-    this.preparing.set(input.employeeId, input.id);
-    this.intents.add(input.id);
-    try {
-      const snapshot = await executor.snapshot(input.employeeId, owner, input.purpose);
-      checkOwnerScope();
-      if (snapshot.sessionId !== input.sessionId || snapshot.account !== input.fromAccount)
-        throw new PlanMoveError('The employee or account changed; refresh before moving');
-      if (
-        snapshot.backend === 'docker' &&
-        input.sessionGeneration !== undefined &&
-        input.sessionGeneration !== snapshot.sessionGeneration
-      )
-        throw new PlanMoveError('The employee generation changed; refresh before moving');
-      if (input.purpose === 'runtime-refresh') {
-        if (
-          input.fromAccount !== input.toAccount ||
-          input.forceBusy ||
-          !input.handoff.trim() ||
-          !accountReplacementProfile(snapshot.mode) ||
-          (input.model !== undefined && input.model !== snapshot.model) ||
-          (input.targetMode !== undefined && input.targetMode !== snapshot.mode) ||
-          !input.runtimeDigest ||
-          !/^[a-f0-9]{64}$/.test(input.runtimeDigest) ||
-          snapshot.runtimeDigest !== input.runtimeDigest
-        )
-          throw new PlanMoveError('A runtime refresh requires the unchanged current plan, runtime and a safe handoff');
-      } else if (
-        input.fromAccount === input.toAccount &&
-        !(input.forceBusy && snapshot.backend === 'docker' && !snapshot.working)
-      ) {
-        throw new PlanMoveError('The employee is already on that plan');
-      }
-      await this.archiveSettled();
-      if (this.records.size >= 100) {
-        const oldest = [...this.records.values()].find(
-          (record) =>
-            ['completed', 'failed'].includes(record.phase) &&
-            !record.dockerReplacement &&
-            !this.intents.has(record.id) &&
-            !this.aborts.has(record.id)
-        );
-        if (!oldest) throw new PlanMoveError('The move registry is full; resolve outstanding moves first');
-        this.records.delete(oldest.id);
-      }
-      const record: PlanMoveRecord = {
-        id: input.id,
-        owner,
-        employeeId: input.employeeId,
-        name: snapshot.name,
-        oldSession: input.sessionId,
-        fromAccount: input.fromAccount,
-        toAccount: input.toAccount,
-        phase: 'waiting',
-        at: Date.now(),
-        requestDigest,
-        ...(input.purpose ? { purpose: input.purpose, runtimeDigest: input.runtimeDigest } : {}),
-        ...(input.resourceIntent ? { resourceIntent: input.resourceIntent } : {}),
-        ...(input.resourceOwnerScope === undefined ? {} : { resourceOwnerScope: input.resourceOwnerScope }),
-      };
-      if (snapshot.backend === 'docker') await reserveDockerPlanMove(record, input, executor, this.port.dockerJournal);
+    let destinationRefusal: { error: unknown } | undefined;
+    let attemptedDockerReservation: PlanMoveRecord | undefined;
+    let effectFailure: { error: unknown } | undefined;
+    const publication: { record?: PlanMoveRecord } = {};
+    const publish = async (record: PlanMoveRecord) => {
       if (disjoint) {
         if (!record.dockerReplacement)
           throw new PlanMoveError('Current native generation admission requires Docker', 409);
         disjoint = await this.disjointAdmission(input.employeeId, owner, executor, input.id);
       }
-      this.records.set(record.id, record);
       if (record.dockerReplacement) {
+        destination?.require(record.dockerReplacement.seed.target);
+        // A guarded write may have succeeded even if its acknowledgment was lost.
+        attemptedDockerReservation = record;
         const saved = await this.port.dockerJournal!.reserve(
           record,
-          () => {
+          (published) => {
             executor.dockerReplacement!.current(record, record.dockerReplacement!);
+            try {
+              destination?.require(record.dockerReplacement!.seed.target);
+            } catch (error) {
+              if (!published) destinationRefusal = { error };
+              throw error;
+            }
             if (disjoint)
               requireDockerPlanDisjointHistoryData(
-                disjoint,
-                this.coldRows(input.employeeId, owner, input.id),
-                input.employeeId,
-                owner
+                disjoint, this.coldRows(input.employeeId, owner, input.id), input.employeeId, owner
               );
           },
-          disjoint
+          disjoint,
+          destination && (async () => {
+            try {
+              await destination.refresh();
+            } catch (error) {
+              destinationRefusal = { error };
+              throw error;
+            }
+          })
         );
         Object.assign(record, structuredClone(saved));
-      } else await this.save();
+      }
+      this.records.set(record.id, record);
+      if (!record.dockerReplacement) await this.save();
       checkOwnerScope();
-      if (record.dockerReplacement) void this.runDocker(record, executor);
-      else void this.run(record, input, executor);
-      return this.view(record);
+      publication.record = record;
+    };
+    const effect = async (step: NativePlanMovePreparationStep): Promise<NativePlanMovePreparationReply> => {
+      switch (step.action) {
+        case 'source': {
+          const snapshot = await executor.snapshot(input.employeeId, owner, input.purpose);
+          checkOwnerScope();
+          return {
+            kind: 'source', snapshot: JSON.stringify(snapshot),
+            stockReplacement: Boolean(input.purpose && accountReplacementProfile(snapshot.mode)),
+          };
+        }
+        case 'archive':
+          await this.archiveSettled();
+          return { kind: 'archived', count: this.records.size };
+        case 'reserve':
+          return prepareDockerPlanSeed(input, owner, step.requestDigest, executor, this.port.dockerJournal);
+        case 'publish':
+          await publish(JSON.parse(step.record) as PlanMoveRecord);
+          return { kind: 'published' };
+      }
+    };
+    try {
+      const flight = await lease.prepareMove(intentWire, owner, async (wire) => {
+        try {
+          if (!lease.current()) throw new PlanMoveError('The prepared move changed before launch');
+          checkOwnerScope();
+          return JSON.stringify(await effect(JSON.parse(wire) as NativePlanMovePreparationStep));
+        } catch (error) {
+          effectFailure = { error };
+          throw error;
+        }
+      }).catch((error: unknown) => {
+        if (effectFailure) throw effectFailure.error;
+        throw new PlanMoveError(error instanceof Error ? error.message : 'The prepared move changed before launch');
+      });
+      const committed = publication.record;
+      try {
+        checkOwnerScope();
+        if (!committed) throw new PlanMoveError('The prepared move changed before launch');
+      } catch (error) {
+        flight.close();
+        throw error;
+      }
+      if (committed.dockerReplacement) void this.runDocker(committed, executor, flight);
+      else void this.run(committed, input, intent, executor, flight);
+      return this.view(committed);
     } catch (error) {
-      const uncertain = this.records.get(input.id),
+      const uncertain = this.records.get(input.id) ?? attemptedDockerReservation,
         notIssued = dockerPlanMoveNotIssuedOf(error);
       const exactNotIssued =
         !!notIssued &&
@@ -1072,13 +989,17 @@ export class PlanMoves {
         notIssued.sessionGeneration === uncertain.dockerReplacement.seed.source.binding.sessionGeneration &&
         notIssued.toAccount === uncertain.toAccount &&
         notIssued.requestDigest === uncertain.requestDigest;
-      if ((uncertain?.dockerReplacement && !exactNotIssued) || (input.resourceIntent && uncertain)) {
+      // A destination refusal before rename has no journal effect. A replaced
+      // error (including lock close) or refusal after rename remains uncertain.
+      const destinationNotIssued = destinationRefusal && destinationRefusal.error === error;
+      if ((uncertain?.dockerReplacement && !exactNotIssued && !destinationNotIssued) || (input.resourceIntent && uncertain)) {
         // save() can lose its acknowledgement after durable rename/fsync. Keep
         // both the in-memory fence and any persisted intent for reconciliation.
         uncertain!.phase = 'recovery-required';
         uncertain!.error = uncertain!.dockerReplacement
           ? 'Docker plan reservation outcome requires inspection'
           : 'Resource intent journal outcome requires inspection';
+        this.records.set(uncertain!.id, uncertain!);
         try {
           await this.save();
         } catch {
@@ -1090,8 +1011,7 @@ export class PlanMoves {
       }
       throw error;
     } finally {
-      this.intents.delete(input.id);
-      if (this.preparing.get(input.employeeId) === input.id) this.preparing.delete(input.employeeId);
+      lease.close();
     }
   }
 
@@ -1099,9 +1019,10 @@ export class PlanMoves {
     const record = await this.get(id, owner);
     if (!authorized()) throw new PlanMoveError('The move cancellation permission changed', 403);
     if (!record) throw new PlanMoveError('Unknown move', 404);
-    if (record.phase !== 'waiting' || !this.aborts.has(id))
+    const abort = this.aborts.get(id);
+    if (record.phase !== 'waiting' || !abort || !this.activity.running(id))
       throw new PlanMoveError('Only a move still waiting for idle can be cancelled');
-    this.aborts.get(id)!.abort(new PlanMoveError('Move cancelled by the owner'));
+    abort.abort(new PlanMoveError('Move cancelled by the owner'));
   }
 
   /** The signed-in owner gives up one move that is held for recovery. It is
@@ -1134,76 +1055,55 @@ export class PlanMoves {
     await this.init();
     authorized();
     const record = this.records.get(id);
-    if (!record || record.owner !== owner || record.employeeId !== employeeId)
-      throw new PlanMoveError('Unknown move', 404);
-    // Replaying a finished abandonment answers with the same closed record.
-    if (record.phase === 'failed' && record.dockerAbandonment?.reason === 'owner-abandoned') return this.view(record);
     const store = this.port.dockerJournal;
-    if (!record.dockerReplacement || record.resourceIntent || !store?.abandonOwner)
-      throw new PlanMoveError(
-        'Only a held laptop plan move can be abandoned here; this move keeps its own recovery action',
-        409
-      );
-    if (this.intents.has(id) || this.aborts.has(id))
-      throw new PlanMoveError(
-        record.phase === 'waiting'
-          ? 'This move is still waiting for the employee to be idle; cancel it instead'
-          : 'This move is still working on a step; wait until it is held for recovery, then abandon it',
-        409
-      );
-    if (record.phase !== 'recovery-required')
-      throw new PlanMoveError(
-        ['completed', 'failed'].includes(record.phase)
-          ? 'This move has already finished; there is nothing to abandon'
-          : 'Only a move that is held for recovery can be abandoned',
-        409
-      );
-    this.intents.add(id);
-    try {
-      const current = () => {
-        authorized();
-        if (this.records.get(id) !== record || !this.intents.has(id) || this.aborts.has(id))
-          throw new PlanMoveError('The held move changed while it was being abandoned; refresh and retry', 409);
-      };
-      let saved: Readonly<PlanMoveRecord>;
-      try {
-        const disk = await store.record(id);
-        current();
-        if (
-          disk.id !== id ||
-          disk.owner !== owner ||
-          disk.employeeId !== employeeId ||
-          disk.requestDigest !== record.requestDigest ||
-          !disk.dockerReplacement
-        )
-          throw new PlanMoveError('The original move journal changed; refresh and retry', 409);
-        // An earlier attempt whose acknowledgement was lost is settled by the durable record.
-        const closed = disk.phase === 'failed' && disk.dockerAbandonment?.reason === 'owner-abandoned';
-        // First, while the held move still accounts for it in the shared pool: the laptop this move created is
-        // stopped when nothing runs in it. Closed with that laptop running, the move would leave a container in
-        // the pool that no record names, and the pool then refuses every laptop of the office.
-        if (!closed) await this.releaseAbandonedCandidate(disk, current);
-        saved = closed ? disk : await store.abandonOwner(id, disk.dockerReplacement, Date.now(), current, note);
-      } catch (error) {
-        if (error instanceof PlanMoveError) throw error;
-        throw new PlanMoveError(
-          'The move journal did not confirm the abandonment, so the move is still held. Retry abandoning it.',
-          409
-        );
+    const current = () => {
+      authorized();
+      if (!record || this.records.get(id) !== record)
+        throw new PlanMoveError('The held move changed while it was being abandoned; refresh and retry', 409);
+    };
+    let disk: Readonly<PlanMoveRecord> | undefined;
+    let effectFailure: { error: unknown } | undefined;
+    const rejected = await this.activity.abandonHeld(
+      { id, employee: employeeId, owner },
+      record ? abandonmentEvidence(record) : null,
+      Boolean(store?.abandonOwner),
+      async ({ action }) => {
+        try {
+          current();
+          switch (action) {
+            case 'read':
+              disk = await store!.record(id);
+              current();
+              return abandonmentEvidence(disk);
+            case 'release-candidate':
+              await this.releaseAbandonedCandidate(disk!, current);
+              return null;
+            case 'commit':
+              disk = await store!.abandonOwner!(id, disk!.dockerReplacement!, Date.now(), current, note);
+              return abandonmentEvidence(disk);
+            case 'publish':
+              record!.phase = disk!.phase;
+              record!.error = disk!.error;
+              record!.dockerReplacement = disk!.dockerReplacement;
+              record!.dockerSettlementBudget = disk!.dockerSettlementBudget;
+              record!.dockerAbandonment = disk!.dockerAbandonment;
+              this.releaseLock(employeeId);
+              return null;
+          }
+        } catch (error) {
+          effectFailure = { error };
+          throw new Error('The installed abandonment effect refused');
+        }
       }
-      if (saved.phase !== 'failed' || saved.dockerAbandonment?.reason !== 'owner-abandoned')
-        throw new PlanMoveError('The move journal did not record the abandonment; the move is still held', 409);
-      record.phase = saved.phase;
-      record.error = saved.error;
-      record.dockerReplacement = saved.dockerReplacement;
-      record.dockerSettlementBudget = saved.dockerSettlementBudget;
-      record.dockerAbandonment = saved.dockerAbandonment;
-      this.releaseLock(record.employeeId);
-      this.intents.delete(id);
-      return this.view(record);
-    } finally {
-      this.intents.delete(id);
-    }
+    ).catch(() => {
+      if (effectFailure?.error instanceof PlanMoveError) throw effectFailure.error;
+      throw new PlanMoveError(
+        'The move journal did not confirm the abandonment, so the move is still held. Retry abandoning it.',
+        409
+      );
+    });
+    if (rejected) throw new PlanMoveError(rejected.message, rejected.status);
+    return this.view(record!);
   }
   /** See `abandonHeldDockerMove`. An office whose laptop actor cannot do this closes the move as before. */
   private async releaseAbandonedCandidate(disk: Readonly<PlanMoveRecord>, current: () => void): Promise<void> {
@@ -1234,28 +1134,48 @@ export class PlanMoves {
     );
   }
 
-  /** The handoffs that closed laptop moves of one owner never confirmed typing, oldest first. A move counts once
-   * it has begun to switch its employee to the new session: from then on the employee may be on a session that was
-   * never told anything. Whether the employee is on that session, and whether the office has typed the handoff
-   * since, is the caller's to find out (`PlanMoveOwedHandoffs`). DATA only. */
+  /** The handoffs that completed laptop moves of one owner never confirmed typing, oldest first. Only a move that
+   * completed, so that its employee arrived on the new session, owes one. A move closed without completing (abandoned
+   * by the owner or by the supervisor for the owner, or failed) owes nothing: typed afterwards, the handoff reached a
+   * session the move no longer stood behind, a day later and after an unrelated rebuild. Whether the employee is on
+   * that session, and whether the office has typed the handoff since, is the caller's to find out
+   * (`PlanMoveOwedHandoffs`). DATA only. */
   async owedHandoffs(owner: string | undefined): Promise<readonly PlanMoveOwedHandoff[]> {
     await this.init();
     return [...this.records.values()].flatMap((row) => {
       const state = row.dockerReplacement;
-      if (row.owner !== owner || row.phase !== 'failed' || !state?.companyPublication) return [];
-      if (state.handoff?.phase === 'submitted' || this.aborts.has(row.id) || this.intents.has(row.id)) return [];
+      if (row.owner !== owner || row.phase !== 'completed' || row.dockerAbandonment || !state?.companyPublication)
+        return [];
+      if (state.handoff?.phase === 'submitted' || this.activity.busy(row.id)) return [];
       return [
         {
           moveId: row.id,
           employeeId: row.employeeId,
           sessionId: state.seed.target.sessionId,
           text: state.seed.handoff,
-          digest: dockerPlanMoveHandoffDigest(state.seed.handoff),
           typed: state.handoff !== undefined,
-          closedAt: row.dockerAbandonment?.at ?? row.at,
+          closedAt: row.at,
         },
       ];
     });
+  }
+
+  /** Whether an open laptop move was overtaken by a later laptop operation of its employee: the operation the
+   * employee's laptop record now carries (`currentOperationId`) is neither the one the move started from nor the
+   * one the move made. A rebuild or set-up on another session did that, so the move stands behind nothing any more;
+   * it is closed, never continued or resumed. Undefined, unknown or a move of another kind says nothing. DATA only. */
+  async dockerMoveSuperseded(
+    id: string,
+    owner: string | undefined,
+    currentOperationId: string | undefined
+  ): Promise<boolean> {
+    await this.init();
+    const row = this.records.get(id),
+      state = row?.dockerReplacement;
+    if (!row || row.owner !== owner || !state || !currentOperationId || ['completed', 'failed'].includes(row.phase))
+      return false;
+    const own = [state.seed.source.record.request.operationId, state.work?.request.operationId];
+    return !own.includes(currentOperationId);
   }
 
   /** The candidate laptop that each abandoned Docker move of one employee had created, exactly as that move's
@@ -1303,12 +1223,12 @@ export class PlanMoves {
       throw new PlanMoveError('A laptop plan move is abandoned through its own journal', 409);
     if (record.resourceIntent || record.resourcePhase || record.resourceOwnerScope !== undefined || record.purpose)
       throw new PlanMoveError('Resource transactions require their own verified recovery actor', 409);
-    if (this.intents.has(id) || this.aborts.has(id))
+    if (this.activity.busy(id))
       throw new PlanMoveError('This move is still working on a step; wait until it is held for recovery', 409);
     if (['completed', 'failed'].includes(record.phase)) return this.view(record);
     if (record.phase !== 'recovery-required')
       throw new PlanMoveError('Only a move that is held for recovery can be closed', 409);
-    this.intents.add(id);
+    const lease = this.reserveActivity(record);
     const held = { phase: record.phase, error: record.error };
     try {
       authorized();
@@ -1324,10 +1244,10 @@ export class PlanMoves {
         throw new PlanMoveError('The move journal did not confirm the closure, so the move is still held', 409);
       }
       this.releaseLock(employeeId);
-      this.intents.delete(id);
+      lease.close();
       return this.view(record);
     } finally {
-      this.intents.delete(id);
+      lease.close();
     }
   }
 
@@ -1345,8 +1265,7 @@ export class PlanMoves {
       row.owner === owner &&
       ['completed', 'failed'].includes(row.phase) &&
       row.dockerReplacement &&
-      !this.aborts.has(row.id) &&
-      !this.intents.has(row.id)
+      !this.activity.busy(row.id)
         ? [{ moveId: row.id, record: structuredClone(row.dockerReplacement.seed.source.record) }]
         : []
     );
@@ -1364,15 +1283,14 @@ export class PlanMoves {
       !store?.closeRestored ||
       !before ||
       record.phase !== 'recovery-required' ||
-      this.intents.has(id) ||
-      this.aborts.has(id)
+      this.activity.busy(id)
     )
       throw new PlanMoveError('The held move is unavailable for restored-source settlement');
-    this.intents.add(id);
+    const lease = this.reserveActivity(record);
     try {
       const proof = await actor.verifyRestoredSource(record);
       const current = () => {
-        if (this.records.get(id) !== record || !this.intents.has(id)) throw new PlanMoveError('The held move changed');
+        if (this.records.get(id) !== record || !lease.current()) throw new PlanMoveError('The held move changed');
         proof.current();
       };
       const saved = await store.closeRestored(id, before, proof.init, current);
@@ -1380,7 +1298,7 @@ export class PlanMoves {
       this.releaseLock(record.employeeId);
       return this.view(record);
     } finally {
-      this.intents.delete(id);
+      lease.close();
     }
   }
 
@@ -1400,15 +1318,14 @@ export class PlanMoves {
       !(proof instanceof ResourceHistoricalSettlement) ||
       !record.resourceIntent ||
       record.phase !== 'recovery-required' ||
-      this.intents.has(id) ||
-      this.aborts.has(id) ||
+      this.activity.busy(id) ||
       [...this.records.values()].some(
         (row) => row.id !== id && row.employeeId === record.employeeId && !['completed', 'failed'].includes(row.phase)
       )
     )
       throw new PlanMoveError('Resource completion requires unambiguous fresh native inspection', 503);
     proof.assertRecord(record);
-    this.intents.add(id);
+    const lease = this.reserveActivity(record);
     const before = { ...record };
     try {
       record.phase = 'completed';
@@ -1419,7 +1336,7 @@ export class PlanMoves {
       this.releaseLock(record.employeeId);
       // Both native reads and the durable write are acknowledged. Finish this
       // request's provisional view before returning its completed DTO.
-      this.intents.delete(id);
+      lease.close();
       return this.view(record);
     } catch (error) {
       Object.assign(record, before, {
@@ -1434,7 +1351,7 @@ export class PlanMoves {
       }
       throw error;
     } finally {
-      this.intents.delete(id);
+      lease.close();
     }
   }
 
@@ -1458,7 +1375,7 @@ export class PlanMoves {
       record.toAccount !== expected.toAccount
     )
       throw new PlanMoveError('The recovery target changed; refresh its status');
-    if (this.intents.has(id) || this.aborts.has(id))
+    if (this.activity.busy(id))
       throw new PlanMoveError('The move is still active; wait before recovery');
     if (record.phase === 'completed' && record.recoveryAction === 'adopt-existing') return this.view(record);
     if (record.phase !== 'recovery-required' || !record.sourceStopRequested || record.sourceCleanupVerified !== true)
@@ -1473,7 +1390,7 @@ export class PlanMoves {
       throw new PlanMoveError('Multiple unresolved moves name this employee; inspect the journal before recovery');
     if (!executor.verifyRecovery || !this.port.recoveryPending || !this.port.recoveryConfirmed)
       throw new PlanMoveError('Native recovery inspection or durable acknowledgement storage is unavailable', 503);
-    this.intents.add(id);
+    const lease = this.reserveActivity(record);
     const before = { ...record };
     try {
       await executor.verifyRecovery({ ...record });
@@ -1507,10 +1424,10 @@ export class PlanMoves {
         this.releaseLock(record.employeeId);
       // All final settlement acknowledgements succeeded. End this request's
       // provisional view before rendering the completed, private-data-free DTO.
-      this.intents.delete(id);
+      lease.close();
       return this.view(record);
     } finally {
-      this.intents.delete(id);
+      lease.close();
     }
   }
 
@@ -1519,7 +1436,13 @@ export class PlanMoves {
     await this.save();
   }
 
-  private async run(record: PlanMoveRecord, input: PlanMoveInput, executor: PlanMoveExecutor): Promise<void> {
+  private async run(
+    record: PlanMoveRecord,
+    input: PlanMoveInput,
+    intent: NativePlanMoveIntent,
+    executor: PlanMoveExecutor,
+    lease: NativePlanMoveLease
+  ): Promise<void> {
     let stopping = false;
     const abort = new AbortController();
     this.aborts.set(record.id, abort);
@@ -1527,12 +1450,7 @@ export class PlanMoves {
       if (!input.forceBusy) await executor.idle(record.oldSession, abort.signal);
       const snapshot = await executor.snapshot(record.employeeId, record.owner, input.purpose);
       abort.signal.throwIfAborted();
-      if (
-        snapshot.sessionId !== record.oldSession ||
-        snapshot.account !== record.fromAccount ||
-        (snapshot.working && !input.forceBusy) ||
-        (input.purpose === 'runtime-refresh' && snapshot.runtimeDigest !== input.runtimeDigest)
-      )
+      if (!intent.sourceMatchesBeforeLaunch(JSON.stringify(snapshot)))
         throw new PlanMoveError('The employee changed or became busy before launch; nothing was moved');
       await this.phase(record, 'creating');
       record.newSession = await executor.create(input, record.owner);
@@ -1669,6 +1587,7 @@ export class PlanMoves {
       }
     } finally {
       this.aborts.delete(record.id);
+      lease.close();
       if (['completed', 'failed'].includes(record.phase)) this.releaseLock(record.employeeId);
     }
   }
@@ -1676,57 +1595,54 @@ export class PlanMoves {
     id: string,
     expected: { oldSession: string; newSession: string; toAccount: string },
     owner: string | undefined,
-    executor: PlanMoveExecutor
+    executor: PlanMoveExecutor,
+    authorized: () => void = () => {}
   ): Promise<PlanMoveRecord> {
     await this.init();
+    authorized();
     const record = this.records.get(id);
-    if (!record || record.owner !== owner) throw new PlanMoveError('Unknown move', 404);
-    const retirement = this.sourceRetirement(record);
-    const completedRetirement =
-      record.phase === 'completed' && retirement !== undefined && retirement.state !== 'completed';
-    if (
-      !record.dockerReplacement ||
-      (record.phase !== 'recovery-required' && !completedRetirement) ||
-      !this.port.dockerJournal ||
-      !executor.dockerReplacement
-    )
-      throw new PlanMoveError('Original Docker recovery is unavailable', 409);
-    if (
-      record.oldSession !== expected.oldSession ||
-      record.newSession !== expected.newSession ||
-      record.toAccount !== expected.toAccount
-    )
-      throw new PlanMoveError('The original recovery target changed');
-    if (this.intents.has(id) || this.aborts.has(id)) throw new PlanMoveError('The move is still active');
-    this.intents.add(id);
-    try {
-      const actual = await this.port.dockerJournal.record(id);
-      if (
-        actual.owner !== owner ||
-        actual.id !== id ||
-        actual.oldSession !== record.oldSession ||
-        actual.newSession !== record.newSession ||
-        actual.requestDigest !== record.requestDigest ||
-        !actual.dockerReplacement
-      )
-        throw new PlanMoveError('The original Docker journal changed');
-      if (completedRetirement && actual.phase !== 'completed')
-        throw new PlanMoveError('Completed Docker history changed');
-      Object.assign(record, structuredClone(actual), {
-        phase: completedRetirement ? 'completed' : 'recovery-required',
-      });
-      void this.runDocker(
-        record,
-        executor,
-        actual.phase === 'completed' ? 'reconcile' : actual.dockerReplacement.paidDispatch ? 'adopt' : 'continue'
-      );
-      return this.view(record);
-    } finally {
-      this.intents.delete(id);
+    const retirement = record && record.owner === owner ? this.sourceRetirement(record) : undefined;
+    const store = this.port.dockerJournal;
+    const current = () => {
+      authorized();
+      if (!record || this.records.get(id) !== record) throw new PlanMoveError('The original Docker journal changed');
+    };
+    let disk: Readonly<PlanMoveRecord> | undefined;
+    let readFailure: { error: unknown } | undefined;
+    const result = await this.activity.continueOriginal({
+      id, owner,
+      target: { oldSession: expected.oldSession, newSession: expected.newSession, account: expected.toAccount },
+      retirementPending: retirement !== undefined && retirement.state !== 'completed',
+      actorAvailable: Boolean(store && executor.dockerReplacement),
+    }, record ? JSON.stringify(record) : null, async () => {
+      try {
+        current();
+        disk = await store!.record(id);
+        current();
+        return JSON.stringify(disk);
+      } catch (error) {
+        readFailure = { error };
+        throw new Error('Original journal read refused');
+      }
+    }).catch((error: unknown) => { throw readFailure ? readFailure.error : error; });
+    if (result.refusal) throw new PlanMoveError(result.refusal.message, result.refusal.status);
+    const { lease, mode, phase } = result;
+    if (!lease || !mode || !phase || !disk || !record) {
+      lease?.close();
+      throw new PlanMoveError('The original recovery flight changed');
     }
+    try {
+      current();
+      Object.assign(record, structuredClone(disk), { phase });
+    } catch (error) {
+      lease.close();
+      throw error;
+    }
+    void this.runDocker(record, executor, lease, mode);
+    return this.view(record);
   }
   /**
-   * Watch one flight of a laptop move (`PLAN_MOVE_STEP_LIMITS`). A step that passes no checkpoint for too long, or a
+   * Watch one flight of a laptop move. A step that passes no checkpoint for too long, or a
    * phase that lasts too long, is first told to stop through the flight's own abort signal: a step that is waiting
    * in a loop ends there and the runner holds the move in its usual way. A step that does not end within the grace
    * is stuck in a wait that never returns, and the move is taken from it (`releaseStuckStep`).
@@ -1734,43 +1650,33 @@ export class PlanMoves {
   private watchStep(
     record: PlanMoveRecord,
     abort: AbortController,
-    executor: PlanMoveExecutor
+    executor: PlanMoveExecutor,
+    lease: NativePlanMoveLease
   ): { progress(): void; released(): boolean; stop(): void } {
-    const limits = this.stepLimits;
-    let progressAt = performance.now(),
-      phase = record.phase,
-      phaseAt = progressAt,
-      toldAt: number | undefined,
-      released = false,
-      reason = '';
+    const started = performance.now();
+    const elapsed = () => Math.floor(performance.now() - started);
+    const overrides = () => this.stepLimits && JSON.stringify(this.stepLimits);
+    const watch = new (nativeOffice().OfficePlanMoveWatch)(record.phase, overrides());
     const look = () => {
-      const now = performance.now();
-      if (this.aborts.get(record.id) !== abort) return clearInterval(timer);
-      if (record.phase !== phase) [phase, phaseAt] = [record.phase, now];
-      if (toldAt === undefined) {
-        const stalled = now - progressAt >= limits.stallMs,
-          bound = limits.phaseMs[phase] ?? Math.max(...Object.values(limits.phaseMs));
-        if (!stalled && now - phaseAt < bound) return;
-        reason = stepTimedOutMessage(phase, stalled ? now - progressAt : undefined, now - phaseAt);
-        toldAt = now;
-        console.warn(`[plans] move ${record.id}: ${reason}`);
-        return abort.abort(new PlanMoveStepTimedOut(reason));
+      if (!lease.current()) return clearInterval(timer);
+      const step = watch.check(record.phase, elapsed(), overrides());
+      if (step.action === 'interrupt') {
+        console.warn(`[plans] move ${record.id}: ${step.reason}`);
+        abort.abort(new PlanMoveStepTimedOut(step.reason));
       }
-      if (now - toldAt < limits.graceMs) return;
-      released = true;
-      clearInterval(timer);
-      void this.releaseStuckStep(record, abort, executor, reason);
+      if (step.action === 'release') {
+        clearInterval(timer);
+        void this.releaseStuckStep(record, executor, lease, step.reason, step.graceMs);
+      }
     };
     const timer: ReturnType<typeof setInterval> = setInterval(
       guardedCallback('plan move step watch', look),
-      limits.checkMs
+      watch.checkMs
     );
     timer.unref?.();
     return {
-      progress: () => {
-        progressAt = performance.now();
-      },
-      released: () => released,
+      progress: () => watch.progress(elapsed()),
+      released: () => lease.revoked(),
       stop: () => clearInterval(timer),
     };
   }
@@ -1787,14 +1693,15 @@ export class PlanMoves {
    */
   private async releaseStuckStep(
     record: PlanMoveRecord,
-    abort: AbortController,
     executor: PlanMoveExecutor,
-    reason: string
+    lease: NativePlanMoveLease,
+    reason: string,
+    graceMs: number
   ): Promise<void> {
     const id = record.id;
-    if (this.aborts.get(id) !== abort) return;
     // The move reads as working until the hold is written, so nothing continues or abandons it meanwhile.
-    this.intents.add(id);
+    const settlement = lease.settle();
+    if (!settlement) return;
     this.aborts.delete(id);
     try {
       if (record.phase === 'completed') {
@@ -1806,37 +1713,41 @@ export class PlanMoves {
       // The journal may be what the step is stuck on. The write is given the same grace and no more; the hold in
       // memory does not depend on it.
       await Promise.race([
-        this.recordStuckStep(record, reason),
-        delay(this.stepLimits.graceMs, undefined, { ref: false }),
+        this.recordStuckStep(record, reason, settlement),
+        delay(graceMs, undefined, { ref: false }),
       ]);
       // The audit is one of the waits that can itself be stuck, so it is not waited for.
       void Promise.resolve()
         .then(() => executor.audit({ ...record }))
         .catch(() => console.warn(`[plans] move ${id} could not post the audit of its stopped step`));
     } finally {
-      this.intents.delete(id);
+      settlement.close();
       if (['completed', 'failed'].includes(record.phase)) this.releaseLock(record.employeeId);
     }
   }
 
   /** Write the hold of a stuck step to the journal, or take over what the journal already settled. Best effort:
    * when it cannot be written, this process holds the move in memory and a restart reads the journal as it is. */
-  private async recordStuckStep(record: PlanMoveRecord, reason: string): Promise<void> {
+  private async recordStuckStep(
+    record: PlanMoveRecord,
+    reason: string,
+    settlement: NativePlanMoveLease
+  ): Promise<void> {
     const store = this.port.dockerJournal,
       id = record.id;
     try {
       const disk = await store!.record(id);
-      if (this.records.get(id) !== record || this.aborts.has(id) || !disk.dockerReplacement) return;
+      if (this.records.get(id) !== record || !settlement.current() || !disk.dockerReplacement) return;
       // The step had written its last word before it got stuck: that outcome stands.
       const settled = ['completed', 'failed'].includes(disk.phase);
       const saved = settled
         ? disk
         : await store!.phase(id, disk.dockerReplacement, { phase: 'recovery-required', error: reason }, () => {
-            if (this.records.get(id) !== record || this.aborts.has(id))
+            if (this.records.get(id) !== record || !settlement.current())
               throw new PlanMoveError('The held move changed');
           });
       // A write that came back late must not reach into a continue that has started meanwhile.
-      if (this.records.get(id) !== record || this.aborts.has(id)) return;
+      if (this.records.get(id) !== record || !settlement.current()) return;
       Object.assign(record, structuredClone(saved));
       if (saved.error === undefined) delete record.error;
     } catch {
@@ -1847,49 +1758,61 @@ export class PlanMoves {
   private async runDocker(
     record: PlanMoveRecord,
     executor: PlanMoveExecutor,
+    lease: NativePlanMoveLease,
     mode: 'new' | 'continue' | 'adopt' | 'reconcile' = 'new'
   ): Promise<void> {
     const abort = new AbortController();
     const completedBefore = record.phase === 'completed';
     this.aborts.set(record.id, abort);
-    const watch = this.watchStep(record, abort, executor);
+    let observer: ReturnType<PlanMoves['watchStep']> | undefined;
     try {
+      const watch = this.watchStep(record, abort, executor, lease);
+      observer = watch;
       if (!this.port.dockerJournal) throw new PlanMoveError('The private Docker journal is unavailable', 503);
       const flight = {
+        lease,
         signal: abort.signal,
         released: () => watch.released(),
-        current: () => {
-          if (
-            watch.released() ||
-            this.records.get(record.id) !== record ||
-            (record.phase !== 'completed' && this.aborts.get(record.id) !== abort)
-          )
+        current: (publishedRead = false) => {
+          if ((publishedRead ? lease.revoked() : !lease.current()) || this.records.get(record.id) !== record)
             throw new PlanMoveError('The original Docker move flight changed');
           watch.progress();
         },
       };
-      let retirement = await runDockerPlanMove(record, executor, this.port.dockerJournal, flight, mode);
-      // A read that a busy machine lost says nothing about the move. It is continued here, as the owner's or the
-      // supervisor's continue would do it, instead of being held for one of them.
-      for (let attempt = 1; attempt <= PLAN_MOVE_READ_RETRIES; attempt++) {
-        if (watch.released() || record.phase !== 'recovery-required' || !planMoveLostRead(record.error)) break;
-        await delay(PLAN_MOVE_READ_RETRY_MS * attempt, undefined, { signal: abort.signal, ref: false });
-        watch.progress();
-        const disk = await this.port.dockerJournal.record(record.id);
-        if (!disk.dockerReplacement || disk.phase !== 'recovery-required') break;
-        Object.assign(record, structuredClone(disk));
-        retirement = await runDockerPlanMove(
-          record,
-          executor,
-          this.port.dockerJournal,
-          flight,
-          disk.dockerReplacement.paidDispatch ? 'adopt' : 'continue'
-        );
-      }
+      const store = this.port.dockerJournal;
+      let disk: Readonly<PlanMoveRecord> | undefined;
+      let effectFailure: { error: unknown } | undefined;
+      const retirement = await lease.drivePlanRetries(JSON.stringify(record), mode, async (step) => {
+        try {
+          switch (step.action) {
+            case 'wait':
+              await delay(step.delayMs, undefined, { signal: abort.signal, ref: false });
+              watch.progress();
+              return { kind: 'waited' };
+            case 'read':
+              flight.current();
+              disk = await store.record(record.id);
+              flight.current();
+              return { kind: 'journal', journal: JSON.stringify(disk) };
+            case 'run': {
+              flight.current();
+              if (disk) {
+                Object.assign(record, structuredClone(disk));
+                disk = undefined;
+              }
+              const retirement = await runDockerPlanMove(record, executor, store, flight, step.mode);
+              return { kind: 'attempt', attempt: { phase: record.phase, error: record.error, retirement } };
+            }
+          }
+        } catch (error) {
+          effectFailure = { error };
+          return { kind: 'refused' };
+        }
+      }).catch((error: unknown) => { throw effectFailure ? effectFailure.error : error; });
       if (retirement && !watch.released()) this.sourceRetirements.set(record.id, retirement);
     } catch (error) {
       // A step the move was taken from has no say about the record any more.
-      if (watch.released()) return;
+      if (observer?.released()) return;
       if (completedBefore && mode === 'reconcile')
         this.sourceRetirements.set(record.id, {
           state: 'unconfirmed',
@@ -1900,9 +1823,12 @@ export class PlanMoves {
         record.error = error instanceof Error ? error.message : 'Docker move unavailable';
       }
     } finally {
-      watch.stop();
-      if (this.aborts.get(record.id) === abort) this.aborts.delete(record.id);
-      if (record.phase === 'completed' || record.phase === 'failed') this.releaseLock(record.employeeId);
+      observer?.stop();
+      if (lease.current()) {
+        this.aborts.delete(record.id);
+        lease.close();
+        if (record.phase === 'completed' || record.phase === 'failed') this.releaseLock(record.employeeId);
+      }
     }
   }
 }

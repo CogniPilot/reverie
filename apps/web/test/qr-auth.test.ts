@@ -20,6 +20,7 @@ import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vites
 import { TunnelManager } from '../src/tunnel-manager.js';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 const TEST_PASS = 'qr-test-pass-xyz';
 const TEST_USER = 'admin';
 
@@ -317,7 +318,7 @@ describe('QR Auth Integration', () => {
     process.env.REVERIE_PASSWORD = TEST_PASS;
     process.env.REVERIE_USERNAME = TEST_USER;
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 
@@ -613,7 +614,7 @@ describe('QR SVG Endpoint (GET /api/tunnel/qr)', () => {
     process.env.REVERIE_PASSWORD = TEST_PASS;
     process.env.REVERIE_USERNAME = TEST_USER;
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 

@@ -79,6 +79,8 @@ interface OfficeSession extends SupervisedScreenTerminal {
   carryParkedLaunch?(): boolean | undefined;
   /** The pane as it shows now, without holding the event loop (`Session.readScreenStyledAsync`). */
   readScreenStyledAsync?(): Promise<string | null>;
+  /** The terminal owner's observation for the current registration. */
+  observeSignedOut?(): Promise<boolean | null>;
 }
 
 export interface OfficeSupervisorDeps {
@@ -106,10 +108,11 @@ export interface OfficeSupervisorDeps {
   readonly moves: Pick<
     PlanMoves,
     'list' | 'get' | 'continueDocker' | 'abandonHeldDockerMove' | 'resolve' | 'settleRetiredMove'
-  >;
+  > &
+    Partial<Pick<PlanMoves, 'dockerMoveSuperseded'>>;
   /**
-   * The handoff a closed plan move still owes its employee, and the one way to type it (`PlanMoveOwedHandoffs`).
-   * Without it the office closes no move that has switched its employee and not typed its handoff.
+   * The handoff a completed plan move still owes its employee, and the one way to type it (`PlanMoveOwedHandoffs`).
+   * A move closed without completing owes none, so closing a move never waits on it.
    */
   readonly handoffs?: Pick<PlanMoveOwedHandoffs, 'owed' | 'deliver'>;
   /** A plan move executor that can only continue the original of a held move, while `current` holds. */
@@ -216,18 +219,30 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     const cached = screens.get(employee.sessionId);
     return cached && !cached.value.startupScreen && now() - cached.at < SCREEN_READ_MS ? cached.value : undefined;
   };
-  // Whether an idle pane says its agent is not signed in, read off the event loop at most once a minute.
-  const signedOut = new Map<string, { at: number; value: boolean }>();
+  // A sign-in refusal belongs to the same idle pane and its current output.
+  const signedOut = new WeakMap<OfficeSession, {
+    at: number; pid: number | null; started?: number; activity?: number; value: boolean;
+  }>();
+  const signedOutReading = (session: OfficeSession | undefined) => {
+    if (!session || shownTurn(session).turn !== 'idle') return undefined;
+    const reading = signedOut.get(session);
+    if (reading && now() - reading.at < SCREEN_READ_MS && reading.pid === session.pid &&
+        reading.started === session.paneStartedAt && reading.activity === session.lastActivityAt) return reading;
+    return undefined;
+  };
   const readSignedOut = async (employee: SupervisedEmployee, session: OfficeSession | undefined) => {
-    if (!session?.readScreenStyledAsync || shownTurn(session).turn !== 'idle') {
-      signedOut.delete(employee.sessionId);
+    if ((!session?.observeSignedOut && !session?.readScreenStyledAsync) || shownTurn(session).turn !== 'idle') {
+      if (session) signedOut.delete(session);
       return;
     }
-    const last = signedOut.get(employee.sessionId);
-    if (last && now() - last.at < SCREEN_READ_MS) return;
-    if (signedOut.size > 512) signedOut.clear();
-    const screen = await session.readScreenStyledAsync().catch(() => null);
-    signedOut.set(employee.sessionId, { at: now(), value: readSignedOutPane(screen) });
+    if (signedOutReading(session)) return;
+    const { pid, paneStartedAt: started, lastActivityAt: activity } = session;
+    const observed = await (session.observeSignedOut
+      ? session.observeSignedOut()
+      : session.readScreenStyledAsync?.().then(readSignedOutPane))?.catch(() => null);
+    if (deps.session(employee.sessionId) !== session || shownTurn(session).turn !== 'idle' ||
+        pid !== session.pid || started !== session.paneStartedAt || activity !== session.lastActivityAt) return;
+    if (typeof observed === 'boolean') signedOut.set(session, { at: now(), pid, started, activity, value: observed });
   };
   const prepareGlance = async (employee: SupervisedEmployee): Promise<void> => {
     if (ahead.size > 512) ahead.clear();
@@ -303,7 +318,7 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
         // What the pane shows of the agent's turn is read for every laptop: a rebuild is judged by it. A pane
         // that is not read reports nothing, which the policy takes for unknown. A held input is reported on top.
         ...(deps.laptops ? shownTurn(session) : {}),
-        ...(deps.laptops && shownTurn(session).turn === 'idle' && signedOut.get(employee.sessionId)?.value
+        ...(deps.laptops && signedOutReading(session)?.value
           ? { signedOut: true }
           : {}),
         ...readSupervisedTerminal(session, !session && deps.inputHeldOnRecord?.(employee.sessionId) === true),
@@ -372,6 +387,16 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
       return undefined;
     }
   };
+  /** Whether the employee's laptop now carries an operation that is not this move's (`dockerMoveSuperseded`). */
+  const superseded = async (employee: SupervisedEmployee, row: PlanMoveRecord): Promise<boolean> => {
+    if (row.backend !== 'docker' || !deps.moves.dockerMoveSuperseded) return false;
+    const operationId = deps.laptops?.glance(employee.id).record?.operationId;
+    try {
+      return await deps.moves.dockerMoveSuperseded(row.id, employee.owner, operationId);
+    } catch {
+      return false;
+    }
+  };
   const openMove = async (employee: SupervisedEmployee): Promise<SupervisorMove | undefined> => {
     // Newest first, as the service lists them.
     const listed = await listMoves(employee);
@@ -381,6 +406,10 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     // shown before it.
     const open = rows.filter((row) => row.backend === 'docker' || row.phase !== 'recovery-required');
     const oldest = open.at(-1);
+    // A laptop move that a later rebuild or set-up of the employee's laptop overtook stands behind nothing: it is
+    // closed, never continued or resumed.
+    if (oldest && open.length === 1 && (await superseded(employee, oldest)))
+      return shown(oldest, (oldest.allowedActions ?? []).filter((name) => name === 'abandon'));
     // With more than one open move none is continued: which of them the employee should end on is not the office's
     // to choose. They are closed one at a time, oldest first, until one is left; that one keeps its whole ladder.
     if (oldest)
@@ -567,6 +596,8 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
             !record.newSession
           )
             return { outcome: 'refused', detail: 'the move changed' };
+          if (await superseded(employee, record))
+            return { outcome: 'refused', detail: "a later laptop operation replaced the move's laptop" };
           // The move outlives this call and rebinds the employee's session when it completes, so its authority
           // follows the employee by id: still switched on, same owner, still meant to be running in the office.
           const current = () => {
@@ -584,7 +615,10 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
             move.id,
             { oldSession: record.oldSession, newSession: record.newSession, toAccount: record.toAccount },
             employee.owner,
-            deps.moveExecutor(employee, current)
+            deps.moveExecutor(employee, current),
+            () => {
+              if (!current()) throw new PlanMoveError('The office supervisor may no longer continue this move', 403);
+            }
           );
           return { outcome: 'done', detail: 'continuing ' + move.id };
         } catch (error) {
@@ -599,14 +633,7 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
           if (record?.employeeId === employee.id && ['completed', 'failed'].includes(record.phase))
             return { outcome: 'done', detail: 'already closed ' + move.id };
           if (!move.docker) return await closeRetired(employee, guard, record, move);
-          // Closing this move leaves the employee on a session that was never told what to carry on with. That is
-          // allowed only because the handoff stays owed and the office types it afterwards.
-          if (record?.handoffState === 'owed' && !deps.handoffs)
-            return {
-              outcome: 'refused',
-              detail:
-                'the move has switched the employee to the new session and its handoff could not be typed afterwards',
-            };
+          // A move closed without completing owes no handoff (`PlanMoves.owedHandoffs`): nothing is typed after it.
           await deps.moves.abandonHeldDockerMove(
             move.id,
             employee.id,

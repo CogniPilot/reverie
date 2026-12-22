@@ -39,6 +39,7 @@ import { PENDING_TOOL_CALL_TTL_MS, MAX_PENDING_TOOL_CALLS, MAX_TRACKED_AGENTS } 
 import { STALE_DATA_MAX_AGE_MS } from './config/server-timing.js';
 import { FILE_PEEK_BYTES } from './config/buffer-limits.js';
 import { CleanupManager, KeyedDebouncer } from './utils/index.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 // ========== Types ==========
 
@@ -169,10 +170,36 @@ const COMMAND_DISPLAY_LENGTH = 60; // Max length for command display
 const INPUT_TRUNCATE_LENGTH = 100; // Max length for input value truncation
 const FILE_CONTENT_DEBOUNCE_MS = 100; // Debounce delay for file content updates
 
+interface TranscriptSource {
+  agent: string;
+  session: string;
+  generation: number;
+  position: number;
+}
+
+export interface SubagentDirectory {
+  path: string;
+  project: string;
+  session: string;
+}
+
+export interface NativeSubagentSources {
+  readonly watched: number;
+  readonly positions: number;
+  watch(directory: string): boolean;
+  unwatch(directory: string): void;
+  source(path: string): TranscriptSource | null | undefined;
+  current(path: string, generation: number): boolean;
+  register(path: string, agent: string, session: string): number | null | undefined;
+  advance(path: string, generation: number, position: number): boolean;
+  remove(path: string): void;
+  clear(): void;
+}
+
 // ========== SubagentWatcher Class ==========
 
 export class SubagentWatcher extends EventEmitter {
-  private filePositions = new Map<string, number>();
+  private nativeSources?: NativeSubagentSources;
   private dirWatchers = new Map<string, FSWatcher>();
   // Per-file debouncer for directory watcher (replaces per-file FSWatchers)
   private fileDeb = new KeyedDebouncer(FILE_CONTENT_DEBOUNCE_MS);
@@ -180,7 +207,7 @@ export class SubagentWatcher extends EventEmitter {
   private idleDeb = new KeyedDebouncer(IDLE_TIMEOUT_MS);
   private cleanup = new CleanupManager();
   private _isRunning = false;
-  private knownSubagentDirs = new Set<string>();
+  private directoryScan?: symbol;
   // Map of agentId -> Map of toolUseId -> { toolName, timestamp } (for linking tool_result to tool_call)
   // Includes timestamp for TTL-based cleanup of orphaned entries
   private pendingToolCalls = new Map<string, Map<string, { toolName: string; timestamp: number }>>();
@@ -193,10 +220,12 @@ export class SubagentWatcher extends EventEmitter {
   private parentDescriptionCache = new Map<string, { descriptions: Map<string, string>; timestamp: number }>();
   // Store error handlers for FSWatchers to enable proper cleanup (prevent memory leaks)
   private dirWatcherErrorHandlers = new Map<string, (error: Error) => void>();
-  // Map filePath → { projectHash, sessionId } for directory watcher file-change handling
-  private fileAgentContext = new Map<string, { projectHash: string; sessionId: string }>();
+  private get sources(): NativeSubagentSources {
+    return this.nativeSources ??= new (nativeOffice().OfficeSubagentSources)();
+  }
 
-  constructor() {
+  constructor(private readonly discoverDirectories: (root: string) => Promise<SubagentDirectory[]> =
+    (root) => nativeOffice().officeDiscoverSubagentDirectories(root)) {
     super();
     this.setMaxListeners(50);
   }
@@ -509,6 +538,7 @@ export class SubagentWatcher extends EventEmitter {
    */
   stop(): void {
     this._isRunning = false;
+    this.directoryScan = undefined;
 
     // Dispose poll and liveness intervals, then re-create for potential restart
     this.cleanup.dispose();
@@ -516,7 +546,7 @@ export class SubagentWatcher extends EventEmitter {
 
     // Clear file debouncers
     this.fileDeb.dispose();
-    this.fileAgentContext.clear();
+    this.nativeSources?.clear();
 
     // Remove error handlers before closing watchers to prevent memory leak
     for (const [dir, handler] of this.dirWatcherErrorHandlers) {
@@ -533,9 +563,7 @@ export class SubagentWatcher extends EventEmitter {
     this.idleDeb.dispose();
 
     // Clear all state for clean restart
-    this.filePositions.clear();
     this.agentInfo.clear();
-    this.knownSubagentDirs.clear();
     this.pendingToolCalls.clear();
     this.parentDescriptionCache.clear();
     this._pollCount = 0;
@@ -610,8 +638,7 @@ export class SubagentWatcher extends EventEmitter {
     if (info) {
       this.agentInfo.delete(agentId);
       this.pendingToolCalls.delete(agentId);
-      this.filePositions.delete(info.filePath);
-      this.fileAgentContext.delete(info.filePath);
+      this.sources.remove(info.filePath);
       this.fileDeb.cancelKey(info.filePath);
       this.idleDeb.cancelKey(agentId);
     }
@@ -710,8 +737,8 @@ export class SubagentWatcher extends EventEmitter {
       dirWatcherCount: this.dirWatchers.size,
       idleTimerCount: this.idleDeb.size,
       pendingToolCallsCount,
-      knownDirsCount: this.knownSubagentDirs.size,
-      filePositionsCount: this.filePositions.size,
+      knownDirsCount: this.sources.watched,
+      filePositionsCount: this.sources.positions,
     };
   }
 
@@ -1141,56 +1168,17 @@ export class SubagentWatcher extends EventEmitter {
     return undefined;
   }
 
-  /**
-   * Scan for all subagent directories (async to avoid blocking event loop)
-   */
+  /** Attach to the flat and workflow directories selected by the native scan. */
   private async scanForSubagents(): Promise<void> {
+    if (!this._isRunning || this.directoryScan) return;
+    const scan = this.directoryScan = Symbol();
     try {
-      await statAsync(CLAUDE_PROJECTS_DIR);
-    } catch {
-      return;
-    }
-
-    try {
-      const projects = await readdir(CLAUDE_PROJECTS_DIR);
-
-      for (const project of projects) {
-        const projectPath = join(CLAUDE_PROJECTS_DIR, project);
-
-        try {
-          const st = await statAsync(projectPath);
-          if (!st.isDirectory()) continue;
-
-          const sessions = await readdir(projectPath);
-
-          for (const session of sessions) {
-            const sessionPath = join(projectPath, session);
-
-            try {
-              const sessionStat = await statAsync(sessionPath);
-              if (!sessionStat.isDirectory()) continue;
-
-              const subagentDir = join(sessionPath, 'subagents');
-              try {
-                await statAsync(subagentDir);
-                await this.watchSubagentDir(subagentDir, project, session);
-                // Workflow agents nest one level deeper under subagents/workflows/{wf}/
-                // (each holds its own agent-{id}.jsonl/.meta.json) — the flat watcher
-                // above never sees them, so discover and watch each workflow dir too.
-                await this.watchWorkflowDirs(subagentDir, project, session);
-              } catch {
-                // subagent dir doesn't exist - skip
-              }
-            } catch {
-              // Skip inaccessible session directories
-            }
-          }
-        } catch {
-          // Skip inaccessible project directories
-        }
+      for (const source of await this.discoverDirectories(CLAUDE_PROJECTS_DIR)) {
+        if (this.directoryScan !== scan) return;
+        await this.watchSubagentDir(source.path, source.project, source.session, scan);
       }
-    } catch (error) {
-      this.emit('subagent:error', error as Error);
+    } finally {
+      if (this.directoryScan === scan) this.directoryScan = undefined;
     }
   }
 
@@ -1199,50 +1187,52 @@ export class SubagentWatcher extends EventEmitter {
    * Uses a single directory-level fs.watch() instead of per-file watchers.
    * On Linux, inotify IN_MODIFY fires for content changes within the directory.
    */
-  private async watchSubagentDir(dir: string, projectHash: string, sessionId: string): Promise<void> {
-    if (this.knownSubagentDirs.has(dir)) return;
-    this.knownSubagentDirs.add(dir);
+  private async watchSubagentDir(dir: string, projectHash: string, sessionId: string, scan: symbol): Promise<void> {
+    if (this.directoryScan !== scan || !this.sources.watch(dir)) return;
 
     // Register existing files (initial scan - skip old files)
     try {
       const files = await readdir(dir);
       for (const file of files) {
-        if (file.startsWith('agent-') && file.endsWith('.jsonl')) {
-          await this.registerAgentFile(join(dir, file), projectHash, sessionId, true);
-        } else if (file.startsWith('agent-') && file.endsWith('.meta.json')) {
+        if (this.directoryScan !== scan) return;
+        const source = nativeOffice().officeSubagentFile(file);
+        if (!source) continue;
+        if (source.metadata) {
           // Claude Code (2026-06) writes a `agent-{id}.meta.json` sidecar for TUI
           // Task subagents and no longer always writes a per-agent `.jsonl` here.
           await this.registerAgentMeta(join(dir, file), projectHash, sessionId, true);
+        } else {
+          await this.registerAgentFile(join(dir, file), projectHash, sessionId, true);
         }
       }
     } catch {
+      if (this.directoryScan === scan) this.sources.unwatch(dir);
       return;
     }
 
-    // Single directory watcher handles both new files and file content changes
+    if (this.directoryScan !== scan) return;
+    // A single watcher receives new files and content changes.
     try {
       const watcher = watch(dir, (_eventType, filename) => {
         // Only agent-{id}.jsonl / agent-{id}.meta.json — ignore siblings like a
         // workflow dir's journal.jsonl (would otherwise register a bogus "journal" agent).
-        const isAgent = !!filename && filename.startsWith('agent-');
-        const isJsonl = isAgent && filename.endsWith('.jsonl');
-        const isMeta = isAgent && filename.endsWith('.meta.json');
-        if (!isJsonl && !isMeta) return;
-        const filePath = join(dir, filename as string);
+        const source = filename ? nativeOffice().officeSubagentFile(filename) : undefined;
+        if (!filename || !source) return;
+        const filePath = join(dir, filename);
 
         // Debounce 100ms to batch rapid writes
         this.fileDeb.schedule(filePath, () => {
           if (!existsSync(filePath)) return;
 
-          if (isMeta) {
+          if (source.metadata) {
             // Meta sidecar — discovery only (not a transcript; never tail it).
-            if (!this.fileAgentContext.has(filePath)) {
+            if (!this.sources.source(filePath)) {
               this.registerAgentMeta(filePath, projectHash, sessionId).catch(() => {});
             }
             return;
           }
 
-          if (this.fileAgentContext.has(filePath)) {
+          if (this.sources.source(filePath)) {
             // Known file — handle content change
             this.handleFileChange(filePath).catch(() => {}); // Ignore - errors logged internally, don't crash watcher callback
           } else {
@@ -1259,48 +1249,14 @@ export class SubagentWatcher extends EventEmitter {
         watcher.close();
         this.dirWatcherErrorHandlers.delete(dir);
         this.dirWatchers.delete(dir);
-        this.knownSubagentDirs.delete(dir);
+        this.sources.unwatch(dir);
       };
       watcher.on('error', errorHandler);
       this.dirWatcherErrorHandlers.set(dir, errorHandler);
 
       this.dirWatchers.set(dir, watcher);
     } catch {
-      // Watch failed
-    }
-  }
-
-  /**
-   * Discover and watch nested workflow agent directories.
-   *
-   * The Workflow tool runs its subagents under
-   * `subagents/workflows/{workflowId}/agent-{id}.jsonl` (+ `.meta.json`, alongside
-   * a `journal.jsonl` of orchestration events). The flat `subagents/` watcher does
-   * not recurse, and Node's `fs.watch({ recursive: true })` is unsupported on Linux,
-   * so each workflow dir gets its own watcher here. Idempotent via `knownSubagentDirs`
-   * and re-driven by the periodic scan, so newly created workflows are picked up
-   * within one scan cycle (~5s) — the same latency as a new session's `subagents/`.
-   */
-  private async watchWorkflowDirs(subagentDir: string, projectHash: string, sessionId: string): Promise<void> {
-    const workflowsRoot = join(subagentDir, 'workflows');
-    let names: string[];
-    try {
-      names = await readdir(workflowsRoot);
-    } catch {
-      return; // no workflows for this session
-    }
-    for (const name of names) {
-      // Workflow ids are directories (e.g. `wf_<id>`); skip any stray files that
-      // share the root (a workflow id never carries a file extension).
-      if (name.endsWith('.jsonl') || name.endsWith('.json')) continue;
-      const wfDir = join(workflowsRoot, name);
-      try {
-        const st = await statAsync(wfDir);
-        if (!st.isDirectory()) continue;
-        await this.watchSubagentDir(wfDir, projectHash, sessionId);
-      } catch {
-        // workflow dir vanished mid-scan — skip
-      }
+      this.sources.unwatch(dir);
     }
   }
 
@@ -1309,19 +1265,19 @@ export class SubagentWatcher extends EventEmitter {
    * Tails from last known position, updates info, retries description if missing.
    */
   private async handleFileChange(filePath: string): Promise<void> {
-    const context = this.fileAgentContext.get(filePath);
+    const context = this.sources.source(filePath);
     if (!context) return;
 
-    const agentId = basename(filePath).replace('agent-', '').replace('.jsonl', '');
-    const currentPos = this.filePositions.get(filePath) || 0;
-    const newPos = await this.tailFile(filePath, agentId, context.sessionId, currentPos);
-    this.filePositions.set(filePath, newPos);
+    const agentId = context.agent;
+    const newPos = await this.tailFile(filePath, agentId, context.session, context.position, context.generation);
+    if (!this.sources.advance(filePath, context.generation, newPos)) return;
 
     // Update info
     const existingInfo = this.agentInfo.get(agentId);
     if (existingInfo) {
       try {
         const newStat = await statAsync(filePath);
+        if (!this.sources.current(filePath, context.generation)) return;
         existingInfo.lastActivityAt = Date.now();
         existingInfo.fileSize = newStat.size;
         existingInfo.status = 'active';
@@ -1337,6 +1293,7 @@ export class SubagentWatcher extends EventEmitter {
           agentId,
           filePath
         );
+        if (!this.sources.current(filePath, context.generation)) return;
         if (extractedDescription) {
           if (this.isInternalAgent(extractedDescription)) {
             this.removeAgent(agentId);
@@ -1366,19 +1323,10 @@ export class SubagentWatcher extends EventEmitter {
     sessionId: string,
     isInitialScan: boolean = false
   ): Promise<void> {
-    if (this.fileAgentContext.has(filePath)) return;
-
-    const agentId = basename(filePath).replace('agent-', '').replace('.jsonl', '');
-
-    // Meta→transcript upgrade: the agent may already be registered from its
-    // `.meta.json` sidecar (discovery-only — nothing to tail). Now that the real
-    // `.jsonl` transcript has appeared, re-point to it and drop the stale sidecar
-    // context, emitting `updated` below rather than a duplicate `discovered`.
-    const priorEntry = this.agentInfo.get(agentId);
-    const isMetaUpgrade = !!priorEntry && priorEntry.filePath.endsWith('.meta.json');
-    if (isMetaUpgrade && priorEntry) {
-      this.fileAgentContext.delete(priorEntry.filePath);
-    }
+    if (this.sources.source(filePath)) return;
+    const source = nativeOffice().officeSubagentFile(basename(filePath));
+    if (!source || source.metadata) return;
+    const agentId = source.id;
 
     // Initial info - handle race condition where file may be deleted between discovery and stat
     let fileStat;
@@ -1419,23 +1367,27 @@ export class SubagentWatcher extends EventEmitter {
       description,
     };
 
-    // Enforce MAX_TRACKED_AGENTS during insertion — evict oldest inactive agent
-    if (this.agentInfo.size >= MAX_TRACKED_AGENTS) {
+    if (!this._isRunning) return;
+    const prior = this.agentInfo.get(agentId);
+    if (!prior && this.agentInfo.size >= MAX_TRACKED_AGENTS) {
       const oldestId = this.findOldestInactiveAgent();
       if (oldestId) {
         this.removeAgent(oldestId);
       }
     }
 
-    // Track file context for directory watcher change handling
-    this.fileAgentContext.set(filePath, { projectHash, sessionId });
+    const generation = this.sources.register(filePath, agentId, sessionId);
+    if (generation == null) return;
+    // Retire the sidecar only after the actual transcript is registered.
+    const upgrade = prior?.filePath.endsWith('.meta.json') === true;
+    if (prior && upgrade) this.sources.remove(prior.filePath);
     this.agentInfo.set(agentId, info);
-    this.emit(isMetaUpgrade ? 'subagent:updated' : 'subagent:discovered', info);
+    this.emit(upgrade ? 'subagent:updated' : 'subagent:discovered', info);
 
     // Read existing content
-    this.tailFile(filePath, agentId, sessionId, 0)
+    this.tailFile(filePath, agentId, sessionId, 0, generation)
       .then((position) => {
-        this.filePositions.set(filePath, position);
+        this.sources.advance(filePath, generation, position);
       })
       .catch((err) => {
         // Log but don't throw - non-critical background operation
@@ -1470,8 +1422,10 @@ export class SubagentWatcher extends EventEmitter {
     sessionId: string,
     isInitialScan: boolean = false
   ): Promise<void> {
-    if (this.fileAgentContext.has(metaPath)) return;
-    const agentId = basename(metaPath).replace('agent-', '').replace('.meta.json', '');
+    if (this.sources.source(metaPath)) return;
+    const source = nativeOffice().officeSubagentFile(basename(metaPath));
+    if (!source?.metadata) return;
+    const agentId = source.id;
     if (this.agentInfo.has(agentId)) return;
 
     // Prefer a real transcript if one was written alongside the sidecar.
@@ -1514,12 +1468,13 @@ export class SubagentWatcher extends EventEmitter {
       description,
     };
 
+    if (!this._isRunning || this.agentInfo.has(agentId)) return;
     if (this.agentInfo.size >= MAX_TRACKED_AGENTS) {
       const oldestId = this.findOldestInactiveAgent();
       if (oldestId) this.removeAgent(oldestId);
     }
 
-    this.fileAgentContext.set(metaPath, { projectHash, sessionId });
+    if (this.sources.register(metaPath, agentId, sessionId) == null) return;
     this.agentInfo.set(agentId, info);
     this.emit('subagent:discovered', info);
     this.resetIdleTimer(agentId);
@@ -1528,7 +1483,9 @@ export class SubagentWatcher extends EventEmitter {
   /**
    * Tail a file from a specific position
    */
-  private async tailFile(filePath: string, agentId: string, sessionId: string, fromPosition: number): Promise<number> {
+  private async tailFile(
+    filePath: string, agentId: string, sessionId: string, fromPosition: number, generation: number
+  ): Promise<number> {
     return new Promise((resolve) => {
       let position = fromPosition;
 
@@ -1536,6 +1493,7 @@ export class SubagentWatcher extends EventEmitter {
       const rl = createInterface({ input: stream });
 
       rl.on('line', (line) => {
+        if (!this.sources.current(filePath, generation)) return;
         const lineBytes = Buffer.byteLength(line, 'utf8') + 1;
         position += lineBytes; // Always advance past the line
 

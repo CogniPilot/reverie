@@ -16,9 +16,7 @@
  * them, between turns, to a plan with room (plan-fallback.ts). Nothing here types a key: Claude's limit menu offers
  * usage credits, and the move needs no answer to it.
  */
-import { detectUsageLimitPause } from './usage-limit-patterns.js';
-import { MODEL_FAMILIES, readModelLimit } from './employee-model-policy.js';
-import { bottomRows } from './plan-fallback-policy.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 const MINUTE = 60_000;
 
@@ -58,10 +56,6 @@ export interface ScreenLimit {
   readonly resetAt: number;
 }
 
-const MODEL_WORD = new RegExp(`\\b(?:${MODEL_FAMILIES.join('|')})\\b`, 'i');
-const WEEKLY_WORD = /\bweek(?:ly)?\b/i;
-const FIVE_HOUR_WORD = /\b(?:5|five)[- ]hour\b|\bsession limit\b/i;
-
 /**
  * The account-wide usage limit at the bottom of an agent's screen (the rows `readPlanScreen` reads), or null. Only a
  * notice with a reset time that parses and is still ahead counts: "You've hit your weekly limit · resets Dec 2, 9am
@@ -69,16 +63,7 @@ const FIVE_HOUR_WORD = /\b(?:5|five)[- ]hour\b|\bsession limit\b/i;
  * per-model limit and reads null, as does a rate limit or an overloaded provider, which pass in minutes.
  */
 export function readAccountLimit(screen: string | null | undefined, now: number): ScreenLimit | null {
-  if (typeof screen !== 'string') return null;
-  const rows = bottomRows(screen).split('\n');
-  const found = detectUsageLimitPause(rows.join('\n'), now);
-  if (!found || found.resetAt <= now || readModelLimit(screen, now) !== null) return null;
-  const head = found.matched.slice(0, 24);
-  const row = [...rows].reverse().find((text) => text.includes(head)) ?? found.matched;
-  const before = row.slice(0, Math.max(0, row.indexOf(head)) + head.length);
-  if (MODEL_WORD.test(before)) return null;
-  const window = WEEKLY_WORD.test(row) ? 'weekly' : FIVE_HOUR_WORD.test(row) ? 'five-hour' : 'unnamed';
-  return { window, resetAt: found.resetAt };
+  return typeof screen === 'string' ? (nativeOffice().officeProviderAccountLimit(screen, now) ?? null) : null;
 }
 
 /** A time in words: `2026-12-02 09:00 UTC`. */

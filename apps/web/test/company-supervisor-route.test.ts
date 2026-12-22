@@ -29,6 +29,15 @@ const employee = (id: string, sessionGeneration = 1) => ({
   }),
   available: true,
   runtimeHealth: 'unknown',
+  providerHealth: {
+    employeeId: id,
+    sessionId: 'session-' + id,
+    sessionGeneration,
+    binding: 'fixture',
+    state: 'healthy',
+    observedAtEpochMs: 1,
+    reason: 'LIVE_NATIVE_COMMAND',
+  },
 });
 
 async function company(reports: SupervisorReport[] | undefined) {
@@ -94,20 +103,27 @@ it('shows what the supervisor found, did and will do for each employee', async (
 });
 
 it('says what a person has to do when the supervisor will not', async () => {
-  const { body } = await company([
-    {
-      employeeId: 'c',
-      sessionId: 'session-c',
-      sessionGeneration: 1,
-      condition: 'needs-sign-in',
-      sentence: "C is waiting at Claude's sign-in screen.",
-      checkedAt: 1,
-      needsHuman: 'Sign in the plan “Max” at the office (Plans), or in the laptop terminal.',
-    },
-  ]);
+  const report: SupervisorReport = {
+    employeeId: 'c',
+    sessionId: 'session-c',
+    sessionGeneration: 1,
+    condition: 'needs-sign-in',
+    sentence: "C is waiting at Claude's sign-in screen.",
+    checkedAt: 1,
+    needsHuman: 'Sign in the plan “Max” at the office (Plans).',
+  };
+  const { body } = await company([report, { ...report, employeeId: 'b', sessionId: 'session-b' }]);
   expect(body.data.employees[2]!.supervisor).toMatchObject({
     condition: 'needs-sign-in',
     needsHuman: expect.stringContaining('Sign in the plan “Max”'),
+  });
+  expect(body.data.employees[2]!.providerHealth).toMatchObject({
+    state: 'unknown',
+    reason: 'SIGN_IN_REQUIRED',
+  });
+  expect(body.data.employees[1]!.providerHealth).toMatchObject({
+    state: 'healthy',
+    reason: 'LIVE_NATIVE_COMMAND',
   });
 });
 

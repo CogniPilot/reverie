@@ -7,6 +7,7 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { OWNER_COOKIE } from '../src/owner-auth/policy.js';
 
+import { startBehindFront } from './helpers/front.js';
 let server: WebServer | undefined;
 const previousApiUrl = process.env.REVERIE_API_URL;
 afterEach(async () => {
@@ -39,7 +40,7 @@ it('keeps real HTTP history reads available and refuses writes when delivery rec
   });
   await auth.setup('fixture-owner', password, password, '127.0.0.1');
   server = new WebServer(0, false, true);
-  await expect(server.start()).resolves.toBeUndefined();
+  await expect(startBehindFront(server)).resolves.toBeUndefined();
   const origin = `http://127.0.0.1:${server.boundPort}`;
   const url = `${origin}/api/chatrooms/${roomId}/messages`;
   const login = await fetch(origin + '/api/owner/login', {

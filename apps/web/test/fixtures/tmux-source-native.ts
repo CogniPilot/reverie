@@ -7,7 +7,7 @@ import { dirname, join } from 'node:path';
 import { tmuxSourceCommands } from '../../src/tmux-source-command.js';
 import { shellescape } from '../../src/docker-hosts.js';
 import {
-  DOCKER_PROVIDER_VIEW_ENV,
+  dockerProviderViewEnvironment,
   DOCKER_PROVIDER_VIEW_PROGRAM,
 } from '../../src/docker-employee-provider-view-native.js';
 
@@ -152,9 +152,10 @@ setInterval(() => {}, 1000);
     );
     await receipt(providerReceipt, ['provider']);
     const nativeEnvironment = { ...environment } as NodeJS.ProcessEnv;
-    for (let index = 0; index < DOCKER_PROVIDER_VIEW_ENV.length; index += 2) {
-      assert.equal(DOCKER_PROVIDER_VIEW_ENV[index], '--env');
-      const setting = DOCKER_PROVIDER_VIEW_ENV[index + 1]!;
+    const providerEnv = dockerProviderViewEnvironment();
+    for (let index = 0; index < providerEnv.length; index += 2) {
+      assert.equal(providerEnv[index], '--env');
+      const setting = providerEnv[index + 1]!;
       nativeEnvironment[setting.slice(0, setting.indexOf('='))] = setting.slice(setting.indexOf('=') + 1);
     }
     const probe = (...args: string[]) =>

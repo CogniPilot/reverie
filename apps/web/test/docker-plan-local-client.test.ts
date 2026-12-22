@@ -4,12 +4,146 @@ import { join } from 'node:path';
 import fs from 'node:fs';
 import cp from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import * as pty from 'node-pty';
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import { DockerPlanLocalClient } from '../src/docker-plan-local-client.js';
+import { DockerPlanLocalClient, type DockerLocalClient } from '../src/docker-plan-local-client.js';
 import type { TerminalMultiplexer, MuxSession } from '../src/mux-interface.js';
 import { Session } from '../src/session.js';
+
+/** The census the terminal owner reads (`reverie_host::tmux_observation::viewer::CLIENT_FORMAT`). */
+const CLIENT_FORMAT =
+  '#{client_pid}|#{client_tty}|#{client_name}|#{session_name}|#{pid}|#{socket_path}|#{pane_pid}|#{session_windows}|#{window_panes}';
+interface Listed {
+  pid: number;
+  tty: string;
+  name: string;
+  session: string;
+  server: number;
+  socket: string;
+  pane: number;
+  windows: number;
+  panes: number;
+}
+const processId = (text: string | undefined) =>
+  text && /^[1-9][0-9]*$/.test(text) && Number(text) >= 2 && Number(text) <= 2147483647 ? Number(text) : undefined;
+const count = (text: string | undefined) => (text && /^[0-9]+$/.test(text) && Number(text) > 0 ? Number(text) : undefined);
+/** Every client of one census, all of one server and socket, as `viewer.rs` `census` reads it. */
+function census(text: string): Listed[] | undefined {
+  const body = text.replace(/\n+$/, '');
+  if (!body) return [];
+  const clients: Listed[] = [];
+  for (const line of body.split('\n')) {
+    const [pid, tty, name, session, server, socket, pane, windows, panes, ...extra] = line.split('|');
+    const listed = {
+      pid: processId(pid),
+      tty,
+      name,
+      session,
+      server: processId(server),
+      socket,
+      pane: processId(pane),
+      windows: count(windows),
+      panes: count(panes),
+    };
+    if (extra.length || panes === undefined || !name || !session || Object.values(listed).includes(undefined))
+      return undefined;
+    clients.push(listed as Listed);
+  }
+  const [first] = clients;
+  return clients.length <= 128 && clients.every((c) => c.server === first!.server && c.socket === first!.socket)
+    ? clients
+    : undefined;
+}
+/** The one client of `tty`, when it is the client `pid` and nothing else claims that process or terminal. */
+function only(clients: Listed[], { pid, tty }: DockerLocalClient) {
+  const matches = clients.filter((c) => c.pid === pid || c.tty === tty || c.name === tty);
+  const [client] = matches;
+  return matches.length === 1 && client!.pid === pid && client!.tty === tty && client!.name === tty ? client : undefined;
+}
+/**
+ * The terminal owner's part of the website client (`reverie_application::office_terminals::viewer`), run with real
+ * tmux on the fixture's private socket the way the owner runs it (`tmux -N -L SOCKET`, `LC_ALL=C`), so the console's
+ * flow is exercised end to end against an actual server. The proof's pane and server are those of the fixture.
+ */
+function fakeOwner(
+  socket: string,
+  env: NodeJS.ProcessEnv,
+  bound: { muxName: string; pane: number; server: number; serverBirth: string | undefined; socketPath: string },
+  /** The proof's registration and placement (`viewer.rs` `Reads::scope`). */
+  scope: () => boolean
+) {
+  const tmux = (args: string[]) =>
+    cp.execFileSync('tmux', ['-N', '-L', socket, ...args], {
+      encoding: 'utf8',
+      timeout: 1000,
+      maxBuffer: 65536,
+      env: { ...env, LC_ALL: 'C' },
+    });
+  const read = (args: string[]) => {
+    try {
+      const text = tmux(args);
+      return text.endsWith('\n') ? text.slice(0, -1) : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+  const clients = () => {
+    try {
+      return census(tmux(['list-clients', '-F', CLIENT_FORMAT]));
+    } catch {
+      return undefined;
+    }
+  };
+  const server = () => {
+    const [pid, path, ...extra] = (read(['display-message', '-p', '#{pid}|#{socket_path}']) ?? '').split('|');
+    return processId(pid) && path?.startsWith('/') && !extra.length ? { pid: processId(pid)!, path } : undefined;
+  };
+  return {
+    server: () => read(['display-message', '-p', '#{pid}|#{socket_path}']) ?? null,
+    /** `Viewer::Client`: in two censuses, the client shows the proven pane alone on the proven server and socket. */
+    client(client: DockerLocalClient) {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const listed = clients(),
+          found = listed && only(listed, client);
+        if (
+          !scope() ||
+          !found ||
+          found.session !== bound.muxName ||
+          found.windows !== 1 ||
+          found.panes !== 1 ||
+          found.pane !== bound.pane ||
+          found.socket !== bound.socketPath ||
+          found.server !== bound.server ||
+          birth(found.server) !== bound.serverBirth
+        )
+          throw Error('Original Docker viewer pane is unconfirmed');
+      }
+    },
+    /** `Viewer::Detach`: only the console's client of this terminal, listed on the server that answers now. */
+    detach(row: MuxSession, client: DockerLocalClient, mux: () => TerminalMultiplexer) {
+      if (mux().getSession(row.sessionId) !== row) return false;
+      const now = server(),
+        listed = clients(),
+        found = listed && only(listed, client);
+      if (!now || !found || found.session !== row.muxName || found.server !== now.pid || found.socket !== now.path)
+        return false;
+      if (!/^\/dev\/pts\/(?:0|[1-9][0-9]{0,9})$/.test(client.tty)) return false;
+      try {
+        tmux(['detach-client', '-t', client.tty]);
+        return true;
+      } catch {
+        return false;
+      }
+    },
+    /** `Viewer::Gone`: tmux was read and lists no client with this process or terminal. */
+    gone(row: MuxSession, client: DockerLocalClient, mux: () => TerminalMultiplexer) {
+      const listed = mux().getSession(row.sessionId) === row ? clients() : undefined;
+      return !!listed && !listed.some((c) => c.pid === client.pid || c.tty === client.tty || c.name === client.tty);
+    },
+  };
+}
 const cleanup: Array<() => Promise<void>> = [];
 afterEach(async () => {
   vi.restoreAllMocks();
@@ -115,7 +249,7 @@ async function fixture() {
   const record: MuxSession = {
     sessionId: randomUUID(),
     muxName: name,
-    pid: 123,
+    pid: Number(tm(['display-message', '-p', '-t', '=' + name + ':', '#{pane_pid}']).trim()),
     createdAt: Date.now(),
     workingDir: '/tmp',
     mode: 'claude',
@@ -124,14 +258,38 @@ async function fixture() {
     docker,
   };
   let active: MuxSession | undefined = record;
+  const socketPath = tm(['display-message', '-p', '#{socket_path}']).trim(),
+    unattachedSocket = fs.lstatSync(socketPath, { bigint: true });
+  const placement = (row: MuxSession) =>
+    structuredClone({
+      sessionId: row.sessionId,
+      muxName: row.muxName,
+      owner: row.owner,
+      pid: row.pid,
+      docker: row.docker,
+      remote: row.remote,
+      mode: row.mode,
+      workingDir: row.workingDir,
+      createdAt: row.createdAt,
+    }),
+    placed = placement(record);
+  const owner = fakeOwner(
+    socket,
+    env,
+    { muxName: name, pane: record.pid, server, serverBirth, socketPath },
+    () => active === record && isDeepStrictEqual(placement(record), placed)
+  );
   const mux = {
     muxSocket: socket,
     getAttachCommand: () => 'tmux',
     getAttachArgs: (n: string) => ['-L', socket, 'attach-session', '-t', n],
     getSession: () => active,
+    viewerServer: vi.fn(() => owner.server()),
+    detachViewerClient: vi.fn(async (row: MuxSession, client: DockerLocalClient) => owner.detach(row, client, () => mux)),
+    viewerClientGone: vi.fn(async (row: MuxSession, client: DockerLocalClient) => owner.gone(row, client, () => mux)),
   } as unknown as TerminalMultiplexer;
-  const socketPath = tm(['display-message', '-p', '#{socket_path}']).trim(),
-    unattachedSocket = fs.lstatSync(socketPath, { bigint: true });
+  /** The pairing `DockerViewerPane.requireClient` asks the owner for. */
+  const pair = (client: DockerLocalClient) => owner.client(client);
   function attach() {
     const client = pty.spawn('tmux', mux.getAttachArgs(name), {
       name: 'xterm-256color',
@@ -159,6 +317,7 @@ async function fixture() {
     first,
     second,
     capture,
+    pair,
     mux,
     record,
     census,
@@ -178,22 +337,21 @@ describe.runIf(process.platform === 'linux')('actual exact website-owned tmux cl
   it('observes exact live client membership and private server correlation without any client effect', async () => {
     const f = await fixture(),
       calls = vi.spyOn(cp, 'execFileSync');
-    const scopes: unknown[] = [];
+    const scopes: DockerLocalClient[] = [];
     f.capture.requireAttached(
       f.first,
       f.mux,
       f.record,
       () => {},
       (scope) => {
+        // The console names only its own client; the owner reads the census and pairs it with its proof.
         expect(Object.isFrozen(scope)).toBe(true);
-        expect(scope.serverPid).toBe(f.server);
-        expect(scope.serverBirth).toBe(f.serverBirth);
-        expect(scope.socketPath).toBe(f.socketPath);
+        expect(scope).toEqual({ pid: f.first.pid, tty: Reflect.get(f.first, 'ptsName') });
         scopes.push(scope);
+        f.pair(scope);
       }
     );
-    expect(scopes).toHaveLength(2);
-    expect(scopes[0]).toEqual(scopes[1]);
+    expect(scopes).toHaveLength(1);
     expect(f.exited.size).toBe(0);
     expect(f.census().sort()).toEqual([f.first.pid, f.second.pid].sort());
     expect(calls.mock.calls.every(([, args]) => (args as string[]).includes('list-clients'))).toBe(true);
@@ -298,7 +456,8 @@ describe.runIf(process.platform === 'linux')('actual exact website-owned tmux cl
       );
     }
   );
-  it.each(['C', 'C.UTF-8'])('preserves exact portable tmux client readback under locale %s', async (locale) => {
+  // The owner reads tmux in the C locale whatever the console's is (reverie-host `tmux_observation::run_command`).
+  it.each(['C', 'C.UTF-8'])('detaches exactly the client of a terminal attached under locale %s', async (locale) => {
     vi.stubEnv('LC_ALL', locale);
     const f = await fixture();
     await f.capture.detach(f.first, f.mux, f.record, () => {});
@@ -323,18 +482,12 @@ describe.runIf(process.platform === 'linux')('actual exact website-owned tmux cl
     );
     expect(birth(f.server)).toBe(f.serverBirth);
     expect(f.exited.has(f.second)).toBe(false);
+    // The console asks the owner once, naming only its own client; the owner's one detach selects that terminal.
+    const client = { pid: f.first.pid, tty: Reflect.get(f.first, 'ptsName') };
+    expect(vi.mocked(f.mux.detachViewerClient!).mock.calls).toEqual([[f.record, client]]);
+    expect(vi.mocked(f.mux.viewerClientGone!).mock.calls).toEqual([[f.record, client]]);
     const mutations = calls.mock.calls.map(([, args]) => args as string[]).filter((a) => a.includes('detach-client'));
-    expect(mutations).toHaveLength(1);
-    expect(mutations[0]).toEqual([
-      '-N',
-      '-f',
-      '/dev/null',
-      '-L',
-      f.socket,
-      'detach-client',
-      '-t',
-      Reflect.get(f.first, 'ptsName'),
-    ]);
+    expect(mutations).toEqual([['-N', '-L', f.socket, 'detach-client', '-t', client.tty]]);
     expect(
       calls.mock.calls.some(([, args]) =>
         (args as string[]).some((a) =>
@@ -388,6 +541,7 @@ describe.runIf(process.platform === 'linux')('actual exact website-owned tmux cl
         if (++n >= 3) throw Error('retirement revoked');
       })
     ).rejects.toThrow('retirement revoked');
+    expect(f.mux.detachViewerClient).not.toHaveBeenCalled();
     expect(f.census().sort()).toEqual([f.first.pid, f.second.pid].sort());
   });
   it('retains unknown detach outcome without falling back to any signal or session kill', async () => {
@@ -480,7 +634,8 @@ describe.runIf(process.platform === 'linux')('client metadata and checked-close 
     expect(calls.mock.calls.some(([, args]) => (args as string[]).includes('detach-client'))).toBe(false);
     expect(f.census().sort()).toEqual([f.first.pid, f.second.pid].sort());
   });
-  it.each(['server-extra', 'server-tab', 'client-extra'] as const)(
+  // The owner answers the server as tmux printed it; the console parses that answer itself.
+  it.each(['server-extra', 'server-tab'] as const)(
     'refuses malformed %s readback without detaching either client',
     async (kind) => {
       const f = await fixture(),
@@ -491,46 +646,53 @@ describe.runIf(process.platform === 'linux')('client metadata and checked-close 
         options: unknown
       ) => {
         const out = Reflect.apply(original, cp, [file, args, options]);
-        if (kind.startsWith('server') && args.includes('display-message'))
+        if (args.includes('display-message'))
           return kind === 'server-tab' ? String(out).replace('|', '\t') : String(out).replace('|', '||');
-        if (kind === 'client-extra' && args.some((arg) => arg.includes('#{client_tty}')))
-          return String(out).replace('|', '||');
         return out;
       }) as typeof cp.execFileSync);
-      if (kind.startsWith('server'))
-        expect(() => DockerPlanLocalClient.capture(f.first, f.mux, f.record)).toThrow('unconfirmed');
-      else await expect(f.capture.detach(f.first, f.mux, f.record, () => {})).rejects.toThrow('unconfirmed');
+      expect(() => DockerPlanLocalClient.capture(f.first, f.mux, f.record)).toThrow('unconfirmed');
+      expect(f.mux.viewerServer).toHaveBeenCalled();
       expect(calls.mock.calls.some(([, args]) => (args as string[]).includes('detach-client'))).toBe(false);
       expect(f.census().sort()).toEqual([f.first.pid, f.second.pid].sort());
     }
   );
-  it('rejects a changed native client TTY tuple without any detach command', async () => {
-    const f = await fixture(),
-      original = cp.execFileSync;
-    const calls = vi.spyOn(cp, 'execFileSync').mockImplementation(((
-      file: string,
-      args: readonly string[],
-      options: unknown
-    ) => {
-      const out = Reflect.apply(original, cp, [file, args, options]);
-      if (args.some((a) => a.includes('#{client_tty}'))) {
-        return String(out)
-          .split('\n')
-          .map((line) => {
-            const fields = line.split('|');
-            if (fields[0] === String(f.first.pid)) {
-              fields[1] = String(Reflect.get(f.second, 'ptsName'));
-              fields[2] = fields[1]!;
-            }
-            return fields.join('|');
-          })
-          .join('\n');
-      }
-      return out;
-    }) as typeof cp.execFileSync);
+  it('refuses an owner detach refusal without any detach command', async () => {
+    const f = await fixture();
+    vi.mocked(f.mux.detachViewerClient!).mockResolvedValueOnce(false);
+    const calls = vi.spyOn(cp, 'execFileSync');
     await expect(f.capture.detach(f.first, f.mux, f.record, () => {})).rejects.toThrow('unconfirmed');
+    expect(f.mux.viewerClientGone).not.toHaveBeenCalled();
     expect(calls.mock.calls.some(([, args]) => (args as string[]).includes('detach-client'))).toBe(false);
     expect(f.census().sort()).toEqual([f.first.pid, f.second.pid].sort());
+  });
+  it('refuses a client the owner still lists after it exited', async () => {
+    const f = await fixture();
+    vi.mocked(f.mux.viewerClientGone!).mockResolvedValueOnce(false);
+    await expect(f.capture.detach(f.first, f.mux, f.record, () => {})).rejects.toThrow('unconfirmed');
+    expect(f.exited.has(f.first)).toBe(true);
+    expect(f.census()).toEqual([f.second.pid]);
+  });
+  // The census checks are the owner's (`viewer.rs`); here they run against actual tmux through the console's flow.
+  it('refuses a client that shows another window or pane than the registered one', async () => {
+    const f = await fixture();
+    const attached = () => f.capture.requireAttached(f.first, f.mux, f.record, () => {}, f.pair);
+    expect(attached).not.toThrow();
+    // A second pane in the window: the client may be showing it, and keys may go to it.
+    f.tm(['split-window', '-d', '-t', '=' + f.name + ':0', 'sleep', '30']);
+    expect(attached).toThrow('unconfirmed');
+    f.tm(['kill-pane', '-t', '=' + f.name + ':0.1']);
+    expect(attached).not.toThrow();
+    // A second window in the session.
+    f.tm(['new-window', '-d', '-t', '=' + f.name + ':', 'sleep', '30']);
+    expect(attached).toThrow('unconfirmed');
+    f.tm(['kill-window', '-t', '=' + f.name + ':1']);
+    // A registered pane that is not the one the client shows.
+    const pid = f.record.pid;
+    f.record.pid = pid + 1;
+    expect(attached).toThrow('unconfirmed');
+    f.record.pid = pid;
+    expect(attached).not.toThrow();
+    expect(f.exited.size).toBe(0);
   });
   it('retains a consuming-close error after actual client exit instead of granting later success', async () => {
     const f = await fixture(),
@@ -578,8 +740,8 @@ describe.runIf(process.platform === 'linux')('no-autostart observations and self
     }) as typeof cp.execFileSync);
     expect(() => DockerPlanLocalClient.capture(f.first, f.mux, f.record)).toThrow();
     expect(closed).toBe(true);
-    const observation = calls.mock.calls.find(([, args]) => (args as string[]).includes('display-message'));
-    expect(observation?.[1]?.slice(0, 5)).toEqual(['-N', '-f', '/dev/null', '-L', f.socket]);
+    // The console asked the owner, whose server read never starts a server (`tmux -N`, reverie-host `tmux_client`).
+    expect(f.mux.viewerServer).toHaveReturnedWith(null);
     await until(() => f.exited.has(f.first) && f.exited.has(f.second));
     expect(birth(f.server)).toBeUndefined();
     // A dead tmux server can leave its old socket pathname. Its inode must not

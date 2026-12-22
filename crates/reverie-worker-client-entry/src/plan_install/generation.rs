@@ -1,9 +1,12 @@
 use super::args::Home;
 use super::context::{self, ContextReadback};
 use super::files::Files;
-use super::input::{self, Material, Payload, Provider};
+use super::input::{self, Material, Payload};
 use super::{Failure, Result, join, need};
 use nix::unistd::geteuid;
+use reverie_contracts::plan_install_receipt::{
+    Mode, Receipt, account_status::Probe, placement::generation_name,
+};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 const MANIFEST_LIMIT: usize = 64 * 1024;
@@ -24,35 +27,12 @@ struct IdentityManifest {
     container_id: String,
     token_digest: String,
 }
-#[derive(Debug, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub(super) struct Receipt {
-    version: u8,
-    purpose: &'static str,
-    operation_id: String,
-    session_id: String,
-    container_id: String,
-    projection_digest: String,
-    account_id: String,
-    provider: Provider,
-    context_input_digest: String,
-    read_mode: &'static str,
-    installed_auth_digest: String,
-    observed_auth_digest: String,
-    token_digest: String,
-    context_digest: String,
-    observed_context_digest: String,
-    home_dev: String,
-    home_ino: String,
-    config_dev: String,
-    config_ino: String,
-}
 struct Generation {
     home: usize,
     id: usize,
     config: usize,
 }
-fn open_home(files: &mut Files, path: &Path, home: Home) -> Result<usize> {
+pub(super) fn open_home(files: &mut Files, path: &Path, home: Home) -> Result<usize> {
     let id = files.root(path, geteuid().as_raw(), true)?;
     let actual = files.identity(id)?;
     need(
@@ -62,11 +42,12 @@ fn open_home(files: &mut Files, path: &Path, home: Home) -> Result<usize> {
     Ok(id)
 }
 fn parent(files: &mut Files, home: usize, operation: &str, create: bool) -> Result<usize> {
-    let private = files.child(home, ".reverie", create, true)?;
-    let plans = files.child(private, "plan-moves", create, true)?;
-    files.child(plans, operation, create, true)
+    let private = !files.is_read_only();
+    let directory = files.child(home, ".reverie", create, private)?;
+    let plans = files.child(directory, "plan-moves", create, private)?;
+    files.child(plans, operation, create, private)
 }
-fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
+pub(super) fn encode<T: Serialize>(value: &T) -> Result<Vec<u8>> {
     serde_json::to_vec(value).map_err(|e| Failure::new("generation-json", e))
 }
 fn read<T: serde::de::DeserializeOwned + Serialize>(
@@ -74,14 +55,11 @@ fn read<T: serde::de::DeserializeOwned + Serialize>(
     id: usize,
     name: &str,
 ) -> Result<T> {
-    let bytes = files.read(id, name, MANIFEST_LIMIT, true)?;
+    let bytes = files.read(id, name, MANIFEST_LIMIT, !files.is_read_only())?;
     let value: T =
         serde_json::from_slice(&bytes).map_err(|e| Failure::new("generation-json", e))?;
     need(encode(&value)? == bytes, "generation-canonical")?;
     Ok(value)
-}
-fn generation_name(projection: &str) -> String {
-    format!("generation-{projection}")
 }
 fn create(
     files: &mut Files,
@@ -202,7 +180,12 @@ fn auth_readback(
     material: &Material,
     initial: bool,
 ) -> Result<String> {
-    let auth = files.read(config, material.provider.credential(), 128 * 1024, initial)?;
+    let auth = files.read(
+        config,
+        material.provider.credential(),
+        input::AUTH_LIMIT,
+        initial,
+    )?;
     let observed = input::digest(&auth);
     let current: serde_json::Value =
         serde_json::from_slice(&auth).map_err(|e| Failure::new("current-account-json", e))?;
@@ -258,21 +241,18 @@ fn verify(
     let home = files.identity(generation.home)?;
     let config = files.identity(generation.config)?;
     files.current()?;
+    let read_mode = if initial { Mode::Initial } else { Mode::Live };
     Ok(Receipt {
         version: 1,
-        purpose: if initial {
-            "reverie-plan-installed-v1"
-        } else {
-            "reverie-plan-live-observation-v1"
-        },
+        purpose: read_mode.purpose().into(),
         operation_id: operation.into(),
         session_id: material.session_id.clone(),
         container_id: container.into(),
         projection_digest: projection.into(),
         account_id: material.account_id.clone(),
         provider: material.provider,
-        context_input_digest: material.context.digest()?,
-        read_mode: if initial { "initial" } else { "live" },
+        context_input_digest: input::context_digest(&material.context)?,
+        read_mode,
         installed_auth_digest: material.auth_digest.clone(),
         observed_auth_digest,
         token_digest: identity.token_digest,
@@ -356,14 +336,10 @@ pub(super) fn status(
     let mut files = Files::new();
     let result = (|| {
         let home = open_home(&mut files, path, home)?;
-        let parent = parent(&mut files, home, operation, false)?;
-        let id = files.child(parent, &generation_name(projection), false, true)?;
-        let manifest: Manifest = read(&mut files, id, "manifest.json")?;
-        validate_manifest(&manifest, operation, projection)?;
-        let config = files.child(id, manifest.material.provider.directory(), false, true)?;
+        let (generation, _) = existing(&mut files, home, operation, projection)?;
         verify(
             &mut files,
-            &Generation { home, id, config },
+            &generation,
             operation,
             container,
             projection,
@@ -372,6 +348,63 @@ pub(super) fn status(
     })();
     let finalizer = files.close_all();
     join(result, finalizer)
+}
+
+fn existing(
+    files: &mut Files,
+    home: usize,
+    operation: &str,
+    projection: &str,
+) -> Result<(Generation, Manifest)> {
+    need(
+        input::valid_uuid(operation) && input::valid_digest(projection),
+        "generation-scope",
+    )?;
+    let parent = parent(files, home, operation, false)?;
+    let private = !files.is_read_only();
+    let id = files.child(parent, &generation_name(projection), false, private)?;
+    let manifest: Manifest = read(files, id, "manifest.json")?;
+    validate_manifest(&manifest, operation, projection)?;
+    let config = files.child(id, manifest.material.provider.directory(), false, private)?;
+    Ok((Generation { home, id, config }, manifest))
+}
+
+pub(super) struct SourceGeneration {
+    pub(super) config: usize,
+    pub(super) material: Material,
+    pub(super) readback: ContextReadback,
+}
+
+pub(super) fn retained_source(
+    files: &mut Files,
+    home: usize,
+    operation: &str,
+    projection: &str,
+) -> Result<SourceGeneration> {
+    let (generation, manifest) = existing(files, home, operation, projection)?;
+    Ok(SourceGeneration {
+        config: generation.config,
+        material: manifest.material,
+        readback: manifest.context,
+    })
+}
+
+pub(super) fn account_directory(
+    files: &mut Files,
+    path: &Path,
+    probe: &Probe,
+) -> Result<(usize, String)> {
+    let home = files.root(path, geteuid().as_raw(), false)?;
+    let parent = parent(files, home, probe.operation(), false)?;
+    let id = files.child(parent, &generation_name(probe.projection()), false, true)?;
+    let manifest: Manifest = read(files, id, "manifest.json")?;
+    validate_manifest(&manifest, probe.operation(), probe.projection())?;
+    need(
+        manifest.material.provider == probe.provider(),
+        "account-provider",
+    )?;
+    let config = files.child(id, probe.provider().directory(), false, true)?;
+    Ok((config, manifest.material.auth_digest))
 }
 #[cfg(test)]
 mod tests;

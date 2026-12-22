@@ -1,279 +1,183 @@
-import { describe, it, expect, vi } from 'vitest';
-import { BufferAccumulator } from '../src/utils/buffer-accumulator.js';
+import { describe, expect, it } from 'vitest';
+import Fastify from 'fastify';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { FrontTerminalRecording, stageReplayCapture, terminalRecording } from '../src/rust-front/terminal-recording.js';
+import type { FrontChannel } from '../src/rust-front/front.js';
+import { startBehindFront } from './helpers/front.js';
 
-describe('BufferAccumulator', () => {
-  describe('construction', () => {
-    it('creates with simple size parameters', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      expect(buf.isEmpty).toBe(true);
-      expect(buf.length).toBe(0);
-      expect(buf.value).toBe('');
-    });
-
-    it('creates with BufferConfig object', () => {
-      const buf = new BufferAccumulator({ maxSize: 1000, trimSize: 800 });
-      expect(buf.isEmpty).toBe(true);
-    });
-
-    it('creates with BufferConfig including onTrim', () => {
-      const onTrim = vi.fn();
-      const buf = new BufferAccumulator({ maxSize: 100, trimSize: 50, onTrim });
-      buf.append('x'.repeat(101));
-      expect(onTrim).toHaveBeenCalled();
-    });
+describe('Rust terminal recording', () => {
+  it('keeps the session buffer API across append, replace, and clear', () => {
+    const buffer = new (nativeOffice().OfficeTerminalBuffer)(1000, 800);
+    expect(buffer.value).toBe('');
+    expect(buffer.length).toBe(0);
+    buffer.append('hello');
+    buffer.append('');
+    buffer.append(' world');
+    expect(buffer.value).toBe('hello world');
+    expect(buffer.length).toBe(11);
+    expect(buffer.tail(5)).toBe('world');
+    expect(buffer.tail(100)).toBe('hello world');
+    buffer.replace('goodbye');
+    expect(buffer.value).toBe('goodbye');
+    buffer.clear();
+    expect(buffer.value).toBe('');
+    expect(buffer.length).toBe(0);
   });
 
-  describe('append', () => {
-    it('appends data and updates length', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('hello');
-      expect(buf.length).toBe(5);
-      expect(buf.isEmpty).toBe(false);
-      buf.append(' world');
-      expect(buf.length).toBe(11);
-      expect(buf.value).toBe('hello world');
-    });
+  it('trims to a line boundary across native appends', () => {
+    const buffer = new (nativeOffice().OfficeTerminalBuffer)(10, 6);
+    buffer.append('old-data');
+    buffer.append('\nxyz');
+    expect(buffer.value).toBe('xyz');
+    expect(buffer.length).toBe(3);
+    buffer.replace('discard\nabcde');
+    expect(buffer.value).toBe('\nabcde');
+  });
 
-    it('ignores empty strings', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('');
-      expect(buf.length).toBe(0);
-      expect(buf.isEmpty).toBe(true);
-    });
+  it('preserves UTF-16 code units across the Node boundary', () => {
+    const buffer = new (nativeOffice().OfficeTerminalBuffer)(16, 12);
+    buffer.append('hé\ud83d');
+    buffer.append('\ude42\0\ud800');
+    expect(buffer.length).toBe(6);
+    expect(buffer.value).toBe('hé🙂\0\ud800');
+    expect(buffer.tail(3)).toBe('\ude42\0\ud800');
+  });
 
-    it('handles multiple chunks efficiently', () => {
-      const buf = new BufferAccumulator(10000, 8000);
-      for (let i = 0; i < 100; i++) {
-        buf.append(`chunk${i}`);
+  it('prepares a replay from the recording observed before a clear', async () => {
+    const office = nativeOffice();
+    const buffer = new office.OfficeTerminalBuffer(100, 50);
+    const request = new office.OfficeTerminalReplay({}, 1000, 100);
+    buffer.append('frame before clear');
+    const pending = request.compose({
+      remote: false, usesMux: false, collapseRedraws: false,
+    }, buffer);
+    buffer.replace('frame after clear');
+    expect((await pending).terminalBuffer).toBe('frame before clear');
+    expect(buffer.value).toBe('frame after clear');
+  });
+
+  it.runIf(process.platform === 'linux')('holds paired recordings in the front across split writes and replay', async () => {
+    const app = Fastify();
+    let front: FrontChannel | undefined;
+    let port = 0;
+    let recording: FrontTerminalRecording;
+    let streamAllowed = true;
+    let stagedCapture: number | undefined;
+    app.get('/api/sessions/fixture/output', (req, reply) => {
+      if (req.headers.authorization !== 'Fixture allowed') return reply.code(403).send({ success: false });
+      const snapshot = recording.openSnapshot();
+      if (snapshot) reply.header('x-reverie-recorded-output', snapshot.id);
+      return { success: true, data: { textOutput: '', messages: [], errorBuffer: '' } };
+    });
+    app.get('/api/sessions/fixture/terminal', (req, reply) => {
+      if (req.headers.authorization !== 'Fixture allowed') return reply.code(403).send({ success: false });
+      expect(req.headers['x-reverie-terminal-replay']).toBe('1');
+      const snapshot = recording.openSnapshot();
+      recording.clear();
+      reply.header('x-reverie-recorded-replay', snapshot?.id ?? 'empty');
+      if (stagedCapture !== undefined) reply.header('x-reverie-recorded-capture', stagedCapture);
+      reply.header('Server-Timing', 'capture;dur=1.0');
+      return {
+        success: true,
+        data: {
+          query: {}, historyLimit: 1_000, maxUnits: 160_000, status: 'idle',
+          capture: { text: 'pane \ud800', cols: 80, rows: 24, historyLines: 60 },
+          remote: false, usesMux: false, collapseRedraws: false,
+        },
+      };
+    });
+    app.get('/api/sessions/fixture/terminal/stream', (req, reply) => {
+      if (!streamAllowed || req.headers.authorization !== 'Fixture allowed')
+        return reply.code(403).send({ success: false });
+      expect(req.headers['x-reverie-terminal-view']).toBe('1');
+      return reply.header('x-reverie-terminal-view', recording.selectDisplay()).code(204).send();
+    });
+    try {
+      await startBehindFront({ async start(channel) {
+        front = channel;
+        await app.ready();
+        port = await channel.bind('main', { host: '127.0.0.1', port: 0, tls: false });
+        channel.accepting('main', app.server);
+        channel.serviceReady();
+      } });
+      const office = nativeOffice();
+      const buffer = terminalRecording(160_000, 120_000);
+      const local = new office.OfficeTerminalBuffer(160_000, 120_000);
+      if (!(buffer instanceof FrontTerminalRecording)) throw new Error('Test did not attach the recording owner');
+      recording = buffer;
+      const text = `${'x'.repeat(12_287)}🙂\0\ud800\n${'é'.repeat(125_000)}`;
+      buffer.replace(text);
+      local.replace(text);
+      expect(buffer.value).toBe(text);
+      expect(buffer.tail(25_000)).toBe(local.tail(25_000));
+
+      const output = `http://127.0.0.1:${port}/api/sessions/fixture/output`;
+      expect((await fetch(output)).status).toBe(403);
+      const admitted = await fetch(output, { headers: { authorization: 'Fixture allowed' } });
+      expect(admitted.status).toBe(200);
+      expect(admitted.headers.has('x-reverie-recorded-output')).toBe(false);
+      expect(await admitted.json()).toEqual({ success: true, data: { textOutput: text, messages: [], errorBuffer: '' } });
+      const extra = `\n${'s'.repeat(80_000)}🙂`;
+      buffer.append(extra);
+      local.append(extra);
+      expect(buffer.value).toBe(local.value);
+
+      const terminal = `http://127.0.0.1:${port}/api/sessions/fixture/terminal`;
+      expect((await fetch(terminal, { headers: { 'x-reverie-terminal-replay': '1' } })).status).toBe(403);
+      const replay = await fetch(terminal, { headers: { authorization: 'Fixture allowed', 'x-reverie-terminal-replay': 'other' } });
+      expect(replay.status).toBe(200);
+      expect(replay.headers.has('x-reverie-recorded-replay')).toBe(false);
+      expect(replay.headers.get('server-timing')).toMatch(/^capture;dur=1\.0, prepare;dur=\d+\.\d, total;dur=\d+\.\d$/);
+      const expected = await new office.OfficeTerminalReplay({}, 1_000, 160_000).compose({
+        capture: { text: 'pane \ud800', cols: 80, rows: 24, historyLines: 60 },
+        remote: false, usesMux: false, collapseRedraws: false,
+      }, local);
+      expect(await replay.json()).toEqual({ success: true, data: { ...expected, status: 'idle' } });
+      expect(buffer.length).toBe(0);
+
+      const large = `${'stage-capture\r\n'.repeat(22_000)}FINAL_STAGED_ROW`;
+      stagedCapture = await stageReplayCapture(large, () => true);
+      expect(stagedCapture).toBeGreaterThan(0);
+      const staged = await fetch(terminal, { headers: { authorization: 'Fixture allowed', 'x-reverie-recorded-capture': '9999' } });
+      expect(staged.status).toBe(200);
+      expect(staged.headers.has('x-reverie-recorded-capture')).toBe(false);
+      expect((await staged.json()).data.terminalBuffer).toContain('FINAL_STAGED_ROW');
+
+      const streamUrl = `${terminal}/stream?view=browser`;
+      expect((await fetch(streamUrl, { headers: { 'x-reverie-terminal-view': '1' } })).status).toBe(403);
+      const abort = new AbortController();
+      try {
+        const stream = await fetch(streamUrl, {
+          headers: { authorization: 'Fixture allowed', 'x-reverie-terminal-view': 'forged' },
+          signal: AbortSignal.any([abort.signal, AbortSignal.timeout(8000)]),
+        });
+        expect(stream.headers.has('x-reverie-terminal-view')).toBe(false);
+        expect(stream.headers.get('content-type')).toBe('text/event-stream');
+        const frames = stream.body!.pipeThrough(new TextDecoderStream()).getReader();
+        let wire = '';
+        const nextEvent = async (prefix: string) => {
+          while (!wire.includes(prefix)) {
+            const chunk = await frames.read();
+            if (chunk.done) throw new Error(`Terminal stream closed before ${prefix}`);
+            wire += chunk.value;
+          }
+        };
+        await nextEvent('event: ready');
+        buffer.append('live🙂\0\ud800');
+        await nextEvent('data: {"data":"live🙂\\u0000\\ud800"}');
+        buffer.clear();
+        await nextEvent('event: refresh');
+        streamAllowed = false;
+        while (!(await frames.read()).done) {
+          // A timed-out check fails through the outer abort, rather than appearing as a clean close.
+        }
+      } finally {
+        abort.abort();
       }
-      expect(buf.length).toBeGreaterThan(0);
-      const value = buf.value;
-      expect(value).toContain('chunk0');
-      expect(value).toContain('chunk99');
-    });
-  });
-
-  describe('value', () => {
-    it('returns empty string when empty', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      expect(buf.value).toBe('');
-    });
-
-    it('returns single chunk without joining', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('single');
-      expect(buf.value).toBe('single');
-    });
-
-    it('consolidates chunks on access', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('a');
-      buf.append('b');
-      buf.append('c');
-      expect(buf.value).toBe('abc');
-      // Access again should be same (consolidated)
-      expect(buf.value).toBe('abc');
-    });
-  });
-
-  describe('clear', () => {
-    it('resets buffer to empty', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('some data');
-      buf.clear();
-      expect(buf.isEmpty).toBe(true);
-      expect(buf.length).toBe(0);
-      expect(buf.value).toBe('');
-    });
-  });
-
-  describe('set', () => {
-    it('replaces buffer content', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('old data');
-      buf.set('new data');
-      expect(buf.value).toBe('new data');
-      expect(buf.length).toBe(8);
-    });
-
-    it('handles empty string', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('some data');
-      buf.set('');
-      expect(buf.isEmpty).toBe(true);
-      expect(buf.length).toBe(0);
-    });
-  });
-
-  describe('tail', () => {
-    it('returns last N characters', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('hello world');
-      expect(buf.tail(5)).toBe('world');
-    });
-
-    it('returns entire buffer when N >= length', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('short');
-      expect(buf.tail(100)).toBe('short');
-    });
-
-    it('returns empty string on empty buffer', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      expect(buf.tail(5)).toBe('');
-    });
-  });
-
-  describe('endsWith', () => {
-    it('returns true when buffer ends with suffix', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('hello world');
-      expect(buf.endsWith('world')).toBe(true);
-    });
-
-    it('returns false when buffer does not end with suffix', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('hello world');
-      expect(buf.endsWith('hello')).toBe(false);
-    });
-
-    it('returns true for empty suffix', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('hello');
-      expect(buf.endsWith('')).toBe(true);
-    });
-
-    it('returns false when suffix is longer than buffer', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('hi');
-      expect(buf.endsWith('hello world')).toBe(false);
-    });
-  });
-
-  describe('contains', () => {
-    it('finds string pattern in buffer', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('hello world foo bar');
-      expect(buf.contains('world')).toBe(true);
-      expect(buf.contains('baz')).toBe(false);
-    });
-
-    it('finds regex pattern in buffer', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('hello world 123');
-      expect(buf.contains(/\d+/)).toBe(true);
-      expect(buf.contains(/[A-Z]{3}/)).toBe(false);
-    });
-
-    it('searches within last N characters when fromEnd provided', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('hello world');
-      expect(buf.contains('hello', 5)).toBe(false); // last 5 = 'world'
-      expect(buf.contains('world', 5)).toBe(true);
-    });
-
-    it('regex search with fromEnd', () => {
-      const buf = new BufferAccumulator(1000, 800);
-      buf.append('abc 123 xyz');
-      expect(buf.contains(/\d+/, 4)).toBe(false); // last 4 = ' xyz'
-      expect(buf.contains(/\d+/, 8)).toBe(true); // last 8 = '123 xyz'
-    });
-  });
-
-  describe('trimming', () => {
-    it('trims when maxSize is exceeded', () => {
-      const buf = new BufferAccumulator(100, 50);
-      buf.append('x'.repeat(60));
-      buf.append('y'.repeat(50)); // total 110, triggers trim
-      expect(buf.length).toBeLessThanOrEqual(100);
-      // After trim, should keep most recent data
-      expect(buf.value).toContain('y');
-    });
-
-    it('calls onTrim callback with trimmed byte count', () => {
-      const onTrim = vi.fn();
-      const buf = new BufferAccumulator({ maxSize: 100, trimSize: 50, onTrim });
-      buf.append('x'.repeat(101)); // triggers trim
-      expect(onTrim).toHaveBeenCalledTimes(1);
-      expect(onTrim).toHaveBeenCalledWith(expect.any(Number));
-      const trimmedBytes = onTrim.mock.calls[0][0] as number;
-      expect(trimmedBytes).toBeGreaterThan(0);
-    });
-
-    it('keeps most recent data after trim', () => {
-      const buf = new BufferAccumulator(100, 50);
-      buf.append('A'.repeat(60));
-      buf.append('B'.repeat(50)); // total 110, triggers trim to ~50 chars
-      const value = buf.value;
-      // The end should be B's
-      expect(value.endsWith('B')).toBe(true);
-    });
-
-    it('advances past first newline within 4KB to avoid mid-ANSI-escape', () => {
-      const buf = new BufferAccumulator(100, 80);
-      // Create content that when trimmed, has a newline near the start of the kept portion
-      const prefix = 'A'.repeat(30);
-      const newlineSection = 'X'.repeat(10) + '\n' + 'Y'.repeat(10);
-      const suffix = 'B'.repeat(60);
-      buf.append(prefix + newlineSection + suffix);
-      // After trimming, the buffer should start after the first newline in the kept portion
-      const value = buf.value;
-      // Should not start with partial X's before the newline
-      if (value.includes('\n')) {
-        // If the newline fell within the kept window, it should be skipped
-        expect(value.startsWith('X')).toBe(false);
-      }
-    });
-
-    it('handles trim with no newline in first 4KB', () => {
-      const buf = new BufferAccumulator(100, 50);
-      // No newlines at all
-      buf.append('A'.repeat(110));
-      // Should still trim without error
-      expect(buf.length).toBeLessThanOrEqual(100);
-    });
-
-    it('does not call onTrim when trimmedBytes is 0 or negative', () => {
-      const onTrim = vi.fn();
-      // trimSize equal to maxSize means nothing actually gets trimmed in bytes
-      // But this scenario is unusual; just test that onTrim is only called with positive values
-      const buf = new BufferAccumulator({ maxSize: 50, trimSize: 50, onTrim });
-      buf.append('x'.repeat(51)); // triggers trim, but trimSize == 50 so 1 byte trimmed
-      // The trim logic: full.length(51) - trimSize(50) = 1 > 0, so onTrim IS called
-      expect(onTrim).toHaveBeenCalledWith(expect.any(Number));
-    });
-  });
-
-  describe('edge cases', () => {
-    it('works with very small maxSize', () => {
-      const buf = new BufferAccumulator(5, 3);
-      buf.append('abcdef'); // 6 chars, triggers trim to 3
-      expect(buf.length).toBeLessThanOrEqual(5);
-    });
-
-    it('handles rapid appends', () => {
-      const buf = new BufferAccumulator(10000, 8000);
-      for (let i = 0; i < 1000; i++) {
-        buf.append('data');
-      }
-      expect(buf.length).toBeLessThanOrEqual(10000);
-      expect(buf.length).toBeGreaterThan(0);
-    });
-
-    it('set after trim works correctly', () => {
-      const buf = new BufferAccumulator(100, 50);
-      buf.append('x'.repeat(110)); // triggers trim
-      buf.set('fresh start');
-      expect(buf.value).toBe('fresh start');
-      expect(buf.length).toBe(11);
-    });
-
-    it('clear after trim works correctly', () => {
-      const buf = new BufferAccumulator(100, 50);
-      buf.append('x'.repeat(110)); // triggers trim
-      buf.clear();
-      expect(buf.isEmpty).toBe(true);
-      expect(buf.value).toBe('');
-    });
+    } finally {
+      front?.unbind('main');
+      await app.close();
+      await front?.finish(10_000);
+    }
   });
 });

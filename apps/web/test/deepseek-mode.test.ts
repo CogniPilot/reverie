@@ -11,7 +11,8 @@
  *     command line.
  */
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
-import { CreateSessionSchema, QuickStartSchema, HookEventSchema } from '../src/web/schemas.js';
+import { CreateSessionSchema, QuickStartSchema } from '../src/web/schemas.js';
+import { readProviderHookReport } from '../src/provider-hook-report.js';
 import { buildSpawnCommand } from '../src/tmux-manager.js';
 import { defaultDockerCommandForMode } from '../src/docker-hosts.js';
 import { defaultRemoteCommandForMode } from '../src/remote-hosts.js';
@@ -291,7 +292,7 @@ describe('DeepSeek status bridge', () => {
     // Every mapped event must be one the hook endpoint actually accepts, or the
     // bridge would post reports the schema silently rejects.
     for (const event of Object.values(DEEPSEEK_STATE_TO_HOOK_EVENT)) {
-      expect(() => HookEventSchema.parse({ event, sessionId: 's1' })).not.toThrow();
+      expect(readProviderHookReport({ event, sessionId: 's1' })).toMatchObject({ event, sessionId: 's1' });
     }
   });
 });

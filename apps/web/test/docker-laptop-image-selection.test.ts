@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { DockerEmployeeContinuationError } from '../src/docker-employee-continuation.js';
+import { DOCKER_PROVIDER_PROBE_LABEL } from '../src/docker-employee-provider-view-native.js';
 import {
   DockerLaptopImageRecord,
   DockerLaptopImageSelection,
@@ -29,7 +30,7 @@ interface Engine {
   /** The images the Engine has, with their labels. */
   images: Map<string, Record<string, string> | null>;
   /** What a probe of each image answers; an image that is not listed is never probed. */
-  probes: Map<string, DockerWorkerToolsProbeResult>;
+  probes: Map<string, DockerWorkerToolsProbeResult | (() => Promise<DockerWorkerToolsProbeResult>)>;
   /** Whether the Engine answers at all. */
   down: boolean;
   calls: string[];
@@ -55,7 +56,7 @@ async function office(
     logged: string[] = [];
   let now = 1_800_000_000_000,
     room = true;
-  const record = new DockerLaptopImageRecord(file, (line) => logged.push(line));
+  const record = new DockerLaptopImageRecord(dirname(file), (line) => logged.push(line));
   const selection = new DockerLaptopImageSelection({
     command: {
       run: async (args) => {
@@ -73,7 +74,9 @@ async function office(
         : {
             probeWorkerTools: async (imageId: string) => {
               engine.calls.push('probe ' + imageId);
-              return engine.probes.get(imageId) ?? { kind: 'usable' as const, tmux: 'tmux 3.6a' };
+              const probe = engine.probes.get(imageId);
+              return typeof probe === 'function' ? probe() :
+                (probe ?? { kind: 'usable' as const, tmux: 'tmux 3.6a' });
             },
           }),
     },
@@ -115,6 +118,23 @@ describe('the laptop image an office makes laptops from', () => {
     f.advance(24 * 60 * 60_000);
     await f.selection.require();
     expect(f.engine.calls).toHaveLength(asked);
+  });
+
+  it('re-resolves a waiting placement when the image is refuted during its probe', async () => {
+    const f = await office(earlier, [[earlier, labelled(earlier)], [older, labelled(older)]], { used: [older] });
+    const started = Promise.withResolvers<void>();
+    const probe = Promise.withResolvers<DockerWorkerToolsProbeResult>();
+    f.engine.probes.set(earlier.imageId, () => {
+      started.resolve();
+      return probe.promise;
+    });
+    const pending = f.selection.require();
+    await Promise.race([started.promise, pending]);
+    f.selection.withoutTools(earlier.imageId);
+    probe.resolve({ kind: 'usable', tmux: 'tmux 3.6a' });
+    await expect(pending).resolves.toEqual(older);
+    expect(f.selection.decision()).toMatchObject({ kind: 'known-good', image: older });
+    expect(f.engine.calls.filter((call) => call === 'probe ' + earlier.imageId)).toHaveLength(1);
   });
 
   it('makes laptops from the last image that worked when its own was built without the worker tools, and says so once', async () => {
@@ -259,6 +279,23 @@ describe('the laptop image an office makes laptops from', () => {
     // An office whose Engine port has no probe decides by the label alone.
     const plain = await office(earlier, [[earlier, labelled(earlier)]], { probe: false });
     await expect(plain.selection.require()).resolves.toEqual(earlier);
+  });
+
+  it('retains the earlier laptop image until the declared native probe is qualified', async () => {
+    const f = await office(
+      without,
+      [
+        [without, { ...labelled(without), [DOCKER_PROVIDER_PROBE_LABEL]: 'v1' }],
+        [earlier, labelled(earlier)],
+      ],
+      { used: [earlier] }
+    );
+    f.engine.probes.set(without.imageId, { kind: 'unknown', why: 'native probe could not run' });
+    await expect(f.selection.require()).resolves.toEqual(earlier);
+    expect(f.told[0]).toContain('native probe could not run');
+    f.engine.probes.set(without.imageId, { kind: 'usable', tmux: 'tmux 3.6a' });
+    f.advance(11 * 60_000);
+    await expect(f.selection.require()).resolves.toEqual(without);
   });
 
   it('lets a laptop that answers that it has no tmux overrule the label and the probe, for good', async () => {

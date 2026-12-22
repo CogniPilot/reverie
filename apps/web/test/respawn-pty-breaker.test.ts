@@ -204,7 +204,7 @@ describe('trip observability through the REAL listener wiring (COD-118)', () => 
   // Mirrors the server: refs map + removeSessionListenerRefs (called by the wiring
   // exit handler on EVERY PTY exit) detaching all listeners, and an idempotent
   // setup() like WebServer.setupSessionListeners that the re-attach routes
-  // (/interactive, /interactive-respawn, /shell) now re-run.
+  // (/interactive, /shell) now re-run.
   function makeHarness() {
     const session = new MockSession('wiring-breaker-session');
     const refsMap = new Map<string, SessionListenerRefs>();

@@ -6,7 +6,7 @@ in
 pkgs.runCommand "reverie-nix-store-prepare-0.1.0" {
   meta = {
     description = "Fixed unprivileged guest bootstrap for a worker private Nix store";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 } ''

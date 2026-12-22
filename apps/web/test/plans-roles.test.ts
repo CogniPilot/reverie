@@ -7,8 +7,6 @@ import { afterEach, describe, expect, it } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { registerPlansRoutes } from '../src/web/routes/plans-routes.js';
 import type { PlanService } from '../src/plan-accounts.js';
-import type { AccountLoginService } from '../src/account-login.js';
-import { classify } from '../src/owner-auth/policy.js';
 import { officeRouteAdmission } from './helpers/office-route-admission.js';
 
 const COORD = '0000003e-004c-4000-8000-00000000006e';
@@ -27,14 +25,10 @@ afterEach(async () => app.close());
 
 async function build() {
   app = Fastify();
-  const started: string[] = [];
-  const logins = { start: async () => { started.push('x'); return {}; }, get: () => undefined, cancel: () => undefined } as unknown as AccountLoginService;
   registerPlansRoutes(app, {
     plans: async () => DATA,
-    allocations: async () => ({ generatedAt: 1, accounts: DATA.accounts.map((account) => ({ id: account.id, sessionIds: account.sessions.map((session) => session.id) })) }),
     suggest: async () => null,
-  } as unknown as PlanService, logins, {
-    employees: () => [{ id: 'employee-one', name: 'Employee One', sessionId: COORD, icon: '🧭' }],
+  } as unknown as PlanService, {
     callerSession: (req) => {
       const h = req.headers['x-reverie-parent-session'];
       return [COORD, WORKER, IDLE].includes(h as string) ? (h as string) : undefined;
@@ -42,28 +36,12 @@ async function build() {
     canViewAll: (id) => id === COORD,
   }, trustedFixtureOwner);
   await app.ready();
-  return started;
 }
 const get = (session?: string) =>
   app.inject({ method: 'GET', url: '/api/plans', headers: session ? { 'x-reverie-parent-session': session } : {} });
 const ids = (r: { json(): { data: { accounts: Array<{ id: string }> } } }) => r.json().data.accounts.map((a) => a.id);
 
 describe('GET /api/plans by role', () => {
-  it('keeps the allocation snapshot owner-only, including employee identity data', async () => {
-    await build();
-    const owner = await app.inject({ method: 'GET', url: '/api/plans/allocations' });
-    expect(owner.statusCode).toBe(200);
-    expect(owner.json().data.employees).toEqual([{ id: 'employee-one', name: 'Employee One', sessionId: COORD, icon: '🧭' }]);
-    for (const session of [COORD, WORKER, IDLE, 'not-a-session']) {
-      const denied = await app.inject({ method: 'GET', url: '/api/plans/allocations', headers: { 'x-reverie-parent-session': session } });
-      expect(denied.statusCode).toBe(403);
-      expect(denied.json().data).toBeUndefined();
-    }
-    expect(classify('GET', '/api/plans/allocations', '/api/plans/allocations')).toBe('owner');
-    expect(officeRouteAdmission('GET', '/api/plans/allocations', 'agent')).toBe('owner-only');
-    expect(officeRouteAdmission('GET', '/api/plans/allocations', 'anonymous')).toBe('unauthenticated');
-  });
-
   it('owner: every account and the GPU line', async () => {
     await build();
     const r = await get();
@@ -118,19 +96,6 @@ describe('GET /api/plans by role', () => {
   it('no token or credential field is ever in a row', async () => {
     await build();
     expect(JSON.stringify((await get()).json())).not.toMatch(/token|secret|password|credential|configDir/i);
-  });
-});
-
-describe('sign-in stays the owner’s', () => {
-  it('an agent caller cannot start, read or cancel a sign-in; the owner can reach the route', async () => {
-    const started = await build();
-    for (const [method, url] of [['POST', '/api/plans/accounts/work/login'], ['POST', '/api/plans/login-all'], ['GET', '/api/plans/logins/x'], ['DELETE', '/api/plans/logins/x']] as const) {
-      const r = await app.inject({ method, url, headers: { 'x-reverie-parent-session': COORD } });
-      expect(r.statusCode, `${method} ${url}`).toBe(403);
-    }
-    expect(started).toEqual([]);
-    const owner = await app.inject({ method: 'GET', url: '/api/plans/logins/x' });
-    expect(owner.statusCode).not.toBe(403);
   });
 });
 

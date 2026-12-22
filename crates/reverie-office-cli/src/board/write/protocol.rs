@@ -2,7 +2,7 @@
 use super::{super::Card, Output, run};
 use crate::{
     Action, Args, OfficeRequest, ReadError,
-    board::{self, decision, track},
+    board::{self, decision, import, track},
     frames::{MAX_RESPONSE, receive},
 };
 use clap::Parser;
@@ -30,6 +30,7 @@ enum Group {
     Card,
     Track,
     Decision,
+    Schedule,
 }
 
 impl Group {
@@ -38,6 +39,7 @@ impl Group {
             Self::Card => "card",
             Self::Track => "track",
             Self::Decision => "decision",
+            Self::Schedule => "schedule",
         }
     }
 }
@@ -56,6 +58,8 @@ enum Event<'a> {
         method: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
         body: Option<&'a str>,
+        #[serde(rename = "timeoutMs", skip_serializing_if = "Option::is_none")]
+        timeout_ms: Option<u64>,
     },
     Done {
         data: String,
@@ -111,6 +115,13 @@ fn exchange(
             command: Action::Board(board::Action::Decision(action)),
             ..
         }) => decision::run(&action, base, Vec::new(), invocation.worker, forward),
+        Ok(Args {
+            command: Action::Board(action @ board::Action::Schedule(_)),
+            ..
+        }) => match import::files(&action) {
+            Some(files) => import::run(&files, base, Vec::new(), invocation.worker, forward),
+            None => Err("Use a Board schedule import command".into()),
+        },
         Ok(_) => Err("Use a Board card write, decision or PR tracking command".into()),
         Err(error) => Err(error.to_string()),
     };
@@ -147,6 +158,9 @@ fn request_response(
             path,
             method: request.method.as_str(),
             body: request.body,
+            timeout_ms: request
+                .extended_timeout_seconds()
+                .map(|seconds| seconds * 1000),
         },
     )
     .map_err(|_| ReadError::Unavailable)?;

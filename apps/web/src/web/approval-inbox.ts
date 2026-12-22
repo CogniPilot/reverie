@@ -23,14 +23,13 @@ import {sessionProviderLeaseOwner, sessionProviderLeaseCurrent, sessionProviderL
  * - Acknowledgement (`acknowledge()`, idle items only) is NOT resolution: the
  *   item stays pending, it just stops arming the tab alert on every client.
  *
- * @dependencies utils (stripAnsi, CLAUDE_WORKING_LINE_PATTERN)
  * @consumedby web/routes/hook-event-routes (notePrompt/resolve), web/routes/approval-routes,
  *   web/session-listener-wiring (working/exit resolution), web/server (emit callbacks + stop)
  *
  * @module web/approval-inbox
  */
 
-import { stripAnsi, CLAUDE_WORKING_LINE_PATTERN } from '../utils/index.js';
+import { nativeOffice, type NativeApprovalInbox, type NativeApprovalPrompt } from '../owner-auth/native-module.js';
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -129,8 +128,6 @@ interface NotePromptArgs {
 
 // ─── Tunables ────────────────────────────────────────────────────────────────
 
-/** Items older than this are dropped on read: a 12h-old dialog is stale by any measure. */
-const ITEM_TTL_MS = 12 * 60 * 60 * 1000;
 /**
  * The Notification hook can fire before Ink finishes painting the dialog, so a
  * single delayed re-capture picks up the frame the immediate capture missed.
@@ -142,106 +139,26 @@ const RECAPTURE_DELAY_MS = 600;
  * mistaken for one that is gone.
  */
 const STALE_CHECK_DELAY_MS = 3000;
-/** Context kept per item: enough for a dialog plus a few lines above it. */
-const MAX_CONTEXT_CHARS = 4000;
-const MAX_CONTEXT_LINES = 30;
-const MAX_OPTION_LABEL_CHARS = 120;
-
-// ─── Pure helpers ────────────────────────────────────────────────────────────
-
-/**
- * The visible-frame tmux capture (`formatPaneSnapshot`) carries NO newlines: it
- * repaints every row at its absolute position via `ESC[<row>;<col>H`. Verified
- * against a live dialog: without this conversion the whole frame collapses to
- * one line and no dialog ever parses. Column 1 (or omitted) means a fresh row →
- * newline; a mid-row jump becomes a space so adjacent words don't merge.
- */
-// eslint-disable-next-line no-control-regex
-const CURSOR_POSITION_PATTERN = /\x1b\[(?:(\d+)(?:;(\d+))?)?[Hf]/g;
-
-/**
- * Normalize a raw pane capture into card context: convert row repaints to
- * lines, strip ANSI, right-trim lines, drop trailing blanks, keep the last
- * MAX_CONTEXT_LINES lines.
- */
 export function normalizeCapturedFrame(raw: string | null | undefined): string | undefined {
-  if (!raw) return undefined;
-  const rowed = raw.replace(CURSOR_POSITION_PATTERN, (_m, _row, col) => (!col || col === '1' ? '\n' : ' '));
-  const lines = stripAnsi(rowed)
-    .split('\n')
-    .map((line) => line.replace(/\s+$/, ''));
-  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
-  while (lines.length > 0 && lines[0] === '') lines.shift();
-  if (lines.length === 0) return undefined;
-  const text = lines.slice(-MAX_CONTEXT_LINES).join('\n');
-  return text.length > MAX_CONTEXT_CHARS ? text.slice(-MAX_CONTEXT_CHARS) : text;
+  return raw ? nativeOffice().officeApprovalCapture(raw) ?? undefined : undefined;
 }
 
-/**
- * Parse the numbered options of a Claude dialog out of a normalized frame.
- *
- * Matches the shapes Ink renders for permission prompts and AskUserQuestion:
- *
- *     ❯ 1. Yes                                 ❯ 1. Red
- *       2. Yes, allow all edits (shift+tab)        Prefer red
- *       3. No, tell Claude what to do (esc)      2. Blue
- *                                                  Prefer blue
- *
- * Options must be consecutively numbered from 1 (2..6 of them); description /
- * wrap / separator lines between options are tolerated up to a small gap
- * (AskUserQuestion puts a description under every option and a ─ separator
- * before its "Chat about this" entry, measured against the live dialog). The
- * LAST complete block in the frame wins (dialogs render at the bottom).
- * Returns undefined when nothing parses; callers then fall back to
- * approve/deny only, so a mis-parse can never route a digit at a dialog that
- * does not have it.
- */
 export function parseDialogOptions(context: string | undefined): ApprovalOption[] | undefined {
-  if (!context) return undefined;
-  const lines = context.split('\n');
-  let lastComplete: ApprovalOption[] | undefined;
-  let run: ApprovalOption[] = [];
-  let gap = 0;
-  const commit = () => {
-    if (run.length >= 2 && run.length <= 6) lastComplete = run;
-    run = [];
-    gap = 0;
-  };
-  for (const line of lines) {
-    const m = line.match(/^\s*(?:❯\s*)?(\d)[.)]\s+(.+)$/);
-    const n = m ? Number(m[1]) : NaN;
-    if (m && n === run.length + 1) {
-      run.push({ n, label: m[2].trim().slice(0, MAX_OPTION_LABEL_CHARS) });
-      gap = 0;
-    } else if (m && n === 1) {
-      commit();
-      run = [{ n: 1, label: m[2].trim().slice(0, MAX_OPTION_LABEL_CHARS) }];
-    } else if (run.length > 0 && ++gap > 3) {
-      // Too far past the last option for this to still be its description:
-      // the block is over.
-      commit();
-    }
-  }
-  commit();
-  return lastComplete;
+  return context ? nativeOffice().officeApprovalChoices(context) ?? undefined : undefined;
 }
-
-// ─── Registry ────────────────────────────────────────────────────────────────
-
-type ApprovalDispatch = {state: 'pending' | 'dispatching' | 'answered'} | {state: 'unconfirmed'; cause?: unknown};
 
 export class ApprovalInbox {
-  /** Keyed by sessionId; the one-active-item-per-session invariant lives here. */
-  private items = new Map<string, ApprovalItem>();
+  private nativeInbox?: NativeApprovalInbox;
   /** Post-capture timers per item id (re-capture + the delayed staleness check). */
   private itemTimers = new Map<string, ReturnType<typeof setTimeout>[]>();
   /** Capture callbacks kept for answer-time re-verification; dropped on remove. */
-  private captures = new Map<string, () => string | null>();
+  private captures = new WeakMap<ApprovalItem, () => string | null>();
   private providerLeases = new WeakMap<ApprovalItem, SessionProviderLease>();
-  private dispatches = new WeakMap<ApprovalItem, ApprovalDispatch>();
-  private answerOwners = new Map<string, ApprovalItem>();
-  private seq = 0;
-  private stopped = false;
+  private prompts = new WeakMap<ApprovalItem, NativeApprovalPrompt>();
+
+  private get registry(): NativeApprovalInbox {
+    return this.nativeInbox ??= new (nativeOffice().OfficeApprovalInbox)();
+  }
 
   /** Emit callbacks, injected by the server (SSE broadcast + push). */
   onPending?: (item: ApprovalItem) => void;
@@ -271,21 +188,24 @@ export class ApprovalInbox {
    */
   notePrompt(args: NotePromptArgs): ApprovalItem | undefined {
     if (args.providerLease && !sessionProviderLeaseCurrent(args.providerLease)) return;
-    const original = this.answerOwners.get(args.sessionId);
+    const original = this.registry.answering(args.sessionId);
     if (original && sessionProviderLeaseSameEpoch(this.providerLeases.get(original), args.providerLease)) {
       // A retrying producer cannot recreate consent while its first answer is
       // dispatching or unknown, even while take() has removed the visible item.
-      if (!this.items.has(args.sessionId) && this.dispatches.get(original)?.state !== 'dispatching')
-        this.items.set(args.sessionId, original);
+      const prompt = this.prompts.get(original);
+      if (prompt && prompt.state !== 'dispatching') this.registry.restore(prompt, original);
       this.onUpdated?.(original);
       return original;
     }
+    const createdAt = Date.now();
+    const prompt = this.registry.create(args.sessionId, createdAt);
+    if (!prompt) return;
     const item: ApprovalItem = {
-      id: `${args.sessionId}:${++this.seq}`,
+      id: prompt.id,
       sessionId: args.sessionId,
       sessionName: args.sessionName,
       kind: args.kind,
-      createdAt: Date.now(),
+      createdAt,
       toolName: args.toolName,
       toolSummary: args.toolSummary,
       message: args.message,
@@ -300,11 +220,11 @@ export class ApprovalInbox {
     this.applyCapture(item, args.capture);
     if (args.providerLease && !sessionProviderLeaseCurrent(args.providerLease)) return;
     this.resolveForSession(args.sessionId, 'superseded');
-    this.dispatches.set(item, {state: 'pending'});
-    this.items.set(args.sessionId, item);
-    if (args.capture) this.captures.set(args.sessionId, args.capture);
+    if (!this.registry.publish(prompt, item)) return;
+    this.prompts.set(item, prompt);
+    if (args.capture) this.captures.set(item, args.capture);
     this.onPending?.(item);
-    if (args.capture && !this.stopped) {
+    if (args.capture && this.registry.current(item.sessionId) === item) {
       // Pass 1 (600ms): enrich the card with the painted frame.
       this.scheduleForItem(item, RECAPTURE_DELAY_MS, () => {
         this.applyCapture(item, args.capture);
@@ -354,26 +274,25 @@ export class ApprovalInbox {
     const item = this.getById(id);
     if (!item) return false;
     if (item.kind === 'idle') return true;
-    const capture = this.captures.get(item.sessionId);
+    const capture = this.captures.get(item);
     if (!capture) return true;
     let raw: string | null = null;
     try {
       raw = capture();
     } catch {
-      return true; // capture hiccup: inconclusive, keep the item answerable
+      // An unreadable capture leaves the current item answerable.
     }
-    const context = normalizeCapturedFrame(raw);
-    if (!context) return true;
-    const options = parseDialogOptions(context);
-    if (!options) {
-      if (item.options || CLAUDE_WORKING_LINE_PATTERN.test(context)) {
-        this.remove(item, 'resolved_in_terminal');
-        return false;
-      }
-      return true; // never parsed and the pane is not visibly working: unreadable, not gone
+    if (this.registry.current(item.sessionId) !== item) return false;
+    if (!raw) return true;
+    const evidence = nativeOffice().officeInspectApprovalCapture(raw, item.options !== undefined);
+    if (evidence.gone) {
+      this.remove(item, 'resolved_in_terminal');
+      return false;
     }
-    item.context = context;
-    item.options = options;
+    if (evidence.context != null && evidence.choices != null) {
+      item.context = evidence.context;
+      item.options = evidence.choices;
+    }
     return true;
   }
 
@@ -401,10 +320,10 @@ export class ApprovalInbox {
 
   /** Pending item for a session, TTL-checked. */
   getForSession(sessionId: string): ApprovalItem | undefined {
-    const item = this.items.get(sessionId);
+    const item = this.registry.current(sessionId);
     if (!item) return undefined;
-    if (this.isExpired(item) && this.dispatches.get(item)?.state !== 'unconfirmed') {
-      this.resolveForSession(sessionId, 'expired');
+    if (this.prompts.get(item)?.expired(Date.now())) {
+      this.remove(item, 'expired');
       return undefined;
     }
     return item;
@@ -423,32 +342,24 @@ export class ApprovalInbox {
 
   /** Original consent is single-attempt: uncertainty cannot become retry authority. */
   beginAnswer(item: ApprovalItem): boolean {
-    if (this.dispatches.get(item)?.state !== 'pending') return false;
-    this.dispatches.set(item, {state: 'dispatching'});
-    this.answerOwners.set(item.sessionId, item);
-    return true;
+    const prompt = this.prompts.get(item);
+    return prompt ? this.registry.begin(prompt, item) : false;
   }
 
-  settleAnswer(item: ApprovalItem, outcome: {state: 'answered'} | {state: 'unconfirmed'; cause?: unknown}): boolean {
-    if (this.dispatches.get(item)?.state !== 'dispatching') {
-      this.dispatches.set(item, {state: 'unconfirmed', cause: new Error('Invalid approval dispatch transition')});
-      return false;
-    }
-    this.dispatches.set(item, outcome);
-    if (outcome.state === 'answered' && this.answerOwners.get(item.sessionId) === item)
-      this.answerOwners.delete(item.sessionId);
-    return true;
+  settleAnswer(item: ApprovalItem, confirmed: boolean): boolean {
+    const prompt = this.prompts.get(item);
+    return prompt ? this.registry.settle(prompt, confirmed) : false;
   }
 
   /** Response-only diagnostic; it never substitutes for the private lease at dispatch. */
   answerStatus(item: ApprovalItem, session: object | undefined): {answerState: 'current'} | {answerState: 'held'; heldReason: string} {
-    const dispatch = this.dispatches.get(item);
+    const state = this.prompts.get(item)?.state;
     if (session && 'terminalInputHeld' in session && session.terminalInputHeld === true) return {answerState: 'held',
       heldReason: 'Terminal input has an unconfirmed outcome. Do not send another answer until the original input is reconciled.'};
-    if (dispatch?.state === 'unconfirmed') return {answerState: 'held',
+    if (state === 'unconfirmed') return {answerState: 'held',
       heldReason: 'An earlier answer attempt has an unconfirmed outcome. Do not replay it; wait for an observed resolution or a new provider generation.'};
-    if (dispatch?.state === 'answered') return {answerState: 'held', heldReason: 'This approval has already been answered. Do not replay it.'};
-    return dispatch?.state === 'pending' && session && this.providerCurrent(item, session) ? {answerState: 'current'} : {answerState: 'held',
+    if (state === 'answered') return {answerState: 'held', heldReason: 'This approval has already been answered. Do not replay it.'};
+    return state === 'pending' && session && this.providerCurrent(item, session) ? {answerState: 'current'} : {answerState: 'held',
       heldReason: 'This approval is not bound to the current provider. Wait for a new provider prompt; do not replay this answer.'};
   }
 
@@ -470,8 +381,8 @@ export class ApprovalInbox {
 
   /** All pending items, TTL-swept, oldest first. */
   listPending(): ApprovalItem[] {
-    for (const sessionId of [...this.items.keys()]) this.getForSession(sessionId);
-    return [...this.items.values()].sort((a, b) => a.createdAt - b.createdAt);
+    for (const sessionId of this.registry.sessions()) this.getForSession(sessionId);
+    return this.registry.values();
   }
 
   /**
@@ -488,8 +399,9 @@ export class ApprovalInbox {
 
   /** Re-insert a taken item after a failed write, unless superseded meanwhile. */
   restore(item: ApprovalItem): void {
-    if (this.stopped || this.items.has(item.sessionId)) return;
-    this.items.set(item.sessionId, item);
+    const prompt = this.prompts.get(item) ?? this.registry.unbound(item.sessionId, item.id, item.createdAt);
+    if (!this.registry.restore(prompt, item)) return;
+    this.prompts.set(item, prompt);
     this.onPending?.(item);
   }
 
@@ -508,7 +420,7 @@ export class ApprovalInbox {
     const item = this.getForSession(sessionId);
     if (!item || !kinds.includes(item.kind) || item.acknowledgedAt) return undefined;
     item.acknowledgedAt = Date.now();
-    if (!this.stopped) this.onUpdated?.(item);
+    this.onUpdated?.(item);
     return item;
   }
 
@@ -527,7 +439,7 @@ export class ApprovalInbox {
    * pending permission/question dialog.
    */
   resolveForSession(sessionId: string, resolution: ApprovalResolution, kinds?: ApprovalKind[]): void {
-    const item = this.items.get(sessionId) ?? this.answerOwners.get(sessionId);
+    const item = this.registry.current(sessionId) ?? this.registry.answering(sessionId);
     if (!item) return;
     if (kinds && !kinds.includes(item.kind)) return;
     this.remove(item, resolution);
@@ -535,12 +447,10 @@ export class ApprovalInbox {
 
   /** Clear all timers (shutdown/tests). Items become inert; no events fire after this. */
   stop(): void {
-    this.stopped = true;
+    this.registry.stop();
     for (const timers of this.itemTimers.values()) for (const timer of timers) clearTimeout(timer);
     this.itemTimers.clear();
-    this.items.clear();
-    this.captures.clear();
-    this.answerOwners.clear();
+    this.captures = new WeakMap();
   }
 
   /**
@@ -552,7 +462,7 @@ export class ApprovalInbox {
       const timers = this.itemTimers.get(item.id)?.filter((t) => t !== timer) ?? [];
       if (timers.length > 0) this.itemTimers.set(item.id, timers);
       else this.itemTimers.delete(item.id);
-      if (this.items.get(item.sessionId)?.id !== item.id) return;
+      if (this.registry.current(item.sessionId) !== item) return;
       fn();
     }, delayMs);
     this.itemTimers.set(item.id, [...(this.itemTimers.get(item.id) ?? []), timer]);
@@ -590,20 +500,13 @@ export class ApprovalInbox {
   }
 
   private remove(item: ApprovalItem, resolution: ApprovalResolution): void {
-    if (resolution === 'resolved_in_terminal' || resolution === 'session_ended' || resolution === 'answered') {
-      if (this.answerOwners.get(item.sessionId) === item) this.answerOwners.delete(item.sessionId);
-    }
-    this.items.delete(item.sessionId);
-    this.captures.delete(item.sessionId);
+    const prompt = this.prompts.get(item);
+    if (!prompt) return;
+    this.registry.remove(prompt, resolution);
+    this.captures.delete(item);
     for (const timer of this.itemTimers.get(item.id) ?? []) clearTimeout(timer);
     this.itemTimers.delete(item.id);
-    if (!this.stopped) {
-      this.onResolved?.({ id: item.id, sessionId: item.sessionId, kind: item.kind, resolution });
-    }
-  }
-
-  private isExpired(item: ApprovalItem): boolean {
-    return Date.now() - item.createdAt > ITEM_TTL_MS;
+    this.onResolved?.({ id: item.id, sessionId: item.sessionId, kind: item.kind, resolution });
   }
 }
 

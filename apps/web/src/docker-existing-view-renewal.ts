@@ -49,7 +49,8 @@ export async function renewExistingDockerProviderView(
   input: DockerEmployeeContinuationRecord,
   session: Session,
   admitted: () => boolean,
-  published?: () => void
+  published?: () => void,
+  adoptRecovery?: (view: DockerEmployeeProviderView, current: () => void) => Promise<void>
 ): Promise<void> {
   const row = DockerEmployeeContinuationRecord.parse(input),
     rowDigest = dockerContinuationDigest(row),
@@ -103,7 +104,8 @@ export async function renewExistingDockerProviderView(
       : observeCanonicalView(deps.engine, row, binding, current));
     current();
     if (!view) throw Error('Original existing Docker provider is unconfirmed');
-    Session.prototype.renewDockerContinuationView.call(session, view, () => {
+    if (adoptRecovery) await adoptRecovery(view, current);
+    else Session.prototype.renewDockerContinuationView.call(session, view, () => {
       current();
       return true;
     });

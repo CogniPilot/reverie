@@ -69,6 +69,7 @@ describe('chatroom message editing and pins', () => {
       carried.set(id, recordCarried(s as never, () => service));
       ctx.sessions.set(id, s as never);
     }
+    await service.init();
   });
 
   afterEach(async () => {

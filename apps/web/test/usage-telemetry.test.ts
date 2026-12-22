@@ -1,8 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
   parseStatusTelemetry,
-  parseCodexBankedResets,
-  parseCodexRateLimitsResponse,
   parseSessionStatus,
   parsePromptCache,
   formatSessionStatusText,
@@ -282,40 +280,5 @@ describe('telemetrySignature', () => {
     const a = parseStatusTelemetry({ ...base, cost: { total_cost_usd: 0.01 }, model: { display_name: 'A' } })!;
     const b = parseStatusTelemetry({ ...base, cost: { total_cost_usd: 9.99 }, model: { display_name: 'B' } })!;
     expect(telemetrySignature(a)).toBe(telemetrySignature(b));
-  });
-});
-
-describe('parseCodexBankedResets', () => {
-  const window = { usedPercent: 10, windowDurationMins: 10_080, resetsAt: 1781409000 };
-
-  it('reads the count and the earliest expiry among available credits, in epoch ms', () => {
-    const raw = {
-      rateLimits: { primary: window },
-      rateLimitResetCredits: {
-        availableCount: 3,
-        credits: [
-          { status: 'available', expiresAt: 1781500000 },
-          { status: 'available', expiresAt: 1781450000 },
-          { status: 'redeemed', expiresAt: 1781400000 },
-          { status: 'available', expiresAt: null },
-        ],
-      },
-    };
-    expect(parseCodexBankedResets(raw)).toEqual({ availableCount: 3, earliestExpiresAt: 1781450000 * 1000 });
-    expect(parseCodexRateLimitsResponse(raw)?.bankedResets?.availableCount).toBe(3);
-  });
-
-  it('keeps the count when the credit list is not given', () => {
-    expect(parseCodexBankedResets({ rateLimitResetCredits: { availableCount: 2, credits: null } })).toEqual({
-      availableCount: 2,
-      earliestExpiresAt: null,
-    });
-  });
-
-  it('is null (unknown) when the response carries no summary or a bad count', () => {
-    expect(parseCodexBankedResets({ rateLimits: { primary: window } })).toBeNull();
-    expect(parseCodexBankedResets({ rateLimitResetCredits: { availableCount: 'x' } })).toBeNull();
-    expect(parseCodexBankedResets(null)).toBeNull();
-    expect(parseCodexRateLimitsResponse({ rateLimits: { primary: window } })?.bankedResets).toBeUndefined();
   });
 });

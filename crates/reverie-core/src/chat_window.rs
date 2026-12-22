@@ -1,4 +1,6 @@
 //! Ordering, visibility and delivery cursors for the bounded live chat window.
+pub const MAX_MESSAGES_PER_ROOM: u32 = 1000;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum RoomAccess {
     Read,
@@ -38,6 +40,23 @@ impl OwnerHistory {
             && self.own_room
             && self.personal_dm
     }
+}
+
+/// Select the primary or paired viewer's monotonic cutoff from committed data.
+/// An invalid stored preference is empty. An invalid message time cannot be cleared.
+pub fn owner_history_after(previous: Option<f64>, latest: Option<f64>) -> Option<f64> {
+    let previous = previous
+        .filter(|at| valid_history_time(*at))
+        .unwrap_or(-1.0);
+    match latest {
+        Some(at) if valid_history_time(at) => Some(previous.max(at)),
+        Some(_) => None,
+        None => Some(previous),
+    }
+}
+
+fn valid_history_time(at: f64) -> bool {
+    (-1.0..=9_007_199_254_740_991.0).contains(&at) && at.fract() == 0.0
 }
 
 pub enum ReadPlan {
@@ -184,6 +203,15 @@ pub fn crossing(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn owner_history_advances_only_through_a_valid_committed_time() {
+        assert_eq!(owner_history_after(None, None), Some(-1.0));
+        assert_eq!(owner_history_after(Some(2.5), None), Some(-1.0));
+        assert_eq!(owner_history_after(Some(4.0), Some(3.0)), Some(4.0));
+        assert_eq!(owner_history_after(Some(2.0), Some(7.0)), Some(7.0));
+        assert_eq!(owner_history_after(Some(2.0), Some(f64::INFINITY)), None);
+    }
 
     fn message(id: &str, at: f64) -> Message<'_> {
         Message {

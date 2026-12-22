@@ -156,8 +156,8 @@ for (;;) {
 
 ## Seam 3: HTTP API and CLI
 
-Around 200 handlers across 21 route files cover sessions, cases, files, cron,
-respawn, Ralph, the orchestrator, search, and admin. Each route module carries an
+Around 200 handlers cover sessions, cases, files, cron,
+search, and admin. Each route module carries an
 `@fileoverview` describing its endpoints.
 
 If the caller is an agent running _inside_ a Reverie session, install the packaged
@@ -338,8 +338,7 @@ For shell scripting, the `reverie` CLI is the same surface without the HTTP
 plumbing:
 
 ```
-reverie session start|stop|list|logs     reverie task add|list|status|remove|clear
-reverie ralph start|stop|status|reset    reverie users add|passwd|list
+reverie session list                     reverie users add|passwd|list
 reverie status | list | attach <path>    reverie doctor
 ```
 

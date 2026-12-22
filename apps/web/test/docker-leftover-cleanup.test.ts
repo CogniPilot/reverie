@@ -52,6 +52,7 @@ interface Row {
   Image: string;
   State: { Status: string; Running: boolean; Paused: boolean; Restarting: boolean; Dead: boolean; Pid: number };
   Config: { Labels: Record<string, string> | null; Cmd: string[] | null };
+  Mounts: { Type: string; Source: string; Destination: string; RW: boolean }[];
 }
 const state = (status: 'exited' | 'running' | 'created'): Row['State'] => ({
   Status: status,
@@ -77,6 +78,13 @@ class SyntheticEngine extends PackagedDockerEngineCommand {
       Image: imageId,
       State: state(status),
       Config: { Labels: labels, Cmd: null },
+      // A storage holder's only mounts: read-only binds of the home and the Nix store it holds handles on.
+      Mounts: name.startsWith('reverie-boxed-storage-')
+        ? [
+            { Type: 'bind', Source: '/synthetic-home', Destination: '/held/home', RW: false },
+            { Type: 'bind', Source: '/synthetic-nix', Destination: '/held/nix', RW: false },
+          ]
+        : [],
     };
     this.containers.set(row.Id, row);
     return row;
@@ -378,6 +386,75 @@ const reasons = (report: DockerLeftoverReport) =>
 const keptReason = (report: DockerLeftoverReport, containerId: string) =>
   report.containers.kept.find((entry) => entry.containerId === containerId)?.reason;
 const removes = (report: DockerLeftoverReport) => report.containers.remove.map((entry) => entry.containerId).sort();
+
+describe('storage holders that ended', () => {
+  /** A holder of an operation no record names, as a plan move or an abandoned set-up leaves one. */
+  const holder = (f: ReturnType<typeof office>, seed: string, status: 'exited' | 'running' | 'created') => {
+    const operationId = uuid('orphan:' + seed);
+    return f.engine.add(
+      'reverie-boxed-storage-' + dockerContinuationDigest([box, 'storage-holder', operationId]),
+      helperImage,
+      status,
+      {
+        'org.reverie.purpose': 'boxed-resource-helper-v1',
+        'reverie.box.storage.box': box,
+        'reverie.box.storage.employee': ada,
+        'reverie.box.storage.operation': operationId,
+      }
+    );
+  };
+  it('removes an exited or never-started holder of no current operation, and keeps a running or current one', async () => {
+    const f = office(),
+      exited = holder(f, 'exited', 'exited'),
+      created = holder(f, 'created', 'created'),
+      running = holder(f, 'running', 'running');
+    // The holder of Ada's current laptop, ended: its operation is on record, so it may still be read.
+    f.engine.containers.get(f.a3.ids.storage)!.State = state('exited');
+    const report = await f.service.report(allowed);
+    expect(removes(report)).toEqual(expect.arrayContaining([exited.Id, created.Id]));
+    expect(report.containers.remove.find((entry) => entry.containerId === exited.Id)).toMatchObject({
+      kind: 'storage-holder',
+      reason: 'superseded-operation',
+      employeeId: ada,
+    });
+    expect(keptReason(report, running.Id)).toBe('storage-holder');
+    expect(keptReason(report, f.a3.ids.storage)).toBe('current-operation');
+    // An employee with something in flight keeps every ended holder too.
+    f.world.flights.add(ada);
+    const busy = await f.service.report(allowed);
+    expect(keptReason(busy, exited.Id)).toBe('operation-in-flight');
+    f.world.flights.delete(ada);
+    const result = await f.service.apply({ expectedDigest: report.digest }, allowed);
+    expect(result.state).toBe('complete');
+    expect(result.removed.containers).toEqual(expect.arrayContaining([exited.Id, created.Id]));
+    expect(f.engine.containers.has(running.Id)).toBe(true);
+    expect(f.engine.containers.has(f.a3.ids.storage)).toBe(true);
+    // Removed without --force or --volumes: the holder's binds were read-only and discard nothing.
+    expect(f.engine.mutations).toContain('container rm ' + exited.Id);
+  });
+  it('the Engine port refuses a holder that writes to a mount, or that runs', () => {
+    const f = office(),
+      row = holder(f, 'proof', 'exited'),
+      proof = {
+        name: row.Name,
+        imageId: row.Image,
+        labels: {
+          'reverie.box.storage.box': box,
+          'reverie.box.storage.employee': ada,
+          'reverie.box.storage.operation': row.Config.Labels!['reverie.box.storage.operation']!,
+        },
+      };
+    expect(dockerSupersededHelperProven(row, row.Id, proof)).toBe(true);
+    expect(dockerSupersededHelperProven({ ...row, State: state('created') }, row.Id, proof)).toBe(true);
+    expect(dockerSupersededHelperProven({ ...row, State: state('running') }, row.Id, proof)).toBe(false);
+    expect(
+      dockerSupersededHelperProven({ ...row, Mounts: [{ ...row.Mounts[0]!, RW: true }] }, row.Id, proof)
+    ).toBe(false);
+    expect(dockerSupersededHelperProven({ ...row, Mounts: [{ ...row.Mounts[0]!, Type: 'volume' }] }, row.Id, proof)).toBe(
+      false
+    );
+  });
+});
 
 describe('which leftovers are superseded', () => {
   it('lists the helpers of retired laptop generations and keeps everything else, with the reason', async () => {

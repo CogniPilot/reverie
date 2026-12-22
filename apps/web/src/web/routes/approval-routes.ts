@@ -151,18 +151,19 @@ export function registerApprovalRoutes(app: FastifyInstance, ctx: SessionPort): 
     if (!approvalInbox.beginAnswer(taken)) {approvalInbox.restore(taken); return staleProvider();}
     // Once I/O is attempted, false/throw is uncertain even if the epoch did not change.
     let written = false;
-    let cause: unknown;
     try {
       written = await session.writeViaMux(resolved.keys, {opencodeGuard: 'person', admitted: currentProvider});
-    } catch (error) {cause = error;}
+    } catch {
+      // The mux may have accepted the write before its reply failed.
+    }
     const providerStayedCurrent = currentProvider();
     if (!written || !providerStayedCurrent) {
-      approvalInbox.settleAnswer(taken, {state: 'unconfirmed', cause});
+      approvalInbox.settleAnswer(taken, false);
       approvalInbox.restore(taken);
       return createErrorResponse(providerStayedCurrent ? ApiErrorCode.OPERATION_FAILED : ApiErrorCode.CONFLICT,
         'Approval answer delivery is unconfirmed. Do not replay it; wait for a new provider prompt.');
     }
-    if (!approvalInbox.settleAnswer(taken, {state: 'answered'})) {
+    if (!approvalInbox.settleAnswer(taken, true)) {
       approvalInbox.restore(taken);
       return staleProvider();
     }

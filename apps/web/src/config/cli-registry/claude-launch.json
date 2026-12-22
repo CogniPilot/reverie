@@ -1,0 +1,216 @@
+{
+  "chain": "fallback",
+  "resumeSelection": "claude-transcript",
+  "threadStateProfile": "conversation-chain-v1",
+  "effortInput": "session-effort-v1",
+  "dockerCaseSeed": "session-id-resume-v1",
+  "params": {
+    "claudeMode": {
+      "type": "enum",
+      "values": [
+        "dangerously-skip-permissions",
+        "auto",
+        "normal",
+        "allowedTools"
+      ],
+      "default": "dangerously-skip-permissions"
+    },
+    "allowedTools": {
+      "type": "token",
+      "pattern": "tool-list"
+    },
+    "model": {
+      "type": "token",
+      "pattern": "model-claude"
+    },
+    "resumeId": {
+      "type": "token",
+      "pattern": "uuid"
+    },
+    "effortLevel": {
+      "type": "engine",
+      "source": "effortLevel"
+    },
+    "effortJson": {
+      "type": "engine",
+      "source": "effortSettingsJson"
+    },
+    "sessionId": {
+      "type": "engine",
+      "source": "sessionId"
+    },
+    "sessionName": {
+      "type": "engine",
+      "source": "sessionName"
+    }
+  },
+  "variants": [
+    {
+      "id": "resume",
+      "when": {
+        "param": "resumeId",
+        "state": "set"
+      },
+      "args": [
+        {
+          "lit": "claude"
+        },
+        {
+          "flag": "--dangerously-skip-permissions",
+          "when": {
+            "param": "claudeMode",
+            "is": "dangerously-skip-permissions"
+          }
+        },
+        {
+          "flag": "--permission-mode",
+          "value": "auto",
+          "when": {
+            "param": "claudeMode",
+            "is": "auto"
+          }
+        },
+        {
+          "flag": "--allowedTools",
+          "valueFrom": "allowedTools",
+          "quote": "double",
+          "when": {
+            "allOf": [
+              {
+                "param": "claudeMode",
+                "is": "allowedTools"
+              },
+              {
+                "param": "allowedTools",
+                "state": "set"
+              }
+            ]
+          }
+        },
+        {
+          "flag": "--resume",
+          "valueFrom": "resumeId",
+          "quote": "double"
+        },
+        {
+          "flag": "--model",
+          "valueFrom": "model",
+          "quote": "double",
+          "when": {
+            "param": "model",
+            "state": "set"
+          }
+        },
+        {
+          "flag": "--effort",
+          "valueFrom": "effortLevel",
+          "quote": "single",
+          "when": {
+            "param": "effortLevel",
+            "state": "set"
+          }
+        },
+        {
+          "flag": "--settings",
+          "valueFrom": "effortJson",
+          "quote": "single",
+          "when": {
+            "param": "effortJson",
+            "state": "set"
+          }
+        },
+        {
+          "flag": "--name",
+          "valueFrom": "sessionName",
+          "quote": "double",
+          "when": {
+            "capabilityGate": "nameFlag"
+          }
+        }
+      ]
+    },
+    {
+      "id": "new",
+      "args": [
+        {
+          "lit": "claude"
+        },
+        {
+          "flag": "--dangerously-skip-permissions",
+          "when": {
+            "param": "claudeMode",
+            "is": "dangerously-skip-permissions"
+          }
+        },
+        {
+          "flag": "--permission-mode",
+          "value": "auto",
+          "when": {
+            "param": "claudeMode",
+            "is": "auto"
+          }
+        },
+        {
+          "flag": "--allowedTools",
+          "valueFrom": "allowedTools",
+          "quote": "double",
+          "when": {
+            "allOf": [
+              {
+                "param": "claudeMode",
+                "is": "allowedTools"
+              },
+              {
+                "param": "allowedTools",
+                "state": "set"
+              }
+            ]
+          }
+        },
+        {
+          "flag": "--session-id",
+          "valueFrom": "sessionId",
+          "quote": "double"
+        },
+        {
+          "flag": "--model",
+          "valueFrom": "model",
+          "quote": "double",
+          "when": {
+            "param": "model",
+            "state": "set"
+          }
+        },
+        {
+          "flag": "--effort",
+          "valueFrom": "effortLevel",
+          "quote": "single",
+          "when": {
+            "param": "effortLevel",
+            "state": "set"
+          }
+        },
+        {
+          "flag": "--settings",
+          "valueFrom": "effortJson",
+          "quote": "single",
+          "when": {
+            "param": "effortJson",
+            "state": "set"
+          }
+        },
+        {
+          "flag": "--name",
+          "valueFrom": "sessionName",
+          "quote": "double",
+          "when": {
+            "capabilityGate": "nameFlag"
+          }
+        }
+      ]
+    }
+  ],
+  "legacyConfigAliases": {
+    "resumeId": "resumeSessionId"
+  }
+}

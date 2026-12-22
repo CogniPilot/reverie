@@ -1,7 +1,8 @@
 /** Actual Session + canonical state file, with only the physical PTY replaced. */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
-import * as asyncFs from 'node:fs/promises';
+import * as stateFile from '../src/state-file-publication.js';
+import { StateFileWriteError } from '../src/state-file-publication.js';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { inspect } from 'node:util';
@@ -11,19 +12,20 @@ import { fileURLToPath } from 'node:url';
 import { Session, ProviderDispatchUnconfirmedError } from '../src/session.js';
 import { StateStore, StatePublicationUnconfirmedError, AcknowledgedStateWriteError } from '../src/state-store.js';
 import * as storeModule from '../src/state-store.js';
-import { SessionManager } from '../src/session-manager.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 import type { CreateSessionOptions } from '../src/mux-interface.js';
 import { prepareWorkspaceHooks } from '../src/workspace-hook-policy.js';
 import {
   PROVIDER_LAUNCH_DISK_KEY,
   stageProviderLaunch,
-  decodeProviderLaunchIntents,
+  decodeProviderLaunchHistory,
   type ProviderLaunchIntent,
   type ProviderLaunchPublication,
   type ProviderLaunchExecution,
 } from '../src/provider-launch-publication.js';
 import { workerLaunchCommand, workerPtyCommand } from '../src/worker-execution.js';
+import { fakeTerminalOwner } from './helpers/fake-terminal-owner.js';
+import { fakeTmuxEffects } from './helpers/fake-tmux-effects.js';
 
 const transport = vi.hoisted(() => ({ before: () => {}, exits: [] as Array<(event: { exitCode: number }) => void> }));
 vi.mock('node-pty', () => ({
@@ -47,22 +49,12 @@ vi.mock('../src/utils/claude-cli-resolver.js', async (original) => ({
   getClaudeBinaryPath: () => process.execPath,
   getClaudeCliVersion: () => 'synthetic',
 }));
-vi.mock('node:fs', async (original) => {
-  const actual = await original<typeof import('node:fs')>();
-  return {
-    ...actual,
-    renameSync: vi.fn(actual.renameSync),
-    closeSync: vi.fn(actual.closeSync),
-    fsyncSync: vi.fn(actual.fsyncSync),
-  };
-});
-vi.mock('node:fs/promises', async (original) => {
-  const actual = await original<typeof import('node:fs/promises')>();
-  return { ...actual, rename: vi.fn(actual.rename) };
+vi.mock('../src/state-file-publication.js', async (original) => {
+  const actual = await original<typeof import('../src/state-file-publication.js')>();
+  return { ...actual, publishStateFile: vi.fn(actual.publishStateFile), saveStateFile: vi.fn(actual.saveStateFile) };
 });
 import { spawn } from 'node-pty';
-const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
-const actualAsync = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+const writer = await vi.importActual<typeof import('../src/state-file-publication.js')>('../src/state-file-publication.js');
 let root: string, file: string, store: StateStore;
 const sessions: Session[] = [];
 beforeEach(() => {
@@ -75,10 +67,8 @@ beforeEach(() => {
   vi.mocked(spawn).mockClear();
 });
 afterEach(async () => {
-  vi.mocked(fs.renameSync).mockImplementation(actual.renameSync);
-  vi.mocked(fs.closeSync).mockImplementation(actual.closeSync);
-  vi.mocked(fs.fsyncSync).mockImplementation(actual.fsyncSync);
-  vi.mocked(asyncFs.rename).mockImplementation(actualAsync.rename);
+  vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
+  vi.mocked(stateFile.saveStateFile).mockImplementation(writer.saveStateFile);
   for (const session of sessions.splice(0)) await session.stop(false);
   if (!store.statePublicationHeld) await store.saveNowAsync();
   fs.rmSync(root, { recursive: true, force: true });
@@ -152,10 +142,10 @@ it('checks the original owner at queue execution rather than before an older wri
   const held = new Promise<void>((resolve) => {
     release = resolve;
   });
-  vi.mocked(asyncFs.rename).mockImplementationOnce(async (from, to) => {
+  vi.mocked(stateFile.saveStateFile).mockImplementationOnce(async (...args) => {
     entered();
     await held;
-    return actualAsync.rename(from, to);
+    return writer.saveStateFile(...args);
   });
   store.setConfig({ maxConcurrentSessions: 8 });
   const older = store.saveNowAsync();
@@ -174,18 +164,10 @@ it.each(['rename-reply', 'directory-close'] as const)(
   'never dispatches or refunds an uncertain %s acknowledgement',
   async (fault) => {
     const original = session();
-    if (fault === 'rename-reply')
-      vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-        actual.renameSync(from, to);
-        throw new Error('synthetic lost acknowledgement');
-      });
-    if (fault === 'directory-close') {
-      let count = 0;
-      vi.mocked(fs.closeSync).mockImplementation((fd) => {
-        actual.closeSync(fd);
-        if (++count === 2) throw new Error('synthetic consumed directory close');
-      });
-    }
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args);
+      throw new StateFileWriteError(true, new Error('synthetic ' + fault));
+    });
     await expect(original.startShell()).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);
     expect(store.statePublicationHeld).toBe(true);
     expect(spawn).not.toHaveBeenCalled();
@@ -211,15 +193,15 @@ it.each(['sync', 'async'] as const)(
     });
     store.setConfig({ maxConcurrentSessions: 7 });
     if (kind === 'sync') {
-      vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-        actual.renameSync(from, to);
-        throw fault;
+      vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+        writer.publishStateFile(...args);
+        throw new StateFileWriteError(true, fault);
       });
       expect(() => store.saveNow()).toThrow(StatePublicationUnconfirmedError);
     } else {
-      vi.mocked(asyncFs.rename).mockImplementationOnce(async (from, to) => {
-        await actualAsync.rename(from, to);
-        throw fault;
+      vi.mocked(stateFile.saveStateFile).mockImplementationOnce(async (...args) => {
+        await writer.saveStateFile(...args);
+        throw new StateFileWriteError(true, fault);
       });
       await expect(store.saveNowAsync()).rejects.toBeInstanceOf(StatePublicationUnconfirmedError);
     }
@@ -302,28 +284,6 @@ it('gives bare runPrompt the same before-effect receipt', async () => {
   for (const exit of transport.exits) exit({ exitCode: 0 });
   const outcome = await result;
   expect(outcome.error).toBeUndefined();
-});
-
-it('wires the actual default SessionManager constructor and sendInput consumer to the canonical writer', async () => {
-  vi.spyOn(storeModule, 'getStore').mockReturnValue(store); // Actual StateStore, never a receipt/noop stub.
-  const manager = new SessionManager();
-  const original = await manager.createSession(root);
-  sessions.push(original);
-  let entered!: () => void;
-  const spawned = new Promise<void>((resolve) => {
-    entered = resolve;
-  });
-  transport.before = () => {
-    expect(disk()[PROVIDER_LAUNCH_DISK_KEY].rows[original.id].sessionId).toBe(original.id);
-    entered();
-  };
-  const failed = new Promise<never>((_, reject) =>
-    manager.once('sessionError', (_id, message) => reject(new Error(String(message))))
-  );
-  await manager.sendToSession(original.id, 'synthetic manager prompt');
-  await Promise.race([spawned, failed]);
-  expect(spawn).toHaveBeenCalledOnce();
-  for (const exit of transport.exits) exit({ exitCode: 0 });
 });
 
 function plan(original: Session) {
@@ -426,21 +386,20 @@ it.each([{ value: ['local-pty'] }, { value: null }, { value: 0 }, { value: false
   async ({ value: transportValue }) => {
     const original = session();
     await original.startShell();
-    const rows = disk()[PROVIDER_LAUNCH_DISK_KEY].rows;
+    const history = disk()[PROVIDER_LAUNCH_DISK_KEY];
+    const rows = history.rows;
     expect(() =>
-      decodeProviderLaunchIntents({ ...rows, [original.id]: { ...rows[original.id], transport: transportValue } })
+      decodeProviderLaunchHistory({
+        ...history, rows: { ...rows, [original.id]: { ...rows[original.id], transport: transportValue } },
+      })
     ).toThrow();
   }
 );
 it('keeps pre-rename projections and consuming-close errors private under ordinary inspection and logging', async () => {
   const marker = 'PRIVATE_PROVIDER_STATE_' + Date.now();
   const original = session({ envOverrides: { CLAUDE_CONFIG_DIR: marker } });
-  vi.mocked(fs.fsyncSync).mockImplementationOnce(() => {
-    throw new Error('synthetic pre-rename failure');
-  });
-  vi.mocked(fs.closeSync).mockImplementationOnce((fd) => {
-    actual.closeSync(fd);
-    throw new Error('synthetic consuming close');
+  vi.mocked(stateFile.publishStateFile).mockImplementationOnce(() => {
+    throw new StateFileWriteError(false, new Error('synthetic pre-rename failure'), [new Error('synthetic consuming close')]);
   });
   const operation = store.stageProviderLaunch(original, {
     transport: 'local-pty',
@@ -459,12 +418,11 @@ it('keeps pre-rename projections and consuming-close errors private under ordina
   );
   expect(spawn).not.toHaveBeenCalled();
 });
-it('SessionManager updates retain only store-owned respawn fields and allow authoritative explicit clear', async () => {
+it('an owner rewrite keeps the saved fields of retired features and drops private launch values', async () => {
   vi.spyOn(storeModule, 'getStore').mockReturnValue(store);
-  const manager = new SessionManager();
-  const original = await manager.createSession(root);
+  const original = new Session({ workingDir: root, mode: 'shell' });
   sessions.push(original);
-  const respawn: NonNullable<ReturnType<Session['toState']>['respawnConfig']> = {
+  const respawn = {
     enabled: true,
     idleTimeoutMs: 2345,
     updatePrompt: 'synthetic update',
@@ -472,22 +430,21 @@ it('SessionManager updates retain only store-owned respawn fields and allow auth
     sendClear: true,
     sendInit: true,
   };
-  store.setSession(original.id, {
-    ...original.toPersistedState(),
+  const saved = {
     respawnConfig: respawn,
     respawnEnabled: true,
+    ralphEnabled: true,
+    ralphAutoEnableDisabled: true,
+    ralphCompletionPhrase: 'SYNTHETIC_DONE',
+  };
+  store.setSession(original.id, {
+    ...original.toPersistedState(),
+    ...saved,
     __envOverrides: { CLAUDE_CONFIG_DIR: 'stale-private' },
   } as ReturnType<Session['toState']>);
-  original.emit('output', 'synthetic update');
-  expect(store.getSession(original.id)).toMatchObject({ respawnConfig: respawn, respawnEnabled: true });
+  store.setSessionFromOwner(original, original.toPersistedState());
+  expect(store.getSession(original.id)).toMatchObject(saved);
   expect((store.getSession(original.id) as unknown as { __envOverrides?: unknown }).__envOverrides).toBeUndefined();
-  store.setSessionFromOwner(
-    original,
-    { ...original.toPersistedState(), respawnConfig: undefined, respawnEnabled: false },
-    'authoritative'
-  );
-  expect(store.getSession(original.id)?.respawnConfig).toBeUndefined();
-  expect(store.getSession(original.id)?.respawnEnabled).toBe(false);
 });
 
 it.each(['shell', 'interactive', 'prompt'] as const)(
@@ -691,6 +648,7 @@ it.each(['not-dead-only', 'missing-admission', 'refused-admission'] as const)(
 it.each(['same-row', 'replaced-row'] as const)(
   'holds the original respawn row while awaiting its real writer (%s)',
   async (kind) => {
+    const panePid = 999_999_997;
     const remote = {
       hostId: 'synthetic-remote',
       label: 'Synthetic',
@@ -699,12 +657,15 @@ it.each(['same-row', 'replaced-row'] as const)(
       remotePath: '/work',
       owned: true,
     };
-    const original = session({ remote }),
-      mux = new TmuxManager();
+    const original = session({ remote });
+    const effects = fakeTmuxEffects(effect =>
+      typeof effect === 'object' && 'panePid' in effect ? { pid: panePid } : undefined,
+    );
+    const mux = new TmuxManager(fakeTerminalOwner({ effects: effects.transport }));
     mux.registerSession({
       sessionId: original.id,
       muxName: `reverie-${original.id.slice(0, 8)}`,
-      pid: 999_999_997,
+      pid: panePid,
       createdAt: Date.now(),
       workingDir: root,
       mode: 'shell',
@@ -724,16 +685,24 @@ it.each(['same-row', 'replaced-row'] as const)(
       held = new Promise<void>((resolve) => {
         release = resolve;
       });
-    vi.mocked(asyncFs.rename).mockImplementationOnce(async (from, to) => {
+    vi.mocked(stateFile.saveStateFile).mockImplementationOnce(async (...args) => {
       entered();
       await held;
-      return actualAsync.rename(from, to);
+      return writer.saveStateFile(...args);
     });
     store.setConfig({ maxConcurrentSessions: 9 });
     const older = store.saveNowAsync();
     await arrived;
     const provider = vi.fn(() => publication.claim()),
       viewer = vi.fn();
+    let preparing!: () => void;
+    const preparationEntered = new Promise<void>(resolve => { preparing = resolve; });
+    const prepare = publication.prepare.bind(publication);
+    vi.spyOn(publication, 'prepare').mockImplementation((...args) => {
+      const result = prepare(...args);
+      preparing();
+      return result;
+    });
     const options = { sessionId: original.id, workingDir: root, mode: 'shell' as const, owner: original.owner, remote };
     const ordinary = mux.respawnPane({
       ...options,
@@ -742,6 +711,9 @@ it.each(['same-row', 'replaced-row'] as const)(
       onProviderDispatch: provider,
     });
     try {
+      await Promise.race([preparationEntered, ordinary.then(() => {
+        throw new Error('Respawn returned before preparing its publication');
+      })]);
       if (kind === 'replaced-row') {
         const successor = { ...mux.getSession(original.id)!, pid: 999_999_996 };
         mux.registerSession(successor);
@@ -772,7 +744,7 @@ it.each(['same-row', 'replaced-row'] as const)(
       expect(fs.existsSync(file)).toBe(false);
       release();
       await older;
-      expect(await ordinary).toBe(999_999_997);
+      expect(await ordinary).toBe(panePid);
       expect(provider).toHaveBeenCalledOnce();
       expect(
         await mux.respawnPane({
@@ -782,7 +754,7 @@ it.each(['same-row', 'replaced-row'] as const)(
           admitted: () => true,
           onViewerDispatch: viewer,
         })
-      ).toBe(999_999_997);
+      ).toBe(panePid);
       expect(viewer).toHaveBeenCalledOnce();
     } finally {
       release();

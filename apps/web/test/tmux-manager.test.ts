@@ -11,14 +11,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   TmuxManager,
   buildCodexCommand,
-  buildTmuxPaneLaunchCommand,
-  buildRemoteKillCommand,
   buildRemoteLaunchCommand,
-  formatPaneSnapshot,
-  parsePaneRows,
-  derivePaneExits,
-  hasObservablePaneSession,
-  type PaneRow,
   resolveActivePaneTarget,
 } from '../src/tmux-manager.js';
 import { execSync, exec } from 'node:child_process';
@@ -26,6 +19,14 @@ import type { MuxSession, CreateSessionOptions, RespawnPaneOptions } from '../sr
 import type { SessionDocker } from '../src/types.js';
 import { withWriteGate } from '../src/submit-settle.js';
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { useTerminalOwner } from '../src/rust-front/terminal-owner.js';
+import { fakeTerminalOwner } from './helpers/fake-terminal-owner.js';
+import { fakeTmuxEffects, terminalCommand, type InputHandler } from './helpers/fake-tmux-effects.js';
+import { DEFAULT_TMUX_HISTORY_LIMIT } from '../src/config/terminal-history.js';
+
+type PaneLaunch = { program: string; onlyIfDead: boolean; boxed: boolean; environment: Record<string, string> };
+type StartPane = (socket: string, name: string, launch: PaneLaunch) => { outcome(): Promise<string> };
 
 // ============================================================================
 // Unit Tests (mocked)
@@ -84,16 +85,78 @@ describe('TmuxManager (unit)', () => {
   const publications: Array<{ session: import('../src/session.js').Session; store: import('../src/state-store.js').StateStore; root: string }> = [];
   const mockedExecSync = vi.mocked(execSync);
   const mockedExec = vi.mocked(exec);
+  const startPane = vi.fn<StartPane>();
+  const resolveCliBinDir = vi.fn<ReturnType<typeof fakeTerminalOwner>['resolveCliBinDir']>();
+  // What tmux says of a pane, keystrokes and their outcome: answered by each test.
+  const terminalInput = vi.fn<InputHandler>();
+  const panePid = vi.fn<(socket: string, name: string) => Promise<number | null>>();
+  const paneDead = vi.fn<(socket: string, name: string) => boolean>();
+  const sessionExists = vi.fn<(socket: string, name: string) => boolean>();
+  const createTmux = vi.fn<(name: string, history: number, fallback: number, environment: Record<string, string>) => boolean>();
+  const setTmuxHistory = vi.fn<(names: string[], history: number, fallback: number) => Promise<void>>();
+  /** What the owner's end of a session came to: `ended` unless a test says otherwise. */
+  const endPane = vi.fn<(socket: string, name: string, only: number | null) => Promise<string | undefined> | undefined>();
+  let restoreEffects = () => {};
+  const quote = (text: string) => "'" + text.replace(/'/g, "'\\''") + "'";
+  /**
+   * The fake owner answers each tmux effect through the seams these tests control: the functions above, and the tmux
+   * command a setenv, set-option or kill-session once was.
+   */
+  const owner = (socket: string) =>
+    fakeTmuxEffects((effect) => {
+      const native = nativeOffice();
+      if (effect === 'available') return { done: native.officeTmuxAvailable() };
+      if (typeof effect !== 'object') return undefined;
+      const command = terminalCommand(effect);
+      if (command && 'input' in effect)
+        return (terminalInput(socket, effect.input.name, effect.input.pid, command)?.outcome() ?? Promise.resolve('applied'))
+          .then((effected) => ({ effected }));
+      if ('launch' in effect) {
+        const { name, program, ...launch } = effect.launch;
+        return startPane(socket, name, { ...launch, program: program as string }).outcome().then((effected) => ({ effected }));
+      }
+      if ('create' in effect)
+        return { done: createTmux(effect.create.name, effect.create.historyLimit, DEFAULT_TMUX_HISTORY_LIMIT, effect.create.environment) };
+      if ('setHistory' in effect)
+        return setTmuxHistory(effect.setHistory.names, effect.setHistory.limit, DEFAULT_TMUX_HISTORY_LIMIT).then(() => ({ done: true }));
+      if ('panePid' in effect) return Promise.resolve(panePid(socket, effect.panePid.name)).then((pid) => ({ pid: pid ?? null }));
+      if ('paneDead' in effect) return { done: paneDead(socket, effect.paneDead.name) === true };
+      if ('exists' in effect) return { done: sessionExists(socket, effect.exists.name) === true };
+      if ('setEnvironment' in effect) {
+        const { name, key, value } = effect.setEnvironment;
+        try {
+          mockedExecSync(`tmux -L ${socket} setenv -t ${quote(name)} ${value === null ? `-u ${key}` : `${key} ${quote(value as string)}`}`);
+          return { done: true };
+        } catch {
+          return { done: false };
+        }
+      }
+      if ('kill' in effect) mockedExec(`tmux -L ${socket} kill-session -t "=${effect.kill.name}"`);
+      if ('end' in effect)
+        return Promise.resolve(endPane(socket, effect.end.name, effect.end.only)).then((ended) => ({ ended: ended ?? 'ended' }));
+      if ('hideStatus' in effect) mockedExec(`tmux -L ${socket} set-option -t "${effect.hideStatus.name}" status off`);
+      if ('mouse' in effect) mockedExec(`tmux -L ${socket} set-option -t "${effect.mouse.name}" mouse ${effect.mouse.on ? 'on' : 'off'}`);
+      return undefined;
+    }).transport;
 
   beforeEach(() => {
     vi.clearAllMocks();
+    startPane.mockReset();
+    endPane.mockReset();
+    startPane.mockReturnValue({ outcome: async () => 'applied' });
+    terminalInput.mockReset();
+    createTmux.mockReset().mockReturnValue(true);
+    setTmuxHistory.mockReset().mockResolvedValue(undefined);
+    resolveCliBinDir.mockReset().mockImplementation(mode => mode === 'shell' ? null : '/usr/local/bin');
+    restoreEffects = useTerminalOwner(() => fakeTerminalOwner({
+      effects: owner('reverie'),
+      endExternalPane: (command) => { mockedExec(command); },
+      resolveCliBinDir,
+    }));
     // Default: which claude returns /usr/local/bin/claude
     mockedExecSync.mockImplementation((cmd: string) => {
       if (typeof cmd === 'string' && cmd.includes('which claude')) {
         return '/usr/local/bin/claude\n';
-      }
-      if (typeof cmd === 'string' && cmd.includes('which tmux')) {
-        return '/usr/bin/tmux\n';
       }
       return '';
     });
@@ -101,6 +164,7 @@ describe('TmuxManager (unit)', () => {
   });
 
   afterEach(async () => {
+    restoreEffects();
     manager.destroy();
     const fs = await vi.importActual<typeof import('node:fs')>('node:fs');
     for (const owner of publications.splice(0)) {
@@ -264,7 +328,7 @@ describe('TmuxManager (unit)', () => {
       expect(() => apply.applyEnvOverrides('reverie-synthetic', {REVERIE_HOOK_GENERATION: token}))
         .toThrow('Hook generation environment could not be installed');
       expect(JSON.stringify(warn.mock.calls)).not.toContain(token);
-      expect(mockedExecSync.mock.calls.filter(([cmd]) => String(cmd).includes('respawn-pane'))).toHaveLength(0);
+      expect(startPane).not.toHaveBeenCalled();
     } finally {warn.mockRestore();}
   });
 
@@ -412,28 +476,6 @@ describe('TmuxManager (unit)', () => {
     });
   });
 
-  describe('remote kill command builder', () => {
-    it('kills the durable remote tmux session on the dedicated socket via ssh', () => {
-      const command = buildRemoteKillCommand({
-        remote: {
-          hostId: 'gpu-box',
-          label: 'GPU Box',
-          host: '10.0.0.42',
-          username: 'ubuntu',
-          remotePath: '/home/ubuntu/work',
-        },
-        sessionId: 'abc123def456',
-      });
-
-      expect(command).toContain('ssh');
-      // Shares the default ConnectTimeout so an unreachable host fails fast (never blocks kill).
-      expect(command).toContain('-o ConnectTimeout=10');
-      expect(command).toContain('ubuntu@10.0.0.42');
-      expect(command).toContain('tmux -L reverie-remote kill-session -t');
-      expect(command).toContain('reverie-ssh-abc123de');
-    });
-  });
-
   describe('getAttachCommand', () => {
     it('should return tmux', () => {
       expect(manager.getAttachCommand()).toBe('tmux');
@@ -475,28 +517,6 @@ describe('TmuxManager (unit)', () => {
 
       const args = manager.getAttachArgs('reverie-00000030');
       expect(args).toEqual(['-L', 'reverie', 'attach-session', '-t', 'reverie-00000030']);
-    });
-  });
-
-  describe('window sizing', () => {
-    it('pins a tmux window to manual sizing before browser attach', () => {
-      expect(manager.setManualWindowSize('reverie-00000030')).toBe(true);
-
-      expect(mockedExecSync).toHaveBeenCalledWith(
-        "tmux -L 'reverie' set-window-option -t 'reverie-00000030' window-size manual",
-        expect.objectContaining({ stdio: 'ignore' })
-      );
-    });
-
-    it('resizes the tmux window when Reverie accepts a desktop resize', () => {
-      expect(manager.resizeWindow('reverie-00000030', 140, 42)).toBe(true);
-
-      // Non-blocking exec (not execSync) on the interactive resize hot path.
-      expect(mockedExec).toHaveBeenCalledWith(
-        "tmux -L 'reverie' resize-window -t 'reverie-00000030' -x 140 -y 42",
-        expect.objectContaining({ timeout: expect.any(Number) }),
-        expect.any(Function)
-      );
     });
   });
 
@@ -554,83 +574,6 @@ describe('TmuxManager (unit)', () => {
     });
   });
 
-  describe('formatPaneSnapshot', () => {
-    it('paints captured rows with absolute cursor positions to avoid newline autowrap scroll', () => {
-      const fullWidthLine = 'x'.repeat(10);
-
-      const snapshot = formatPaneSnapshot([fullWidthLine, 'next line'], {
-        cols: 10,
-        rows: 4,
-        cursorX: 2,
-        cursorY: 1,
-      });
-
-      // Full pane width is painted (10 cols); autowrap is avoided by the
-      // absolute cursor positioning, not by dropping the last column.
-      expect(snapshot).toBe(`\x1b[1;1H${'x'.repeat(10)}\x1b[2;1Hnext line\x1b[2;3H`);
-      expect(snapshot).not.toContain('\n');
-    });
-
-    it('preserves the rightmost column of each captured row', () => {
-      const snapshot = formatPaneSnapshot(['abcd'], {
-        cols: 4,
-        rows: 1,
-        cursorX: 0,
-        cursorY: 0,
-      });
-
-      // Previously truncated to cols - 1 ('abc'); the full width is now kept.
-      expect(snapshot).toBe('\x1b[1;1Habcd\x1b[1;1H');
-    });
-
-    it('preserves SGR color while stripping non-style pane controls', () => {
-      const snapshot = formatPaneSnapshot(['\x1b[32mgreen\x1b[0m\x1b[2K\x1b[10;20Htail'], {
-        cols: 40,
-        rows: 2,
-        cursorX: 0,
-        cursorY: 0,
-      });
-
-      expect(snapshot).toContain('\x1b[32mgreen\x1b[0m');
-      expect(snapshot).toContain('tail');
-      expect(snapshot).not.toContain('\x1b[2K');
-      expect(snapshot).not.toContain('\x1b[10;20H');
-    });
-
-    it('truncates styled rows by visible columns without cutting SGR escapes', () => {
-      const snapshot = formatPaneSnapshot(['\x1b[31mabcdef\x1b[0m'], {
-        cols: 4,
-        rows: 1,
-        cursorX: 0,
-        cursorY: 0,
-      });
-
-      expect(snapshot).toBe('\x1b[1;1H\x1b[31mabcd\x1b[0m\x1b[1;1H');
-    });
-
-    it('does not let full-width glyphs cross the paint boundary', () => {
-      // cols 5 = 'abc' (3) + full-width \u754c (2) fits exactly; with cols 4 the
-      // wide glyph would straddle the boundary and is dropped.
-      expect(formatPaneSnapshot(['abc\u754cdef'], { cols: 5, rows: 1, cursorX: 0, cursorY: 0 })).toBe(
-        '\x1b[1;1Habc\u754c\x1b[1;1H'
-      );
-      expect(formatPaneSnapshot(['abc\u754cdef'], { cols: 4, rows: 1, cursorX: 0, cursorY: 0 })).toBe(
-        '\x1b[1;1Habc\x1b[1;1H'
-      );
-    });
-
-    it('keeps combining marks attached without consuming a terminal column', () => {
-      const snapshot = formatPaneSnapshot(['a\u0301bc'], {
-        cols: 4,
-        rows: 1,
-        cursorX: 0,
-        cursorY: 0,
-      });
-
-      expect(snapshot).toBe('\x1b[1;1Ha\u0301bc\x1b[1;1H');
-    });
-  });
-
   describe('resolveActivePaneTarget', () => {
     it('selects the active pane instead of assuming pane zero', () => {
       expect(resolveActivePaneTarget('%1:0\n%18:1\n')).toBe('%18');
@@ -638,30 +581,17 @@ describe('TmuxManager (unit)', () => {
   });
 
   describe('isAvailable', () => {
-    it('should return true when tmux is found', () => {
-      mockedExecSync.mockImplementation((cmd: string) => {
-        if (typeof cmd === 'string' && cmd.includes('which tmux')) {
-          return '/usr/bin/tmux\n';
-        }
-        return '';
-      });
-      expect(TmuxManager.isTmuxAvailable()).toBe(true);
-    });
-
-    it('should return false when tmux is not found', () => {
-      mockedExecSync.mockImplementation((cmd: string) => {
-        if (typeof cmd === 'string' && cmd.includes('which tmux')) {
-          throw new Error('not found');
-        }
-        return '';
-      });
-      expect(TmuxManager.isTmuxAvailable()).toBe(false);
+    it.each([true, false])('reports the native tmux probe result %s', (available) => {
+      const probe = vi.spyOn(nativeOffice(), 'officeTmuxAvailable').mockReturnValue(available);
+      try {
+        expect(TmuxManager.isTmuxAvailable()).toBe(available);
+      } finally {
+        probe.mockRestore();
+      }
     });
   });
 
-  // NOTE: In test mode (VITEST=1), sendInput is a no-op that returns true
-  // without calling execSync. This prevents tests from sending input to real tmux.
-  describe('sendInput (test mode safety)', () => {
+  describe('sendInput through the terminal owner', () => {
     beforeEach(() => {
       manager.registerSession({
         sessionId: 'test-id',
@@ -674,7 +604,7 @@ describe('TmuxManager (unit)', () => {
       });
     });
 
-    it('should return true for registered session (no-op in test mode)', async () => {
+    it('submits input for a registered session', async () => {
       expect(await manager.sendInput('test-id', '/clear\r')).toBe(true);
     });
 
@@ -682,7 +612,7 @@ describe('TmuxManager (unit)', () => {
       expect(await manager.sendInput('nonexistent', 'hello\r')).toBe(false);
     });
 
-    it('should not call any tmux commands in test mode', async () => {
+    it('does not execute local tmux commands', async () => {
       mockedExecSync.mockClear();
       await manager.sendInput('test-id', 'hello\r');
       const sendKeyCalls = mockedExecSync.mock.calls.filter(
@@ -692,10 +622,7 @@ describe('TmuxManager (unit)', () => {
     });
   });
 
-  // NOTE: In test mode, reconcileSessions returns all registered sessions as
-  // alive without running any real tmux commands. This prevents discovery of
-  // or interaction with the user's real tmux sessions.
-  describe('reconcileSessions (test mode safety)', () => {
+  describe('reconcileSessions through the terminal owner', () => {
     it('should return all registered sessions as alive', async () => {
       manager.registerSession({
         sessionId: 'alive-1',
@@ -718,7 +645,7 @@ describe('TmuxManager (unit)', () => {
       expect(result.discovered).toHaveLength(0);
     });
 
-    it('should not call any tmux commands in test mode', async () => {
+    it('does not probe local tmux while reconciling', async () => {
       mockedExecSync.mockClear();
       await manager.reconcileSessions();
       const tmuxCalls = mockedExecSync.mock.calls.filter(
@@ -728,11 +655,8 @@ describe('TmuxManager (unit)', () => {
     });
   });
 
-  // NOTE: In test mode, killSession removes from memory without running any
-  // real kill commands. The self-kill protection is not needed because no real
-  // tmux commands are executed — sessions are only removed from the in-memory map.
-  describe('killSession (test mode safety)', () => {
-    it('should remove session from memory in test mode', async () => {
+  describe('killSession through the terminal owner', () => {
+    it('removes the registration after the owner ends the pane', async () => {
       manager.registerSession({
         sessionId: 'kill-test',
         muxName: 'reverie-5e1f1111',
@@ -745,6 +669,7 @@ describe('TmuxManager (unit)', () => {
 
       const result = await manager.killSession('kill-test');
       expect(result).toBe(true);
+      expect(endPane).toHaveBeenCalledWith('reverie', 'reverie-5e1f1111', null);
       expect(manager.getSession('kill-test')).toBeUndefined();
     });
 
@@ -840,35 +765,10 @@ describe('TmuxManager (unit)', () => {
       expect(manager.getSession('meta-test')?.attached).toBe(false);
     });
 
-    it('should update respawn config', () => {
-      const config = {
-        enabled: true,
-        idleTimeoutMs: 5000,
-        updatePrompt: 'test',
-        interStepDelayMs: 1000,
-        sendClear: true,
-        sendInit: true,
-      };
-      manager.updateRespawnConfig('meta-test', config);
-      expect(manager.getSession('meta-test')?.respawnConfig).toEqual(config);
-    });
-
-    it('should clear respawn config', () => {
-      manager.updateRespawnConfig('meta-test', {
-        enabled: true,
-        idleTimeoutMs: 5000,
-        updatePrompt: 'test',
-        interStepDelayMs: 1000,
-        sendClear: true,
-        sendInit: true,
-      });
-      manager.clearRespawnConfig('meta-test');
-      expect(manager.getSession('meta-test')?.respawnConfig).toBeUndefined();
-    });
-
-    it('should update ralph enabled', () => {
-      manager.updateRalphEnabled('meta-test', true);
-      expect(manager.getSession('meta-test')?.ralphEnabled).toBe(true);
+    it('offers no writer for the retired respawn and Ralph row fields', () => {
+      for (const writer of ['updateRespawnConfig', 'clearRespawnConfig', 'updateRalphEnabled']) {
+        expect(writer in manager).toBe(false);
+      }
     });
   });
 
@@ -900,62 +800,27 @@ describe('TmuxManager (unit)', () => {
     });
   });
 
-  describe('stats collection', () => {
-    it('should start and stop stats collection', () => {
-      manager.startStatsCollection(60000);
-      // No error thrown
-      manager.stopStatsCollection();
-      // No error thrown
-    });
-  });
-
   describe('tmux launch cwd hardening', () => {
-    async function importWithTmuxCommandsEnabled(): Promise<typeof TmuxManager> {
-      const originalVitest = process.env.VITEST;
-      vi.resetModules();
-      delete process.env.VITEST;
-      const module = await import('../src/tmux-manager.js');
-      if (originalVitest === undefined) {
-        delete process.env.VITEST;
-      } else {
-        process.env.VITEST = originalVitest;
-      }
-      return module.TmuxManager;
-    }
-
-    // Initial process witness and exit reader are component fixtures here;
-    // the actual non-test kill coordinator must never issue a later name kill.
-    it.each(['live-successor', 'unreadable', 'dead-original'] as const)('guarded cleanup readback %s never kills a pane by reusable name', async state => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const signal = await import('../src/signal-target.js');
-      const instance = new NonTestTmuxManager();
+    // The owner ends the processes (`Effect::End`); a guarded cleanup binds the end to the original pane process and
+    // never asks for a kill by the reusable name.
+    it.each(['ended', 'unverified', 'unconfirmed'] as const)('guarded cleanup the owner reports %s never kills a pane by reusable name', async ended => {
+      const instance = new TmuxManager();
       instance.registerSession({sessionId: 'readback123', muxName: 'reverie-abcd5678', pid: 12345,
         createdAt: Date.now(), workingDir: '/synthetic', mode: 'claude', attached: true});
       const tracked = instance.getSession('readback123')!;
-      const witness = vi.spyOn(signal, 'resolveLivePaneTarget').mockResolvedValue({
-        target: {pid: 12345, startTime: 1, ownGroup: false}, pane: {state: 'live', pid: 12345}});
-      const internal = instance as unknown as {getServerPidAsync(): Promise<number>;
-        listPanesAsync(): Promise<string | null>; getChildPidsFresh(pid: number): Promise<number[]>;
-        verifyProcessesDead(pids: number[], timeout: number): Promise<boolean>};
-      vi.spyOn(internal, 'getServerPidAsync').mockResolvedValue(6001);
-      vi.spyOn(internal, 'getChildPidsFresh').mockResolvedValue([]);
-      vi.spyOn(internal, 'verifyProcessesDead').mockResolvedValue(true);
-      vi.spyOn(internal, 'listPanesAsync').mockResolvedValue(state === 'unreadable' ? null
-        : state === 'live-successor' ? '0 23456 reverie-abcd5678' : '1 12345 reverie-abcd5678');
-      const signals = vi.spyOn(process, 'kill').mockImplementation(() => true);
+      endPane.mockResolvedValue(ended);
       const count = vi.mocked(exec).mock.calls.length;
       try {
         const stopped = instance.killSessionIfCurrent('readback123', tracked, () => true);
-        if (state === 'dead-original') {expect(await stopped).toBe(true); expect(instance.getSession('readback123')).toBeUndefined();}
+        if (ended === 'ended') {expect(await stopped).toBe(true); expect(instance.getSession('readback123')).toBeUndefined();}
         else {await expect(stopped).rejects.toThrow(/cleanup.*required/i); expect(instance.getSession('readback123')).toBe(tracked);}
-        expect(vi.mocked(exec).mock.calls.slice(count).filter(([command]) => /kill-session/.test(String(command)))).toEqual([]);
-        expect(signals).not.toHaveBeenCalled();
-      } finally {signals.mockRestore(); witness.mockRestore(); instance.destroy();}
+        expect(endPane).toHaveBeenCalledWith(expect.any(String), 'reverie-abcd5678', 12345);
+        expect(vi.mocked(exec).mock.calls.slice(count).filter(([command]) => /kill-session|ssh|docker/.test(String(command)))).toEqual([]);
+      } finally {instance.destroy();}
     });
 
-    it.each(['owner', 'record', 'pid'] as const)('refuses guarded cleanup changed %s during local pane probes', async change => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager();
+    it.each(['owner', 'record', 'pid'] as const)('refuses guarded cleanup changed %s while the owner ends the pane', async change => {
+      const instance = new TmuxManager();
       const original: MuxSession = {sessionId: 'cleanup123', muxName: 'reverie-abcd5678', pid: 12345,
         createdAt: Date.now(), workingDir: '/synthetic', mode: 'claude', attached: true};
       instance.registerSession(original);
@@ -963,11 +828,7 @@ describe('TmuxManager (unit)', () => {
       let entered!: () => void, release!: () => void;
       const waiting = new Promise<void>(resolve => {entered = resolve;});
       const held = new Promise<void>(resolve => {release = resolve;});
-      const internals = instance as unknown as {getServerPidAsync(): Promise<number>; listPanesAsync(): Promise<string>};
-      vi.spyOn(internals, 'getServerPidAsync').mockImplementation(async () => {entered(); await held; return 6001;});
-      vi.spyOn(internals, 'listPanesAsync').mockResolvedValue('');
-      const signals = vi.spyOn(process, 'kill').mockImplementation(() => true);
-      const commandCount = vi.mocked(exec).mock.calls.length;
+      endPane.mockImplementation(async () => {entered(); await held; return 'ended';});
       let allowed = true;
       try {
         const stopping = instance.killSessionIfCurrent(original.sessionId, tracked, () => allowed);
@@ -977,44 +838,59 @@ describe('TmuxManager (unit)', () => {
         else instance.registerSession({...tracked, pid: tracked.pid + 1});
         release();
         await expect(stopping).rejects.toThrow(/cleanup.*required/i);
-        expect(signals).not.toHaveBeenCalled();
-        expect(vi.mocked(exec).mock.calls.slice(commandCount).filter(([command]) => /kill-session/.test(String(command)))).toEqual([]);
         expect(instance.getSession(original.sessionId)).toBeDefined();
-      } finally {release(); signals.mockRestore(); instance.destroy();}
+      } finally {release(); instance.destroy();}
+    });
+
+    it('withholds Enter if the original registration is replaced and restored during a write', async () => {
+      const instance = new TmuxManager();
+      const original: MuxSession = {
+        sessionId: 'registration-replaced', muxName: 'reverie-abcd5678', pid: 12345,
+        createdAt: Date.now(), workingDir: '/tmp', mode: 'claude', attached: true,
+      };
+      instance.registerSession(original);
+      vi.spyOn(instance, 'capturePaneText').mockReturnValue(null);
+      const commands: string[] = [];
+      const send = terminalInput.mockImplementation((_socket, _target, _pid, command) => {
+        commands.push(command.kind);
+        if (command.kind === 'literal') {
+          instance.registerSession({ ...original });
+          instance.registerSession(original);
+        }
+        return { outcome: async () => 'applied' };
+      });
+      try {
+        await expect(instance.sendInput(original.sessionId, 'one message\r'))
+          .rejects.toMatchObject({ name: 'TerminalInputUnconfirmedError' });
+        expect(instance.getSession(original.sessionId)).toBe(original);
+        expect(commands).toEqual(['literal']);
+      } finally {
+        send.mockRestore();
+        instance.destroy();
+      }
     });
 
     it.each(['text', 'paste'] as const)('rechecks private admission after async %s staging and withholds remaining keys', async stage => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager();
+      const instance = new TmuxManager();
       instance.registerSession({sessionId: 'admission123', muxName: 'reverie-abcd5678', pid: 12345,
         createdAt: Date.now(), workingDir: '/tmp', mode: stage === 'paste' ? 'codex' : 'claude', attached: true});
-      const {exec: currentExec} = await import('node:child_process');
-      const previous = vi.mocked(currentExec).getMockImplementation();
       let allowed = true;
       const commands: string[] = [];
-      vi.mocked(currentExec).mockImplementation((cmd, optionsOrCallback, maybeCallback) => {
-        const command = String(cmd); commands.push(command);
-        const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback;
-        if (command.includes(stage === 'paste' ? 'load-buffer' : 'send-keys')) allowed = false;
-        if (typeof callback === 'function') setImmediate(() => callback(null, '', ''));
-        return {on: vi.fn(), kill: vi.fn(), pid: 999_999_992} as never;
+      const send = terminalInput.mockImplementation((_socket, _muxName, _pid, command) => {
+        commands.push(command.kind);
+        if (command.kind === (stage === 'paste' ? 'stage' : 'literal')) allowed = false;
+        return { outcome: async () => 'applied' };
       });
       vi.spyOn(instance, 'capturePaneText').mockReturnValue('');
       try {
         const sending = instance.sendInput('admission123', (stage === 'paste' ? 'x'.repeat(2000) : 'synthetic') + '\r', {admitted: () => allowed});
         if (stage === 'paste') expect(await sending).toBe(false);
         else await expect(sending).rejects.toMatchObject({name: 'TerminalInputUnconfirmedError'});
-        expect(commands.some(cmd => /send-keys.* Enter/.test(cmd))).toBe(false);
-        expect(commands.some(cmd => cmd.includes('paste-buffer'))).toBe(false);
-        if (stage === 'paste') {
-          expect(commands.some(cmd => cmd.includes('load-buffer'))).toBe(true);
-          expect(commands.some(cmd => cmd.includes('delete-buffer'))).toBe(true);
-        } else expect(commands.filter(cmd => cmd.includes('send-keys'))).toHaveLength(1);
-      } finally {vi.mocked(currentExec).mockImplementation(previous!); instance.destroy();}
+        expect(commands).toEqual(stage === 'paste' ? ['stage', 'discard'] : ['literal']);
+      } finally {send.mockRestore(); instance.destroy();}
     });
     it.each(['held', 'epoch', 'owner'] as const)('ordinary Session input withholds later Enter when %s changes during physical text IO', async change => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager();
+      const instance = new TmuxManager();
 
       const record = {owner: 'original', sessionId: 'ordinary-admission123', muxName: 'reverie-abcd5678', pid: 12345,
         createdAt: Date.now(), workingDir: '/tmp', mode: 'opencode' as const, attached: true};
@@ -1028,20 +904,16 @@ describe('TmuxManager (unit)', () => {
         muxSession: record,
         owner: 'original',
       });
-      const {exec: currentExec} = await import('node:child_process');
-      const previous = vi.mocked(currentExec).getMockImplementation();
       const commands: string[] = [];
       let release: (() => void) | undefined;
       let reached!: () => void;
       const firstKey = new Promise<void>(resolve => {reached = resolve;});
-      vi.mocked(currentExec).mockImplementation((cmd, optionsOrCallback, maybeCallback) => {
-        const command = String(cmd); commands.push(command);
-        const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback;
-        if (typeof callback === 'function') {
-          if (command.includes('send-keys') && !release) {release = () => callback(null, '', ''); reached();}
-          else setImmediate(() => callback(null, '', ''));
-        }
-        return {on: vi.fn(), kill: vi.fn(), pid: 999_999_985} as never;
+      const send = terminalInput.mockImplementation((_socket, _muxName, _pid, command) => {
+        commands.push(command.kind);
+        return { outcome: () => new Promise<'applied'>(resolve => {
+          if (command.kind === 'literal' && !release) {release = () => resolve('applied'); reached();}
+          else resolve('applied');
+        }) };
       });
       vi.spyOn(instance, 'capturePaneText').mockReturnValue('');
       try {
@@ -1054,14 +926,12 @@ describe('TmuxManager (unit)', () => {
         } else if (change === 'epoch') {session.setMode('shell'); session.setMode('opencode');}
         else session.owner = 'successor';
         release!(); expect((await writing).error).toMatchObject({name: 'TerminalInputUnconfirmedError'});
-        expect(commands.filter(command => command.includes('send-keys'))).toHaveLength(1);
-        expect(commands.some(command => /send-keys.* Enter/.test(command))).toBe(false);
-      } finally {release?.(); vi.mocked(currentExec).mockImplementation(previous!); await session.stop(false); instance.destroy();}
+        expect(commands).toEqual(['literal']);
+      } finally {release?.(); send.mockRestore(); await session.stop(false); instance.destroy();}
     });
     it.each(['epoch', 'owner', 'mux', 'mux-record', 'subject', 'held', 'caller', 'new-arm', 'unchanged'] as const)(
       'delayed verifier admission across %s while its real Escape IO awaits', async change => {
-        const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-        const instance = new NonTestTmuxManager(), replacement = new NonTestTmuxManager();
+        const instance = new TmuxManager(), replacement = new TmuxManager();
 
         const record = {owner: 'original', sessionId: 'verifier-admission123', muxName: 'reverie-abcd5678', pid: 12345,
           createdAt: Date.now(), workingDir: '/tmp', mode: 'opencode' as const, attached: true};
@@ -1075,21 +945,16 @@ describe('TmuxManager (unit)', () => {
           muxSession: record,
           owner: 'original',
         });
-        const {exec: currentExec} = await import('node:child_process');
-        const previous = vi.mocked(currentExec).getMockImplementation();
         const commands: string[] = [];
         let release: (() => void) | undefined, allowed = true;
         let frame = '┃ synthetic draft\n────────────────\nesc exit shell mode';
         const capture = vi.spyOn(instance, 'capturePaneText').mockImplementation(() => frame);
-        vi.mocked(currentExec).mockImplementation((cmd, optionsOrCallback, maybeCallback) => {
-          const command = String(cmd); commands.push(command);
-          const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback;
-          if (typeof callback === 'function') {
-            if (command.includes('send-keys') && command.includes('Escape') && !release)
-              release = () => callback(null, '', '');
-            else setImmediate(() => callback(null, '', ''));
-          }
-          return {on: vi.fn(), kill: vi.fn(), pid: 999_999_983} as never;
+        const send = terminalInput.mockImplementation((_socket, _muxName, _pid, command) => {
+          commands.push(command.kind);
+          return { outcome: () => new Promise<'applied'>(resolve => {
+            if (command.kind === 'escape' && !release) release = () => resolve('applied');
+            else resolve('applied');
+          }) };
         });
         const originalOutcome = vi.fn(), nextOutcome = vi.fn();
         vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'Date']});
@@ -1097,7 +962,7 @@ describe('TmuxManager (unit)', () => {
           session.verifySubmitted('synthetic draft', originalOutcome, () => allowed);
           await vi.advanceTimersByTimeAsync(2_200);
           expect(release).toBeTypeOf('function');
-          expect(commands.filter(command => command.includes('Escape'))).toHaveLength(1);
+          expect(commands).toEqual(['escape']);
           if (change === 'epoch') {session.setMode('shell'); session.setMode('opencode');}
           else if (change === 'owner') session.owner = 'successor';
           else if (change === 'mux') Object.assign(session, {_mux: replacement});
@@ -1111,13 +976,13 @@ describe('TmuxManager (unit)', () => {
           if (change !== 'new-arm') frame = '┃ synthetic draft\n────────────────\nnormal';
           release!(); await vi.advanceTimersByTimeAsync(500);
           if (change === 'unchanged') {
-            expect(commands.filter(command => /send-keys.*Enter/.test(command))).toHaveLength(1);
+            expect(commands).toEqual(['escape', 'enter']);
             expect(originalOutcome).not.toHaveBeenCalled();
             frame = '┃ \n────────────────\nnormal';
             await vi.advanceTimersByTimeAsync(3_000);
             expect(originalOutcome).toHaveBeenCalledExactlyOnceWith('submitted');
           } else {
-            expect(commands.some(command => /send-keys.*Enter/.test(command))).toBe(false);
+            expect(commands).toEqual(['escape']);
             expect(originalOutcome).toHaveBeenCalledExactlyOnceWith('unverified');
           }
           if (change === 'new-arm') {
@@ -1128,12 +993,11 @@ describe('TmuxManager (unit)', () => {
             expect(nextOutcome).toHaveBeenCalledExactlyOnceWith('unverified');
           }
           expect(capture).toHaveBeenCalled();
-        } finally {release?.(); vi.mocked(currentExec).mockImplementation(previous!); await session.stop(false);
+        } finally {release?.(); send.mockRestore(); await session.stop(false);
           instance.destroy(); replacement.destroy(); vi.useRealTimers();}
       });
     it.each(['ordinary', 'verifier'] as const)('refuses a manager successor before the original %s dispatch', async path => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager();
+      const instance = new TmuxManager();
       const {Session} = await import('../src/session.js');
       const {exec: currentExec} = await import('node:child_process');
       const record = {sessionId: 'pre-dispatch-subject', muxName: 'reverie-abcd5678', pid: 12345,
@@ -1142,6 +1006,7 @@ describe('TmuxManager (unit)', () => {
       const session = new Session({id: record.sessionId, workingDir: '/tmp', useMux: true, mux: instance, muxSession: record});
       const original = session.captureInputAdmission(); const outcome = vi.fn();
       const previous = vi.mocked(currentExec).getMockImplementation(); vi.mocked(currentExec).mockClear();
+      const send = terminalInput.mockReturnValue({ outcome: async () => 'applied' });
       vi.spyOn(instance, 'capturePaneText').mockReturnValue('┃ original draft\n────────────────\nesc exit shell mode');
       vi.useFakeTimers({toFake: ['setTimeout', 'clearTimeout', 'Date']});
       try {
@@ -1150,11 +1015,30 @@ describe('TmuxManager (unit)', () => {
         expect(original()).toBe(false);
         if (path === 'ordinary') expect(await session.writeViaMux('original draft\r')).toBe(false);
         else {await vi.advanceTimersByTimeAsync(3_000); expect(outcome).toHaveBeenCalledExactlyOnceWith('unverified');}
-        expect(vi.mocked(currentExec)).not.toHaveBeenCalled(); expect(session.terminalInputHeld).toBe(false);
-      } finally {vi.mocked(currentExec).mockImplementation(previous!); await session.stop(false); instance.destroy(); vi.useRealTimers();}
+        expect(vi.mocked(currentExec)).not.toHaveBeenCalled(); expect(send).not.toHaveBeenCalled(); expect(session.terminalInputHeld).toBe(false);
+      } finally {send.mockRestore(); vi.mocked(currentExec).mockImplementation(previous!); await session.stop(false); instance.destroy(); vi.useRealTimers();}
+    });
+    it('revokes a queued Session write when the same row is registered again', async () => {
+      const instance = new TmuxManager();
+      const {Session} = await import('../src/session.js');
+      const record = {sessionId: 'republished-input-row', muxName: 'reverie-abcd5678', pid: 12345,
+        createdAt: Date.now(), workingDir: '/tmp', mode: 'claude' as const, attached: true};
+      instance.registerSession(record);
+      const session = new Session({id: record.sessionId, workingDir: '/tmp', useMux: true, mux: instance, muxSession: record});
+      const send = terminalInput.mockReturnValue({ outcome: async () => 'applied' });
+      try {
+        const original = session.captureInputAdmission();
+        expect(original()).toBe(true);
+        instance.registerSession(record);
+        expect(instance.getSession(record.sessionId)).toBe(record);
+        expect(await session.writeViaMux('queued draft\r', {admitted: original})).toBe(false);
+        expect(send).not.toHaveBeenCalled();
+        expect(session.captureInputAdmission()()).toBe(true);
+        expect(original()).toBe(false);
+      } finally {send.mockRestore(); await session.stop(false); instance.destroy();}
     });
     it.each(['missing-subject', 'record-owner'] as const)('refuses a pre-dispatch %s mismatch without adopting its manager authority', async change => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled(); const instance = new NonTestTmuxManager();
+      const instance = new TmuxManager();
       const {Session} = await import('../src/session.js'); const {exec: currentExec} = await import('node:child_process');
       const record = {owner: 'original', sessionId: 'original-input-owner', muxName: 'reverie-abcd5678', pid: 12345,
         createdAt: Date.now(), workingDir: '/tmp', mode: 'claude' as const, attached: true};
@@ -1164,19 +1048,19 @@ describe('TmuxManager (unit)', () => {
       const raw = vi.fn(); Object.assign(session, {ptyProcess: {pid: 999_999_972, write: raw, kill: vi.fn()}});
       const admission = session.captureInputAdmission(); expect(admission()).toBe(true);
       vi.mocked(currentExec).mockClear();
+      const send = terminalInput.mockReturnValue({ outcome: async () => 'applied' });
       try {
         if (change === 'record-owner') record.owner = 'successor'; else instance.registerSession(record);
         expect(admission()).toBe(false); expect(session.captureInputAdmission()()).toBe(false);
         expect(await session.writeViaMux('original input\r')).toBe(false);
         expect(session.write('original input', {admitted: admission})).toBe(false);
         expect(session.write('original input')).toBe(false);
-        expect(raw).not.toHaveBeenCalled(); expect(vi.mocked(currentExec)).not.toHaveBeenCalled();
+        expect(raw).not.toHaveBeenCalled(); expect(vi.mocked(currentExec)).not.toHaveBeenCalled(); expect(send).not.toHaveBeenCalled();
         expect(session.terminalInputHeld).toBe(false);
-      } finally {await session.stop(false); instance.destroy();}
+      } finally {send.mockRestore(); await session.stop(false); instance.destroy();}
     });
-    it.each(['text', 'enter', 'authority', 'persistence'] as const)('actual HTTP input never falls back or replays after %s uncertainty', async failure => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager();
+    it.each(['text', 'enter', 'enter-refused', 'authority', 'persistence'] as const)('actual HTTP input never falls back or replays after %s uncertainty', async failure => {
+      const instance = new TmuxManager();
       const {Session} = await import('../src/session.js');
       const {default: Fastify} = await import('fastify');
       const {default: cookie} = await import('@fastify/cookie');
@@ -1191,17 +1075,17 @@ describe('TmuxManager (unit)', () => {
       const session = new Session({id: record.sessionId, workingDir: '/tmp', useMux: true, mux: instance, muxSession: record});
       const rawWrites: string[] = [];
       Object.assign(session, {ptyProcess: {pid: 999_999_980, write: (data: string) => rawWrites.push(data), kill: vi.fn()}, _pid: 999_999_980});
-      const {exec: currentExec} = await import('node:child_process');
-      const previous = vi.mocked(currentExec).getMockImplementation();
       const commands: string[] = [];
-      vi.mocked(currentExec).mockImplementation((cmd, optionsOrCallback, maybeCallback) => {
-        const command = String(cmd); commands.push(command);
-        const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback;
-        const text = command.includes('send-keys') && command.includes(' -l ');
+      const send = terminalInput.mockImplementation((_socket, _muxName, pid, command) => {
+        expect(pid).toBe(record.pid);
+        commands.push(command.kind);
+        const text = command.kind === 'literal';
         if (text && failure === 'authority') {session.setMode('shell'); session.setMode('claude');}
-        const failed = (text && (failure === 'text' || failure === 'persistence')) || (command.includes(' Enter') && failure === 'enter');
-        if (typeof callback === 'function') setImmediate(() => callback(failed ? new Error('synthetic RPC failed after possible input') : null, '', ''));
-        return {on: vi.fn(), kill: vi.fn(), pid: 999_999_979} as never;
+        const failed = (text && (failure === 'text' || failure === 'persistence')) || (command.kind === 'enter' && failure === 'enter');
+        if (failure === 'enter-refused' && command.kind === 'enter') {
+          return { outcome: async () => 'refused' };
+        }
+        return { outcome: async () => failed ? 'unconfirmed' : 'applied' };
       });
       vi.spyOn(instance, 'capturePaneText').mockReturnValue('❯ synthetic line\n────────────────');
       const ctx = createMockRouteContext(); ctx.sessions.clear(); ctx.sessions.set(session.id, session as never);
@@ -1218,8 +1102,7 @@ describe('TmuxManager (unit)', () => {
         expect(first.json().recoveryRequired).toBe(true);
         if (failure === 'persistence') expect(first.json().sessionPersistence).toBe('unconfirmed');
         expect(rawWrites).toEqual([]);
-        expect(commands.filter(command => command.includes(' -l '))).toHaveLength(1);
-        expect(commands.filter(command => command.includes(' Enter'))).toHaveLength(failure === 'enter' ? 1 : 0);
+        expect(commands).toEqual(failure.startsWith('enter') ? ['literal', 'enter'] : ['literal']);
         expect(session.terminalInputHeld).toBe(true); expect(session.providerDispatchHeld).toBe(false);
         expect(session.toState().terminalInputHeld).toBe(true);
         expect(ctx.persistSessionStateNow).toHaveBeenCalledWith(session);
@@ -1244,32 +1127,33 @@ describe('TmuxManager (unit)', () => {
           expect(successorWrite).not.toHaveBeenCalled(); expect(commands).toHaveLength(effects);
         } finally {await successor.stop(false);}
 
-      } finally {await app.close(); vi.mocked(currentExec).mockImplementation(previous!); await session.stop(false); instance.destroy();}
+      } finally {await app.close(); send.mockRestore(); await session.stop(false); instance.destroy();}
     });
     it('private admission never bypasses existing menu-key writeGate restrictions', async () => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager();
+      const instance = new TmuxManager();
       instance.registerSession({sessionId: 'admission123', muxName: 'reverie-abcd5678', pid: 12345,
         createdAt: Date.now(), workingDir: '/tmp', mode: 'claude', attached: true});
       const {withWriteGate: originalGate} = await import('../src/submit-settle.js');
       const {exec: currentExec} = await import('node:child_process');
       vi.mocked(currentExec).mockClear();
+      const send = terminalInput.mockReturnValue({ outcome: async () => 'applied' });
       try {
         expect((await originalGate(() => true, () => instance.sendInput('admission123', '1', {admitted: () => true}))).result).toBe(false);
         expect(vi.mocked(currentExec).mock.calls).toHaveLength(0);
-      } finally {instance.destroy();}
+        expect(send).not.toHaveBeenCalled();
+      } finally {send.mockRestore(); instance.destroy();}
     });
 
     beforeEach(() => {
-      mockedExecSync.mockImplementation((cmd: string) => {
-        if (typeof cmd === 'string' && cmd.includes('which tmux')) {
-          return '/usr/bin/tmux\n';
-        }
-        if (typeof cmd === 'string' && cmd.includes('display-message') && cmd.includes('#{pane_pid}')) {
-          return '4242\n';
-        }
-        return '';
-      });
+      panePid.mockResolvedValue(4242);
+      paneDead.mockReturnValue(false);
+      sessionExists.mockReturnValue(true);
+    });
+
+    afterEach(() => {
+      panePid.mockReset();
+      paneDead.mockReset();
+      sessionExists.mockReset();
     });
 
     async function launchFixture() {
@@ -1281,20 +1165,12 @@ describe('TmuxManager (unit)', () => {
       const root = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'tmux-launch-'));
       const tools = path.join(root, 'tools');
       fs.mkdirSync(tools);
-      const capture = path.join(root, 'tmux-argv.json');
       const envProgram = child.execFileSync('/bin/sh', ['-c', 'command -v env'], {encoding:'utf8',env:{PATH:process.env.PATH}}).trim();
       fs.symlinkSync(envProgram,path.join(tools,'env'));
       const script = (file: string, body: string) => {
         fs.writeFileSync(file, `#!${process.execPath}\n${body}\n`, { mode: 0o700 });
       };
-      script(path.join(tools, 'tmux'), `require('node:fs').writeFileSync(process.env.TMUX_ARGV, JSON.stringify(process.argv.slice(2)))`);
-      const outerArgs = (command: string, env: Record<string, string> = {}) => {
-        child.execFileSync('/bin/sh', ['-c', command], {
-          env: { HOME: root, PATH: tools + ':/bin', TMUX_ARGV: capture, ...env },
-        });
-        return JSON.parse(fs.readFileSync(capture, 'utf8')) as string[];
-      };
-      return { fs, child, bash, path, root, tools, script, outerArgs, close: () => fs.rmSync(root, { recursive: true, force: true }) };
+      return { fs, child, bash, path, root, tools, script, close: () => fs.rmSync(root, { recursive: true, force: true }) };
     }
 
     it.each([
@@ -1303,8 +1179,7 @@ describe('TmuxManager (unit)', () => {
       const f = await launchFixture();
       vi.stubEnv('REVERIE_WORKER_SOCKET', '/run/synthetic-broker.sock');
       vi.stubEnv('REVERIE_WORKER_VIEWER_SOCKET', kind === 'dedicated' ? "/run/synthetic-viewer 'quoted'.sock" : '');
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager();
+      const instance = new TmuxManager();
       const id = '12345678-1234-4123-8123-123456789abc';
       const result = f.path.join(f.root, 'viewer.json');
       const envProgram = f.child.execFileSync('/bin/sh',['-c','command -v env'],{encoding:'utf8',env:{PATH:process.env.PATH}}).trim();
@@ -1320,19 +1195,16 @@ describe('TmuxManager (unit)', () => {
         const original = {...record};
         const serialized = JSON.stringify(record);
         expect(serialized).not.toContain('sock');
-        const originalPane = mockedExecSync.mock.calls.find(([cmd]) => String(cmd).includes(' respawn-pane '))![0];
-        expect(String(originalPane).includes('--attach-only')).toBe(!normalLaunch);
+        expect(startPane.mock.lastCall![2].program.includes('--attach-only')).toBe(!normalLaunch);
         vi.stubEnv('REVERIE_WORKER_SOCKET', change === 'removed' ? '' : '/run/replacement-broker.sock');
         vi.stubEnv('REVERIE_WORKER_VIEWER_SOCKET', change === 'removed' ? '' : '/run/replacement-viewer.sock');
-        mockedExec.mockClear(); mockedExecSync.mockClear();
+        mockedExec.mockClear(); mockedExecSync.mockClear(); startPane.mockClear();
         expect(await ownedRespawn(instance, {sessionId:id,workingDir:f.root,mode:'shell',workerAttachOnly:true,onlyIfDead:true})).toBe(4242);
-        const launches = mockedExec.mock.calls.filter(([cmd]) => String(cmd).includes(' respawn-pane '));
-        expect(launches).toHaveLength(1);
-        const command = String(launches[0][0]);
-        expect(command).not.toContain('respawn-pane -k');
-        expect(command).not.toContain('replacement-');
-        const args = f.outerArgs(command);
-        f.child.execFileSync(f.bash, ['--noprofile','--norc','-c',args.at(-1)!], {
+        expect(startPane.mock.calls).toHaveLength(1);
+        const launch = startPane.mock.lastCall![2];
+        expect(launch.onlyIfDead).toBe(true);
+        expect(launch.program).not.toContain('replacement-');
+        f.child.execFileSync(f.bash, ['--noprofile','--norc','-c',launch.program], {
           env:{HOME:f.root,PATH:f.tools+':/bin',VIEWER_RESULT:result,REVERIE_WORKER_SOCKET:'/run/stale-tmux-server.sock'},
         });
         expect(JSON.parse(f.fs.readFileSync(result,'utf8'))).toMatchObject({
@@ -1346,8 +1218,7 @@ describe('TmuxManager (unit)', () => {
 
     it.each(['replaced-record','changed-owner','manual-record'] as const)('refuses %s without adopting an endpoint or issuing tmux effects', async change => {
       vi.stubEnv('REVERIE_WORKER_SOCKET','/run/original.sock');
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager(), id = '12345678-1234-4123-8123-123456789abc';
+      const instance = new TmuxManager(), id = '12345678-1234-4123-8123-123456789abc';
       try {
         const record = await ownedCreate(instance, {sessionId:id,workingDir:'/synthetic',mode:'shell',workerAttachOnly:true});
         if (change === 'manual-record') instance.registerSession({...JSON.parse(JSON.stringify(record))});
@@ -1356,39 +1227,39 @@ describe('TmuxManager (unit)', () => {
           else record.owner = 'successor';
           return {state:undefined};
         });
-        mockedExec.mockClear(); mockedExecSync.mockClear();
+        mockedExec.mockClear(); mockedExecSync.mockClear(); startPane.mockClear();
         await expect(ownedRespawn(instance, {sessionId:id,workingDir:'/synthetic',mode:'shell',workerAttachOnly:true,onlyIfDead:true}))
           .rejects.toMatchObject({name:'WorkerViewerEndpointCustodyError'});
         expect(mockedExec.mock.calls).toHaveLength(0);
-        expect(mockedExecSync.mock.calls.filter(([cmd]) => /setenv|respawn-pane|new-session|kill-/.test(String(cmd)))).toHaveLength(0);
+        expect(mockedExecSync.mock.calls.filter(([cmd]) => /setenv|new-session|kill-/.test(String(cmd)))).toHaveLength(0);
+        expect(startPane).not.toHaveBeenCalled();
       } finally {instance.destroy();vi.unstubAllEnvs();}
     });
 
     it('does not make normal provider creation depend on invalid viewer-only configuration', async () => {
       vi.stubEnv('REVERIE_WORKER_SOCKET','/run/original.sock');
       vi.stubEnv('REVERIE_WORKER_VIEWER_SOCKET','invalid-relative-viewer.sock');
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager(), id = '12345678-1234-4123-8123-123456789abc';
+      const instance = new TmuxManager(), id = '12345678-1234-4123-8123-123456789abc';
       try {
         const record = await ownedCreate(instance, {sessionId:id,workingDir:'/synthetic',mode:'shell'});
-        const original = mockedExecSync.mock.calls.find(([cmd]) => String(cmd).includes(' respawn-pane '))![0];
+        const original = startPane.mock.lastCall![2].program;
         expect(original).toContain('exec env REVERIE_WORKER_SOCKET=');
         expect(original).toContain('reverie-worker-exec --attempt-id');
         expect(original).not.toContain('invalid-relative-viewer'); expect(original).not.toContain('--attach-only');
-        mockedExec.mockClear(); mockedExecSync.mockClear();
+        mockedExec.mockClear(); mockedExecSync.mockClear(); startPane.mockClear();
         // Fixing global config does not silently replace the denied original routing admission.
         vi.stubEnv('REVERIE_WORKER_VIEWER_SOCKET','/run/changed.sock');
         await expect(ownedRespawn(instance, {sessionId:id,workingDir:'/synthetic',mode:'shell',workerAttachOnly:true,onlyIfDead:true}))
           .rejects.toMatchObject({name:'WorkerViewerEndpointCustodyError',reason:'viewer-endpoint-configuration-invalid'});
         expect(mockedExec.mock.calls).toHaveLength(0); expect(mockedExecSync.mock.calls).toHaveLength(0);
+        expect(startPane).not.toHaveBeenCalled();
         expect(instance.getSession(id)).toBe(record);
       } finally {instance.destroy();vi.unstubAllEnvs();}
     });
 
     it('does not require a website CLI binary to attach an existing worker provider', async () => {
       vi.stubEnv('REVERIE_WORKER_SOCKET', '/run/original.sock');
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager();
+      const instance = new TmuxManager();
       vi.spyOn(instance as unknown as {
         buildPathExport(mode: string): {pathExport: string; dir: string | null};
       }, 'buildPathExport').mockReturnValue({pathExport: '', dir: null});
@@ -1396,7 +1267,7 @@ describe('TmuxManager (unit)', () => {
         const sessionId = '12345678-1234-4123-8123-123456789abc';
         const record = await ownedCreate(instance, {sessionId, workingDir: '/synthetic', mode: 'codex', workerAttachOnly: true});
         expect(record.mode).toBe('codex');
-        const launch = mockedExecSync.mock.calls.find(([cmd]) => String(cmd).includes(' respawn-pane '))![0];
+        const launch = startPane.mock.lastCall![2].program;
         expect(launch).toContain('reverie-worker-exec --attach-only');
         await expect(ownedCreate(instance, {sessionId: '22345678-1234-4123-8123-123456789abc', workingDir: '/synthetic', mode: 'codex'}))
           .rejects.toThrow('Codex CLI not found');
@@ -1406,8 +1277,7 @@ describe('TmuxManager (unit)', () => {
     it.each([false, true])('launches a docker session without a host CLI and retains local refusal (owned=%s)', async owned => {
       vi.stubEnv('REVERIE_WORKER_SOCKET', '');
       vi.stubEnv('REVERIE_WORKER_VIEWER_SOCKET', '');
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager();
+      const instance = new TmuxManager();
       vi.spyOn(instance as unknown as {
         buildPathExport(mode: string): {pathExport: string; dir: string | null};
       }, 'buildPathExport').mockReturnValue({pathExport: '', dir: null});
@@ -1420,7 +1290,7 @@ describe('TmuxManager (unit)', () => {
         const record = await ownedCreate(instance, {sessionId:'32345678-1234-4123-8123-123456789abc',
           workingDir:'/synthetic',mode:'codex',docker});
         expect(record.docker).toEqual(docker);
-        const launch = mockedExecSync.mock.calls.find(([cmd]) => String(cmd).includes(' respawn-pane '))![0];
+        const launch = startPane.mock.lastCall![2].program;
         expect(launch).toContain('docker');
         expect(launch).toContain('fixture-container');
         expect(launch).toContain('exec codex');
@@ -1433,8 +1303,7 @@ describe('TmuxManager (unit)', () => {
     it.each(['unconfigured','remote','docker','invalid-viewer'] as const)('initial attach-only %s refuses before any tmux effect', async kind => {
       vi.stubEnv('REVERIE_WORKER_SOCKET',kind === 'unconfigured' ? '' : '/run/original.sock');
       vi.stubEnv('REVERIE_WORKER_VIEWER_SOCKET',kind === 'invalid-viewer' ? 'invalid-relative.sock' : '');
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager();
+      const instance = new TmuxManager();
       mockedExec.mockClear(); mockedExecSync.mockClear();
       try {
         await expect(ownedCreate(instance, {sessionId:'12345678-1234-4123-8123-123456789abc',workingDir:'/synthetic',mode:'shell',workerAttachOnly:true,
@@ -1448,79 +1317,49 @@ describe('TmuxManager (unit)', () => {
 
     it('preserves ordinary local creation without native worker configuration', async () => {
       vi.stubEnv('REVERIE_WORKER_SOCKET',''); vi.stubEnv('REVERIE_WORKER_VIEWER_SOCKET','');
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const instance = new NonTestTmuxManager();
+      const instance = new TmuxManager();
       mockedExec.mockClear();
       try {
         const record = await ownedCreate(instance, {sessionId:'12345678-1234-4123-8123-123456789abc',workingDir:'/synthetic',mode:'shell'});
         expect(record.pid).toBe(4242);
-        const command = mockedExecSync.mock.calls.find(([cmd]) => String(cmd).includes(' respawn-pane '))![0];
+        const command = startPane.mock.lastCall![2].program;
         expect(command).not.toContain('reverie-worker-exec'); expect(command).not.toContain('--attach-only');
       } finally {instance.destroy();vi.unstubAllEnvs();}
-    });
-
-    it('passes literal variables, substitutions, backticks and spaces through the outer shell as one program', async () => {
-      const f = await launchFixture();
-      try {
-        const data = 'space $PARENT_MARK $(printf OUTER_SUB) `printf OUTER_TICK`';
-        const program = `printf '%s' '${data}'`;
-        const command = buildTmuxPaneLaunchCommand('tmux -L reverie', 'reverie-test', program, true);
-        const args = f.outerArgs(command, { PARENT_MARK: 'website-value' });
-        expect(args.slice(-3)).toEqual(['bash', '-c', program]);
-        expect(args).not.toContain('-k');
-        expect(f.child.execFileSync(f.bash, ['--noprofile', '--norc', '-c', args.at(-1)!], { encoding: 'utf8' })).toBe(data);
-      } finally { f.close(); }
-    });
-
-    it('defers native PATH expansion until the pane shell', async () => {
-      const f = await launchFixture();
-      try {
-        const program = 'printf "%s" "$PATH"';
-        const args = f.outerArgs(buildTmuxPaneLaunchCommand('tmux -L reverie', 'reverie-test', program), { PATH: f.tools + ':/website-only' });
-        expect(args.at(-1)).toBe(program);
-        expect(f.child.execFileSync(f.bash, ['--noprofile', '--norc', '-c', args.at(-1)!], { env: { PATH: '/pane-only' }, encoding: 'utf8' })).toBe('/pane-only');
-      } finally { f.close(); }
     });
 
     it('treats a native CLI directory with spaces and shell metacharacters as literal data', async () => {
       const f = await launchFixture();
       const originalWorker = process.env.REVERIE_WORKER_SOCKET;
       delete process.env.REVERIE_WORKER_SOCKET;
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const nonTestManager = new NonTestTmuxManager();
-      const resolver = await import('../src/utils/cli-resolver.js');
+      const nonTestManager = new TmuxManager();
       const cliDir = f.path.join(f.root, 'CLI $NAME $(printf SUB) `printf TICK` with spaces');
       f.fs.mkdirSync(cliDir);
       const output = f.path.join(f.root, 'native-provider.json');
       f.script(f.path.join(cliDir, 'codex'), `require('node:fs').writeFileSync(process.env.PROVIDER_RESULT, JSON.stringify({cwd:process.cwd(),path:process.env.PATH,args:process.argv.slice(2)}))`);
-      const resolverSpy = vi.spyOn(resolver, 'resolveCliBinDir').mockReturnValue(cliDir);
+      resolveCliBinDir.mockReturnValue(cliDir);
       mockedExecSync.mockClear();
       try {
         await ownedCreate(nonTestManager, { sessionId: '11111111-1234-4123-8123-123456789abc', workingDir: f.root, mode: 'codex' });
-        const command = mockedExecSync.mock.calls.find(([value]) => String(value).includes(' respawn-pane '))?.[0];
-        const args = f.outerArgs(String(command), { PATH: f.tools + ':/website-parent', NAME: 'PARENT_EXPANSION' });
-        f.child.execFileSync(f.bash, ['--noprofile', '--norc', '-c', args.at(-1)!], { env: { HOME: f.root, PATH: '/pane-base', NAME: 'CHILD_EXPANSION', PROVIDER_RESULT: output } });
+        const launch = startPane.mock.lastCall![2];
+        f.child.execFileSync(f.bash, ['--noprofile', '--norc', '-c', launch.program], { env: { HOME: f.root, PATH: '/pane-base', NAME: 'CHILD_EXPANSION', PROVIDER_RESULT: output } });
         expect(JSON.parse(f.fs.readFileSync(output, 'utf8'))).toMatchObject({cwd: f.root, path: cliDir + ':/pane-base'});
       } finally {
-        resolverSpy.mockRestore();
         if (originalWorker === undefined) delete process.env.REVERIE_WORKER_SOCKET;
         else process.env.REVERIE_WORKER_SOCKET = originalWorker;
         nonTestManager.destroy(); f.close();
       }
     });
 
-    it.each(['create', 'respawn'] as const)('%s preserves worker image shims and private profile selection across both real shell layers', async (action) => {
+    it.each(['create', 'respawn'] as const)('%s preserves worker image shims and private profile selection in the pane program', async (action) => {
       const f = await launchFixture();
       const originalWorker = process.env.REVERIE_WORKER_SOCKET;
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const nonTestManager = new NonTestTmuxManager();
-      const resolver = await import('../src/utils/cli-resolver.js');
+      const nonTestManager = new TmuxManager();
       const serverBin = f.path.join(f.root, 'server-bin');
       const profileBin = f.path.join(f.root, 'private-profile-bin');
       const shimBin = f.path.join(f.root, 'image-autoenv-bin');
       const plainBin = f.path.join(f.root, 'image-bin');
       for (const dir of [serverBin, profileBin, shimBin, plainBin]) f.fs.mkdirSync(dir);
-      const resolverSpy = vi.spyOn(resolver, 'resolveCliBinDir').mockReturnValue(serverBin);
+      resolveCliBinDir.mockReturnValue(serverBin);
       const output = f.path.join(f.root, 'provider.json');
       const workerArgs = f.path.join(f.root, 'worker-argv.json');
       const cwd = f.path.join(f.root, 'project with spaces');
@@ -1550,12 +1389,9 @@ process.exit(result.status === null ? 1 : result.status);`);
           nonTestManager.registerSession({ sessionId, muxName: 'reverie-12345678', pid: 1000, createdAt: Date.now(), workingDir: cwd, mode: 'codex', attached: false });
           expect(await ownedRespawn(nonTestManager, { sessionId, workingDir: cwd, mode: 'codex', onlyIfDead: true })).toBe(4242);
         }
-        const calls = action === 'create' ? mockedExecSync.mock.calls : mockedExec.mock.calls;
-        const command = calls.find(([value]) => String(value).includes(' respawn-pane '))?.[0];
-        expect(typeof command).toBe('string');
+        const launch = startPane.mock.lastCall![2];
         const env = { PATH: f.tools + ':' + serverBin + ':/bin', WORKER_IMAGE_PATH: [shimBin, profileBin, plainBin].join(':'), WORKER_ARGV: workerArgs, PROVIDER_RESULT: output };
-        const args = f.outerArgs(String(command), env);
-        f.child.execFileSync(f.bash, ['--noprofile', '--norc', '-c', args.at(-1)!], { env: { HOME: f.root, ...env } });
+        f.child.execFileSync(f.bash, ['--noprofile', '--norc', '-c', launch.program], { env: { HOME: f.root, ...env } });
         const sent = JSON.parse(f.fs.readFileSync(workerArgs, 'utf8')) as string[];
         const owner = publications.at(-1)!;
         const intent = JSON.parse(f.fs.readFileSync(f.path.join(owner.root,'state.json'),'utf8')).__providerLaunchIntentsV1.rows[sessionId];
@@ -1564,7 +1400,6 @@ process.exit(result.status === null ? 1 : result.status);`);
         const result = JSON.parse(f.fs.readFileSync(output, 'utf8'));
         expect(result).toMatchObject({ selection: 'private-profile', cwd, cargo: f.path.join(shimBin, 'cargo'), profile: f.path.join(profileBin, 'profile-tool') });
       } finally {
-        resolverSpy.mockRestore();
         if (originalWorker === undefined) delete process.env.REVERIE_WORKER_SOCKET;
         else process.env.REVERIE_WORKER_SOCKET = originalWorker;
         nonTestManager.destroy(); f.close();
@@ -1572,8 +1407,7 @@ process.exit(result.status === null ? 1 : result.status);`);
     });
 
     it('starts new tmux sessions from /tmp and cd-bounces into the requested workspace', async () => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const nonTestManager = new NonTestTmuxManager();
+      const nonTestManager = new TmuxManager();
 
       try {
         const session = await ownedCreate(nonTestManager, {
@@ -1586,80 +1420,55 @@ process.exit(result.status === null ? 1 : result.status);`);
         expect(session.workingDir).toBe('/mnt/gdrive/project with spaces');
         expect(session.pid).toBe(4242);
 
-        const newSessionCall = mockedExecSync.mock.calls.find(
-          ([cmd]) => typeof cmd === 'string' && cmd.includes(' new-session ')
-        );
-        expect(newSessionCall?.[0]).toBe(
-          `tmux -L 'reverie' set-option -g history-limit 250000 \\; new-session -ds "reverie-00000030" -c /tmp \\; set-option -t "reverie-00000030" history-limit 250000`
-        );
-        expect(newSessionCall?.[1]).toEqual(expect.objectContaining({ cwd: '/tmp' }));
+        const [target, history, fallback, environment] = createTmux.mock.lastCall!;
+        expect([target, history, fallback]).toEqual(['reverie-00000030', 250_000, 100_000]);
+        expect(environment.TMUX).toBeUndefined();
+        expect(createTmux.mock.invocationCallOrder[0]).toBeLessThan(startPane.mock.invocationCallOrder[0]);
 
-        const respawnCall = mockedExecSync.mock.calls.find(
-          ([cmd]) => typeof cmd === 'string' && cmd.includes(' respawn-pane ')
-        );
-        expect(respawnCall?.[0]).toContain(`tmux -L 'reverie' respawn-pane -k -c /tmp -t 'reverie-00000030'`);
-        expect(respawnCall?.[0]).toContain(String.raw`cd '\''/mnt/gdrive/project with spaces'\'' &&`);
+        const [socket, name, launch] = startPane.mock.lastCall!;
+        expect(socket).toBe('reverie');
+        expect(name).toBe('reverie-00000030');
+        expect(launch.onlyIfDead).toBe(false);
+        expect(launch.program).toContain("cd '/mnt/gdrive/project with spaces' &&");
       } finally {
         nonTestManager.destroy();
       }
     });
 
-    it('changes the global history default on tmux versions that cannot resize panes', async () => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const nonTestManager = new NonTestTmuxManager();
-
+    it('passes the history change and tracked session names to Rust', async () => {
+      const instance = new TmuxManager();
       try {
-        await nonTestManager.setHistoryLimit(200_000);
-        const historyCall = mockedExec.mock.calls.find(
-          ([cmd]) => typeof cmd === 'string' && cmd.includes(' history-limit ')
-        );
-        expect(historyCall?.[0]).toBe(`tmux -L 'reverie' set-option -g history-limit 200000`);
-        expect(historyCall?.[0]).not.toContain(' -t ');
-      } finally {
-        nonTestManager.destroy();
-      }
-    });
-
-    it('targets only the new and tracked sessions on tmux 3.7+', async () => {
-      mockedExecSync.mockImplementation((cmd: string) => {
-        if (typeof cmd === 'string' && cmd.endsWith(' -V')) return 'tmux 3.7b\n';
-        if (typeof cmd === 'string' && cmd.includes('which tmux')) return '/usr/bin/tmux\n';
-        if (typeof cmd === 'string' && cmd.includes('display-message') && cmd.includes('#{pane_pid}')) return '4242\n';
-        return '';
-      });
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const nonTestManager = new NonTestTmuxManager();
-
-      try {
-        await ownedCreate(nonTestManager, {
+        await instance.setHistoryLimit(20_000);
+        expect(setTmuxHistory).toHaveBeenLastCalledWith([], 20_000, 100_000);
+        await ownedCreate(instance, {
           sessionId: '00000044-0056-4000-8000-000000000082',
           workingDir: '/project',
           mode: 'shell',
-          historyLimit: 250_000,
         });
-        const newSessionCall = mockedExecSync.mock.calls.find(
-          ([cmd]) => typeof cmd === 'string' && cmd.includes(' new-session ')
-        );
-        expect(newSessionCall?.[0]).toBe(
-          `tmux -L 'reverie' new-session -ds "reverie-00000044" -c /tmp \\; set-option -t "reverie-00000044" history-limit 250000`
-        );
-        expect(newSessionCall?.[0]).not.toContain('set-option -g');
-
-        mockedExec.mockClear();
-        await nonTestManager.setHistoryLimit(200_000);
-        const historyCall = mockedExec.mock.calls.find(
-          ([cmd]) => typeof cmd === 'string' && cmd.includes(' history-limit ')
-        );
-        expect(historyCall?.[0]).toBe(`tmux -L 'reverie' set-option -t 'reverie-00000044' history-limit 200000`);
-        expect(historyCall?.[0]).not.toContain('set-option -g');
+        await instance.setHistoryLimit(200_000);
+        expect(setTmuxHistory).toHaveBeenLastCalledWith(['reverie-00000044'], 200_000, 100_000);
       } finally {
-        nonTestManager.destroy();
+        instance.destroy();
+      }
+    });
+
+    it('holds provider dispatch when native session setup is unconfirmed', async () => {
+      const instance = new TmuxManager();
+      createTmux.mockReturnValue(false);
+      try {
+        await expect(ownedCreate(instance, {
+          sessionId: '00000044-0056-4000-8000-000000000082',
+          workingDir: '/project',
+          mode: 'shell',
+        })).rejects.toThrow('Tmux session setup unconfirmed');
+        expect(startPane).not.toHaveBeenCalled();
+      } finally {
+        instance.destroy();
       }
     });
 
     it('respawns existing panes from /tmp and cd-bounces into the requested workspace', async () => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const nonTestManager = new NonTestTmuxManager();
+      const nonTestManager = new TmuxManager();
       nonTestManager.registerSession({
         sessionId: 'respawn1234',
         muxName: 'reverie-abcd1234',
@@ -1678,72 +1487,57 @@ process.exit(result.status === null ? 1 : result.status);`);
         });
 
         expect(pid).toBe(4242);
-        const { exec: currentExec } = await import('node:child_process');
-        const respawnCall = vi
-          .mocked(currentExec)
-          .mock.calls.find(([cmd]) => typeof cmd === 'string' && cmd.includes(' respawn-pane '));
-        expect(respawnCall?.[0]).toContain(`tmux -L 'reverie' respawn-pane -k -c /tmp -t 'reverie-abcd1234'`);
-        expect(respawnCall?.[0]).toContain(String.raw`cd '\''/mnt/gdrive/project'\'' &&`);
+        const [socket, name, launch] = startPane.mock.lastCall!;
+        expect(socket).toBe('reverie');
+        expect(name).toBe('reverie-abcd1234');
+        expect(launch.onlyIfDead).toBe(false);
+        expect(launch.program).toContain("cd '/mnt/gdrive/project' &&");
       } finally {
         nonTestManager.destroy();
       }
     });
 
     it.each([false, true])('onlyIfDead=%s controls whether tmux may kill a pane that became live', async (onlyIfDead) => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const nonTestManager = new NonTestTmuxManager();
+      const nonTestManager = new TmuxManager();
       nonTestManager.registerSession({
         sessionId: 'recovery1234', muxName: 'reverie-abcd1234', pid: 1000,
         createdAt: Date.now(), workingDir: '/tmp', mode: 'shell', attached: true,
       });
       try {
         expect(await ownedRespawn(nonTestManager, { sessionId: 'recovery1234', workingDir: '/tmp', mode: 'shell', onlyIfDead })).toBe(4242);
-        const { exec: currentExec } = await import('node:child_process');
-        const command = vi.mocked(currentExec).mock.calls.find(([cmd]) => String(cmd).includes(' respawn-pane '))?.[0];
-        expect(command).toContain(`respawn-pane${onlyIfDead ? '' : ' -k'} -c /tmp -t 'reverie-abcd1234'`);
-        if (onlyIfDead) expect(command).not.toMatch(/respawn-pane\s+-k\b/);
+        const dispatches = startPane.mock.calls.map(([socket, name, launch]) => [socket, name, launch.onlyIfDead]);
+        expect(dispatches).toEqual([['reverie', 'reverie-abcd1234', onlyIfDead]]);
       } finally { nonTestManager.destroy(); }
     });
 
     it.each([false, true])('emits workerAttachOnly=%s in the actual canonical respawn command only for this call', async workerAttachOnly => {
       vi.stubEnv('REVERIE_WORKER_SOCKET', '/run/fixture/worker.sock');
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const nonTestManager = new NonTestTmuxManager();
+      const nonTestManager = new TmuxManager();
       try {
         const sessionId = '12345678-1234-4123-8123-123456789abc';
         await ownedCreate(nonTestManager, {sessionId,workingDir:'/tmp',mode:'shell',workerAttachOnly:true});
         mockedExec.mockClear();
         expect(await ownedRespawn(nonTestManager, { sessionId, workingDir: '/tmp', mode: 'shell',
           onlyIfDead: true, workerAttachOnly })).toBe(4242);
-        const { exec: currentExec } = await import('node:child_process');
-        const command = String(vi.mocked(currentExec).mock.calls.find(([cmd]) => String(cmd).includes(' respawn-pane '))?.[0]);
-        expect(command).toContain('reverie-worker-exec');
-        expect(command.includes('--attach-only')).toBe(workerAttachOnly);
-        expect(command).not.toMatch(/respawn-pane\s+-k\b/);
+        const launch = startPane.mock.lastCall![2];
+        expect(launch.program).toContain('reverie-worker-exec');
+        expect(launch.program.includes('--attach-only')).toBe(workerAttachOnly);
+        expect(launch.onlyIfDead).toBe(true);
       } finally { nonTestManager.destroy(); }
     });
 
     it('returns failure without retrying forcefully when tmux refuses a pane that became live', async () => {
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const nonTestManager = new NonTestTmuxManager();
+      const nonTestManager = new TmuxManager();
       nonTestManager.registerSession({
         sessionId: 'recovery5678', muxName: 'reverie-abcd5678', pid: 1000,
         createdAt: Date.now(), workingDir: '/tmp', mode: 'shell', attached: true,
       });
-      const { exec: currentExec } = await import('node:child_process');
-      const previousExec = vi.mocked(currentExec).getMockImplementation();
-      vi.mocked(currentExec).mockImplementation((cmd, optionsOrCallback, maybeCallback) => {
-        const callback = typeof optionsOrCallback === 'function' ? optionsOrCallback : maybeCallback;
-        if (typeof callback === 'function') setImmediate(() => callback(String(cmd).includes(' respawn-pane ') ? new Error('pane is not dead') : null, '', ''));
-        return { on: vi.fn(), kill: vi.fn(), pid: 12345 } as never;
-      });
+      startPane.mockReturnValue({ outcome: async () => 'unconfirmed' });
       try {
         expect(await ownedRespawn(nonTestManager, { sessionId: 'recovery5678', workingDir: '/tmp', mode: 'shell', onlyIfDead: true })).toBeNull();
-        const commands = vi.mocked(currentExec).mock.calls.filter(([cmd]) => String(cmd).includes(' respawn-pane '));
-        expect(commands).toHaveLength(1);
-        expect(commands[0][0]).not.toMatch(/respawn-pane\s+-k\b/);
+        const dispatches = startPane.mock.calls.map(([socket, name, launch]) => [socket, name, launch.onlyIfDead]);
+        expect(dispatches).toEqual([['reverie', 'reverie-abcd5678', true]]);
       } finally {
-        vi.mocked(currentExec).mockImplementation(previousExec!);
         nonTestManager.destroy();
       }
     });
@@ -1753,8 +1547,7 @@ process.exit(result.status === null ? 1 : result.status);`);
       // a key that merely disappears from envOverrides comes back in the relaunched CLI
       // (measured: `setenv FOO bar` survived two `respawn-pane -k`). Clearing a custom-model
       // selection names the keys to drop; a key both dropped and re-set must end up SET.
-      const NonTestTmuxManager = await importWithTmuxCommandsEnabled();
-      const nonTestManager = new NonTestTmuxManager();
+      const nonTestManager = new TmuxManager();
       nonTestManager.registerSession({
         sessionId: 'respawn5678',
         muxName: 'reverie-abcd5678',
@@ -1796,447 +1589,6 @@ process.exit(result.status === null ? 1 : result.status);`);
   });
 });
 
-// ============================================================================
-// Parser Tests — locks in the '|' separator contract for `tmux list-panes -F`
-// output, guarding against regressions in non-tty execution contexts where
-// `\t` in tmux FORMAT strings can be emitted as the literal two characters
-// `\` + `t` instead of a tab byte (launchd, systemd without TTYPath, docker
-// exec without TTY). See PR #71.
-// ============================================================================
-
-describe('parsePaneRows', () => {
-  /** Pull the name → pid map reconciliation builds, so these cases read as they used to. */
-  const pids = (output: string) => new Map(parsePaneRows(output).map((row) => [row.sessionName, row.pid]));
-
-  it('parses well-formed output into name → pid', () => {
-    const out = 'reverie-aaaa|1234\nreverie-bbbb|5678\nclaudeman-cccc|9999';
-    const result = pids(out);
-    expect(result.size).toBe(3);
-    expect(result.get('reverie-aaaa')).toBe(1234);
-    expect(result.get('reverie-bbbb')).toBe(5678);
-    expect(result.get('claudeman-cccc')).toBe(9999);
-  });
-
-  it('returns no rows for empty output', () => {
-    expect(parsePaneRows('')).toEqual([]);
-  });
-
-  it('skips blank lines', () => {
-    const result = pids('\nreverie-aaaa|100\n\n\nreverie-bbbb|200\n');
-    expect(result.size).toBe(2);
-    expect(result.get('reverie-aaaa')).toBe(100);
-    expect(result.get('reverie-bbbb')).toBe(200);
-  });
-
-  it('skips lines without the separator', () => {
-    const result = pids('reverie-aaaa 1234\nreverie-bbbb|5678');
-    expect(result.size).toBe(1);
-    expect(result.get('reverie-bbbb')).toBe(5678);
-  });
-
-  it('skips lines with a non-numeric pid', () => {
-    const result = pids('reverie-aaaa|notapid\nreverie-bbbb|5678');
-    expect(result.size).toBe(1);
-    expect(result.get('reverie-bbbb')).toBe(5678);
-  });
-
-  it('skips lines with an empty session name', () => {
-    const result = pids('|1234\nreverie-bbbb|5678');
-    expect(result.size).toBe(1);
-    expect(result.get('reverie-bbbb')).toBe(5678);
-  });
-
-  it('treats a literal backslash-t in input as part of the session name, not a delimiter', () => {
-    // Reproduces the launchd/systemd regression: under non-tty contexts tmux
-    // was emitting FORMAT '\t' as the two characters `\` + `t` rather than a
-    // tab byte. With the '|' separator, such literals must not be silently
-    // treated as a delimiter — the line is discarded because there is no '|'.
-    const literalBackslashT = 'reverie-aaaa\\t1234';
-    expect(parsePaneRows(literalBackslashT)).toEqual([]);
-  });
-
-  it('keeps a row whose pane_dead fields are missing, and calls its deadness unknown', () => {
-    // A tmux old enough to have shipped the previous two-field format, or one
-    // that dropped the trailing fields, must still yield its pid.
-    const [row] = parsePaneRows('reverie-aaaa|1234');
-    expect(row.pid).toBe(1234);
-    expect(row.dead).toBeUndefined();
-    expect(row.exitStatus).toBeUndefined();
-    expect(row.exitSignal).toBeUndefined();
-  });
-
-  it('reads a live pane as not dead, with no status or signal', () => {
-    // Measured against tmux 3.2a: a live pane leaves both numeric fields blank.
-    const [row] = parsePaneRows('reverie-aaaa|1234|0|||1');
-    expect(row.dead).toBe(false);
-    expect(row.exitStatus).toBeUndefined();
-    expect(row.exitSignal).toBeUndefined();
-  });
-
-  it('reads a dead pane with its exit status', () => {
-    const [row] = parsePaneRows('reverie-aaaa|1234|1|7|');
-    expect(row.dead).toBe(true);
-    expect(row.exitStatus).toBe(7);
-    expect(row.exitSignal).toBeUndefined();
-  });
-
-  it('reads a dead pane with its killing signal', () => {
-    const [row] = parsePaneRows('reverie-aaaa|1234|1||9');
-    expect(row.dead).toBe(true);
-    expect(row.exitStatus).toBeUndefined();
-    expect(row.exitSignal).toBe(9);
-  });
-
-  it('leaves a status of 0 as 0 rather than dropping it', () => {
-    // The whole point of the field: a clean exit is the case part 2 acts on.
-    const [row] = parsePaneRows('reverie-aaaa|1234|1|0|');
-    expect(row.exitStatus).toBe(0);
-  });
-
-  it('still reads the pid when a trailing field is junk', () => {
-    // Carried over from the retired parsePaneList case 'splits on the first separator only'.
-    expect(pids('reverie-aaaa|1234|extra-field').get('reverie-aaaa')).toBe(1234);
-  });
-
-  it('calls a non-numeric dead flag unknown rather than false', () => {
-    const [row] = parsePaneRows('reverie-aaaa|1234|?||');
-    expect(row.dead).toBeUndefined();
-  });
-
-  it('returns one row per pane of a split session, in tmux order', () => {
-    const rows = parsePaneRows('reverie-aaaa|100|0|||\nreverie-aaaa|200|1|0|');
-    expect(rows.map((row) => row.pid)).toEqual([100, 200]);
-    expect(rows.map((row) => row.sessionName)).toEqual(['reverie-aaaa', 'reverie-aaaa']);
-  });
-});
-
-describe('derivePaneExits', () => {
-  const NOW = 1_700_000_000_000;
-
-  it('reports a single dead pane with its exit status', () => {
-    const exits = derivePaneExits(parsePaneRows('reverie-aaaa|1234|1|0|'), NOW);
-    expect(exits.get('reverie-aaaa')).toEqual({ panePid: 1234, exit: { status: 0, at: NOW } });
-  });
-
-  it('reports a signalled death without inventing a status', () => {
-    // Folding an absent status into 0 would turn an unexplained death into the
-    // clean exit part 2 closes on sight.
-    const exits = derivePaneExits(parsePaneRows('reverie-aaaa|1234|1||9'), NOW);
-    expect(exits.get('reverie-aaaa')).toEqual({ panePid: 1234, exit: { signal: 9, at: NOW } });
-  });
-
-  it('reports a death tmux could not explain at all', () => {
-    // Measured on tmux 3.2a: a SIGKILLed pane reports pane_dead=1 and nothing else.
-    const exits = derivePaneExits(parsePaneRows('reverie-aaaa|1234|1||'), NOW);
-    expect(exits.get('reverie-aaaa')).toEqual({ panePid: 1234, exit: { at: NOW } });
-  });
-
-  it('says nothing about a live pane', () => {
-    const exits = derivePaneExits(parsePaneRows('reverie-aaaa|1234|0|||'), NOW);
-    expect(exits.has('reverie-aaaa')).toBe(false);
-  });
-
-  it('says nothing about a pane whose deadness tmux did not report', () => {
-    expect(derivePaneExits(parsePaneRows('reverie-aaaa|1234'), NOW).size).toBe(0);
-  });
-
-  it('says nothing about a session with more than one pane, even when all are dead', () => {
-    // A session the user split by hand has no single "the agent" to report on,
-    // and guessing which pane speaks for it could call a live session exited.
-    const exits = derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|\nreverie-aaaa|200|1|0|'), NOW);
-    expect(exits.size).toBe(0);
-  });
-
-  it("answers per session, so one session's split does not silence another", () => {
-    const exits = derivePaneExits(
-      parsePaneRows('reverie-aaaa|100|1|0|\nreverie-bbbb|200|1|0|\nreverie-bbbb|201|0|||'),
-      NOW
-    );
-    expect([...exits.keys()]).toEqual(['reverie-aaaa']);
-  });
-});
-
-describe('TmuxManager pane-exit bookkeeping', () => {
-  const NOW = 1_700_000_000_000;
-
-  it('reports nothing before any tick has run', () => {
-    const manager = new TmuxManager();
-    expect(manager.getPaneExit('reverie-aaaa')).toBeUndefined();
-  });
-
-  it('keeps the timestamp of the FIRST tick that saw an unchanged exit', () => {
-    // The stamp says when the agent was found gone, so a pane that stays dead
-    // must not have its age reset every two seconds.
-    const manager = new TmuxManager();
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|'), NOW));
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|'), NOW + 2000));
-    expect(manager.getPaneExit('reverie-aaaa')).toEqual({ status: 0, at: NOW });
-  });
-
-  it('starts a new observation when the exit status changes', () => {
-    const manager = new TmuxManager();
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|'), NOW));
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|137|'), NOW + 2000));
-    expect(manager.getPaneExit('reverie-aaaa')).toEqual({ status: 137, at: NOW + 2000 });
-  });
-
-  it('forgets the exit once the same session reports a live pane', () => {
-    const manager = new TmuxManager();
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|'), NOW));
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|101|0|||'), NOW + 2000));
-    expect(manager.getPaneExit('reverie-aaaa')).toBeUndefined();
-  });
-
-  it('prunes an exit for a session an authoritative read did not mention', () => {
-    // `list-panes -a` lists every pane on the socket, so a session missing from
-    // a successful read has no pane at all and no exit to report. Keeping the
-    // entry would grow the map forever as tmux sessions come and go outside
-    // killSession(). A FAILED or empty read never reaches here — refreshPaneExits
-    // returns before calling this, which is the case the next test covers.
-    const manager = new TmuxManager();
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|'), NOW));
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-bbbb|200|1|0|'), NOW));
-    expect(manager.getPaneExit('reverie-aaaa')).toBeUndefined();
-    expect(manager.getPaneExit('reverie-bbbb')).toEqual({ status: 0, at: NOW });
-  });
-
-  it('starts a new observation when the same status comes from a different pane pid', () => {
-    // A second command in the same pane that also exited 0 is a NEW death, and
-    // its `at` must say so. Only reachable when the respawn bypassed
-    // respawnPane() — a hand-run `tmux respawn-pane` — since every Reverie path
-    // clears the entry outright.
-    const manager = new TmuxManager();
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|'), NOW));
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|101|1|0|'), NOW + 60_000));
-    expect(manager.getPaneExit('reverie-aaaa')).toEqual({ status: 0, at: NOW + 60_000 });
-  });
-
-  it('forgets an exit on request, which is what a respawned pane needs', () => {
-    const manager = new TmuxManager();
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|'), NOW));
-    manager.clearPaneExit('reverie-aaaa');
-    expect(manager.getPaneExit('reverie-aaaa')).toBeUndefined();
-    expect(manager.getPaneExitReadCount('reverie-aaaa')).toBe(0);
-  });
-
-  // The clean-exit sweep closes a session only once two reads agreed on its
-  // exit (Ark0N/Codeman#446), so the count must rise only on an exact repeat.
-  it('counts the reads that agreed on one exit', () => {
-    const manager = new TmuxManager();
-    expect(manager.getPaneExitReadCount('reverie-aaaa')).toBe(0);
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|'), NOW));
-    expect(manager.getPaneExitReadCount('reverie-aaaa')).toBe(1);
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|'), NOW + 2000));
-    expect(manager.getPaneExitReadCount('reverie-aaaa')).toBe(2);
-  });
-
-  it('starts the count again when the status or the pane pid changes', () => {
-    const manager = new TmuxManager();
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|'), NOW));
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|'), NOW + 2000));
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|1|'), NOW + 4000));
-    expect(manager.getPaneExitReadCount('reverie-aaaa')).toBe(1);
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|101|1|1|'), NOW + 6000));
-    expect(manager.getPaneExitReadCount('reverie-aaaa')).toBe(1);
-  });
-
-  it('drops the count once a read sees the pane alive again', () => {
-    const manager = new TmuxManager();
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|100|1|0|'), NOW));
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|101|0|||'), NOW + 2000));
-    expect(manager.getPaneExitReadCount('reverie-aaaa')).toBe(0);
-    manager.applyPaneExits(derivePaneExits(parsePaneRows('reverie-aaaa|101|1|0|'), NOW + 4000));
-    expect(manager.getPaneExitReadCount('reverie-aaaa')).toBe(1);
-  });
-});
-
-describe('the pane-exit watcher tick', () => {
-  // Every guard in `refreshPaneExits()` used to be unreachable: the method
-  // began with `if (IS_TEST_MODE) return;`, so deleting the generation check,
-  // the in-flight suppression, the empty-read rule or the read gate left the
-  // whole suite green. The tmux read now sits alone in `readPaneRows()`, which
-  // a subclass can answer for.
-  const NOW = 1_700_000_000_000;
-
-  class TestManager extends TmuxManager {
-    rows: PaneRow[] = [];
-    reads = 0;
-    /** While true, a read parks until releaseAll(), so a test can hold one in flight. */
-    hold = false;
-    private pending: (() => void)[] = [];
-
-    protected override async readPaneRows(): Promise<PaneRow[]> {
-      this.reads++;
-      // Every parked read is tracked, not just the latest: with the in-flight
-      // guard removed a second one starts, and a harness that could release
-      // only the last would deadlock instead of failing.
-      if (this.hold) await new Promise<void>((resolve) => this.pending.push(resolve));
-      return this.rows;
-    }
-
-    releaseAll(): void {
-      this.hold = false;
-      for (const resolve of this.pending.splice(0)) resolve();
-    }
-  }
-
-  const localSession = (sessionId = 's1'): MuxSession =>
-    ({
-      sessionId,
-      muxName: `reverie-${sessionId}`,
-      pid: 100,
-      createdAt: 0,
-      workingDir: '/tmp',
-      mode: 'claude',
-      attached: true,
-    }) as MuxSession;
-
-  const withLocalSession = () => {
-    const manager = new TestManager();
-    manager.registerSession(localSession());
-    return manager;
-  };
-
-  it('does not read tmux when no session could answer', async () => {
-    const manager = new TestManager();
-    await manager.refreshPaneExits(NOW);
-    expect(manager.reads).toBe(0);
-  });
-
-  it('reads tmux once a local session exists', async () => {
-    const manager = withLocalSession();
-    manager.rows = parsePaneRows('reverie-s1|100|1|0|');
-    await manager.refreshPaneExits(NOW);
-    expect(manager.reads).toBe(1);
-    expect(manager.getPaneExit('reverie-s1')).toEqual({ status: 0, at: NOW });
-  });
-
-  it('suppresses a second read while one is still in flight', async () => {
-    // EXEC_TIMEOUT_MS is 5000 against a 2000 ms tick, so a slow read outlives
-    // two ticks; without this the older one can resolve last and win.
-    const manager = withLocalSession();
-    manager.hold = true;
-    const first = manager.refreshPaneExits(NOW);
-    const second = manager.refreshPaneExits(NOW);
-    const reads = manager.reads;
-    manager.releaseAll();
-    await Promise.all([first, second]);
-    expect(reads).toBe(1);
-  });
-
-  it('retracts nothing when the read comes back empty', async () => {
-    // An empty read is "tmux did not answer". Retracting there would turn a
-    // transient failure into a silent denial of a death already observed.
-    const manager = withLocalSession();
-    manager.rows = parsePaneRows('reverie-s1|100|1|137|');
-    await manager.refreshPaneExits(NOW);
-    manager.rows = [];
-    await manager.refreshPaneExits(NOW + 2000);
-    expect(manager.getPaneExit('reverie-s1')).toEqual({ status: 137, at: NOW });
-  });
-
-  it('does not count an empty read as confirming an exit', async () => {
-    // The clean-exit sweep closes on the second agreeing read. A read tmux did
-    // not answer agrees with nothing, so it must not supply that second read.
-    const manager = withLocalSession();
-    manager.rows = parsePaneRows('reverie-s1|100|1|0|');
-    await manager.refreshPaneExits(NOW);
-    manager.rows = [];
-    await manager.refreshPaneExits(NOW + 2000);
-    expect(manager.getPaneExitReadCount('reverie-s1')).toBe(1);
-    manager.rows = parsePaneRows('reverie-s1|100|1|0|');
-    await manager.refreshPaneExits(NOW + 4000);
-    expect(manager.getPaneExitReadCount('reverie-s1')).toBe(2);
-  });
-
-  it('discards a read that started before the pane was cleared', async () => {
-    // The guard that stops an in-flight read from republishing a death over
-    // the pane that has just replaced it.
-    const manager = withLocalSession();
-    manager.rows = parsePaneRows('reverie-s1|100|1|0|');
-    manager.hold = true;
-    const pending = manager.refreshPaneExits(NOW);
-    manager.clearPaneExit('reverie-s1');
-    manager.releaseAll();
-    await pending;
-    expect(manager.getPaneExit('reverie-s1')).toBeUndefined();
-  });
-
-  it('announces each tick so the server can publish it', async () => {
-    // Losing this emit, or the server's own startPaneExitWatcher() call,
-    // disables the whole feature with nothing failing.
-    vi.useFakeTimers();
-    try {
-      const manager = withLocalSession();
-      manager.rows = parsePaneRows('reverie-s1|100|1||9');
-      const updates: number[] = [];
-      manager.on('paneExitsUpdated', () => updates.push(1));
-      manager.startPaneExitWatcher(10);
-      await vi.advanceTimersByTimeAsync(25);
-      manager.stopPaneExitWatcher();
-      expect(updates.length).toBeGreaterThan(0);
-      expect(manager.getPaneExit('reverie-s1')).toMatchObject({ signal: 9 });
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-});
-
-describe('hasObservablePaneSession', () => {
-  // The pane-exit watcher is always-on, so a tick with nothing to observe is
-  // the normal case on an instance running only remote or Docker work. This
-  // predicate is what keeps that tick from exec'ing tmux to find out.
-  const base = {
-    sessionId: 's1',
-    muxName: 'reverie-aaaa',
-    pid: 100,
-    createdAt: 0,
-    workingDir: '/tmp',
-    mode: 'claude' as const,
-    attached: true,
-  };
-
-  it('says no for an empty manager', () => {
-    expect(hasObservablePaneSession([])).toBe(false);
-  });
-
-  it('says yes for a local session, which is the whole reason the watcher runs', () => {
-    expect(hasObservablePaneSession([base])).toBe(true);
-  });
-
-  it('says no for a remote session, whose local pane holds the ssh client', () => {
-    expect(hasObservablePaneSession([{ ...base, remote: { host: 'box', user: 'me' } }])).toBe(false);
-  });
-
-  it('says no for a Docker case, whose local pane holds a `docker exec`', () => {
-    expect(hasObservablePaneSession([{ ...base, docker: { containerName: 'c1' } }])).toBe(false);
-  });
-
-  it('says no for a record rebuilt from the socket, which carries no provenance', () => {
-    // `reconcileSessions()` gives it a synthetic id that matches no state.json
-    // entry, so a remote session rediscovered that way looks local. Session
-    // forces UNKNOWN for it, so reading tmux for it buys nothing.
-    expect(hasObservablePaneSession([{ ...base, discovered: true }])).toBe(false);
-  });
-
-  it('says yes when one local session sits among sessions that cannot answer', () => {
-    // The read is one batched call for the whole socket, so a single local
-    // session is enough to make the tick worth paying for.
-    expect(
-      hasObservablePaneSession([
-        { ...base, sessionId: 's1', remote: { host: 'box', user: 'me' } },
-        { ...base, sessionId: 's2', discovered: true },
-        { ...base, sessionId: 's3' },
-      ])
-    ).toBe(true);
-  });
-
-  // The predicate has to agree with `Session.paneExitApplies`, which is where
-  // the rule is enforced; that pairing is pinned in session-pane-exit.test.ts,
-  // where a real Session can answer for itself.
-});
-
-
 describe('terminal input effect and replay owners', () => {
   it('retains the original error after a possible effect and forbids settlement/replay', async () => {
     const {TerminalInputAttempt, TerminalInputUnconfirmedError} = await import('../src/terminal-input-outcome.js');
@@ -2252,41 +1604,64 @@ describe('terminal input effect and replay owners', () => {
   });
   it('never transfers original pending/positive proof to another object or owner, or expires unknown', async () => {
     const {TerminalInputReceipts} = await import('../src/terminal-input-outcome.js');
-    const receipts = new TerminalInputReceipts(2, 3), original = {}, successor = {};
+    const Subject = nativeOffice().OfficeInputSubject;
+    const receipts = new TerminalInputReceipts(2, 3), original = new Subject(), successor = new Subject();
     const first = receipts.reserve('original', 'sid', 'request', original, 'original-intent')!;
     expect(receipts.lookup('original', 'sid', 'new', successor, 'original-intent')).toBe('held');
-    first.record('confirmed');
+    expect(first.start(true)).toBe(true);
+    expect(first.settle(true, true, false, true)).toBe('confirmed');
     expect(receipts.lookup('original', 'sid', 'request', original, 'original-intent')).toBe('confirmed');
     expect(receipts.lookup('original', 'sid', 'request', successor, 'original-intent')).toBe('held');
     expect(receipts.lookup('successor', 'sid', 'request', original, 'original-intent')).toBe('held');
-    first.record('unconfirmed'); first.record('confirmed'); first.release();
+    first.unconfirmed();
+    expect(first.settle(true, true, false, true)).toBe('unconfirmed');
+    expect(first.refuse(true)).toBe(false);
     vi.useFakeTimers(); try {
       vi.advanceTimersByTime(365 * 24 * 60 * 60 * 1000);
       expect(receipts.lookup('successor', 'sid', 'different', successor, 'original-intent')).toBe('held');
     } finally {vi.useRealTimers();}
-    receipts.reserve('original', 'other', 'second', {}, 'original-intent')!.record('typed-unsent');
-    expect(receipts.reserve('original', 'new', 'third', {}, 'original-intent')).toBeUndefined();
-    receipts.reserve('other-owner', 'third', 'fourth', {}, 'original-intent')!.record('unconfirmed');
-    expect(receipts.reserve('third-owner', 'fourth', 'fifth', {}, 'original-intent')).toBeUndefined();
+    const typedSubject = new Subject();
+    const typed = receipts.reserve('original', 'other', 'second', typedSubject, 'original-intent')!;
+    expect(typed.start(true)).toBe(true);
+    expect(typed.settle(true, false, true, false)).toBe('refused');
+    expect(receipts.lookup('original', 'other', 'second', typedSubject, 'original-intent')).toBe('typed-unsent');
+    expect(receipts.reserve('original', 'new', 'third', new Subject(), 'original-intent')).toBeUndefined();
+    receipts.reserve('other-owner', 'third', 'fourth', new Subject(), 'original-intent')!.unconfirmed();
+    expect(receipts.reserve('third-owner', 'fourth', 'fifth', new Subject(), 'original-intent')).toBeUndefined();
     expect(receipts.lookup('original', 'sid', 'request', original, 'original-intent')).toBe('held');
   });
   it('evicts only confirmed entries and stale closures cannot release a successor', async () => {
     const {TerminalInputReceipts} = await import('../src/terminal-input-outcome.js');
-    const receipts = new TerminalInputReceipts(1, 1), subject = {};
-    const old = receipts.reserve('owner', 'sid', 'first', subject, 'original-intent')!; old.record('confirmed');
-    old.record('pending'); old.release();
+    const Subject = nativeOffice().OfficeInputSubject;
+    const receipts = new TerminalInputReceipts(1, 1), subject = new Subject();
+    const old = receipts.reserve('owner', 'sid', 'first', subject, 'original-intent')!;
+    expect(old.start(true)).toBe(true);
+    expect(old.settle(true, true, false, true)).toBe('confirmed');
+    expect(old.start(false)).toBe(false);
+    expect(old.refuse(true)).toBe(false);
     expect(receipts.lookup('owner', 'sid', 'first', subject, 'original-intent')).toBe('confirmed');
-    const next = receipts.reserve('owner', 'sid', 'second', subject, 'original-intent')!; next.record('unconfirmed');
-    old.release(); old.record('confirmed');
+    const next = receipts.reserve('owner', 'sid', 'second', subject, 'original-intent')!;
+    next.unconfirmed();
+    expect(old.refuse(true)).toBe(false);
+    expect(old.settle(true, true, false, true)).toBe('dispatch-changed');
     expect(receipts.lookup('owner', 'sid', 'second', subject, 'original-intent')).toBe('held');
-    expect(receipts.reserve('owner', 'other', 'third', {}, 'original-intent')).toBeUndefined();
+    expect(receipts.reserve('owner', 'other', 'third', new Subject(), 'original-intent')).toBeUndefined();
   });
   it('restores only a deny-only input marker, separate from launch/viewer health and opaque subjects', async () => {
     const {Session} = await import('../src/session.js');
-    const {inputAdmissionSubject} = await import('../src/terminal-input-outcome.js');
+    const {inputAdmissionSubject, TerminalInputReceipts} = await import('../src/terminal-input-outcome.js');
     const session = new Session({workingDir: '/tmp', useMux: false, owner: 'original'});
-    const first = session.captureInputAdmission(); expect(inputAdmissionSubject(first)).toBe(inputAdmissionSubject(session.captureInputAdmission()));
-    session.owner = 'successor'; expect(inputAdmissionSubject(first)).not.toBe(inputAdmissionSubject(session.captureInputAdmission()));
+    const first = session.captureInputAdmission();
+    const receipts = new TerminalInputReceipts();
+    const original = receipts.reserve('original', session.id, 'input', inputAdmissionSubject(first), 'intent')!;
+    expect(original.start(false)).toBe(true);
+    expect(original.settle(false, true, false, true)).toBe('confirmed');
+    expect(receipts.lookup('original', session.id, 'input', inputAdmissionSubject(session.captureInputAdmission()), 'intent'))
+      .toBe('confirmed');
+    session.owner = 'successor';
+    expect(receipts.lookup('successor', session.id, 'input', inputAdmissionSubject(session.captureInputAdmission()), 'intent'))
+      .toBe('held');
+    expect(first()).toBe(false);
     const originalCause = new Error('partial terminal input'); session.holdUnconfirmedInput(originalCause);
     const state = session.toState(); expect(state.terminalInputHeld).toBe(true); expect(state.providerDispatchHeld).not.toBe(true);
     expect(JSON.stringify(state)).not.toContain('partial terminal input');

@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { PlanOfficeBootstrap, seedPlanOffice } from './helpers/plan-office-bootstrap.js';
 import {
@@ -40,7 +41,8 @@ describe('isolated plan-office bootstrap boundaries', () => {
         auditFile: join(directory, 'audit.jsonl'),
         setupEnabled: true,
       });
-      registerOwnerRoutes(app, service, false);
+      registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
       const endpoint = await app.listen({ port: 0, host: '127.0.0.1' });
       return { app, endpoint };
     };
@@ -80,7 +82,8 @@ describe('isolated plan-office bootstrap boundaries', () => {
         setupEnabled: true,
       });
       await app.register(cookie);
-      registerOwnerRoutes(app, service, false);
+      registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
       let calls = 0;
       app.get('/api/fixture/owner', (request, reply) => {
         calls++;

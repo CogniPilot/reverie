@@ -9,7 +9,7 @@
  * @dependency mobile-handlers.js (MobileDetection)
  * @dependency vendor/xterm.js, vendor/xterm-addon-fit.js, vendor/xterm-addon-webgl.js
  * @dependency vendor/xterm-zerolag-input.js (LocalEchoOverlay)
- * @loadorder 7 of 15 — loaded after app.js, before respawn-ui.js
+ * @loadorder 7 of 15 — loaded after app.js, before run-summary-ui.js
  */
 
 (function (global) {
@@ -774,6 +774,7 @@ Object.assign(ReverieApp.prototype, {
     const container = document.getElementById('terminalContainer');
     this.terminal.open(container);
     this._initMobileImePreview();
+    this._bindTerminalClipboard?.(this.terminal, () => this.activeSessionId);
     this._installMobileTapMouseGuard();
     this._installShiftDragSelection();
     this._installTouchSelectionFocusGuard();
@@ -886,14 +887,8 @@ Object.assign(ReverieApp.prototype, {
         return false;
       }
 
-      // Ctrl+V / Cmd+V: intercept before xterm sends ^V to PTY.
-      // Route through our paste trap which handles both images and text.
-      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'v' && ev.type === 'keydown') {
-        if (this.activeSessionId && this._handleImagePaste) {
-          this._handleImagePaste();
-        }
-        return false;
-      }
+      // Let the browser deliver Ctrl+V / Cmd+V to the terminal paste listener.
+      if ((ev.ctrlKey || ev.metaKey) && ev.key === 'v' && ev.type === 'keydown') return false;
 
       // Ctrl+Z (SIGTSTP/job-control suspend): in a plain shell session this is the
       // user's own job-control tool (suspend a foreground command, `fg` it back) —
@@ -5707,14 +5702,9 @@ Object.assign(ReverieApp.prototype, {
    * xterm's own encoder is permanently idle here and something has to stand in
    * for it) AND the CLI has a tracking mode on right now.
    *
-   * One flag answers both. The server sets `cliMouseTracking` only as it strips a
-   * tracking DECSET (`_recordStrippedMouseMode` in session.ts, called from the
-   * mouse-strip branch of `_handleTerminalOutput` and nowhere else), so it can
-   * only ever be true for a mode whose DECSETs are stripped: whichever modes the
-   * registry decides to strip, the browser follows, with no mode list here to
-   * keep in step. For a `preserve` / `strip-mux-only` mode the flag stays false
-   * and xterm keeps encoding its own reports. That invariant is pinned server-side
-   * in test/claude-scrollback-strip.test.ts.
+   * The native terminal filter sets `cliMouseTracking` when it removes an active
+   * tracking mode from the stream. In `preserve` and `strip-mux-only` modes the
+   * browser's xterm instance still receives those controls and encodes the reports.
    *
    * Without the flag the browser reported EVERY click, so a CLI sitting at its
    * composer with no dialog open, or a pane that has fallen back to a shell

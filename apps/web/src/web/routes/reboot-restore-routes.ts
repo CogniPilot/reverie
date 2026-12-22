@@ -18,8 +18,7 @@
  * owner's privilege grant, the workspace still being on disk, and the
  * conversation not already being live because the user resumed it by hand.
  *
- * A rebuilt session comes back attached, idle and disarmed. Respawn controllers
- * and Ralph loops are deliberately not re-armed, and its terminal scrollback is
+ * A rebuilt session comes back attached and idle. Its terminal scrollback is
  * gone, because the pane is new. The banner says so.
  */
 
@@ -380,9 +379,12 @@ export async function spendRebootRestore(
 
   if (restored.length > 0) {
     // A reboot leaves recovery with nothing alive to find, so its own block never
-    // started the stats collector. This clears and re-arms its interval, so it is
-    // safe to call whether or not the collector is already running.
-    ctx.mux.startStatsCollection(STATS_COLLECTION_INTERVAL_MS);
+    // started the stats collector. A start replaces a running interval, so it is
+    // safe to ask whether or not the collector is already running. The restore
+    // never waits for it or fails with it: the Rust terminal owner samples.
+    void ctx.terminals.statsStart(STATS_COLLECTION_INTERVAL_MS).catch((err: unknown) => {
+      console.warn(`[reboot-restore] process statistics did not start: ${getErrorMessage(err)}`);
+    });
   }
 
   return { restored, skipped: failures };

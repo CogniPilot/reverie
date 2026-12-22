@@ -7,8 +7,8 @@
  * wholesale. Found live: after a restart a session came back with its name, auto-clear and
  * auto-compact but with its tab colour, pin and image watcher gone.
  *
- * `restoreMuxSessions()` cannot be reached under vitest (see test/session-model-recovery.test.ts),
- * so the wiring is pinned by a source check and the setters it relies on are driven for real.
+ * The source checks pin the shared boot and reboot wiring. The runtime fixture
+ * in owner-stop-restore-production.test.ts also exercises the actual restore.
  */
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -32,30 +32,22 @@ describe('restoreMuxSessions() hands back every persisted user setting', () => {
   it.each([
     ['name', /name:\s*sessionName/],
     ['name source', /nameSource:\s*savedState\?\.nameSource/],
-    ['colour', /session\.setColor\(savedState\.color\)/],
-    ['pin', /session\.restorePin\(true,\s*savedState\.pinnedAt\)/],
-    ['image watcher', /session\.imageWatcherEnabled\s*=\s*savedState\.imageWatcherEnabled/],
-    ['flicker filter', /session\.flickerFilterEnabled\s*=\s*savedState\.flickerFilterEnabled/],
-    ['auto-clear', /session\.setAutoClear\(/],
-    ['auto-compact', /session\.setAutoCompact\(/],
-    ['auto-resume', /session\.restoreAutoResume\(/],
-    ['nice priority', /session\.setNice\(/],
   ])('%s', (_label, pattern) => {
     expect(body).toMatch(pattern);
   });
 
   it('sets the image-watcher flag before the listeners read it', () => {
-    expect(body.indexOf('session.imageWatcherEnabled = savedState.imageWatcherEnabled')).toBeLessThan(
-      body.indexOf('await this.setupSessionListeners(session)')
-    );
+    const before = body.indexOf("await this.reapplyPersistedSessionState(session, savedState, 'before-spawn')");
+    expect(before).toBeGreaterThan(-1);
+    expect(before).toBeLessThan(body.indexOf('await this.setupSessionListeners(session)'));
   });
 
   it('restores everything the reboot-restore path restores', () => {
     const reapply = functionBody('reapplyPersistedSessionState');
-    // Each persisted setting that path re-applies must also be re-applied here.
-    for (const call of ['setColor(', 'restorePin(', 'imageWatcherEnabled =', 'flickerFilterEnabled =']) {
-      expect(reapply, `reapply lacks ${call}`).toContain(call);
-      expect(body, `restoreMuxSessions lacks ${call}`).toContain(call);
+    expect(body).toContain("await this.reapplyPersistedSessionState(session, savedState, 'after-spawn')");
+    for (const setting of ['setColor(', 'restorePin(', 'imageWatcherEnabled =', 'flickerFilterEnabled =',
+      'setAutoClear(', 'setAutoCompact(', 'restoreAutoResume(', 'setNice(', 'restoreTokens(']) {
+      expect(reapply, `reapply lacks ${setting}`).toContain(setting);
     }
   });
 });

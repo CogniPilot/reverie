@@ -1,8 +1,8 @@
 /** Real owner policy, company permissions, private migration scopes and normal session handlers. */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { mkdtemp, mkdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { WebServer } from '../src/web/server.js';
@@ -13,6 +13,12 @@ import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { addSubscriptionProfile } from '../src/subscription-profiles.js';
 import { PlanRequestCapabilities } from '../src/plan-request-capability.js';
 import { getCli } from '../src/config/cli-registry/registry.js';
+import { resolveCodexBinaryPath } from '../src/utils/codex-cli-resolver.js';
+import { startBehindFront, throughFront } from './helpers/front.js';
+vi.mock('../src/utils/codex-cli-resolver.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../src/utils/codex-cli-resolver.js')>()),
+  resolveCodexBinaryPath: vi.fn(),
+}));
 vi.mock('../src/utils/cli-launcher.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../src/utils/cli-launcher.js')>()),
   resolveCliLaunchError: async () => undefined,
@@ -21,6 +27,36 @@ vi.mock('../src/plan-move-processes.js', () => ({
   capturePlanProcesses: async () => [{ pid: 12345, start: 'fixture' }],
   survivingPlanProcesses: async () => [],
 }));
+
+async function fixtureAccount(path: string, provider: 'claude' | 'codex'): Promise<void> {
+  await mkdir(path, { mode: 0o700 });
+  await writeFile(join(path, provider === 'claude' ? '.credentials.json' : 'auth.json'), '{"fixture":true}', { mode: 0o600 });
+}
+
+async function fixtureProviders(root: string): Promise<void> {
+  const bin = join(root, 'bin');
+  await mkdir(bin, { mode: 0o700 });
+  const mock = `#!${process.execPath}\n` + String.raw`
+const { readFileSync } = require('node:fs');
+const { basename, join } = require('node:path');
+const args = process.argv.slice(2).join(' ');
+if (args === '--version') {
+  console.log('2.1.379');
+} else {
+  const claude = basename(process.argv[1]) === 'claude';
+  if (args !== (claude ? 'auth status --json' : 'login status')) process.exit(2);
+  const path = process.env[claude ? 'CLAUDE_CONFIG_DIR' : 'CODEX_HOME'];
+  const file = claude ? '.credentials.json' : 'auth.json';
+  if (!JSON.parse(readFileSync(join(path, file), 'utf8')).fixture) process.exit(1);
+  console.log(claude
+    ? JSON.stringify({ loggedIn: true, apiProvider: 'firstParty', authMethod: 'claude.ai' })
+    : 'Logged in using ChatGPT');
+}
+`;
+  await Promise.all(['codex', 'claude'].map((cli) => writeFile(join(bin, cli), mock, { mode: 0o700 })));
+  vi.stubEnv('PATH', [bin, process.env.PATH].join(delimiter));
+  vi.mocked(resolveCodexBinaryPath).mockReturnValue(join(bin, 'codex'));
+}
 
 describe('agent-requested cross-provider migration in enforce mode', () => {
   let server: any,
@@ -42,6 +78,7 @@ describe('agent-requested cross-provider migration in enforce mode', () => {
     app.inject({ method: 'POST', url, headers: { 'x-reverie-parent-session': id }, payload });
   beforeAll(async () => {
     directory = await mkdtemp(join(tmpdir(), 'agent-plan-server-'));
+    await fixtureProviders(directory);
     const auth = new OwnerAuthService({
       store: new OwnerAuthStore(dataPath('owner-auth.json')),
       auditFile: dataPath('owner-auth-audit.jsonl'),
@@ -62,7 +99,7 @@ describe('agent-requested cross-provider migration in enforce mode', () => {
       return true;
     });
     server = new WebServer(0, false, true, '127.0.0.1');
-    await server.start();
+    await startBehindFront(server);
     app = server.app;
     server.mux.isPaneDead = () => false;
     vi.spyOn(server.mux, 'capturePaneText').mockReturnValue('? for shortcuts shift+tab');
@@ -71,15 +108,15 @@ describe('agent-requested cross-provider migration in enforce mode', () => {
       server.sessions.delete(id);
       await afterSourceCleanup?.(id);
     });
-    const login = await app.inject({
+    const login = await throughFront(server, {
       method: 'POST',
       url: '/api/owner/login',
       headers,
       payload: { username: 'fixture-owner', password },
     });
     cookie = 'reverie_owner=' + login.cookies.find((item: any) => item.name === 'reverie_owner').value;
-    await mkdir(join(directory, 'first'));
-    await mkdir(join(directory, 'second'));
+    await fixtureAccount(join(directory, 'first'), 'codex');
+    await fixtureAccount(join(directory, 'second'), 'claude');
     const first = await addSubscriptionProfile({
       label: 'Fixture Codex',
       provider: 'openai',
@@ -93,8 +130,8 @@ describe('agent-requested cross-provider migration in enforce mode', () => {
         configDir: join(directory, 'second'),
       })
     ).id;
-    // These profiles use fake CLIs and temporary empty directories. Model the
-    // authenticated destination explicitly; no real provider login is involved.
+    // Quota projections stay deterministic while the native destination check
+    // pins the synthetic account and reads the provider CLI's status.
     vi.spyOn(server.planService, 'rows').mockResolvedValue({
       accounts: [{id: first.id, signedIn: true}, {id: destination, signedIn: true}], catalogue: [],
     });
@@ -125,6 +162,7 @@ describe('agent-requested cross-provider migration in enforce mode', () => {
   afterAll(async () => {
     await server?.stop();
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     await rm(directory, { recursive: true, force: true });
   });
 
@@ -208,7 +246,7 @@ describe('agent-requested cross-provider migration in enforce mode', () => {
   });
 
   it('executes an approved Claude account move when optional launch policy is absent', async () => {
-    await mkdir(join(directory, 'third'));
+    await fixtureAccount(join(directory, 'third'), 'claude');
     const target = await addSubscriptionProfile({ label: 'Fixture destination Claude', provider: 'anthropic',
       configDir: join(directory, 'third') });
     vi.mocked(server.planService.rows).mockResolvedValue({ accounts: [

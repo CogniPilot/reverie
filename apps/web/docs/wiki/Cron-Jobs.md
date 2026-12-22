@@ -127,7 +127,6 @@ same job to re-trigger.
 | --------------------------------------------------- | ------------------------------------------------------- |
 | Start work at a specific time                        | Cron                                                     |
 | Keep an existing session working                     | [Keeping Agents Running](Keeping-Agents-Running)         |
-| Drive one goal to completion across phases           | [Autonomous Loops](Autonomous-Loops)                     |
 
 There is also an older, deliberately separate `ScheduledRun` concept behind
 `/api/scheduled`: a run-now, duration-bounded loop with no recurrence and no saved jobs. The

@@ -4,6 +4,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 let baseUrl: string;
 
 describe('split-pane auto-collapse in a real browser', () => {
@@ -13,7 +14,7 @@ describe('split-pane auto-collapse in a real browser', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage();

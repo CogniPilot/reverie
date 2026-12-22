@@ -10,6 +10,7 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { bootstrap, issueServiceToken } from '../src/owner-auth/admin.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { OWNER_COOKIE, SERVICE_HEADER } from '../src/owner-auth/policy.js';
 import { ChatBotRegistry } from '../src/chat-bots.js';
@@ -30,7 +31,8 @@ async function fixture(multi = false) {
     serviceToken = await issueServiceToken(store, 'fixture-service');
   const app = Fastify();
   await app.register(cookie);
-  registerOwnerRoutes(app, auth, false);
+  registerOwnerRoutes(app, auth);
+    registerConsoleSignIn(app, auth, false);
   const bots = new ChatBotRegistry(join(dir, 'bots.json'));
   await bots.set('github', { name: 'GitHub', rooms: ['room'], maxPerHour: 30 });
   const board = new BoardStore(join(dir, 'board.json'));

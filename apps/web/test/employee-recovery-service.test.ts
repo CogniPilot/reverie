@@ -5,7 +5,6 @@ import cookie from '@fastify/cookie';
 import { createServer, type Server, type Socket } from 'node:net';
 import { promises as fs } from 'node:fs';
 import * as syncFs from 'node:fs';
-import { rename as asyncRename } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
@@ -26,6 +25,8 @@ import { PlanMoveStore } from '../src/plan-move-store.js';
 import { ChatroomStore } from '../src/chatroom-store.js';
 import { Session, ProviderDispatchUnconfirmedError } from '../src/session.js';
 import { StateStore } from '../src/state-store.js';
+import * as stateFile from '../src/state-file-publication.js';
+import { StateFileWriteError } from '../src/state-file-publication.js';
 import { expertRuntimeRecipe } from '../src/expert-runtime-recipe.js';
 import { PROVIDER_LAUNCH_DISK_KEY, type ProviderLaunchExecution } from '../src/provider-launch-publication.js';
 import { EmployeeRecoveryService, registerEmployeeRecoveryRoutes } from '../src/employee-recovery-service.js';
@@ -62,12 +63,15 @@ const physical = vi.hoisted(() => ({
   exit: undefined as ((event: { exitCode: number }) => void) | undefined,
 }));
 vi.mock('node-pty', () => ({ spawn: physical.spawn }));
+vi.mock('../src/state-file-publication.js', async (original) => {
+  const actual = await original<typeof import('../src/state-file-publication.js')>();
+  return { ...actual, publishStateFile: vi.fn(actual.publishStateFile), saveStateFile: vi.fn(actual.saveStateFile) };
+});
+const writer = await vi.importActual<typeof import('../src/state-file-publication.js')>('../src/state-file-publication.js');
 vi.mock('node:fs', async (original) => {
   const actual = await original<typeof import('node:fs')>();
   return {
     ...actual,
-    renameSync: vi.fn(actual.renameSync),
-    fsyncSync: vi.fn(actual.fsyncSync),
   };
 });
 vi.mock('node:fs/promises', async (original) => {
@@ -90,6 +94,8 @@ const frame = (value: unknown) => {
   return Buffer.concat([header, data]);
 };
 beforeEach(async () => {
+  vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
+  vi.mocked(stateFile.saveStateFile).mockImplementation(writer.saveStateFile);
   root = await fs.mkdtemp(join(tmpdir(), 'recovery-api-'));
   vi.stubEnv('REVERIE_WORKER_SOCKET', join(root, 'native.sock'));
   releaseFixtureWrites = [];
@@ -783,13 +789,12 @@ it('unknown unused-intent publication remains held while a fresh native observat
   });
   const selected = approval();
   expect((await send(selected)).statusCode).toBe(200);
-  const actualRename = (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync;
   let injected = false;
-  vi.mocked(syncFs.renameSync).mockImplementation((from, to) => {
-    actualRename(from, to);
-    if (String(to) === join(root, 'state.json') && !injected) {
+  vi.mocked(stateFile.publishStateFile).mockImplementation((...args) => {
+    writer.publishStateFile(...args);
+    if (args[0] === join(root, 'state.json') && !injected) {
       injected = true;
-      throw Error('PRIVATE_UNKNOWN_RETIREMENT_CAUSE');
+      throw new StateFileWriteError(true, Error('PRIVATE_UNKNOWN_RETIREMENT_CAUSE'));
     }
   });
   const observed = await inspect(selected);
@@ -831,13 +836,12 @@ it('revocation while genuine unused-retirement waits behind the actual state wri
     gate = new Promise<void>((resolve) => (release = resolve)),
     atRetirement = new Promise<void>((resolve) => (queued = resolve));
   releaseFixtureWrites.push(() => release());
-  const rename = (await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises')).rename;
-  vi.mocked(asyncRename).mockImplementation(async (from, to) => {
-    if (String(to) === join(root, 'state.json')) {
+  vi.mocked(stateFile.saveStateFile).mockImplementation(async (...args) => {
+    if (args[0] === join(root, 'state.json')) {
       reached();
       await gate;
     }
-    return rename(from, to);
+    return writer.saveStateFile(...args);
   });
   const retirement = publicationStore.retireUnusedProviderLaunch.bind(publicationStore);
   vi.spyOn(publicationStore, 'retireUnusedProviderLaunch').mockImplementation((...args) => {
@@ -1835,16 +1839,14 @@ it.each(['before', 'after'] as const)(
     const selected = approval();
     expect((await send(selected)).statusCode).toBe(200);
     stoppedFrame = 'normal-close';
-    const actualRename = (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync;
     let injected = false;
-    vi.mocked(syncFs.renameSync).mockImplementation((from, to) => {
-      if (String(to) === join(root, 'state.json') && !injected) {
+    vi.mocked(stateFile.publishStateFile).mockImplementation((...args) => {
+      if (args[0] === join(root, 'state.json') && !injected) {
         injected = true;
-        if (boundary === 'before') throw Error('PRIVATE_MAIN_STOPPED_ACK_LOST');
-        actualRename(from, to);
-        throw Error('PRIVATE_MAIN_STOPPED_ACK_LOST');
+        if (boundary === 'after') writer.publishStateFile(...args);
+        throw new StateFileWriteError(true, Error('PRIVATE_MAIN_STOPPED_ACK_LOST'));
       }
-      actualRename(from, to);
+      writer.publishStateFile(...args);
     });
     const uncertain = await inspect(selected);
     expect(injected).toBe(true);
@@ -1852,7 +1854,7 @@ it.each(['before', 'after'] as const)(
     expect(publicationStore.statePublicationHeld).toBe(true);
     expect(store.snapshot().employees[0]!.desiredRunning).toBe(false);
     expect(company.employeeRecoveryAvailable(employeeId, undefined)).toBe(false);
-    vi.mocked(syncFs.renameSync).mockImplementation(actualRename);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
     const complete = await inspect(selected);
     expect(complete.statusCode, complete.body).toBe(200);
     expect(complete.json().data.application.state).toBe('completed-stopped');
@@ -1949,52 +1951,26 @@ it.each([
   }
 );
 it.each(['temp-sync', 'directory-sync', 'directory-close'] as const)(
-  'reconciles original main %s acknowledgement loss without retrying a closed FD',
+  'reconciles original main %s acknowledgement loss with the same writer',
   async (boundary) => {
     const selected = approval();
     expect((await send(selected)).statusCode).toBe(200);
     stoppedFrame = 'normal-close';
-    const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
-    let renamed = false,
-      injected = false,
-      afterFaultCloses = 0,
-      window = true;
-    vi.mocked(syncFs.renameSync).mockImplementation((from, to) => {
-      actual.renameSync(from, to);
-      if (String(to) === join(root, 'state.json')) renamed = true;
-    });
-    vi.mocked(syncFs.fsyncSync).mockImplementation((fd) => {
-      const target = actual.readlinkSync('/proc/self/fd/' + fd);
-      actual.fsyncSync(fd);
-      const chosen =
-        boundary === 'temp-sync'
-          ? !renamed && target.startsWith(join(root, 'state.json') + '.')
-          : boundary === 'directory-sync' && renamed && target === root;
-      if (chosen && !injected) {
-        injected = true;
-        throw Error('PRIVATE_STOPPED_MAIN_SYNC_ACK_LOST');
-      }
-    });
-    const closed = vi.spyOn(syncFs, 'closeSync').mockImplementation((fd) => {
-      if (injected && window) afterFaultCloses++;
-      const directory = actual.fstatSync(fd).isDirectory();
-      actual.closeSync(fd);
-      if (boundary === 'directory-close' && renamed && directory && !injected) {
-        injected = true;
-        throw Error('PRIVATE_STOPPED_MAIN_CLOSE_ACK_LOST');
-      }
+    let injected = false;
+    vi.mocked(stateFile.publishStateFile).mockImplementation((...args) => {
+      const [file] = args;
+      if (file !== join(root, 'state.json') || injected) return writer.publishStateFile(...args);
+      if (boundary !== 'temp-sync') writer.publishStateFile(...args);
+      injected = true;
+      throw new StateFileWriteError(boundary !== 'temp-sync', Error('PRIVATE_STOPPED_MAIN_ACK_LOST'));
     });
     const held = await inspect(selected);
-    window = false;
     expect(injected).toBe(true);
     expect(held.statusCode).toBe(503);
     expect(held.body).not.toContain('PRIVATE_STOPPED_');
     expect(publicationStore.statePublicationHeld).toBe(boundary !== 'temp-sync');
-    if (boundary === 'directory-close') expect(afterFaultCloses).toBe(0);
     expect(company.employeeRecoveryAvailable(employeeId, undefined)).toBe(false);
-    closed.mockRestore();
-    vi.mocked(syncFs.renameSync).mockImplementation(actual.renameSync);
-    vi.mocked(syncFs.fsyncSync).mockImplementation(actual.fsyncSync);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
     const repaired = await inspect(selected);
     expect(repaired.statusCode, repaired.body).toBe(200);
     expect(repaired.json().data.application.state).toBe('completed-stopped');
@@ -2315,19 +2291,18 @@ it.each(['foreign-disk', 'current-observation'] as const)(
     const selected = approval();
     expect((await send(selected)).statusCode).toBe(200);
     stoppedFrame = 'normal-close';
-    const actual = (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync;
     let injected = false;
-    vi.mocked(syncFs.renameSync).mockImplementation((from, to) => {
-      actual(from, to);
-      if (String(to) === join(root, 'state.json') && !injected) {
+    vi.mocked(stateFile.publishStateFile).mockImplementation((...args) => {
+      writer.publishStateFile(...args);
+      if (args[0] === join(root, 'state.json') && !injected) {
         injected = true;
-        throw Error('Synthetic original main ACK loss');
+        throw new StateFileWriteError(true, Error('Synthetic original main ACK loss'));
       }
     });
     expect((await inspect(selected)).statusCode).toBe(503);
     expect(injected).toBe(true);
     expect(publicationStore.statePublicationHeld).toBe(true);
-    vi.mocked(syncFs.renameSync).mockImplementation(actual);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
     let current: Session | undefined, foreign: string | undefined;
     if (change === 'foreign-disk') {
       const state = JSON.parse(readFileSync(join(root, 'state.json'), 'utf8'));
@@ -2421,21 +2396,21 @@ it.each([false, true])(
     expect(physical.spawn).not.toHaveBeenCalled();
   }
 );
-it('does not unlink an unowned exclusive-temp collision or release recovery on that refusal', async () => {
+it('preserves a rebound native writer lock and holds recovery until the original lock is restored', async () => {
   const selected = approval();
   expect((await send(selected)).statusCode).toBe(200);
   stoppedFrame = 'normal-close';
-  const now = Date.now(),
-    clock = vi.spyOn(Date, 'now').mockReturnValue(now);
-  const collision = join(root, 'state.json') + '.' + process.pid + '.' + now + '.recovery-stopped.tmp';
-  await fs.writeFile(collision, 'private-original-sentinel', { mode: 0o600, flag: 'wx' });
+  const lock = join(root, 'state.json.lock');
+  const alias = join(root, 'same-lock-inode');
+  await fs.writeFile(lock, 'private-original-sentinel', { mode: 0o600 });
+  await fs.link(lock, alias);
   const refused = await inspect(selected);
   expect(refused.statusCode).toBe(503);
-  expect(readFileSync(collision, 'utf8')).toBe('private-original-sentinel');
+  expect(readFileSync(lock, 'utf8')).toBe('private-original-sentinel');
+  expect(readFileSync(alias, 'utf8')).toBe('private-original-sentinel');
   expect(publicationStore.statePublicationHeld).toBe(false);
   expect(company.employeeRecoveryAvailable(employeeId, undefined)).toBe(false);
-  clock.mockRestore();
-  await fs.unlink(collision);
+  await fs.unlink(alias);
   const resumed = await inspect(selected);
   expect(resumed.statusCode, resumed.body).toBe(200);
   expect(resumed.json().data.application.state).toBe('completed-stopped');
@@ -2563,18 +2538,17 @@ it('retains the original after an expired full-frame observation and requires a 
 it('refuses an unrelated held main writer before the first stopped Company publication even when its attempted bytes match', async () => {
   publicationStore.setSession(session.id, session.toPersistedState());
   await publicationStore.saveNowAsync();
-  const actual = (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync;
   let injected = false;
-  vi.mocked(syncFs.renameSync).mockImplementation((from, to) => {
-    actual(from, to);
-    if (String(to) === join(root, 'state.json') && !injected) {
+  vi.mocked(stateFile.publishStateFile).mockImplementation((...args) => {
+    writer.publishStateFile(...args);
+    if (args[0] === join(root, 'state.json') && !injected) {
       injected = true;
-      throw Error('Synthetic unrelated watcher ACK loss');
+      throw new StateFileWriteError(true, Error('Synthetic unrelated watcher ACK loss'));
     }
   });
   await expect(publicationStore.commitCronWatch(() => {})).rejects.toThrow();
   expect(publicationStore.statePublicationHeld).toBe(true);
-  vi.mocked(syncFs.renameSync).mockImplementation(actual);
+  vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
   const selected = approval();
   expect((await send(selected)).statusCode).toBe(200);
   const before = requireFile(),

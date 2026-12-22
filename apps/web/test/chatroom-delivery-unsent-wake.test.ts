@@ -1,3 +1,4 @@
+import { WAKE_LINE } from './helpers/wake-payload.js';
 /**
  * A wake line that was typed and never submitted must not hold a seat for good.
  *
@@ -12,23 +13,25 @@
  * and the Enter's authority included "the pane is idle", which a taken Enter ends. The fake mux below now reads authority
  * after the key as the real one does, and the last block pins what may and may not hold the terminal.
  */
+import { sessionTerminal } from './helpers/session-terminal.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ChatroomDelivery, DELIVERY_SPACING_MS, UNSENT_WAKE_RETRY_MS, WAKE_LINE, type DeliverySession, type DeliveryStall } from '../src/chatroom-delivery.js';
+import { ChatroomDelivery, UNSENT_WAKE_RETRY_MS, type DeliverySession, type DeliveryStall } from '../src/chatroom-delivery.js';
 import { Session } from '../src/session.js';
 import { typeAndSubmit } from '../src/submit-settle.js';
 import { TerminalInputAttempt } from '../src/terminal-input-outcome.js';
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
 
 type Options = Parameters<DeliverySession['writeViaMux']>[1];
+const DELIVERY_SPACING_MS = 8_000;
 
 /** A Claude pane as delivery sees it: what its composer holds, and whether a turn is running. */
-function fixture(composer = WAKE_LINE) {
+function fixture(composer = WAKE_LINE, docker?: DeliverySession['docker']) {
   const clock = { now: 1_000_000 };
   const pane = { composer, working: false, canResubmit: true };
   const typed: string[] = [];
   const entered: string[] = [];
   const session: DeliverySession & { paneDialog?: unknown; canAcceptChatInput?: () => boolean } = {
-    id: 's', name: 'Ada', mode: 'claude', pid: 42,
+    id: 's', name: 'Ada', mode: 'claude', pid: 42, docker,
     get isWorking() { return pane.working; },
     composerProvablyIdle: () => !pane.working && pane.composer === '',
     // The wake as the session makes it: refused before any key unless the pane is idle with an empty composer.
@@ -63,6 +66,75 @@ function fixture(composer = WAKE_LINE) {
 }
 
 describe('a wake line left unsent in the composer', () => {
+  it('keeps a managed continuation on the hook channel before its first poll', async () => {
+    const f = fixture('', { continuation: {
+      operationId: 'launch', employeeId: 'employee', sessionGeneration: 1,
+      clientManifestDigest: 'test', apiUrl: 'http://office.test',
+    } });
+    expect(await f.poll()).toBe(false);
+    expect(f.typed).toEqual([]);
+    expect(f.entered).toEqual([]);
+    expect(f.delivery.pendingFor('s')).toBe(1);
+
+    const controller = new AbortController();
+    let current = true;
+    expect(await f.delivery.waitForHookWake(f.session, 'current', () => current, () => true, controller.signal)).toBe('wake');
+    current = false;
+    expect(await f.poll()).toBe(false);
+    expect(f.typed).toEqual([]);
+    expect(f.delivery.pendingFor('s')).toBe(1);
+  });
+
+  it('offers a wake to the exact hook and leaves the draft and unread message intact', async () => {
+    const f = fixture('a draft the owner is editing');
+    let current = true;
+    const abort = new AbortController();
+    const hook = () => f.delivery.waitForHookWake(f.session, 'generation', () => current, () => true, abort.signal);
+    expect(await hook()).toBe('wake');
+    expect(f.delivery.pendingFor('s')).toBe(1);
+    expect(await f.poll()).toBe(false);
+    expect(f.typed).toEqual([]);
+    expect(f.entered).toEqual([]);
+    expect(f.pane.composer).toBe('a draft the owner is editing');
+    expect(f.delivery.lastDeliveryRooms('s')).toBeUndefined();
+
+    f.clock.now += 30_001;
+    expect(await f.poll()).toBe(false);
+    expect(f.delivery.waitingFor('s')?.reason).toBe('hook_unavailable');
+    expect(f.typed).toEqual([]);
+    f.delivery.acknowledgeRead('s', 'office', ['m-1']);
+    expect(f.delivery.pendingFor('s')).toBe(0);
+    expect(f.delivery.lastDeliveryRooms('s')?.roomIds).toEqual(['office']);
+    const waiting = hook();
+    expect(await hook()).toBe('covered');
+    current = false;
+    abort.abort();
+    expect(await waiting).toBe('closed');
+  });
+
+  it('lets a replacement hook poll while the original request is closing', async () => {
+    const f = fixture('owner draft');
+    const original = new AbortController();
+    const replacement = new AbortController();
+    let current = true;
+    f.pane.working = true;
+    const first = f.delivery.waitForHookWake(f.session, 'first', () => current, () => true, original.signal);
+    try {
+      current = false;
+      f.pane.working = false;
+      const second = f.delivery.waitForHookWake(f.session, 'second', () => true, () => true, replacement.signal);
+      expect(await second).toBe('wake');
+      expect(f.delivery.pendingFor('s')).toBe(1);
+      expect(f.typed).toEqual([]);
+      expect(f.entered).toEqual([]);
+      expect(f.pane.composer).toBe('owner draft');
+    } finally {
+      replacement.abort();
+      original.abort();
+      expect(await first).toBe('closed');
+    }
+  });
+
   it('is submitted on the next attempt instead of holding every later line', async () => {
     const f = fixture();
     // The first attempt finds the composer in the way, as it always did.
@@ -317,7 +389,7 @@ describe('Session.resubmitStranded', () => {
   it('does nothing while a turn runs, input is held, the pane cannot be read or the harness has no verified composer', async () => {
     const blocked: Array<[string, (p: ReturnType<typeof paneSession>) => void]> = [
       ['a turn is running', (p) => Object.assign(p.session, { _isWorking: true })],
-      ['a viewer holds the input', (p) => Object.assign(p.session, { _viewerInputHeld: true })],
+      ['a viewer holds the input', (p) => sessionTerminal(p.session).holdViewer()],
       ['a plan move holds the composer', (p) => Object.assign(p.session, { _moveHolds: 1 })],
       ['the session is stopped', (p) => Object.assign(p.session, { _isStopped: true })],
       ['a capacity retry owns the composer', (p) => Object.assign(p.session, { _capacityTextPending: true })],
@@ -381,10 +453,10 @@ describe('delivery and the real session together', () => {
       const clock = { now: 1_000_000 };
       const delivery = new ChatroomDelivery({ getSession: () => p.session as unknown as DeliverySession, now: () => clock.now });
       delivery.enqueue('unsent-wake-1', { id: 'office', name: 'office' }, '@Ada please look at the build', { messageId: 'm-1' });
-      // As the room showed it for six hours: the terminal "was not idle", and nothing was typed.
+      // The room showed this for six hours as "not idle"; it is reported as an idle terminal whose composer holds text.
       clock.now += DELIVERY_SPACING_MS;
       expect(await delivery.flush('unsent-wake-1')).toBe(false);
-      expect(delivery.waitingFor('unsent-wake-1')?.reason).toBe('not_idle');
+      expect(delivery.waitingFor('unsent-wake-1')?.reason).toBe('composer_text'); // idle, its composer merely holds the line: not reported as busy
       expect(p.keys).toEqual([]);
       clock.now += DELIVERY_SPACING_MS;
       expect(await delivery.flush('unsent-wake-1')).toBe(false);

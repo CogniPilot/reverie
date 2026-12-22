@@ -32,21 +32,46 @@ struct PaceByKey {
     milestones: HashMap<Units, Milestone>,
 }
 
+pub(crate) struct Projection {
+    pub(crate) rev: u64,
+    pub(crate) key: String,
+    pub(crate) owners: Object,
+    pub(crate) pace: Value,
+    pub(crate) assignments: Object,
+}
+
 impl Snapshot {
     /// Apply the roster observed by the authenticated listener to this revision.
     pub fn projection(&self, roster: &str, now: f64) -> Result<String, BoardError> {
+        let rows = roster_rows(roster).ok_or_else(BoardError::unavailable)?;
+        let projection = self.projection_for(&rows, now)?;
+        let mut result = Object::default();
+        result.set(
+            "stateKey",
+            Value::String(projection.key.encode_utf16().collect()),
+        );
+        result.set("ownerIds", Value::Object(projection.owners));
+        result.set("pace", projection.pace);
+        result.set("assignments", Value::Object(projection.assignments));
+        Ok(stringify(&Value::Object(result)))
+    }
+
+    pub(crate) fn projection_for(
+        &self,
+        rows: &[Value],
+        now: f64,
+    ) -> Result<Projection, BoardError> {
         if !now.is_finite() {
             return Err(BoardError::unavailable());
         }
-        let rows = roster_rows(roster).ok_or_else(BoardError::unavailable)?;
-        let roster = Roster::from_rows(&rows).ok_or_else(BoardError::unavailable)?;
+        let roster = Roster::from_rows(rows).ok_or_else(BoardError::unavailable)?;
         let owners = roster
             .display(&self.cards)
             .ok_or_else(BoardError::unavailable)?;
         let index = self.assignment_index();
         let mut assignments = Object::default();
         let mut people = Vec::with_capacity(rows.len());
-        for row in &rows {
+        for row in rows {
             let (Some(id), Some(name)) = (
                 as_object(row).and_then(|row| text(row.get("id"))),
                 as_object(row).and_then(|row| text(row.get("name"))),
@@ -62,12 +87,13 @@ impl Snapshot {
         let pace = PaceByKey::collect(&self.cards, &owners, now);
         let digest = Sha256::digest(stringify(&Value::Array(people)).as_bytes());
         let key = format!("{}.{}", self.rev, &crate::digest::hex(&digest.into())[..16]);
-        let mut result = Object::default();
-        result.set("stateKey", Value::String(key.encode_utf16().collect()));
-        result.set("ownerIds", Value::Object(owners));
-        result.set("pace", pace.output(&self.milestones));
-        result.set("assignments", Value::Object(assignments));
-        Ok(stringify(&Value::Object(result)))
+        Ok(Projection {
+            rev: self.rev,
+            key,
+            owners,
+            pace: pace.output(&self.milestones),
+            assignments,
+        })
     }
 }
 

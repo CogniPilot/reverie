@@ -1,8 +1,8 @@
 /**
  * @fileoverview Reverie CLI command definitions
  *
- * Defines all CLI commands and subcommands for managing Claude sessions,
- * tasks, Ralph loops, and the web server.
+ * Defines all CLI commands and subcommands for managing Claude sessions
+ * and the web server.
  *
  * @module cli
  */
@@ -32,14 +32,11 @@ import { getCli, listClis } from './config/cli-registry/registry.js';
 import { registerAgentCommands } from './cli-agent.js';
 import { registerBoardCommands } from './cli-board.js';
 import { resolveMcpConfig, runMcpStdio } from './mcp-server.js';
-import { getSessionManager } from './session-manager.js';
-import { getTaskQueue } from './task-queue.js';
-import { getRalphLoop } from './ralph-loop.js';
 import { getStore } from './state-store.js';
 import { getErrorMessage } from './types.js';
 import { DOCUMENT_ATTACHMENT_EXTENSIONS, isSupportedAttachmentExtension } from './attachment-registry.js';
 import { daemonStatus, startDaemon, stopDaemon, type WebLaunchOptions } from './daemon-control.js';
-import { FRONT_UNAVAILABLE_EXIT, execFront, frontLaunch } from './rust-front/launch.js';
+import { FRONT_UNAVAILABLE_EXIT, execFront, frontLaunch, restoreNodeOptions } from './rust-front/launch.js';
 import { isLoopbackBindHost, isUnauthenticatedNetworkAcknowledged } from './web/network-auth-policy.js';
 import { confirm, heading, isInteractive, kv, palette, rule, tint, withSpinner, type Tone } from './cli-style.js';
 import type { ToolResult } from './utils/dependency-checker.js';
@@ -358,38 +355,7 @@ program
 
 // ============ Session Commands ============
 
-const sessionCmd = program.command('session').alias('s').description('Manage Claude sessions');
-
-sessionCmd
-  .command('start')
-  .description('Start a new Claude session')
-  .option('-d, --dir <path>', 'Working directory', process.cwd())
-  .action(async (options) => {
-    try {
-      const manager = getSessionManager();
-      const session = await manager.createSession(options.dir);
-      console.log(palette.ok(`✓ Session started: ${session.id}`));
-      console.log(`  Working directory: ${session.workingDir}`);
-      console.log(`  PID: ${session.pid}`);
-    } catch (err) {
-      console.error(palette.err(`✗ Failed to start session: ${getErrorMessage(err)}`));
-      process.exit(1);
-    }
-  });
-
-sessionCmd
-  .command('stop <id>')
-  .description('Stop a session')
-  .action(async (id) => {
-    try {
-      const manager = getSessionManager();
-      await manager.stopSession(id);
-      console.log(palette.ok(`✓ Session stopped: ${id}`));
-    } catch (err) {
-      console.error(palette.err(`✗ Failed to stop session: ${getErrorMessage(err)}`));
-      process.exit(1);
-    }
-  });
+const sessionCmd = program.command('session').alias('s').description('List saved sessions');
 
 /** Session status in the shared vocabulary: idle is fine, busy is working, anything else is a problem. */
 function sessionStatusLabel(status: string): string {
@@ -399,54 +365,40 @@ function sessionStatusLabel(status: string): string {
 }
 
 /**
- * The one session listing. `reverie list` used to be a copy of this that had
- * drifted (it lost the stopped and web-server sections), so it now calls the
- * same renderer and only opts out of those two sections.
+ * The one session listing, read from the saved state the web server writes.
+ * This process owns no sessions and never writes that file: the server is its
+ * only writer. `reverie list` calls the same renderer without the stopped section.
  */
-function printSessionList(options: { includeStored: boolean }): void {
-  const manager = getSessionManager();
-  const sessions = manager.getAllSessions();
-  const stored = manager.getStoredSessions();
-
-  if (sessions.length === 0 && Object.keys(stored).length === 0) {
+function printSessionList(options: { includeStopped: boolean }): void {
+  const stored = Object.values(getStore().getSessions());
+  if (stored.length === 0) {
     console.log(palette.warn('No sessions found'));
     return;
   }
 
-  console.log(heading('Active Sessions:'));
-  if (sessions.length === 0) {
+  const activeSessions = stored.filter((s) => s.status !== 'stopped');
+  console.log(heading('Active Sessions (from web server):'));
+  if (activeSessions.length === 0) {
     console.log('  (none)');
   } else {
-    for (const session of sessions) {
+    for (const session of activeSessions) {
+      const name = session.name ? ` (${session.name})` : '';
+      const mode = session.mode === 'shell' ? palette.muted(' [shell]') : '';
+      const cost = session.totalCost ? palette.muted(` $${session.totalCost.toFixed(4)}`) : '';
       console.log(
-        `  ${palette.info(session.id.slice(0, 8))} ${sessionStatusLabel(session.status)} ${session.workingDir}`
+        `  ${palette.info(session.id.slice(0, 8))} ${sessionStatusLabel(session.status)}${name}${mode}${cost} ${session.workingDir}`
       );
     }
   }
 
-  if (options.includeStored) {
-    const stoppedSessions = Object.values(stored).filter((s) => s.status === 'stopped');
+  if (options.includeStopped) {
+    const stoppedSessions = stored.filter((s) => s.status === 'stopped');
     if (stoppedSessions.length > 0) {
       console.log(heading('Stopped Sessions:'));
       for (const session of stoppedSessions) {
         const name = session.name ? ` (${session.name})` : '';
         console.log(
           `  ${palette.muted(session.id.slice(0, 8))} ${palette.muted('stopped')}${name} ${session.workingDir}`
-        );
-      }
-    }
-
-    // Sessions the web server owns: this process has no PTY for them, so they
-    // only exist in the shared state file.
-    const activeSessions = Object.values(stored).filter((s) => s.status !== 'stopped');
-    if (sessions.length === 0 && activeSessions.length > 0) {
-      console.log(heading('Active Sessions (from web server):'));
-      for (const session of activeSessions) {
-        const name = session.name ? ` (${session.name})` : '';
-        const mode = session.mode === 'shell' ? palette.muted(' [shell]') : '';
-        const cost = session.totalCost ? palette.muted(` $${session.totalCost.toFixed(4)}`) : '';
-        console.log(
-          `  ${palette.info(session.id.slice(0, 8))} ${sessionStatusLabel(session.status)}${name}${mode}${cost} ${session.workingDir}`
         );
       }
     }
@@ -458,265 +410,7 @@ sessionCmd
   .command('list')
   .alias('ls')
   .description('List all sessions')
-  .action(() => printSessionList({ includeStored: true }));
-
-sessionCmd
-  .command('logs <id>')
-  .description('View session output')
-  .option('-e, --errors', 'Show stderr instead of stdout')
-  .action((id, options) => {
-    const manager = getSessionManager();
-    const output = options.errors ? manager.getSessionError(id) : manager.getSessionOutput(id);
-
-    if (output === null) {
-      console.log(palette.warn(`Session ${id} not found or not active`));
-      return;
-    }
-
-    if (output === '') {
-      console.log(palette.muted('(no output)'));
-      return;
-    }
-
-    console.log(output);
-  });
-
-// ============ Task Commands ============
-
-const taskCmd = program.command('task').alias('t').description('Manage tasks');
-
-taskCmd
-  .command('add <prompt>')
-  .description('Add a new task')
-  .option('-d, --dir <path>', 'Working directory', process.cwd())
-  .option('-p, --priority <n>', 'Priority (higher = first)', '0')
-  .option('-c, --completion <phrase>', 'Completion phrase to detect')
-  .option('--timeout <ms>', 'Timeout in milliseconds')
-  .action((prompt, options) => {
-    const queue = getTaskQueue();
-    const task = queue.addTask({
-      prompt,
-      workingDir: options.dir,
-      priority: parseInt(options.priority, 10),
-      completionPhrase: options.completion,
-      timeoutMs: options.timeout ? parseInt(options.timeout, 10) : undefined,
-    });
-    console.log(palette.ok(`✓ Task added: ${task.id}`));
-    console.log(`  Prompt: ${prompt.slice(0, 50)}${prompt.length > 50 ? '...' : ''}`);
-    console.log(`  Priority: ${task.priority}`);
-  });
-
-taskCmd
-  .command('list')
-  .alias('ls')
-  .description('List all tasks')
-  .option('-s, --status <status>', 'Filter by status (pending, running, completed, failed)')
-  .action((options) => {
-    const queue = getTaskQueue();
-    let tasks = queue.getAllTasks();
-
-    if (options.status) {
-      tasks = tasks.filter((t) => t.status === options.status);
-    }
-
-    if (tasks.length === 0) {
-      console.log(palette.warn('No tasks found'));
-      return;
-    }
-
-    const statusColors = {
-      pending: palette.muted,
-      running: palette.warn,
-      completed: palette.ok,
-      failed: palette.err,
-    };
-
-    console.log(palette.emph('\nTasks:'));
-    for (const task of tasks) {
-      const color = statusColors[task.status];
-      const prompt = task.prompt.slice(0, 40) + (task.prompt.length > 40 ? '...' : '');
-      console.log(
-        `  ${palette.info(task.id.slice(0, 8))} ${color(task.status.padEnd(10))} [${task.priority}] ${prompt}`
-      );
-    }
-
-    const counts = queue.getCount();
-    console.log(palette.emph('\nSummary:'));
-    console.log(
-      `  Pending: ${counts.pending}, Running: ${counts.running}, Completed: ${counts.completed}, Failed: ${counts.failed}`
-    );
-    console.log('');
-  });
-
-taskCmd
-  .command('status <id>')
-  .description('Show task details')
-  .action((id) => {
-    const queue = getTaskQueue();
-    const task = queue.getTask(id);
-
-    if (!task) {
-      console.log(palette.err(`Task ${id} not found`));
-      return;
-    }
-
-    console.log(palette.emph('\nTask Details:'));
-    console.log(`  ID: ${task.id}`);
-    console.log(`  Status: ${task.status}`);
-    console.log(`  Priority: ${task.priority}`);
-    console.log(`  Prompt: ${task.prompt}`);
-    console.log(`  Working Dir: ${task.workingDir}`);
-    if (task.assignedSessionId) {
-      console.log(`  Session: ${task.assignedSessionId}`);
-    }
-    if (task.error) {
-      console.log(`  Error: ${palette.err(task.error)}`);
-    }
-    if (task.output) {
-      console.log(palette.emph('\nOutput:'));
-      console.log(task.output.slice(0, 500) + (task.output.length > 500 ? '...' : ''));
-    }
-    console.log('');
-  });
-
-taskCmd
-  .command('remove <id>')
-  .alias('rm')
-  .description('Remove a task')
-  .action((id) => {
-    const queue = getTaskQueue();
-    if (queue.removeTask(id)) {
-      console.log(palette.ok(`✓ Task removed: ${id}`));
-    } else {
-      console.log(palette.err(`Task ${id} not found`));
-    }
-  });
-
-taskCmd
-  .command('clear')
-  .description('Clear completed/failed tasks')
-  .option('-a, --all', 'Clear all tasks')
-  .option('-f, --failed', 'Clear only failed tasks')
-  .action((options) => {
-    const queue = getTaskQueue();
-    let count: number;
-
-    if (options.all) {
-      count = queue.clearAll();
-      console.log(palette.ok(`✓ Cleared ${count} tasks`));
-    } else if (options.failed) {
-      count = queue.clearFailed();
-      console.log(palette.ok(`✓ Cleared ${count} failed tasks`));
-    } else {
-      count = queue.clearCompleted();
-      console.log(palette.ok(`✓ Cleared ${count} completed tasks`));
-    }
-  });
-
-// ============ Ralph Loop Commands ============
-
-const ralphCmd = program.command('ralph').alias('r').description('Control the Ralph autonomous loop');
-
-ralphCmd
-  .command('start')
-  .description('Start the Ralph loop')
-  .option('-m, --min-hours <hours>', 'Minimum duration in hours')
-  .option('--no-auto-generate', 'Disable auto-generating follow-up tasks')
-  .action(async (options) => {
-    const loop = getRalphLoop({
-      autoGenerateTasks: options.autoGenerate,
-    });
-
-    if (options.minHours) {
-      loop.setMinDuration(parseFloat(options.minHours));
-    }
-
-    if (loop.isRunning()) {
-      console.log(palette.warn('Ralph loop is already running'));
-      return;
-    }
-
-    loop.on('taskAssigned', (taskId, sessionId) => {
-      console.log(palette.info(`→ Task ${taskId.slice(0, 8)} assigned to session ${sessionId.slice(0, 8)}`));
-    });
-
-    loop.on('taskCompleted', (taskId) => {
-      console.log(palette.ok(`✓ Task ${taskId.slice(0, 8)} completed`));
-    });
-
-    loop.on('taskFailed', (taskId, error) => {
-      console.log(palette.err(`✗ Task ${taskId.slice(0, 8)} failed: ${error}`));
-    });
-
-    loop.on('stopped', () => {
-      console.log(palette.warn('\nRalph loop stopped'));
-      printStats(loop.getStats());
-      process.exit(0);
-    });
-
-    await loop.start();
-    console.log(palette.ok('✓ Ralph loop started'));
-    if (options.minHours) {
-      console.log(`  Minimum duration: ${options.minHours} hours`);
-    }
-    console.log(palette.muted('  Press Ctrl+C to stop\n'));
-
-    // Keep process running
-    process.on('SIGINT', () => {
-      console.log(palette.warn('\nStopping Ralph loop...'));
-      loop.stop();
-    });
-  });
-
-ralphCmd
-  .command('stop')
-  .description('Stop the Ralph loop')
-  .action(() => {
-    const loop = getRalphLoop();
-    if (!loop.isRunning()) {
-      console.log(palette.warn('Ralph loop is not running'));
-      return;
-    }
-    loop.stop();
-    console.log(palette.ok('✓ Ralph loop stopped'));
-  });
-
-ralphCmd
-  .command('status')
-  .description('Show Ralph loop status')
-  .action(() => {
-    const loop = getRalphLoop();
-    const stats = loop.getStats();
-    printStats(stats);
-  });
-
-function printStats(stats: ReturnType<ReturnType<typeof getRalphLoop>['getStats']>) {
-  const statusColor =
-    stats.status === 'running' ? palette.ok : stats.status === 'paused' ? palette.warn : palette.muted;
-
-  console.log(palette.emph('\nRalph Loop Status:'));
-  console.log(`  Status: ${statusColor(stats.status)}`);
-  console.log(`  Elapsed: ${stats.elapsedHours.toFixed(2)} hours`);
-  if (stats.minDurationMs) {
-    const minHours = stats.minDurationMs / (1000 * 60 * 60);
-    console.log(
-      `  Min Duration: ${minHours.toFixed(2)} hours (${stats.minDurationReached ? 'reached' : 'not reached'})`
-    );
-  }
-
-  console.log(palette.emph('\nTasks:'));
-  console.log(`  Pending: ${stats.pending}`);
-  console.log(`  Running: ${stats.running}`);
-  console.log(`  Completed: ${stats.completed} (${stats.tasksCompleted} this session)`);
-  console.log(`  Failed: ${stats.failed}`);
-  console.log(`  Generated: ${stats.tasksGenerated}`);
-
-  console.log(palette.emph('\nSessions:'));
-  console.log(`  Active: ${stats.activeSessions}`);
-  console.log(`  Idle: ${stats.idleSessions}`);
-  console.log(`  Busy: ${stats.busySessions}`);
-  console.log('');
-}
+  .action(() => printSessionList({ includeStopped: true }));
 
 // ============ Utility Commands ============
 
@@ -801,13 +495,11 @@ function probeWebServerAt(base: string): Promise<WebServerProbe | null> {
 
 program
   .command('status')
-  .description('Show whether the Reverie web server is running, plus session/task state')
+  .description('Show whether the Reverie web server is running, plus session state')
   .option('--url <url>', 'Server URL to probe (defaults to REVERIE_API_URL, then local port)')
   .action(async (options: { url?: string }) => {
-    // Issue #230: this command runs in its own fresh process, and the old output
-    // reported THAT process's (always-stopped) Ralph loop under a bare "Status:",
-    // reading as "the server is down" while the web service ran fine. Probe the
-    // real server first; the Ralph loop has its own `reverie ralph status`.
+    // Issue #230: this command runs in its own fresh process, so it reports the
+    // real server, never this process's own (always empty) state.
     const port = process.env.REVERIE_PORT || '3000';
     const candidates = options.url
       ? [options.url]
@@ -849,21 +541,12 @@ program
       console.log(kv('Idle', String(live.filter((s) => s.status === 'idle').length)));
       console.log(kv('Busy', String(live.filter((s) => s.status === 'busy').length)));
     } else {
-      const manager = getSessionManager();
-      const storedValues = Object.values(manager.getStoredSessions());
+      const storedValues = Object.values(getStore().getSessions());
       console.log(heading('Sessions (from saved state):'));
       console.log(kv('Active', String(storedValues.filter((s) => s.status !== 'stopped').length)));
       console.log(kv('Idle', String(storedValues.filter((s) => s.status === 'idle').length)));
       console.log(kv('Busy', String(storedValues.filter((s) => s.status === 'busy').length)));
     }
-
-    const taskCounts = getTaskQueue().getCount();
-    console.log(heading('Tasks:'));
-    console.log(kv('Total', String(taskCounts.total)));
-    console.log(kv('Pending', String(taskCounts.pending)));
-    console.log(kv('Running', String(taskCounts.running)));
-    console.log(kv('Completed', String(taskCounts.completed)));
-    console.log(kv('Failed', String(taskCounts.failed)));
     console.log('');
   });
 
@@ -873,7 +556,7 @@ program
   .option('-f, --force', 'Skip confirmation')
   .action(async (options) => {
     if (!options.force) {
-      console.log(palette.warn('This will stop all sessions and clear all state.'));
+      console.log(palette.warn('This will clear all saved state.'));
       // Non-interactive callers keep the old refusal: a script piping into the
       // CLI must never be able to reset state by hanging on an unseen question.
       if (!isInteractive()) {
@@ -886,31 +569,16 @@ program
       }
     }
 
-    const manager = getSessionManager();
-    const store = getStore();
-
-    await manager.stopAllSessions();
-    store.reset();
+    getStore().reset();
 
     console.log(palette.ok('✓ All state reset'));
-  });
-
-// Shorthand commands at root level
-program
-  .command('start')
-  .description('Start a new session (shorthand)')
-  .option('-d, --dir <path>', 'Working directory', process.cwd())
-  .action(async (options) => {
-    const manager = getSessionManager();
-    const session = await manager.createSession(options.dir);
-    console.log(palette.ok(`✓ Session started: ${session.id}`));
   });
 
 program
   .command('list')
   .alias('ls')
   .description('List active sessions (shorthand; `reverie session list` also shows stopped ones)')
-  .action(() => printSessionList({ includeStored: false }));
+  .action(() => printSessionList({ includeStopped: false }));
 
 // ============ TUI ============
 
@@ -1128,8 +796,8 @@ webCmd.action(async (options) => {
     )
   );
 
-  // Selected behind the native front (the service unit's REVERIE_NATIVE_FRONT): this process becomes the front, which
-  // runs the real server as its child. Selected but unstartable exits without serving at all.
+  // The native front owns every listener. This process becomes the front, which runs the real server as its child
+  // (the branch below); with no front to start, it exits without serving at all.
   try {
     const front = frontLaunch(process.env, process.argv, process.execPath);
     if (front) execFront(front);
@@ -1137,6 +805,8 @@ webCmd.action(async (options) => {
     console.error(palette.err(`✗ ${getErrorMessage(err)}`));
     process.exit(FRONT_UNAVAILABLE_EXIT);
   }
+  // The front's child from here on. Node flags the launcher carried in NODE_OPTIONS are for this process only.
+  restoreNodeOptions();
 
   {
     // Graceful shutdown on SIGTERM/SIGINT/SIGHUP, or the native front's shutdown frame. Installed before startup,

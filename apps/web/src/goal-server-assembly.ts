@@ -1,6 +1,6 @@
 /** Actual server-owned Goal composition. Private launch/bootstrap supplies provisioning; never HTTP input. */
 import type { CompanyService } from './company-service.js';
-import type { SessionManager } from './session-manager.js';
+import type { SessionRegistryReader } from './rest-canonical-metadata.js';
 import type { ChatroomService } from './chatroom-service.js';
 import type { OwnerAuthService } from './owner-auth/service.js';
 import { GoalAccessError, goalAssertionPresented, type GoalAuthentication } from './goal-access.js';
@@ -107,7 +107,7 @@ export function createGoalServerAssembly(
     restMetadataReader,
     attach(
       company: CompanyService,
-      sessions: Pick<SessionManager, 'getSession'> & Partial<Pick<SessionManager, 'restSessionMetadata'>>,
+      sessions: Pick<SessionRegistryReader, 'getSession'> & Partial<Pick<SessionRegistryReader, 'restSessionMetadata'>>,
       retirement: Pick<ChatroomService, 'isRetired'>
     ): void {
       if (attached || company.store.file !== canonicalFile)

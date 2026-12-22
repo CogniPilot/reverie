@@ -51,8 +51,8 @@ function deps() {
           json: {
             success: true,
             data: {
-              source: { roomId: 'room-1', messageId: 'm1' },
-              attention: { disposition: (options.body as { disposition: string }).disposition },
+              source: { roomId: 'room-1', messageId: 'm1', digest: 'a'.repeat(64) },
+              attention: { disposition: (options.body as { disposition: string }).disposition, proof: { kind: 'exact-read', recordedAt: NOW } },
             },
           },
         };
@@ -89,7 +89,7 @@ describe('chat handle --stale', () => {
     const { d, calls, out } = deps();
     expect(await agentChatHandle(d, { room: 'Reverie', message: 'm1', stale: true })).toBe(EXIT.ok);
     expect(calls.at(-1)!.body).toMatchObject({ messageId: 'm1', disposition: 'stale' });
-    expect(out.at(-1)).toBe('Notice m1 stale. Delivery and task state unchanged.');
+    expect(out.at(-1)).toBe('Notice "m1" stale. This records your attention disposition.');
   });
 
   it('refuses --owner without --stale, and --owner with a --before under 72 hours, before any request', async () => {
@@ -115,7 +115,7 @@ describe('chat handle --stale', () => {
         .filter((c) => c.path.endsWith('/notices/resolve'))
         .map((c) => (c.body as { disposition: string }).disposition)
     ).toEqual(['stale']);
-    expect(out.at(-1)).toMatch(/^Set aside 1 of 1 pending notices before .* as stale\. Not handled: /);
+    expect(out.at(-1)).toMatch(/^Set aside 1 of 1 pending notices before .* as stale\./);
   });
 
   it('lists stale notices with chat pending --stale', async () => {

@@ -27,6 +27,7 @@ export const PLAN_OFFICE_CI_SCENARIOS = Object.freeze([
   'self-owner-force',
   'self-agent-force',
   'team-plan-move',
+  'self-provider-recovery',
 ] as const);
 export type PlanOfficeCiSelection = (typeof PLAN_OFFICE_CI_SCENARIOS)[number];
 function requireSelection(value: string): asserts value is PlanOfficeCiSelection {
@@ -253,7 +254,8 @@ export function requirePlanOfficeCiAcceptance(
   root: string,
   employeeId: string,
   selection: PlanOfficeCiSelection = 'ordinary-self',
-  roundtrip?: { returned: unknown; summary: unknown; physical?: unknown }
+  roundtrip?: { returned: unknown; summary: unknown; physical?: unknown },
+  recovery?: { restart: unknown; completion: unknown; physical: unknown }
 ) {
   requireSelection(selection);
   assert.notEqual(selection, 'team-plan-move', 'Team acceptance requires its separate permission/native receipts');
@@ -290,6 +292,21 @@ export function requirePlanOfficeCiAcceptance(
     permissionMatrixAccepted: false,
     officeReentryAccepted: false,
   };
+  if (selection === 'self-provider-recovery') {
+    assert.equal(roundtrip, undefined);
+    assert.notEqual(r.selfRoundtripAccepted, true);
+    assert.equal(r.providerRecoveryAccepted, true);
+    assert.ok(recovery);
+    verifyPlanOfficeProviderRecovery(r, proof, recovery);
+    return {
+      ...acceptance,
+      ordinarySelfAccepted: false,
+      selfRoundtripAccepted: false,
+      officeReentryAccepted: true,
+      providerRecoveryAccepted: true,
+    };
+  }
+  assert.equal(recovery, undefined);
   if (selection === 'ordinary-self') {
     assert.notEqual(r.selfRoundtripAccepted, true);
     assert.equal(roundtrip, undefined);
@@ -423,6 +440,41 @@ export function requirePlanOfficeCiAcceptance(
     ownerForceAccepted: ownerForce,
     returnScenarioId: returned.id,
   };
+}
+
+function verifyPlanOfficeProviderRecovery(
+  result: Json, proof: Json, evidence: { restart: unknown; completion: unknown; physical: unknown }
+) {
+  const restart = object(evidence.restart),
+    completion = object(evidence.completion),
+    physical = object(evidence.physical);
+  assert.match(String(result.controlId), /^[a-f0-9]{64}$/);
+  assert.equal(restart.control, result.controlId);
+  assert.equal(completion.control, result.controlId);
+  assert.ok(Date.parse(String(restart.restarted)) > Date.parse(String(restart.previous)));
+  assert.ok(['stopIssued', 'stopped', 'startIssued', 'freshObserved', 'adopted'].includes(String(restart.phase)));
+  assert.ok(Number.isSafeInteger(restart.observedForMs) && Number(restart.observedForMs) >= 15 * 60_000);
+  assert.equal(completion.id, proof.id);
+  assert.equal(completion.employeeId, proof.employeeId);
+  assert.equal(completion.sessionId, proof.newSession);
+  assert.equal(completion.originalConversation, proof.nativeThreadId);
+  for (const value of [completion.sessionId, completion.originalConversation, completion.freshConversation])
+    assert.match(String(value), uuid);
+  assert.notEqual(completion.freshConversation, completion.originalConversation);
+  assert.equal(completion.physicalReceipt, 'physical-move-' + proof.id);
+  assert.equal(completion.originalWorker, proof.targetContainerId);
+  assert.equal(physical.targetId, proof.targetContainerId);
+  assert.equal(physical.operationId, proof.targetOperationId);
+  assert.equal(physical.sessionId, proof.newSession);
+  assert.equal(physical.sessionGeneration, Number(proof.sessionGeneration) + 1);
+  assert.equal(physical.nativeThreadId, completion.freshConversation);
+  assert.equal(physical.sourceId, proof.sourceContainerId);
+  for (const value of [physical.sourceId, physical.targetId]) assert.match(String(value), /^[a-f0-9]{64}$/);
+  assert.notEqual(physical.sourceId, physical.targetId);
+  assert.match(String(physical.operationId), uuid);
+  assert.match(String(physical.handoffTurnId), uuid);
+  assert.equal(physical.sourceStopped, true);
+  assert.equal(physical.actualCallbacksAndConsumingCloses, true);
 }
 /** Compare Docker UTC start times at their recorded precision, including fractional seconds. */
 function controlStart(receipt: Json, controlId: unknown): string {
@@ -997,7 +1049,7 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
         '--diagnostic-instance',
         instance,
       ],
-      600000
+      selection === 'self-provider-recovery' ? 35 * 60_000 : 600000
     );
     const root = path.join(evidence, 'office-' + instance);
     let acceptance: Json;
@@ -1022,7 +1074,7 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
     } else {
       const proof = JSON.parse(fs.readFileSync(path.join(root, 'first-self-move-completed.json'), 'utf8'));
       let roundtrip: { returned: unknown; summary: unknown; physical?: unknown } | undefined;
-      if (selection !== 'ordinary-self') {
+      if (selection !== 'ordinary-self' && selection !== 'self-provider-recovery') {
         const ownerForce = selection === 'self-owner-force';
         const agentForce = selection === 'self-agent-force';
         const summary = object(
@@ -1063,13 +1115,19 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
             : {}),
         };
       }
+      if (selection === 'self-provider-recovery') assert.match(String(proof.id), uuid);
       acceptance = requirePlanOfficeCiAcceptance(
         JSON.parse(stdout),
         proof,
         root,
         contract.bootstrap.employees[0]!.employeeId,
         selection,
-        roundtrip
+        roundtrip,
+        selection === 'self-provider-recovery' ? {
+          restart: JSON.parse(fs.readFileSync(path.join(root, 'provider-recovery-restart-' + proof.id + '.json'), 'utf8')),
+          completion: JSON.parse(fs.readFileSync(path.join(root, 'provider-recovery-completed.json'), 'utf8')),
+          physical: JSON.parse(fs.readFileSync(path.join(root, 'physical-move-' + proof.id + '.json'), 'utf8')),
+        } : undefined
       );
     }
     save(path.join(published, 'result.json'), {

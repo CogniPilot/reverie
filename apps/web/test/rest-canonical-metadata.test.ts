@@ -1,4 +1,4 @@
-/** Actual CompanyStore, StateStore and SessionManager; only process-backed Session is a no-I/O test double. */
+/** Actual CompanyStore and a live registry wired as the web server wires its own; only process-backed Session is a no-I/O test double. */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { statSync } from 'node:fs';
@@ -11,10 +11,13 @@ import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { CompanyStore } from '../src/company-store.js';
 import { EmployeeSchema, type CompanyState } from '../src/company-types.js';
-import { CanonicalRestMetadataReader, restSessionMetadataFromRegistry } from '../src/rest-canonical-metadata.js';
+import {
+  CanonicalRestMetadataReader,
+  restSessionMetadataFromRegistry,
+  type SessionRegistryReader,
+} from '../src/rest-canonical-metadata.js';
 import { CanonicalRecoveryAuthority } from '../src/recovery-authority.js';
-import { SessionManager } from '../src/session-manager.js';
-import { getStore } from '../src/state-store.js';
+import { Session } from '../src/session.js';
 
 vi.mock('../src/session.js', () => ({
   Session: class extends EventEmitter {
@@ -39,13 +42,38 @@ vi.mock('../src/session.js', () => ({
   },
 }));
 
+/** The web server's live registry: one map of sessions and its scalar projection over that same map. */
+class SessionRegistry implements SessionRegistryReader {
+  private readonly sessions = new Map<string, Session>();
+  createSession(workingDir: string): Session {
+    const session = new Session({ workingDir });
+    this.sessions.set(session.id, session);
+    return session;
+  }
+  async stopSession(id: string): Promise<void> {
+    const session = this.sessions.get(id);
+    if (!session) return;
+    await session.stop();
+    this.sessions.delete(id);
+  }
+  async stopAllSessions(): Promise<void> {
+    for (const id of [...this.sessions.keys()]) await this.stopSession(id);
+  }
+  getSession(id: string): Session | undefined {
+    return this.sessions.get(id);
+  }
+  restSessionMetadata(id: string) {
+    return restSessionMetadataFromRegistry(this.sessions, id);
+  }
+}
+
 const sid = '11111111-1111-4111-8111-111111111111';
 let root: string;
 let directory: string;
 let store: CompanyStore;
-let manager: SessionManager;
+let manager: SessionRegistry;
 let reader: CanonicalRestMetadataReader;
-let target: ReturnType<SessionManager['getSession']>;
+let target: Session | undefined;
 let internal: CompanyState;
 let company: { store: CompanyStore };
 let calls: string[];
@@ -55,7 +83,6 @@ const secret = 'PRIVATE_MEMORY_PROFILE_PROMPT_CODE_SENTINEL';
 
 beforeAll(async () => {
   root = await mkdtemp(join(tmpdir(), 'rest-real-canonical-'));
-  getStore(join(root, 'sessions.json')); // The real singleton is confined to this owned test directory.
 });
 beforeEach(async () => {
   directory = await mkdtemp(join(root, 'case-'));
@@ -81,8 +108,8 @@ beforeEach(async () => {
     state.memories.push({ id: 'memory:1', employeeId: employee, at: 1, kind: 'note', text: secret });
     internal = state;
   });
-  manager = new SessionManager();
-  target = await manager.createSession(directory); // Only the mocked Session starts; no PTY/model/transport.
+  manager = new SessionRegistry();
+  target = manager.createSession(directory); // Only the mocked Session exists; no PTY/model/transport.
   company = { store };
   calls = [];
   reader = new CanonicalRestMetadataReader({
@@ -100,11 +127,9 @@ beforeEach(async () => {
 });
 afterEach(async () => {
   await manager.stopAllSessions();
-  getStore().flushAll();
   vi.restoreAllMocks();
 });
 afterAll(async () => {
-  getStore().flushAll();
   await rm(root, { recursive: true, force: true });
 });
 const observe = () => reader.observe(owner, employee);
@@ -165,9 +190,6 @@ describe('actual canonical REST scalar projection', () => {
     const result = observe();
     expect(result.code).toBe('REST_CANONICAL_INCOMPLETE');
     expect(JSON.stringify(result)).not.toContain(secret);
-    // Restore only lifecycle serialization needed by test cleanup.
-    Object.defineProperty(target!, 'toState', { value: () => ({ id: sid, owner, status: 'stopped', pid: null }) });
-    Object.defineProperty(target!, 'getEnvOverridesForPersist', { value: () => undefined });
   });
   it('cannot supply accepted recovery authority even with synthetic grant/frozen ports', async () => {
     const frozen = vi.fn();

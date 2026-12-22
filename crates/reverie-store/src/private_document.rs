@@ -37,6 +37,7 @@ pub(crate) enum Edit<T> {
     Keep(T),
     Confirm(T),
     Replace(Vec<u8>, T),
+    Remove(T),
 }
 
 impl Document<'_> {
@@ -78,7 +79,15 @@ impl Document<'_> {
         wait: Duration,
         apply: impl FnOnce(&Snapshot) -> Result<Edit<T>>,
     ) -> Result<T> {
-        let dir = Directory::open(root)?;
+        self.update_from(Directory::open(root)?, wait, apply)
+    }
+
+    pub(crate) fn update_from<T>(
+        &self,
+        dir: Directory,
+        wait: Duration,
+        apply: impl FnOnce(&Snapshot) -> Result<Edit<T>>,
+    ) -> Result<T> {
         self.transact(dir, wait, |dir, lock, attempted| {
             self.edit(dir, lock, apply, attempted)
         })
@@ -132,15 +141,42 @@ impl Document<'_> {
         match apply(&before)? {
             Edit::Keep(value) => Ok(value),
             Edit::Confirm(value) => {
-                dir.sync()?;
-                need(dir.stamp(self.name)? == before.stamp, StoreFault::Changed)?;
+                self.confirm(dir, &before)?;
                 Ok(value)
             }
             Edit::Replace(bytes, value) => {
                 self.replace(dir, lock, &before, &bytes, attempted)?;
                 Ok(value)
             }
+            Edit::Remove(value) => {
+                self.remove(dir, lock, &before, attempted)?;
+                Ok(value)
+            }
         }
+    }
+
+    pub(crate) fn confirm(&self, dir: &Directory, before: &Snapshot) -> Result<()> {
+        dir.sync()?;
+        need(dir.stamp(self.name)? == before.stamp, StoreFault::Changed)
+    }
+
+    pub(crate) fn remove(
+        &self,
+        dir: &Directory,
+        lock: &File,
+        before: &Snapshot,
+        attempted: &mut bool,
+    ) -> Result<()> {
+        dir.check()?;
+        dir.check_lock_named(lock, self.lock)?;
+        need(
+            before.stamp.is_some() && dir.stamp(self.name)? == before.stamp,
+            StoreFault::Changed,
+        )?;
+        *attempted = true;
+        dir.unlink_leaf(self.name)?;
+        dir.sync()?;
+        need(dir.stamp(self.name)?.is_none(), StoreFault::Changed)
     }
 
     pub(crate) fn replace(
@@ -163,9 +199,22 @@ impl Document<'_> {
         bytes: &[u8],
         attempted: &mut bool,
     ) -> Result<Snapshot> {
+        self.publish_checked(dir, lock, before, bytes, attempted, || Ok(()))
+    }
+
+    pub(crate) fn publish_checked(
+        &self,
+        dir: &Directory,
+        lock: &File,
+        before: &Snapshot,
+        bytes: &[u8],
+        attempted: &mut bool,
+        current: impl FnOnce() -> Result<()>,
+    ) -> Result<Snapshot> {
         need(bytes.len() <= self.bound, StoreFault::StoreBound)?;
         let temp = transaction::prepare(dir, bytes, self.bound, self.temporary)?;
         let result = (|| {
+            current()?;
             dir.check()?;
             dir.check_lock_named(lock, self.lock)?;
             need(dir.stamp(self.name)? == before.stamp, StoreFault::Changed)?;

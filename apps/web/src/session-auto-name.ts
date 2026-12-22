@@ -23,14 +23,15 @@
  * nothing rather than a fragment. A prompt that yields no title leaves the
  * session eligible for the next one.
  *
- * Only user-originated input is fed here; the Session decides that. Ralph
- * kick-starts, respawn `/clear`s, cron launches and approval answers all go
+ * Only user-originated input is fed here; the Session decides that. Cron
+ * launches, automatic `/clear`s and approval answers all go
  * through the same write paths and must never become a tab title.
  *
  * @module session-auto-name
  */
 
 import { MAX_SESSION_NAME_LENGTH } from './config/terminal-limits.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 /**
  * Longest composer draft kept, in code points. The title is cut from the HEAD
@@ -343,5 +344,5 @@ function fitTitle(title: string, maxUnits: number): string {
 
 /** Reverie's own `w<n>-<case>` / `s<n>-<case>` placeholders, the only names auto-naming replaces. */
 export function isGeneratedSessionName(name: string): boolean {
-  return /^[ws]\d+-[a-zA-Z0-9_-]+$/.test(name);
+  return nativeOffice().officeGeneratedSessionName(name);
 }

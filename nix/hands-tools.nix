@@ -42,7 +42,7 @@ pkgs.rustPlatform.buildRustPackage {
   meta = {
     mainProgram = "reverie-hands-tools";
     description = "Native Hands laptop workspace tools";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 }

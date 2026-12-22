@@ -2,9 +2,12 @@
  * @fileoverview Persistent JSON state storage for Reverie.
  *
  * Persists application state with debounced writes (500ms) to prevent excessive disk I/O.
- * State is split into two files:
- * - `~/.reverie/state.json` — main app state (sessions, tasks, config, global stats)
- * - `~/.reverie/state-inner.json` — Ralph loop state per session (changes rapidly)
+ * State lives in `~/.reverie/state.json` (sessions, config, global stats).
+ *
+ * Data of retired features is kept as saved (SPEC_0007): the `tasks` and `ralphLoop`
+ * keys, `respawn` and `ralphEnabled` inside `config`, and the per-session fields in
+ * Retired session fields are written back with the values the file holds. The
+ * neighbouring `state-inner.json` (per-session Ralph data) is no longer opened.
  *
  * Key exports:
  * - `StateStore` class — singleton store with circuit breaker for save failures
@@ -12,26 +15,22 @@
  *
  * Key methods: `getState()`, `getSessions()`, `setSession()`, `getConfig()`,
  * `setConfig()`, `getGlobalStats()`, `getAggregateStats()`, `getTokenStats()`,
- * `getDailyStats()`, `getRalphState()`, `setRalphState()`, `save()`, `saveNow()`
+ * `getDailyStats()`, `save()`, `saveNow()`
  *
  * Reverie uses its own state directory and leaves historical installations untouched.
  *
- * @dependencies types (AppState, RalphSessionState, GlobalStats, TokenStats),
+ * @dependencies types (AppState, GlobalStats, TokenStats),
  *   utils (Debouncer, MAX_SESSION_TOKENS)
- * @consumedby session-manager, ralph-loop, web/server, respawn-controller,
- *   hooks-config, and most subsystems
+ * @consumedby web/server, hooks-config, and most subsystems
  *
  * @module state-store
  */
 
-import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, unlinkSync, copyFileSync, openSync, closeSync, fsyncSync } from 'node:fs';
-import { rename, unlink, copyFile, access, open as openAsync, type FileHandle } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { readFileSync, existsSync, mkdirSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import {
   AppState,
   createInitialState,
-  RalphSessionState,
-  createInitialRalphSessionState,
   GlobalStats,
   createInitialGlobalStats,
   TokenStats,
@@ -39,8 +38,7 @@ import {
 } from './types.js';
 import { Debouncer, MAX_SESSION_TOKENS } from './utils/index.js';
 import { dataPath } from './config/instance.js';
-import { normalizeSessionOrder } from './session-order.js';
-import { validateTabLayout, type TabLayout } from './tab-layout.js';
+import type { TabLayout } from './tab-layout.js';
 import { Session, NativeProviderRetirementRequiredError, ProviderDispatchUnconfirmedError } from './session.js';
 import { dockerPlanSourceRetirementMatches, requireDockerPlanSourceRetirement } from './docker-plan-source-retirement.js';
 import { EmployeeRecoveryAttempt } from './employee-recovery-attempt.js';
@@ -49,11 +47,13 @@ import {
   requireDockerAbsentSessionRetirement,
 } from './docker-absent-reprovision-proof.js';
 import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
+import { nativeOffice, type ProviderWriterCheck } from './owner-auth/native-module.js';
+import { publishStateFile, saveStateFile, StateFileWriteError } from './state-file-publication.js';
 /** A local denial was written inside an office container. It may be cleared
  * only together with a saved boxed view of a container proven absent: that
  * office incarnation, and any process it launched, no longer exists. */
 const DOCKER_ABSENT_LAUNCH_TRANSPORTS: readonly string[] = ['docker', 'local-mux', 'local-pty'];
-import { PROVIDER_LAUNCH_DISK_KEY, decodeProviderLaunchIntents, stageProviderLaunch, type ProviderLaunchSource, type ProviderLaunchIntent, ProviderLaunchPublication } from './provider-launch-publication.js';
+import { PROVIDER_LAUNCH_DISK_KEY, decodeProviderLaunchHistory, projectProviderState, stageProviderLaunch, type ProviderLaunchSource, type ProviderLaunchIntent, ProviderLaunchPublication } from './provider-launch-publication.js';
 
 /** Debounce delay for batching state writes (ms) */
 const SAVE_DEBOUNCE_MS = 500;
@@ -72,7 +72,7 @@ const SAVE_DEBOUNCE_MS = 500;
  * const sessions = store.getState().sessions;
  *
  * // Modify and save
- * store.getState().sessions[id] = sessionState;
+ * store.setSession(id, sessionState);
  * store.save();  // Debounced - won't write immediately
  *
  * // Force immediate write
@@ -102,20 +102,16 @@ export class StatePublicationUnconfirmedError extends Error {
 /** Acknowledgement authority stays in this canonical writer module. */
 const providerAcknowledgements = new WeakMap<object, {
   operation: ProviderLaunchPublication; subject: object; row: ProviderLaunchIntent;
-  phase: 'issued' | 'prepared' | 'consumed' | 'retired-unused'; current(): boolean;
+  native: InstanceType<ReturnType<typeof nativeOffice>['OfficeProviderLaunchAcknowledgement']>;
+  current(): boolean;
 }>();
 /** Read/consume only: no exported mint exists, and caller data cannot register an entry. */
 export function verifyProviderLaunchAcknowledgement(ack: unknown, operation: ProviderLaunchPublication,
-  subject: object, row: ProviderLaunchIntent, stage: 'prepare' | 'claim' | 'unused' | 'retire-unused'): boolean {
+  subject: object, row: ProviderLaunchIntent, stage: ProviderWriterCheck): boolean {
   if (!ack || typeof ack !== 'object') return false;
   const entry = providerAcknowledgements.get(ack);
   if (!entry || entry.operation !== operation || entry.subject !== subject || entry.row !== row) return false;
-  if (stage === 'unused') return entry.phase === 'prepared';
-  if (stage === 'retire-unused' && entry.phase === 'prepared') { entry.phase = 'retired-unused'; return true; }
-  if (!entry.current()) return false;
-  if (stage === 'prepare' && entry.phase === 'issued') { entry.phase = 'prepared'; return true; }
-  if (stage === 'claim' && entry.phase === 'prepared') { entry.phase = 'consumed'; return true; }
-  return false;
+  return entry.native.verify(stage, stage === 'unused' || stage === 'retire-unused' || entry.current());
 }
 
 /** Serialized state/effect evidence is never an ordinary Error cause or enumerable field. */
@@ -134,10 +130,17 @@ export type StatePublicationStatus = Readonly<{
   kind: 'unconfirmed' | 'no-hold-observed';
 }>;
 
-/** Explicit Config patches preserve the schema's nested respawn partial-update contract. */
-export type ConfigPatch = Omit<Partial<AppState['config']>, 'respawn'> & {
-  respawn?: Partial<AppState['config']['respawn']>;
-};
+export type ConfigPatch = Partial<AppState['config']>;
+
+/** A saved object completed with the defaults it lacks. Saved keys keep their order. */
+function withMissingDefaults<T extends object>(defaults: T, saved: Partial<T> | undefined): T {
+  const complete = { ...saved } as T;
+  for (const key of Object.keys(defaults) as Array<keyof T>) {
+    if (!Object.hasOwn(complete, key)) complete[key] = defaults[key];
+  }
+  return complete;
+}
+
 interface StoppedProviderWrite {
   owner: EmployeeRecoveryAttempt;
   session: Session;
@@ -151,7 +154,42 @@ interface StoppedProviderWrite {
   snapshot: import('./types.js').SessionState | undefined;
 }
 
+export interface NativeTabLayouts {
+  order(): string | null | undefined;
+  tabs(): string | null | undefined;
+  owner(owner: string): string | null | undefined;
+  replaceOrder(order?: string): void;
+  replaceTabs(layouts?: string): void;
+  insert(owner: string, layout: string): void;
+  project(updates: string, project: (order: string) => string): string;
+}
+
+export interface NativeSavedSessions {
+  set(id: string, json: string): void;
+  setFromOwner(id: string, owner: string | undefined, snapshot: string, supplied: string[]): void;
+  delete(id: string): void;
+  retire(id: string): 'preserved' | 'removed' | 'absent';
+  stale(excluded: string[]): StaleSession[];
+  removeStale(ids: string[]): StaleSession[];
+  get(id: string): string | null | undefined;
+  sessionsJson(): string;
+  snapshot(metadata: string): string;
+}
+
+interface StaleSession {
+  id: string;
+  name?: string;
+  owner?: string;
+}
+
+type AppliedTabLayout = { layouts: Record<string, TabLayout>; sessionOrder: string[] };
+
+function storedView<T>(wire: string | null | undefined): T | undefined {
+  return wire == null ? undefined : JSON.parse(wire) as T;
+}
+
 export class StateStore {
+  private tabRecords!: NativeTabLayouts;
   #stoppedProviderWrites = new WeakMap<EmployeeRecoveryAttempt, StoppedProviderWrite>();
   #stoppedProviderRetirements = new WeakMap<
     Session,
@@ -178,20 +216,10 @@ export class StateStore {
     const raw = this.stoppedDiskBytes();
     const value =
       raw === undefined ? undefined : (JSON.parse(raw) as Record<string, unknown>)[PROVIDER_LAUNCH_DISK_KEY];
-    let diskRow: ProviderLaunchIntent | undefined;
-    if (value !== undefined) {
-      if (!value || typeof value !== 'object' || Array.isArray(value))
-        throw Error('Invalid original native intent file');
-      const record = value as Record<string, unknown>;
-      if (
-        record.version !== 1 ||
-        record.kind !== 'observed' ||
-        Object.keys(record).sort().join(',') !== 'kind,rows,version'
-      )
-        throw Error('Unconfirmed original native intent file');
-      diskRow = decodeProviderLaunchIntents(record.rows)[session.id];
-    }
-    if (JSON.stringify(diskRow) !== JSON.stringify(row)) throw Error('The current native intent file changed');
+    const history = decodeProviderLaunchHistory(value);
+    if (history.kind !== 'observed') throw Error('Unconfirmed original native intent file');
+    if (JSON.stringify(history.rows[session.id]) !== JSON.stringify(row))
+      throw Error('The current native intent file changed');
   }
   captureStoppedProviderRetirement(session: Session, attempt: EmployeeRecoveryAttempt): void {
     EmployeeRecoveryAttempt.prototype.assertCurrent.call(attempt);
@@ -298,15 +326,10 @@ export class StateStore {
         validate,
         () => {},
         'recovery-stopped',
-        () => {
-          const serialized = this.serializeState();
-          if (serialized === null) return null;
-          const projected = JSON.parse(serialized) as AppState & Record<string, unknown>;
-          const rows = { ...this.#providerLaunchIntents };
-          delete rows[session.id];
-          projected[PROVIDER_LAUNCH_DISK_KEY] = { version: 1, kind: this.#providerLaunchHistory, rows };
-          projected.sessions[session.id] = plan.snapshot!;
-          plan.attempted = JSON.stringify(projected);
+        (before) => {
+          plan.attempted = projectProviderState(before, {
+            kind: 'retire-stopped', sessionId: session.id, previous: plan.row, snapshot: plan.snapshot!,
+          });
           return plan.attempted;
         },
         plan
@@ -317,9 +340,7 @@ export class StateStore {
       this.#stoppedProviderRetirements.set(session, { owner: root, row: plan.row, publication: plan.publication });
       if (plan.uncertainty && this.#publicationUncertainty === plan.uncertainty)
         this.#publicationUncertainty = undefined;
-      this.state.sessions[session.id] = plan.snapshot!;
-      this.cachedSessionJsons.set(session.id, JSON.stringify(plan.snapshot));
-      this.dirtySessions.delete(session.id);
+      this.writeSavedSession(session.id, plan.snapshot);
       this.dirty = this.serializeState() !== plan.attempted;
       if (plan.publication)
         ProviderLaunchPublication.prototype.consumeStoppedRetirement.call(plan.publication, session, attempt);
@@ -332,14 +353,7 @@ export class StateStore {
   private filePath: string;
   private saveDeb = new Debouncer(SAVE_DEBOUNCE_MS);
   private dirty: boolean = false;
-  private dirtySessions = new Set<string>();
-  private cachedSessionJsons = new Map<string, string>();
-
-  // Inner state storage (separate from main state to reduce write frequency)
-  private ralphStates: Map<string, RalphSessionState> = new Map();
-  private ralphStatePath: string;
-  private ralphStateSaveDeb = new Debouncer(SAVE_DEBOUNCE_MS);
-  private ralphStateDirty: boolean = false;
+  private savedSessions!: NativeSavedSessions;
 
   // Circuit breaker for save failures (prevents hammering disk on persistent errors)
   private consecutiveSaveFailures: number = 0;
@@ -471,15 +485,11 @@ export class StateStore {
       validate();
       // Keep all live identity checks on the original state until the actual
       // writer acknowledges the projected replacement, including consuming close.
-      this.acknowledgeMainState(() => {}, validate, () => {}, 'provider', () => {
-        const serialized = this.serializeState();
-        if (serialized === null) return null;
-        const state = JSON.parse(serialized) as Record<string,unknown>;
-        const rows = {...this.#providerLaunchIntents};
-        if (replacement) rows[session.id] = replacement; else delete rows[session.id];
-        state[PROVIDER_LAUNCH_DISK_KEY] = {version:1,kind:this.#providerLaunchHistory,rows};
-        return JSON.stringify(state);
-      });
+      this.acknowledgeMainState(() => {}, validate, () => {}, 'provider', before =>
+        projectProviderState(before, {
+          kind: 'retire-unused', sessionId: session.id, previous: original, next: replacement,
+        })
+      );
       ProviderLaunchPublication.prototype.consumeUnusedRetirement.call(pending,session);
       if (replacement && last) {
         this.#providerLaunchIntents[session.id] = replacement;
@@ -505,15 +515,28 @@ export class StateStore {
       const old = this.#providerLaunchIntents[session.id];
       if (old && (old.owner !== row.owner || !this.#providerLaunchOwners.get(session.id)?.deref()?.permitsNextLocal(session)))
         throw new Error('An earlier provider launch intent remains unresolved');
-      this.acknowledgeMainState(() => {
-        validate();
+      let staged = false;
+      const retain = () => {
+        if (!staged) return;
         this.#providerLaunchIntents[session.id] = row;
         this.#providerLaunchOwners.set(session.id, new WeakRef(operation));
-        this.setSessionFromOwner(session, operation.snapshot(), 'preserve');
-      }, validate, () => { /* The conservative denial/candidate must not roll back. */ }, 'provider');
+      };
+      this.acknowledgeMainState(() => {
+        validate();
+        staged = true;
+        this.setSessionFromOwner(session, operation.snapshot());
+      }, validate, retain, 'provider', () => {
+        const latest = this.serializeState();
+        if (latest === null) return null;
+        return projectProviderState(latest, {
+          kind: 'launch', sessionId: session.id, previous: old, next: row, snapshot: this.getSession(session.id)!,
+        });
+      });
+      retain();
       // This is the only mint: every write/fsync/consuming close and final guard above succeeded.
       const acknowledgement = Object.freeze({});
-      providerAcknowledgements.set(acknowledgement, { operation, subject: session, row, phase: 'issued',
+      providerAcknowledgements.set(acknowledgement, { operation, subject: session, row,
+        native: new (nativeOffice().OfficeProviderLaunchAcknowledgement)(),
         current: () => !this.statePublicationHeld && this.#providerLaunchHistory === 'observed' &&
           this.#providerLaunchIntents[session.id] === row && this.#providerLaunchOwners.get(session.id)?.deref() === operation &&
           (session.owner ?? null) === row.owner && session.mode === row.mode });
@@ -527,20 +550,13 @@ export class StateStore {
 
   private loadProviderState(parsed: unknown, backup: boolean): void {
     try {
-      const value = (parsed as Record<string, unknown>)[PROVIDER_LAUNCH_DISK_KEY];
-      if (value !== undefined) {
-        if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error('Invalid provider launch history');
-        const record = value as Record<string, unknown>;
-        if (Object.keys(record).sort().join(',') !== 'kind,rows,version' || record.version !== 1 ||
-          (record.kind !== 'observed' && record.kind !== 'unconfirmed')) throw new Error('Invalid provider launch history');
-        const rows = decodeProviderLaunchIntents(record.rows);
-        for (const [id, row] of Object.entries(rows)) {
-          const original = this.#providerLaunchIntents[id];
-          if (original && JSON.stringify(original) !== JSON.stringify(row)) this.#providerLaunchHistory = 'unconfirmed';
-          else this.#providerLaunchIntents[id] = row;
-        }
-        if (record.kind === 'unconfirmed') this.#providerLaunchHistory = 'unconfirmed';
+      const history = decodeProviderLaunchHistory((parsed as Record<string, unknown>)[PROVIDER_LAUNCH_DISK_KEY]);
+      for (const [id, row] of Object.entries(history.rows)) {
+        const original = this.#providerLaunchIntents[id];
+        if (original && JSON.stringify(original) !== JSON.stringify(row)) this.#providerLaunchHistory = 'unconfirmed';
+        else this.#providerLaunchIntents[id] = row;
       }
+      if (history.kind === 'unconfirmed') this.#providerLaunchHistory = 'unconfirmed';
     } catch {
       this.#providerLaunchHistory = 'unconfirmed';
     }
@@ -594,16 +610,41 @@ export class StateStore {
   constructor(filePath?: string) {
     // Reverie never relocates or adopts another product's state automatically.
     this.filePath = filePath || dataPath('state.json');
-    this.ralphStatePath = this.filePath.endsWith('.json')
-      ? this.filePath.slice(0, -5) + '-inner.json'
-      : this.filePath + '-inner.json';
-    this.state = this.load();
+    this.state = this.withSessionRecords(this.load());
     this.state.config.stateFilePath = this.filePath;
-    // Pre-populate session cache for loaded state
-    for (const [id, session] of Object.entries(this.state.sessions)) {
-      this.cachedSessionJsons.set(id, JSON.stringify(session));
+  }
+
+  /** Project native session records through the existing AppState view. */
+  private withSessionRecords(state: AppState): AppState {
+    const sessions = new (nativeOffice().OfficeStateSessions)();
+    for (const [id, session] of Object.entries(state.sessions)) {
+      sessions.set(id, JSON.stringify(session));
     }
-    this.loadRalphStates();
+    const records = new (nativeOffice().OfficeTabLayouts)(
+      JSON.stringify(state.sessionOrder), JSON.stringify(state.tabLayouts),
+    );
+    this.tabRecords = records;
+    Object.defineProperties(state, {
+      sessions: {
+        configurable: true,
+        enumerable: true,
+        get: () => JSON.parse(sessions.sessionsJson()) as AppState['sessions'],
+      },
+      sessionOrder: {
+        configurable: true,
+        enumerable: true,
+        get: () => storedView<AppState['sessionOrder']>(records.order()),
+        set: (value: AppState['sessionOrder']) => records.replaceOrder(JSON.stringify(value)),
+      },
+      tabLayouts: {
+        configurable: true,
+        enumerable: true,
+        get: () => storedView<AppState['tabLayouts']>(records.tabs()),
+        set: (value: AppState['tabLayouts']) => records.replaceTabs(JSON.stringify(value)),
+      },
+    });
+    this.savedSessions = sessions;
+    return state;
   }
 
   private _mergeWithInitialState(parsed: Partial<AppState>): AppState {
@@ -615,8 +656,8 @@ export class StateStore {
       ...publicState,
       sessions: { ...parsed.sessions },
       tasks: { ...parsed.tasks },
-      ralphLoop: { ...initial.ralphLoop, ...parsed.ralphLoop },
-      config: { ...initial.config, ...parsed.config },
+      // A file is written back as it was read; a default it lacks is added last.
+      config: withMissingDefaults(initial.config, parsed.config),
     };
   }
 
@@ -691,15 +732,15 @@ export class StateStore {
           if (path === this.filePath) this.#mainDiskRevisionKnown = true;
           continue;
         }
-        const parsed = JSON.parse(data) as Partial<AppState>;
-        this.loadProviderState(parsed, path !== this.filePath);
-        const result = this._mergeWithInitialState(parsed);
-        // The parsed state and owned disk revision must come from the SAME read.
+        // Record the bytes even if parsing fails and the backup supplies the view.
         // A later read could accidentally authorize old memory over a newer writer.
         if (path === this.filePath) {
           this.#mainDiskRevision = data;
           this.#mainDiskRevisionKnown = true;
         }
+        const parsed = JSON.parse(data) as Partial<AppState>;
+        this.loadProviderState(parsed, path !== this.filePath);
+        const result = this._mergeWithInitialState(parsed);
         if (path !== this.filePath) {
           console.warn(`[StateStore] Recovered state from backup: ${path}`);
           this.fenceBackupCronJobs(result);
@@ -782,6 +823,48 @@ export class StateStore {
       )
     );
   }
+  async commitDockerPlanTarget(
+    saved: AppState['sessions'][string],
+    project: (before: string) => string,
+    current: () => void
+  ): Promise<void> {
+    return this.serializeWrite(() =>
+      this.acknowledgeMainState(
+        () => {
+          this.writeSavedSession(saved.id, saved);
+        },
+        current,
+        (before) => {
+          const previous = (JSON.parse(before) as AppState).sessions[saved.id];
+          this.writeSavedSession(saved.id, previous);
+        },
+        'plan-target',
+        project
+      )
+    );
+  }
+  /** Use the acknowledged saved-session writer for the verified replacement and its receipt. */
+  async commitBoxedRecoveryAdoption(session: Session, offer: string, install: () => void, current: () => void): Promise<void> {
+    return this.serializeWrite(() => {
+      const root = resolve(dirname(this.filePath));
+      const native = nativeOffice();
+      const validate = () => {
+        current();
+        if (!Session.usesProviderLaunchStore(session, this) || native.officeBoxedRecoveryAdoption(root, session.id) !== offer)
+          throw Error('Original boxed recovery publication changed');
+      };
+      validate();
+      const original = this.savedSessions.get(session.id);
+      if (original == null) throw Error('Original boxed recovery session is unavailable');
+      const projected = native.officeProjectBoxedRecoveryAdoption(root, session.id, original, offer);
+      this.acknowledgeMainState(() => {
+        install();
+        if (JSON.stringify(session.claudeSessionChain) !== JSON.stringify(JSON.parse(projected).claudeSessionChain))
+          throw Error('The boxed recovery conversation history changed before publication');
+        this.savedSessions.set(session.id, projected);
+      }, validate, () => this.savedSessions.set(session.id, original), 'boxed-adoption');
+    });
+  }
   /** Same strict main writer as other acknowledgements. Preserve all history;
    * only deny the stopped old runtime and acknowledge its local view cleanup. */
   async commitDockerPlanSourceRetirement(
@@ -795,7 +878,7 @@ export class StateStore {
       const validate = () => {
         requireDockerPlanSourceRetirement(proof, original);
         current();
-        const saved = this.state.sessions[scope.oldSession];
+        const saved = this.getSession(scope.oldSession);
         if (
           !saved ||
           saved.id !== scope.oldSession ||
@@ -808,22 +891,19 @@ export class StateStore {
       this.acknowledgeMainState(
         () => {
           validate();
-          this.state.sessions[scope.oldSession] = {
-            ...this.state.sessions[scope.oldSession]!,
+          this.writeSavedSession(scope.oldSession, {
+            ...this.getSession(scope.oldSession)!,
             status: 'stopped',
             pid: null,
             providerDispatchHeld: true,
             terminalInputHeld: true,
             ...(complete ? { nativePlanRetiredBy: scope.moveId } : {}),
-          };
-          this.dirtySessions.add(scope.oldSession);
+          });
         },
         validate,
         (before) => {
           const saved = (JSON.parse(before) as AppState).sessions[scope.oldSession];
-          if (saved) this.state.sessions[scope.oldSession] = saved;
-          else delete this.state.sessions[scope.oldSession];
-          this.dirtySessions.add(scope.oldSession);
+          this.writeSavedSession(scope.oldSession, saved);
         },
         'config'
       );
@@ -850,7 +930,7 @@ export class StateStore {
     if (
       row &&
       (!DOCKER_ABSENT_LAUNCH_TRANSPORTS.includes(row.transport) ||
-        (row.transport !== 'docker' && !this.state.sessions[sessionId]?.docker) ||
+        (row.transport !== 'docker' && !this.getSession(sessionId)?.docker) ||
         row.owner !== (owner ?? null) ||
         (live && !(discardedViewer && live.owns(discardedViewer))))
     )
@@ -883,7 +963,7 @@ export class StateStore {
       };
       const validate = () => {
         requireDockerAbsentSessionRetirement(proof);
-        const saved = this.state.sessions[scope.sessionId],
+        const saved = this.getSession(scope.sessionId),
           row = this.#providerLaunchIntents[scope.sessionId];
         if (!saved || saved.id !== scope.sessionId || saved.owner !== scope.owner || saved.remote)
           refuse('DOCKER_REPROVISION_SAVED_SESSION_REQUIRED');
@@ -903,21 +983,20 @@ export class StateStore {
           refuse('DOCKER_REPROVISION_LAUNCH_INTENT_FOREIGN');
       };
       validate();
-      const before = this.state.sessions[scope.sessionId]!,
+      const before = this.getSession(scope.sessionId)!,
         row = this.#providerLaunchIntents[scope.sessionId];
       if (!before.docker && !row) return 'unchanged';
       this.acknowledgeMainState(
         () => {
           validate();
-          const next = { ...this.state.sessions[scope.sessionId]!, status: 'stopped' as const, pid: null };
+          const next = { ...this.getSession(scope.sessionId)!, status: 'stopped' as const, pid: null };
           if (next.docker) {
             delete next.docker;
             delete next.providerDispatchHeld;
             delete next.terminalInputHeld;
             delete next.viewerInputHeld;
           }
-          this.state.sessions[scope.sessionId] = next;
-          this.dirtySessions.add(scope.sessionId);
+          this.writeSavedSession(scope.sessionId, next);
           delete this.#providerLaunchIntents[scope.sessionId];
           this.#providerLaunchOwners.delete(scope.sessionId);
         },
@@ -925,8 +1004,7 @@ export class StateStore {
         () => void requireDockerAbsentSessionRetirement(proof),
         (serialized) => {
           const saved = (JSON.parse(serialized) as AppState).sessions[scope.sessionId];
-          if (saved) this.state.sessions[scope.sessionId] = saved;
-          this.dirtySessions.add(scope.sessionId);
+          this.writeSavedSession(scope.sessionId, saved);
           if (row) this.#providerLaunchIntents[scope.sessionId] = row;
         },
         'config'
@@ -939,8 +1017,8 @@ export class StateStore {
     mutate: () => void,
     validate: () => void,
     restore: (before: string) => void,
-    purpose: 'watcher' | 'provider' | 'config' | 'recovery-stopped',
-    projection?: () => string | null,
+    purpose: 'watcher' | 'provider' | 'config' | 'recovery-stopped' | 'plan-target' | 'boxed-adoption',
+    projection?: (before: string) => string | null,
     recovery?: StoppedProviderWrite
   ): void {
     if (this.#publicationUncertainty) {
@@ -953,168 +1031,87 @@ export class StateStore {
     this.saveDeb.cancel();
     const before = this.serializeState();
     if (before === null) throw new Error('Acknowledged state publication unavailable');
-    const temp = `${this.filePath}.${process.pid}.${Date.now()}.${purpose}.tmp`;
-    let fd: number | undefined;
-    let renameIssued = false;
-    let temporaryOwned = false;
+    let published = false;
     let attempted: string | null = null;
-    const close = () => {
-      const owned = fd;
-      fd = undefined;
-      if (owned !== undefined) closeSync(owned);
-    };
     try {
       mutate();
       this.saveDeb.cancel();
       this.dirty = true;
       this.ensureDir();
-      const json = projection ? projection() : this.serializeState();
+      const json = projection ? projection(before) : this.serializeState();
       if (json === null) throw new Error('Acknowledged state publication unavailable');
       attempted = json;
-      fd = openSync(temp, 'wx', 0o600);
-      temporaryOwned = true;
-      writeFileSync(fd, json, 'utf8');
-      fsyncSync(fd);
-      close();
-      validate();
-      renameIssued = true;
-      renameSync(temp, this.filePath);
-      fd = openSync(dirname(this.filePath), 'r');
-      fsyncSync(fd);
-      close();
+      try {
+        publishStateFile(this.filePath, json, recovery ? recovery.before : this.#mainDiskRevision, validate);
+      } catch (error) {
+        if (purpose !== 'boxed-adoption' || !this.confirmUncertainBoxedAdoption(error, json)) throw error;
+      }
+      published = true;
       validate();
       this.dirty = false;
-      this.#mainDiskRevision = attempted;
-      this.#mainDiskRevisionKnown = true;
-      this._resetCircuitBreaker();
+      this.confirmMainState(json);
     } catch (error) {
       restore(before);
       this.dirty = true;
-      const cleanupErrors: unknown[] = [];
-      if (fd !== undefined) {
-        try {
-          close();
-        } catch (cleanup) {
-          cleanupErrors.push(cleanup);
-        }
-      }
-      if (temporaryOwned)
-        try {
-          unlinkSync(temp);
-        } catch (cleanup) {
-          if ((cleanup as NodeJS.ErrnoException)?.code !== 'ENOENT') cleanupErrors.push(cleanup);
-        }
+      const failure = error instanceof StateFileWriteError ? error : undefined;
       const cause = Object.freeze({
-        error,
-        cleanupErrors: Object.freeze(cleanupErrors),
+        error: failure ? failure.detail : error,
+        cleanupErrors: Object.freeze(failure?.cleanupErrors ?? []),
         [purpose + 'Publication']: Object.freeze({ before, attempted }),
       });
-      if (renameIssued) {
+      if (published || failure?.uncertain) {
         const held = this.holdMainPublication(cause);
         if (recovery) recovery.uncertainty ??= held;
         throw held;
       }
-      const message =
-        purpose === 'watcher'
-          ? 'Watcher state commit unconfirmed; delivery held'
-          : purpose === 'provider'
-            ? 'Provider launch publication unconfirmed; dispatch refused'
-            : 'Configuration publication unconfirmed; save not acknowledged';
+      const message = {
+        watcher: 'Watcher state commit unconfirmed; delivery held',
+        provider: 'Provider launch publication unconfirmed; dispatch refused',
+        config: 'Configuration publication unconfirmed; save not acknowledged',
+        'recovery-stopped': 'Configuration publication unconfirmed; save not acknowledged',
+        'plan-target': 'Target saved session publication unconfirmed; plan move held',
+        'boxed-adoption': 'Boxed recovery publication unconfirmed; input held',
+      }[purpose];
       throw new AcknowledgedStateWriteError(message, cause);
     }
   }
 
-  /**
-   * Assemble JSON string with incremental per-session caching.
-   * Only dirty sessions are re-serialized; clean sessions use cached JSON fragments.
-   */
+  /** The native worker can read the new row after a lost reply. Confirm the
+   * same complete revision before restoring the console's cached old row. */
+  private confirmUncertainBoxedAdoption(error: unknown, attempted: string): boolean {
+    if (!(error instanceof StateFileWriteError) || !error.uncertain) return false;
+    const file = resolve(this.filePath);
+    if (basename(file) !== 'state.json') return false;
+    try {
+      return nativeOffice().officeConfirmMainStateRevision(dirname(file), attempted);
+    } catch (confirmationError) {
+      throw new StateFileWriteError(true, error.detail, [...error.cleanupErrors, confirmationError]);
+    }
+  }
+
+  /** Compose the native saved session table with the remaining console state. */
   private assembleStateJson(): string {
-    this.updateDirtySessionCache();
-
-    // Build sessions object from cached fragments
-    const sessionParts: string[] = [];
-    for (const [id, session] of Object.entries(this.state.sessions)) {
-      let json = this.cachedSessionJsons.get(id);
-      if (!json) {
-        // Session not in cache (loaded from disk or set via direct state mutation)
-        json = JSON.stringify(session);
-        this.cachedSessionJsons.set(id, json);
-      }
-      sessionParts.push(`${JSON.stringify(id)}:${json}`);
-    }
-
-    this.pruneStaleCacheEntries();
-
-    return this.buildPartialJson(sessionParts);
+    const state = this.state;
+    return this.savedSessions.snapshot(JSON.stringify({
+      tasks: state.tasks,
+      ralphLoop: state.ralphLoop,
+      config: state.config,
+      [PROVIDER_LAUNCH_DISK_KEY]: this.privateProviderState(),
+      globalStats: state.globalStats || undefined,
+      tokenStats: state.tokenStats || undefined,
+      cronJobs: state.cronJobs || undefined,
+      cronJobRuns: state.cronJobRuns || undefined,
+      sessionOrder: state.sessionOrder || undefined,
+      tabLayouts: state.tabLayouts,
+    }));
   }
 
-  private updateDirtySessionCache(): void {
-    // Re-serialize dirty sessions and update cache
-    for (const id of this.dirtySessions) {
-      const session = this.state.sessions[id];
-      if (session) {
-        this.cachedSessionJsons.set(id, JSON.stringify(session));
-      } else {
-        this.cachedSessionJsons.delete(id);
-      }
-    }
-    this.dirtySessions.clear();
-  }
-
-  private pruneStaleCacheEntries(): void {
-    // Prune stale cache entries (sessions removed via direct state mutation)
-    if (this.cachedSessionJsons.size > Object.keys(this.state.sessions).length) {
-      for (const cachedId of this.cachedSessionJsons.keys()) {
-        if (!(cachedId in this.state.sessions)) {
-          this.cachedSessionJsons.delete(cachedId);
-        }
-      }
-    }
-  }
-
-  private buildPartialJson(sessionParts: string[]): string {
-    // Build final JSON: sessions from cache, everything else re-serialized (tiny)
-    const sessionsJson = `{${sessionParts.join(',')}}`;
-
-    // Serialize non-session fields individually (they're small)
-    const parts: string[] = [
-      `"sessions":${sessionsJson}`,
-      `"tasks":${JSON.stringify(this.state.tasks)}`,
-      `"ralphLoop":${JSON.stringify(this.state.ralphLoop)}`,
-      `"config":${JSON.stringify(this.state.config)}`,
-      `${JSON.stringify(PROVIDER_LAUNCH_DISK_KEY)}:${JSON.stringify(this.privateProviderState())}`,
-    ];
-
-    // Optional fields
-    if (this.state.globalStats) {
-      parts.push(`"globalStats":${JSON.stringify(this.state.globalStats)}`);
-    }
-    if (this.state.tokenStats) {
-      parts.push(`"tokenStats":${JSON.stringify(this.state.tokenStats)}`);
-    }
-    if (this.state.cronJobs) {
-      parts.push(`"cronJobs":${JSON.stringify(this.state.cronJobs)}`);
-    }
-    if (this.state.cronJobRuns) {
-      parts.push(`"cronJobRuns":${JSON.stringify(this.state.cronJobRuns)}`);
-    }
-    if (this.state.sessionOrder) {
-      parts.push(`"sessionOrder":${JSON.stringify(this.state.sessionOrder)}`);
-    }
-    if (this.state.tabLayouts !== undefined) {
-      parts.push(`"tabLayouts":${JSON.stringify(this.state.tabLayouts)}`);
-    }
-
-    return `{${parts.join(',')}}`;
-  }
   private serializeState(): string | null {
     try {
       return this.assembleStateJson();
     } catch (assembleErr) {
       // Fallback to full serialization if incremental assembly fails
       console.warn('[StateStore] assembleStateJson failed, falling back to full serialize:', assembleErr);
-      this.cachedSessionJsons.clear();
-      this.dirtySessions.clear();
       try {
         return JSON.stringify({ ...this.state, [PROVIDER_LAUNCH_DISK_KEY]: this.privateProviderState() });
       } catch (err) {
@@ -1124,173 +1121,70 @@ export class StateStore {
       }
     }
   }
-  private async _doSaveAsync(): Promise<void> {
+  private prepareOrdinarySave(): string | null {
     this.assertMainPublication();
     this.saveDeb.cancel();
-    if (!this.dirty) {
-      return;
-    }
-
-    // Circuit breaker: wait out the backoff after repeated failures, then let one save through
+    if (!this.dirty) return null;
     if (this.breakerHolds()) {
       console.warn('[StateStore] Circuit breaker open - skipping save (too many consecutive failures)');
-      return;
+      return null;
     }
-
     this.ensureDir();
+    return this.serializeState();
+  }
 
-    const tempPath = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
-    const backupPath = this.filePath + '.bak';
+  private confirmMainState(json: string): void {
+    this.#mainDiskRevision = json;
+    this.#mainDiskRevisionKnown = true;
+    this._resetCircuitBreaker();
+  }
 
-    // Step 1: Serialize state (validates it's JSON-safe)
-    const json = this.serializeState();
-    if (json === null) return;
-
-    // Clear dirty flag BEFORE async I/O so mutations during write re-set it.
-    // The state snapshot is already captured in `json` above.
-    this.dirty = false;
-
-    // Step 2: Create backup via file copy (async, no read+parse+write)
-    try {
-      await access(this.filePath);
-      await copyFile(this.filePath, backupPath);
-    } catch {
-      // Backup failed or file doesn't exist yet - continue with write
+  private failedMainSave(error: unknown): void {
+    this.dirty = true;
+    const failure = error instanceof StateFileWriteError ? error : undefined;
+    if (failure?.uncertain) {
+      throw this.holdMainPublication(Object.freeze({
+        error: failure.detail,
+        cleanupErrors: Object.freeze(failure.cleanupErrors),
+      }));
     }
-
-    // Every replacement preserves the durability of previously acknowledged intents.
-    let renameIssued = false;
-    let file: FileHandle | undefined;
-    const close = async () => {
-      const original = file;
-      file = undefined; // consuming close; an error never permits a reused-FD retry.
-      if (original) await original.close();
-    };
     try {
-      file = await openAsync(tempPath, 'wx', 0o600);
-      await file.writeFile(json, 'utf8');
-      await file.sync();
-      await close();
-      renameIssued = true;
-      await rename(tempPath, this.filePath);
-      file = await openAsync(dirname(this.filePath), 'r');
-      await file.sync();
-      await close();
-      this.#mainDiskRevision = json;
-      this.#mainDiskRevisionKnown = true;
+      console.error('[StateStore] Failed to write state file:', error);
+    } catch {
+      /* Logging cannot replace the original write outcome. */
+    }
+    this.recordSaveFailure('writes');
+  }
 
-      this._resetCircuitBreaker();
-    } catch (err) {
-      try {
-        console.error('[StateStore] Failed to write state file:', err);
-      } catch {
-        /* Logging cannot replace the original write outcome. */
-      }
-      // Re-mark dirty so the data is retried on the next save cycle
-      this.dirty = true;
-
-      // Cleanup never retries a consumed descriptor or replaces the original uncertainty.
-      let cleanupError: unknown;
-      if (file) {
-        try {
-          await close();
-        } catch (cause) {
-          cleanupError = cause;
-        }
-      }
-      try {
-        await unlink(tempPath);
-      } catch (cleanup) {
-        if ((cleanup as NodeJS.ErrnoException)?.code !== 'ENOENT')
-          cleanupError = cleanupError === undefined ? cleanup : { close: cleanupError, unlink: cleanup };
-      }
-
-      if (renameIssued) throw this.holdMainPublication(Object.freeze({ error: err, cleanupError }));
-      this.recordSaveFailure('writes');
+  private async _doSaveAsync(): Promise<void> {
+    const json = this.prepareOrdinarySave();
+    if (json === null) return;
+    // Clear before dispatch so edits during the native write schedule another save.
+    this.dirty = false;
+    try {
+      await saveStateFile(this.filePath, json, this.#mainDiskRevision);
+      this.confirmMainState(json);
+    } catch (error) {
+      this.failedMainSave(error);
     }
   }
-  /**
-   * Synchronous immediate write to disk using atomic write pattern.
-   * Used by flushAll() during shutdown when async is not appropriate.
-   * Prefer saveNowAsync() for normal operation.
-   */
+
+  /** Immediate shutdown flush with the same native transaction as a scheduled save. */
   saveNow(): void {
     this.assertMainPublication();
-    // A synchronous shutdown/save must not overtake an older asynchronous snapshot.
+    // A synchronous flush must not overtake an older queued snapshot.
     if (this._saveInFlight) {
       this.save();
       return;
     }
-    this.saveDeb.cancel();
-    if (!this.dirty) {
-      return;
-    }
-
-    if (this.breakerHolds()) {
-      console.warn('[StateStore] Circuit breaker open - skipping save (too many consecutive failures)');
-      return;
-    }
-
-    this.ensureDir();
-
-    const tempPath = `${this.filePath}.${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2)}.tmp`;
-    const backupPath = this.filePath + '.bak';
-
-    const json = this.serializeState();
+    const json = this.prepareOrdinarySave();
     if (json === null) return;
-
-    // Backup via atomic copy (avoids reading entire file into memory)
     try {
-      if (existsSync(this.filePath)) {
-        copyFileSync(this.filePath, backupPath);
-      }
-    } catch {
-      // Backup failed - continue with write
-    }
-
-    let renameIssued = false;
-    let fd: number | undefined;
-    const close = () => {
-      const owned = fd;
-      fd = undefined;
-      if (owned !== undefined) closeSync(owned);
-    };
-    try {
-      fd = openSync(tempPath, 'wx', 0o600);
-      writeFileSync(fd, json, 'utf8');
-      fsyncSync(fd);
-      close();
-      renameIssued = true;
-      renameSync(tempPath, this.filePath);
-      fd = openSync(dirname(this.filePath), 'r');
-      fsyncSync(fd);
-      close();
-      // Clear dirty flag only AFTER successful write
+      publishStateFile(this.filePath, json, this.#mainDiskRevision);
       this.dirty = false;
-      this.#mainDiskRevision = json;
-      this.#mainDiskRevisionKnown = true;
-      this._resetCircuitBreaker();
-    } catch (err) {
-      try {
-        console.error('[StateStore] Failed to write state file:', err);
-      } catch {
-        /* Logging cannot replace the original write outcome. */
-      }
-      let cleanupError: unknown;
-      if (fd !== undefined) {
-        try {
-          close();
-        } catch (cause) {
-          cleanupError = cause;
-        }
-      }
-      try {
-        if (existsSync(tempPath)) unlinkSync(tempPath);
-      } catch (cleanup) {
-        cleanupError = cleanupError === undefined ? cleanup : { close: cleanupError, unlink: cleanup };
-      }
-      if (renameIssued) throw this.holdMainPublication(Object.freeze({ error: err, cleanupError }));
-      this.recordSaveFailure('writes');
+      this.confirmMainState(json);
+    } catch (error) {
+      this.failedMainSave(error);
     }
   }
 
@@ -1312,9 +1206,7 @@ export class StateStore {
         this.fenceBackupCronJobs(recovered, this.state);
         recovered.config.stateFilePath = this.filePath;
         this.saveDeb.cancel();
-        this.state = recovered;
-        this.cachedSessionJsons.clear();
-        this.dirtySessions.clear();
+        this.state = this.withSessionRecords(recovered);
         console.log('[StateStore] Successfully recovered state from backup');
         // Reset circuit breaker after successful recovery
         this._resetCircuitBreaker();
@@ -1346,40 +1238,36 @@ export class StateStore {
     return this.state;
   }
 
-  /** Returns all session states keyed by session ID. */
+  /** Returns a snapshot of all saved session states keyed by session ID. */
   getSessions() {
     return this.state.sessions;
   }
 
   /** Returns a session state by ID, or null if not found. */
   getSession(id: string) {
-    return this.state.sessions[id] ?? null;
+    return storedView<AppState['sessions'][string]>(this.savedSessions.get(id)) ?? null;
   }
 
-  /** Preserve ONLY separately owned respawn metadata, never stale Session private fields. */
-  setSessionFromOwner(session: Session, snapshot: AppState['sessions'][string], respawn: 'preserve' | 'authoritative'): void {
-    if (snapshot.id !== session.id || snapshot.owner !== session.owner) throw new Error('Original persisted Session changed');
-    const next = { ...snapshot };
-    const previous = this.state.sessions[session.id];
-    if (respawn === 'preserve' && previous) {
-      if (!Object.hasOwn(snapshot, 'respawnConfig') && previous.respawnConfig !== undefined) next.respawnConfig = previous.respawnConfig;
-      if (!Object.hasOwn(snapshot, 'respawnEnabled') && previous.respawnEnabled !== undefined) next.respawnEnabled = previous.respawnEnabled;
-    }
-    this.setSession(session.id, next);
+  private writeSavedSession(id: string, session?: AppState['sessions'][string]): void {
+    if (session === undefined) this.savedSessions.delete(id);
+    else this.savedSessions.set(id, JSON.stringify(session));
+  }
+
+  /** Carry ONLY the retired features' saved fields forward, never stale Session private fields. */
+  setSessionFromOwner(session: Session, snapshot: AppState['sessions'][string]): void {
+    this.savedSessions.setFromOwner(session.id, session.owner, JSON.stringify(snapshot), Object.keys(snapshot));
+    this.save();
   }
 
   /** Sets a session state and triggers a debounced save. */
   setSession(id: string, session: AppState['sessions'][string]) {
-    this.state.sessions[id] = session;
-    this.dirtySessions.add(id);
+    this.writeSavedSession(id, session);
     this.save();
   }
 
   /** Removes a session state and triggers a debounced save. */
   removeSession(id: string) {
-    delete this.state.sessions[id];
-    this.cachedSessionJsons.delete(id);
-    this.dirtySessions.delete(id);
+    this.writeSavedSession(id);
     this.save();
   }
 
@@ -1391,15 +1279,13 @@ export class StateStore {
    * @returns 'preserved' if demoted to stopped+pinned, 'removed' if deleted, 'absent' if no record existed.
    */
   demoteOrRemoveSession(id: string): 'preserved' | 'removed' | 'absent' {
-    const existing = this.state.sessions[id];
-    if (!existing) return 'absent';
-    if (existing.pinned === true) {
-      // Demote in place: keep identity/resume fields + pin, mark stopped, clear live runtime.
-      this.setSession(id, { ...existing, status: 'stopped', pid: null });
-      return 'preserved';
-    }
-    this.removeSession(id);
-    return 'removed';
+    const retired = this.savedSessions.retire(id);
+    if (retired !== 'absent') this.save();
+    return retired;
+  }
+
+  staleSessionCandidates(excluded: ReadonlySet<string>): StaleSession[] {
+    return this.savedSessions.stale([...excluded]);
   }
 
   /**
@@ -1409,31 +1295,18 @@ export class StateStore {
    */
   cleanupStaleSessions(activeSessionIds: Set<string>): {
     count: number;
-    cleaned: Array<{ id: string; name?: string; owner?: string }>;
+    cleaned: StaleSession[];
   } {
-    const staleIds = new Set(Object.keys(this.state.sessions).filter((sessionId) => !activeSessionIds.has(sessionId)));
+    const staleIds = new Set(this.staleSessionCandidates(activeSessionIds).map(({ id }) => id));
     return this.cleanupSessionsByIds(staleIds);
   }
 
   /** Deletes only confirmed stale session IDs, retaining records pinned after confirmation. */
   cleanupSessionsByIds(sessionIds: ReadonlySet<string>): {
     count: number;
-    cleaned: Array<{ id: string; name?: string; owner?: string }>;
+    cleaned: StaleSession[];
   } {
-    const cleaned: Array<{ id: string; name?: string; owner?: string }> = [];
-
-    for (const sessionId of sessionIds) {
-      const session = this.state.sessions[sessionId];
-      // Retired plan sources retain their history and cleanup acknowledgement.
-      // Even a malformed marker is never grounds for automatic data deletion.
-      if (!session || session.pinned === true || session.nativePlanRetiredBy !== undefined) continue;
-      cleaned.push({ id: sessionId, name: session.name, owner: session.owner });
-      delete this.state.sessions[sessionId];
-      this.cachedSessionJsons.delete(sessionId);
-      this.dirtySessions.delete(sessionId);
-      // Also clean up Ralph state for this session
-      this.ralphStates.delete(sessionId);
-    }
+    const cleaned = this.savedSessions.removeStale([...sessionIds]);
 
     if (cleaned.length > 0) {
       console.log(`[StateStore] Cleaned up ${cleaned.length} stale session(s) from state`);
@@ -1441,63 +1314,6 @@ export class StateStore {
     }
 
     return { count: cleaned.length, cleaned };
-  }
-
-  /** Returns all task states keyed by task ID. */
-  getTasks() {
-    return this.state.tasks;
-  }
-
-  /** Returns a task state by ID, or null if not found. */
-  getTask(id: string) {
-    return this.state.tasks[id] ?? null;
-  }
-
-  /** Sets a task state and triggers a debounced save. */
-  setTask(id: string, task: AppState['tasks'][string]) {
-    this.state.tasks[id] = task;
-    this.save();
-  }
-
-  /** Removes a task state and triggers a debounced save. */
-  removeTask(id: string) {
-    delete this.state.tasks[id];
-    this.save();
-  }
-
-  /** Returns the Ralph Loop state. */
-  getRalphLoopState() {
-    return this.state.ralphLoop;
-  }
-
-  /** Updates Ralph Loop state (partial merge) and triggers a debounced save. */
-  setRalphLoopState(ralphLoop: Partial<AppState['ralphLoop']>) {
-    this.state.ralphLoop = { ...this.state.ralphLoop, ...ralphLoop };
-    this.save();
-  }
-
-  // ========== Orchestrator Loop State Methods ==========
-
-  /** Returns the orchestrator loop state, or null if never initialized. */
-  getOrchestratorState() {
-    return this.state.orchestrator ?? null;
-  }
-
-  /** Updates orchestrator loop state (partial merge) and triggers a debounced save. */
-  setOrchestratorState(orchestrator: Partial<NonNullable<AppState['orchestrator']>>) {
-    if (this.state.orchestrator) {
-      this.state.orchestrator = { ...this.state.orchestrator, ...orchestrator };
-    } else {
-      // First initialization — caller must provide full state
-      this.state.orchestrator = orchestrator as NonNullable<AppState['orchestrator']>;
-    }
-    this.save();
-  }
-
-  /** Clears orchestrator state and triggers a debounced save. */
-  clearOrchestratorState() {
-    this.state.orchestrator = undefined;
-    this.save();
   }
 
   // ========== Cron Job Methods ==========
@@ -1555,14 +1371,9 @@ export class StateStore {
     const patch = structuredClone(config);
     return this.serializeWrite(() => {
       const previous = this.state.config;
-      const { respawn, ...update } = patch;
       this.acknowledgeMainState(
         () => {
-          this.state.config = {
-            ...previous,
-            ...update,
-            ...(respawn ? { respawn: { ...previous.respawn, ...respawn } } : {}),
-          };
+          this.state.config = { ...previous, ...patch };
         },
         () => {},
         () => {
@@ -1594,19 +1405,17 @@ export class StateStore {
 
   /** Returns an owner layout, or null before that owner has been migrated. */
   getTabLayout(owner: string): TabLayout | null {
-    const layouts = this.state.tabLayouts;
-    return layouts && Object.hasOwn(layouts, owner) ? layouts[owner] : null;
+    return storedView<TabLayout>(this.tabRecords.owner(owner)) ?? null;
   }
 
   /** Returns a defensive snapshot of every stored owner layout. */
   getTabLayouts(): Record<string, TabLayout> {
-    return structuredClone(this.state.tabLayouts ?? {});
+    return this.state.tabLayouts ?? {};
   }
 
   /** Validates and atomically persists one owner layout. */
   setTabLayout(owner: string, layout: TabLayout): void {
-    const validated = validateTabLayout(layout);
-    this.state.tabLayouts = { ...(this.state.tabLayouts ?? {}), [owner]: validated };
+    this.tabRecords.insert(owner, JSON.stringify(layout));
     this.save();
   }
 
@@ -1614,31 +1423,26 @@ export class StateStore {
   commitTabLayoutProjection(
     layouts: Readonly<Record<string, TabLayout>>,
     projectOrder: (latest: readonly string[]) => readonly string[]
-  ): { layouts: Record<string, TabLayout>; sessionOrder: string[] } {
-    const validated = Object.fromEntries(
-      Object.entries(layouts).map(([owner, layout]) => [owner, validateTabLayout(layout)])
-    );
-    const sessionOrder = normalizeSessionOrder(projectOrder([...(this.state.sessionOrder ?? [])]));
-    const nextLayouts = { ...(this.state.tabLayouts ?? {}), ...validated };
-
-    this.state.tabLayouts = nextLayouts;
-    this.state.sessionOrder = sessionOrder;
+  ): AppliedTabLayout {
+    const records = this.tabRecords;
+    const result = records.project(JSON.stringify(layouts), (wire) => {
+      const order = storedView<string[]>(wire) ?? [];
+      const projected = JSON.stringify(projectOrder([...order])) ?? 'null';
+      if (this.tabRecords !== records) throw new Error('The saved tab layouts changed during projection');
+      return projected;
+    });
     this.save();
-    return { layouts: structuredClone(validated), sessionOrder: [...sessionOrder] };
+    return JSON.parse(result) as AppliedTabLayout;
   }
 
   /** Resets all state to initial values and saves immediately. */
   reset(): void {
     this.assertMainPublication();
     if (this._saveInFlight) throw new Error('State write is in progress; reset refused');
-    this.state = createInitialState();
+    this.state = this.withSessionRecords(createInitialState());
     this.state.config.stateFilePath = this.filePath;
-    this.ralphStates.clear();
-    this.cachedSessionJsons.clear();
-    this.dirtySessions.clear();
     this.dirty = true;
     this.saveNow(); // Immediate save for reset operations
-    this.saveRalphStatesNow();
   }
 
   // ========== Global Stats Methods ==========
@@ -1830,135 +1634,12 @@ export class StateStore {
     return stats.daily.slice(0, days);
   }
 
-  // ========== Inner State Methods (Ralph Loop tracking) ==========
-
-  private loadRalphStates(): void {
-    try {
-      if (existsSync(this.ralphStatePath)) {
-        const data = readFileSync(this.ralphStatePath, 'utf-8');
-        const parsed = JSON.parse(data) as Record<string, RalphSessionState>;
-        for (const [sessionId, state] of Object.entries(parsed)) {
-          this.ralphStates.set(sessionId, state);
-        }
-      }
-    } catch (err) {
-      console.error('Failed to load inner states:', err);
-    }
-  }
-
-  // Debounced save for inner states
-  private saveRalphStates(): void {
-    this.ralphStateDirty = true;
-    if (this.ralphStateSaveDeb.isPending) return; // Already scheduled
-    this.ralphStateSaveDeb.schedule(() => {
-      this.saveRalphStatesNow();
-    });
-  }
-
-  /**
-   * Immediate save for inner states using atomic write pattern.
-   * Writes to temp file first, then renames to prevent corruption on crash.
-   */
-  private saveRalphStatesNow(): void {
-    this.ralphStateSaveDeb.cancel();
-    if (!this.ralphStateDirty) {
-      return;
-    }
-    // Clear dirty flag only on success to enable retry on failure
-    this.ensureDir();
-    const data = Object.fromEntries(this.ralphStates);
-    // Atomic write: write to temp file, then rename (atomic on POSIX)
-    const tempPath = this.ralphStatePath + '.tmp';
-    let json: string;
-    try {
-      json = JSON.stringify(data);
-    } catch (err) {
-      console.error('[StateStore] Failed to serialize Ralph state (circular reference or invalid data):', err);
-      // Keep dirty flag true for retry - don't throw, let caller continue
-      return;
-    }
-    try {
-      writeFileSync(tempPath, json, 'utf-8');
-      renameSync(tempPath, this.ralphStatePath);
-      // Success - clear dirty flag
-      this.ralphStateDirty = false;
-    } catch (err) {
-      console.error('[StateStore] Failed to write Ralph state file:', err);
-      // Keep dirty flag true for retry on next save
-      // Try to clean up temp file on error
-      try {
-        if (existsSync(tempPath)) {
-          unlinkSync(tempPath);
-        }
-      } catch (cleanupErr) {
-        console.warn('[StateStore] Failed to cleanup temp file during Ralph state save error:', cleanupErr);
-      }
-      // Don't throw - let caller continue, retry on next save
-    }
-  }
-
-  /** Returns inner state for a session, or null if not found. */
-  getRalphState(sessionId: string): RalphSessionState | null {
-    return this.ralphStates.get(sessionId) ?? null;
-  }
-
-  /** Sets inner state for a session and triggers a debounced save. */
-  setRalphState(sessionId: string, state: RalphSessionState): void {
-    this.ralphStates.set(sessionId, state);
-    this.saveRalphStates();
-  }
-
-  /**
-   * Updates inner state for a session (partial merge).
-   * Creates initial state if none exists.
-   * @returns The updated inner state.
-   */
-  updateRalphState(sessionId: string, updates: Partial<RalphSessionState>): RalphSessionState {
-    let state = this.ralphStates.get(sessionId);
-    if (!state) {
-      state = createInitialRalphSessionState(sessionId);
-    }
-    state = { ...state, ...updates, lastUpdated: Date.now() };
-    this.ralphStates.set(sessionId, state);
-    this.saveRalphStates();
-    return state;
-  }
-
-  /** Removes inner state for a session and triggers a debounced save. */
-  removeRalphState(sessionId: string): void {
-    if (this.ralphStates.has(sessionId)) {
-      this.ralphStates.delete(sessionId);
-      this.saveRalphStates();
-    }
-  }
-
-  /** Returns a copy of all inner states as a Map. */
-  getAllRalphStates(): Map<string, RalphSessionState> {
-    return new Map(this.ralphStates);
-  }
-
-  /** Flushes all pending saves (main and inner state). Call before shutdown. */
+  /** Flushes the pending save. Call before shutdown. */
   flushAll(): void {
-    // Save both states, catching errors to ensure both are attempted
-    let mainError: unknown = null;
-    let ralphError: unknown = null;
-
     try {
       this.saveNow();
     } catch (err) {
-      mainError = err;
       console.error('[StateStore] Error flushing main state:', err);
-    }
-
-    try {
-      this.saveRalphStatesNow();
-    } catch (err) {
-      ralphError = err;
-      console.error('[StateStore] Error flushing Ralph state:', err);
-    }
-
-    // Log summary if any errors occurred
-    if (mainError || ralphError) {
       console.warn('[StateStore] flushAll completed with errors - some state may not be persisted');
     }
   }

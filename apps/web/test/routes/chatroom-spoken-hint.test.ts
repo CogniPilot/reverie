@@ -21,6 +21,7 @@ import { registerChatroomRoutes } from '../../src/web/routes/chatroom-routes.js'
 import { OwnerAuthStore } from '../../src/owner-auth/store.js';
 import { OwnerAuthService } from '../../src/owner-auth/service.js';
 import { registerOwnerRoutes } from '../../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from '../helpers/console-sign-in.js';
 import { OWNER_COOKIE, registerOwnerPolicy } from '../../src/owner-auth/policy.js';
 import { ownerVerifier } from '../../src/owner-auth/marks.js';
 import * as admin from '../../src/owner-auth/admin.js';
@@ -56,7 +57,8 @@ describe('spoken-turn hint on delivery', () => {
         isCapabilityRequest: () => false,
         relations: { known: () => true, related: (a, b) => a === b, upward: () => false, keeper: () => false } as never,
       });
-      registerOwnerRoutes(fastify, auth, false);
+      registerOwnerRoutes(fastify, auth);
+    registerConsoleSignIn(fastify, auth, false);
       service = new ChatroomService({
         file,
         getSession: (id) => c.sessions.get(id),
@@ -76,6 +78,7 @@ describe('spoken-turn hint on delivery', () => {
       carried.set(id, recordCarried(s as never, () => service));
       ctx.sessions.set(id, s as never);
     }
+    await service.init();
     roomId = service.createRoom('r1', undefined).id;
     service.addMember(roomId, ALPHA, { voice: true });
     service.addMember(roomId, BETA);

@@ -38,13 +38,15 @@ import {
   FIRST_RUN_MAX_MS,
   FIRST_RUN_MAX_ATTEMPTS,
   FIRST_RUN_RETRY_MS,
+  CROSS_ACCOUNT_SCREEN_IDS,
 } from '../src/session-first-run-screens.js';
 import {
   PlanMoveComposerNotReady,
   planMoveComposerWaitContinues,
-  PLAN_MOVE_COMPOSER_WAIT_MS,
-  PLAN_MOVE_FIRST_RUN_GRACE_MS,
 } from '../src/plan-move.js';
+
+const PLAN_MOVE_COMPOSER_WAIT_MS = 120_000;
+const PLAN_MOVE_FIRST_RUN_GRACE_MS = 60_000;
 
 const THEME = [
   ' Welcome to Claude Code',
@@ -577,6 +579,18 @@ describe('a plan move waiting on a candidate that is not at its composer', () =>
 });
 
 describe('Session first-run screen scan', () => {
+  it('requires a matching inner provider selection for each boxed hold observation', () => {
+    const scan = new FirstRunScan();
+    const screen = 'This session belongs to another account.\n\n ❯ 1. Exit Claude Code\n' +
+      '   2. Change login\n   3. Copy to new account and continue\n';
+    const options = { crossAccount: 'ask' as const, composerMark: 'shift+tab', composerGlyph: '❯' };
+    const observe = (at: number, selection: string) => scan.observeDecision(at, 'boxed provider', screen, options,
+      JSON.stringify({ purpose: 'reverie-boxed-decision-v1', selection }));
+    expect(observe(1000, 'exit')).toEqual({ heldMs: 0, expired: false });
+    expect(observe(6000, 'exit')).toEqual({ heldMs: 5000, expired: false });
+    expect(observe(8000, 'copy')).toBeNull();
+    expect(observe(9000, 'exit')).toEqual({ heldMs: 0, expired: false });
+  });
   afterEach(() => vi.useRealTimers());
 
   /** How long the scan waits before it reads the pane again by itself. */
@@ -786,10 +800,12 @@ function scanAfter(frames: string[], options: { attached?: boolean; until?: numb
 }
 
 describe('a decision screen has one standing answer', () => {
-  it('leaves no row that only reports a decision', () => {
-    // A row is answered, or it is a credential prompt. A decision that waits for the owner cannot be written.
+  it('leaves no row that only reports a decision, except the cross-account screens the owner answers', () => {
+    // A row is answered, or it is a credential prompt. The cross-account rows only report as written; the standing
+    // answer `copy` (the default) answers them, and only an explicit `ask` leaves them reported.
     for (const screen of PROVIDER_SCREENS)
-      if (screen.answer.kind === 'report') expect(screen.answer.reason).toBe('credential');
+      if (screen.answer.kind === 'report')
+        expect(screen.answer.reason === 'credential' || (CROSS_ACCOUNT_SCREEN_IDS as readonly string[]).includes(screen.id)).toBe(true);
   });
 
   it('confirms "No (recommended)" on the API key question, so a key found in the environment is never billed', () => {

@@ -16,6 +16,10 @@ import type { ChatRoom } from '../../src/chatroom-store.js';
 import { NOW, RESEND_PLACEHOLDER_FAINT, frame } from './claude-model-frames.js';
 
 export const HOUR = 3_600_000;
+export const GOAL_STOP_CLAUSE =
+  ' Follow coordinator order. Skip wait:* cards. If a card is blocked, needs the owner or awaits review, merge or capacity, leave it open and continue the next permitted independent task. Stop if none remains. Report the dependency once (reverie agent chat say --room reverie).';
+export const GOAL_RESUME_LINE =
+  'Reverie: your goal is still set. Check your Board (reverie board show --mine --status doing,todo).' + GOAL_STOP_CLAUSE;
 
 export function issue(id: string, fields: Partial<Issue> = {}): Issue {
   return {

@@ -1,5 +1,5 @@
 //! Persisted provider thread codecs. Selecting a codec grants no runtime authority.
-use crate::js_json::{self, Object, ParseError, Value};
+use crate::js_json::{self, Object, ParseError, Value, truthy};
 use reverie_core::chat_message::trim;
 use serde::{Deserialize, Serialize, de::value::StrDeserializer};
 
@@ -15,7 +15,7 @@ pub enum Profile {
 
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-enum Reboot {
+pub(crate) enum Reboot {
     NativeRequired,
     NativeOrNew,
     PersistentRecord,
@@ -24,7 +24,7 @@ enum Reboot {
 #[derive(Deserialize)]
 pub struct RebootProtocol {
     pub(crate) profile: Option<Profile>,
-    reboot: Option<Reboot>,
+    pub(crate) reboot: Option<Reboot>,
 }
 
 static EMPTY_TARGET: Value = Value::String(Vec::new());
@@ -45,16 +45,6 @@ pub(crate) fn parse_object(wire: &str) -> Result<Object, ParseError> {
     match js_json::parse(wire, 128)? {
         Value::Object(object) => Ok(object),
         _ => Err(ParseError::Syntax),
-    }
-}
-
-pub(crate) fn truthy(value: &Value) -> bool {
-    match value {
-        Value::Null => false,
-        Value::Bool(value) => *value,
-        Value::Number(value) => *value != 0.0 && !value.is_nan(),
-        Value::String(value) => !value.is_empty(),
-        Value::Array(_) | Value::Object(_) => true,
     }
 }
 
@@ -101,7 +91,7 @@ impl Profile {
             config.set(RESUME, value.clone());
         }
         if self == Self::NestedResume {
-            let mut provider = spread(state.get(CODEX));
+            let mut provider = Object::spread(state.get(CODEX));
             replace(&mut provider, RESUME, nested(state));
             config.set(CODEX, Value::Object(provider));
         } else if let Some(value) = state.get(CODEX) {
@@ -146,25 +136,6 @@ fn forkable(state: &Object) -> Option<&Value> {
     matches!(value, Value::String(text) if !text.is_empty()).then_some(value)
 }
 
-fn spread(value: Option<&Value>) -> Object {
-    let mut result = Object::default();
-    match value {
-        Some(Value::Object(object)) => return object.clone(),
-        Some(Value::Array(items)) => {
-            for (index, value) in items.iter().enumerate() {
-                result.set(&index.to_string(), value.clone());
-            }
-        }
-        Some(Value::String(units)) => {
-            for (index, unit) in units.iter().enumerate() {
-                result.set(&index.to_string(), Value::String(vec![*unit]));
-            }
-        }
-        _ => {}
-    }
-    result
-}
-
 fn replace(object: &mut Object, name: &str, value: Option<&Value>) {
     match value {
         Some(value) => object.set(name, value.clone()),
@@ -197,7 +168,7 @@ impl RebootProtocol {
         }
     }
 
-    fn select<'a>(&self, state: &'a Object) -> Option<(Profile, &'a Value)> {
+    pub(crate) fn select<'a>(&self, state: &'a Object) -> Option<(Profile, &'a Value)> {
         let reboot = self.reboot?;
         let profile = match reboot {
             Reboot::PersistentRecord => Profile::ConversationChain,

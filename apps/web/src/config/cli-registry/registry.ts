@@ -35,6 +35,7 @@ import { dataPath } from '../instance.js';
 import type { CliEntry, CliId, CliRegistryFile } from './types.js';
 import { CliEntrySchema } from './schema.js';
 import { STOCK_CLIS } from './stock.js';
+import { nativeOffice } from '../../owner-auth/native-module.js';
 
 /** Construct a validated CliId. Throws if `raw` is not a well-formed id — call at API boundaries. */
 export function asCliId(raw: string): CliId {
@@ -56,34 +57,6 @@ function filePath(): string {
  */
 export function registryFilePath(): string {
   return filePath();
-}
-
-/**
- * Keys that must never be merged out of a hand-editable JSON file.
- *
- * `JSON.parse` produces `__proto__` as an ORDINARY own property, but `result[key] = …` on a
- * plain object walks the setter chain and would set the merged object's PROTOTYPE instead.
- * Not exploitable today — every merged entry is spread into `{ ...merged, id, stock }` and
- * then Zod-parsed before anything reads it, which drops the effect — but "not exploitable
- * because of what a caller happens to do afterwards" is a property that quietly stops
- * holding. A `continue` in the loop that reads the file is the cheap end of that trade.
- */
-const UNMERGEABLE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-
-/** Plain-object deep merge: nested objects merge key-wise, arrays and primitives replace. */
-function deepMerge<T>(base: T, override: unknown): T {
-  if (override === null || typeof override !== 'object' || Array.isArray(override)) {
-    return (override === undefined ? base : (override as T)) ?? base;
-  }
-  if (base === null || typeof base !== 'object' || Array.isArray(base)) {
-    return override as T;
-  }
-  const result: Record<string, unknown> = { ...(base as Record<string, unknown>) };
-  for (const [key, value] of Object.entries(override as Record<string, unknown>)) {
-    if (UNMERGEABLE_KEYS.has(key)) continue;
-    result[key] = deepMerge((base as Record<string, unknown>)[key], value);
-  }
-  return result as T;
 }
 
 export interface LoadResult {
@@ -163,19 +136,25 @@ export function resolveRegistry(stock: CliEntry[], file: CliRegistryFile | null,
   for (const stockEntry of stock) {
     const id = stockEntry.id as string;
     const override = overrides[id];
-    const merged = override ? deepMerge(stockEntry, override) : stockEntry;
-    const launchOverride = override && typeof override === 'object' ? (override as { launch?: Record<string, unknown> }).launch : undefined;
-    if (merged.launch.resumeSelection && launchOverride && Array.isArray(launchOverride.variants) && !('resumeSelection' in launchOverride)) {
-      merged.launch = { ...merged.launch, resumeSelection: undefined };
+    let merged: unknown = stockEntry;
+    if (override) {
+      try {
+        merged = JSON.parse(nativeOffice().officeMergeCliDefinition(JSON.stringify(stockEntry), JSON.stringify(override)));
+      } catch {
+        warnings.push(`Override for stock CLI "${id}" failed validation; using the shipped definition.`);
+        entries.push(stockEntry);
+        continue;
+      }
     }
     // `stock: true` is forced here rather than read from the merged object, so an override
     // can never flip a custom entry's provenance or vice versa.
-    const parsed = CliEntrySchema.safeParse({ ...merged, id, stock: true });
-    if (parsed.success) {
+    const parsed = CliEntrySchema.safeParse({ ...(merged as object), id, stock: true });
+    const refused = parsed.success && override ? nativeOffice().officeCliScreenPatternError(JSON.stringify(parsed.data)) : undefined;
+    if (parsed.success && !refused) {
       entries.push(parsed.data as CliEntry);
     } else {
       warnings.push(
-        `Override for stock CLI "${id}" failed validation; using the shipped definition. ${parsed.error.message}`
+        `Override for stock CLI "${id}" failed validation; using the shipped definition. ${parsed.success ? refused : parsed.error.message}`
       );
       entries.push(stockEntry);
     }
@@ -186,10 +165,11 @@ export function resolveRegistry(stock: CliEntry[], file: CliRegistryFile | null,
     // Same forcing in the other direction: a custom entry claiming `stock: true` cannot
     // shadow or impersonate a shipped one.
     const parsed = CliEntrySchema.safeParse({ ...(raw as object), id, stock: false });
-    if (parsed.success) {
+    const refused = parsed.success ? nativeOffice().officeCliScreenPatternError(JSON.stringify(parsed.data)) : undefined;
+    if (parsed.success && !refused) {
       entries.push(parsed.data as CliEntry);
     } else {
-      warnings.push(`Custom CLI "${id}" failed validation and was dropped. ${parsed.error.message}`);
+      warnings.push(`Custom CLI "${id}" failed validation and was dropped. ${parsed.success ? refused : parsed.error.message}`);
     }
   }
 

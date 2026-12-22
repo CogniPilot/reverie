@@ -34,13 +34,13 @@ function methodBody(signature: string): string {
   return sessionUi.slice(start, sessionUi.indexOf('\n  },', start));
 }
 
-const TABS = ['respawn', 'context', 'ralph', 'summary'];
+const TABS = ['limits', 'context', 'summary'];
 
 describe('Session Options modal structure', () => {
   it('keeps every element openSessionOptions and switchOptionsTab touch by id', () => {
     const modal = optionsModal();
     const ids = new Set<string>();
-    for (const sig of ['openSessionOptions(sessionId)', 'switchOptionsTab(tabName)', 'getRalphConfig()']) {
+    for (const sig of ['openSessionOptions(sessionId)', 'switchOptionsTab(tabName)']) {
       for (const m of methodBody(sig).matchAll(/getElementById\('([A-Za-z0-9_-]+)'\)/g)) ids.add(m[1]);
     }
     // openSessionOptions also drives elements outside this modal (tabs, toasts);
@@ -62,24 +62,20 @@ describe('Session Options modal structure', () => {
     // switchOptionsTab queries the rail by THIS class; `.modal-tab-btn` here
     // would silently stop the active marker from moving.
     expect(methodBody('switchOptionsTab(tabName)')).toContain("'#sessionOptionsModal .set-rail-item'");
-    expect(methodBody('openSessionOptions(sessionId)')).toContain('.set-rail-item[data-tab="ralph"]');
   });
 
   it('opens with exactly one section visible, the rest hidden', () => {
     const modal = optionsModal();
     const visible = TABS.filter((t) => modal.includes(`<section class="set-section" id="${t}-tab"`));
-    expect(visible).toEqual(['respawn']);
-    for (const t of TABS.filter((t) => t !== 'respawn')) {
+    expect(visible).toEqual(['limits']);
+    for (const t of TABS.filter((t) => t !== 'limits')) {
       expect(modal).toContain(`<section class="set-section hidden" id="${t}-tab"`);
     }
   });
 
   it('keeps the Claude-only rail entries marked, so external CLIs lose them', () => {
     const modal = optionsModal();
-    for (const tab of ['respawn', 'ralph']) {
-      const entry = modal.match(new RegExp(`<button[^>]*data-tab="${tab}"[^>]*>`))?.[0] ?? '';
-      expect(entry, `${tab} rail entry`).toContain('data-claude-only');
-    }
+    expect(modal.match(/<button[^>]*data-tab="limits"[^>]*>/)?.[0] ?? '', 'limits rail entry').toContain('data-claude-only');
     expect(modal.match(/<button[^>]*data-tab="context"[^>]*>/)?.[0]).not.toContain('data-claude-only');
   });
 

@@ -143,13 +143,14 @@ function fixture() {
         resources: null,
         provider: { kind: 'absent' },
         credentialDigest: null,
+        neverStarted: true,
       };
     }),
     observeDestination: vi.fn(async () => (destination ? structuredClone(destination) : null)),
     start: vi.fn(async () => {
       expect(row?.phase).toBe('start-issued');
       expect(row?.destination?.containerId).toBe(destCid);
-      destination = { ...destination!, state: 'running' };
+      destination = { ...destination!, state: 'running', neverStarted: undefined };
     }),
     configureResources: vi.fn(async () => {
       expect(row?.phase).toBe('resources-issued');
@@ -346,7 +347,7 @@ describe('owned boxed Docker employee continuation', () => {
     'DOCKER_CONTINUATION_CREATE_DEPENDENCY_MISSING',
     'DOCKER_CONTINUATION_CREATE_NAME_CONFLICT',
     'DOCKER_CONTINUATION_CREATE_UNCONFIRMED',
-  ])('preserves typed create cause %s without granting another effect', async (code) => {
+  ])('preserves typed create cause %s; only the same request sent again creates, once, under the same name', async (code) => {
     const f = fixture();
     f.engine.createDestination.mockImplementationOnce(async () => {
       throw new DockerEmployeeContinuationError(code);
@@ -357,30 +358,35 @@ describe('owned boxed Docker employee continuation', () => {
       code,
       allowedActions: ['observe'],
     });
-    expect(await f.make().begin(eid, f.request, f.authority)).toMatchObject({
+    // A read issues nothing.
+    expect(await f.make().observe(eid, oid, f.authority)).toMatchObject({
       state: 'held',
       phase: 'destination-issued',
-      allowedActions: ['observe'],
+      code: 'DOCKER_CONTINUATION_DESTINATION_NOT_CREATED',
+      allowedActions: ['observe', 'continue'],
     });
     expect(f.engine.createDestination).toHaveBeenCalledOnce();
     expect(f.engine.start).not.toHaveBeenCalled();
-    expect(f.provider.launch).not.toHaveBeenCalled();
+    // No container exists, so the request sent again makes it. The engine's create is by the operation's fixed
+    // name (`DockerEmployeeEngine.#createDestination`), so a create that did happen refuses a second one.
+    expect(await f.make().begin(eid, f.request, f.authority)).toMatchObject({ state: 'ready', phase: 'ready' });
+    expect(f.engine.createDestination).toHaveBeenCalledTimes(2);
+    expect(f.provider.launch).toHaveBeenCalledOnce();
   });
-  it('a genuinely unknown create stays held after a fresh service and never creates again', async () => {
-    const f = fixture();
-    f.engine.createDestination.mockImplementationOnce(async () => {
+  it('a create that was accepted after its answer was lost is found, and never made a second time', async () => {
+    const f = fixture(),
+      original = f.engine.createDestination.getMockImplementation()!;
+    f.engine.createDestination.mockImplementationOnce(async (...args: unknown[]) => {
+      await (original as (...values: unknown[]) => Promise<void>)(...args);
       throw Error('unknown accepted create');
     });
     expect(await f.service.begin(eid, f.request, f.authority)).toMatchObject({
       state: 'held',
       phase: 'destination-issued',
     });
-    expect(await f.make().begin(eid, f.request, f.authority)).toMatchObject({
-      state: 'held',
-      phase: 'destination-issued',
-    });
+    expect(await f.make().begin(eid, f.request, f.authority)).toMatchObject({ state: 'ready', phase: 'ready' });
     expect(f.engine.createDestination).toHaveBeenCalledOnce();
-    expect(f.engine.start).not.toHaveBeenCalled();
+    expect(f.engine.start).toHaveBeenCalledOnce();
   });
   it('unknown provider outcome never launches twice, including after service reconstruction', async () => {
     const f = fixture();
@@ -1037,6 +1043,30 @@ describe('a launch that cannot work, and one that died at once', () => {
     f.setDestination({ ...f.destination()!, provider: { kind: 'absent' } });
     expect((await f.service.observe(eid, oid, f.authority)).providerExit).toBeUndefined();
   });
+  it('offers recovery for an exited ready provider without holding the rebuild interlock', async () => {
+    const f = fixture();
+    expect(await f.service.begin(eid, f.request, f.authority)).toMatchObject({ state: 'ready', phase: 'ready' });
+    const exit = { status: 1, signal: null, lines: ['Pane exited.'] };
+    const started = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    f.engine.observeDestination.mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return { ...f.destination()!, provider: { kind: 'exited', exit } };
+    });
+    const observed = f.service.observe(eid, oid, f.authority);
+    await started.promise;
+    expect(f.service.flightActive(eid)).toBe(false);
+    release.resolve();
+    expect(await observed).toMatchObject({
+      phase: 'ready',
+      state: 'held',
+      code: 'DOCKER_CONTINUATION_PROVIDER_UNCONFIRMED',
+      allowedActions: ['observe', 'rebuild-preview'],
+      providerExit: exit,
+    });
+    expect(f.provider.launch).toHaveBeenCalledOnce();
+  });
   it('a retained dead pane before any launch is still a foreign provider', async () => {
     const f = fixture();
     const start = f.engine.start.getMockImplementation()!;
@@ -1215,6 +1245,89 @@ describe('limits put back without stopping a laptop', () => {
     f.revoke();
     await expect(f.service.repair(eid, oid, f.authority)).rejects.toThrow('revoked');
     expect(repairResources).not.toHaveBeenCalled();
+  });
+});
+
+describe('a create or start recorded as issued that left nothing behind', () => {
+  // The office's own words for what the pool read before a create throws on a busy box (docker-engine-command.ts
+  // `ResourceProbeReadRace`, wrapped by the resource controller after its repeated reads).
+  const lostRead = () => new DockerEmployeeContinuationError('DOCKER_RESOURCE_PROBE_PROCESS_EXITED', 409);
+
+  it('holds a create whose pool read failed as retryable, and the same request sent again makes the laptop', async () => {
+    const f = fixture();
+    f.engine.createDestination.mockImplementationOnce(async () => {
+      throw lostRead();
+    });
+    const first = await f.service.begin(eid, f.request, f.authority);
+    expect(first).toMatchObject({
+      state: 'held',
+      phase: 'destination-issued',
+      code: 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED',
+    });
+    expect(first.allowedActions).toEqual(['observe', 'continue']);
+    expect(f.destination()).toBeNull();
+    // A read issues nothing, and says what the request sent again does.
+    const seen = await f.service.observe(eid, oid, f.authority);
+    expect(seen).toMatchObject({ state: 'held', code: 'DOCKER_CONTINUATION_DESTINATION_NOT_CREATED' });
+    expect(seen.allowedActions).toEqual(['observe', 'continue']);
+    expect(f.engine.createDestination).toHaveBeenCalledOnce();
+    // The supervisor's or the owner's continue, in a new office process too.
+    expect(await f.make().begin(eid, f.request, f.authority)).toMatchObject({ state: 'ready', phase: 'ready' });
+    expect(f.engine.createDestination).toHaveBeenCalledTimes(2);
+    expect(f.engine.start).toHaveBeenCalledOnce();
+    expect(f.provider.launch).toHaveBeenCalledOnce();
+  });
+
+  it('issues one create again per request, and a create that fails again stays retryable', async () => {
+    const f = fixture();
+    f.engine.createDestination.mockImplementation(async () => {
+      throw lostRead();
+    });
+    await f.service.begin(eid, f.request, f.authority);
+    const again = await f.service.begin(eid, f.request, f.authority);
+    expect(again).toMatchObject({ state: 'held', phase: 'destination-issued' });
+    expect(again.allowedActions).toContain('continue');
+    expect(f.engine.createDestination).toHaveBeenCalledTimes(2);
+  });
+
+  it('starts again a laptop that was recorded as started and never ran', async () => {
+    const f = fixture();
+    f.engine.start.mockImplementationOnce(async () => {
+      throw Error('start answer lost');
+    });
+    expect(await f.service.begin(eid, f.request, f.authority)).toMatchObject({
+      state: 'held',
+      phase: 'start-issued',
+    });
+    const seen = await f.service.observe(eid, oid, f.authority);
+    expect(seen).toMatchObject({ state: 'held', code: 'DOCKER_CONTINUATION_START_NOT_ISSUED' });
+    expect(seen.allowedActions).toEqual(['observe', 'continue']);
+    expect(f.engine.start).toHaveBeenCalledOnce();
+    expect(await f.make().begin(eid, f.request, f.authority)).toMatchObject({ state: 'ready', phase: 'ready' });
+    expect(f.engine.start).toHaveBeenCalledTimes(2);
+  });
+
+  it('never starts again a laptop that ran and stopped', async () => {
+    const f = fixture();
+    f.engine.start.mockImplementationOnce(async () => {
+      f.setDestination({ ...f.destination()!, state: 'stopped', neverStarted: undefined });
+      throw Error('exited at once');
+    });
+    await f.service.begin(eid, f.request, f.authority);
+    const again = await f.service.begin(eid, f.request, f.authority);
+    expect(again).toMatchObject({ state: 'held', code: 'DOCKER_CONTINUATION_START_UNCONFIRMED' });
+    expect(again.allowedActions).toEqual(['observe']);
+    expect(f.engine.start).toHaveBeenCalledOnce();
+  });
+
+  it('a lost container after its creation was recorded is not made again', async () => {
+    const f = fixture();
+    expect(await f.service.begin(eid, f.request, f.authority)).toMatchObject({ state: 'ready' });
+    f.setDestination(null as unknown as DockerContainerObservation);
+    const held = await f.service.begin(eid, f.request, f.authority);
+    expect(held).toMatchObject({ code: 'DOCKER_CONTINUATION_DESTINATION_UNCONFIRMED' });
+    expect(held.allowedActions).toEqual(['observe']);
+    expect(f.engine.createDestination).toHaveBeenCalledOnce();
   });
 });
 

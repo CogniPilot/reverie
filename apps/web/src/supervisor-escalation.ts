@@ -20,9 +20,12 @@
  * on the employee.
  */
 import type { SupervisorActionResult, SupervisorAuditEntry, SupervisorReport } from './employee-supervisor.js';
+import { OWNER_DECISION_SCREEN } from './employee-supervisor-policy.js';
+import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
 import type { PlanMoveActor } from './plan-fallback.js';
 import { limitPromptSurface, paneRefusesCommand } from './employee-model-policy.js';
 import { MOVE_IN_FLIGHT } from './plan-fallback-policy.js';
+import { nativeOffice, type NativeCrossAccountCopyStep } from './owner-auth/native-module.js';
 import {
   agentDid,
   barredFixers,
@@ -91,6 +94,26 @@ export interface EscalationInputResult {
   readonly outcome: 'done' | 'refused' | 'busy';
   readonly detail?: string;
 }
+
+interface CopyOffer {
+  readonly id: string;
+  readonly step: NativeCrossAccountCopyStep;
+  phase: 'ready' | 'issuing' | 'spent';
+}
+
+interface HeldCopyDecision {
+  readonly grantId: string;
+  readonly scope: CrossAccountCopyDecision;
+  offer?: CopyOffer;
+}
+
+interface CopyDecisionView {
+  readonly decisionId: string;
+  readonly prompt: string;
+  readonly choice: 'copy';
+}
+
+type CopyDecisionResult = EscalationInputResult | { readonly outcome: 'unconfirmed'; readonly detail: string };
 export type EscalationPlanRow = Omit<EscalationPlan, 'current'>;
 /** How a plan move the agent asked for was taken: begun (`moveId`), or `queued` behind another move of the office. */
 export interface EscalationPlanMoveResult {
@@ -137,7 +160,8 @@ export interface SupervisorEscalationPorts {
   /** The supervisor's own rebuild step for this employee (`EmployeeSupervisor.requestRebuild`). */
   rebuild(employeeId: string): Promise<SupervisorActionResult>;
   /** Type one key into this session's terminal (`typeEscalationKey`). */
-  input(sessionId: string, key: EscalationKey): Promise<EscalationInputResult>;
+  input(sessionId: string, key: EscalationKey, current: () => boolean): Promise<EscalationInputResult>;
+  captureCopyDecision?(sessionId: string): CrossAccountCopyDecision | undefined;
   newId(): string;
   load(): EscalationState;
   save(state: EscalationState): Promise<void>;
@@ -198,6 +222,7 @@ export class SupervisorEscalations {
   readonly #grantUses = new Map<string, number>();
   readonly #unstaffed = new Map<string, number>();
   readonly #healthySince = new Map<string, number>();
+  readonly #copyDecisions = new Map<string, HeldCopyDecision>();
   /** Escalations whose own plan move request is being made right now. */
   readonly #requesting = new Set<string>();
   /** Keys being typed into a terminal right now. */
@@ -390,6 +415,7 @@ export class SupervisorEscalations {
     before: readonly EscalationStep[],
     now: number
   ): void {
+    const copy = report.code === OWNER_DECISION_SCREEN ? this.ports.captureCopyDecision?.(employee.sessionId) : undefined;
     const escalation: SupervisorEscalation = {
       id: this.ports.newId(),
       ...(employee.owner !== undefined ? { owner: employee.owner } : {}),
@@ -414,6 +440,7 @@ export class SupervisorEscalations {
       before: before.slice(-8),
       steps: [{ at: now, kind: 'opened', detail: trigger }],
     };
+    if (copy) this.#copyDecisions.set(escalation.id, { grantId: escalation.grant.id, scope: copy });
     this.#set({ escalations: [...this.#state.escalations, escalation] });
     this.#record(escalation, 'supervisor_escalation_open', { trigger, fixer: fixer.name, fixerId: fixer.employeeId });
     this.#record(escalation, 'supervisor_escalation_grant', {
@@ -422,6 +449,12 @@ export class SupervisorEscalations {
       granteeSession: fixer.sessionId,
       granteeGeneration: fixer.sessionGeneration,
       permissions: escalation.grant.permissions,
+    });
+    if (copy) this.#record(escalation, 'supervisor_escalation_copy_grant', {
+      grantId: escalation.grant.id,
+      granteeSession: fixer.sessionId,
+      targetSession: employee.sessionId,
+      targetGeneration: employee.sessionGeneration,
     });
     this.ports.log(
       `[escalation] ${employee.name} (${employee.employeeId}): ${trigger}; ${fixer.name} is asked to look into it ` +
@@ -485,6 +518,7 @@ export class SupervisorEscalations {
       { kind: 'closed', outcome, detail: `${by}: ${redact(reason, 200)}; ${escalation.fixer.name} did: ${did}` }
     );
     this.#replace(closed);
+    this.#copyDecisions.delete(closed.id);
     if (noEffect) this.#askAnother(closed, did, now);
     else {
       this.#coolDown(escalation.employeeId, escalation.fingerprint, now + cooldownAfter(outcome, this.policy));
@@ -724,11 +758,85 @@ export class SupervisorEscalations {
   }
 
   /** What the agent (or the owner) reads: the escalation, the brief and the plans. */
-  read(id: string, caller: EscalationCaller): { escalation: EscalationView; brief: string; plans: EscalationPlan[] } {
+  read(id: string, caller: EscalationCaller): {
+    escalation: EscalationView; brief: string; plans: EscalationPlan[]; decision?: CopyDecisionView;
+  } {
     const escalation = this.#authorize(id, caller);
     const employee = this.ports.employees().find((row) => row.employeeId === escalation.employeeId);
     const report = this.ports.reports(escalation.owner).find((row) => row.employeeId === escalation.employeeId);
-    return { escalation: view(escalation), brief: this.brief(id, report), plans: this.#plansFor(employee) };
+    const decision = caller.kind === 'agent' && report?.condition !== 'healthy' && escalation.healthySince === undefined
+      ? this.#offerCopy(escalation, employee)
+      : undefined;
+    const brief = this.brief(id, report);
+    return {
+      escalation: view(escalation),
+      brief: decision ? `${brief}\nCurrent decision is ${decision.prompt}. Copy with decisionId ${decision.decisionId}.` : brief,
+      plans: this.#plansFor(employee),
+      ...(decision ? { decision } : {}),
+    };
+  }
+
+  #offerCopy(escalation: SupervisorEscalation, employee: EscalationEmployee | undefined): CopyDecisionView | undefined {
+    const held = this.#copyDecisions.get(escalation.id);
+    if (!held || !sameBinding(escalation, employee) || !this.#copyGrantCurrent(escalation, held)) return;
+    if (held.offer?.phase === 'issuing') return;
+    const step = held.scope.read();
+    if (!step) return;
+    if (!held.offer || !sameCopyStep(held.offer.step, step))
+      held.offer = { id: this.ports.newId(), step, phase: 'ready' };
+    return held.offer.phase === 'ready'
+      ? { decisionId: held.offer.id, prompt: step.label, choice: 'copy' }
+      : undefined;
+  }
+
+  #copyGrantCurrent(escalation: SupervisorEscalation, held: HeldCopyDecision) {
+    return held.grantId === escalation.grant.id && escalation.grant.permissions.includes('input') &&
+      escalation.grant.revokedAt === undefined &&
+      this.ports.settings(escalation.owner).enabled && this.ports.now() < escalation.deadlineAt;
+  }
+
+  async copyDecision(id: string, caller: EscalationCaller, decisionId: string): Promise<CopyDecisionResult> {
+    const escalation = this.#authorize(id, caller, 'input');
+    this.#refuseWhileHealthy(escalation);
+    const held = this.#copyDecisions.get(id);
+    const offer = held?.offer;
+    if (!held || !offer || offer.id !== decisionId || offer.phase !== 'ready' ||
+        !this.#copyTargetCurrent(escalation, held) || !sameCopyStep(offer.step, held.scope.read()))
+      return { outcome: 'refused', detail: 'The held decision has changed or its step was already used. Read the escalation again.' };
+    offer.phase = 'issuing';
+    this.#typing++;
+    let result: CopyDecisionResult;
+    try {
+      const sent = await held.scope.press(offer.step, () => this.#copyCallerCurrent(id, caller, held));
+      result = sent === 'written'
+        ? { outcome: 'done', detail: 'One Copy step reached the provider. Read the current decision before continuing.' }
+        : sent === 'refused'
+          ? { outcome: 'refused', detail: 'The Copy step was refused before input. Read the escalation again.' }
+          : { outcome: 'unconfirmed', detail: 'The Copy step could not be confirmed. Read the current decision before continuing.' };
+    } catch {
+      result = { outcome: 'unconfirmed', detail: 'The Copy step could not be confirmed. Inspect the decision before continuing.' };
+    } finally {
+      offer.phase = 'spent';
+      this.#typing--;
+    }
+    if (result.outcome === 'refused') held.offer = undefined;
+    this.#acted(escalation.id, 'decision-copy', result);
+    return result;
+  }
+
+  #copyTargetCurrent(escalation: SupervisorEscalation, held: HeldCopyDecision): boolean {
+    const employee = this.ports.employees().find((row) => row.employeeId === escalation.employeeId);
+    return this.#copyGrantCurrent(escalation, held) && sameBinding(escalation, employee);
+  }
+
+  #copyCallerCurrent(id: string, caller: EscalationCaller, held: HeldCopyDecision): boolean {
+    try {
+      const escalation = this.#authorize(id, caller, 'input');
+      this.#refuseWhileHealthy(escalation);
+      return this.#copyDecisions.get(id) === held && this.#copyTargetCurrent(escalation, held);
+    } catch {
+      return false;
+    }
   }
 
   /** Type `compact` or `escape` into the employee's terminal, as the office types its own commands. */
@@ -736,10 +844,21 @@ export class SupervisorEscalations {
     const escalation = this.#authorize(id, caller, 'input');
     this.#refuseWhileHealthy(escalation);
     const employee = this.ports.employees().find((row) => row.employeeId === escalation.employeeId)!;
+    const current = () => {
+      try {
+        const grant = this.#authorize(id, caller, 'input');
+        this.#refuseWhileHealthy(grant);
+        const target = this.ports.employees().find((row) => row.employeeId === employee.employeeId);
+        return this.ports.now() < grant.deadlineAt && grant.grant.revokedAt === undefined &&
+          grant.grant.permissions.includes('input') && sameBinding(employee, target);
+      } catch {
+        return false;
+      }
+    };
     this.#typing++;
     let result: EscalationInputResult;
     try {
-      result = await this.ports.input(employee.sessionId, key);
+      result = await this.ports.input(employee.sessionId, key, current);
     } finally {
       this.#typing--;
     }
@@ -1061,7 +1180,7 @@ export interface EscalationTerminal {
   readonly terminalInputHeld: boolean;
   startupScreen(): unknown;
   readScreen(): string | null;
-  writeViaMux(data: string, options?: { requireIdle?: boolean; requireEmptyComposer?: boolean }): Promise<boolean>;
+  writeViaMux(data: string, options?: { requireIdle?: boolean; requireEmptyComposer?: boolean; admitted?: () => boolean }): Promise<boolean>;
 }
 
 /**
@@ -1074,8 +1193,10 @@ export interface EscalationTerminal {
 export async function typeEscalationKey(
   terminal: EscalationTerminal | undefined,
   key: EscalationKey,
-  glyph: string
+  glyph: string,
+  current: () => boolean
 ): Promise<EscalationInputResult> {
+  if (!current()) return { outcome: 'refused', detail: 'the escalation grant changed before input' };
   if (!terminal || terminal.pid === null)
     return { outcome: 'refused', detail: "the employee's terminal is not running" };
   if (terminal.providerInputHeld || terminal.terminalInputHeld)
@@ -1087,16 +1208,26 @@ export async function typeEscalationKey(
   const screen = terminal.readScreen();
   const refusal = paneRefusesCommand(screen, glyph);
   if (key === 'escape') {
+    const decision = (frame: string | null) => frame === null || nativeOffice().officeDecisionInputRefused(frame, '\x1b', glyph);
+    if (decision(screen))
+      return { outcome: 'refused', detail: 'Escape is held at a decision screen or while the pane is unreadable' };
     if (refusal !== 'dialog' && refusal !== 'limit-prompt' && !limitPromptSurface(screen))
       return { outcome: 'refused', detail: 'no menu, dialog or limit prompt is up; Escape was not sent' };
-    return (await terminal.writeViaMux('\x1b'))
+    const pid = terminal.pid;
+    const admitted = () => {
+      if (!current() || terminal.pid !== pid || terminal.isWorking || terminal.providerInputHeld || terminal.terminalInputHeld) return false;
+      const frame = terminal.readScreen();
+      const currentRefusal = paneRefusesCommand(frame, glyph);
+      return !decision(frame) && (currentRefusal === 'dialog' || currentRefusal === 'limit-prompt' || !!limitPromptSurface(frame));
+    };
+    return (await terminal.writeViaMux('\x1b', { admitted }))
       ? { outcome: 'done' }
       : { outcome: 'busy', detail: 'the write was refused' };
   }
   if (terminal.startupScreen()) return { outcome: 'refused', detail: 'a start-up screen is up; nothing was typed' };
   if (refusal)
     return { outcome: 'busy', detail: `the composer does not take a command now (${refusal}); nothing was typed` };
-  const sent = await terminal.writeViaMux('/compact\r', { requireIdle: true, requireEmptyComposer: true });
+  const sent = await terminal.writeViaMux('/compact\r', { requireIdle: true, requireEmptyComposer: true, admitted: current });
   return sent
     ? { outcome: 'done' }
     : { outcome: 'busy', detail: 'the composer was not idle and empty; nothing was typed' };

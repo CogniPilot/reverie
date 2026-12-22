@@ -24,6 +24,7 @@
 import type { DockerEngineCommand } from './docker-engine-command.js';
 import type { DockerContainerObservation } from './docker-employee-continuation.js';
 import type { DockerEmployeeContinuationRecord } from './docker-employee-continuation-data.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 export type DockerPlanCandidateRelease =
   /** The move never created a candidate laptop. */
@@ -55,35 +56,6 @@ export interface DockerPlanCandidateMove {
   readonly dockerReplacement?: { readonly work?: DockerEmployeeContinuationRecord };
 }
 
-const cid = /^[a-f0-9]{64}$/;
-async function inspected(
-  command: Pick<DockerEngineCommand, 'run'>,
-  id: string
-): Promise<{ labels: Readonly<Record<string, string>>; running: boolean; settled: boolean } | undefined> {
-  const rows = JSON.parse(await command.run(['container', 'inspect', id])) as unknown;
-  const row = Array.isArray(rows) && rows.length === 1 ? (rows[0] as Record<string, unknown> | null) : null;
-  const state = row?.State as Record<string, unknown> | undefined;
-  if (row?.Id !== id || !state) return undefined;
-  return {
-    labels: (row.Config as { Labels?: Record<string, string> | null } | undefined)?.Labels ?? {},
-    running: state.Running === true,
-    settled: state.Paused !== true && state.Restarting !== true,
-  };
-}
-/** Whether a read inside the running candidate shows that no agent runs in it. Anything unreadable is not empty. */
-async function empty(deps: DockerPlanCandidateReleaseDeps, work: DockerEmployeeContinuationRecord): Promise<boolean> {
-  try {
-    const seen = await deps.engine.observeDestination(work);
-    return seen?.state === 'running' && (seen.provider.kind === 'absent' || seen.provider.kind === 'exited');
-  } catch {
-    try {
-      return (await deps.engine.laptopWithoutTools?.(work)) === true;
-    } catch {
-      return false;
-    }
-  }
-}
-
 /**
  * Stops the candidate laptop of the held move `move`, under the rules of the file comment. `current` is the
  * caller's guard and is asked again immediately before the stop. Throws when the Engine fails: the caller then
@@ -97,30 +69,46 @@ export async function releaseAbandonedPlanCandidate(
   current();
   const work = move.dockerReplacement?.work,
     id = work?.destination?.containerId;
-  if (!work || !id) return 'none';
-  if (!cid.test(id) || work.employeeId !== move.employeeId || deps.recorded(move.employeeId) === id) return 'occupied';
-  // A failed inspect is never absence: only a listing without the container is.
-  const listed = (
-    await deps.command.run(['container', 'ls', '--all', '--no-trunc', '--filter', 'id=' + id, '--format', '{{.ID}}'])
-  ).trim();
-  current();
-  if (listed === '') return 'absent';
-  if (listed !== id) return 'occupied';
-  const before = await inspected(deps.command, id);
-  current();
-  if (
-    !before ||
-    !before.settled ||
-    before.labels['reverie.boxed.employee'] !== move.employeeId ||
-    before.labels['reverie.boxed.instance'] !== deps.deployment ||
-    before.labels['reverie.boxed.box'] !== deps.boxId
-  )
-    return 'occupied';
-  if (!before.running) return 'already-stopped';
-  if (!(await empty(deps, work))) return 'occupied';
-  current();
-  await deps.command.run(['container', 'stop', '--time', '20', id]);
-  const after = await inspected(deps.command, id);
-  if (!after || after.running) throw Error('The candidate laptop is still running after it was stopped');
-  return 'stopped';
+  let failure: { error: unknown } | undefined;
+  try {
+    return await nativeOffice().officeReleasePlanCandidate({
+      employee: move.employeeId,
+      candidateEmployee: work?.employeeId,
+      container: id,
+      recordedContainer: id ? deps.recorded(move.employeeId) : undefined,
+      deployment: deps.deployment,
+      boxId: deps.boxId,
+    }, async (effect) => {
+      try {
+        current();
+        if (effect.arguments) {
+          if (effect.action === 'stop' && deps.recorded(move.employeeId) === id)
+            throw Error('The candidate is now the employee’s recorded laptop');
+          current();
+          const output = await deps.command.run(effect.arguments);
+          current();
+          return { kind: 'engine', output };
+        }
+        if (!work) throw Error('The candidate evidence has no original work record');
+        if (effect.action === 'provider') {
+          try {
+            const seen = await deps.engine.observeDestination(work);
+            return { kind: 'provider', running: seen?.state === 'running', provider: seen?.provider?.kind };
+          } catch {
+            return { kind: 'provider-unavailable' };
+          }
+        }
+        try {
+          return { kind: 'tools', missingTools: (await deps.engine.laptopWithoutTools?.(work)) === true };
+        } catch {
+          return { kind: 'tools', missingTools: false };
+        }
+      } catch (error) {
+        failure = { error };
+        return { kind: 'refused' };
+      }
+    });
+  } catch (error) {
+    throw failure ? failure.error : error;
+  }
 }

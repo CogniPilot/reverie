@@ -1,12 +1,15 @@
 /** Actual styled office, original StateStore fault and real authenticated SSE. No workers. */
 import { randomBytes } from 'node:crypto';
-import * as fs from 'node:fs';
+import * as stateFile from '../src/state-file-publication.js';
+import { StateFileWriteError } from '../src/state-file-publication.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import * as asyncFs from 'node:fs/promises';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium, type BrowserContext, type Page } from 'playwright';
 import { expect, it, vi } from 'vitest';
 import { createIsolatedOffice } from './helpers/isolated-office.js';
+import { lostMuxPublicationReceipt } from './helpers/mux-metadata-faults.js';
 import {
   contextFor,
   observeOffice,
@@ -18,14 +21,11 @@ import {
   closeCoveredBrowser,
 } from './helpers/office-browser.js';
 
-vi.mock('node:fs', async (original) => {
-  const actual = await original<typeof import('node:fs')>();
-  return { ...actual, renameSync: vi.fn(actual.renameSync) };
+vi.mock('../src/state-file-publication.js', async (original) => {
+  const actual = await original<typeof import('../src/state-file-publication.js')>();
+  return { ...actual, publishStateFile: vi.fn(actual.publishStateFile), saveStateFile: vi.fn(actual.saveStateFile) };
 });
-vi.mock('node:fs/promises', async (original) => {
-  const actual = await original<typeof import('node:fs/promises')>();
-  return { ...actual, rename: vi.fn(actual.rename) };
-});
+const writer = await vi.importActual<typeof import('../src/state-file-publication.js')>('../src/state-file-publication.js');
 const artifacts = process.env.TEST_STATE_PUBLICATION_SCREENSHOT_DIR;
 const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH;
 type App = {
@@ -33,6 +33,53 @@ type App = {
   connectSSE(): void;
   _updateSseSubscription(sessionId: string | null): Promise<void>;
 };
+
+it('uses the paired terminal stream when WebSockets are unavailable and follows the selected tab', async () => {
+  const office = await createIsolatedOffice({ ownerSetup: true });
+  const browser = await chromium.launch({ headless: true, executablePath, chromiumSandbox: true });
+  const context = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+  try {
+    await contextFor(context, office.origin(), []);
+    const page = await context.newPage();
+    await observeOffice(page, 'paired-terminal-fallback');
+    const password = 'Synthetic-' + randomBytes(18).toString('hex');
+    await claimOwner(page, office.origin(), 'fixture-owner', password);
+    const rows = await office.seedUnstartedSessions();
+    await page.goto(office.origin() + '/?legacy=1', { waitUntil: 'domcontentloaded' });
+    const select = async (id: string) => {
+      await page.locator(`.session-tab[data-id="${id}"]`).click({ timeout: 10_000 });
+      await page.waitForFunction((id) => {
+        const { app } = window as unknown as {
+          app: { _wsReady: boolean; _terminalView?: { sessionId: string; source: EventSource } };
+        };
+        return !app._wsReady && app._terminalView?.sessionId === id &&
+          app._terminalView.source.readyState === EventSource.OPEN;
+      }, id, { timeout: 10_000 });
+    };
+    const emit = (id: string, text: string) =>
+      office.currentServer()['sessions'].get(id)!['_handleTerminalOutput'](text);
+    const terminalText = () => page.evaluate(() => {
+      const { app } = window as unknown as {
+        app: { terminal: { buffer: { active: { length: number; getLine(i: number): { translateToString(): string } | undefined } } } };
+      };
+      const buffer = app.terminal.buffer.active;
+      return Array.from({ length: buffer.length }, (_, i) => buffer.getLine(i)?.translateToString()).join('\n');
+    });
+    await select(rows[0].id);
+    emit(rows[0].id, 'native-first-tab\r\n');
+    await expect.poll(terminalText).toContain('native-first-tab');
+    await select(rows[1].id);
+    emit(rows[0].id, 'inactive-tab-must-stay-hidden\r\n');
+    emit(rows[1].id, 'native-second-tab\r\n');
+    await expect.poll(terminalText).toContain('native-second-tab');
+    expect(await terminalText()).not.toContain('inactive-tab-must-stay-hidden');
+    await office.assertNoRunningIntent();
+  } finally {
+    await closeCoveredContext(context);
+    await closeCoveredBrowser(browser);
+    await office.close();
+  }
+}, 90_000);
 
 for (const authentication of ['unacknowledged-public', 'rotated-owner-login', 'lost-update-reply'] as const) {
   it(`reconnects read-only to the selected terminal after ${authentication} refuses the old subscription`, async () => {
@@ -121,6 +168,13 @@ for (const authentication of ['unacknowledged-public', 'rotated-owner-login', 'l
           mutations.push(request.method() + ' ' + new URL(request.url()).pathname);
       });
       await page.goto(office.origin() + '/?legacy=1');
+      await requireOfficeReady(page);
+      // Exercise the existing subscription API as an older browser without
+      // the dedicated terminal stream would. The paired stream has its own test.
+      await page.evaluate(() => {
+        const { app } = window as unknown as { app: App };
+        Object.defineProperty(app, '_terminalViewEnabled', { get: () => false, set: () => {} });
+      });
       await page.locator(`.session-tab[data-id="${rows[0].id}"]`).click();
       await page.waitForFunction(
         (id) => (window as unknown as { app: { activeSessionId: string } }).app.activeSessionId === id,
@@ -374,7 +428,7 @@ it('shows a known subscription authentication refusal without navigating or spen
 async function visible(page: Page) {
   const banner = page.getByRole('alert').filter({ hasText: 'App state saving is blocked' });
   await expect(banner.isVisible()).resolves.toBe(true);
-  const geometry = await banner.evaluate((element) => {
+  const takeGeometry = () => banner.evaluate((element) => {
     const rect = element.getBoundingClientRect();
     const center = document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2);
     return {
@@ -388,11 +442,12 @@ async function visible(page: Page) {
       overflow: document.documentElement.scrollWidth > document.documentElement.clientWidth,
     };
   });
+  await expect.poll(async () => (await takeGeometry()).unobscured).toBe(true);
+  const geometry = await takeGeometry();
   expect(geometry.top).toBeGreaterThanOrEqual(0);
   expect(geometry.left).toBeGreaterThanOrEqual(0);
   expect(geometry.right).toBeLessThanOrEqual(geometry.width);
   expect(geometry.bottom).toBeLessThanOrEqual(geometry.height);
-  expect(geometry.unobscured).toBe(true);
   expect(geometry.overflow).toBe(false);
   expect(await banner.textContent()).toContain('Recent changes may already be saved');
   return banner;
@@ -407,7 +462,6 @@ it('keeps an actual publication warning visible in phone and desktop chat/Compan
     blocked: string[] = [],
     errors: string[] = [];
   const writes: string[] = [];
-  const original = (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync;
   try {
     const employees = await office.seedStoppedEmployees();
     const owner = await browser.newContext({ viewport: { width: 320, height: 640 } });
@@ -477,9 +531,9 @@ it('keeps an actual publication warning visible in phone and desktop chat/Compan
     const oldSnapshot = snapshotBody.data ?? snapshotBody;
     const { getStore } = await import('../src/state-store.js');
     const store = getStore();
-    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-      original(from, to);
-      throw new Error('PRIVATE_STATE_PUBLICATION_BROWSER_EVIDENCE');
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args);
+      throw new StateFileWriteError(true, new Error('PRIVATE_STATE_PUBLICATION_BROWSER_EVIDENCE'));
     });
     await expect(store.commitCronWatch(() => {})).rejects.toMatchObject({ code: 'STATE_PUBLICATION_UNCONFIRMED' });
     for (const page of pages) await page.locator('#statePublicationBanner:not([hidden])').waitFor({ timeout: 5_000 });
@@ -728,7 +782,7 @@ it('keeps an actual publication warning visible in phone and desktop chat/Compan
     }
     throw error;
   } finally {
-    vi.mocked(fs.renameSync).mockImplementation(original);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
     for (const page of pages) await closeCoveredPage(page);
     for (const context of contexts) await closeCoveredContext(context);
     await closeCoveredBrowser(browser);
@@ -744,7 +798,6 @@ it('keeps the genuine Config publication failure visible above Terminal settings
     pages: Page[] = [],
     blocked: string[] = [],
     errors: string[] = [];
-  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
   try {
     const phoneContext = await browser.newContext({ viewport: { width: 320, height: 640 } });
     contexts.push(phoneContext);
@@ -777,11 +830,11 @@ it('keeps the genuine Config publication failure visible above Terminal settings
     const store = office.currentServer()['store'];
     const before = store.getConfig().maxConcurrentSessions;
     let lost = false;
-    vi.mocked(fs.renameSync).mockImplementation((from, to) => {
-      actual.renameSync(from, to);
-      if (!lost && String(to) === store['filePath']) {
+    vi.mocked(stateFile.publishStateFile).mockImplementation((...args) => {
+      writer.publishStateFile(...args);
+      if (!lost && args[0] === store['filePath']) {
         lost = true;
-        throw Error('Synthetic Config commit answer lost');
+        throw new StateFileWriteError(true, new Error('Synthetic Config commit answer lost'));
       }
     });
     const result = await phone.request.put(office.origin() + '/api/config', {
@@ -821,7 +874,7 @@ it('keeps the genuine Config publication failure visible above Terminal settings
     expect(blocked).toEqual([]);
     expect(errors).toEqual([]);
   } finally {
-    vi.mocked(fs.renameSync).mockImplementation(actual.renameSync);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
     for (const page of pages) await closeCoveredPage(page);
     for (const context of contexts) await closeCoveredContext(context);
     await closeCoveredBrowser(browser);
@@ -837,7 +890,9 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
     pages: Page[] = [],
     blocked: string[] = [],
     errors: string[] = [];
-  const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  const native = nativeOffice();
+  const publish = native.officePublishMuxMetadata;
+  const publication = vi.spyOn(native, 'officePublishMuxMetadata');
   const { TmuxManager } = await import('../src/tmux-manager.js');
   let releaseOldReply = () => {};
   try {
@@ -868,16 +923,8 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
     const dataDirectory = (await import('../src/config/instance.js')).getDataDir();
     const before = await asyncFs.readFile(join(dataDirectory, 'company.json'), 'utf8');
     const failOriginal = async () => {
-      let armed = true;
-      vi.mocked(asyncFs.rename).mockImplementation(async (...args) => {
-        await actual.rename(...args);
-        if (armed && args[1] === join(dataDirectory, 'mux-sessions.json')) {
-          armed = false;
-          throw Error('Synthetic answer lost after actual metadata rename');
-        }
-      });
+      publication.mockImplementationOnce(lostMuxPublicationReceipt(publish));
       await expect(manager.publishCurrentSessionMetadata()).rejects.toThrow('Mux metadata publication is unconfirmed');
-      expect(armed).toBe(false);
     };
     await failOriginal();
     const first = manager.getMuxMetadataPublicationStatus();
@@ -887,10 +934,8 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
     const body = await status.json();
     expect(body.data.muxMetadataPublication).toEqual(first);
     expect(body.data.statePublication).toEqual({ version: 1, kind: 'no-hold-observed' });
-    const metadataRenames = () =>
-      vi.mocked(asyncFs.rename).mock.calls.filter((args) => args[1] === join(dataDirectory, 'mux-sessions.json'))
-        .length;
-    const beforeRefusals = metadataRenames();
+    const metadataPublications = () => publication.mock.calls.filter(([root]) => root === dataDirectory).length;
+    const beforeRefusals = metadataPublications();
     const outsider = await browser.newContext();
     contexts.push(outsider);
     const denied = await outsider.request.post(office.origin() + '/api/mux/metadata/reconcile', {
@@ -906,7 +951,7 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
         })
       ).status()
     ).toBe(409);
-    expect(metadataRenames()).toBe(beforeRefusals);
+    expect(metadataPublications()).toBe(beforeRefusals);
     expect(manager.getMuxMetadataPublicationStatus()).toEqual(first);
     for (const page of pages) {
       const notice = page.locator('#muxMetadataPublicationNotice');
@@ -1046,10 +1091,9 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
     expect(writes).toBe(2);
     // A successful metadata repair cannot clear the independent original main-state fence.
     const { getStore } = await import('../src/state-store.js');
-    const originalMainRename = (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync;
-    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-      originalMainRename(from, to);
-      throw Error('Synthetic original main-state answer lost');
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args);
+      throw new StateFileWriteError(true, new Error('Synthetic original main-state answer lost'));
     });
     await expect(getStore().commitCronWatch(() => {})).rejects.toMatchObject({ code: 'STATE_PUBLICATION_UNCONFIRMED' });
     await phone.locator('#mainStatePublicationNotice').waitFor({ state: 'visible' });
@@ -1068,10 +1112,8 @@ it('reconciles actual mux metadata independently after a lost reply and ignores 
     expect(blocked).toEqual([]);
   } finally {
     releaseOldReply();
-    vi.mocked(fs.renameSync).mockImplementation(
-      (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync
-    );
-    vi.mocked(asyncFs.rename).mockImplementation(actual.rename);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
+    publication.mockRestore();
     for (const page of pages) await closeCoveredPage(page);
     for (const context of contexts) await closeCoveredContext(context);
     await closeCoveredBrowser(browser);

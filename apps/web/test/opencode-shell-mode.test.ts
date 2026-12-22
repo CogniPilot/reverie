@@ -1,3 +1,4 @@
+import { WAKE_LINE } from './helpers/wake-payload.js';
 /**
  * OpenCode turns a "!" keystroke into shell mode, and a line typed as one burst of keys can lose its first "!" to it, after which
  * Enter runs the whole line in bash. Chat deliveries and an agent's `send` into an OpenCode pane are typed with a fullwidth "！",
@@ -14,24 +15,26 @@ import {
 } from '../src/opencode-input.js';
 import { Session } from '../src/session.js';
 import type { MuxInputOptions } from '../src/mux-interface.js';
-import { ChatroomDelivery, WAKE_LINE, type DeliverySession } from '../src/chatroom-delivery.js';
+import { ChatroomDelivery, type DeliverySession } from '../src/chatroom-delivery.js';
 import { withWriteGate } from '../src/submit-settle.js';
+import type { NativeTerminalCommand } from '../src/owner-auth/native-module.js';
 
 const SHELL_FOOTER = '  ~/work\n\n  ! ls -la\n\n  esc exit shell mode                      enter send';
 const NORMAL_FOOTER = '  Ask anything...\n\n  tab agents  ctrl+p commands';
 
 function io(captures: Array<string | null> = [NORMAL_FOOTER]) {
-  const calls: Array<{ args: string[]; stdin?: string }> = [];
+  const calls: NativeTerminalCommand[] = [];
   const sleeps: number[] = [];
   let n = 0;
   const fake: OpencodeTypingIo = {
-    tmux: async (args, stdin) => void calls.push({ args, ...(stdin === undefined ? {} : { stdin }) }),
+    write: async (command) => void calls.push(command),
     capture: () => captures[Math.min(n++, captures.length - 1)],
     sleep: async (ms) => void sleeps.push(ms),
   };
   return { fake, calls, sleeps };
 }
-const opts = { target: 'pane1', text: '[Reverie chat "R"] "a" -> you: "hi!"', enter: true, paste: false, buffer: 'reverie-x' };
+const opts = { text: '[Reverie chat "R"] "a" -> you: "hi!"', enter: true, paste: false, buffer: 'reverie-x' };
+const issued = (command: NativeTerminalCommand) => command.kind === 'literal' ? command.text : command.kind;
 
 describe('the shell-mode key guard', () => {
   it('replaces every ASCII ! with the fullwidth one and nothing else', () => {
@@ -62,10 +65,10 @@ describe('typing into an OpenCode pane', () => {
     const { fake, calls, sleeps } = io();
     await typeIntoOpencode(fake, opts);
     expect(calls).toEqual([
-      { args: ['send-keys', '-t', 'pane1', '-l', `[Reverie chat "R"] "a" -> you: "hi${FULLWIDTH_BANG}"`] },
-      { args: ['send-keys', '-t', 'pane1', 'Enter'] },
+      { kind: 'literal', text: `[Reverie chat "R"] "a" -> you: "hi${FULLWIDTH_BANG}"` },
+      { kind: 'enter' },
     ]);
-    expect(calls[0].args.join(' ')).not.toContain('!');
+    expect(issued(calls[0])).not.toContain('!');
     // the keys settle, then the footer is read three times a frame apart
     expect(sleeps).toEqual([50, 50, 50]);
   });
@@ -74,7 +77,7 @@ describe('typing into an OpenCode pane', () => {
     // shell footer, then (after Escape) the normal footer
     const { fake, calls, sleeps } = io([SHELL_FOOTER, NORMAL_FOOTER, NORMAL_FOOTER, NORMAL_FOOTER]);
     expect(await typeIntoOpencode(fake, opts)).toBe('sent');
-    expect(calls.map((c) => c.args.at(-1))).toEqual([expect.any(String), 'Escape', 'Enter']);
+    expect(calls.map((c) => c.kind)).toEqual(['literal', 'escape', 'enter']);
     // Escape and Enter are never back to back: at least 120 ms sit between them
     const escapeAt = sleeps.indexOf(120);
     expect(escapeAt).toBeGreaterThan(-1);
@@ -83,21 +86,20 @@ describe('typing into an OpenCode pane', () => {
   it('a footer that lags the keys is still caught: it is read three times, a frame apart', async () => {
     const { fake, calls } = io([NORMAL_FOOTER, NORMAL_FOOTER, SHELL_FOOTER, NORMAL_FOOTER, NORMAL_FOOTER, NORMAL_FOOTER]);
     await typeIntoOpencode(fake, opts);
-    expect(calls.map((c) => c.args.at(-1))).toEqual([expect.any(String), 'Escape', 'Enter']);
+    expect(calls.map((c) => c.kind)).toEqual(['literal', 'escape', 'enter']);
   });
 
   it('tries Escape twice at most; a pane still in shell mode gets no Enter, and the text stays', async () => {
     const { fake, calls } = io([SHELL_FOOTER]);
     expect(await typeIntoOpencode(fake, opts)).toBe('blocked');
-    expect(calls.map((c) => c.args.at(-1))).toEqual([expect.any(String), 'Escape', 'Escape']);
-    expect(calls.some((c) => c.args.at(-1) === 'Enter')).toBe(false);
+    expect(calls.map((c) => c.kind)).toEqual(['literal', 'escape', 'escape']);
+    expect(calls.some((c) => c.kind === 'enter')).toBe(false);
   });
 
   it('a person\u2019s leading ! is theirs (shell mode on purpose): kept, no Escape; later ones are still guarded', async () => {
     const { fake, calls } = io([SHELL_FOOTER]);
     await typeIntoOpencode(fake, { ...opts, text: '!echo hi! there', person: true });
-    expect(calls[0].args.at(-1)).toBe(`!echo hi${FULLWIDTH_BANG} there`);
-    expect(calls.map((c) => c.args.at(-1))).toEqual([`!echo hi${FULLWIDTH_BANG} there`, 'Enter']);
+    expect(calls.map(issued)).toEqual([`!echo hi${FULLWIDTH_BANG} there`, 'enter']);
     expect(guardShellKey('!a!b', { keepLeading: true })).toBe(`!a${FULLWIDTH_BANG}b`);
     expect(guardShellKey('!a!b')).toBe(`${FULLWIDTH_BANG}a${FULLWIDTH_BANG}b`);
     expect(guardShellKey('a!b', { keepLeading: true })).toBe(`a${FULLWIDTH_BANG}b`);
@@ -107,9 +109,9 @@ describe('typing into an OpenCode pane', () => {
     const { fake, calls, sleeps } = io();
     await typeIntoOpencode(fake, { ...opts, paste: true });
     expect(calls).toEqual([
-      { args: ['load-buffer', '-b', 'reverie-x', '-'], stdin: `[Reverie chat "R"] "a" -> you: "hi${FULLWIDTH_BANG}"` },
-      { args: ['paste-buffer', '-p', '-d', '-b', 'reverie-x', '-t', 'pane1'] },
-      { args: ['send-keys', '-t', 'pane1', 'Enter'] },
+      { kind: 'stage', buffer: 'reverie-x', text: `[Reverie chat "R"] "a" -> you: "hi${FULLWIDTH_BANG}"` },
+      { kind: 'paste', buffer: 'reverie-x' },
+      { kind: 'enter' },
     ]);
     expect(sleeps[0]).toBe(100);
   });
@@ -117,11 +119,11 @@ describe('typing into an OpenCode pane', () => {
   it('types without Enter when none was asked for, and presses only Enter for an empty text', async () => {
     const a = io();
     await typeIntoOpencode(a.fake, { ...opts, enter: false });
-    expect(a.calls.map((c) => c.args[0])).toEqual(['send-keys']);
+    expect(a.calls.map((c) => c.kind)).toEqual(['literal']);
     expect(a.sleeps).toEqual([]);
     const b = io();
     await typeIntoOpencode(b.fake, { ...opts, text: '' });
-    expect(b.calls).toEqual([{ args: ['send-keys', '-t', 'pane1', 'Enter'] }]);
+    expect(b.calls).toEqual([{ kind: 'enter' }]);
   });
 
   // A gated write (an agent's input while a plan move may take the composer) answers to its gate at each of OpenCode's keys.
@@ -135,38 +137,38 @@ describe('typing into an OpenCode pane', () => {
   it('a gate that closes while a paste buffer is staged pastes nothing: the buffer is dropped, not typed', async () => {
     const { fake, calls } = io();
     let open = true;
-    const typing: OpencodeTypingIo = { ...fake, tmux: async (args, stdin) => { await fake.tmux(args, stdin); if (args[0] === 'load-buffer') open = false; } };
+    const typing: OpencodeTypingIo = { ...fake, write: async (command) => { await fake.write(command); if (command.kind === 'stage') open = false; } };
     const out = await withWriteGate(() => open, () => typeIntoOpencode(typing, { ...opts, paste: true }));
     expect(out).toEqual({ result: 'not-written', typedUnsent: false });
-    expect(calls.map((c) => c.args[0])).toEqual(['load-buffer', 'delete-buffer']); // no paste-buffer, no Enter
+    expect(calls.map((c) => c.kind)).toEqual(['stage', 'discard']);
   });
 
   it('a gate that closes once the text is in withholds Enter and reports the text unsent', async () => {
     const { fake, calls } = io();
     let open = true;
-    const typing: OpencodeTypingIo = { ...fake, tmux: async (args, stdin) => { await fake.tmux(args, stdin); open = false; } };
+    const typing: OpencodeTypingIo = { ...fake, write: async (command) => { await fake.write(command); open = false; } };
     const out = await withWriteGate(() => open, () => typeIntoOpencode(typing, opts));
     expect(out).toEqual({ result: 'withheld', typedUnsent: true });
-    expect(calls.map((c) => c.args.at(-1))).toEqual([guardShellKey(opts.text)]); // the text only: no Escape, no Enter
+    expect(calls.map(issued)).toEqual([guardShellKey(opts.text)]);
   });
 
   it('a gate that closes while shell mode is being cleared sends no further Escape and no Enter', async () => {
     const { fake, calls } = io([SHELL_FOOTER]);
     let escapes = 0;
-    const typing: OpencodeTypingIo = { ...fake, tmux: async (args, stdin) => { await fake.tmux(args, stdin); if (args.at(-1) === 'Escape') escapes++; } };
+    const typing: OpencodeTypingIo = { ...fake, write: async (command) => { await fake.write(command); if (command.kind === 'escape') escapes++; } };
     const out = await withWriteGate(() => escapes === 0, () => typeIntoOpencode(typing, opts));
     expect(out).toEqual({ result: 'withheld', typedUnsent: true });
-    expect(calls.map((c) => c.args.at(-1))).toEqual([guardShellKey(opts.text), 'Escape']);
+    expect(calls.map(issued)).toEqual([guardShellKey(opts.text), 'escape']);
   });
 
   it('a gate that closes after Enter, while no turn has started, withholds the confirm retry Enter', async () => {
     const pane = `┃ ${guardShellKey(opts.text)}\n\n  tab agents  ctrl+p commands`; // the first Enter was ignored: text still there
     const { fake, calls } = io([pane]);
     let open = true;
-    const typing: OpencodeTypingIo = { ...fake, tmux: async (args, stdin) => { await fake.tmux(args, stdin); if (args.at(-1) === 'Enter') open = false; } };
+    const typing: OpencodeTypingIo = { ...fake, write: async (command) => { await fake.write(command); if (command.kind === 'enter') open = false; } };
     const out = await withWriteGate(() => open, () => typeIntoOpencode(typing, { ...opts, confirm: { glyph: '┃', workingLine: 'esc interrupt' } }));
     expect(out.typedUnsent).toBe(true);
-    expect(calls.map((c) => c.args.at(-1))).toEqual([guardShellKey(opts.text), 'Enter']); // one Enter, no retry
+    expect(calls.map(issued)).toEqual([guardShellKey(opts.text), 'enter']);
   });
 
   it('an open gate, or none at all (a person\u2019s typing, the move\u2019s own handoff), types and submits as before', async () => {
@@ -175,7 +177,7 @@ describe('typing into an OpenCode pane', () => {
     const plain = io();
     expect(await typeIntoOpencode(plain.fake, opts)).toBe('sent');
     expect(gated.calls).toEqual(plain.calls);
-    expect(plain.calls.map((c) => c.args.at(-1))).toEqual([guardShellKey(opts.text), 'Enter']);
+    expect(plain.calls.map(issued)).toEqual([guardShellKey(opts.text), 'enter']);
   });
 });
 

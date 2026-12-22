@@ -6,10 +6,11 @@
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 let server: WebServer;
 beforeAll(async () => {
   server = new WebServer(0, false, true, '127.0.0.1');
-  await server.start();
+  await startBehindFront(server);
 });
 afterAll(async () => {
   await server.stop();

@@ -18,6 +18,7 @@ import Fastify, { type FastifyInstance } from 'fastify';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { Session } from '../../src/session.js';
+import { TerminalPaneRefusedError } from '../../src/terminal-input-outcome.js';
 import { agentSend, EXIT, type AgentDeps } from '../../src/cli-agent.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../../src/types.js';
 import { installRouteErrorHandler } from '../../src/web/route-error-handler.js';
@@ -51,9 +52,6 @@ async function createEnvelopeHarness(options: Parameters<typeof registerSessionR
   return { app, ctx };
 }
 
-type Internals = { _appliedInputSeq: Map<string, number> };
-const seqOf = (s: Session, client: string) => (s as unknown as Internals)._appliedInputSeq.get(client);
-
 describe('input dedup bookkeeping', () => {
   const make = () => new Session({ workingDir: '/tmp', mode: 'claude' });
 
@@ -82,7 +80,7 @@ describe('input dedup bookkeeping', () => {
     s.forgetInputSeq('c1', 7);
 
     expect(s.shouldApplyInput('c1', 8)).toBe(false);
-    expect(seqOf(s, 'c1')).toBe(8);
+    expect(s.lastInputSeq('c1')).toBe(8);
   });
 
   it('is scoped per client', () => {
@@ -374,44 +372,27 @@ describe('terminal viewer delivery never establishes native worker death', () =>
     runtimeHealthScope: 'terminal', viewerInputHeld: false,
   });
 
-  it('ACKs a lost buffered-wake response without buffering or typing the same seq again', async () => {
-    await harness.app.close();
-    const wake = { hasWakeTarget: vi.fn(async () => true), handleInput: vi.fn(async () => 'buffered') };
-    harness = await createEnvelopeHarness({ remoteWake: wake as never });
-    const session = terminal();
-    const mux = vi.spyOn(session, 'writeViaMux'), raw = vi.spyOn(session, 'write');
-    expect((await post({ wait: false })).json().data).toEqual({ buffered: true });
-    const lostResponseRetry = await post({ wait: false });
-    expect(lostResponseRetry.statusCode).toBe(200);
-    expect(lostResponseRetry.json().success).toBe(true);
-    expect(wake.handleInput).toHaveBeenCalledTimes(1);
-    expect(mux).not.toHaveBeenCalled();
-    expect(raw).not.toHaveBeenCalled();
-    expect(session.shouldApplyInput('viewer-client', 1)).toBe(false);
-  });
-
   it('a real terminal Session reports a late idle-only refusal as busy before typing and lets its seq retry', async () => {
-    await harness.app.close();
     let first = true;
-    const wake = { hasWakeTarget: vi.fn(async () => {
-      if (first) {
-        first = false;
-        Object.assign(session, { _isWorking: true, _status: 'busy' });
-      }
-      return false;
-    }) };
-    harness = await createEnvelopeHarness({ remoteWake: wake as never });
     const record = {muxName: 'reverie-owned-idle', sessionId: 'test-session-1', pid: 42};
     const mux = {
       getSession: () => record,
       capturePaneText: () => '›\n  gpt-6.1-sol high · /owned/fixture\n? for shortcuts',
       sendInput: vi.fn(async () => true),
     };
+    vi.stubEnv('REVERIE_WORKER_SOCKET', '/fixture/worker.sock');
     const session = new Session({ id: 'test-session-1', workingDir: process.env.HOME!, mode: 'codex', useMux: true,
       mux: mux as never, muxSession: record as never });
-    Object.assign(session, { _workerBacked: true, _pid: 42 });
+    vi.unstubAllEnvs();
+    Object.assign(session, { _pid: 42 });
     harness.ctx.sessions.set(session.id, session as never);
-    Object.assign(harness.ctx.mux, { isPaneDead: () => false });
+    Object.assign(harness.ctx.mux, { isPaneDead: () => {
+      if (first) {
+        first = false;
+        Object.assign(session, { _isWorking: true, _status: 'busy' });
+      }
+      return false;
+    } });
     try {
       const refused = await post({ ifIdle: true });
       expect(refused.statusCode).toBe(409);
@@ -523,6 +504,23 @@ describe('terminal viewer delivery never establishes native worker death', () =>
     expect(res.json().success).toBe(false);
     expect(res.json().error).toMatch(/unconfirmed/i);
     expect(session.shouldApplyInput('viewer-client', 1)).toBe(false);
+    expect(raw).not.toHaveBeenCalled();
+  });
+
+  it.each(['terminal', 'provider'] as const)('a definite %s pane refusal releases input without a raw write', async (scope) => {
+    const session = terminal();
+    Object.assign(session, { runtimeHealthScope: scope });
+    const mux = vi.spyOn(session, 'writeViaMux')
+      .mockRejectedValueOnce(new TerminalPaneRefusedError())
+      .mockResolvedValue(true);
+    const raw = vi.spyOn(session, 'write');
+    const refused = (await post({ wait: false })).json();
+    expect(refused.success).toBe(false);
+    expect(refused.data).toEqual({ delivered: false });
+    expect(session.terminalInputHeld).toBe(false);
+    expect(raw).not.toHaveBeenCalled();
+    expect((await post({ wait: false })).json().success).toBe(true);
+    expect(mux).toHaveBeenCalledTimes(2);
     expect(raw).not.toHaveBeenCalled();
   });
 

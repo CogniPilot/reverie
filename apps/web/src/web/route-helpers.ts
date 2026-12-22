@@ -15,7 +15,6 @@ import type { FastifyReply, FastifyRequest } from 'fastify';
 import { Session } from '../session.js';
 import { ApiErrorCode, createErrorResponse, type AuthUser, type SessionState } from '../types.js';
 import { MAX_CONCURRENT_SESSIONS } from '../config/map-limits.js';
-import { parseRalphLoopConfig, extractCompletionPhrase } from '../ralph-config.js';
 import { SseEvent } from './sse-events.js';
 import type { SessionPort } from './ports/session-port.js';
 import type { EventPort } from './ports/event-port.js';
@@ -35,6 +34,7 @@ import { getCasesDir } from '../config/cases-dir.js';
 import { isMultiUserMode, maxSessionsPerUser, userCasesDir } from '../config/multiuser.js';
 import { SYNTHETIC_ADMIN, findUser } from '../user-store.js';
 import { AGENT_ORIGIN_SPAWNED_BY_SESSION, normalizeAgentOrigin } from '../agent-case-marker.js';
+import { nativeOffice } from '../owner-auth/native-module.js';
 
 // Shared path constants used across route modules. CASES_DIR (project folders)
 // stays shared across instances; SETTINGS_PATH is per-instance runtime state.
@@ -168,9 +168,6 @@ function confineToRoot(root: string, candidate: string): { resolvedPath: string;
   }
   return { resolvedPath: candidate, relativePath };
 }
-
-// Maximum hook data size (prevents oversized SSE broadcasts)
-const MAX_HOOK_DATA_SIZE = 8 * 1024;
 
 /**
  * Effective identity for a request. In multi-user mode this is the auth-decorated
@@ -481,13 +478,16 @@ export function resolveAgentCaseOrigin(
 export function parseBody<T>(schema: z.ZodType<T>, body: unknown, errorMessage?: string): T {
   const result = schema.safeParse(body);
   if (!result.success) {
-    const msg = errorMessage ?? result.error.issues[0]?.message ?? 'Validation failed';
-    throw Object.assign(new Error(msg), {
-      statusCode: 400,
-      body: createErrorResponse(ApiErrorCode.INVALID_INPUT, msg),
-    });
+    invalidBody(errorMessage ?? result.error.issues[0]?.message ?? 'Validation failed');
   }
   return result.data;
+}
+
+export function invalidBody(message: string): never {
+  throw Object.assign(new Error(message), {
+    statusCode: 400,
+    body: createErrorResponse(ApiErrorCode.INVALID_INPUT, message),
+  });
 }
 
 /**
@@ -506,8 +506,7 @@ export function parseBody<T>(schema: z.ZodType<T>, body: unknown, errorMessage?:
  * a line feed, a tab, C1 controls) is raw terminal input and keeps the direct write.
  */
 export function isPlainPromptInput(input: string): boolean {
-  // eslint-disable-next-line no-control-regex -- matching control characters is the point
-  return /^[^\x00-\x1f\x7f-\x9f]+\r$/.test(input);
+  return nativeOffice().officePlainTerminalPrompt(input);
 }
 
 /**
@@ -543,63 +542,7 @@ export function formatUptime(seconds: number): string {
  * oversized payloads from being broadcast to all connected clients.
  */
 export function sanitizeHookData(data: Record<string, unknown> | null | undefined): Record<string, unknown> {
-  if (!data || typeof data !== 'object') return {};
-
-  // Only forward known safe fields from Claude Code hook stdin
-  const safeFields: Record<string, unknown> = {};
-  const allowedKeys = [
-    'hook_event_name',
-    'tool_name',
-    'tool_input',
-    'session_id',
-    'cwd',
-    'permission_mode',
-    'stop_hook_active',
-    'transcript_path',
-    'message',
-    // UserPromptSubmit identity fields. `prompt` is deliberately NOT here: the
-    // prompt text would land in the SSE broadcast, and Read My Mind already
-    // captures intent through transcript-watcher.
-    'prompt_id',
-    'source',
-  ];
-
-  for (const key of allowedKeys) {
-    if (key in data && data[key] !== undefined) {
-      safeFields[key] = data[key];
-    }
-  }
-
-  // Notification hooks carry the human-readable prompt text in `message`
-  // ("Claude needs your permission to use Bash"). Bound it like the
-  // tool_input summaries; the frontend and the Approvals Inbox both read it.
-  if (typeof safeFields.message === 'string') {
-    safeFields.message = safeFields.message.slice(0, 500);
-  } else if ('message' in safeFields) {
-    delete safeFields.message;
-  }
-
-  // For tool_input, extract only summary fields (not full file content)
-  if (safeFields.tool_input && typeof safeFields.tool_input === 'object') {
-    const input = safeFields.tool_input as Record<string, unknown>;
-    const summary: Record<string, unknown> = {};
-    if (input.command) summary.command = String(input.command).slice(0, 500);
-    if (input.file_path) summary.file_path = String(input.file_path).slice(0, 500);
-    if (input.description) summary.description = String(input.description).slice(0, 200);
-    if (input.query) summary.query = String(input.query).slice(0, 200);
-    if (input.url) summary.url = String(input.url).slice(0, 500);
-    if (input.pattern) summary.pattern = String(input.pattern).slice(0, 200);
-    if (input.prompt) summary.prompt = String(input.prompt).slice(0, 200);
-    safeFields.tool_input = summary;
-  }
-
-  // Final size check - drop if serialized data exceeds limit
-  const serialized = JSON.stringify(safeFields);
-  if (serialized.length > MAX_HOOK_DATA_SIZE) {
-    return { tool_name: safeFields.tool_name, _truncated: true };
-  }
-
-  return safeFields;
+  return JSON.parse(nativeOffice().officeProviderHookDisplay(JSON.stringify(data ?? null)));
 }
 
 /**
@@ -622,52 +565,3 @@ export function toggleService(
   }
 }
 
-/**
- * Auto-configure Ralph tracker for a session.
- *
- * Priority order:
- * 1. .claude/ralph-loop.local.md (official Ralph Wiggum plugin state)
- * 2. CLAUDE.md <promise> tags (fallback)
- *
- * The ralph-loop.local.md file has priority because it contains
- * the exact configuration from an active Ralph loop session.
- */
-export function autoConfigureRalph(session: Session, workingDir: string, ctx: EventPort): void {
-  // First, try to read the official Ralph Wiggum plugin state file
-  const ralphConfig = parseRalphLoopConfig(workingDir);
-
-  if (ralphConfig && ralphConfig.completionPromise) {
-    session.ralphTracker.enable();
-    session.ralphTracker.startLoop(ralphConfig.completionPromise, ralphConfig.maxIterations ?? undefined);
-
-    // Restore iteration count if available
-    if (ralphConfig.iteration > 0) {
-      // The tracker's cycleCount will be updated when we detect iteration patterns
-      // in the terminal output, but we can set maxIterations now
-      console.log(`[auto-detect] Ralph loop at iteration ${ralphConfig.iteration}/${ralphConfig.maxIterations ?? '∞'}`);
-    }
-
-    console.log(
-      `[auto-detect] Configured Ralph loop for session ${session.id} from ralph-loop.local.md: ${ralphConfig.completionPromise}`
-    );
-    ctx.broadcast(SseEvent.SessionRalphLoopUpdate, {
-      sessionId: session.id,
-      state: session.ralphTracker.loopState,
-    });
-    return;
-  }
-
-  // Fallback: try CLAUDE.md
-  const claudeMdPath = join(workingDir, 'CLAUDE.md');
-  const completionPhrase = extractCompletionPhrase(claudeMdPath);
-
-  if (completionPhrase) {
-    session.ralphTracker.enable();
-    session.ralphTracker.startLoop(completionPhrase);
-    console.log(`[auto-detect] Configured Ralph loop for session ${session.id} from CLAUDE.md: ${completionPhrase}`);
-    ctx.broadcast(SseEvent.SessionRalphLoopUpdate, {
-      sessionId: session.id,
-      state: session.ralphTracker.loopState,
-    });
-  }
-}

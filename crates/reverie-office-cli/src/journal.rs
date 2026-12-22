@@ -4,8 +4,16 @@ use reverie_contracts::js_json;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
+pub(crate) mod brief;
+
 #[derive(Subcommand)]
 pub(super) enum Action {
+    /// Read the bounded memory brief for the authenticated employee.
+    Brief {
+        /// Render the harness JSON for a SessionStart hook.
+        #[arg(long, value_enum)]
+        hook_event: Option<brief::Hook>,
+    },
     /// Read one page of journal entries for an employee in this office.
     Show {
         /// The full employee ID shown by the Company directory.
@@ -20,7 +28,10 @@ pub(super) fn path(action: &Action) -> Result<String> {
     let Action::Show {
         employee_id,
         before,
-    } = action;
+    } = action
+    else {
+        return Err(INVALID);
+    };
     if !(1..=100).contains(&employee_id.encode_utf16().count()) || employee_id.contains('/') {
         return Err((
             "invalid_employee_id",

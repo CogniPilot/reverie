@@ -350,7 +350,7 @@ describe('GET /api/sessions/:id/wait-output: fed by the real terminal listener',
       removeRunSummaryTracker: vi.fn(),
       removeSessionListenerRefs: vi.fn(),
       cleanupRespawnOnExit: vi.fn(),
-      getStore: vi.fn(() => ({ updateRalphState: vi.fn() })),
+      getStore: vi.fn(() => ({})),
       registerAttachment: vi.fn(async () => {}),
     };
   }

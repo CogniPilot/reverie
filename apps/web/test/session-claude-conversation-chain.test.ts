@@ -2,29 +2,10 @@
  * @fileoverview Session.claudeSessionChain — the record of which Claude
  * conversations a pane has actually been on.
  *
- * Which conversation the response viewer reads is `Session.claudeSessionId`,
- * and `start()` reassigns it to the launch id at THREE separate points. That is
- * correct for a fresh pane and a lie for a re-attached one: a mux session that
- * survived a Reverie restart never stopped, so the CLI may have `/clear`ed hours
- * ago and moved to a conversation the launch id knows nothing about. The chain
- * is what carries that across the restart, and its tail must therefore outrank
- * the launch id on the restored path only.
- *
- * Two properties are pinned here because both were broken in ways nothing else
- * caught:
- *
- *  1. **Only a first-hand adoption extends the chain.** The id has to come from
- *     the CLI's own hook payload, delivered under the pane's `$REVERIE_SESSION_ID`.
- *     A history-correlated guess writing into this record would make the
- *     "showed a stranger's conversation" bug permanent instead of transient.
- *  2. **A restored conversation survives every reset point.** The mux branch and
- *     the unconditional "third reset point" after it both reassign the field, so
- *     patching only the first leaves the restore silently undone.
- *
- * Port: N/A
+ * An authenticated CLI hook extends the chain. A correlated transcript can
+ * inform the response viewer, and only a provider observation joins the
+ * durable record used when a mux pane is restored.
  */
-import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { Session } from '../src/session.js';
 
@@ -90,26 +71,6 @@ describe('Session claude conversation chain', () => {
   it('omits the chain from toState when the pane never moved conversation', () => {
     const session = new Session({ workingDir: '/tmp', mode: 'claude' });
     expect((session.toState() as { claudeSessionChain?: string[] }).claudeSessionChain).toBeUndefined();
-  });
-
-  it('applies the restored conversation at EVERY reset point in start()', () => {
-    // ⚠️ Structural pin, not a behavioural one: exercising start() needs a real
-    // PTY and mux. start() reassigns _claudeSessionId at three points, and the
-    // last one runs unconditionally AFTER the mux branch — so patching only the
-    // mux branch leaves the restore silently undone, which is what shipped
-    // before this existed. Every assignment built from the launch-id fallback
-    // must therefore carry `restoredConversation` first.
-    const source = readFileSync(resolve(import.meta.dirname, '../src/session.ts'), 'utf8');
-    // The tail of the chain grows as each CLI gains a resume alias of its own
-    // (omp, then codex), so the pattern pins the two ends and lets the middle
-    // widen. A `[^;]` run cannot cross a statement boundary, so each match is
-    // still one assignment.
-    const fallbackAssignments = source.match(/_claudeSessionId =[^;]*?_resumeSessionId[^;]*?this\.id;/g);
-    expect(fallbackAssignments).not.toBeNull();
-    expect(fallbackAssignments!.length).toBeGreaterThanOrEqual(2);
-    for (const assignment of fallbackAssignments!) {
-      expect(assignment).toContain('restoredConversation ||');
-    }
   });
 
   it('leaves a fresh pane on its launch id', () => {

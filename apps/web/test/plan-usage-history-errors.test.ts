@@ -41,6 +41,18 @@ describe('plan usage history persistence', () => {
     expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({ 'acct-one': [sample] });
   });
 
+  it('settles all observations accepted before the shutdown barrier', async () => {
+    const usage = new PlanUsageHistory(root);
+    const first = usage.refresh(now, [...observed]);
+    const secondAt = now + 600_000;
+    const second = usage.refresh(secondAt, [{ ...observed[0], weekly: 31 }]);
+    await usage.settled();
+    expect(JSON.parse(readFileSync(file, 'utf8'))).toEqual({
+      'acct-one': [sample, { at: secondAt, weekly: 31 }],
+    });
+    await Promise.all([first, second]);
+  });
+
   it('keeps the stored bytes when a history file cannot be decoded', async () => {
     vi.spyOn(console, 'warn').mockImplementation(() => {});
     writeFileSync(file, 'corrupt history\n', { mode: 0o600 });

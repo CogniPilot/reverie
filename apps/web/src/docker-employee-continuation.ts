@@ -71,6 +71,9 @@ export interface DockerContainerObservation extends DockerSourceObservation {
   readonly modelSocketMounted?: boolean;
   /** The laptop was made without the deployment's GPU, because the engine refused it. Absent otherwise. */
   readonly gpuWithheld?: boolean;
+  /** A stopped laptop the engine reports as created and never started (`State.Status` `created`). Absent when
+   * the reader did not look. Such a laptop ran nothing, so starting it again is the start that was recorded. */
+  readonly neverStarted?: boolean;
 }
 /** Why a launch would fail, found before the one launch attempt is spent. */
 export interface DockerProviderPreflightRefusal {
@@ -208,6 +211,19 @@ const REPAIR_SENTENCE = {
     'This laptop no longer shows its approved resource limits, or nothing on record confirms them. It is running ' +
     'and is not touched. Put its approved limits back: POST /api/company/employees/:id/docker-continuation/repair.',
 } as const;
+/** Holds of a create or a start that made nothing, which the same request sent again issues again. */
+const UNMADE: ReadonlySet<string> = new Set([
+  'DOCKER_CONTINUATION_DESTINATION_NOT_CREATED',
+  'DOCKER_CONTINUATION_START_NOT_ISSUED',
+  // The reads a create starts with (the shared pool's processes) can fail on a busy box before anything is made.
+  'DOCKER_RESOURCE_PROBE_PROCESS_EXITED',
+  'DOCKER_RESOURCE_PROBE_DEADLINE',
+  'DOCKER_RESOURCE_OBSERVATION_CHANGED',
+  'DOCKER_RESOURCE_MEMBERS_CHANGED',
+  'DOCKER_RESOURCE_MEMBERS_UNKNOWN',
+  'DOCKER_RESOURCE_INIT_UNKNOWN',
+  'DOCKER_RESOURCE_CONTAINER_UNKNOWN',
+]);
 const issued = new Set<DockerEmployeeContinuationPhase>([
   'office-issued',
   'pool-issued',
@@ -338,6 +354,7 @@ export function dockerContinuationFailureCauses(cause: unknown): DockerContinuat
 }
 export class DockerEmployeeContinuation {
   readonly #flights = new Map<string, string>();
+  readonly #readyReads = new Set<string>();
   /** When each set-up step or repair in flight began. */
   readonly #flightsSince = new Map<string, number>();
   readonly #causes = new Map<string, unknown>();
@@ -446,6 +463,11 @@ export class DockerEmployeeContinuation {
     if (POOL_REPAIRABLE.has(code)) return 'repair-pool';
     return LEAF_REPAIRABLE.has(code) && this.engine.repairResources ? 'repair' : undefined;
   }
+  /** A laptop set-up whose create or start the office re-issues on a continued request when it left nothing
+   * behind. A plan replacement has its own actor and is never re-issued here. */
+  #unmade(row: DockerEmployeeContinuationRecord): boolean {
+    return row.version !== 3 && (row.phase === 'destination-issued' || row.phase === 'start-issued');
+  }
   #unissuedHelper(row: DockerEmployeeContinuationRecord): boolean {
     const task = (role: string) => row.tasks?.find((task) => task.role === role);
     if (row.phase === 'resources-issued')
@@ -483,15 +505,21 @@ export class DockerEmployeeContinuation {
     // The last exit seen for this operation stays attached to its hold after
     // the laptop's bounded copy of that evidence is gone.
     const exit = code === 'DOCKER_CONTINUATION_PROVIDER_UNCONFIRMED' ? this.#exits.get(row.request.operationId) : undefined;
+    const rebuild = row.version !== 3 && row.phase === 'ready' && exit !== undefined;
     const repair = this.#repairOffer(row, code);
     const allowed: DockerContinuationResult['allowedActions'] =
       row.version === 3
         ? ['observe']
-        : code === 'DOCKER_EPHEMERAL_PREPARATION_REQUIRED' || detail.repairable || this.#unissuedHelper(row)
+        : code === 'DOCKER_EPHEMERAL_PREPARATION_REQUIRED' ||
+            detail.repairable ||
+            this.#unissuedHelper(row) ||
+            (code !== undefined && UNMADE.has(code) && this.#unmade(row))
           ? ['observe', 'continue']
           : repair
             ? ['observe', repair]
-            : code || row.phase === 'ready' || issued.has(row.phase)
+            : rebuild
+              ? ['observe', 'rebuild-preview']
+              : code || row.phase === 'ready' || issued.has(row.phase)
               ? ['observe']
               : ['observe', 'continue'];
     return {
@@ -513,6 +541,8 @@ export class DockerEmployeeContinuation {
           ? { message: detail.message }
           : repair
             ? { message: REPAIR_SENTENCE[repair] }
+            : rebuild
+              ? { message: 'The published laptop’s agent exited. Preview a rebuild to recover this seat.' }
             : code === 'DOCKER_CONTINUATION_WORKER_TOOLS_MISSING'
               ? // Nothing is offered for it: no step on this laptop helps. The sentence says what does.
                 { message: dockerRecoveryGuidance(code)!.message }
@@ -830,6 +860,11 @@ export class DockerEmployeeContinuation {
       return this.#result(row);
     }
     if (this.otherOperation(employeeId)) refuse('DOCKER_CONTINUATION_BUSY');
+    // An already published row cannot advance under observe. Polling it must
+    // leave the recovery workflow free to acquire the employee.
+    if (mode === 'observe' && row.phase === 'ready') {
+      return this.#observeReady(subject, row, authority, current);
+    }
     this.#flights.set(employeeId, operationId);
     this.#flightsSince.set(employeeId, this.now());
     try {
@@ -837,6 +872,26 @@ export class DockerEmployeeContinuation {
     } finally {
       this.#flights.delete(employeeId);
       this.#flightsSince.delete(employeeId);
+    }
+  }
+
+  async #observeReady(
+    subject: DockerContinuationSubject,
+    row: DockerEmployeeContinuationRecord,
+    authority: DockerContinuationAuthority,
+    current: () => void
+  ): Promise<DockerContinuationResult> {
+    const employeeId = row.employeeId;
+    if (this.#readyReads.has(employeeId)) return this.#result(row);
+    this.#readyReads.add(employeeId);
+    try {
+      return await this.#advance(subject, row, authority, () => {
+        current();
+        if (this.#flights.has(employeeId) || this.otherOperation(employeeId))
+          refuse('DOCKER_CONTINUATION_BUSY');
+      }, 'observe');
+    } finally {
+      this.#readyReads.delete(employeeId);
     }
   }
   #refresh(row: DockerEmployeeContinuationRecord, current: () => void): DockerEmployeeContinuationRecord {
@@ -862,7 +917,9 @@ export class DockerEmployeeContinuation {
     // that is already published. `observe` issues nothing at all.
     const effects = mode === 'advance';
     let row = initial,
-      repaired = false;
+      repaired = false,
+      // A continued request re-issues at most one create or one start that left nothing behind (`#unmade`).
+      reissued = false;
     const current = () => {
       requireCurrent();
       this.engine.assertPreparationCurrent?.(row);
@@ -987,11 +1044,19 @@ export class DockerEmployeeContinuation {
           row = this.#refresh(row, current);
           destination = await this.#destination(row, current);
         }
-        if (!destination)
-          return this.#result(
-            row,
-            this.engine.gpuRefused?.(row) ? 'DOCKER_CONTINUATION_GPU_UNAVAILABLE' : 'DOCKER_CONTINUATION_DESTINATION_UNCONFIRMED'
-          );
+        if (!destination) {
+          if (this.engine.gpuRefused?.(row)) return this.#result(row, 'DOCKER_CONTINUATION_GPU_UNAVAILABLE');
+          if (!this.#unmade(row)) return this.#result(row, 'DOCKER_CONTINUATION_DESTINATION_UNCONFIRMED');
+          // The create was recorded as issued and made no container: the pool read before it can fail on a busy
+          // box, and the office can stop in between. Nothing exists to keep, so the same request sent again makes
+          // it. The container's name is fixed by the operation, so a create that did happen refuses a second one.
+          if (effects && !reissued && initial.phase === 'destination-issued') {
+            reissued = true;
+            await this.engine.createDestination(row, current);
+            continue;
+          }
+          return this.#result(row, 'DOCKER_CONTINUATION_DESTINATION_NOT_CREATED');
+        }
         if (row.phase === 'destination-issued') {
           if (destination.state !== 'stopped' || destination.provider.kind !== 'absent')
             return this.#result(row, 'DOCKER_CONTINUATION_DESTINATION_NOT_STOPPED');
@@ -1008,11 +1073,18 @@ export class DockerEmployeeContinuation {
           continue;
         }
         if (row.phase === 'start-issued') {
-          if (destination.state !== 'running')
-            return this.#result(
-              row,
-              this.engine.gpuRefused?.(row) ? 'DOCKER_CONTINUATION_GPU_UNAVAILABLE' : 'DOCKER_CONTINUATION_START_UNCONFIRMED'
-            );
+          if (destination.state !== 'running') {
+            if (this.engine.gpuRefused?.(row)) return this.#result(row, 'DOCKER_CONTINUATION_GPU_UNAVAILABLE');
+            if (!this.#unmade(row) || destination.neverStarted !== true)
+              return this.#result(row, 'DOCKER_CONTINUATION_START_UNCONFIRMED');
+            // Recorded as started, and the engine says it never ran: the start was lost. Starting it is that start.
+            if (effects && !reissued && initial.phase === 'start-issued') {
+              reissued = true;
+              await this.engine.start(row, current);
+              continue;
+            }
+            return this.#result(row, 'DOCKER_CONTINUATION_START_NOT_ISSUED');
+          }
           row = await this.#phase(row, 'container-running', current);
           continue;
         }

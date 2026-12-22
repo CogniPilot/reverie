@@ -11,8 +11,7 @@ import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
  * `restoreMuxSessions()` (server.ts) cannot be reached under vitest, where
  * `reconcileSessions()` reports every pane alive, and the reboot-restore route rejects every
  * workspace before building a Session in its route tests. The two constructors are therefore
- * pinned by a source check, the same way `test/remote-wake.test.ts` pins its wiring, and the
- * round trip itself is driven through a real `Session` against the in-memory tmux layer.
+ * pinned by a source check. The round trip is driven through a real `Session` against the in-memory tmux layer.
  */
 import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -27,31 +26,16 @@ import { StateStore } from '../src/state-store.js';
 import { captureDockerEmployeeProviderLaunch } from '../src/docker-employee-provider-launch.js';
 import { bindInitialLaunchAdmission } from '../src/initial-launch-admission.js';
 import { shellescape } from '../src/docker-hosts.js';
-import { installRecordedDockerViewer, recordedDockerViewerSocketPath } from './helpers/recorded-docker-viewer.js';
+import { installRecordedDockerViewer } from './helpers/recorded-docker-viewer.js';
 import { TmuxManager, buildSpawnCommand } from '../src/tmux-manager.js';
 import type { MuxSession, RespawnPaneOptions, TerminalMultiplexer } from '../src/mux-interface.js';
 import type { EffortLevel, SessionDocker } from '../src/types.js';
 
-// Replace only the fixed readonly server query with a bounded Node child. The
-// original renderer and native proof factories still run; no tmux/Docker starts.
+// The original renderer runs; the recorded fake owner answers the server and viewer proof. No tmux/Docker starts.
 vi.mock('node:child_process', async (original) => {
   const actual = await original<typeof import('node:child_process')>();
-  const execFile = (...args: Parameters<typeof actual.execFile>) => {
-    const [file, argv] = args;
-    if (
-      file !== '/bin/tmux' ||
-      !Array.isArray(argv) ||
-      argv.length !== 8 ||
-      argv.slice(0, 4).join('|') !== '-N|-f|/dev/null|-L' ||
-      typeof argv[4] !== 'string' ||
-      argv.slice(5).join('|') !== 'display-message|-p|#{pid}|#{socket_path}'
-    )
-      throw Error('Unexpected fixture process');
-    return Reflect.apply(actual.execFile, actual, [
-      process.execPath,
-      ['-e', 'process.stdout.write(process.argv[1])', '500000|' + recordedDockerViewerSocketPath(argv[4]) + '\n'],
-      ...args.slice(2),
-    ]);
+  const execFile = () => {
+    throw Error('Unexpected fixture process');
   };
   return { ...actual, execFile };
 });

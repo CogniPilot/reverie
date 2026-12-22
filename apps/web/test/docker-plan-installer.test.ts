@@ -380,6 +380,16 @@ describe('same-journal contained plan install dispatch', () => {
     expect(vi.mocked(f.command.run).mock.calls.filter(([a]) => a[1] === 'start')).toHaveLength(1);
     expect(JSON.stringify(f.getTask())).not.toContain('synthetic-private-payload');
   });
+  it('refuses CREATE if the journal cannot confirm the original intent', async () => {
+    const f = await installFixture();
+    f.journal.read = () => undefined;
+    await expect(f.installer.provision(f.row, 'synthetic-private-payload', undefined, () => {})).rejects.toMatchObject({
+      code: 'DOCKER_PLAN_INSTALL_TASK_CHANGED',
+    });
+    expect(f.getTask()?.phase).toBe('create-issued');
+    expect(f.command.create).not.toHaveBeenCalled();
+    expect(vi.mocked(f.command.run).mock.calls.filter(([a]) => a[1] === 'start')).toHaveLength(0);
+  });
   it('settles an unknown START from original terminal ACK and guest custody without retransmitting', async () => {
     const f = await installFixture(),
       native = vi.mocked(f.command.run).getMockImplementation()!;

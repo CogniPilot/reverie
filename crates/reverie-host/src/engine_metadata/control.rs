@@ -4,6 +4,7 @@ use super::{
 pub use crate::captured_client::CancellationToken;
 use crate::captured_client::{CapturedClient, Policy};
 use std::{
+    ffi::OsString,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -38,7 +39,14 @@ impl ReadonlyEngine {
         deadline: Instant,
         cancellation: &CancellationToken,
     ) -> Result<String> {
-        let args = query.arguments()?;
+        self.run_fixed(query.arguments()?, deadline, cancellation)
+    }
+    pub(super) fn run_fixed(
+        &self,
+        args: Vec<OsString>,
+        deadline: Instant,
+        cancellation: &CancellationToken,
+    ) -> Result<String> {
         let captured = self
             .client
             .run(

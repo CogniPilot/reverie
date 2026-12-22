@@ -2,14 +2,14 @@
  * @fileoverview Run summary type definitions.
  *
  * Types for the "what happened while away" session timeline. RunSummary
- * aggregates events (respawn cycles, errors, token milestones, AI checks)
+ * aggregates events (errors, token milestones, idle and working stretches)
  * into a per-session historical view.
  *
  * Key exports:
  * - RunSummary — complete per-session summary (events timeline + aggregated stats)
- * - RunSummaryEvent — a single timestamped event (16 event types, 4 severity levels)
- * - RunSummaryStats — aggregated metrics (cycles, tokens, active/idle time, error count)
- * - RunSummaryEventType — union of event types (session_started, respawn_cycle_*, error, etc.)
+ * - RunSummaryEvent — a single timestamped event (10 event types, 4 severity levels)
+ * - RunSummaryStats — aggregated metrics (tokens, active/idle time, error count)
+ * - RunSummaryEventType — union of event types (session_started, error, etc.)
  * - RunSummaryEventSeverity — 'info' | 'warning' | 'error' | 'success'
  * - createInitialRunSummaryStats() — factory for fresh stats
  *
@@ -24,9 +24,6 @@
 export type RunSummaryEventType =
   | 'session_started'
   | 'session_stopped'
-  | 'respawn_cycle_started'
-  | 'respawn_cycle_completed'
-  | 'respawn_state_change'
   | 'error'
   | 'warning'
   | 'token_milestone'
@@ -34,10 +31,7 @@ export type RunSummaryEventType =
   | 'auto_clear'
   | 'idle_detected'
   | 'working_detected'
-  | 'ralph_completion'
-  | 'ai_check_result'
-  | 'hook_event'
-  | 'state_stuck';
+  | 'hook_event';
 
 /**
  * Severity levels for run summary events.
@@ -68,8 +62,6 @@ export interface RunSummaryEvent {
  * Statistics aggregated from run summary events.
  */
 export interface RunSummaryStats {
-  /** Number of respawn cycles completed */
-  totalRespawnCycles: number;
   /** Total tokens used during this run */
   totalTokensUsed: number;
   /** Peak token count observed */
@@ -82,14 +74,10 @@ export interface RunSummaryStats {
   errorCount: number;
   /** Number of warnings encountered */
   warningCount: number;
-  /** Number of AI idle checks performed */
-  aiCheckCount: number;
   /** Timestamp when last became idle */
   lastIdleAt: number | null;
   /** Timestamp when last started working */
   lastWorkingAt: number | null;
-  /** Total number of state transitions */
-  stateTransitions: number;
 }
 
 /**
@@ -116,16 +104,13 @@ export interface RunSummary {
  */
 export function createInitialRunSummaryStats(): RunSummaryStats {
   return {
-    totalRespawnCycles: 0,
     totalTokensUsed: 0,
     peakTokens: 0,
     totalTimeActiveMs: 0,
     totalTimeIdleMs: 0,
     errorCount: 0,
     warningCount: 0,
-    aiCheckCount: 0,
     lastIdleAt: null,
     lastWorkingAt: null,
-    stateTransitions: 0,
   };
 }

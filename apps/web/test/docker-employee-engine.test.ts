@@ -1,4 +1,4 @@
-import { DockerPlanInitialReceipt } from '../src/docker-plan-install-data.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { DockerEphemeralRestoration } from '../src/docker-ephemeral-restoration.js';
 import { dockerPlanDestinationEnvironment } from '../src/docker-plan-install-data.js';
 import type { EphemeralJournal } from '../src/docker-ephemeral-data.js';
@@ -21,6 +21,8 @@ import {
   type DockerContainedResourceController,
 } from '../src/docker-employee-engine.js';
 import {
+  DOCKER_NATIVE_PROVIDER_PROBE,
+  DOCKER_PROVIDER_PROBE_LABEL,
   DOCKER_PROVIDER_VIEW_NO_TOOLS,
   DOCKER_PROVIDER_VIEW_PROGRAM,
   dockerProviderRuntimeArguments,
@@ -29,6 +31,7 @@ import {
 } from '../src/docker-employee-provider-view-native.js';
 import { runInNewContext } from 'node:vm';
 import { dockerPlanRetirementFixture } from './helpers/docker-plan-retirement-fixture.js';
+import { PLAN_INIT_LABEL, PLAN_SOURCE_READ_LABEL } from './helpers/docker-plan-source-fixture.js';
 import type { SessionDocker } from '../src/types.js';
 import {
   DockerEmployeePlanReplacementWorkRecord,
@@ -328,7 +331,11 @@ function fixture(
             Config: {
               Entrypoint: source.Config.Entrypoint,
               Cmd: null,
-              Labels: { 'org.reverie.worker-client.manifest': '4'.repeat(64) },
+              Labels: {
+                'org.reverie.worker-client.manifest': '4'.repeat(64),
+                [PLAN_INIT_LABEL]: 'v1',
+                [PLAN_SOURCE_READ_LABEL]: 'v1',
+              },
             },
           },
         ]);
@@ -950,7 +957,11 @@ describe('Engine-owned existing Docker provider view', () => {
             Config: {
               Entrypoint: f.source.Config.Entrypoint,
               Cmd: null,
-              Labels: { 'org.reverie.worker-client.manifest': '5'.repeat(64) },
+              Labels: {
+                'org.reverie.worker-client.manifest': '5'.repeat(64),
+                [PLAN_INIT_LABEL]: 'v1',
+                [PLAN_SOURCE_READ_LABEL]: 'v1',
+              },
             },
           },
         ]);
@@ -1149,6 +1160,53 @@ describe('Engine-owned existing Docker provider view', () => {
           (args[0] === 'exec' && args.includes(DOCKER_PROVIDER_VIEW_PROGRAM) && args.at(-4) === 'observe')
       )
     ).toBe(true);
+  });
+  it('uses only the Rust probe for a bound image that declares it', async () => {
+    const f = await providerViewFixture();
+    Object.assign(f.observed.Config.Labels, { [DOCKER_PROVIDER_PROBE_LABEL]: 'v1' });
+    f.row.destination = boxedOriginal(f.observed, subject, 'fixture', true);
+    const original = vi.mocked(f.command.run).getMockImplementation()!;
+    let available = true;
+    vi.mocked(f.command.run).mockImplementation(async (args, input) => {
+      if (args.includes(DOCKER_NATIVE_PROVIDER_PROBE)) {
+        if (!available) throw Error('native probe refused');
+        return JSON.stringify(f.pane) + '\n';
+      }
+      return original(args, input);
+    });
+    vi.mocked(f.command.run).mockClear();
+    const view = await f.engine.captureProviderView(f.row, () => {});
+    requireDockerEmployeeProviderView(view, sid, f.docker);
+    expect(view.descriptor.nativeProbe).toBe(true);
+    available = false;
+    await expect(f.engine.captureProviderView(f.row, () => {})).rejects.toThrow('native probe refused');
+    const calls = vi.mocked(f.command.run).mock.calls.map(([args]) => args).filter((args) => args[0] === 'exec');
+    expect(calls).toHaveLength(3);
+    for (const args of calls) {
+      expect(args.slice(-6)).toEqual([DOCKER_NATIVE_PROVIDER_PROBE, 'provider-view', 'observe', sid, oid, 'generation']);
+    }
+  });
+  it('reads only a decision of the exact scoped provider and drops the reply after replacement', async () => {
+    const f = await providerViewFixture();
+    Object.assign(f.observed.Config.Labels, { [DOCKER_PROVIDER_PROBE_LABEL]: 'v1' });
+    f.row.destination = boxedOriginal(f.observed, subject, 'fixture', true);
+    const original = vi.mocked(f.command.run).getMockImplementation()!;
+    const report = '{"purpose":"reverie-boxed-decision-v1","selection":"copy"}\n';
+    let changed = false;
+    vi.mocked(f.command.run).mockImplementation(async (args, input) => {
+      if (!args.includes(DOCKER_NATIVE_PROVIDER_PROBE)) return original(args, input);
+      if (args.includes('decision')) return report;
+      return JSON.stringify(changed ? { ...f.pane, paneStartTicks: '9876543' } : f.pane) + '\n';
+    });
+    const view = await f.engine.captureProviderView(f.row, () => {});
+    expect(await view.readCrossAccountDecision()).toBe(report);
+    const effects = vi.mocked(f.command.run).mock.calls.map(([args]) => args);
+    expect(effects.find(args => args.includes('decision'))?.slice(-8)).toEqual([
+      'decision', sid, oid, 'generation', f.pane.paneId, String(f.pane.panePid),
+      f.pane.paneStartTicks, view.descriptor.hooks.kind === 'generation' ? view.descriptor.hooks.generation : '',
+    ]);
+    changed = true;
+    expect(await view.readCrossAccountDecision()).toBeUndefined();
   });
   it('captures declared NONE without a historical hook generation and keeps the mode in private evidence', async () => {
     const f = await providerViewFixture(false, 'codex');
@@ -2747,8 +2805,8 @@ describe('installed original protocol observation', () => {
   const protocol = JSON.stringify({
     version: 1,
     purpose: 'reverie-plan-protocol-v1',
-    protocol: 1,
-    receiptFields: Object.keys(DockerPlanInitialReceipt.shape),
+    protocol: 2,
+    receiptFields: nativeOffice().officePlanReceiptFields(),
   });
   async function installed() {
     const f = await dockerPlanRetirementFixture();
@@ -2831,7 +2889,7 @@ describe('installed original protocol observation', () => {
       if (mode === 'unknown-field') value.extra = true;
       if (mode === 'missing-field') value.receiptFields.pop();
       if (mode === 'duplicate-field') value.receiptFields[0] = value.receiptFields[1];
-      if (mode === 'wrong-version') value.protocol = 2;
+      if (mode === 'wrong-version') value.protocol = 1;
       f.reply(mode === 'non-json' ? 'unknown' : JSON.stringify(value));
       try {
         await expect(f.strictEngine.inspectPlanReplacementProtocol(f.row, () => {})).rejects.toThrow();
@@ -3847,5 +3905,22 @@ describe('an office that selects the image it makes laptops from', () => {
     // An engine without a selection behind it is unchanged: the configured image, asked of nobody.
     await expect(f.engine.image(f.row.original)).resolves.toEqual(f.row.workerImage);
     expect(picked.state.asked).toBe(0);
+  });
+
+  it('stops the Rust image read when the plan move loses authority during inspection', async () => {
+    const f = await providerViewFixture();
+    const originalRun = vi.mocked(f.command.run).getMockImplementation()!;
+    const revoked = new Error('The move no longer owns the source');
+    let current = true;
+    vi.mocked(f.command.run).mockClear();
+    vi.mocked(f.command.run).mockImplementation(async (args, input) => {
+      const observed = await originalRun(args, input);
+      current = false;
+      return observed;
+    });
+    await expect(f.engine.replacementTargetImage(f.row.destination!, () => {
+      if (!current) throw revoked;
+    })).rejects.toBe(revoked);
+    expect(f.command.run).toHaveBeenCalledExactlyOnceWith(['image', 'inspect', target]);
   });
 });

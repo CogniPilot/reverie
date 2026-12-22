@@ -1,17 +1,21 @@
-import { dockerPlanMaximumRecord } from './docker-plan-move-capacity.js';
 import { DOCKER_REFUSAL_CODE_MAX, dockerRefusalCode } from './docker-refusal-code.js';
 import { requireDockerPlanDisjointReservation } from './docker-plan-disjoint-generation.js';
 import type { DockerEmployeePlanReplacementWorkRecord } from './docker-employee-continuation-data.js';
-import { DockerPlanMoveJournalState, assertDockerPlanMoveTransition } from './docker-plan-move-data.js';
+import { DockerPlanMoveJournalState } from './docker-plan-move-data.js';
 import { dockerContinuationDigest } from './docker-employee-continuation.js';
-import { withCanonicalStateLock } from './canonical-state-lock.js';
-import fs from 'node:fs/promises';
-import { createHash } from 'node:crypto';
-import { constants, openSync, fstatSync, lstatSync, readSync, closeSync } from 'node:fs';
+import { withPlanMoveFileLock } from './canonical-state-lock.js';
 import { z } from 'zod';
-import { writeCompanyStateFile } from './company-store.js';
 import type { PlanMoveRecord } from './plan-move.js';
 import { canSettleRestoredPlanSource } from './plan-move-docker.js';
+import {
+  nativeOffice,
+  type NativePlanMoveActivity,
+  type NativePlanMoveCapacity,
+  type NativePlanMoveJournalDraft,
+  type NativePlanMoveJournalLock,
+  type NativePlanMoveJournalRevision,
+  type NativePlanMoveRetentionObservation,
+} from './owner-auth/native-module.js';
 
 /** Explicit terminal closure of a native move whose recorded containers the
  * Engine positively reported absent. History only; never a retry grant. */
@@ -63,21 +67,17 @@ export type DockerPlanMoveAbandonment = z.infer<typeof DockerPlanMoveAbandonment
 export function dockerPlanMoveContainers(
   state: Readonly<DockerPlanMoveJournalState>
 ): DockerPlanMoveOwnerAbandonment['containers'] {
-  const reader = state.sourceReader,
-    helpers = (state.work?.tasks ?? []).flatMap((task) => {
-      // An issued CREATE that recorded no container names nothing to discard.
-      const id = 'containerId' in task ? task.containerId : undefined;
-      return id && (task.role === 'storage-holder' || task.role === 'leaf-helper' || task.role === 'identity-helper')
-        ? [{ role: task.role, containerId: id }]
-        : [];
-    });
-  return {
-    source: state.seed.source.binding.containerId,
-    ...(state.work?.destination ? { target: state.work.destination.containerId } : {}),
-    ...(reader && 'containerId' in reader && reader.containerId ? { sourceHolder: reader.containerId } : {}),
-    helpers,
-  };
+  return JSON.parse(nativeOffice().officePlanMoveContainers(JSON.stringify(state)));
 }
+
+type DockerMoveStatus = { phase: PlanMoveRecord['phase']; error?: string; errorCode?: string };
+type DockerJournalEdit =
+  | { kind: 'phase'; status: DockerMoveStatus }
+  | { kind: 'publish'; next: DockerPlanMoveJournalState }
+  | { kind: 'claim'; epoch: string }
+  | { kind: 'restore'; init: NonNullable<PlanMoveRecord['restoredSource']> }
+  | { kind: 'abandon-absent'; abandonment: z.infer<typeof DockerPlanMoveAbsentAbandonment> }
+  | { kind: 'abandon-owner'; at: number; note?: string };
 const RecordSchema = z
   .object({
     dockerAbandonment: DockerPlanMoveAbandonment.optional(),
@@ -260,33 +260,12 @@ const JournalSchema = z
       context.addIssue({ code: 'custom', message: 'Duplicate move identifiers' });
   });
 
-const ResourceAttempt = z
-  .object({
-    operationId: z
-      .string()
-      .uuid()
-      .regex(/^[0-9a-f-]+$/),
-    employeeId: z
-      .string()
-      .uuid()
-      .regex(/^[0-9a-f-]+$/),
-    owner: z.string().min(1).max(200).nullable(),
-    phase: z.enum(['preparing', 'dispatching', 'not-started']),
-  })
-  .strict();
-type ResourceAttemptRecord = z.infer<typeof ResourceAttempt>;
-const ResourceAttempts = z
-  .array(ResourceAttempt)
-  .max(100)
-  .refine((rows) => new Set(rows.map((row) => row.operationId)).size === rows.length);
-/** A not-started receipt that aged out of the attempt history. It is written before the row is removed, so the positive
- * no-dispatch outcome survives the bound; it never authorizes native work. */
-const SETTLED_LIMIT = 4096;
-const SettledAttempt = ResourceAttempt.extend({ phase: z.literal('not-started') }).strict();
-const SettledAttempts = z
-  .array(SettledAttempt)
-  .max(SETTLED_LIMIT)
-  .refine((rows) => new Set(rows.map((row) => row.operationId)).size === rows.length);
+type ResourceAttemptRecord = {
+  operationId: string;
+  employeeId: string;
+  owner: string | null;
+  phase: 'preparing' | 'dispatching' | 'not-started';
+};
 
 export interface DockerPlanMoveNotIssuedReceipt {
   readonly version: 1;
@@ -335,7 +314,8 @@ export function dockerPlanMoveNotIssuedOf(error: unknown): DockerPlanMoveNotIssu
 }
 export class PlanMoveStore {
   private chain: Promise<void> = Promise.resolve();
-  private readonly settlementBounds = new Map<string, number>();
+  private capacity?: NativePlanMoveCapacity;
+  private journalObservation?: InstanceType<ReturnType<typeof nativeOffice>['OfficePlanMoveJournal']>;
   /** Finished records this process moved to the history file. */
   private readonly archived = new Set<string>();
 
@@ -347,111 +327,29 @@ export class PlanMoveStore {
    */
   async resourceRecord(id: string): Promise<Readonly<PlanMoveRecord>> {
     await this.chain;
-    const handle = await fs.open(this.file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const before = await handle.stat({ bigint: true });
-      if (
-        !before.isFile() ||
-        before.nlink !== 1n ||
-        before.size > 8n * 1024n * 1024n ||
-        (before.mode & 0o777n) !== 0o600n ||
-        (process.getuid && before.uid !== BigInt(process.getuid()))
-      )
-        throw new Error('Private resource move journal is unavailable');
-      const raw = Buffer.alloc(Number(before.size) + 1);
-      let offset = 0;
-      while (offset < raw.length) {
-        const { bytesRead } = await handle.read(raw, offset, raw.length - offset, null);
-        if (!bytesRead) break;
-        offset += bytesRead;
-      }
-      const after = await handle.stat({ bigint: true }),
-        named = await fs.lstat(this.file, { bigint: true });
-      const stamp = (value: typeof before) =>
-        [value.dev, value.ino, value.mode, value.uid, value.nlink, value.size, value.mtimeNs, value.ctimeNs]
-          .map(String)
-          .join(':');
-      if (offset !== Number(before.size) || stamp(before) !== stamp(after) || stamp(before) !== stamp(named))
-        throw new Error('Private resource move journal changed');
-      const bytes = raw.subarray(0, offset),
-        text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
-      const decoded: unknown = JSON.parse(text);
-      if (JSON.stringify(decoded) !== text) throw new Error('Noncanonical private move journal');
-      const records = JournalSchema.parse(decoded),
-        matches = records.filter((record) => record.id === id);
-      if (matches.length !== 1 || !matches[0].resourceIntent || !matches[0].resourceOwnerScope)
-        throw new Error('Current private resource move is unavailable');
-      return Object.freeze(structuredClone(matches[0]));
-    } finally {
-      await handle.close();
-    }
-  }
-
-  /** Discovery only: these receipts never authorize native work or completion. */
-  private readResourceAttempts(): Promise<ResourceAttemptRecord[]> {
-    return this.readPrivateList(this.file + '.resource-attempts.json', 65536, ResourceAttempts);
-  }
-
-  private readSettledAttempts(): Promise<z.infer<typeof SettledAttempts>> {
-    return this.readPrivateList(this.file + '.resource-settled.json', 1024 * 1024, SettledAttempts);
-  }
-
-  private async readPrivateList<T>(file: string, limit: number, schema: z.ZodType<T[]>): Promise<T[]> {
-    let handle;
-    try {
-      handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw error;
-    }
-    try {
-      const before = await handle.stat({ bigint: true });
-      if (
-        !before.isFile() ||
-        before.nlink !== 1n ||
-        before.size > BigInt(limit) ||
-        (before.mode & 0o777n) !== 0o600n ||
-        (process.getuid && before.uid !== BigInt(process.getuid()))
-      )
-        throw new Error('Private resource attempts unavailable');
-      const bytes = Buffer.alloc(Number(before.size) + 1);
-      let offset = 0;
-      while (offset < bytes.length) {
-        const result = await handle.read(bytes, offset, bytes.length - offset, null);
-        if (!result.bytesRead) break;
-        offset += result.bytesRead;
-      }
-      const after = await handle.stat({ bigint: true }),
-        named = await fs.lstat(file, { bigint: true });
-      const stamp = (info: typeof before) =>
-        [info.dev, info.ino, info.mode, info.uid, info.nlink, info.size, info.mtimeNs, info.ctimeNs]
-          .map(String)
-          .join(':');
-      if (offset !== Number(before.size) || stamp(before) !== stamp(after) || stamp(before) !== stamp(named))
-        throw new Error('Private resource attempts changed');
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, offset));
-      const value = schema.parse(JSON.parse(text));
-      if (JSON.stringify(value) !== text) throw new Error('Noncanonical resource attempts');
-      return value;
-    } finally {
-      await handle.close();
-    }
+    const bytes = await nativeOffice().officeReadPlanMoveJournal(this.file);
+    if (!bytes) throw new Error('Current private resource move is unavailable');
+    const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+    const decoded: unknown = JSON.parse(text);
+    if (JSON.stringify(decoded) !== text) throw new Error('Noncanonical private move journal');
+    const matches = JournalSchema.parse(decoded).filter((record) => record.id === id);
+    if (matches.length !== 1 || !matches[0].resourceIntent || !matches[0].resourceOwnerScope)
+      throw new Error('Current private resource move is unavailable');
+    return Object.freeze(structuredClone(matches[0]));
   }
 
   async resourceAttempts(owner: string | undefined): Promise<ResourceAttemptRecord[]> {
     await this.chain;
-    return (await this.readResourceAttempts()).filter((row) => row.owner === (owner ?? null));
+    return JSON.parse(await nativeOffice().officeReadPlanResourceAttempts(this.file, owner));
   }
 
-  /** This owner's not-started receipt for an operation that aged out of the attempt history, if one was kept. */
   async settledResourceAttempt(
     operationId: string,
     owner: string | undefined
   ): Promise<ResourceAttemptRecord | undefined> {
     await this.chain;
-    return (await this.readSettledAttempts()).find(
-      (row) => row.operationId === operationId && row.owner === (owner ?? null)
-    );
+    const [row] = JSON.parse(await nativeOffice().officeReadPlanResourceAttempts(this.file, owner, operationId));
+    return row;
   }
 
   resourceAttemptStart(
@@ -460,42 +358,9 @@ export class PlanMoveStore {
     owner: string | undefined,
     completed: string[]
   ): Promise<void> {
-    const next = ResourceAttempt.parse({ operationId, employeeId, owner: owner ?? null, phase: 'preparing' });
-    const write = this.chain.then(async () => {
-      // Only definitive no-dispatch or already verified completion may age out.
-      // Keep no-dispatch history until the 100-record bound, including across
-      // unrelated new attempts whose replies may also be lost.
-      // Unknown receipts are never discarded to make room for another request.
-      const rows = (await this.readResourceAttempts()).filter((row) => !completed.includes(row.operationId));
-      if (
-        rows.some(
-          (row) =>
-            row.operationId === operationId ||
-            (row.employeeId === employeeId && row.owner === next.owner && row.phase !== 'not-started')
-        )
-      )
-        throw new Error('A resource attempt still requires inspection');
-      if ((await this.readSettledAttempts()).some((row) => row.operationId === operationId))
-        throw new Error('A resource attempt still requires inspection');
-      if (rows.length >= 100) {
-        const index = rows.findIndex((row) => row.phase === 'not-started');
-        if (index < 0) throw new Error('Resource attempt history requires inspection');
-        // Keep the evicted receipt's positive outcome first: a crash after this write leaves both copies, never neither.
-        // A full settled history refuses the new attempt rather than dropping a receipt a browser may still track.
-        const settled = await this.readSettledAttempts();
-        if (!settled.some((row) => row.operationId === rows[index].operationId)) {
-          if (settled.length >= SETTLED_LIMIT) throw new Error('Resource attempt history requires inspection');
-          settled.push(SettledAttempt.parse(rows[index]));
-          await writeCompanyStateFile(
-            this.file + '.resource-settled.json',
-            JSON.stringify(SettledAttempts.parse(settled))
-          );
-        }
-        rows.splice(index, 1);
-      }
-      rows.push(next);
-      await writeCompanyStateFile(this.file + '.resource-attempts.json', JSON.stringify(ResourceAttempts.parse(rows)));
-    });
+    const write = this.chain.then(() =>
+      nativeOffice().officeStartPlanResourceAttempt(this.file, operationId, employeeId, owner, completed)
+    );
     this.chain = write.catch(() => {});
     return write;
   }
@@ -505,190 +370,78 @@ export class PlanMoveStore {
     owner: string | undefined,
     phase: 'dispatching' | 'not-started'
   ): Promise<void> {
-    const write = this.chain.then(async () => {
-      const rows = await this.readResourceAttempts();
-      const row = rows.find((item) => item.operationId === operationId && item.owner === (owner ?? null));
-      if (!row || row.phase !== 'preparing') throw new Error('Resource dispatch boundary changed');
-      row.phase = phase;
-      await writeCompanyStateFile(this.file + '.resource-attempts.json', JSON.stringify(ResourceAttempts.parse(rows)));
-    });
+    const write = this.chain.then(() =>
+      nativeOffice().officeSetPlanResourceAttemptPhase(this.file, operationId, owner, phase)
+    );
     this.chain = write.catch(() => {});
     return write;
   }
 
-  private recoveryFile(id: string, kind: 'pending' | 'verified'): string {
-    return `${this.file}.recovery-${createHash('sha256').update(id).digest('hex')}.${kind}.json`;
-  }
-
-  private async recoveryRead(id: string, kind: 'pending' | 'verified') {
-    try {
-      const file = this.recoveryFile(id, kind);
-      const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-      try {
-        const info = await handle.stat();
-        if (
-          !info.isFile() ||
-          info.nlink !== 1 ||
-          info.size > 4096 ||
-          (info.mode & 0o777) !== 0o600 ||
-          (process.getuid && info.uid !== process.getuid())
-        )
-          throw new Error('Invalid private recovery receipt');
-        const buffer = Buffer.alloc(4097);
-        const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-        if (bytesRead > 4096 || bytesRead !== info.size) throw new Error('Recovery receipt exceeds its read bound');
-        const bytes = buffer.subarray(0, bytesRead),
-          raw = bytes.toString('utf8');
-        if (!Buffer.from(raw, 'utf8').equals(bytes)) throw new Error('Invalid recovery receipt encoding');
-        const after = await handle.stat(),
-          named = await fs.lstat(file);
-        if (
-          Buffer.byteLength(raw) !== info.size ||
-          after.size !== info.size ||
-          after.mtimeMs !== info.mtimeMs ||
-          after.ctimeMs !== info.ctimeMs ||
-          named.dev !== info.dev ||
-          named.ino !== info.ino
-        )
-          throw new Error('Recovery receipt changed during read');
-        const schema =
-          kind === 'pending'
-            ? z.object({ version: z.literal(1), id: z.literal(id) }).strict()
-            : z
-                .object({ version: z.literal(1), id: z.literal(id), recordDigest: z.string().regex(/^[a-f0-9]{64}$/) })
-                .strict();
-        const value = schema.parse(JSON.parse(raw));
-        if (JSON.stringify(value) !== raw) throw new Error('Noncanonical or duplicate-key recovery receipt');
-        return value;
-      } finally {
-        await handle.close();
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
-      throw error;
-    }
-  }
-
-  private recordDigest(record: Readonly<PlanMoveRecord>): string {
-    return createHash('sha256')
-      .update(JSON.stringify(RecordSchema.parse(record)))
-      .digest('hex');
-  }
-
   async recoveryPending(record: Readonly<PlanMoveRecord>): Promise<void> {
     await this.chain;
-    if (await this.recoveryRead(record.id, 'pending')) return;
-    if (await this.recoveryRead(record.id, 'verified')) throw new Error('Orphan recovery acknowledgement');
-    await writeCompanyStateFile(this.recoveryFile(record.id, 'pending'), JSON.stringify({ version: 1, id: record.id }));
+    await nativeOffice().officePlanRecoveryReceipt(this.file, record.id, 'pending');
   }
 
   async recoveryConfirmed(record: Readonly<PlanMoveRecord>): Promise<void> {
     await this.chain;
-    if (
-      !(await this.recoveryRead(record.id, 'pending')) ||
-      record.phase !== 'completed' ||
-      record.recoveryAction !== 'adopt-existing'
-    )
-      throw new Error('Missing pending native recovery transaction');
-    const proof = { version: 1, id: record.id, recordDigest: this.recordDigest(record) };
-    const existing = await this.recoveryRead(record.id, 'verified');
-    if (existing) {
-      if (JSON.stringify(existing) !== JSON.stringify(proof)) throw new Error('Conflicting recovery acknowledgement');
-      return;
-    }
-    await writeCompanyStateFile(this.recoveryFile(record.id, 'verified'), JSON.stringify(proof));
+    const wire = JSON.stringify(RecordSchema.parse(record));
+    await nativeOffice().officePlanRecoveryReceipt(this.file, record.id, 'confirm', wire);
   }
 
   async load(): Promise<PlanMoveRecord[]> {
     await this.chain;
-    try {
-      const stat = await fs.stat(this.file);
-      if (stat.size > 8 * 1024 * 1024) throw new Error('Plan move journal exceeds its size bound');
-      const records = JournalSchema.parse(JSON.parse(await fs.readFile(this.file, 'utf8')));
-      for (const record of records) {
-        if (record.resourceIntent && record.phase === 'completed') {
-          // The journal is historical evidence, not a fresh host observation.
-          // Also covers a lost recovery write after a completed ACK/drift race.
-          record.phase = 'recovery-required';
-          record.error ??= 'Resource transactions require fresh native reconciliation after restart';
-        }
-        const pending = await this.recoveryRead(record.id, 'pending');
-        const verified = await this.recoveryRead(record.id, 'verified');
-        if (verified && !pending) throw new Error('Orphan recovery acknowledgement');
-        if (record.phase === 'completed' && record.recoveryAction === 'adopt-existing') {
-          if (pending && verified && 'recordDigest' in verified && verified.recordDigest === this.recordDigest(record))
-            continue;
-          if (verified) throw new Error('Recovery acknowledgement differs from terminal journal');
-          record.phase = 'recovery-required';
-          record.error = record.error ?? 'Owner recovery was interrupted before its verified acknowledgement';
-        }
-      }
-      return records;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-      throw error;
+    const snapshot = await nativeOffice().officeLoadPlanMoveStartup(this.file);
+    const records = JournalSchema.parse(JSON.parse(snapshot.wire));
+    for (const { index, phase, reason } of snapshot.changes) {
+      const record = records[index]!;
+      record.phase = phase;
+      if (reason != null) record.error ??= reason;
     }
+    return records;
   }
 
   /** Private read for the SAME native journal owner. No physical credit. */
   async dockerReserve(
     input: Readonly<PlanMoveRecord>,
-    current: () => void,
-    disjoint?: unknown
+    current: (published?: boolean) => void,
+    disjoint?: unknown,
+    beforePublication?: () => Promise<void>
   ): Promise<Readonly<PlanMoveRecord>> {
-    const record = structuredClone(input),
-      state = record.dockerReplacement;
-    if (
-      !state ||
-      record.phase !== 'waiting' ||
-      state.sourceStop ||
-      state.sourceReader ||
-      state.work ||
-      state.paidDispatch ||
-      state.companyPublication ||
-      state.handoff
-    )
-      throw Error('A fresh Docker reservation cannot contain effects');
-    this.nativeSettlement(record);
-    RecordSchema.parse(record);
+    const record = RecordSchema.parse(structuredClone(input));
+    const wire = JSON.stringify(record);
     let result: Readonly<PlanMoveRecord> | undefined, capacity: unknown;
     const write = this.chain.then(() =>
-      withCanonicalStateLock(
-        this.file,
-        async () => {
+      this.withJournalLock(
+        async (lock) => {
           current();
-          const disk = await this.readPrivateList(this.file, 8 * 1024 * 1024, JournalSchema);
+          const { revision, records: disk } = await this.readJournal(lock);
+          const reservation = await revision.reserveDocker(wire, this.settlementCapacity());
           current();
-          if (disk.some((row) => row.id === record.id))
-            throw Error('The employee already has an original plan reservation');
-          const held = disk.some(
-            (row) => row.employeeId === record.employeeId && !['completed', 'failed'].includes(row.phase)
-          );
-          const requireAdmission = () => {
-            current();
+          const held = reservation.requiresDisjointAdmission();
+          const requireAdmission = (published = false) => {
+            current(published);
             // A supplied historical admission must still match the disk rows
             // even if their earlier hold disappeared while this call waited.
             if (held || disjoint !== undefined) requireDockerPlanDisjointReservation(disjoint, record, disk);
           };
           requireAdmission();
-          if (disk.length >= 100) {
-            const error = new SettlementCapacityLimit();
-            capacity = error;
-            throw error;
+          const draft = await reservation.stage();
+          if (draft == null) {
+            requireAdmission();
+            capacity = new SettlementCapacityLimit();
+            throw capacity;
           }
-          let data: string;
-          try {
-            data = this.encode([...disk, record]);
-          } catch (error) {
-            if (error instanceof SettlementCapacityLimit) capacity = error;
-            throw error;
-          }
-          requireAdmission();
-          await writeCompanyStateFile(this.file, data);
-          requireAdmission();
-          result = Object.freeze(structuredClone(record));
-        },
-        (handle) => this.inspectLock(handle)
+          let saved: PlanMoveRecord | undefined;
+          await this.publishDraft(lock, draft, requireAdmission, async () => {
+            requireAdmission();
+            const row = draft.reservedRow();
+            if (row == null) throw Error('The original Docker reservation is unavailable');
+            saved = RecordSchema.parse(JSON.parse(row));
+            await beforePublication?.();
+          });
+          requireAdmission(true);
+          result = Object.freeze(saved!);
+        }
       )
     );
     const outcome = write.catch((error) => {
@@ -701,7 +454,7 @@ export class PlanMoveStore {
   }
   async dockerRecord(id: string): Promise<Readonly<PlanMoveRecord>> {
     await this.chain;
-    return this.requireDockerRecord(await this.readPrivateList(this.file, 8 * 1024 * 1024, JournalSchema), id);
+    return this.requireDockerRecord(await this.readInstalledJournal(), id);
   }
 
   /** Fixed Runtime composition only: canonical staged destinations supplement
@@ -709,7 +462,7 @@ export class PlanMoveStore {
    * the native controller's independent CID/label/PID/cgroup checks. */
   async stagedDockerResourceInventory(): Promise<readonly DockerEmployeePlanReplacementWorkRecord[]> {
     await this.chain;
-    const records = await this.readPrivateList(this.file, 8 * 1024 * 1024, JournalSchema);
+    const records = await this.readInstalledJournal();
     const work = records
       .filter(
         (record) =>
@@ -737,88 +490,39 @@ export class PlanMoveStore {
     this.dockerCurrency(id, epoch, seedDigest, true);
   }
   private dockerCurrency(id: string, epoch: string, seedDigest: string, readonlyTerminal: boolean): void {
-    const fd = openSync(this.file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      const before = fstatSync(fd, { bigint: true });
-      if (
-        !before.isFile() ||
-        before.nlink !== 1n ||
-        before.size > 8n * 1024n * 1024n ||
-        (before.mode & 0o777n) !== 0o600n ||
-        (process.getuid && before.uid !== BigInt(process.getuid()))
-      )
-        throw Error('Private Docker plan move journal is unavailable');
-      const bytes = Buffer.alloc(Number(before.size) + 1);
-      let offset = 0;
-      while (offset < bytes.length) {
-        const count = readSync(fd, bytes, offset, bytes.length - offset, null);
-        if (!count) break;
-        offset += count;
-      }
-      const stamp = (value: typeof before) =>
-        [value.dev, value.ino, value.uid, value.mode, value.nlink, value.size, value.mtimeNs, value.ctimeNs]
-          .map(String)
-          .join(':');
-      if (
-        offset !== Number(before.size) ||
-        stamp(before) !== stamp(fstatSync(fd, { bigint: true })) ||
-        stamp(before) !== stamp(lstatSync(this.file, { bigint: true }))
-      )
-        throw Error('Private Docker plan move journal changed');
-      const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, offset));
-      const records = JournalSchema.parse(JSON.parse(text));
-      if (JSON.stringify(records) !== text) throw Error('Noncanonical Docker plan move journal');
-      const record = this.requireDockerRecord(records, id),
-        state = record.dockerReplacement!;
-      if (['completed', 'failed'].includes(record.phase) && !(readonlyTerminal && record.phase === 'completed'))
-        throw Error('Terminal native plan history cannot dispatch');
-      const checked = structuredClone(record);
-      this.nativeSettlement(checked);
-      if (
-        !record.dockerSettlementBudget ||
-        dockerContinuationDigest(record.dockerSettlementBudget) !==
-          dockerContinuationDigest(checked.dockerSettlementBudget)
-      )
-        throw Error('Native settlement reserve must be published before dispatch');
-      if (state.epoch !== epoch || dockerContinuationDigest(state.seed) !== seedDigest)
-        throw Error('Original Docker plan move actor is no longer current');
-    } finally {
-      closeSync(fd);
-    }
+    const journal = this.journalObservation ??= new (nativeOffice().OfficePlanMoveJournal)(this.file, this.settlementCapacity());
+    journal.requireCurrent(id, epoch, seedDigest, readonlyTerminal, (wire) => { this.decodeJournal(wire); });
   }
 
   private async dockerTransaction(
     id: string,
     before: Readonly<DockerPlanMoveJournalState>,
     current: () => void,
-    change: (record: PlanMoveRecord) => void
+    edit: DockerJournalEdit,
+    requireNative?: () => void
   ): Promise<Readonly<PlanMoveRecord>> {
+    const expected = JSON.stringify(DockerPlanMoveJournalState.parse(before));
+    const command = JSON.stringify(edit);
     let result: Readonly<PlanMoveRecord> | undefined;
     const write = this.chain.then(() =>
-      withCanonicalStateLock(
-        this.file,
-        async () => {
+      this.withJournalLock(
+        async (lock) => {
           current();
-          const records = await this.readPrivateList(this.file, 8 * 1024 * 1024, JournalSchema);
-          current();
-          const record = records.find((item) => item.id === id);
-          if (record?.dockerReplacement && ['completed', 'failed'].includes(record.phase))
-            throw Error('Terminal native plan history is immutable');
-          if (
-            !record?.dockerReplacement ||
-            dockerContinuationDigest(record.dockerReplacement) !== dockerContinuationDigest(before)
-          )
-            throw Error('Original Docker plan move cursor changed');
-          change(record);
-          const data = this.encode(records);
-          await writeCompanyStateFile(this.file, data, current);
-          current(); // authority only: the old cursor deliberately changed
-          const actual = await this.readPrivateList(this.file, 8 * 1024 * 1024, JournalSchema);
-          if (JSON.stringify(actual) !== data) throw Error('Docker plan move publication is unconfirmed');
-          current();
-          result = this.requireDockerRecord(actual, id);
-        },
-        (handle) => this.inspectLock(handle)
+          const revision = await lock.read();
+          const wire = revision.wire();
+          if (wire != null) this.decodeJournal(wire.replace(/^\uFEFF/, ''));
+          const draft = await revision.stageDockerEdit(id, expected, command, this.settlementCapacity());
+          if (!draft) throw new SettlementCapacityLimit();
+          let actual: Readonly<PlanMoveRecord> | undefined;
+          await this.publishDraft(lock, draft, () => {
+            current();
+            requireNative?.();
+          }, () => {
+            actual = this.requireDockerRecord(this.decodeJournal(draft.wire()), id);
+          });
+          current(); // the old cursor changed as part of publication
+          result = actual;
+        }
       )
     );
     this.chain = write.catch(() => {});
@@ -829,34 +533,10 @@ export class PlanMoveStore {
   dockerPhase(
     id: string,
     before: Readonly<DockerPlanMoveJournalState>,
-    status: { phase: PlanMoveRecord['phase']; error?: string; errorCode?: string },
+    status: DockerMoveStatus,
     current: () => void
   ): Promise<Readonly<PlanMoveRecord>> {
-    const captured = DockerPlanMoveJournalState.parse(before);
-    const checked = z
-      .object({
-        phase: z.enum([
-          'waiting',
-          'creating',
-          'stopping',
-          'starting',
-          'checking',
-          'completed',
-          'failed',
-          'recovery-required',
-        ]),
-        error: z.string().max(4000).optional(),
-        errorCode: z.string().max(DOCKER_REFUSAL_CODE_MAX).regex(dockerRefusalCode).optional(),
-      })
-      .strict()
-      .parse(status);
-    return this.dockerTransaction(id, captured, current, (record) => {
-      record.phase = checked.phase;
-      if (checked.error === undefined) delete record.error;
-      else record.error = checked.error;
-      if (checked.errorCode === undefined) delete record.errorCode;
-      else record.errorCode = checked.errorCode;
-    });
+    return this.dockerTransaction(id, before, current, { kind: 'phase', status });
   }
 
   closeRestoredDockerMove(
@@ -865,14 +545,7 @@ export class PlanMoveStore {
     init: NonNullable<PlanMoveRecord['restoredSource']>,
     current: () => void
   ): Promise<Readonly<PlanMoveRecord>> {
-    const captured = DockerPlanMoveJournalState.parse(before);
-    return this.dockerTransaction(id, captured, current, (record) => {
-      if (record.phase !== 'recovery-required' || !canSettleRestoredPlanSource(captured, init))
-        throw Error('Restored source settlement requires an untouched target');
-      record.phase = 'failed';
-      record.error = 'The original source was restored before any target work was issued';
-      record.restoredSource = { ...init };
-    });
+    return this.dockerTransaction(id, before, current, { kind: 'restore', init });
   }
 
   /** Terminal `failed` with an explicit abandonment record. The caller holds
@@ -884,13 +557,9 @@ export class PlanMoveStore {
     abandonment: DockerPlanMoveAbandonment,
     current: () => void
   ): Promise<Readonly<PlanMoveRecord>> {
-    const captured = DockerPlanMoveJournalState.parse(before),
-      checked = DockerPlanMoveAbsentAbandonment.parse(abandonment);
-    return this.dockerTransaction(id, captured, current, (record) => {
-      if (record.restoredSource) throw Error('A restored source move has its own settlement');
-      record.phase = 'failed';
-      record.error = 'Abandoned: the Engine reported every recorded container absent';
-      record.dockerAbandonment = { ...checked };
+    return this.dockerTransaction(id, before, current, {
+      kind: 'abandon-absent',
+      abandonment: DockerPlanMoveAbsentAbandonment.parse(abandonment),
     });
   }
 
@@ -910,21 +579,8 @@ export class PlanMoveStore {
     current: () => void,
     note?: string
   ): Promise<Readonly<PlanMoveRecord>> {
-    const captured = DockerPlanMoveJournalState.parse(before),
-      checked = DockerPlanMoveOwnerAbandonment.parse({
-        version: 1,
-        reason: 'owner-abandoned',
-        at,
-        containers: dockerPlanMoveContainers(captured),
-      }),
-      said = z.string().min(1).max(1000).optional().parse(note);
-    return this.dockerTransaction(id, captured, current, (record) => {
-      if (record.restoredSource) throw Error('A restored source move has its own settlement');
-      if (record.resourceIntent) throw Error('A resource transaction keeps its own recovery');
-      record.phase = 'failed';
-      record.error = said ?? 'Abandoned by the owner. Rebuild the laptop to discard what this move left behind.';
-      record.dockerAbandonment = structuredClone(checked);
-    });
+    const said = z.string().min(1).max(1000).optional().parse(note);
+    return this.dockerTransaction(id, before, current, { kind: 'abandon-owner', at, ...(said === undefined ? {} : { note: said }) });
   }
 
   dockerPublish(
@@ -933,13 +589,9 @@ export class PlanMoveStore {
     next: Readonly<DockerPlanMoveJournalState>,
     current: () => void
   ): Promise<Readonly<PlanMoveRecord>> {
-    const original = DockerPlanMoveJournalState.parse(before);
-    const checked = DockerPlanMoveJournalState.parse(next);
-    assertDockerPlanMoveTransition(original, checked);
-    return this.dockerTransaction(id, original, current, (record) => {
-      record.dockerReplacement = checked;
-      if (checked.sourceStop) record.sourceStopRequested = true;
-      if (checked.sourceStop?.phase === 'closed') record.sourceCleanupVerified = true;
+    return this.dockerTransaction(id, before, current, {
+      kind: 'publish',
+      next: DockerPlanMoveJournalState.parse(next),
     });
   }
 
@@ -952,84 +604,70 @@ export class PlanMoveStore {
     requireNative: () => void,
     current: () => void
   ): Promise<Readonly<PlanMoveRecord>> {
-    const original = DockerPlanMoveJournalState.parse(before);
-    if (original.paidDispatch || original.companyPublication || epoch === original.epoch)
-      return Promise.reject(Error('Issued Docker provider dispatch cannot be resumed'));
-    const next = DockerPlanMoveJournalState.parse({ ...original, epoch });
-    return this.dockerTransaction(id, original, current, (record) => {
-      requireNative();
-      record.dockerReplacement = next;
-    });
+    return this.dockerTransaction(id, before, current, { kind: 'claim', epoch }, requireNative);
   }
 
-  private async inspectLock(handle: import('node:fs/promises').FileHandle): Promise<void> {
-    const value = await handle.stat({ bigint: true });
-    const named = await fs.lstat(this.file + '.lock', { bigint: true });
-    if (
-      !value.isFile() ||
-      value.nlink !== 1n ||
-      (value.mode & 0o777n) !== 0o600n ||
-      (process.getuid && value.uid !== BigInt(process.getuid())) ||
-      value.dev !== named.dev ||
-      value.ino !== named.ino
-    )
-      throw Error('Private Docker plan move lock is unavailable');
+  private withJournalLock<T>(body: (lock: NativePlanMoveJournalLock) => Promise<T>): Promise<T> {
+    return withPlanMoveFileLock(this.file, body);
+  }
+
+  private async readInstalledJournal(): Promise<PlanMoveRecord[]> {
+    const bytes = await nativeOffice().officeReadPlanMoveJournal(this.file);
+    if (!bytes) return [];
+    return this.decodeJournal(new TextDecoder('utf-8', { fatal: true }).decode(bytes));
+  }
+
+  private decodeJournal(text: string): PlanMoveRecord[] {
+    const records = JournalSchema.parse(JSON.parse(text));
+    if (JSON.stringify(records) !== text) throw Error('Noncanonical Docker plan move journal');
+    return records;
+  }
+
+  private async readJournal(lock: NativePlanMoveJournalLock) {
+    const revision = await lock.read();
+    const text = revision.wire();
+    return { revision, records: text == null ? [] : this.decodeJournal(text.replace(/^\uFEFF/, '')) };
+  }
+
+  private async publishJournal(
+    lock: NativePlanMoveJournalLock,
+    revision: NativePlanMoveJournalRevision,
+    data: string,
+    current: () => void = () => {},
+    beforePublication?: () => Promise<void> | void
+  ): Promise<void> {
+    return this.publishDraft(lock, await revision.prepare(data), current, beforePublication);
+  }
+
+  private async publishDraft(
+    lock: NativePlanMoveJournalLock,
+    draft: NativePlanMoveJournalDraft,
+    current: () => void,
+    beforePublication?: () => Promise<void> | void
+  ): Promise<void> {
+    try {
+      if (beforePublication) await beforePublication();
+      current();
+      await draft.publish(lock);
+    } finally {
+      await draft.discard();
+    }
+  }
+
+  private settlementCapacity(): NativePlanMoveCapacity {
+    return this.capacity ??= new (nativeOffice().OfficePlanMoveCapacity)();
   }
 
   private nativeSettlement(record: PlanMoveRecord): void {
-    const state = record.dockerReplacement;
-    if (!state) {
-      if (record.dockerSettlementBudget) throw Error('Native capacity requires its Docker journal');
-      return;
-    }
-    if (
-      !Number.isSafeInteger(record.at) ||
-      (record.recoveredAt !== undefined && !Number.isSafeInteger(record.recoveredAt))
-    )
-      throw Error('Native plan timestamps require safe integers');
-    const key = dockerContinuationDigest(state.seed);
-    let maximum = this.settlementBounds.get(key);
-    if (maximum === undefined) {
-      const budget = { version: 1 as const, purpose: 'docker-plan-settlement-budget-v1' as const, maxRecordBytes: 1 };
-      const {
-        restoredSource: _terminalRestoredSource,
-        dockerAbandonment: _terminalAbandonment,
-        ...openRecord
-      } = record;
-      const witness = dockerPlanMaximumRecord({ ...openRecord, dockerSettlementBudget: budget });
-      for (let pass = 0; pass < 8; pass++) {
-        const value = Buffer.byteLength(JSON.stringify(RecordSchema.parse(witness)));
-        if (value === budget.maxRecordBytes) break;
-        budget.maxRecordBytes = value;
-      }
-      maximum = Buffer.byteLength(JSON.stringify(RecordSchema.parse(witness)));
-      if (maximum !== budget.maxRecordBytes) throw Error('Native capacity bound did not converge');
-      if (this.settlementBounds.size >= 100) this.settlementBounds.delete(this.settlementBounds.keys().next().value!);
-      this.settlementBounds.set(key, maximum);
-    }
-    record.dockerSettlementBudget = {
-      version: 1,
-      purpose: 'docker-plan-settlement-budget-v1',
-      maxRecordBytes: maximum,
-    };
+    if (!record.dockerReplacement && !record.dockerSettlementBudget) return;
+    const budget = this.settlementCapacity().budget(JSON.stringify(record));
+    if (budget != null) record.dockerSettlementBudget = JSON.parse(budget);
   }
 
-  private encode(records: PlanMoveRecord[]): string {
+  private async encode(records: PlanMoveRecord[]): Promise<string> {
     for (const record of records) this.nativeSettlement(record);
-    const checked = JournalSchema.parse(records),
-      data = JSON.stringify(checked);
-    const reserved =
-      2 +
-      checked.reduce(
-        (total, record, index) =>
-          total +
-          (index ? 1 : 0) +
-          (record.dockerReplacement && !['completed', 'failed'].includes(record.phase)
-            ? record.dockerSettlementBudget!.maxRecordBytes
-            : Buffer.byteLength(JSON.stringify(record))),
-        0
-      );
-    if (Buffer.byteLength(data) > 8 * 1024 * 1024 || reserved > 8 * 1024 * 1024) throw new SettlementCapacityLimit();
+    const data = JSON.stringify(JournalSchema.parse(records));
+    if (!(await nativeOffice().officePlanMoveJournalFits(data))) throw new SettlementCapacityLimit();
     return data;
   }
 
@@ -1043,54 +681,36 @@ export class PlanMoveStore {
    * appended to the private history file and synced, then removed from the journal; a crash between the two leaves
    * a duplicate history line, never a lost record. Only `completed` and `failed` records move: they are immutable.
    */
-  archiveSettled(ids: readonly string[]): Promise<void> {
-    const wanted = new Set(ids);
+  archiveSettled(
+    observations: readonly NativePlanMoveRetentionObservation[],
+    activity: NativePlanMoveActivity
+  ): Promise<string[]> {
     const write = this.chain.then(() =>
-      withCanonicalStateLock(
-        this.file,
-        async () => {
-          const disk = await this.readPrivateList(this.file, 8 * 1024 * 1024, JournalSchema);
-          const moving = disk.filter((row) => wanted.has(row.id));
-          if (moving.some((row) => !['completed', 'failed'].includes(row.phase)))
-            throw Error('Only finished plan moves leave the live journal');
-          if (!moving.length) return;
-          const history = await fs.open(
-            this.historyFile,
-            constants.O_WRONLY | constants.O_CREAT | constants.O_APPEND | constants.O_NOFOLLOW,
-            0o600
-          );
-          try {
-            const info = await history.stat();
-            if (!info.isFile() || info.nlink !== 1 || (info.mode & 0o777) !== 0o600)
-              throw Error('Plan move history file unavailable');
-            await history.write(moving.map((row) => JSON.stringify(row) + '\n').join(''));
-            await history.sync();
-          } finally {
-            await history.close();
-          }
-          for (const row of moving) this.archived.add(row.id);
-          await writeCompanyStateFile(this.file, this.encode(disk.filter((row) => !wanted.has(row.id))));
-        },
-        (handle) => this.inspectLock(handle)
+      this.withJournalLock(
+        async (lock) => {
+          const archived = await lock.archiveSettled(observations, activity);
+          for (const id of archived) this.archived.add(id);
+          return archived;
+        }
       )
     );
-    this.chain = write.catch(() => {});
+    this.chain = write.then(() => {}, () => {});
     return write;
   }
 
   save(records: PlanMoveRecord[]): Promise<void> {
     // A caller's snapshot taken before archiving may still carry finished records that now live in history.
-    const supplied = structuredClone(records).filter(
-      (record) => !(this.archived.has(record.id) && ['completed', 'failed'].includes(record.phase))
-    );
-    for (const record of supplied) this.nativeSettlement(record);
-    JournalSchema.parse(supplied); // synchronous DATA rejection, not a capacity-outcome claim
+    const keep = (record: PlanMoveRecord) =>
+      !(this.archived.has(record.id) && ['completed', 'failed'].includes(record.phase));
+    const candidates = structuredClone(records).filter(keep);
+    for (const record of candidates) this.nativeSettlement(record);
+    JournalSchema.parse(candidates); // synchronous DATA rejection, not a capacity-outcome claim
     let candidate: { error: unknown; record: PlanMoveRecord } | undefined;
     const write = this.chain.then(() =>
-      withCanonicalStateLock(
-        this.file,
-        async () => {
-          const disk = await this.readPrivateList(this.file, 8 * 1024 * 1024, JournalSchema);
+      this.withJournalLock(
+        async (lock) => {
+          const supplied = candidates.filter(keep);
+          const { revision, records: disk } = await this.readJournal(lock);
           for (const original of disk) {
             if (!original.dockerReplacement) continue;
             const next = supplied.find((item) => item.id === original.id);
@@ -1113,7 +733,7 @@ export class PlanMoveStore {
           }
           let data: string;
           try {
-            data = this.encode(supplied);
+            data = await this.encode(supplied);
           } catch (error) {
             const fresh = supplied.filter(
               (record) => record.dockerReplacement && !disk.some((old) => old.id === record.id)
@@ -1125,13 +745,12 @@ export class PlanMoveStore {
             }
             throw error;
           }
-          await writeCompanyStateFile(this.file, data);
-        },
-        (handle) => this.inspectLock(handle)
+          await this.publishJournal(lock, revision, data);
+        }
       )
     );
     const outcome = write.catch((error) => {
-      // This catch is AFTER withCanonicalStateLock's consuming close. Any close,
+      // This catch is AFTER the journal lock's consuming close. Any close,
       // publication or aggregate failure is a different error and stays unknown.
       if (candidate && candidate.error === error) throw new NativeMoveNotIssued(candidate.record);
       throw error;

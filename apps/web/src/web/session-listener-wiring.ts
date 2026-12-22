@@ -15,15 +15,7 @@
  * @module web/session-listener-wiring
  */
 
-import type {
-  Session,
-  ClaudeMessage,
-  BackgroundTask,
-  RalphTrackerState,
-  RalphTodoItem,
-  ActiveBashTool,
-} from '../session.js';
-import type { RalphStatusBlock, CircuitBreakerStatus } from '../types.js';
+import type { Session, ClaudeMessage, BackgroundTask, ActiveBashTool } from '../session.js';
 import { SseEvent } from './sse-events.js';
 import { getLifecycleLog } from '../session-lifecycle-log.js';
 import { fileStreamManager } from '../file-stream-manager.js';
@@ -34,7 +26,7 @@ import { MAX_SESSION_NAME_LENGTH } from '../config/terminal-limits.js';
 
 /** Stored listener references for session cleanup (prevents memory leaks) */
 export interface SessionListenerRefs {
-  terminal: (data: string) => void;
+  terminal: (data: string, recordedByFront?: boolean) => void;
   clearTerminal: () => void;
   needsRefresh: () => void;
   message: (msg: ClaudeMessage) => void;
@@ -59,12 +51,6 @@ export interface SessionListenerRefs {
   respawnBreakerTripped: (data: { count: number }) => void;
   cliInfoUpdated: (data: { version?: string; model?: string; accountType?: string; latestVersion?: string }) => void;
   mouseTrackingChanged: (active: boolean) => void;
-  ralphLoopUpdate: (state: RalphTrackerState) => void;
-  ralphTodoUpdate: (todos: RalphTodoItem[]) => void;
-  ralphCompletionDetected: (phrase: string) => void;
-  ralphStatusBlockDetected: (block: RalphStatusBlock) => void;
-  ralphCircuitBreakerUpdate: (status: CircuitBreakerStatus) => void;
-  ralphExitGateMet: (data: { completionIndicators: number; exitSignal: boolean }) => void;
   bashToolStart: (tool: ActiveBashTool) => void;
   bashToolEnd: (tool: ActiveBashTool) => void;
   bashToolsUpdate: (tools: ActiveBashTool[]) => void;
@@ -88,14 +74,13 @@ interface SessionListenerDeps {
   broadcastSessionStateDebounced(sessionId: string): void;
   sendPushNotifications(event: string, data: Record<string, unknown>): void;
   persistSessionState(session: Session): void;
-  getSessionStateWithRespawn(session: Session): unknown;
+  getSessionStateWithRespawn(session: Session): object;
   getRunSummaryTracker(sessionId: string): import('../run-summary.js').RunSummaryTracker | undefined;
   stopTranscriptWatcher(sessionId: string): void;
   cleanupSessionBatches(sessionId: string): void;
   cancelPersistDebounce(sessionId: string): void;
   removeRunSummaryTracker(sessionId: string): void;
   removeSessionListenerRefs(sessionId: string): void;
-  cleanupRespawnOnExit(sessionId: string): void;
   getStore(): import('../state-store.js').StateStore;
   registerAttachment(sessionId: string, filePath: string, source: 'external' | 'codex-generated'): Promise<void>;
   updateSessionName(sessionId: string, name: string): boolean;
@@ -114,10 +99,8 @@ export function createSessionListeners(session: Session, deps: SessionListenerDe
     // ─── Terminal Output ─────────────────────────────────────
 
     /** Batches PTY output → broadcasts `session:terminal` at 16-50ms intervals */
-    terminal: (data) => {
-      // Feeds `GET /api/sessions/:id/wait-output`. No-ops with a single Map lookup
-      // when nothing is waiting, which is the case on virtually every chunk.
-      sessionWaits.notifyOutput(session.id, data);
+    terminal: (data, recordedByFront) => {
+      if (!recordedByFront || !sessionWaits.frontOwnsWaits) sessionWaits.notifyOutput(session.id, data);
       deps.batchTerminalData(session.id, data);
     },
 
@@ -161,30 +144,10 @@ export function createSessionListeners(session: Session, deps: SessionListenerDe
 
     // ─── Session Lifecycle ──────────────────────────────────
 
-    /** Broadcasts `session:exit` + `session:updated` — PTY process exited; cleans up respawn, timers, listeners */
+    /** Broadcasts `session:exit` + `session:updated` — PTY process exited; cleans up timers, listeners */
     exit: (code) => {
-      // Before anything that can throw: a caller blocked on this session must learn
-      // the process died rather than sit until its timeout.
-      //
-      // Both halves are required, in this order — the same pair `_doCleanupSession`
-      // uses on the delete path, for the same reason. `notifySignal` resolves ONLY
-      // waiters that asked for `exit`; everyone else (`until=working`, `until=stop`,
-      // every wait-output) would keep a slot in the process-wide pool until their
-      // timeout, on a session whose feeds this very handler is about to tear down:
-      // `removeSessionListenerRefs` below detaches the `terminal` listener that is
-      // the only input to `notifyOutput`, and the `idle`/`working` listeners with it.
-      // Nothing can reach those waiters afterwards, so holding them is a guaranteed
-      // ten-minute lie. `cancelAll` answers them `ended: true`, which the plan's §3.6
-      // specifies for exactly this case ("Never hang").
-      //
-      // Safe against the respawn cycle: a respawn writes `/clear` + a kickstart
-      // prompt through the mux and never restarts the PTY, so it emits no `exit` and
-      // cannot cancel an orchestrating agent's wait. And for an agent driving a
-      // worker this is the right trade even when the PTY exit was only a tmux
-      // DETACH: `ended` means "re-check and re-issue", one extra round trip, versus
-      // burning the caller's entire timeout learning nothing.
-      sessionWaits.notifySignal(session.id, 'exit');
-      sessionWaits.cancelAll(session.id);
+      // End waits before detaching their terminal and activity feeds.
+      sessionWaits.endSession(session.id);
       approvalInbox.resolveForSession(session.id, 'session_ended');
       getLifecycleLog().log({
         event: 'exit',
@@ -199,13 +162,6 @@ export function createSessionListeners(session: Session, deps: SessionListenerDe
         deps.persistSessionState(session);
       } catch (err) {
         console.error(`[Server] Error broadcasting session exit for ${session.id}:`, err);
-      }
-
-      // Always clean up respawn controller, even if broadcast failed
-      try {
-        deps.cleanupRespawnOnExit(session.id);
-      } catch (err) {
-        console.error(`[Server] Error cleaning up respawn controller for ${session.id}:`, err);
       }
 
       // Clean up per-session resources that are stale after PTY exit.
@@ -412,72 +368,12 @@ export function createSessionListeners(session: Session, deps: SessionListenerDe
      * Broadcast IMMEDIATELY, not debounced: this flips when a dialog opens, and
      * a user can click that dialog inside the 500ms debounce window, which is
      * exactly the click that has to be reported.
+     * A single output chunk can contain several transitions. Each event carries its own state.
      */
-    mouseTrackingChanged: () => {
-      deps.broadcast(SseEvent.SessionUpdated, { session: deps.getSessionStateWithRespawn(session) });
-    },
-
-    // ─── Ralph Tracking Events ──────────────────────────────
-
-    /** Broadcasts `session:ralphLoopUpdate` — Ralph tracker loop state changed (iteration, phase) */
-    ralphLoopUpdate: (state: RalphTrackerState) => {
-      deps.broadcast(SseEvent.SessionRalphLoopUpdate, { sessionId: session.id, state });
-      deps.getStore().updateRalphState(session.id, { loop: state });
-    },
-
-    /** Broadcasts `session:ralphTodoUpdate` — todo items added, completed, or modified */
-    ralphTodoUpdate: (todos: RalphTodoItem[]) => {
-      deps.broadcast(SseEvent.SessionRalphTodoUpdate, { sessionId: session.id, todos });
-      deps.getStore().updateRalphState(session.id, { todos });
-    },
-
-    /** Broadcasts `session:ralphCompletionDetected` + push notification — completion phrase matched */
-    ralphCompletionDetected: (phrase: string) => {
-      deps.broadcast(SseEvent.SessionRalphCompletionDetected, { sessionId: session.id, phrase });
-      deps.sendPushNotifications(SseEvent.SessionRalphCompletionDetected, {
-        sessionId: session.id,
-        sessionName: session.name,
-        phrase,
+    mouseTrackingChanged: (active) => {
+      deps.broadcast(SseEvent.SessionUpdated, {
+        session: { ...deps.getSessionStateWithRespawn(session), cliMouseTracking: active || undefined },
       });
-      const tracker = deps.getRunSummaryTracker(session.id);
-      if (tracker) tracker.recordRalphCompletion(phrase);
-    },
-
-    /** Broadcasts `session:ralphStatusUpdate` — RALPH_STATUS block parsed from output */
-    ralphStatusBlockDetected: (block: RalphStatusBlock) => {
-      deps.broadcast(SseEvent.SessionRalphStatusUpdate, { sessionId: session.id, block });
-      const tracker = deps.getRunSummaryTracker(session.id);
-      if (tracker) {
-        tracker.addEvent(
-          block.status === 'BLOCKED' ? 'warning' : 'idle_detected',
-          block.status === 'BLOCKED' ? 'warning' : 'info',
-          `Ralph Status: ${block.status}`,
-          `Tasks: ${block.tasksCompletedThisLoop}, Files: ${block.filesModified}, Tests: ${block.testsStatus}`
-        );
-      }
-    },
-
-    /** Broadcasts `session:circuitBreakerUpdate` — circuit breaker state changed (CLOSED/HALF_OPEN/OPEN) */
-    ralphCircuitBreakerUpdate: (status: CircuitBreakerStatus) => {
-      deps.broadcast(SseEvent.SessionCircuitBreakerUpdate, { sessionId: session.id, status });
-      const tracker = deps.getRunSummaryTracker(session.id);
-      if (tracker && status.state === 'OPEN') {
-        tracker.addEvent('warning', 'warning', 'Circuit Breaker Opened', status.reason);
-      }
-    },
-
-    /** Broadcasts `session:exitGateMet` — all completion indicators met, ready to exit */
-    ralphExitGateMet: (data: { completionIndicators: number; exitSignal: boolean }) => {
-      deps.broadcast(SseEvent.SessionExitGateMet, { sessionId: session.id, ...data });
-      const tracker = deps.getRunSummaryTracker(session.id);
-      if (tracker) {
-        tracker.addEvent(
-          'ralph_completion',
-          'success',
-          'Exit Gate Met',
-          `Indicators: ${data.completionIndicators}, EXIT_SIGNAL: ${data.exitSignal}`
-        );
-      }
     },
 
     // ─── Bash Tool Tracking ────────────────────────────────
@@ -562,12 +458,6 @@ export function attachSessionListeners(session: Session, refs: SessionListenerRe
   session.on('respawnBreakerTripped', refs.respawnBreakerTripped);
   session.on('cliInfoUpdated', refs.cliInfoUpdated);
   session.on('mouseTrackingChanged', refs.mouseTrackingChanged);
-  session.on('ralphLoopUpdate', refs.ralphLoopUpdate);
-  session.on('ralphTodoUpdate', refs.ralphTodoUpdate);
-  session.on('ralphCompletionDetected', refs.ralphCompletionDetected);
-  session.on('ralphStatusBlockDetected', refs.ralphStatusBlockDetected);
-  session.on('ralphCircuitBreakerUpdate', refs.ralphCircuitBreakerUpdate);
-  session.on('ralphExitGateMet', refs.ralphExitGateMet);
   session.on('bashToolStart', refs.bashToolStart);
   session.on('bashToolEnd', refs.bashToolEnd);
   session.on('bashToolsUpdate', refs.bashToolsUpdate);
@@ -603,12 +493,6 @@ export function detachSessionListeners(session: Session, refs: SessionListenerRe
   session.off('respawnBreakerTripped', refs.respawnBreakerTripped);
   session.off('cliInfoUpdated', refs.cliInfoUpdated);
   session.off('mouseTrackingChanged', refs.mouseTrackingChanged);
-  session.off('ralphLoopUpdate', refs.ralphLoopUpdate);
-  session.off('ralphTodoUpdate', refs.ralphTodoUpdate);
-  session.off('ralphCompletionDetected', refs.ralphCompletionDetected);
-  session.off('ralphStatusBlockDetected', refs.ralphStatusBlockDetected);
-  session.off('ralphCircuitBreakerUpdate', refs.ralphCircuitBreakerUpdate);
-  session.off('ralphExitGateMet', refs.ralphExitGateMet);
   session.off('bashToolStart', refs.bashToolStart);
   session.off('bashToolEnd', refs.bashToolEnd);
   session.off('bashToolsUpdate', refs.bashToolsUpdate);

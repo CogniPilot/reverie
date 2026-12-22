@@ -1,9 +1,10 @@
+import { sessionTerminal } from './helpers/session-terminal.js';
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
 import { getStore } from '../src/state-store.js';
 import {WorkerProviderHealth} from '../src/worker-provider-health.js';
 import Fastify from 'fastify';
 import { afterEach, expect, it, vi } from 'vitest';
-import { mkdtemp, rm, mkdir, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -22,6 +23,8 @@ import { planMoveExecutor, type PlanMoveRuntime } from '../src/plan-move-runtime
 import { createHarness, member, room } from './helpers/chat-app-harness.mjs';
 import {frontendClassMethods} from './helpers/frontend-declarations.js';
 import { TmuxManager } from '../src/tmux-manager.js';
+import { fakeTerminalOwner } from './helpers/fake-terminal-owner.js';
+import { fakeTmuxEffects } from './helpers/fake-tmux-effects.js';
 import { FixtureLocks } from './helpers/browser-input-fixture.js';
 import { echoClientArgv, ownedEchoArgv } from './helpers/owned-pty-echo.js';
 import { spawn as spawnPty, type IPty } from 'node-pty';
@@ -268,7 +271,7 @@ it.each(['success', 'account-drift', 'proof-expiry', 'readiness-failure'] as con
   });
 
 it('reattaches a missing website PTY through the canonical client factory without launching a provider', async () => {
-  const f = await fixture();Object.assign(f.session,{ptyProcess:null,_pid:null,_viewerClientLost:true});
+  const f = await fixture();Object.assign(f.session,{ptyProcess:null,_pid:null});sessionTerminal(f.session).recordClientExit(true, true, false);
   expect(f.session.runtimeHealth).toBe('disconnected');
   expect(await f.controller.reconnect(f.employee.id,f.expected,undefined)).toBe('connected');
   const pid=f.session.pid!;expect(pid).toBeGreaterThan(1);expect(pid).not.toBe(42);
@@ -303,7 +306,8 @@ it('rejects a real owned PTY exit before any echo acknowledgement', async () => 
 });
 
 it('refuses a cancelled echo observation before writing to its owned client', async () => {
-  const f = await fixture(); Object.assign(f.session, { ptyProcess: null, _pid: null, _viewerClientLost: true });
+  const f = await fixture(); Object.assign(f.session, { ptyProcess: null, _pid: null });
+  sessionTerminal(f.session).recordClientExit(true, true, false);
   expect(await f.controller.reconnect(f.employee.id, f.expected, undefined)).toBe('connected');
   const client = (f.session as unknown as { ptyProcess: IPty }).ptyProcess;
   const write = vi.spyOn(client, 'write');
@@ -660,7 +664,7 @@ it('recognizes a live busy CLI without waiting for an idle-only shortcut footer'
 
 
 it('carries independent native health through the real server SSE projection and browser handler without releasing a failed viewer hold',async()=>{
- const f=await fixture();Object.assign(f.session,{_pid:null,ptyProcess:null,_viewerInputHeld:true,_status:'idle'});
+ const f=await fixture();Object.assign(f.session,{_pid:null,ptyProcess:null,_status:'idle'});sessionTerminal(f.session).holdViewer();
  const web=new WebServer(0,false,true)as any;cleanups.push(()=>web.stop());web.sessions.set(f.session.id,f.session);
  const frames:string[]=[];web.sse.addClient({raw:{write:(frame:string)=>{frames.push(frame);return true;}}},null,false);
  const employee=f.company.registeredEmployees()[0];
@@ -750,7 +754,7 @@ it('status distinguishes a current move hold without attempting repair and reche
 });
 it('a native-authenticated delegate can repair its own missing website client while the provider stays healthy',async()=>{
   const f=await fixture();await f.company.update(f.employee.id,undefined,{permissions:{recoverEmployees:true}}, () => {});
-  Object.assign(f.session,{ptyProcess:null,_pid:null,_viewerClientLost:true});
+  Object.assign(f.session,{ptyProcess:null,_pid:null});sessionTerminal(f.session).recordClientExit(true, true, false);
   const authority={employeeId:f.employee.id,sessionId:f.session.id,sessionGeneration:f.expected.sessionGeneration,owner:undefined,
     assertCurrent:()=>{},assertIssued:()=>{}};
   expect(await f.controller.reconnect(f.employee.id,f.expected,undefined,false,f.controller.delegated(authority))).toBe('connected');
@@ -773,7 +777,8 @@ it('native recovery HTTP status rechecks revoked grants after read-only move ins
 });
 it.each(['idle','busy'] as const)('reads a live %s outer viewer without claiming native readiness or clearing holds', async state => {
   const f = await fixture();
-  Object.assign(f.session,{_paneExit:null,_status:state,_viewerInputHeld:true});
+  Object.assign(f.session,{_status:state});
+  sessionTerminal(f.session).resetPane(true);
   f.health(false); f.mux.readPaneLiveness.mockResolvedValue({state:'live',pid:41});
   const original = f.registered.get(f.session.id), before = f.session.toState();
   expect(await f.controller.diagnostics(f.employee.id,f.expected)).toMatchObject({
@@ -786,26 +791,22 @@ it.each(['idle','busy'] as const)('reads a live %s outer viewer without claiming
   expect(f.deps.pause).not.toHaveBeenCalled(); expect(f.deps.publish).not.toHaveBeenCalled();
 });
 
-it('carries a real manager query timeout through the original Session and owner status API as unconfirmed only', async () => {
+// The owner's tmux read gives up at its deadline (`reverie_host::tmux_client::DEADLINE`) and answers nothing.
+it('carries an unanswered manager pane read through the original Session and owner status API as unconfirmed only', async () => {
   const f = await fixture(), app = Fastify(); cleanups.push(()=>app.close());
   const muxName=`reverie-${f.session.id}`;
   f.registered.get(f.session.id)!.muxName=muxName;
-  const bin=join(f.dir,'bin'), done=join(f.dir,'query-done'), calls=join(f.dir,'query-args');
-  await mkdir(bin);
-  // A finite owned Node executable, never the host tmux or a provider. Without
-  // the real manager's 5s deadline its late valid pane reply would be responsive.
-  await writeFile(join(bin,'tmux'),`#!${process.execPath}\nconst fs=require('node:fs');\nprocess.on('SIGTERM',()=>{fs.writeFileSync(${JSON.stringify(done)},'TERM');process.exit(0)});\nfs.writeFileSync(${JSON.stringify(calls)},JSON.stringify(process.argv.slice(2)));\nsetTimeout(()=>{fs.writeFileSync(${JSON.stringify(done)},'late');process.stdout.write(${JSON.stringify(`0 41 ${muxName}\n`)});process.exit(0)},6500);\n`,{mode:0o700});
-  vi.stubEnv('PATH',`${bin}:${process.env.PATH}`);
-  const manager=new TmuxManager(); cleanups.push(async()=>manager.destroy());
+  const owner=fakeTmuxEffects(effect=>effect==='liveness'?{text:null}:undefined);
+  const manager=new TmuxManager(fakeTerminalOwner({effects:owner.transport})); cleanups.push(async()=>manager.destroy());
   f.mux.readPaneLiveness.mockImplementation(name=>manager.readPaneLiveness(name));
-  Object.assign(f.session,{_paneExit:null,_status:'busy',_viewerInputHeld:true});
+  Object.assign(f.session,{_status:'busy'});
+  sessionTerminal(f.session).resetPane(true);
   registerWorkerViewerReconnect(app,f.controller,()=>true);
   const before=f.registered.get(f.session.id);
   const reply=await app.inject({method:'POST',url:`/api/company/employees/${f.employee.id}/reconnect/status`,payload:f.expected});
   expect(reply.statusCode).toBe(200);
   expect(reply.json().data.reconnect).toMatchObject({state:'blocked',reason:'pane-observation-unconfirmed',observation:'pane-observation-unconfirmed'});
-  expect(JSON.parse(readFileSync(calls,'utf8'))).toEqual(['-L',manager.muxSocket,'list-panes','-a','-F','#{pane_dead} #{pane_pid} #{session_name}']);
-  expect(readFileSync(done,'utf8')).toBe('TERM');
+  expect(owner.seen).toContain('liveness');
   expect(f.registered.get(f.session.id)).toBe(before); expect(f.session.pid).toBe(123);
   expect(f.session.status).toBe('busy'); expect(f.session.viewerInputHeld).toBe(true);
   expect(f.mux.respawnPane).not.toHaveBeenCalled();expect(f.mux.sendInput).not.toHaveBeenCalled();

@@ -11,7 +11,7 @@ import fs from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { installRecordedDockerViewer, recordedDockerViewerSocketPath } from './helpers/recorded-docker-viewer.js';
+import { installRecordedDockerViewer } from './helpers/recorded-docker-viewer.js';
 import { tmuxSourceCommands } from '../src/tmux-source-command.js';
 import { managedCodexTrust, codexTrustArgument } from '../src/managed-codex-trust.js';
 import { codexHookTrustArgument, reverieCodexHookTrust } from '../src/codex-hook-trust.js';
@@ -19,26 +19,11 @@ import { Session } from '../src/session.js';
 import { TmuxManager, buildSpawnCommand } from '../src/tmux-manager.js';
 import * as users from '../src/user-store.js';
 
-// Replace only the fixed readonly server query with a bounded Node child. The
-// original renderer and native proof factories still run; no tmux/Docker starts.
+// The original renderer runs; the recorded fake owner answers the server and viewer proof. No tmux/Docker starts.
 vi.mock('node:child_process', async (original) => {
   const actual = await original<typeof import('node:child_process')>();
-  const execFile = (...args: Parameters<typeof actual.execFile>) => {
-    const [file, argv] = args;
-    if (
-      file !== '/bin/tmux' ||
-      !Array.isArray(argv) ||
-      argv.length !== 8 ||
-      argv.slice(0, 4).join('|') !== '-N|-f|/dev/null|-L' ||
-      typeof argv[4] !== 'string' ||
-      argv.slice(5).join('|') !== 'display-message|-p|#{pid}|#{socket_path}'
-    )
-      throw Error('Unexpected fixture process');
-    return Reflect.apply(actual.execFile, actual, [
-      process.execPath,
-      ['-e', 'process.stdout.write(process.argv[1])', '500000|' + recordedDockerViewerSocketPath(argv[4]) + '\n'],
-      ...args.slice(2),
-    ]);
+  const execFile = () => {
+    throw Error('Unexpected fixture process');
   };
   return { ...actual, execFile };
 });

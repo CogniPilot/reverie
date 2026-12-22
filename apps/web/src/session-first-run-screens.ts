@@ -75,6 +75,7 @@
 import { limitPromptSurface } from './employee-model-policy.js';
 import { detectUsageLimitPause } from './usage-limit-patterns.js';
 import { stripAnsi } from './utils/index.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 /** Ink's selection marker. The only marked row while a menu is up. */
 export const SELECTION_MARK = '❯';
@@ -127,9 +128,9 @@ export type ProviderScreenAnswer =
       readonly anchor: string;
     }
   | {
-      /** A credential prompt: named, never answered. */
+      /** A credential prompt, or a choice that is the owner's: named, never answered by this table. */
       readonly kind: 'report';
-      readonly reason: 'credential';
+      readonly reason: 'credential' | 'decision';
       /** What shows that the screen itself is up, since no key is ever read from it. */
       readonly live: ProviderScreenLiveness;
     };
@@ -232,6 +233,29 @@ export const PROVIDER_SCREENS: readonly ProviderScreenPattern[] = [
     answer: { kind: 'report', reason: 'credential', live: { kind: 'prompt', anchor: 'pastecodehereifprompted>' } },
   },
   {
+    // Resuming a conversation after a plan move to another Claude account. The highlighted default is "Exit Claude
+    // Code", so a plain Enter would end the agent. Answered "copy" unless the owner said `ask` (`crossAccount`);
+    // the row itself only reports, so nothing is typed without that answer.
+    id: 'claude-cross-account-resume',
+    label: "Claude's question about a conversation from another account",
+    markers: [
+      ['thissessionbelongstoanotheraccount', 'startedasanotheraccount'],
+      ['copyto', 'changelogin', 'exitclaudecode'],
+    ],
+    answer: {
+      kind: 'report',
+      reason: 'decision',
+      live: { kind: 'selection', options: ['exitclaudecode', 'changelogin', 'copyto'] },
+    },
+  },
+  {
+    // Its confirmation, which opens on "Go Back".
+    id: 'claude-cross-account-copy',
+    label: "Claude's question about copying a conversation to another account",
+    markers: [['copythissessionto'], ['goback']],
+    answer: { kind: 'report', reason: 'decision', live: { kind: 'selection', options: ['continue', 'goback'] } },
+  },
+  {
     id: 'codex-sign-in',
     label: "Codex's sign-in screen",
     markers: [['welcometocodex'], ['signinwithchatgpt']],
@@ -262,7 +286,36 @@ export interface ProviderScreenReadOptions {
    * by {@link readStartupScreen}, as a second sign of a conversation; it never permits a key.
    */
   readonly composerGlyph?: string;
+  /**
+   * The owner's standing answer to Claude's question about a conversation that belongs to another account
+   * ({@link CROSS_ACCOUNT_SCREEN_IDS}). `copy` (the default, also when absent) answers both screens with
+   * {@link CROSS_ACCOUNT_COPY}: moving the employee to that account is the owner's consent to continue the
+   * conversation there. Only an explicit `ask` answers nothing.
+   */
+  readonly crossAccount?: CrossAccountResumePolicy;
 }
+
+/** What the office does when a resumed Claude conversation was started under another account. */
+export type CrossAccountResumePolicy = 'ask' | 'copy';
+/** The two screens Claude shows for a conversation started under another account, in order. */
+export const CROSS_ACCOUNT_SCREEN_IDS = ['claude-cross-account-resume', 'claude-cross-account-copy'] as const;
+/**
+ * The owner's "copy" answer to each of them. The first menu opens on "Exit Claude Code", so the office moves the
+ * selection down twice, past "Change login", to "Copy to <account> and continue" and confirms only there. The
+ * second opens on "Go Back"; the office moves up once to "Continue" and confirms only there. One key per frame, and
+ * Enter only once this frame shows the selection on the accepted option (`chooseNextKey`). Exit and Go Back are
+ * never confirmed.
+ */
+export const CROSS_ACCOUNT_COPY: Readonly<Record<(typeof CROSS_ACCOUNT_SCREEN_IDS)[number], ProviderScreenAnswer>> = {
+  'claude-cross-account-resume': { kind: 'choose', accept: ['copyto'], decline: ['exitclaudecode', 'changelogin'] },
+  'claude-cross-account-copy': { kind: 'choose', accept: ['continue'], decline: ['goback'] },
+};
+/** The supported way out of either screen under an explicit `ask`. */
+export const CROSS_ACCOUNT_OWNER_ACTION =
+  'The office answers this by itself unless the company settings say "ask" for this employee. To let it copy the ' +
+  'conversation to the new account and continue, remove that answer or set it to "copy" (PUT /api/company/settings, ' +
+  '{"crossAccountResumeByEmployee": {"<employee id>": "copy"}}), or choose in the employee\'s terminal. Exit ' +
+  'and Go Back are never chosen.';
 
 function lastIndexOfAny(compact: string, phrases: readonly string[]): number {
   let last = -1;
@@ -352,6 +405,12 @@ export function showsComposer(text: string, composerMark: string | undefined): b
   return composerVisible(compactScreenText(text), composerMark);
 }
 
+/** The row as the owner's standing answer makes it: a cross-account screen is a menu unless the answer is `ask`. */
+function withStandingAnswer(screen: ProviderScreenPattern, crossAccount: CrossAccountResumePolicy | undefined) {
+  const copy = crossAccount === 'ask' ? undefined : CROSS_ACCOUNT_COPY[screen.id as keyof typeof CROSS_ACCOUNT_COPY];
+  return copy ? { ...screen, answer: copy } : screen;
+}
+
 /**
  * The known screen this text shows, and the one key that answers it.
  *
@@ -371,7 +430,8 @@ export function readProviderScreen(
   if (composerVisible(compact, options.composerMark)) return null;
   let best: ProviderScreenReading | null = null;
   let bestAt = -1;
-  for (const screen of PROVIDER_SCREENS) {
+  for (const table of PROVIDER_SCREENS) {
+    const screen = withStandingAnswer(table, options.crossAccount);
     const at = markerPosition(compact, screen);
     if (at < 0 || at <= bestAt) continue;
     const answer = screen.answer;
@@ -430,14 +490,19 @@ export function nameProviderScreen(
  */
 export type StartupScreenProof = 'widget' | 'launch' | 'words';
 
+export interface DecisionAge {
+  readonly heldMs: number;
+  readonly expired: boolean;
+}
+
 /** Why a session has not reached its composer. */
 export interface StartupScreenStatus {
   readonly id: string;
   readonly label: string;
   /**
-   * `first-run`: one the office answers. `credential`: a sign-in, which it never types into. `decision` is no
-   * longer produced, because every decision row has a standing answer; the value stays for the sentence of a plan
-   * move that was held before that.
+   * `first-run`: one the office answers. `credential`: a sign-in, which it never types into. `decision`: a choice
+   * that is the owner's and has no standing answer from them (the cross-account screens under `ask`), never typed
+   * into.
    */
   readonly kind: 'first-run' | 'credential' | 'decision';
   /** True while the office is still working through it; false once it has given up or never would. */
@@ -445,6 +510,8 @@ export interface StartupScreenStatus {
   readonly shown: StartupScreenProof;
   /** The provider's usage-limit menu only: when the limit it states resets, epoch ms, where that parses. */
   readonly resetAt?: number;
+  /** Continuous positive reads of the same widget on the original provider. */
+  readonly decisionAge?: DecisionAge;
 }
 
 export function startupScreenStatus(
@@ -555,9 +622,6 @@ export function readStartupScreen(
   return unnamedStartupScreen(text, now);
 }
 
-const SHAPE_ROWS = 16;
-const SHAPE_ROW_LENGTH = 100;
-
 /**
  * The shape of a screen for the log, so a row can be written for one the table does not answer: its last rows, each
  * shortened, with everything that could be a secret or a private detail replaced. These screens are provider
@@ -565,23 +629,7 @@ const SHAPE_ROW_LENGTH = 100;
  * every long run of letters and digits are removed before anything is logged.
  */
 export function screenShape(text: string): string {
-  const rows = stripAnsi(text)
-    .replace(CHARSET_SELECT, '')
-    .split('\n')
-    // eslint-disable-next-line no-control-regex
-    .map((row) => row.replace(/[\u0000-\u001f\u007f-\u009f]+/g, ' ').trim())
-    .filter((row) => row !== '')
-    .slice(-SHAPE_ROWS)
-    .map((row) =>
-      row
-        .replace(/[a-z][a-z0-9+.-]*:\/\/\S+/gi, '<link>')
-        .replace(/\S+@\S+\.\S+/g, '<address>')
-        .replace(/(?:~|\.{1,2})?\/[^\s/]+(?:\/[^\s/]*)+/g, '<path>')
-        .replace(/\bsk-[\w.*…-]+/gi, '<key>')
-        .replace(/[\w+/=.-]*\d[\w+/=.-]{11,}|[\w+/=-]{24,}/g, '<token>')
-        .slice(0, SHAPE_ROW_LENGTH)
-    );
-  return rows.join(' | ');
+  return nativeOffice().officeStartupScreenShape(text);
 }
 
 /**
@@ -597,7 +645,7 @@ export function describeStartupScreen(
   if (status.kind === 'credential')
     return `${who} is waiting at ${status.label}. The office never answers a sign-in prompt: that plan has to be signed in before this session can start.`;
   if (status.kind === 'decision')
-    return `${who} is waiting at ${status.label}. That choice is the owner's, so the office has not answered it.`;
+    return `${who} is waiting at ${status.label}. That choice is the owner's, so the office has not answered it. ${CROSS_ACCOUNT_OWNER_ACTION}`;
   if (status.answering)
     return `${who} has not reached its composer yet: the office is still answering ${status.label}.`;
   return `${who} is stuck at ${status.label}, which the office could not answer on its own.`;
@@ -666,182 +714,90 @@ export type FirstRunScanEnd = 'composer' | 'window' | 'attempts';
 
 export type FirstRunScanStep =
   /** Nothing to type at this frame. `screen` is set when a reported screen is showing. */
-  | { readonly action: 'none'; readonly screen?: ProviderScreenPattern }
+  | { readonly action: 'none'; readonly screen?: Pick<ProviderScreenPattern, 'id' | 'label'> }
   /** Send exactly this key, then read the screen again. `attempt` counts keys at this screen. */
-  | { readonly action: 'press'; readonly key: string; readonly screen: ProviderScreenPattern; readonly attempt: number }
+  | { readonly action: 'press'; readonly key: string; readonly screen: Pick<ProviderScreenPattern, 'id' | 'label'>; readonly attempt: number }
   /** The scan is over. `screen` is the one it gave up on, for `attempts`. */
-  | { readonly action: 'ended'; readonly reason: FirstRunScanEnd; readonly screen?: ProviderScreenPattern };
+  | { readonly action: 'ended'; readonly reason: FirstRunScanEnd; readonly screen?: Pick<ProviderScreenPattern, 'id' | 'label'> };
 
-/**
- * The guard around the matcher: when the office may still type at a first-run
- * screen, and when it must stop for good.
- *
- * The property being kept is **the office never types into a live conversation**.
- * A single 90 s window with one attempt cap kept it for ONE dialog, and broke on
- * a sequence: the screens ahead of the trust dialog used the window up. Here it
- * holds across a sequence because every way the scan is kept open is evidence
- * the pane is still launching, and the scan ends at the first evidence it is not:
- *
- * - It is armed only by a launch (a new pane, a respawned pane), never by a
- *   viewer reattaching to a pane that is already running.
- * - It stays open {@link FIRST_RUN_WINDOW_MS} from the launch. Only *starting to
- *   answer a screen not yet answered in this launch* extends it, by
- *   {@link FIRST_RUN_EXTENSION_MS}, and a screen is only answered when it passed
- *   the live-widget match. So the extension is granted by a first-run widget on
- *   screen, at most once per row of the table, and never past
- *   {@link FIRST_RUN_MAX_MS}.
- * - Each screen has its own {@link FIRST_RUN_MAX_ATTEMPTS}. Spending it ends the
- *   whole scan: a screen that does not answer is one the office misreads.
- * - The first sight of the composer ends the scan for good. A conversation
- *   cannot start before the composer, so nothing a conversation prints is ever
- *   read by an armed scan on a pane that reached it.
- */
+function nativeScreenOptions(options: ProviderScreenReadOptions) {
+  return {
+    composerMark: options.composerMark,
+    composerGlyph: options.composerGlyph,
+    askCrossAccount: options.crossAccount === 'ask',
+  };
+}
+
+export function observeStartupScreen(text: string, options: ProviderScreenReadOptions): StartupScreenStatus | null {
+  return nativeOffice().officeNamedStartupScreen(text, nativeScreenOptions(options)) ?? null;
+}
+
+/** Keep timers and pane I/O in the paired console while Rust owns the launch window and key budget. */
 export class FirstRunScan {
-  private armedAt = 0;
-  private deadline = 0;
-  private lastReadAt = 0;
-  private open = false;
-  private ended: FirstRunScanEnd | null = null;
-  private attempts = new Map<string, number>();
-  private extended = new Set<string>();
-  private launched = false;
-  /** The pane of the last arm was only attached to (`attached`). */
-  private attachedOnly = false;
-  private shaped = new Set<string>();
+  private readonly scan: InstanceType<ReturnType<typeof nativeOffice>['OfficeFirstRunScan']>;
 
-  constructor(private readonly limits: FirstRunScanLimits = FIRST_RUN_LIMITS) {}
+  constructor(limits: FirstRunScanLimits = FIRST_RUN_LIMITS) {
+    this.scan = new (nativeOffice().OfficeFirstRunScan)(limits);
+  }
 
-  /** A pane was launched or respawned: start over with a full window and fresh budgets. */
   arm(now: number): void {
-    this.armedAt = now;
-    this.deadline = now + this.limits.windowMs;
-    this.lastReadAt = 0;
-    this.open = true;
-    this.ended = null;
-    this.attempts = new Map();
-    this.extended = new Set();
-    this.launched = true;
-    this.attachedOnly = false;
-    this.shaped = new Set();
+    this.scan.arm(now);
   }
 
-  /**
-   * The pane this scan was armed for turned out to be one that was already running (the office attached to it).
-   * Nothing is known about what it has shown, so the scan is no evidence of a launch short of its composer.
-   */
   attached(): void {
-    this.launched = false;
-    this.attachedOnly = true;
+    this.scan.attached();
   }
 
-  /**
-   * The office process before this one proved the pane it launched parked short of its composer, and this process
-   * only attached to that pane (an office restart keeps every laptop running). Its launch evidence is carried over:
-   * the pane is taken as launched by this office, exactly as if this process had launched it. Refused (false) for a
-   * pane this process launched itself, which has evidence of its own, and for one whose composer this process has
-   * seen since it attached: that launch reached its composer, for good. Never opens the scan or permits a key.
-   */
   carried(): boolean {
-    if (!this.attachedOnly || this.ended === 'composer') return false;
-    this.launched = true;
-    return true;
+    return this.scan.carried();
   }
 
-  /**
-   * The pane was launched by this office and has not been seen at its composer since. It is evidence only together
-   * with a frame that shows no composer now ({@link readStartupScreen}); it never opens the scan or permits a key.
-   */
   get shortOfComposer(): boolean {
-    return this.launched && this.ended !== 'composer';
+    return this.scan.shortOfComposer;
   }
 
-  /**
-   * A read outside the scan (the supervisor's) saw the composer. The launch reached it, for good, whenever that
-   * was: a start-up window that closed on a slow launch must not leave the pane looking short of its composer.
-   */
   composerSeen(): void {
-    this.finish('composer');
+    this.scan.composerSeen();
   }
 
-  /** True the first time one screen's shape is offered for the log in this launch, so each is logged once. */
   claimShape(screenId: string): boolean {
-    if (this.shaped.has(screenId)) return false;
-    this.shaped.add(screenId);
-    return true;
+    return this.scan.claimShape(screenId);
   }
 
-  /** Whether the scan may still read the screen. False before the first launch and after any end. */
   get active(): boolean {
-    return this.open;
+    return this.scan.active;
   }
 
-  /** Why the scan is over, or null while it is armed, was never armed, or was only disarmed. */
   get endReason(): FirstRunScanEnd | null {
-    return this.ended;
+    return this.scan.endReason ?? null;
   }
 
-  /** Stop without a verdict (the session is going away). */
   disarm(): void {
-    this.open = false;
+    this.scan.disarm();
   }
 
-  private finish(reason: FirstRunScanEnd): void {
-    this.open = false;
-    this.ended = reason;
-  }
-
-  /**
-   * Whether a read is due now. Closes the window when it has passed. A true
-   * answer claims the read, so two callers racing to read get one frame between them.
-   */
   due(now: number): boolean {
-    if (!this.open) return false;
-    if (now > this.deadline) {
-      this.finish('window'); // anything matching now is not a first-run screen
-      return false;
-    }
-    if (this.lastReadAt !== 0 && now - this.lastReadAt < this.limits.retryMs) return false;
-    this.lastReadAt = now;
-    return true;
+    return this.scan.due(now);
   }
 
-  /** Whether the office is still willing to type at this screen. */
   answering(screenId: string, now: number): boolean {
-    return this.open && now <= this.deadline && (this.attempts.get(screenId) ?? 0) < this.limits.maxAttempts;
+    return this.scan.answering(screenId, now);
   }
 
-  /**
-   * Decide what to do about one frame. Call only after {@link due} said yes.
-   * A `press` has already been charged to the screen's budget; {@link refund} it
-   * if the key never reached the pane.
-   */
   read(now: number, text: string, options: ProviderScreenReadOptions = {}): FirstRunScanStep {
-    if (!this.open) return { action: 'none' };
-    const reading = readProviderScreen(text, options);
-    if (!reading) {
-      if (!showsComposer(text, options.composerMark)) return { action: 'none' };
-      this.finish('composer');
-      return { action: 'ended', reason: 'composer' };
-    }
-    const screen = reading.screen;
-    if (reading.key === null) return { action: 'none', screen };
-    const attempt = (this.attempts.get(screen.id) ?? 0) + 1;
-    if (attempt > this.limits.maxAttempts) {
-      this.finish('attempts'); // leave it to the user rather than keep typing
-      return { action: 'ended', reason: 'attempts', screen };
-    }
-    this.attempts.set(screen.id, attempt);
-    if (!this.extended.has(screen.id)) {
-      this.extended.add(screen.id);
-      const extended = Math.max(this.deadline, now + this.limits.extensionMs);
-      this.deadline = Math.min(this.armedAt + this.limits.maxMs, extended);
-    }
-    return { action: 'press', key: reading.key, screen, attempt };
+    return this.scan.read(now, text, nativeScreenOptions(options));
   }
 
-  /** The key for this screen was refused before it reached the pane: it was not an attempt. */
+  startup(now: number, text: string, options: ProviderScreenReadOptions): StartupScreenStatus | null {
+    return this.scan.startup(now, text, nativeScreenOptions(options)) ?? null;
+  }
+
+  observeDecision(now: number, scope: string | undefined, text: string | undefined, options: ProviderScreenReadOptions,
+    boxedReport?: string): DecisionAge | null {
+    return this.scan.observeDecision(now, scope, text, nativeScreenOptions(options), boxedReport) ?? null;
+  }
+
   refund(screenId: string): void {
-    const attempts = this.attempts.get(screenId);
-    if (attempts) this.attempts.set(screenId, attempts - 1);
+    this.scan.refund(screenId);
   }
 }

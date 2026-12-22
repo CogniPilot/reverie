@@ -10,8 +10,8 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { bootstrap, issueServiceToken } from '../src/owner-auth/admin.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { callerOf, OWNER_COOKIE, SERVICE_HEADER } from '../src/owner-auth/policy.js';
-import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { EmployeeSchema, type CompanyEmployee } from '../src/company-types.js';
 import { EmployeeJournalStore } from '../src/employee-journal.js';
 import type { ChatMessage } from '../src/chatroom-store.js';
@@ -44,8 +44,8 @@ describe('employee journal routes', () => {
     messages = []; members = new Set([SID, OTHER]); started = []; resume = undefined;
     post('m-source', 'Please use exact UTC times in every record.', 100);
     post('m-turn', 'Remember this: records carry exact UTC times.', 200);
-    app = Fastify(); await app.register(cookie); registerOwnerRoutes(app, service, false);
-    registerEmployeeJournalRoutes(app, ctx, { verifiedOwner: ownerVerifier({ service, ctx }),
+    app = Fastify(); await app.register(cookie); registerOwnerRoutes(app, service); registerConsoleSignIn(app, service, false);
+    registerEmployeeJournalRoutes(app, ctx, {
       agentSession: request => { const caller = callerOf(request, { service, ctx }); return caller.kind === 'agent' ? caller.session : undefined; },
       company: () => ({ employees }), journal: () => store, sessionStarted: (id) => started.push(id),
       resume: (sessionId, employeeId) => {
@@ -149,7 +149,10 @@ describe('employee journal routes', () => {
     const requests = [{ roomId: ROOM, messageId: 'm-request', state: 'pending' }];
     resume = (sessionId, employeeId) => {
       if (sessionId !== SID || employeeId !== 'employee-one') throw new Error('no observations');
-      return { activeCard, requests, lastRecordedCompletion: { id: 'i-done', at: 42 }, boardAvailable: true, pending: 3 };
+      return {
+        board: { activeCard, lastRecordedCompletion: { id: 'i-done', at: 42 } },
+        summary: { total: 3, messages: [{ roomId: ROOM, messageId: 'm-unknown', state: 'pending', transport: 'unknown' }, ...requests] },
+      };
     };
     expect((await save()).statusCode).toBe(200);
     const view = await app.inject({ url: '/api/agent/memory-brief', headers: as(SID) });
@@ -182,14 +185,5 @@ describe('employee journal routes', () => {
     expect(source.json().data).toMatchObject({ id: 'm-source', at: '1970-01-01T00:00:00.100Z', from: 'Owner', truncated: false });
     members.delete(SID);
     expect((await app.inject({ url: `/api/agent/journal/source?roomId=${ROOM}&messageId=m-source`, headers: as(SID) })).statusCode).toBe(404);
-  });
-
-  it('lets the owner read any employee journal, without re-checking sources as that employee', async () => {
-    await save();
-    const page = await app.inject({ url: '/api/company/employees/employee-one/journal', cookies: { [OWNER_COOKIE]: ownerToken } });
-    expect(page.statusCode).toBe(200);
-    expect(page.json().data.entries[0]).toMatchObject({ entryId: 1, sources: [{ status: 'unverified', detail: 'not re-checked in this view' }] });
-    expect((await app.inject({ url: '/api/company/employees/employee-one/journal', headers: as(OTHER) })).statusCode).toBe(403);
-    expect((await app.inject({ url: '/api/company/employees/nobody/journal', cookies: { [OWNER_COOKIE]: ownerToken } })).statusCode).toBe(404);
   });
 });

@@ -13,7 +13,7 @@ import { isMultiUserMode } from '../config/multiuser.js';
 import { bootstrap, resetPassword } from './admin.js';
 import { OwnerAuthStore } from './store.js';
 import { sha256 } from './crypto.js';
-import { changeOfficeBrowserAccess, dispatchAccountDevices, dispatchAccountStatus, dispatchOfficeBrowser, ownerIdentityInFront, releaseOfficeBrowserResponse, revokeOfficeBrowser, trackOfficeBrowserStream, type AccountReadProof, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
+import { changeOfficeBrowserAccess, dispatchPublicAccountStatus, dispatchOfficeBrowser, ownerIdentityInFront, releaseOfficeBrowserResponse, trackOfficeBrowserStream, type OfficeBrowserView } from '../rust-front/owner-sessions.js';
 import { ChannelSocket } from '../rust-front/channel-socket.js';
 import { sendRosterCommand, type OwnerMutationProof } from './native-account.js';
 import type { BrowserRouteObservation } from './route-policy.js';
@@ -54,19 +54,6 @@ const cursorReceipt = z.strictObject({ at: z.number().finite().nonnegative() });
 
 function browserUnavailable() {
   return Object.assign(new OwnerAuthError('Office browser authentication is unavailable', 503), { statusCode: 503 });
-}
-
-const localRead: AccountReadProof = { mixedIdentity: false, crossSite: false };
-
-function readAccount<T>(call: () => { status: 200; data: T } | { status: 401 | 403 | 503; error: string }): T {
-  let receipt: ReturnType<typeof call>;
-  try {
-    receipt = call();
-  } catch {
-    throw browserUnavailable();
-  }
-  if (receipt.status !== 200) throw new OwnerAuthError(receipt.error, receipt.status);
-  return receipt.data;
 }
 
 export class OfficeAuthService extends OwnerAuthService {
@@ -232,12 +219,6 @@ export class OfficeAuthService extends OwnerAuthService {
     };
   }
 
-  /** In-flight access changes and the current company projection for the native identity endpoint. */
-  identityObservations() {
-    const { name, avatar } = this.primaryProfile();
-    return { blockedScopes: [...this.accessChanging], primaryName: name, primaryAvatar: avatar };
-  }
-
   override blockedBrowserScopes(): string[] { return [...this.accessChanging]; }
 
   override registrationIdentity(token: string | undefined): OwnerRegistrationIdentity {
@@ -345,27 +326,16 @@ export class OfficeAuthService extends OwnerAuthService {
     return this.children.get(person.id)!.secondFactor(...args);
   }
 
-  override async status(token: string | undefined, proof = localRead): ReturnType<OwnerAuthService['status']> {
-    if (ownerIdentityInFront()) return this.nativeStatus(token, proof);
+  override async status(token: string | undefined): ReturnType<OwnerAuthService['status']> {
     const child = this.forSession(token);
     return child === this ? super.status(token) : child.status(token);
-  }
-
-  private nativeStatus(token: string | undefined, proof: AccountReadProof) {
-    return readAccount(() => dispatchAccountStatus({
-      ...proof, token, blockedScopes: [...this.accessChanging], primaryProfile: token ? this.primaryProfile() : undefined,
-    }));
-  }
-
-  override async deviceList(token: string | undefined, proof = localRead): ReturnType<OwnerAuthService['deviceList']> {
-    if (!ownerIdentityInFront()) return super.deviceList(token);
-    return readAccount(() => dispatchAccountDevices({ ...proof, token, blockedScopes: [...this.accessChanging] }));
   }
 
   override setupAvailable(): boolean {
     if (!ownerIdentityInFront()) return super.setupAvailable();
     try {
-      return this.nativeStatus(undefined, localRead).setupAvailable;
+      const receipt = dispatchPublicAccountStatus([...this.accessChanging]);
+      return receipt.status === 200 && receipt.data.setupAvailable;
     } catch {
       // The durable first-claim operation stays closed while the native service is unavailable.
       return false;
@@ -420,24 +390,12 @@ export class OfficeAuthService extends OwnerAuthService {
     for (const child of this.children.values()) count += child.closeEnded();
     return count;
   }
-  override logout(token: string | undefined, sameConsole = true): void {
+  /** End one browser session of a console without the paired front, which ends its own. */
+  override logout(token: string | undefined): void {
     if (!token) return;
-    if (ownerIdentityInFront()) {
-      let receipt: ReturnType<typeof revokeOfficeBrowser>;
-      try {
-        receipt = revokeOfficeBrowser(token, sameConsole);
-      } catch {
-        throw browserUnavailable();
-      }
-      if (receipt.outcome === 'crossOrigin') throw new OwnerAuthError('Requests must come from this console', 403);
-      for (const scope of receipt.scopes)
-        if (scope === 'owner') super.closeEnded();
-        else this.children.get(scope)?.closeEnded();
-    } else {
-      const child = this.forSession(token);
-      if (child === this) super.logout(token);
-      else child.logout(token);
-    }
+    const child = this.forSession(token);
+    if (child === this) super.logout(token);
+    else child.logout(token);
     this.leases.delete(sha256(token));
   }
 

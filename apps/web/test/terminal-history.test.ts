@@ -40,7 +40,7 @@ describe('resolveTerminalHistoryConfig', () => {
     try {
       const mod = await import('../src/config/terminal-history.js');
       expect(mod.DEFAULT_TERMINAL_BUFFER_MAX_BYTES).toBe(2 * 1024 * 1024);
-      // trim >= max would make BufferAccumulator.trim() a no-op (unbounded growth + O(n²) appends).
+      // A lower trim target avoids trimming again on every subsequent write at the cap.
       expect(mod.DEFAULT_TERMINAL_BUFFER_TRIM_BYTES).toBeLessThan(mod.DEFAULT_TERMINAL_BUFFER_MAX_BYTES);
       expect(mod.DEFAULT_TERMINAL_BUFFER_TRIM_BYTES).toBe(Math.floor(2 * 1024 * 1024 * 0.75));
     } finally {

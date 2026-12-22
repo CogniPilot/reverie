@@ -1,7 +1,7 @@
 /** Bounded ephemeral projection and intent DATA, never host mkdir authority. */
 import { z } from 'zod';
 import { posix } from 'node:path';
-import { isDeepStrictEqual } from 'node:util';
+import { nativeOffice } from './owner-auth/native-module.js';
 import type { DockerEmployeeInspect } from './docker-employee-engine-data.js';
 import { DockerEmployeeContinuationError, dockerContinuationDigest } from './docker-employee-continuation.js';
 import type { DockerEmployeeOriginal, DockerEmployeeContinuationRecord } from './docker-employee-continuation-data.js';
@@ -91,78 +91,11 @@ export const EphemeralRestoration = z
             value.attempts[value.continuation.attemptOrdinal - 1]?.containerId === value.continuation.containerId)))
   );
 export type EphemeralRestoration = z.infer<typeof EphemeralRestoration>;
-function discovery(before: readonly EphemeralAttempt[], next: readonly EphemeralAttempt[]): boolean {
-  return (
-    before.length === next.length &&
-    before.every((item, index) => {
-      const value = next[index]!;
-      if (isDeepStrictEqual(item, value)) return true;
-      if (
-        item.phase !== 'create-issued' ||
-        value.phase !== 'create-issued' ||
-        item.containerId !== undefined ||
-        value.containerId === undefined
-      )
-        return false;
-      const { containerId: _id, ...rest } = value;
-      return isDeepStrictEqual(item, rest);
-    })
-  );
-}
 export function allowedEphemeralTransition(
   before: EphemeralRestoration | undefined,
   next: EphemeralRestoration
 ): boolean {
-  const prior = before?.attempts ?? [],
-    after = next.attempts,
-    old = before?.continuation,
-    value = next.continuation;
-  if (old || value) {
-    if (!value || !discovery(prior, after)) return false;
-    if (!old) return value.invocation === 33 && ['create-issued', 'created'].includes(value.phase);
-    if (old.attemptOrdinal !== value.attemptOrdinal) return false;
-    // Every older invocation remains issued/unconfirmed. A later ACK settles ONLY its own counter.
-    if (value.invocation === old.invocation + 1)
-      return (
-        ['create-issued', 'created'].includes(value.phase) &&
-        (!('containerId' in old) || ('containerId' in value && old.containerId === value.containerId))
-      );
-    if (value.invocation !== old.invocation) return false;
-    if (isDeepStrictEqual(old, value)) return true;
-    if ('containerId' in old && (!('containerId' in value) || old.containerId !== value.containerId)) return false;
-    return (
-      {
-        'create-issued': ['created'],
-        created: ['start-issued'],
-        'start-issued': ['completed'],
-        completed: [],
-      } as Record<EphemeralContinuation['phase'], readonly string[]>
-    )[old.phase].includes(value.phase);
-  }
-  if (discovery(prior, after)) return true;
-  if (after.length === prior.length + 1)
-    return (
-      isDeepStrictEqual(after.slice(0, -1), prior) &&
-      after.at(-1)!.phase === 'create-issued' &&
-      after.at(-1)!.ordinal === after.length
-    );
-  if (!prior.length || after.length !== prior.length || !isDeepStrictEqual(prior.slice(0, -1), after.slice(0, -1)))
-    return false;
-  const original = prior.at(-1)!,
-    updated = after.at(-1)!;
-  const clean = (item: EphemeralAttempt) => {
-    const { phase: _phase, ...rest } = item;
-    return Object.fromEntries(Object.entries(rest).filter(([key]) => !['containerId', 'ack'].includes(key)));
-  };
-  if (!isDeepStrictEqual(clean(original), clean(updated))) return false;
-  if ('containerId' in original && (!('containerId' in updated) || original.containerId !== updated.containerId))
-    return false;
-  return (
-    { 'create-issued': ['created'], created: ['start-issued'], 'start-issued': ['completed'], completed: [] } as Record<
-      EphemeralAttempt['phase'],
-      readonly string[]
-    >
-  )[original.phase].includes(updated.phase);
+  return nativeOffice().officeDockerEphemeralTransition(JSON.stringify(next), before && JSON.stringify(before));
 }
 export interface EphemeralProjection {
   rootSource: string;

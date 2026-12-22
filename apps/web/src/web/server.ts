@@ -85,19 +85,18 @@ import { WorkspaceIconStore } from '../workspace-icons.js';
  * - Static file serving for the web UI (1-year cache in production)
  * - 60fps terminal streaming via batched PTY output (16-50ms adaptive)
  *
- * Coordinates: SessionManager, RespawnController, SubagentWatcher, TeamWatcher,
- * TranscriptWatcher, ImageWatcher, TunnelManager, PushSubscriptionStore,
- * PlanOrchestrator, RunSummaryTracker, FileStreamManager.
+ * Coordinates: SubagentWatcher, TeamWatcher, TranscriptWatcher, ImageWatcher,
+ * TunnelManager, PushSubscriptionStore, RunSummaryTracker, FileStreamManager.
  *
  * Key exports:
  * - `WebServer` class — implements all port interfaces, extends EventEmitter
  * - `startWebServer(options)` — factory function to create and start the server
  *
  * Implements port interfaces: `SessionPort`, `EventPort`, `ConfigPort`,
- * `RespawnPort`, `MuxPort`, `FilePort`, `ScheduledPort`, `PushPort`, `TeamPort`
+ * `MuxPort`, `FilePort`, `ScheduledPort`, `PushPort`, `TeamPort`
  * (see `src/web/ports/` for definitions)
  *
- * @dependencies All major subsystems (session, respawn-controller, subagent-watcher,
+ * @dependencies All major subsystems (session, subagent-watcher,
  *   team-watcher, tunnel-manager, state-store, etc.)
  * @consumedby src/index.ts (entry point), src/cli.ts
  * @emits SSE events via broadcast() — see sse-events.ts for full registry
@@ -115,7 +114,7 @@ import { createOwnerTerminalRuntime } from '../owner-terminal-runtime.js';
 import { registerOwnerTerminalRoutes } from './routes/owner-terminal-routes.js';
 import fastifyMultipart from '@fastify/multipart';
 import { pasteImageDirInUseByOtherSession, startPasteImageGc, uploadDirs } from './paste-image-gc.js';
-import { CLEAN_EXIT_CLOSE_REASON, shouldCloseCleanlyExitedSession } from '../pane-exit-sweep.js';
+import { CLEAN_EXIT_CLOSE_REASON } from '../pane-exit-sweep.js';
 import { join, dirname } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
@@ -146,7 +145,7 @@ import {
 import { ownerStopPending } from '../owner-stop-journal.js';
 import { HostResumeHandler, HostWorkerResumeStream } from '../host-worker-resume.js';
 import { spendRebootRestore, autoRestorePinnedIfEnabled } from './routes/reboot-restore-routes.js';
-import { planMoveHarness } from '../plan-move-launch.js';
+import { planMoveDestination } from '../plan-move-destination.js';
 import {
   initStartedAtFromProc,
   looksLikeHostReboot,
@@ -155,19 +154,16 @@ import {
 } from '../reboot-restore.js';
 import { rebootRestoreRegistry } from './reboot-restore-registry.js';
 import { dataPath, getDataDir, REVERIE_INSTANCE, resolveTmuxSocketName } from '../config/instance.js';
-import { getAugmentedPath, getClaudeBinaryPath } from '../utils/claude-cli-resolver.js';
-import { readRemoteHosts, rehydrateRemoteHostFields } from '../remote-hosts.js';
-import type { RemoteWakeRegistry } from '../remote-wake.js';
 import { normalizeBasePath, stripBasePath, joinBasePath } from '../config/base-path.js';
 import { GLYPH, palette } from '../cli-style.js';
-import { getHookSecret } from '../config/hook-secret.js';
+import { initializeHookSecret } from '../config/hook-secret.js';
 import { EventEmitter } from 'node:events';
-import { Session, cliTakesSessionModel, isExternalCliMode, type BackgroundTask } from '../session.js';
+import { nativeOffice } from '../owner-auth/native-module.js';
+import { Session, cliTakesSessionModel, type BackgroundTask } from '../session.js';
 import type { ClaudeMode, SessionAttachmentHistoryItem, SessionMode, SessionState, WorkflowRunInfo } from '../types.js';
-import { RespawnController, RespawnConfig } from '../respawn-controller.js';
 import type { TerminalMultiplexer } from '../mux-interface.js';
-import { createMultiplexer } from '../mux-factory.js';
 import { TmuxManager } from '../tmux-manager.js';
+import { terminalOwner } from '../rust-front/terminal-owner.js';
 import { OfficeScopedActionPublisher } from '../office-scoped-action-publisher.js';
 import { MuxMetadataReconciliationService, registerMuxMetadataReconciliation, isMuxMetadataTransport } from '../mux-metadata-reconciliation.js';
 import { getStore } from '../state-store.js';
@@ -177,7 +173,6 @@ import { TabLayoutService, type SessionPlacementHint } from '../tab-layout-servi
 import type { TabLayout } from '../tab-layout.js';
 import { ownerLayoutKey } from '../tab-layout-persistence.js';
 import { readWebviews } from '../webview-store.js';
-import { extractCompletionPhrase } from '../ralph-config.js';
 import { fileStreamManager } from '../file-stream-manager.js';
 import {
   subagentWatcher,
@@ -208,8 +203,6 @@ import { TunnelManager } from '../tunnel-manager.js';
 import { v4 as uuidv4 } from 'uuid';
 import { createRequire } from 'node:module';
 import { RunSummaryTracker } from '../run-summary.js';
-import { PlanOrchestrator } from '../plan-orchestrator.js';
-import { OrchestratorLoop } from '../orchestrator-loop.js';
 import { getLifecycleLog } from '../session-lifecycle-log.js';
 import { versionBackupFailure, versionBackupWarning } from '../version-backup.js';
 import { applyWorkspaceHooks, pruneAgentSessionPreambles, removeAgentSessionPreamble } from '../hooks-config.js';
@@ -232,14 +225,6 @@ import { intentStore } from '../intent-store.js';
 import { AI_CHECK_MODEL } from '../config/ai-defaults.js';
 import { approvalInbox } from './approval-inbox.js';
 import { stopDeepSeekWeb } from '../deepseek-web-server.js';
-import {
-  wireRespawnListeners,
-  setupTimedRespawn,
-  restoreRespawnController,
-  saveRespawnConfig,
-  type RespawnWiringDeps,
-} from './respawn-event-wiring.js';
-
 import { reconcileUpdateOnBoot } from './self-update.js';
 
 // Load version from package.json
@@ -260,7 +245,6 @@ import {
   getErrorMessage,
   createErrorResponse,
   ApiErrorCode,
-  type PersistedRespawnConfig,
   type NiceConfig,
   type ImageDetectedEvent,
   type AttachmentDetectedEvent,
@@ -282,7 +266,6 @@ import { MAX_ROUTE_PARAM_LENGTH, ownerFor, patchOfficeSettings, resolveParentSes
 import { getLatestPlanUsage, setLatestCodexPlanUsage, setLatestAccountPlanUsage } from './plan-usage-latest.js';
 import { SubscriptionUsageReader } from '../subscription-usage.js';
 import { readSubscriptionProfiles } from '../subscription-profiles.js';
-import { refreshPlanUsage } from '../plan-usage-refresh.js';
 import { scanCodexSessionsHistory, codexThreadBySessionId } from '../codex-transcript.js';
 import { registerSubscriptionProfileRoutes } from './routes/subscription-profile-routes.js';
 import { installResponseEnvelope } from './response-envelope.js';
@@ -332,7 +315,6 @@ import {
   registerPushRoutes,
   registerTeamRoutes,
   registerTeammatePaneRoutes,
-  registerMuxRoutes,
   registerFileRoutes,
   registerHtmlViewRoutes,
   registerStatusPageRoutes,
@@ -349,15 +331,11 @@ import {
   registerSystemRoutes,
   registerCaseRoutes,
   registerSessionRoutes,
-  registerRespawnRoutes,
-  registerRalphRoutes,
-  registerPlanRoutes,
   registerClipboardRoutes,
   registerHandbookRoutes,
   registerBoardPageRoutes,
   registerPlansPageRoutes,
   registerSearchRoutes,
-  registerOrchestratorRoutes,
   registerCronRoutes,
   registerMeRoutes,
   registerAdminRoutes,
@@ -390,6 +368,7 @@ import { ChatBotRegistry } from '../chat-bots.js';
 import { createInputWatch } from '../input-watch.js';
 import { registerExpertRoutes } from './routes/expert-routes.js';
 import { ExpertError, ExpertStore, sessionCreateBody } from '../experts.js';
+import { publishCliModes } from '../config/cli-registry/published-modes.js';
 import { appendAdminAudit } from './admin-audit.js';
 import { registerVoiceTurnRoutes } from './routes/voice-turn-routes.js';
 import { registerVoiceSpeakRoutes } from './routes/voice-speak-routes.js';
@@ -410,7 +389,7 @@ import {
 } from '../docker-plan-move-requester.js';
 import { fallbackHandles, PlanFallback } from '../plan-fallback.js';
 import { PlanFallbackStore } from '../plan-fallback-store.js';
-import { officePlanFallbackPorts, planFallbackGranted } from '../plan-fallback-office.js';
+import { officePlanFallbackPorts, planFallbackGranted, recordedPlanSignIns } from '../plan-fallback-office.js';
 import { registerPlanFallbackRoutes } from './routes/plan-fallback-routes.js';
 import { PlanMoveRequests } from '../plan-request.js';
 import { PlanRequestStore } from '../plan-request-store.js';
@@ -428,17 +407,19 @@ import { githubData, type GithubArgs } from '../cron/github-source.js';
 import { readFixedPr } from '../cron/fixed-github-watch.js';
 import { registerBotWatches } from '../bot-watches-runtime.js';
 import { appendBurnLog, burnLogLines, burnWatchData, hostLoadData, plansPaceData } from '../cron/post-sources.js';
-import { AccountLoginService, defaultLoginDeps } from '../account-login.js';
 import { computeFrontendBuildId } from './frontend-build-id.js';
 import { closeThroughFront, FrontChannel } from '../rust-front/front.js';
 import { ownerIdentityInFront } from '../rust-front/owner-sessions.js';
+import { crossAccountResumeOf, setCrossAccountResumeResolver } from '../cross-account-resume-policy.js';
+import { TerminalLane, terminalReadsInFront, withPaneStats } from '../rust-front/terminals.js';
+import { LiveSessionMap } from '../rust-front/live-session-map.js';
 
 /** How long stop() waits for the front channel to flush its last frames, `unbind` included, before failing. */
 const FRONT_FINISH_MS = 5000;
 
 /**
- * The front's channel when this process was started as its child. The selected launcher sets
- * REVERIE_FRONT_CHILD before exec; the front supplies fd 3 to that child.
+ * The front's channel when this process was started as its child. The launcher sets REVERIE_FRONT_CHILD before it
+ * becomes the front; the front supplies fd 3 to that child. Any other process has no front and cannot serve.
  */
 export function frontFromEnvironment(
   env: NodeJS.ProcessEnv = process.env,
@@ -495,20 +476,16 @@ import {
 } from '../config/server-timing.js';
 
 /**
- * Get or generate a self-signed TLS certificate for HTTPS.
- * Certs are stored in ~/.reverie/certs/ and reused across restarts.
+ * Make sure the self-signed TLS certificate for `--https` exists. The front terminates TLS and reads these two
+ * files when it is asked for a TLS listener (frontArguments in rust-front/launch.ts names them to it); this process
+ * never opens a TLS socket. They are stored in ~/.reverie/certs/ and reused across restarts.
  */
-function getOrCreateSelfSignedCert(): { key: string; cert: string } {
+function ensureSelfSignedCert(): void {
   const certsDir = dataPath('certs');
   const keyPath = join(certsDir, 'server.key');
   const certPath = join(certsDir, 'server.crt');
 
-  if (existsSync(keyPath) && existsSync(certPath)) {
-    return {
-      key: readFileSync(keyPath, 'utf-8'),
-      cert: readFileSync(certPath, 'utf-8'),
-    };
-  }
+  if (existsSync(keyPath) && existsSync(certPath)) return;
 
   mkdirSync(certsDir, { recursive: true, mode: 0o700 });
 
@@ -523,11 +500,6 @@ function getOrCreateSelfSignedCert(): { key: string; cert: string } {
 
   // Restrict private key to owner-only (prevent other local users from reading it)
   chmodSync(keyPath, 0o600);
-
-  return {
-    key: readFileSync(keyPath, 'utf-8'),
-    cert: readFileSync(certPath, 'utf-8'),
-  };
 }
 
 /** PID 1's start time (ms), or undefined when /proc is unreadable. See initStartedAtFromProc. */
@@ -546,10 +518,8 @@ function readInitStartedAt(): number | undefined {
 export class WebServer extends EventEmitter {
   private app: FastifyInstance;
   private dockerEmployeeRuntime?: DockerEmployeeRuntime;
-  private sessions: Map<string, Session> = new Map();
-  private respawnControllers: Map<string, RespawnController> = new Map();
+  private sessions: Map<string, Session> = new LiveSessionMap();
   private decisionAlertTimer: NodeJS.Timeout | null = null;
-  private respawnTimers: Map<string, { timer: NodeJS.Timeout; endAt: number; startedAt: number }> = new Map();
   private runSummaryTrackers: Map<string, RunSummaryTracker> = new Map();
   private transcriptWatchers: Map<string, TranscriptWatcher> = new Map();
   // Store session listener references for explicit cleanup (prevents memory leaks)
@@ -602,18 +572,9 @@ export class WebServer extends EventEmitter {
   private cronPort!: CronPort;
   private planService!: PlanService;
   /** Per-session status-line cost samples, for per-agent plan burn. */
-  private readonly planCosts = new PlanCostTracker(dataPath('plan-agent-cost-history.json'));
-  private accountLogins: AccountLoginService | null = null;
+  private readonly planCosts = new PlanCostTracker(getDataDir());
   /** Fingerprint of the served frontend, sent in `init` so stale tabs can offer a reload. */
   private frontendBuildId = 'unknown';
-  /**
-   * Wake-on-LAN registry, returned by `registerSessionRoutes`. Held for its LIFETIME
-   * only — `drop()` on session cleanup, `stop()` on shutdown. Waking from here would
-   * re-wake a host on every timer tick (the invariant `remote-wake.ts` documents), so
-   * the wiring guard in `test/remote-wake.test.ts` pins that this file calls nothing
-   * but `drop`/`stop` on it.
-   */
-  private remoteWake: RemoteWakeRegistry | null = null;
   private sse: SseStreamManager;
   /** Stream reopens and abandoned requests per client over the last ten minutes, for the owner (client-churn.ts). */
   private readonly clientChurn = new ClientChurnMeter();
@@ -638,6 +599,8 @@ export class WebServer extends EventEmitter {
   private basePath: string;
   private testMode: boolean;
   private mux: TerminalMultiplexer;
+  /** The Rust owner of terminal state, on the lane inherited from the front. */
+  private readonly terminals = new TerminalLane();
   // Centralized cleanup for standalone timers (intervals + resettable timeouts)
   private cleanup = new CleanupManager();
   // Cached light state for SSE init (avoids rebuilding on every reconnect)
@@ -653,10 +616,6 @@ export class WebServer extends EventEmitter {
   private lastCodexUsageSignature: string | null = null;
   // Server startup time for respawn grace period calculation
   private readonly serverStartTime: number = Date.now();
-  // Pending respawn start timers (for cleanup on shutdown)
-  private pendingRespawnStarts: Map<string, NodeJS.Timeout> = new Map();
-  // Active plan orchestrators (for cancellation via API)
-  private activePlanOrchestrators: Map<string, PlanOrchestrator> = new Map();
   private persistDeb = new KeyedDebouncer(100);
   // Stored listener handlers for cleanup
   private subagentWatcherHandlers: {
@@ -687,7 +646,6 @@ export class WebServer extends EventEmitter {
   private userFailures: StaleExpirationMap<string, number> | null = null;
   private pushStore: PushSubscriptionStore = new PushSubscriptionStore();
   private teamWatcher: TeamWatcher = new TeamWatcher();
-  private _orchestratorLoop: import('../orchestrator-loop.js').OrchestratorLoop | null = null;
   private readonly titleHostname: string;
   private windowTitle: string;
   private readonly indexHtmlTemplate: string;
@@ -695,7 +653,9 @@ export class WebServer extends EventEmitter {
   private _pasteImageGcStop: (() => void) | null = null;
   private _eventLoopMonitor: EventLoopMonitorHandle | null = null;
   /** Opt-in hooks-only listener on the docker bridge gateway (REVERIE_DOCKER_BRIDGE_HOOKS). */
-  private _dockerBridgeServer: import('node:http').Server | import('node:https').Server | null = null;
+  private _dockerBridgeServer: import('node:http').Server | null = null;
+  /** The Rust front's channel, from start(). The front owns every listening socket and its TLS. */
+  private front?: FrontChannel;
   private teamWatcherHandlers: {
     teamCreated: (config: unknown) => void;
     teamUpdated: (config: unknown) => void;
@@ -713,9 +673,7 @@ export class WebServer extends EventEmitter {
     private readonly goalPorts?: GoalServerInput,
     /** Explicit tracked service authentication config; absent means /api/service-decisions always answers 403. */
     private readonly serviceAuthConfig?: string,
-    private readonly resourceReplacementEnabled: boolean = false,
-    /** The Rust front's channel, when the front owns the listening sockets and TLS; absent, TS listens itself. */
-    private readonly front?: FrontChannel
+    private readonly resourceReplacementEnabled: boolean = false
   ) {
     super();
     this.setMaxListeners(0);
@@ -738,22 +696,12 @@ export class WebServer extends EventEmitter {
     // bridge — all hitting the raw port) pass through unchanged. Then apply the
     // existing /api/v1 alias rewrite.
     const rewriteUrl = (req: { url?: string }): string => rewriteApiV1Url(stripBasePath(this.basePath, req.url || ''));
-    if (https && !front) {
-      const { key, cert } = getOrCreateSelfSignedCert();
-      this.app = Fastify({
-        logger: false,
-        https: { key, cert },
-        rewriteUrl,
-        routerOptions: { maxParamLength: MAX_ROUTE_PARAM_LENGTH },
-      });
-    } else {
-      // Behind the front, TLS is the front's: it reads these same files once asked to bind with TLS, and
-      // `this.https` keeps every cookie, header and protocol rule as it is.
-      if (https) getOrCreateSelfSignedCert();
-      this.app = Fastify({ logger: false, rewriteUrl, routerOptions: { maxParamLength: MAX_ROUTE_PARAM_LENGTH } });
-    }
-    if (front) closeThroughFront(this.app, front);
-    this.mux = createMultiplexer();
+    // TLS is the front's: it reads these files once asked to bind with TLS, and `this.https` keeps every cookie,
+    // header and protocol rule as it is. This server never listens; the front hands it each connection.
+    if (https) ensureSelfSignedCert();
+    this.app = Fastify({ logger: false, rewriteUrl, routerOptions: { maxParamLength: MAX_ROUTE_PARAM_LENGTH } });
+    if (!TmuxManager.isTmuxAvailable()) throw new Error('tmux not found. Install: sudo apt install tmux');
+    this.mux = new TmuxManager(terminalOwner(this.terminals));
     this.sse = new SseStreamManager(
       {
         getSessionStateWithRespawn: (sessionId) => {
@@ -810,29 +758,18 @@ export class WebServer extends EventEmitter {
       });
       this.broadcast(SseEvent.MuxDied, data);
     });
-    this.mux.on('statsUpdated', (sessions) => {
-      this.broadcast(SseEvent.MuxStatsUpdated, sessions);
+    // The Rust terminal owner samples; each sample is joined here with the sessions registered now.
+    this.terminals.onStats((rows) => {
+      this.broadcast(SseEvent.MuxStatsUpdated, withPaneStats(this.mux.getSessions(), rows));
+    });
+    this.terminals.onLost(() => {
+      console.warn('[Server] The terminal lane to the front is lost; process statistics are unavailable');
+      this.broadcast(SseEvent.MuxStatsUpdated, []);
     });
     // Ark0N/Codeman#446 — a pane read finished. Internal only: the field reaches
     // the browser on `session:updated`, and no SSE event was added for it.
     this.mux.on('paneExitsUpdated', () => {
       this.applyPaneExits();
-    });
-
-    // COD-108 — remote-session auto-reconnect. The TmuxManager watcher detects a
-    // dead remote pane and emits `remoteSessionDropped`; the session owner (here)
-    // reassembles the respawn options and reattaches via Session.reattachRemote()
-    // (D1: the watcher does NOT reassemble options itself). On success we reset
-    // the watcher's backoff; on failure the backoff schedules the next attempt.
-    this.mux.on('remoteSessionDropped', (data) => {
-      const { sessionId, attempt } = data as { sessionId: string; attempt: number };
-      this.broadcast(SseEvent.RemoteSessionDropped, { sessionId, attempt });
-      void this.handleRemoteSessionDropped(sessionId);
-    });
-    this.mux.on('remoteReconnectExhausted', (data) => {
-      const { sessionId } = data as { sessionId: string };
-      console.warn(`[Server] Remote auto-reconnect exhausted for session ${sessionId}`);
-      this.broadcast(SseEvent.RemoteReconnectExhausted, { sessionId });
     });
 
     // Set up subagent watcher listeners
@@ -1125,13 +1062,6 @@ export class WebServer extends EventEmitter {
       broadcastSessionStateDebounced: this.broadcastSessionStateDebounced.bind(this),
       batchTaskUpdate: this.batchTaskUpdate.bind(this),
       getSseClientCount: () => this.sse.remoteClientCount,
-      // RespawnPort
-      respawnControllers: this.respawnControllers,
-      respawnTimers: this.respawnTimers,
-      setupRespawnListeners: this.setupRespawnListeners.bind(this),
-      setupTimedRespawn: this.setupTimedRespawn.bind(this),
-      restoreRespawnController: this.restoreRespawnController.bind(this),
-      saveRespawnConfig: this.saveRespawnConfig.bind(this),
       // ConfigPort
       store: this.store,
       // A getter, not a snapshot: this context is built in setupRoutes(), BEFORE
@@ -1157,8 +1087,8 @@ export class WebServer extends EventEmitter {
       getReadMyMindModel: this.getReadMyMindModel.bind(this),
       // InfraPort
       mux: this.mux,
+      terminals: this.terminals,
       runSummaryTrackers: this.runSummaryTrackers,
-      activePlanOrchestrators: this.activePlanOrchestrators,
       scheduledRuns: this.scheduledRuns,
       teamWatcher: this.teamWatcher,
       tunnelManager: this.tunnelManager,
@@ -1168,11 +1098,6 @@ export class WebServer extends EventEmitter {
       // AuthPort
       authSessions: this.authSessions,
       qrAuthFailures: this.qrAuthFailures,
-      // OrchestratorPort — use getter so routes always see current value (not a null snapshot)
-      get orchestratorLoop() {
-        return self._orchestratorLoop;
-      },
-      initOrchestratorLoop: () => this.initOrchestratorLoop(),
     };
   }
 
@@ -1290,7 +1215,7 @@ export class WebServer extends EventEmitter {
       isCapabilityRequest: (req) => isCapabilityRequest(req, this.basePath) || isEmployeeRecoveryTransport(req, this.basePath) || isMuxMetadataTransport(req, this.basePath),
       basePath: this.basePath,
     });
-    registerOwnerRoutes(this.app, ownerAuth, this.https);
+    registerOwnerRoutes(this.app, ownerAuth);
     registerInputIdentityRoutes(this.app, ownerAuth, authState.authSessions !== null);
     registerResourceHistoryRoutes(this.app, req => callerOf(req, { service: ownerAuth, ctx }).kind === 'owner');
     // Marks user chat posts a signed-in owner made (whatever the policy); see owner-auth/marks.ts.
@@ -1495,7 +1420,10 @@ export class WebServer extends EventEmitter {
       // Send initial state
       // Use light state for SSE init to avoid sending 2MB+ terminal buffers
       // Buffers are fetched on-demand when switching tabs
-      this.sse.sendSSE(reply, SseEvent.Init, this.getLightState(req.authUser));
+      this.sse.sendSSE(reply, SseEvent.Init, {
+        ...this.getLightState(req.authUser),
+        terminalView: terminalReadsInFront(),
+      });
       // Flush Cloudflare tunnel buffer with padding — ensures the init event
       // (and any immediately following events) are delivered without proxy delay.
       this.sse.sendPadding(reply);
@@ -1615,12 +1543,11 @@ export class WebServer extends EventEmitter {
     registerPushRoutes(this.app, ctx, verifiedOwner);
     registerTeamRoutes(this.app, ctx);
     registerTeammatePaneRoutes(this.app, ctx);
-    registerMuxRoutes(this.app, ctx);
     registerFileRoutes(this.app, ctx);
     registerHtmlViewRoutes(this.app, ctx);
     registerStatusPageRoutes(this.app);
     registerScheduledRoutes(this.app, ctx, verifiedOwner);
-    registerHookEventRoutes(this.app, ctx);
+    registerHookEventRoutes(this.app, ctx, () => this.chatroomService?.delivery);
     registerApprovalRoutes(this.app, ctx);
     registerRebootRestoreRoutes(this.app, ctx, id => this.companyService.allowsPersonalSessionRestore(id));
     registerReadMyMindRoutes(this.app, ctx);
@@ -1673,9 +1600,6 @@ export class WebServer extends EventEmitter {
     // The registry's lifetime is the server's: it drops per-session wake state on every
     // cleanup path and resolves in-flight wakes on shutdown.
     // Company spawn hooks are registered after the shared room service is initialized.
-    registerRespawnRoutes(this.app, ctx);
-    registerRalphRoutes(this.app, ctx);
-    registerPlanRoutes(this.app, ctx);
     registerClipboardRoutes(this.app, ctx);
     registerHandbookRoutes(this.app);
     registerBoardPageRoutes(this.app);
@@ -1683,7 +1607,6 @@ export class WebServer extends EventEmitter {
     registerSearchRoutes(this.app, ctx);
     registerMeRoutes(this.app, ctx);
     registerAdminRoutes(this.app, ctx, { employees });
-    registerOrchestratorRoutes(this.app, ctx);
     registerWebviewRoutes(this.app, ctx, this.basePath);
     registerTabLayoutRoutes(this.app, ctx);
     registerMcpSyncRoutes(this.app);
@@ -1692,7 +1615,7 @@ export class WebServer extends EventEmitter {
       {
         employees: () => this.companyService?.registeredEmployees() ?? [],
         sessions: () => this.sessions.values(),
-        saved: (id) => this.store.getSession(id),
+        saved: (id) => this.store.getSession(id) ?? undefined,
       },
       process.env,
       this.modelContainer
@@ -1726,7 +1649,6 @@ export class WebServer extends EventEmitter {
       try { return openJournal().highlights(employee.owner ?? '', employee.id); } catch { return 'unreadable'; }
     };
     this.chatroomService = new ChatroomService({
-      wakeReferences: true,
       file: dataPath('chatrooms.json'),
       employeeOf: (sessionId) => {
         return this.companyService?.employeeForSession(sessionId, this.sessions.get(sessionId)?.owner)?.id;
@@ -1863,22 +1785,12 @@ export class WebServer extends EventEmitter {
         return session ? expertRuntimeRecipe(session) : undefined;
       },
       stopSession: async (id) => {
-        const controller = this.respawnControllers.get(id);
-        controller?.stop();
-        controller?.removeAllListeners();
-        this.respawnControllers.delete(id);
-        const timer = this.respawnTimers.get(id);
-        if (timer) clearTimeout(timer.timer);
-        this.respawnTimers.delete(id);
-        const pending = this.pendingRespawnStarts.get(id);
-        if (pending) clearTimeout(pending);
-        this.pendingRespawnStarts.delete(id);
         const session = this.sessions.get(id);
         await this.discardPartiallyBuiltSession(id);
         if (session) {
           this._persistSessionStateNow(session);
           const saved = this.store.getSession(id);
-          if (saved) this.store.setSession(id, { ...saved, status: 'stopped', pid: null, respawnEnabled: false });
+          if (saved) this.store.setSession(id, { ...saved, status: 'stopped', pid: null });
         }
       },
       keepsRecord: (id) => this.store.getSession(id)?.pinned === true,
@@ -1917,6 +1829,15 @@ export class WebServer extends EventEmitter {
         this.persistSessionState(session);
         this.broadcast(SseEvent.SessionUpdated, { session: this.getSessionStateWithRespawn(session) });
       },
+    });
+    // Which standing answer a session's cross-account resume screen gets: its employee's, found by the session it
+    // runs or, for a plan move's new session, by the laptop record that launched it.
+    const companyForResume = this.companyService;
+    setCrossAccountResumeResolver((sessionId, owner) => {
+      const employeeId =
+        companyForResume.employeeRefs(owner).find((employee) => employee.sessionId === sessionId)?.id ??
+        companyStore.view().dockerEmployeeContinuations?.find((row) => row.request.sessionId === sessionId)?.employeeId;
+      return crossAccountResumeOf(companyForResume.settings(owner), employeeId);
     });
     dockerRuntime?.attach(this.companyService, ctx);
     dockerRuntime?.registerRoutes(this.app, { verifiedOwner, owner: ownerFor });
@@ -2049,7 +1970,7 @@ export class WebServer extends EventEmitter {
     // The hire's one-time permissions to save a new employee's session without launching it in the office: in the
     // laptop runtime the laptop's set-up launches the agent, in the employee's own laptop.
     const deferredLaunches = new DeferredLaunches();
-    this.remoteWake = registerSessionRoutes(this.app, ctx, {
+    registerSessionRoutes(this.app, ctx, {
       verifiedOwner,
       company: this.companyService,
       deferredLaunches,
@@ -2092,20 +2013,14 @@ export class WebServer extends EventEmitter {
       company: owner => this.companyService.view(owner),
     });
     registerEmployeeJournalRoutes(this.app, ctx, {
-      verifiedOwner,
       agentSession: currentAgentSession,
       company: owner => this.companyService.view(owner),
       journal: openJournal,
       resume: (sessionId, employeeId) => {
         const board = this.boardStore;
-        const assignment = board && !board.held ? board.resumeAssignment(employeeId) : undefined;
-        const summary = this.chatroomService.turnSummary(sessionId);
         return {
-          activeCard: assignment?.activeCard ?? null,
-          lastRecordedCompletion: assignment?.lastRecordedCompletion ?? null,
-          boardAvailable: assignment !== undefined,
-          requests: summary.messages.filter(m => m.transport !== 'unknown').slice(0, 3).map(m => ({ roomId: m.roomId, messageId: m.messageId, state: m.state })),
-          pending: summary.total,
+          board: board && !board.held ? board.resumeAssignment(employeeId) : undefined,
+          summary: this.chatroomService.turnSummary(sessionId),
         };
       },
       visibleMessage: (sessionId, roomId, messageId) => this.chatroomService.agentVisibleMessage(sessionId, roomId, messageId),
@@ -2188,7 +2103,10 @@ export class WebServer extends EventEmitter {
       const recipe = employee?.runtimeRecipe;
       const saved = this.store.getSession(id) ?? (recipe ? { ...recipe, ...recipe.configs, id, owner: employee?.owner, name: employee?.name } : undefined);
       if (!saved || !employee || employee.onVacation || saved.owner !== ownerFor(req)) return undefined;
-      const session = new Session({ ...saved, useMux: true, mux: this.mux,
+      const session = new Session({ ...saved,
+        mode: saved.mode as SessionMode | undefined,
+        effort: saved.effort as SessionState['effort'],
+        useMux: true, mux: this.mux,
         envOverrides: (saved as { __envOverrides?: Record<string, string> }).__envOverrides });
       const custom = (saved as { __customModel?: ReturnType<Session['getCustomModelForPersist']> }).__customModel;
       if (custom) session.setCustomModel(custom);
@@ -2265,10 +2183,15 @@ export class WebServer extends EventEmitter {
     this.boardStore = boardStore;
     // Room views show each member's 'doing' cards: a saved Board write re-announces the rooms whose cards moved.
     boardStore.onChange(() => this.chatroomService.noteBoardChanged());
+    // The Rust Office answers the Board's writes into the same file: the store looks for its changes each second, so
+    // the rooms and the event stream hear of every saved revision, whoever saved it.
+    boardStore.onChange((rev) => this.broadcast('board:changed', { rev }));
+    const stopBoardWatch = boardStore.watch();
+    this.app.addHook('onClose', async () => stopBoardWatch());
     // Each employee's own goal loop follows their open Board items, and an agent with a new or shortened context is told
     // to reread the rules room; both typed only at an idle empty composer (assignment-goal-service.ts).
     const assignmentGoals = new AssignmentGoalService({
-      store: new AssignmentGoalStore(dataPath('assignment-goals.json')),
+      store: new AssignmentGoalStore(getDataDir()),
       employees: () => this.companyService.registeredEmployees().map(modelEmployee),
       session: (id) => this.sessions.get(id),
       assignments: employeeId => boardStore.held ? undefined : boardStore.openAssignments(employeeId),
@@ -2329,12 +2252,11 @@ export class WebServer extends EventEmitter {
       structuredDecisionWrites: decisionWritesEnabled(await this.readSettings(true)),
       company: (owner) => this.companyService.view(owner),
       rooms: () => this.chatroomService.rooms(),
-      audit: (entry) => this.chatroomService.auditEntry(entry),
       plans: async () => (this.planService ? this.planService.rows(true) : { accounts: [], points: {} }),
     });
     // New decisions and polls waiting on the owner reach their devices as one batched push per 10 minutes (decision-alert.ts).
     const decisionAlerts = new DecisionAlerts({
-      waiting: () => waitingForOwner(boardStore.snapshot(), this.chatroomService.rooms(), Date.now()),
+      waiting: () => waitingForOwner(boardStore.committed(), this.chatroomService.rooms(), Date.now()),
       alert: (text) =>
         sendOwnerAlert(this.pushStore, text, {
           multiUser: isMultiUserMode(),
@@ -2555,6 +2477,8 @@ export class WebServer extends EventEmitter {
         }
       },
     };
+    // The Office checks a template's CLI mode against this registry's verdict on `clis.json`.
+    publishCliModes();
     // Experts: owner-kept templates hired as employees (see expert-routes.ts). The record is instance data.
     // Preserve the caller's credentials. A validated delegate keeps its lineage and
     // gets private one-use authority for this exact template payload, never an owner cookie.
@@ -2684,15 +2608,6 @@ export class WebServer extends EventEmitter {
       historyRoot: dataPath(),
       costs: this.planCosts,
     });
-    // One-click sign-in: the provider's login CLI in a hidden pane on its own tmux socket.
-    this.accountLogins = new AccountLoginService(
-      defaultLoginDeps({
-        socket: `${resolveTmuxSocketName()}-login`,
-        claudeBinary: getClaudeBinaryPath(),
-        codexBinary: resolveCodexBinaryPath(),
-        path: getAugmentedPath(),
-      })
-    );
     // Every account is visible to whoever holds plans.view_all: Admin, or a Lead of a live (not archived) room.
     const leadsALiveRoom = (id: string) =>
       this.chatroomService
@@ -2701,18 +2616,9 @@ export class WebServer extends EventEmitter {
     registerPlansRoutes(
       this.app,
       this.planService,
-      this.accountLogins,
       {
         callerSession: (req) => resolveParentSessionId(ctx, req, undefined, ownerFor(req)),
         timeZone: owner => this.companyService.settings(owner).timeZone,
-        employees: (owner) =>
-          this.companyService.employeeRefs(owner).map(({ id, name, sessionId, icon, avatar }) => ({
-            id,
-            name,
-            sessionId,
-            icon,
-            avatar,
-          })),
         canViewAll: (id) =>
           this.companyService
             .view()
@@ -2773,7 +2679,7 @@ export class WebServer extends EventEmitter {
       ...unavailableMoveExecutor,
       load: () => planMoveStore.load(),
       save: (records) => planMoveStore.save(records),
-      archiveSettled: (ids) => planMoveStore.archiveSettled(ids),
+      archiveSettled: (...args) => planMoveStore.archiveSettled(...args),
       recoveryPending: (record) => planMoveStore.recoveryPending(record),
       recoveryConfirmed: (record) => planMoveStore.recoveryConfirmed(record),
       ...(dockerRuntime
@@ -3053,7 +2959,7 @@ export class WebServer extends EventEmitter {
           ...(this.planSignIn ? { signIn: this.planSignIn } : {}),
           plans: this.planService,
           moves: planMoves,
-          ...(this.accountLogins ? { logins: this.accountLogins } : {}),
+          logins: recordedPlanSignIns(dataPath()),
           supervisorExecutor: (owner, current) =>
             planMoveExecutor(
               {
@@ -3103,6 +3009,7 @@ export class WebServer extends EventEmitter {
               .some((room) => !room.archivedAt && room.members.some((m) => m.sessionId === sessionId && m.role === 'coordinator')),
           audit: (entry) => void appendAdminAudit(entry),
           load: () => planFallbackStore.load(),
+          storeReadable: () => planFallbackStore.readable(),
           save: (state) => planFallbackStore.save(state),
         })
       );
@@ -3237,13 +3144,7 @@ export class WebServer extends EventEmitter {
       registerResourceReplacementRoutes(this.app, resources);
       this.app.addHook('onClose', async () => resources.close());
     }
-    const availablePlanTarget = async (target: string) => {
-      const account = await this.planService.account(target);
-      if (!account) throw new PlanMoveError('Choose an available destination plan');
-      const row = (await this.planService.rows()).accounts.find((item) => item.id === target);
-      if (!row?.signedIn) throw new PlanMoveError('Sign in to the destination plan before moving an expert');
-      return { mode: planMoveHarness(account) };
-    };
+    const availablePlanTarget = (target: string) => planMoveDestination(this.planService, target);
     registerPlanFallbackRoutes(this.app, verifiedOwner, () => this.planFallback, (owner) =>
       planFallbackGranted(this.companyService.view(owner).settings));
     registerPlanMoveRoutes(
@@ -3252,7 +3153,7 @@ export class WebServer extends EventEmitter {
       ctx,
       ownerAuth,
       capturePlanMove,
-      async (target) => (await availablePlanTarget(target)).mode,
+      availablePlanTarget,
       request => {
         const caller = callerOf(request, { service: ownerAuth, ctx });
         return caller.kind === 'agent' && request.headers['x-reverie-parent-session'] === caller.session
@@ -3343,20 +3244,11 @@ export class WebServer extends EventEmitter {
     if (!watcher) {
       watcher = new TranscriptWatcher();
 
-      // Wire up transcript events to the respawn controller
       watcher.on('transcript:complete', () => {
-        const controller = this.respawnControllers.get(sessionId);
-        if (controller) {
-          controller.signalTranscriptComplete();
-        }
         this.broadcast(SseEvent.TranscriptComplete, { sessionId, timestamp: Date.now() });
       });
 
       watcher.on('transcript:plan_mode', () => {
-        const controller = this.respawnControllers.get(sessionId);
-        if (controller) {
-          controller.signalTranscriptPlanMode();
-        }
         this.broadcast(SseEvent.TranscriptPlanMode, { sessionId, timestamp: Date.now() });
       });
 
@@ -3466,32 +3358,11 @@ export class WebServer extends EventEmitter {
     }
   }
 
-  /** Persists full session state including respawn config to state.json */
+  /** Persists full session state to state.json */
   private _persistSessionStateNow(session: Session): void {
-    // See session-manager.updateSessionState: __envOverrides is an internal disk-only
-    // field kept off SessionState to avoid leaking via API broadcasts.
-    const state = session.toPersistedState();
-    const controller = this.respawnControllers.get(session.id);
-    if (controller) {
-      const config = controller.getConfig();
-      const timerInfo = this.respawnTimers.get(session.id);
-      const durationMinutes = timerInfo ? Math.round((timerInfo.endAt - timerInfo.startedAt) / 60000) : undefined;
-      state.respawnConfig = { ...config, durationMinutes };
-      // Use config.enabled instead of controller.state - this way the respawn
-      // will be restored on server restart even if it was temporarily stopped
-      // due to errors. Intentional stops via /respawn/stop call clearRespawnConfig().
-      state.respawnEnabled = config.enabled;
-    } else {
-      // Don't overwrite respawnConfig if it exists in state - preserve it for restart
-      const existingState = this.store.getSession(session.id);
-      if (existingState?.respawnConfig) {
-        state.respawnConfig = existingState.respawnConfig;
-        state.respawnEnabled = existingState.respawnConfig.enabled ?? false;
-      } else {
-        state.respawnEnabled = false;
-      }
-    }
-    this.store.setSessionFromOwner(session, state, 'authoritative');
+    // toPersistedState() adds __envOverrides, an internal disk-only field kept off
+    // SessionState to avoid leaking via API broadcasts.
+    this.store.setSessionFromOwner(session, session.toPersistedState());
     if (session.pid !== null && !session.paneExit && !this.cleaningUp.has(session.id)) {
       void this.companyService
         ?.recordObservedRunning(
@@ -3506,19 +3377,7 @@ export class WebServer extends EventEmitter {
     }
   }
 
-  private saveRespawnConfig(sessionId: string, config: RespawnConfig, durationMinutes?: number): void {
-    saveRespawnConfig(sessionId, config, this.mux, durationMinutes);
-  }
-
-  // Clean up all resources associated with a session
-  // Track sessions currently being cleaned up to prevent concurrent cleanup races
-  private cleaningUp: Set<string> = new Set();
-  /**
-   * The subset of {@link cleaningUp} whose tmux session is being KILLED rather
-   * than detached. The paste-image guard needs the difference: a detaching
-   * session keeps running in tmux and still uses its working directory.
-   */
-  private killingSessions: Set<string> = new Set();
+  private readonly cleaningUp = new (nativeOffice().OfficeSessionCleanupFlights)();
 
   private async cleanupSession(sessionId: string, killMux: boolean = true, reason?: string,
     expected?: {session: Session; owner: string | undefined}): Promise<void> {
@@ -3534,12 +3393,11 @@ export class WebServer extends EventEmitter {
       assertCurrent(); return true;
     });
     // Guard against concurrent cleanup of the same session
-    if (this.cleaningUp.has(sessionId)) {
+    const claim = this.cleaningUp.claim(sessionId, killMux);
+    if (claim == null) {
       if (expected) throw new Error('Candidate cleanup required: another cleanup is in progress');
       return;
     }
-    this.cleaningUp.add(sessionId);
-    if (killMux) this.killingSessions.add(sessionId);
     // Refuse a start or attach from here on (Ark0N/Codeman#446): a start that
     // raced this cleanup would launch a CLI in a tmux session whose record is
     // about to be deleted, leaving an orphan the next boot rediscovers.
@@ -3555,11 +3413,10 @@ export class WebServer extends EventEmitter {
       if (expected) await this._doCleanupSession(sessionId, killMux, reason, true, {assertCurrent, stop: stopOriginal!.stop});
       else await this._doCleanupSession(sessionId, killMux, reason);
     } finally {
-      this.cleaningUp.delete(sessionId);
-      this.killingSessions.delete(sessionId);
+      const released = this.cleaningUp.release(sessionId, claim) || !this.cleaningUp.has(sessionId);
       // A cleanup that failed leaves the session on the board, so it must be
       // startable again.
-      if (this.sessions.get(sessionId) === session) session?.markClosing(false);
+      if (released && this.sessions.get(sessionId) === session) session?.markClosing(false);
     }
   }
 
@@ -3596,11 +3453,6 @@ export class WebServer extends EventEmitter {
       reason: reason || 'unknown',
     });
 
-    // Stop watching @fix_plan.md for this session
-    if (session) {
-      session.ralphTracker.stopWatchingFixPlan();
-    }
-
     // Custom Model Endpoint Profiles: drop this session's swap-displacement notify flag
     // (see _checkCustomModelSwapDisplacements below) so it can't linger in that Set forever.
     this._customModelDisplacedNotified.delete(sessionId);
@@ -3614,36 +3466,6 @@ export class WebServer extends EventEmitter {
       }
     }
 
-    // Stop and remove respawn controller - but save config first for restart recovery
-    const controller = this.respawnControllers.get(sessionId);
-    if (controller) {
-      // Save the config BEFORE removing controller, so it can be restored on restart
-      const config = controller.getConfig();
-      const timerInfo = this.respawnTimers.get(sessionId);
-      const durationMinutes = timerInfo ? Math.round((timerInfo.endAt - timerInfo.startedAt) / 60000) : undefined;
-      this.saveRespawnConfig(sessionId, config, durationMinutes);
-
-      controller.stop();
-      controller.removeAllListeners();
-      this.respawnControllers.delete(sessionId);
-      // Notify UI that respawn is stopped for this session
-      this.broadcast(SseEvent.RespawnStopped, { sessionId, reason: 'session_cleanup' });
-    }
-
-    // Clear respawn timer
-    const timerInfo = this.respawnTimers.get(sessionId);
-    if (timerInfo) {
-      clearTimeout(timerInfo.timer);
-      this.respawnTimers.delete(sessionId);
-    }
-
-    // Clear pending respawn start timer (from restoration grace period)
-    const pendingStart = this.pendingRespawnStarts.get(sessionId);
-    if (pendingStart) {
-      clearTimeout(pendingStart);
-      this.pendingRespawnStarts.delete(sessionId);
-    }
-
     // Stop transcript watcher
     this.stopTranscriptWatcher(sessionId);
 
@@ -3651,7 +3473,6 @@ export class WebServer extends EventEmitter {
     const summaryTracker = this.runSummaryTrackers.get(sessionId);
     if (summaryTracker) {
       summaryTracker.recordSessionStopped();
-      summaryTracker.stop();
       this.runSummaryTrackers.delete(sessionId);
     }
 
@@ -3660,34 +3481,6 @@ export class WebServer extends EventEmitter {
 
     // Clear batches, per-session timers, and pending state updates
     this.sse.cleanupSessionBatches(sessionId);
-
-    // Reset Ralph tracker on the session before cleanup
-    if (session) {
-      session.ralphTracker.fullReset();
-    }
-
-    // Clear Ralph state from store
-    this.store.removeRalphState(sessionId);
-
-    // Broadcast Ralph cleared to update UI
-    this.broadcast(SseEvent.SessionRalphLoopUpdate, {
-      sessionId,
-      state: {
-        enabled: false,
-        active: false,
-        completionPhrase: null,
-        startedAt: null,
-        cycleCount: 0,
-        maxIterations: null,
-        lastActivity: Date.now(),
-        elapsedHours: null,
-      },
-    });
-    this.broadcast(SseEvent.SessionRalphTodoUpdate, {
-      sessionId,
-      todos: [],
-      stats: { total: 0, pending: 0, inProgress: 0, completed: 0 },
-    });
 
     // Stop session and remove listeners
     if (session) {
@@ -3738,7 +3531,7 @@ export class WebServer extends EventEmitter {
           })),
           closingId: sessionId,
           workingDir: session.workingDir,
-          killing: this.killingSessions,
+          killing: { has: (id) => this.cleaningUp.killing(id) },
         })
       ) {
         // Both upload dirs, the pre-move one too; uploadDirs() lists only real
@@ -3772,21 +3565,9 @@ export class WebServer extends EventEmitter {
       }
     }
 
-    // Release anything blocked on this session, in the documented order: 'exit'
-    // first so an until=exit caller gets its signal, then cancelAll so everyone
-    // else resolves with ended:true instead of timing out.
-    //
-    // The 'exit' here is NOT redundant with the PTY-exit listener: listeners are
-    // detached a few lines above, before `session.stop()`, so on a delete the
-    // session's own exit event never reaches the registry.
-    sessionWaits.notifySignal(sessionId, 'exit');
-    sessionWaits.cancelAll(sessionId);
+    // Deletion detaches the PTY listeners before stopping the session.
+    sessionWaits.endSession(sessionId);
     approvalInbox.resolveForSession(sessionId, 'session_ended');
-    // Wake state goes with the session on EVERY cleanup path (delete routes, the cron
-    // and admin paths, scheduled-run teardown, error paths) — that is why it lives here
-    // rather than in the two delete routes, where it left an entry behind, including up
-    // to 4 KB of the user's buffered keystrokes.
-    this.remoteWake?.drop(sessionId);
 
     this.broadcast(SseEvent.SessionDeleted, { id: sessionId });
   }
@@ -4059,7 +3840,7 @@ export class WebServer extends EventEmitter {
     if (!current()) return;
     // Idempotent: the wiring exit handler detaches ALL listeners on every PTY exit
     // (removeSessionListenerRefs), so the re-attach routes (/interactive,
-    // /interactive-respawn, /shell) call this again to restore observability
+    // /shell) call this again to restore observability
     // (terminal SSE, error/exit broadcasts, the COD-118 respawnBreakerTripped
     // handler). Skip when the refs are still attached to avoid double-wiring.
     if (this.sessionListenerRefs.has(session.id)) return;
@@ -4072,10 +3853,6 @@ export class WebServer extends EventEmitter {
     this.runSummaryTrackers.set(session.id, summaryTracker);
     summaryTracker.recordSessionStarted(session.mode, session.workingDir);
 
-    // Set working directory for Ralph tracker to auto-load @fix_plan.md (not supported for external CLIs)
-    if (!isExternalCliMode(session.mode)) {
-      session.ralphTracker.setWorkingDir(session.workingDir);
-    }
 
     // Start watching for new images in this session's working directory (if enabled globally and per-session)
     if (imagesEnabled && session.imageWatcherEnabled) {
@@ -4106,7 +3883,6 @@ export class WebServer extends EventEmitter {
         const tracker = this.runSummaryTrackers.get(id);
         if (tracker) {
           tracker.recordSessionStopped();
-          tracker.stop();
           this.runSummaryTrackers.delete(id);
         }
       },
@@ -4117,19 +3893,6 @@ export class WebServer extends EventEmitter {
           detachSessionListeners(sess, refs);
         }
         this.sessionListenerRefs.delete(id);
-      },
-      cleanupRespawnOnExit: (id: string) => {
-        const controller = this.respawnControllers.get(id);
-        if (controller) {
-          controller.stop();
-          controller.removeAllListeners();
-          this.respawnControllers.delete(id);
-        }
-        const timerInfo = this.respawnTimers.get(id);
-        if (timerInfo) {
-          clearTimeout(timerInfo.timer);
-          this.respawnTimers.delete(id);
-        }
       },
       getStore: () => this.store,
       registerAttachment: (id: string, filePath: string, source: 'external' | 'codex-generated') =>
@@ -4215,36 +3978,6 @@ export class WebServer extends EventEmitter {
       this.persistSessionState(session);
     }
     this.broadcast(SseEvent.AttachmentDetected, event);
-  }
-
-  private setupRespawnListeners(sessionId: string, controller: RespawnController): void {
-    wireRespawnListeners(sessionId, controller, this.buildRespawnWiringDeps());
-  }
-
-  private setupTimedRespawn(sessionId: string, durationMinutes: number): void {
-    setupTimedRespawn(sessionId, durationMinutes, this.buildRespawnWiringDeps());
-  }
-
-  private restoreRespawnController(session: Session, config: PersistedRespawnConfig, source: string): void {
-    restoreRespawnController(session, config, source, this.buildRespawnWiringDeps());
-  }
-
-  private buildRespawnWiringDeps(): RespawnWiringDeps {
-    return {
-      broadcast: this.broadcast.bind(this),
-      sendPushNotifications: this.sendPushNotifications.bind(this),
-      persistSessionState: this.persistSessionState.bind(this),
-      getSession: (id) => this.sessions.get(id),
-      sessionExists: (id) => this.sessions.has(id),
-      getRunSummaryTracker: (id) => this.runSummaryTrackers.get(id),
-      getRespawnControllers: () => this.respawnControllers,
-      getRespawnTimers: () => this.respawnTimers,
-      getPendingRespawnStarts: () => this.pendingRespawnStarts,
-      teamWatcher: this.teamWatcher,
-      serverStartTime: this.serverStartTime,
-      respawnRestoreGracePeriodMs: 2 * 60 * 1000,
-      mux: this.mux,
-    };
   }
 
   // Helper to get custom CLAUDE.md template path from settings
@@ -4523,18 +4256,14 @@ export class WebServer extends EventEmitter {
   }
 
   /**
-   * Get session state with respawn controller info included.
-   * Use this for session:updated broadcasts to preserve respawn state on the frontend.
+   * The session state sent on the wire: the light detailed state plus health and
+   * the retired mark. The name dates from the retired auto-respawn feature.
    */
   private getSessionStateWithRespawn(session: Session) {
-    const controller = this.respawnControllers.get(session.id);
     return {
       ...session.toLightDetailedState(),
       providerHealth: this.workerProviderHealth?.read(session.id, { owner: session.owner }),
       viewerHealth: viewerHealth(session),
-      respawnEnabled: controller?.getConfig()?.enabled ?? false,
-      respawnConfig: controller?.getConfig() ?? null,
-      respawn: controller?.getStatus() ?? null,
       // Replaced by its successor after a plan switch: the page keeps it out of every tab list (the chat's "Retired sessions" has it).
       ...(this.chatroomService?.isRetired(session.id) ? { retired: true } : {}),
     };
@@ -4589,6 +4318,9 @@ export class WebServer extends EventEmitter {
    */
   private async cleanupStaleSessions(): Promise<number> {
     const activeSessionIds = new Set(this.sessions.keys());
+    for (const [id, saved] of Object.entries(this.store.getSessions())) {
+      if (saved.remote) activeSessionIds.add(id);
+    }
     for (const employee of this.companyService?.registeredEmployees() ?? []) {
       // Stopped employees still own their saved native launch settings.
       activeSessionIds.add(employee.sessionId);
@@ -4648,10 +4380,6 @@ export class WebServer extends EventEmitter {
     const sessions = Array.isArray(base.sessions)
       ? (base.sessions as Array<{ owner?: string }>).filter((s) => s.owner === username)
       : base.sessions;
-    const respawnStatus: Record<string, unknown> = {};
-    for (const [id, v] of Object.entries((base.respawnStatus as Record<string, unknown>) ?? {})) {
-      if (ownedIds.has(id)) respawnStatus[id] = v;
-    }
     const bySession = (arr: unknown, key: 'sessionId' | 'sessionUuid') =>
       Array.isArray(arr)
         ? (arr as Array<Record<string, unknown>>).filter((x) => ownedClaudeIds.has(String(x[key])))
@@ -4664,7 +4392,6 @@ export class WebServer extends EventEmitter {
       sessionOrder: Array.isArray(base.sessionOrder)
         ? (base.sessionOrder as string[]).filter((id) => ownedIds.has(id))
         : [],
-      respawnStatus,
       scheduledRuns: [], // legacy ScheduledRun has no owner yet → admin-only
       subagents: bySession(base.subagents, 'sessionId'),
       workflowRuns: bySession(base.workflowRuns, 'sessionUuid'),
@@ -4684,11 +4411,6 @@ export class WebServer extends EventEmitter {
       return this.cachedLightState.data;
     }
 
-    const respawnStatus: Record<string, ReturnType<RespawnController['getStatus']>> = {};
-    for (const [sessionId, controller] of this.respawnControllers) {
-      respawnStatus[sessionId] = controller.getStatus();
-    }
-
     const activeSessionTokens: Record<string, { inputTokens?: number; outputTokens?: number; totalCost?: number }> = {};
     for (const [sessionId, session] of this.sessions) {
       activeSessionTokens[sessionId] = {
@@ -4704,7 +4426,6 @@ export class WebServer extends EventEmitter {
       sessions: this.getLightSessionsState(),
       sessionOrder: this.store.getSessionOrder(),
       scheduledRuns: Array.from(this.scheduledRuns.values()),
-      respawnStatus,
       globalStats: this.store.getAggregateStats(activeSessionTokens),
       subagents: subagentWatcher.getRecentSubagents(15), // 15 min to avoid stale agents
       workflowRuns: workflowRunWatcher.getAllRunSummaries(), // ultracode run summaries (no agents[]) for the LEFT list
@@ -4767,8 +4488,6 @@ export class WebServer extends EventEmitter {
     // Session-scoped families: resolve the owner from the payload's session id.
     const SESSION_PREFIXES = [
       'session:',
-      'ralph:',
-      'respawn:',
       'subagent:',
       'workflow:',
       'attachment:',
@@ -4776,27 +4495,18 @@ export class WebServer extends EventEmitter {
       'mux:',
       'transcript:',
       'plan:',
-      'orchestrator:',
       'hook:',
       'approval:',
       'image:',
       'scheduled:',
       'team:',
       'case:',
-      'remote:',
       'custom-model:',
     ];
     if (SESSION_PREFIXES.some((p) => event.startsWith(p))) {
       const d = (data ?? {}) as { sessionId?: string; id?: string; session?: { id?: string }; username?: string };
       const sessionId = d.sessionId ?? d.id ?? d.session?.id;
       const owner = sessionId ? this.sessions.get(sessionId)?.owner : undefined;
-      // `remote:hostWaking` / `remote:hostWakeFailed` for a create/attach wake have no
-      // session yet (nothing exists until the host is up), so the registry names the
-      // requesting user instead; the payload carries `hostId`/`label`, which non-admins
-      // are not shown elsewhere. No session and no requester: admins only (fail closed).
-      if (!sessionId && event.startsWith('remote:') && d.username) {
-        return { username: d.username, sessionScoped: true };
-      }
       return { owner, sessionScoped: true };
     }
     // #20/#38: clipboard:write writes into the receiver's OS clipboard — route it to
@@ -4850,7 +4560,9 @@ export class WebServer extends EventEmitter {
       // No pane, so nothing to report — and `setPaneExit()` would force UNKNOWN
       // for such a session anyway.
       if (!muxName) continue;
-      if (!session.setPaneExit(getPaneExit(muxName))) continue;
+      const changed = session.setPaneExit(getPaneExit(muxName));
+      if (session.paneExit) sessionWaits.endSession(session.id);
+      if (!changed) continue;
       this.persistSessionState(session);
       this.broadcastSessionStateDebounced(session.id);
     }
@@ -4932,49 +4644,16 @@ export class WebServer extends EventEmitter {
    * resumable, since the Resume list reads the lifecycle log and the transcript
    * files, and the pane owns neither.
    *
-   * `shouldCloseCleanlyExitedSession()` (`pane-exit-sweep.ts`) holds the rule:
-   * an explicit status of 0, confirmed by more than one pane read, with no
-   * start or attach in flight and not within seconds of one (a startup error). A crashed agent keeps its row with the exit
-   * code on it. `session.paneExit` is already scoped to local mux-backed
-   * sessions by `setPaneExit()`, so a remote, docker or direct-PTY session is
-   * never closed here.
-   *
-   * The close runs in the background. `cleanupSession()` ignores a second call
-   * for a session it is already closing, and the `closing` check below keeps
-   * the next tick from queueing one.
-   *
-   * Each exit is attempted ONCE, keyed by session id and the exit's `at`
-   * stamp. A close that fails leaves the session on the board with its exit
-   * badge, which is where a crashed agent's row would be too, rather than
-   * retrying and logging every two seconds. A new exit in the same pane has a
-   * new `at` and gets its own attempt.
+   * The session’s Rust lifecycle decides when a clean provider exit can close
+   * and consumes the attempt before the effect runs. A failed close keeps the
+   * exit visible for the owner.
    */
-  /** Exits the clean-exit sweep has already tried to close, as `<sessionId>:<exit.at>`. */
-  private cleanExitCloseAttempts: Set<string> = new Set();
-
   private closeCleanlyExitedSessions(): void {
     const readCount = this.mux.getPaneExitReadCount?.bind(this.mux);
     if (!readCount) return;
-    // Forget attempts for sessions that are gone, so the set stays bounded.
-    for (const key of this.cleanExitCloseAttempts) {
-      if (!this.sessions.has(key.slice(0, key.lastIndexOf(':')))) this.cleanExitCloseAttempts.delete(key);
-    }
     for (const session of [...this.sessions.values()]) {
-      // A worker's outer pane proves transport loss, never a clean provider exit.
-      if (session.runtimeHealthScope === 'terminal') continue;
       const muxName = session.muxName;
-      if (!muxName) continue;
-      const close = shouldCloseCleanlyExitedSession({
-        paneExit: session.paneExit,
-        confirmingReads: readCount(muxName),
-        paneLifecycleInFlight: session.paneLifecycleInFlight,
-        closing: this.cleaningUp.has(session.id),
-        paneStartedAt: session.paneStartedAt,
-      });
-      if (!close) continue;
-      const attempt = `${session.id}:${session.paneExit?.at ?? 0}`;
-      if (this.cleanExitCloseAttempts.has(attempt)) continue;
-      this.cleanExitCloseAttempts.add(attempt);
+      if (!muxName || !session.takeCleanExitClose(readCount(muxName), this.cleaningUp.has(session.id))) continue;
       console.log(`[Server] Closing session ${session.id} (${session.name}): ${CLEAN_EXIT_CLOSE_REASON}`);
       void this.cleanupSession(session.id, true, CLEAN_EXIT_CLOSE_REASON).catch((err) => {
         console.error(`[Server] Failed to close cleanly exited session ${session.id}:`, err);
@@ -4995,9 +4674,7 @@ export class WebServer extends EventEmitter {
     [SseEvent.HookIdlePrompt]: { title: 'Waiting for Input', urgency: 'warning' },
     [SseEvent.HookStop]: { title: 'Response Complete', urgency: 'info' },
     [SseEvent.SessionError]: { title: 'Session Error', urgency: 'critical' },
-    [SseEvent.RespawnBlocked]: { title: 'Respawn Blocked', urgency: 'critical' },
     [SseEvent.SessionRespawnBreakerTripped]: { title: 'Session crash loop stopped', urgency: 'critical' },
-    [SseEvent.SessionRalphCompletionDetected]: { title: 'Task Complete', urgency: 'warning' },
   };
 
   /**
@@ -5094,12 +4771,6 @@ export class WebServer extends EventEmitter {
     if (event === SseEvent.SessionError && data.error) {
       body += body ? ' ' : '';
       body += String(data.error).slice(0, 200);
-    } else if (event === SseEvent.RespawnBlocked && data.reason) {
-      body += body ? ' ' : '';
-      body += String(data.reason);
-    } else if (event === SseEvent.SessionRalphCompletionDetected && data.phrase) {
-      body += body ? ' ' : '';
-      body += String(data.phrase);
     } else if (event === SseEvent.SessionRespawnBreakerTripped && data.count) {
       body += body ? ' ' : '';
       body += `Stopped after ${Number(data.count)} rapid crashes — restart the session to retry`;
@@ -5138,19 +4809,19 @@ export class WebServer extends EventEmitter {
     if (this.subscriptionRefreshInFlight) return;
     this.subscriptionRefreshInFlight = true;
     try {
-      // One usage sample per account every refresh, so the Plans burn rate has history even when nobody has the page
-      // open; taken even when a reading fails or never returns (plan-usage-refresh.ts).
-      await refreshPlanUsage({
-        profiles: readSubscriptionProfiles,
-        read: (profile) => this.subscriptionUsageReader.read(profile),
-        keep: setLatestAccountPlanUsage,
-        sample: async () => this.planService?.rows(),
-        log: (line) => console.warn(line),
-      });
+      try {
+        const batch = await this.subscriptionUsageReader.refresh(await readSubscriptionProfiles());
+        for (const reading of batch.readings) setLatestAccountPlanUsage(reading);
+        if (batch.timedOut || batch.failed) console.warn('[plans] Some quota readings were unavailable');
+      } catch {
+        console.warn('[plans] Subscription quota refresh was unavailable');
+      }
+      // Keep sampling when a quota read fails or expires and while the Plans page is closed.
+      await this.planService?.rows().catch(() => {});
       this.cachedLightState = null;
       this.broadcast(SseEvent.SessionStatusTelemetry, getLatestPlanUsage());
     } catch {
-      /* A malformed profile file must not take down unrelated sessions. */
+      /* A failed refresh must leave the next scheduled tick available. */
     } finally {
       this.subscriptionRefreshInFlight = false;
     }
@@ -5173,7 +4844,20 @@ export class WebServer extends EventEmitter {
     }
   }
 
-  async start(): Promise<void> {
+  /**
+   * Serve behind `front`, the native front's channel. The front binds every listener and hands this server each
+   * connection; there is no listening without it. `reverie web` inherits the channel as the front's child
+   * (frontFromEnvironment), and a test passes the channel of the front it started (test/helpers/front.ts).
+   */
+  async start(front: FrontChannel): Promise<void> {
+    if (!(front instanceof FrontChannel)) {
+      throw new Error('WebServer.start() needs the native front\'s channel: this server never listens on its own');
+    }
+    if (this.front) throw new Error('This WebServer has already been started');
+    this.front = front;
+    closeThroughFront(this.app, front);
+    this.terminals.open();
+    sessionWaits.connectFront(this.terminals);
     // Multi-user first boot: create the initial admin from REVERIE_USERNAME/PASSWORD
     // if there are no users yet, else refuse to start (there would be no way in).
     if (isMultiUserMode() && !this.testMode) {
@@ -5221,7 +4905,7 @@ export class WebServer extends EventEmitter {
           const result = await reattachLaptops({
             inventory: () => laptopPower('status'),
             employees: () => this.companyService.registeredEmployees(),
-            saved: (id) => this.store.getSession(id),
+            saved: (id) => this.store.getSession(id) ?? undefined,
             live: (id) => this.sessions.has(id),
             restore: async (entry, allowed) => {
               const result = await spendRebootRestore(this.createRouteContext(), [entry], new Set(), allowed, {
@@ -5245,7 +4929,7 @@ export class WebServer extends EventEmitter {
       this.hostResumeStream = new HostWorkerResumeStream(process.env.REVERIE_WORKER_SOCKET,
         new HostResumeHandler({
           company: () => ({ employees: this.companyService.registeredEmployees() }),
-          saved: id => this.store.getSession(id),
+          saved: id => this.store.getSession(id) ?? undefined,
           live: id => { const session=this.sessions.get(id);
             return !!session && session.pid!==null && !session.paneExit && session.status!=='stopped'; },
           wake: (id,stillCurrent) => this.companyWake.wakeOne(id,{stillCurrent}),
@@ -5297,16 +4981,10 @@ export class WebServer extends EventEmitter {
     // reader (the banner, REVERIE_API_URL, the docker bridge listener, the
     // unauthenticated-bind warnings, the route context's getter) must see that number,
     // not the 0 that was asked for.
-    if (this.front) {
-      // The front binds first, so connections wait in the kernel backlog until every route is ready.
-      this.port = await this.front.bind('main', { host: this.host, port: this.port, tls: this.https });
-      await this.app.ready();
-      this.front.accepting('main', this.app.server);
-    } else {
-      await this.app.listen({ port: this.port, host: this.host });
-      const address = this.app.server.address();
-      if (address !== null && typeof address === 'object') this.port = address.port;
-    }
+    // The front binds first, so connections wait in the kernel backlog until every route is ready.
+    this.port = await front.bind('main', { host: this.host, port: this.port, tls: this.https });
+    await this.app.ready();
+    front.accepting('main', this.app.server);
     this.statePublicationUnsubscribe ??= this.store.onStatePublicationHold(status => {
       this.broadcast(SseEvent.StatePublicationHeld, status);
     });
@@ -5319,7 +4997,7 @@ export class WebServer extends EventEmitter {
     // whose terminal is still being restored (DockerEmployeeRuntime.viewRestoring).
     // Auto-wake may be disabled: this branch cannot start a provider.
     if (this.dockerEmployeeRuntime) {
-      getHookSecret();
+      initializeHookSecret();
       this.restoreBoxedViews(this.dockerEmployeeRuntime);
     }
     // A restored session whose saved launch intent holds its input is read once now, before chat replay.
@@ -5414,7 +5092,7 @@ export class WebServer extends EventEmitter {
 
     // Ensure the COD-54 hook secret exists on disk before any session exports
     // $REVERIE_HOOK_SECRET_FILE — hook curls cat that path at execution time.
-    getHookSecret();
+    initializeHookSecret();
 
     // Main Codex subscription limits come from the signed-in local CLI. Keep
     // this read-only and host-scoped; multi-user SSE routing makes it admin-only.
@@ -5809,12 +5487,6 @@ export class WebServer extends EventEmitter {
    *   on a session whose pane failed to start: the totals would then belong to a
    *   session that never ran, and any later cleanup would add them to the
    *   lifetime figures a second time.
-   *
-   * Respawn and Ralph are deliberately NOT re-armed: a machine that just came up
-   * is the worst moment to turn an autonomous run loose, and the user re-arms
-   * what they want. Ralph's loop CONFIGURATION does not survive either, because
-   * `toState()` reads `ralphEnabled` and the completion phrase off a live
-   * tracker, and there is no way to hold them without arming the loop.
    */
   async reapplyPersistedSessionState(
     session: Session,
@@ -5875,8 +5547,8 @@ export class WebServer extends EventEmitter {
    * Deliberately NOT `cleanupSession()`, which is the user-initiated delete: that
    * path adds the session's token totals to the lifetime figures, demotes a
    * pinned record to `stopped` (the durable marker of an intentional kill, which
-   * would make the session permanently ineligible for a reboot restore), drops
-   * the persisted Ralph state, and recursively removes the upload dirs from the
+   * would make the session permanently ineligible for a reboot restore), and
+   * recursively removes the upload dirs from the
    * WORKING DIRECTORY, which belongs to the workspace rather than to this session
    * and may hold another live session's pasted images.
    *
@@ -5888,8 +5560,8 @@ export class WebServer extends EventEmitter {
    * to prevent: the retry reuses the same session id, wires no listeners at all,
    * and the user gets a tab that never shows output.
    *
-   * The persisted record, the lifetime totals, the stored Ralph state and the
-   * workspace's own files are left exactly as they were, so the session stays
+   * The persisted record, the lifetime totals and the workspace's own files are
+   * left exactly as they were, so the session stays
    * restorable on the next attempt.
    */
   async discardPartiallyBuiltSession(sessionId: string): Promise<void> {
@@ -5904,8 +5576,8 @@ export class WebServer extends EventEmitter {
     // A wrapper or cached health report supplies no native stop authority.
     // Capture the genuine original local transport before changing observers.
     const originalStop = session.captureCleanupStop(current);
-    this.cleaningUp.add(sessionId);
-    this.killingSessions.add(sessionId);
+    const claim = this.cleaningUp.claim(sessionId, true);
+    if (claim == null) throw new Error('Partial cleanup required: cleanup is already in progress');
     session.markClosing(true);
     try {
       await this.tabLayouts.runFailedSessionRollback(
@@ -5926,9 +5598,8 @@ export class WebServer extends EventEmitter {
         throw new Error('Partial cleanup required: a successor appeared before notification');
       this.broadcast(SseEvent.SessionDeleted, { id: sessionId });
     } finally {
-      this.cleaningUp.delete(sessionId);
-      this.killingSessions.delete(sessionId);
-      if (current()) session.markClosing(false);
+      const released = this.cleaningUp.release(sessionId, claim) || !this.cleaningUp.has(sessionId);
+      if (released && current()) session.markClosing(false);
     }
   }
 
@@ -5961,8 +5632,8 @@ export class WebServer extends EventEmitter {
       throw new Error('Laptop viewer discard refused: its laptop container still exists');
     const changed = !current() ? 'the session changed' : refusal();
     if (changed) throw new Error('Laptop viewer discard refused: ' + changed);
-    this.cleaningUp.add(sessionId);
-    this.killingSessions.add(sessionId);
+    const claim = this.cleaningUp.claim(sessionId, true);
+    if (claim == null) throw new Error('Laptop viewer discard refused: cleanup is already in progress');
     session.markClosing(true);
     try {
       await this.tabLayouts.runFailedSessionRollback(
@@ -5987,9 +5658,8 @@ export class WebServer extends EventEmitter {
         throw new Error('Laptop viewer discard unconfirmed: a successor appeared before notification');
       this.broadcast(SseEvent.SessionDeleted, { id: sessionId });
     } finally {
-      this.cleaningUp.delete(sessionId);
-      this.killingSessions.delete(sessionId);
-      if (current()) session.markClosing(false);
+      const released = this.cleaningUp.release(sessionId, claim) || !this.cleaningUp.has(sessionId);
+      if (released && current()) session.markClosing(false);
     }
   }
 
@@ -6006,22 +5676,14 @@ export class WebServer extends EventEmitter {
     }
     // An FSWatcher on the workspace that nothing else closes.
     imageWatcher.unwatchSession(sessionId);
-    // An fs.watch on the workspace (or on @fix_plan.md), likewise.
-    session.ralphTracker.stopWatchingFixPlan();
     const summaryTracker = this.runSummaryTrackers.get(sessionId);
     if (summaryTracker) {
       // Closes the run's own record before the tracker goes, the way
       // `_doCleanupSession()` does. Cosmetic rather than load-bearing, but a
       // run left open reads as still going in the away digest.
       summaryTracker.recordSessionStopped();
-      summaryTracker.stop();
       this.runSummaryTrackers.delete(sessionId);
     }
-    // Also mirrors `_doCleanupSession()`. The PERSISTED Ralph state is left
-    // alone on purpose (that is one of the things separating this from
-    // cleanupSession); this only clears the in-memory tracker the failed
-    // construction built, which the retry reuses the id of.
-    if (!preserveHistoricalRuntime) session.ralphTracker.fullReset();
 
     // --- what anything else may have attached to this id in the meantime ---
     // A rebuild can fail AFTER startInteractive() resolved, and a restored
@@ -6031,8 +5693,7 @@ export class WebServer extends EventEmitter {
     this.stopTranscriptWatcher(sessionId);
     attachmentRegistry.clearSession(sessionId);
     folderGrants.clearSession(sessionId);
-    sessionWaits.notifySignal(sessionId, 'exit');
-    sessionWaits.cancelAll(sessionId);
+    sessionWaits.endSession(sessionId);
     approvalInbox.resolveForSession(sessionId, 'session_ended');
 
     // --- the inverse of the construction itself ---
@@ -6063,7 +5724,8 @@ export class WebServer extends EventEmitter {
         throw Error('The original source viewer slot changed');
     };
     current();
-    this.cleaningUp.add(scope.oldSession);
+    const claim = this.cleaningUp.claim(scope.oldSession, false);
+    if (claim == null) throw new Error('Previous terminal cleanup is already in progress');
     try {
       if (original) {
         await original.detachDockerPlanSourceClient(proof);
@@ -6086,10 +5748,6 @@ export class WebServer extends EventEmitter {
         async () => {
           current();
           if (original) {
-            this.buildSessionListenerDeps().cleanupRespawnOnExit(scope.oldSession);
-            const pending = this.pendingRespawnStarts.get(scope.oldSession);
-            if (pending) clearTimeout(pending);
-            this.pendingRespawnStarts.delete(scope.oldSession);
             this.discardPartialSessionObservers(original, true);
             current();
             this.sessions.delete(scope.oldSession);
@@ -6103,7 +5761,7 @@ export class WebServer extends EventEmitter {
       current();
       this.broadcast(SseEvent.SessionDeleted, { id: scope.oldSession });
     } finally {
-      this.cleaningUp.delete(scope.oldSession);
+      this.cleaningUp.release(scope.oldSession, claim);
     }
   }
 
@@ -6137,13 +5795,11 @@ export class WebServer extends EventEmitter {
 
         // For each alive mux session, create a Session object if it doesn't exist
         const muxSessions = this.mux.getSessions();
-        // Host-level config lives in remote-hosts.json, not in the persisted session
-        // snapshot, so refresh the fields that only exist there (see the helper).
-        const remoteHostsById = new Map((await readRemoteHosts(getDataDir())).map((host) => [host.id, host]));
         for (const muxSession of muxSessions) {
           if (!this.sessions.has(muxSession.sessionId)) {
             // Restore session settings from state.json (single source of truth)
             const savedState = this.store.getSession(muxSession.sessionId);
+            if (muxSession.remote || savedState?.remote) continue;
             // A remain-on-exit pane can survive a completed plan move. Its
             // acknowledged retired view remains history, never a live session.
             if (dockerPlanSourceViewRetired(savedState)) continue;
@@ -6163,12 +5819,11 @@ export class WebServer extends EventEmitter {
               claudeMode: await resolveClaudeModeForUsername(recoveryClaudeModeConfig.claudeMode, recoveredOwner),
               allowedTools: recoveryClaudeModeConfig.allowedTools,
             };
-            // Recover envOverrides from the internal __envOverrides field written by
-            // session-manager (see updateSessionState). Cast to read the non-public field.
+            // Recover envOverrides from the internal __envOverrides field written with
+            // the session record. Cast to read the non-public field.
             // Note: a legacy CLAUDE_CODE_EFFORT_LEVEL entry is auto-migrated to `effort`
             // by the Session constructor (env var would hard-lock /effort switching).
             const savedEnvOverrides = (savedState as { __envOverrides?: Record<string, string> })?.__envOverrides;
-            const savedCustomModel = (savedState as { __customModel?: CustomModelBookkeeping })?.__customModel;
             // Prefer the private (externalPath-bearing) history; fall back to the
             // sanitized public copy for sessions persisted before that split.
             const savedAttachmentHistory =
@@ -6244,14 +5899,6 @@ export class WebServer extends EventEmitter {
               // repaint within the same second), flattening the home screens'
               // most-recently-quiet ordering to tab order after each deploy.
               lastActivityAt: savedState?.lastActivityAt,
-              // Remote SSH metadata must round-trip on recovery: without it the
-              // attach cwd falls back to the (nonexistent-locally) remote path and
-              // respawn rebuilds a LOCAL command, breaking the pane and silently
-              // erasing `remote` from state.json on the next persist. mux-sessions.json
-              // round-trips MuxSession.remote; state.json carries SessionState.remote.
-              // Host-level fields are refreshed from remote-hosts.json on top, or a
-              // field added to the host config after launch would never arrive.
-              remote: rehydrateRemoteHostFields(muxSession.remote ?? savedState?.remote, remoteHostsById),
               // Docker metadata round-trips the same way (mux-sessions.json carries
               // MuxSession.docker; state.json carries SessionState.docker), so recovery
               // rebuilds the `docker exec` launch instead of a broken local command.
@@ -6263,155 +5910,13 @@ export class WebServer extends EventEmitter {
               parentSessionId: savedState?.parentSessionId,
             });
 
-            // Custom-model selection survives the restart. The tmux session still carries
-            // the injected `setenv`s (that is what kept the pane on the endpoint across the
-            // restart), but `_envOverrides` is rebuilt from a persist that deliberately
-            // excludes them, so re-derive the values from the endpoint store and re-write
-            // the isolated config dir; an endpoint that has since been deleted still gets
-            // the bookkeeping restored, which is what a later clear needs to unset.
-            if (savedCustomModel) {
-              session.setCustomModel(savedCustomModel, await this._rebuildCustomModelEnv(session, savedCustomModel));
+            if (savedState) {
+              // A surviving pane already owns its saved usage and queued resume schedule.
+              await this.reapplyPersistedSessionState(session, savedState, 'before-spawn');
+              await this.reapplyPersistedSessionState(session, savedState, 'after-spawn');
             }
-
-            // Update session name if it was a "Restored:" placeholder or doesn't match saved name
             if (savedState?.name && muxSession.name !== savedState.name) {
               this.mux.updateSessionName(muxSession.sessionId, savedState.name);
-            }
-            if (savedState) {
-              // Auto-compact
-              if (savedState.autoCompactEnabled !== undefined || savedState.autoCompactThreshold !== undefined) {
-                session.setAutoCompact(
-                  savedState.autoCompactEnabled ?? false,
-                  savedState.autoCompactThreshold,
-                  savedState.autoCompactPrompt
-                );
-              }
-              // Auto-clear
-              if (savedState.autoClearEnabled !== undefined || savedState.autoClearThreshold !== undefined) {
-                session.setAutoClear(savedState.autoClearEnabled ?? false, savedState.autoClearThreshold);
-              }
-              // Auto-resume on usage limit (re-arms a pending schedule; an
-              // overdue one fires shortly after boot — the limit footer won't
-              // reprint on its own, so the pause would otherwise stall)
-              if (savedState.autoResumeEnabled) {
-                session.restoreAutoResume(true, savedState.autoResumeAt);
-              }
-              // Token tracking
-              if (
-                savedState.inputTokens !== undefined ||
-                savedState.outputTokens !== undefined ||
-                savedState.totalCost !== undefined
-              ) {
-                session.restoreTokens(
-                  savedState.inputTokens ?? 0,
-                  savedState.outputTokens ?? 0,
-                  savedState.totalCost ?? 0
-                );
-                // Initialize lastRecordedTokens to prevent re-counting restored tokens as new daily usage
-                this.lastRecordedTokens.set(session.id, {
-                  input: savedState.inputTokens ?? 0,
-                  output: savedState.outputTokens ?? 0,
-                });
-                const totalTokens = (savedState.inputTokens ?? 0) + (savedState.outputTokens ?? 0);
-                if (totalTokens > 0) {
-                  console.log(
-                    `[Server] Restored tokens for session ${session.id}: ${totalTokens} tokens, $${(savedState.totalCost ?? 0).toFixed(4)}`
-                  );
-                }
-              }
-              // Ralph / Todo tracker (not supported for external-CLI sessions)
-              if (!isExternalCliMode(session.mode)) {
-                if (savedState.ralphAutoEnableDisabled) {
-                  session.ralphTracker.disableAutoEnable();
-                  console.log(`[Server] Restored Ralph auto-enable disabled for session ${session.id}`);
-                } else if (savedState.ralphEnabled) {
-                  // If Ralph was enabled and not explicitly disabled, allow re-enabling on restart
-                  session.ralphTracker.enableAutoEnable();
-                }
-                if (savedState.ralphEnabled) {
-                  session.ralphTracker.enable();
-                  if (savedState.ralphCompletionPhrase) {
-                    session.ralphTracker.startLoop(savedState.ralphCompletionPhrase);
-                  }
-                  console.log(
-                    `[Server] Restored Ralph tracker for session ${session.id} (phrase: ${savedState.ralphCompletionPhrase || 'none'})`
-                  );
-                }
-              }
-              // Nice priority config
-              if (savedState.niceEnabled !== undefined) {
-                session.setNice({
-                  enabled: savedState.niceEnabled,
-                  niceValue: savedState.niceValue,
-                });
-              }
-              // Flicker filter (frontend-applied but persisted)
-              if (savedState.flickerFilterEnabled !== undefined) {
-                session.flickerFilterEnabled = savedState.flickerFilterEnabled;
-              }
-              // Tab colour, pin and the image watcher are user-set and persisted like the settings
-              // above, but this path never read them back: after a restart every surviving pane came
-              // back uncoloured and unpinned with its image watcher off, and the next persist
-              // overwrote the saved values. `reapplyPersistedSessionState()` (the reboot-restore
-              // path) already restores all three. The watcher flag has to be set before
-              // `setupSessionListeners()` below, which reads it to decide whether to start one.
-              if (savedState.color) session.setColor(savedState.color);
-              if (savedState.pinned) session.restorePin(true, savedState.pinnedAt);
-              if (savedState.imageWatcherEnabled !== undefined) {
-                session.imageWatcherEnabled = savedState.imageWatcherEnabled;
-              }
-              // Respawn controller (not supported for external-CLI sessions)
-              if (!isExternalCliMode(session.mode) && savedState.respawnEnabled && savedState.respawnConfig) {
-                try {
-                  this.restoreRespawnController(session, savedState.respawnConfig, 'state.json');
-                } catch (err) {
-                  console.error(`[Server] Failed to restore respawn for session ${session.id}:`, err);
-                }
-              }
-            }
-
-            // Fallback: restore respawn from mux-sessions.json if state.json didn't have it (not supported for external CLIs)
-            if (
-              !isExternalCliMode(session.mode) &&
-              !this.respawnControllers.has(session.id) &&
-              muxSession.respawnConfig?.enabled
-            ) {
-              try {
-                this.restoreRespawnController(session, muxSession.respawnConfig, 'mux-sessions.json');
-              } catch (err) {
-                console.error(
-                  `[Server] Failed to restore respawn from mux-sessions.json for session ${session.id}:`,
-                  err
-                );
-              }
-            }
-
-            // Fallback: restore Ralph state from state-inner.json if not already set and not explicitly disabled
-            // Ralph tracker is not supported for external-CLI sessions
-            if (
-              !isExternalCliMode(session.mode) &&
-              !session.ralphTracker.enabled &&
-              !session.ralphTracker.autoEnableDisabled
-            ) {
-              const ralphState = this.store.getRalphState(muxSession.sessionId);
-              if (ralphState?.loop?.enabled) {
-                session.ralphTracker.restoreState(ralphState.loop, ralphState.todos);
-                console.log(`[Server] Restored Ralph state from inner store for session ${session.id}`);
-              }
-            }
-
-            // Fallback: auto-detect completion phrase from CLAUDE.md (not supported for external CLIs)
-            if (
-              !isExternalCliMode(session.mode) &&
-              session.ralphTracker.enabled &&
-              !session.ralphTracker.loopState.completionPhrase
-            ) {
-              const claudeMdPath = join(session.workingDir, 'CLAUDE.md');
-              const completionPhrase = extractCompletionPhrase(claudeMdPath);
-              if (completionPhrase) {
-                session.ralphTracker.startLoop(completionPhrase);
-                console.log(`[Server] Auto-detected completion phrase for session ${session.id}: ${completionPhrase}`);
-              }
             }
 
             this.sessions.set(session.id, session);
@@ -6448,8 +5953,10 @@ export class WebServer extends EventEmitter {
         // block now arms the RUNNING CLI, no session restart needed.
         await this.ensureHooksForRecoveredWorkspaces();
 
-        // Start stats collection for mux sessions
-        this.mux.startStatsCollection(STATS_COLLECTION_INTERVAL_MS);
+        // Start stats collection for mux sessions. Without the lane the sessions still serve.
+        void this.terminals.statsStart(STATS_COLLECTION_INTERVAL_MS).catch((err) => {
+          console.warn('[Server] Process statistics did not start:', getErrorMessage(err));
+        });
       }
 
       // Start mouse mode sync (tmux only) — toggles mouse on/off based on pane count.
@@ -6466,13 +5973,6 @@ export class WebServer extends EventEmitter {
       // panel and which boot skips entirely when nothing was recovered.
       if ('startPaneExitWatcher' in this.mux) {
         (this.mux as { startPaneExitWatcher: (ms?: number) => void }).startPaneExitWatcher();
-      }
-
-      // COD-108 — start the remote-session auto-reconnect watcher (tmux only).
-      // Always-on (D3) with a `remoteAutoReconnect` kill-switch the watcher reads
-      // each tick. Start even with no sessions — remote sessions may arrive later.
-      if ('startRemoteReconnectWatcher' in this.mux) {
-        (this.mux as { startRemoteReconnectWatcher: (ms?: number) => void }).startRemoteReconnectWatcher();
       }
 
       if (dead.length > 0) {
@@ -6535,48 +6035,6 @@ export class WebServer extends EventEmitter {
   }
 
   /**
-   * COD-108 — handle a `remoteSessionDropped` emit from the watcher: reattach
-   * the dropped remote session and report the outcome back to the watcher so it
-   * can reset/advance its backoff. Re-running the idempotent remote command
-   * REATTACHES the durable remote tmux session (does NOT recreate it).
-   */
-  private async handleRemoteSessionDropped(sessionId: string): Promise<void> {
-    const session = this.sessions.get(sessionId);
-    // No live Session object (e.g. detached/restored-but-not-attached) — nothing
-    // to drive the reattach; report failure so the watcher backs off and retries.
-    if (!session) {
-      this.noteRemoteReconnect(sessionId, false);
-      return;
-    }
-    let ok = false;
-    try {
-      ok = await session.reattachRemote();
-    } catch (err) {
-      console.error(`[Server] Remote reattach failed for ${sessionId}:`, err);
-      ok = false;
-    }
-    this.noteRemoteReconnect(sessionId, ok);
-    if (ok) {
-      this.persistSessionState(session);
-      this.broadcast(SseEvent.RemoteSessionReconnected, { sessionId });
-    }
-  }
-
-  /** Forward a reattach outcome to the TmuxManager watcher (resets/clears backoff). */
-  private noteRemoteReconnect(sessionId: string, success: boolean): void {
-    if ('noteRemoteReconnect' in this.mux) {
-      (this.mux as { noteRemoteReconnect: (id: string, ok: boolean) => void }).noteRemoteReconnect(sessionId, success);
-    }
-  }
-
-  private initOrchestratorLoop(): import('../orchestrator-loop.js').OrchestratorLoop {
-    if (this._orchestratorLoop) return this._orchestratorLoop;
-
-    this._orchestratorLoop = new OrchestratorLoop(this.mux, process.cwd());
-    return this._orchestratorLoop;
-  }
-
-  /**
    * Opt-in (REVERIE_DOCKER_BRIDGE_HOOKS=1): start a SECOND listener on the docker
    * bridge gateway IP that serves ONLY the hook endpoints and delegates them into
    * the main Fastify pipeline. This lets in-container hooks reach a loopback-bound
@@ -6609,31 +6067,13 @@ export class WebServer extends EventEmitter {
       // Delegate into Fastify (host-guard, Origin/CSRF, and hook-secret gate all apply).
       (this.app as unknown as { routing: (r: unknown, s: unknown) => void }).routing(req, res);
     };
-    let server: import('node:http').Server | import('node:https').Server;
-    if (this.front) {
-      // The front binds the bridge too and terminates its TLS; this server never listens.
-      const http = await import('node:http');
-      server = http.createServer(handler);
-      await this.front.bind('bridge', { host: bridgeHost, port: this.port, tls: this.https });
-      this.front.accepting('bridge', server);
-      this._dockerBridgeServer = server;
-      console.log(
-        `[Docker] in-container hooks reachable at ${this.https ? 'https' : 'http'}://${bridgeHost}:${this.port} (hook endpoints only)`
-      );
-      return;
-    }
-    if (this.https) {
-      const https = await import('node:https');
-      const { key, cert } = getOrCreateSelfSignedCert();
-      server = https.createServer({ key, cert }, handler);
-    } else {
-      const http = await import('node:http');
-      server = http.createServer(handler);
-    }
-    await new Promise<void>((resolve, reject) => {
-      server.once('error', reject);
-      server.listen(this.port, bridgeHost, () => resolve());
-    });
+    const front = this.front;
+    if (!front) throw new Error('The docker bridge listener is bound through the native front; start() supplies it');
+    // The front binds the bridge too and terminates its TLS; this server never listens.
+    const http = await import('node:http');
+    const server = http.createServer(handler);
+    await front.bind('bridge', { host: bridgeHost, port: this.port, tls: this.https });
+    front.accepting('bridge', server);
     this._dockerBridgeServer = server;
     console.log(
       `[Docker] in-container hooks reachable at ${this.https ? 'https' : 'http'}://${bridgeHost}:${this.port} (hook endpoints only)`
@@ -6642,6 +6082,9 @@ export class WebServer extends EventEmitter {
 
   async stop(): Promise<void> {
     for (const hold of this.storeHolds) hold.stop();
+    // End the long polls while the terminal command lane can still settle their responses.
+    await sessionWaits.shutdown();
+    this.terminals.close();
     const unsubscribe = this.statePublicationUnsubscribe;
     this.statePublicationUnsubscribe = undefined;
     unsubscribe?.();
@@ -6658,7 +6101,6 @@ export class WebServer extends EventEmitter {
     this.hostResumeStream?.close();
     if (this.goalPorts && 'kind' in this.goalPorts) this.goalPorts.close?.();
     getLifecycleLog().log({ event: 'server_stopped', sessionId: '*' });
-    await this.accountLogins?.stopAll().catch(() => {});
     // Set stopping flag to prevent new timer creation during shutdown
     this.sse.setStopping();
 
@@ -6705,15 +6147,7 @@ export class WebServer extends EventEmitter {
     // Gracefully close all SSE connections and clear batching state
     this.sse.stop();
 
-    // Release every pending long-poll waiter. Their timers are deliberately not
-    // unref'd (an unref'd timer can let the process exit mid-wait and strand the
-    // response), so without this a 10-minute wait holds shutdown open.
-    sessionWaits.cancelEverything();
     approvalInbox.stop();
-    // Same reason as `cancelEverything` above: an in-flight wake is awaited by a request,
-    // and `app.close()` (the last line of this method) does not abort in-flight requests —
-    // so without this a restart during a wake waits out the readiness poll.
-    this.remoteWake?.stop();
 
     this.lastRecordedTokens.clear();
 
@@ -6732,26 +6166,6 @@ export class WebServer extends EventEmitter {
     this.cachedLightState = null;
     this.cachedSessionsList = null;
 
-    // Clear all pending respawn start timers (from restoration grace period)
-    for (const timer of this.pendingRespawnStarts.values()) {
-      clearTimeout(timer);
-    }
-    this.pendingRespawnStarts.clear();
-
-    // Stop all respawn controllers and remove listeners
-    for (const controller of this.respawnControllers.values()) {
-      controller.stop();
-      controller.removeAllListeners();
-    }
-    this.respawnControllers.clear();
-
-    // Stop orchestrator loop if running
-    if (this._orchestratorLoop) {
-      await this._orchestratorLoop.stop();
-      this._orchestratorLoop.destroy();
-      this._orchestratorLoop = null;
-    }
-
     // Stop all scheduled runs first (they have their own session cleanup)
     await Promise.allSettled(Array.from(this.scheduledRuns.keys()).map((id) => this.stopScheduledRun(id)));
 
@@ -6760,7 +6174,7 @@ export class WebServer extends EventEmitter {
     // Instead, just persist current state and let the PTY die naturally when process exits.
     // The tmux sessions survive independently, and restoreMuxSessions() will find them on restart.
     for (const [sessionId, session] of this.sessions) {
-      // Persist final state so recovery has up-to-date tokens, ralph state, etc.
+      // Persist final state so recovery has up-to-date tokens etc.
       this._persistSessionStateNow(session);
       // Remove listeners to avoid spurious events during teardown
       const listeners = this.sessionListenerRefs.get(sessionId);
@@ -6804,22 +6218,12 @@ export class WebServer extends EventEmitter {
     fileStreamManager.destroy();
 
     // Stop all remaining tracked resources before clearing their Maps
-    for (const tracker of this.runSummaryTrackers.values()) {
-      tracker.stop();
-    }
     for (const watcher of this.transcriptWatchers.values()) {
       watcher.removeAllListeners();
       watcher.stop();
     }
-    for (const orchestrator of this.activePlanOrchestrators.values()) {
-      orchestrator.cancel();
-    }
 
     // Clear remaining Maps that accumulate session references
-    for (const { timer } of this.respawnTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.respawnTimers.clear();
     this.runSummaryTrackers.clear();
     this.transcriptWatchers.clear();
     this.sessionListenerRefs.clear();
@@ -6845,14 +6249,13 @@ export class WebServer extends EventEmitter {
       this.userFailures.dispose();
       this.userFailures = null;
     }
-    this.activePlanOrchestrators.clear();
     this.cleaningUp.clear();
-    this.killingSessions.clear();
 
     // Dispose push store (flush pending saves)
     this.pushStore.dispose();
 
     await this.app.close();
+    await this.planCosts.flushed().catch(() => {});
     // A clean stop includes delivering all final frames, including unbind.
     if (this.front) await this.front.finish(FRONT_FINISH_MS);
   }
@@ -6872,30 +6275,18 @@ export async function startWebServer(
 ): Promise<WebServer> {
   const resourceArgs: [] | [boolean] = resourceReplacementEnabled === true ? [true] : [];
   const front = frontFromEnvironment();
-  if (front) {
-    // The front relays its own SIGTERM/SIGINT as a shutdown frame; run the process's usual shutdown for it.
-    front.on('shutdown', (signal) => process.emit(signal));
-    // A channel fault ends this generation; exit without closing, as the front expects (no response substitution).
-    front.on('fault', (fault) => {
-      console.error(`Native front channel fault: ${fault.code}`);
-      process.exit(70);
-    });
-    const fronted = new WebServer(
-      port,
-      https,
-      testMode,
-      host,
-      titleHostname,
-      allowUnauthenticatedNetwork,
-      basePath,
-      goalPorts,
-      serviceAuthConfig,
-      resourceReplacementEnabled === true,
-      front
+  if (!front) {
+    throw new Error(
+      'This process is not the native front\'s child, so it has no listener to serve on. Start Reverie with `reverie web`'
     );
-    await fronted.start();
-    return fronted;
   }
+  // The front relays its own SIGTERM/SIGINT as a shutdown frame; run the process's usual shutdown for it.
+  front.on('shutdown', (signal) => process.emit(signal));
+  // A channel fault ends this generation; exit without closing, as the front expects (no response substitution).
+  front.on('fault', (fault) => {
+    console.error(`Native front channel fault: ${fault.code}`);
+    process.exit(70);
+  });
   const server = new WebServer(
     port,
     https,
@@ -6908,6 +6299,6 @@ export async function startWebServer(
     serviceAuthConfig,
     ...resourceArgs
   );
-  await server.start();
+  await server.start(front);
   return server;
 }

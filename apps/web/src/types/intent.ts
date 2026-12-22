@@ -2,7 +2,7 @@
  * @fileoverview Read My Mind intent types.
  *
  * An intent profile is per CASE (owner + workingDir), not per session:
- * intentions outlive `/clear`, respawn cycles, and individual sessions.
+ * intentions outlive `/clear` and individual sessions.
  * See `docs/readmymind-plan.md`.
  */
 

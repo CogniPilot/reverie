@@ -5,6 +5,8 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
 import { attachSessionListeners, createSessionListeners, detachSessionListeners } from '../src/web/session-listener-wiring.js';
 
+const COMPACTION_TIMEOUT_MS = 15 * 60_000;
+
 afterEach(() => vi.useRealTimers());
 
 it('records a compaction start and end, reports a change only once, and expires a lost end', () => {
@@ -12,24 +14,25 @@ it('records a compaction start and end, reports a change only once, and expires 
   const session = new Session({ workingDir: '/tmp', mode: 'claude', name: 'compact-fixture' });
   expect(session.compactingSince).toBeNull();
   expect(session.toState()).not.toHaveProperty('compactingSince');
-  expect(session.noteCompaction(true)).toBe(true);
-  expect(session.noteCompaction(true)).toBe(false); // a repeated start keeps its first time
+  expect(session.noteCompaction('started')).toBe(true);
+  expect(session.noteCompaction('started')).toBe(false); // a repeated start keeps its first time
   expect(session.toState().compactingSince).toBe(1_000_000);
-  expect(session.noteCompaction(false)).toBe(true);
-  expect(session.noteCompaction(false)).toBe(false);
+  expect(session.noteCompaction('finished')).toBe(true);
+  expect(session.noteCompaction('interrupted')).toBe(false);
   const changed = vi.fn();
   session.on('compactingChanged', changed);
-  session.noteCompaction(true);
-  vi.advanceTimersByTime(Session.COMPACTING_MAX_MS - 1);
+  session.noteCompaction('started');
+  vi.setSystemTime(1_000_000 + COMPACTION_TIMEOUT_MS * 2);
+  vi.advanceTimersByTime(COMPACTION_TIMEOUT_MS - 1);
   expect(session.compactingSince).not.toBeNull();
   expect(changed).not.toHaveBeenCalled();
   vi.advanceTimersByTime(2); // the end hook was lost: cleared AND pushed, not only on the next read
   expect(session.compactingSince).toBeNull();
   expect(changed).toHaveBeenCalledTimes(1);
   expect(session.toState()).not.toHaveProperty('compactingSince');
-  session.noteCompaction(true);
-  session.noteCompaction(false); // an end report cancels the expiry: nothing fires later
-  vi.advanceTimersByTime(Session.COMPACTING_MAX_MS * 2);
+  session.noteCompaction('started');
+  session.noteCompaction('finished'); // an end report cancels the expiry: nothing fires later
+  vi.advanceTimersByTime(COMPACTION_TIMEOUT_MS * 2);
   expect(changed).toHaveBeenCalledTimes(1);
 });
 
@@ -39,8 +42,8 @@ it('pushes the expiry through the real session listener wiring (broadcast + pers
   const deps = { broadcastSessionStateDebounced: vi.fn(), persistSessionState: vi.fn() };
   const refs = createSessionListeners(session, deps as unknown as Parameters<typeof createSessionListeners>[1]);
   attachSessionListeners(session, refs);
-  session.noteCompaction(true);
-  vi.advanceTimersByTime(Session.COMPACTING_MAX_MS + 1);
+  session.noteCompaction('started');
+  vi.advanceTimersByTime(COMPACTION_TIMEOUT_MS + 1);
   expect(deps.broadcastSessionStateDebounced).toHaveBeenCalledWith(session.id);
   expect(deps.persistSessionState).toHaveBeenCalledWith(session);
   detachSessionListeners(session, refs);

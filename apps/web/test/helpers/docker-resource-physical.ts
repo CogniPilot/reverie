@@ -16,7 +16,7 @@ import {
 } from '../../src/docker-continuation-task.js';
 import type { DockerEmployeeContinuationRecord } from '../../src/docker-employee-continuation-data.js';
 import type { DockerEngineCommand } from '../../src/docker-engine-command.js';
-import { classifyDockerResourceHelperFailure } from '../../src/docker-resource-helper-failure.js';
+import { nativeOffice } from '../../src/owner-auth/native-module.js';
 export const helper = 'sha256:' + 'a'.repeat(64),
   workerId = 'd'.repeat(64);
 export const deployment = 'synthetic-box';
@@ -424,7 +424,7 @@ export function fixture(
       throw Error('Unexpected fixed Docker command: ' + args.join(' '));
     },
     // The real allow-list decides; a helper that printed nothing is unknown.
-    helperFailure: async (id) => classifyDockerResourceHelperFailure(stderr.get(id)),
+    helperFailure: async (id) => nativeOffice().officeResourceHelperFailure(stderr.get(id) ?? ''),
   };
   const configuration = {
     boxId,

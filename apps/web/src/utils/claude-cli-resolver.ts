@@ -198,7 +198,7 @@ function probeClaudeCliVersion(): string | null {
  */
 export function getClaudeCliVersion(): string | null {
   // Keep the test suite hermetic — never spawn a real `claude` subprocess under
-  // vitest (matches IS_TEST_MODE in tmux-manager). Tests that need a version set
+  // vitest. Tests that need a version set
   // it on the session directly. Deliberately does NOT touch the cache state:
   // recording a phantom failure here would be the very poisoning this fixes.
   if (process.env.VITEST) return null;

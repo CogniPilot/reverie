@@ -2,7 +2,8 @@
  * @fileoverview Pure compatibility translation between legacy session order and owner tab layouts.
  */
 
-import { mergeSessionOrder, normalizeSessionOrder } from './session-order.js';
+import { nativeOffice } from './owner-auth/native-module.js';
+import { normalizeSessionOrder, sessionOrderStrings } from './session-order.js';
 import {
   normalizeTabLayout,
   validateTabLayout,
@@ -116,22 +117,12 @@ export function recomposeGlobalSessionOrder(
   projections: readonly OwnerOrderProjection[],
   preferred?: readonly string[]
 ): string[] {
-  let result = mergeSessionOrder([...(preferred ?? current)], [...current]);
-  for (const projection of projections) {
-    const ownedIds = normalizeSessionOrder(projection.ownedIds);
-    const owned = new Set(ownedIds);
-    const canonical = normalizeSessionOrder(projection.order).filter((id) => owned.has(id));
-    const canonicalSet = new Set(canonical);
-    for (const id of ownedIds) {
-      if (canonicalSet.has(id)) continue;
-      canonicalSet.add(id);
-      canonical.push(id);
-    }
-
-    let canonicalIndex = 0;
-    const recomposed = result.map((id) => (owned.has(id) ? canonical[canonicalIndex++] : id));
-    recomposed.push(...canonical.slice(canonicalIndex));
-    result = normalizeSessionOrder(recomposed);
-  }
-  return result;
+  return nativeOffice().officeRecomposeSessionOrder(
+    sessionOrderStrings(current),
+    projections.map(({ ownedIds, order }) => ({
+      ownedIds: sessionOrderStrings(ownedIds),
+      order: sessionOrderStrings(order),
+    })),
+    preferred == null ? undefined : sessionOrderStrings(preferred)
+  );
 }

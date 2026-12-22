@@ -913,7 +913,6 @@ export function registerSystemRoutes(
       sessions: ctx.sessions.size,
       runSummaryTrackers: ctx.runSummaryTrackers.size,
       scheduledRuns: ctx.scheduledRuns.size,
-      activePlanOrchestrators: ctx.activePlanOrchestrators.size,
     };
 
     const totalServerMapEntries = Object.values(serverMapSizes).reduce((a, b) => a + b, 0);
@@ -977,12 +976,18 @@ export function registerSystemRoutes(
   registerSettingsGet(app, { settingsPath: SETTINGS_PATH, verifiedOwner, rust: rustSettings });
 
   app.put('/api/settings', async (req, reply) => {
-    // `claudeVoiceEnabled` is a retired key (Claude voice dictation was removed). A tab
-    // left open from before the removal still sends it in its full-payload PUT, and the
-    // strict schema would 400 the whole save, so drop it before parsing. Never persisted.
+    // Retired keys: Claude voice dictation, the Ralph tracker and auto-respawn presets were
+    // removed. A tab left open from before a removal still sends its key in a PUT, and the
+    // strict schema would 400 the whole save, so drop them before parsing. They are never
+    // written, and a value already saved in settings.json stays there untouched.
     let body = req.body;
-    if (body && typeof body === 'object' && !Array.isArray(body) && 'claudeVoiceEnabled' in body) {
-      const { claudeVoiceEnabled: _retired, ...rest } = body as Record<string, unknown>;
+    if (body && typeof body === 'object' && !Array.isArray(body)) {
+      const {
+        claudeVoiceEnabled: _voice,
+        ralphTrackerEnabled: _ralph,
+        respawnPresets: _presets,
+        ...rest
+      } = body as Record<string, unknown>;
       body = rest;
     }
     const settings = parseBody(SettingsUpdateSchema, body, 'Invalid settings') as Record<string, unknown>;
@@ -1091,10 +1096,10 @@ export function registerSystemRoutes(
       // that directory, including outside Reverie, with no way to undo it).
       // Collection is now decided by TmuxManager.createSession/respawnPane reading
       // `showPlanUsageLimits` FRESH from settings.json at spawn time — no
-      // per-session field, no per-request threading through cron/Ralph-loop/
+      // per-session field, no per-request threading through cron/
       // quick-start/interactive-create (they all reach the same read), and no
       // (re)injection into an already-running session needed here: the NEXT
-      // respawn (a Ralph cycle, `/clear`, a PTY-exit restart) already picks up
+      // pane respawn (`/clear`, a PTY-exit restart) already picks up
       // whatever this PUT just persisted.
 
       // Handle tunnel toggle dynamically

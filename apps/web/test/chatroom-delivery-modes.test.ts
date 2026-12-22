@@ -1,9 +1,10 @@
+import { WAKE_LINE } from './helpers/wake-payload.js';
 /**
  * Delivery types room text plus Enter into a pane. Only agent CLIs read that as a prompt;
  * a shell would execute it. The guard sits in flush(), the one place that writes.
  */
 import { describe, expect, it } from 'vitest';
-import { ChatroomDelivery, WAKE_LINE, modePollsChat, paneAcceptsChat, paneWakes, type DeliverySession } from '../src/chatroom-delivery.js';
+import { ChatroomDelivery, modePollsChat, paneAcceptsChat, paneWakes, type DeliverySession } from '../src/chatroom-delivery.js';
 import { STOCK_CLIS } from '../src/config/cli-registry/stock.js';
 
 function pane(id: string, mode: string): DeliverySession & { writes: string[] } {

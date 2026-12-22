@@ -1,9 +1,8 @@
-import { nativeOffice } from '../src/owner-auth/native-module.js';
+import * as nativeBinding from '../src/owner-auth/native-module.js';
 import type { ClaudeMode } from '../src/types.js';
 /** Actual private Engine capture over controlled OS replies, real saved StateStore
  * and Session. No installed/native/provider acceptance; no view/receipt DTO grant. */
 import fs from 'node:fs';
-import * as childProcess from 'node:child_process';
 import {
   installRecordedDockerViewer,
   recordedDockerViewerSocketPath,
@@ -333,18 +332,6 @@ function installViewerCustody(beforeCapture?: (client: RecordedDockerViewerClien
   const recorder = installRecordedDockerViewer();
   recorder.recordCapture();
   recorder.recordLocalClients(beforeCapture);
-  vi.mocked(childProcess.execFile).mockImplementation(((
-    file: string,
-    args: string[],
-    _options: unknown,
-    callback: (error: Error | null, stdout: string, stderr: string) => void
-  ) => {
-    const at = args.indexOf('-L');
-    if (file !== '/bin/tmux' || at < 0 || args.at(-1) !== '#{pid}|#{socket_path}')
-      throw Error('Unexpected viewer custody subprocess');
-    queueMicrotask(() => callback(null, '500000|' + recordedDockerViewerSocketPath(args[at + 1]!) + '\n', ''));
-    return { pid: 2147483647, on: vi.fn(), kill: vi.fn() };
-  }) as unknown as typeof childProcess.execFile);
   return recorder;
 }
 afterEach(async () => {
@@ -885,7 +872,7 @@ describe('actual saved Docker Session private attachment', () => {
     expect(snapshot.providerDispatchHeld).not.toBe(true);
     expect(snapshot).not.toHaveProperty('providerInputHeld');
     expect(snapshot).not.toHaveProperty('providerDispatchHoldKind');
-    f.loaded.setSessionFromOwner(f.session, snapshot, 'preserve');
+    f.loaded.setSessionFromOwner(f.session, snapshot);
     f.loaded.flush();
     const again = new StateStore(f.path);
     const saved = again.getSession(sid)!;
@@ -1078,6 +1065,8 @@ describe('actual saved Docker Session private attachment', () => {
   });
 });
 
+const nativeOffice = nativeBinding.nativeOffice;
+
 describe('in-place Docker existing-view renewal', () => {
   async function running(livePermissions: { claudeMode?: ClaudeMode; allowedTools?: string } = {}) {
     const f = await savedFixture(false, false, livePermissions),
@@ -1160,18 +1149,20 @@ describe('in-place Docker existing-view renewal', () => {
       }),
       { mode: 0o600 }
     );
-    // The configuration filesystem port maps one fixed read to a real private fixture inode.
-    // Its real fstat/read/retained-FD currency and the real key remain enforced.
-    const open = vi.isMockFunction(fs.openSync) ? vi.mocked(fs.openSync).getMockImplementation()! : fs.openSync,
-      lstat = vi.isMockFunction(fs.lstatSync) ? vi.mocked(fs.lstatSync).getMockImplementation()! : fs.lstatSync;
+    // Redirect only the image config path. The original native custody and worker key still run.
+    const office = nativeOffice();
+    vi.spyOn(nativeBinding, 'nativeOffice').mockReturnValue({
+      ...office,
+      OfficeBoxedConfiguration: {
+        open(path, selectedUrl) {
+          expect(path).toBe('/etc/reverie/boxed-runtime.json');
+          return office.OfficeBoxedConfiguration.open(configPath, selectedUrl);
+        },
+      },
+    });
+    const open = vi.isMockFunction(fs.openSync) ? vi.mocked(fs.openSync).getMockImplementation()! : fs.openSync;
     vi.spyOn(fs, 'openSync').mockImplementation(((name: fs.PathLike, flags: number, mode?: number) =>
-      open(
-        name === '/etc/reverie/boxed-runtime.json' ? configPath : (imageFiles[String(name)] ?? name),
-        flags,
-        mode
-      )) as typeof fs.openSync);
-    vi.spyOn(fs, 'lstatSync').mockImplementation(((name: fs.PathLike, options?: unknown) =>
-      lstat(name === '/etc/reverie/boxed-runtime.json' ? configPath : name, options as never)) as typeof fs.lstatSync);
+      open(imageFiles[String(name)] ?? name, flags, mode)) as typeof fs.openSync);
     vi.stubEnv('REVERIE_RUNTIME_BACKEND', 'boxed-docker-v1');
     vi.stubEnv('REVERIE_WORKER_SOCKET', undefined);
     vi.stubEnv('REVERIE_WORKER_VIEWER_SOCKET', undefined);
@@ -1473,9 +1464,12 @@ describe('in-place Docker existing-view renewal', () => {
       .mockImplementation(async () =>
         pane.pid === originalPid ? { state: 'dead' } : { state: 'live', pid: pane.pid }
       );
-    const capture = DockerViewerPane.capture;
-    vi.spyOn(DockerViewerPane, 'capture').mockImplementation((...args) => {
-      capture(...args); // Earn the real factory proof from recorded native reads, then lose its retained receipt.
+    // The recorder's capture, not this spy: calling the spy again would only recurse.
+    const capture = vi.mocked(DockerViewerPane.capture).getMockImplementation()!;
+    let earned = 0;
+    vi.mocked(DockerViewerPane.capture).mockImplementation(async (...args) => {
+      // The owner takes the real proof from recorded reads; the console loses its handle.
+      if (await capture(...args)) earned++;
       return undefined;
     });
     const respawn = vi.spyOn(f.mux, 'respawnPane');
@@ -1485,6 +1479,7 @@ describe('in-place Docker existing-view renewal', () => {
       ).resolves.toBe('unconfirmed');
     expect(read).toHaveBeenCalledOnce();
     expect(respawn).toHaveBeenCalledOnce();
+    expect(earned).toBe(1);
     expect(recorder.issued.at(-1)!.command.argv).toContain('attach');
     expect(recorder.issued.at(-1)!.command.argv).not.toContain('sh');
     expect(native.ptys).toHaveLength(ptys);

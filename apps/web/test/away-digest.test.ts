@@ -13,17 +13,14 @@ function summary(sessionId: string, events: RunSummary['events']): RunSummary {
     lastUpdatedAt: NOW - HOUR,
     events,
     stats: {
-      totalRespawnCycles: 0,
       totalTokensUsed: 0,
       peakTokens: 0,
       totalTimeActiveMs: 0,
       totalTimeIdleMs: 0,
       errorCount: events.filter((event) => event.severity === 'error').length,
       warningCount: events.filter((event) => event.severity === 'warning').length,
-      aiCheckCount: 0,
       lastIdleAt: null,
       lastWorkingAt: null,
-      stateTransitions: 0,
     },
   };
 }
@@ -42,7 +39,7 @@ describe('away digest', () => {
     });
   });
 
-  it('separates action-required, completed, live, idle, and informational items', () => {
+  it('separates action-required, live, idle, and informational items', () => {
     const lifecycleEntries: LifecycleEntry[] = [
       { ts: NOW - 10_000, event: 'exit', sessionId: 'failed', name: 'Failed Session', exitCode: 2 },
       { ts: NOW - 9_000, event: 'exit', sessionId: 'clean', name: 'Clean Exit', exitCode: 0 },
@@ -53,16 +50,6 @@ describe('away digest', () => {
       range: resolveAwayDigestRange({ range: '1h', now: NOW }),
       lifecycleEntries,
       runSummaries: [
-        summary('ralph', [
-          {
-            id: 'complete-1',
-            timestamp: NOW - 7_000,
-            type: 'ralph_completion',
-            severity: 'success',
-            title: 'Ralph completion detected',
-            details: 'Phrase: COMPLETE',
-          },
-        ]),
         summary('error-session', [
           {
             id: 'error-1',
@@ -100,14 +87,14 @@ describe('away digest', () => {
     });
 
     expect(digest.sections.needsAttention.map((item) => item.sessionId)).toEqual(['failed', 'mux', 'error-session']);
-    expect(digest.sections.completed.map((item) => item.sessionId)).toEqual(['ralph']);
+    expect(digest.sections.completed).toEqual([]);
     expect(digest.sections.stillRunning.map((item) => item.sessionId)).toEqual(['active']);
     expect(digest.sections.idle.map((item) => item.sessionId)).toEqual(['idle']);
     expect(digest.sections.informational.map((item) => item.sessionId)).toContain('clean');
     expect(digest.sections.informational.some((item) => item.source === 'subagent')).toBe(true);
     expect(digest.totals).toMatchObject({
       needsAttention: 3,
-      completed: 1,
+      completed: 0,
       activeSessions: 2,
       inputTokens: 1_000,
       outputTokens: 2_000,

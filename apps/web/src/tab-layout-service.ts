@@ -38,7 +38,7 @@ export interface TabLayoutSessionLike {
 interface TabLayoutServiceDeps {
   store: Pick<
     StateStore,
-    'getTabLayout' | 'getTabLayouts' | 'getSessions' | 'getSessionOrder' | 'commitTabLayoutProjection'
+    'getTabLayout' | 'getTabLayouts' | 'getSessions' | 'getSessionOrder' | 'commitTabLayoutProjection' | 'staleSessionCandidates'
   >;
   sessions: ReadonlyMap<string, TabLayoutSessionLike>;
   readWebviews(): Promise<readonly TabLayoutWebviewRecord[]>;
@@ -686,9 +686,7 @@ export class TabLayoutService {
     action: (ids: ReadonlySet<string>) => T | Promise<T>
   ): Promise<T> {
     this.assertDeletionReady();
-    const candidates = Object.entries(this.deps.store.getSessions())
-      .filter(([id, record]) => !activeSessionIds.has(id) && record.pinned !== true)
-      .map(([id, record]) => ({ id, owner: record.owner }));
+    const candidates = this.deps.store.staleSessionCandidates(activeSessionIds);
     if (this.restorationState === 'skipped') return action(new Set(candidates.map((item) => item.id)));
     if (candidates.length === 0) return action(new Set());
 
@@ -709,16 +707,11 @@ export class TabLayoutService {
         createdAt: record.createdAt,
         parentSessionId: record.parentSessionId,
       }));
-      const liveIds = new Set(this.deps.sessions.keys());
+      const excluded = new Set([...activeSessionIds, ...this.deps.sessions.keys()]);
+      const currentCandidates = new Map(this.deps.store.staleSessionCandidates(excluded).map((item) => [item.id, item]));
       const confirmed = candidates.filter((candidate) => {
-        const record = persistedState[candidate.id];
-        return (
-          record !== undefined &&
-          ownerOf(record) === ownerOf(candidate) &&
-          record.pinned !== true &&
-          !activeSessionIds.has(candidate.id) &&
-          !liveIds.has(candidate.id)
-        );
+        const current = currentCandidates.get(candidate.id);
+        return current !== undefined && ownerOf(current) === ownerOf(candidate);
       });
       const confirmedByOwner = new Map<string, string[]>();
       for (const item of confirmed) {

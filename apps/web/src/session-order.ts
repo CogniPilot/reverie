@@ -1,3 +1,5 @@
+import { nativeOffice } from './owner-auth/native-module.js';
+
 /**
  * @fileoverview Pure helpers for the global session tab-order (COD-131).
  *
@@ -23,22 +25,11 @@
  * @returns a normalized string[] (empty array for non-array / all-junk input)
  */
 export function normalizeSessionOrder(order: unknown): string[] {
-  if (!Array.isArray(order)) {
-    return [];
-  }
-  const seen = new Set<string>();
-  const result: string[] = [];
-  for (const entry of order) {
-    if (typeof entry !== 'string' || entry.length === 0) {
-      continue;
-    }
-    if (seen.has(entry)) {
-      continue;
-    }
-    seen.add(entry);
-    result.push(entry);
-  }
-  return result;
+  return nativeOffice().officeNormalizeSessionOrder(sessionOrderStrings(order));
+}
+
+export function sessionOrderStrings(order: unknown): string[] {
+  return Array.isArray(order) ? order.filter((entry): entry is string => typeof entry === 'string') : [];
 }
 
 /**
@@ -56,13 +47,5 @@ export function normalizeSessionOrder(order: unknown): string[] {
  * @returns the merged, normalized order
  */
 export function mergeSessionOrder(incoming: string[], existing: string[]): string[] {
-  const normalizedIncoming = normalizeSessionOrder(incoming);
-  const incomingSet = new Set(normalizedIncoming);
-  const merged = [...normalizedIncoming];
-  for (const id of normalizeSessionOrder(existing)) {
-    if (!incomingSet.has(id)) {
-      merged.push(id);
-    }
-  }
-  return merged;
+  return nativeOffice().officeMergeSessionOrder(sessionOrderStrings(incoming), sessionOrderStrings(existing));
 }

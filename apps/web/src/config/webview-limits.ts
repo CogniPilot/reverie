@@ -59,7 +59,7 @@ export const WEBVIEW_WS_HANDSHAKE_TIMEOUT_MS = envInt('REVERIE_WEBVIEW_WS_HANDSH
  */
 export const MAX_WEBVIEW_HTML_REWRITE_BYTES = envInt('REVERIE_MAX_WEBVIEW_HTML_BYTES', 8 * 1024 * 1024);
 
-/** Max concurrent proxied WebSockets per webview (mirrors MAX_WS_PER_SESSION). */
+/** Max concurrent proxied WebSockets per webview. */
 export const MAX_WEBVIEW_SOCKETS = envInt('REVERIE_MAX_WEBVIEW_SOCKETS', 8);
 
 /** URL path prefix the proxy is mounted at. Single source of truth. */

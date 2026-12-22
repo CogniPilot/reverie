@@ -74,7 +74,7 @@ Each tile has a small header: `● [logo] name · model ......... ⋯ ⤢ ×`
 | `×`    | Remove the tile. The session keeps running; close it from `⋯` if you want it gone.                |
 
 Click a tile to focus it. The focused tile has the accent border, takes your keyboard, and
-is the session every panel follows: files, git status, respawn and Ralph, subagent windows,
+is the session every panel follows: files, git status, subagent windows,
 voice and image paste. Tabs of tiled sessions carry a small underline.
 
 Drag the thin lines between tiles to resize columns and rows. A tile never gets smaller than

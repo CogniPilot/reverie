@@ -2,6 +2,7 @@
  * reset. These are deny-only correlations; helpers earn fresh native proof.
  */
 import { z } from 'zod';
+import { nativeOffice } from './owner-auth/native-module.js';
 import type { DockerEmployeeContinuationRecord } from './docker-employee-continuation-data.js';
 export const DockerContinuationTaskRole = z.enum([
   'storage-holder',
@@ -132,38 +133,5 @@ export function allowedDockerTaskTransition(
   before: DockerContinuationTask | undefined,
   next: DockerContinuationTask
 ): boolean {
-  if (!before) return next.phase === 'create-issued' && attemptIndex(next) === undefined;
-  if (before.role !== next.role) return false;
-  if (before.phase === 'failed') {
-    // The only successor of a terminal failure is the intent of the next
-    // attempt, under its own name. A failure that is not a lost read has none.
-    const attempt = dockerTaskAttempt(before) + 1;
-    return (
-      next.phase === 'create-issued' &&
-      mayFail(next.role) &&
-      dockerTaskFailureRetryable(before.failure, before.role) &&
-      attempt <= DOCKER_TASK_ATTEMPT_LIMIT &&
-      next.attempt === attempt &&
-      next.name !== before.name
-    );
-  }
-  if (
-    before.name !== next.name ||
-    before.imageId !== next.imageId ||
-    before.configurationDigest !== next.configurationDigest ||
-    // The index stays with an attempt until it is acknowledged, and is not recorded then.
-    (next.phase === 'completed' ? attemptIndex(next) !== undefined : attemptIndex(before) !== attemptIndex(next))
-  )
-    return false;
-  if ('containerId' in before && (!('containerId' in next) || before.containerId !== next.containerId)) return false;
-  if (next.phase === 'failed' && !mayFail(next.role)) return false;
-  const transitions: Record<DockerContinuationTask['phase'], readonly DockerContinuationTask['phase'][]> = {
-    'create-issued': ['created'],
-    created: ['start-issued', 'running'],
-    'start-issued': ['running', 'completed', 'failed'],
-    running: ['completed', 'failed'],
-    completed: [],
-    failed: [],
-  };
-  return transitions[before.phase].includes(next.phase);
+  return nativeOffice().officeDockerTaskTransition(JSON.stringify(next), before && JSON.stringify(before));
 }

@@ -244,67 +244,15 @@ describe('hook-event-routes', () => {
       expect(body.success).toBe(false);
     });
 
-    it('signals respawn controller on stop event', async () => {
-      const mockController = {
-        signalStopHook: vi.fn(),
-        signalElicitation: vi.fn(),
-        signalIdlePrompt: vi.fn(),
-      };
-      harness.ctx.respawnControllers.set(harness.ctx._sessionId, mockController as never);
-
+    it('rejects non-object callback data before publishing the event', async () => {
       const res = await harness.app.inject({
         method: 'POST',
         url: '/api/hook-event',
-        payload: {
-          event: 'stop',
-          sessionId: harness.ctx._sessionId,
-          data: null,
-        },
+        payload: { event: 'stop', sessionId: harness.ctx._sessionId, data: [] },
       });
-      expect(res.statusCode).toBe(200);
-      expect(mockController.signalStopHook).toHaveBeenCalled();
-    });
-
-    it('signals respawn controller on elicitation_dialog event', async () => {
-      const mockController = {
-        signalStopHook: vi.fn(),
-        signalElicitation: vi.fn(),
-        signalIdlePrompt: vi.fn(),
-      };
-      harness.ctx.respawnControllers.set(harness.ctx._sessionId, mockController as never);
-
-      const res = await harness.app.inject({
-        method: 'POST',
-        url: '/api/hook-event',
-        payload: {
-          event: 'elicitation_dialog',
-          sessionId: harness.ctx._sessionId,
-          data: null,
-        },
-      });
-      expect(res.statusCode).toBe(200);
-      expect(mockController.signalElicitation).toHaveBeenCalled();
-    });
-
-    it('signals respawn controller on idle_prompt event', async () => {
-      const mockController = {
-        signalStopHook: vi.fn(),
-        signalElicitation: vi.fn(),
-        signalIdlePrompt: vi.fn(),
-      };
-      harness.ctx.respawnControllers.set(harness.ctx._sessionId, mockController as never);
-
-      const res = await harness.app.inject({
-        method: 'POST',
-        url: '/api/hook-event',
-        payload: {
-          event: 'idle_prompt',
-          sessionId: harness.ctx._sessionId,
-          data: null,
-        },
-      });
-      expect(res.statusCode).toBe(200);
-      expect(mockController.signalIdlePrompt).toHaveBeenCalled();
+      expect(res.statusCode).toBe(400);
+      expect(res.json()).toMatchObject({ success: false, errorCode: 'INVALID_INPUT' });
+      expect(harness.ctx.broadcast).not.toHaveBeenCalled();
     });
 
     it('records hook event in run summary tracker', async () => {

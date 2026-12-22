@@ -81,7 +81,6 @@
           deployment = import ./nix/deployment.nix { inherit pkgs; src = source; };
           # Optional tools: excluded from the runtime/image and never fetched by a chat toggle.
           chatPythonLsp = pkgs.pyright;
-          capabilitiesAddon = import ./nix/capabilities-addon.nix { inherit pkgs; src = source; };
           leaseCli = import ./nix/lease-cli.nix { inherit pkgs; src = source; };
           leasePeer = import ./nix/lease-peer-static.nix { inherit pkgs; src = source; };
           cleanupObservations = import ./nix/cleanup-observations.nix { inherit pkgs; src = source; };
@@ -263,6 +262,7 @@
             viewer-lease = packages.leaseCli;
             admin-memory = packages.reverie.runtime.adminMemory;
             reverie-backend = packages.backendNativeCli;
+            worker-client-entry = packages.console.workerClientEntry;
             route-handler = packages.rustRouteHandler;
           };
           # The suites an unchecked deploy-path build skips, from the default set and

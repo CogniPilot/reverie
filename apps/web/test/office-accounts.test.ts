@@ -9,6 +9,7 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OfficeAuthService } from '../src/owner-auth/office.js';
 import { bootstrap } from '../src/owner-auth/admin.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { registerOwnerPolicy, OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { registerAuthMiddleware } from '../src/web/middleware/auth.js';
 import { registerOfficeRoutes } from '../src/web/routes/office-routes.js';
@@ -21,6 +22,7 @@ import { base32Decode, hotp, totpStep } from './helpers/authenticator.js';
 import { unreadFor } from '../src/chatroom-store.js';
 import { authenticatedPlanMover } from '../src/web/plan-move-auth.js';
 import { AUTH_COOKIE_NAME } from '../src/web/middleware/auth.js';
+import type { OwnerMutationChannel } from '../src/rust-front/owner-mutations.js';
 
 const SESSION_IDLE_MS = 12 * 60 * 60 * 1000;
 const password = 'Synthetic-correct-harbor-42!';
@@ -108,7 +110,8 @@ beforeEach(async () => {
       admin: () => false,
     },
   });
-  registerOwnerRoutes(app, auth, false);
+  registerOwnerRoutes(app, auth);
+    registerConsoleSignIn(app, auth, false);
   registerOfficeRoutes(app, auth, chat);
   const owner = ownerVerifier({ service: auth, ctx });
   app.get('/', async () => 'full console');
@@ -141,6 +144,27 @@ it('observes original primary and invited sessions without extending either idle
   clock += 1001;
   expect(auth.session(primary, false)).toBeUndefined();
   expect(auth.session(person.token, false)).toBeUndefined();
+});
+
+it('retains the native personal conversation field through the browser adapter', async () => {
+  const room = { id: 'personal-dm', name: 'Peer', topic: '', kind: 'dm' };
+  const send = vi.fn(async (request: { operation: string }) => {
+    if (request.operation === 'listOfficeRooms') return { rooms: [room] };
+    if (request.operation === 'readOfficeRoom') return { room, people: [], agents: [], messages: [], historyAfter: 88 };
+    throw new Error('Unexpected native account request');
+  });
+  const native = vi.spyOn(auth, 'nativeAccountCommands').mockReturnValue({ send } as unknown as OwnerMutationChannel);
+  try {
+    const list = await call('GET', '/api/office/rooms', primary);
+    expect(list.statusCode, list.body).toBe(200);
+    expect(list.json().data.rooms).toEqual([room]);
+    const detail = await call('GET', '/api/office/rooms/personal-dm', primary);
+    expect(detail.statusCode, detail.body).toBe(200);
+    expect(detail.json().data.room).toEqual(room);
+    expect(detail.json().data.historyAfter).toBe(88);
+  } finally {
+    native.mockRestore();
+  }
 });
 
 it('requires a complete current account before granting message-owner authority', async () => {

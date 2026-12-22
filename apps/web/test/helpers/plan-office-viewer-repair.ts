@@ -5,16 +5,167 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { resolveAgentContext } from '../../src/cli-agent.js';
 import { viewerRecoveryStatus } from '../../src/cli-agent-viewer.js';
 import { PlanOfficeForceChild, planOfficeForceChildArgs } from './plan-office-force-child.js';
-import {
-  readDockerViewerProcess,
-  readDockerViewerSocket,
-  type DockerViewerProcessObservation,
-  type DockerViewerExecutableObservation,
-} from '../../src/docker-viewer-process.js';
+
+/** The raw readonly facts of one file, as the hosted observer reads them. */
+export interface DockerViewerFileStat {
+  readonly dev: string;
+  readonly ino: string;
+  readonly rdev: string;
+  readonly uid: number;
+  readonly gid: number;
+  readonly mode: number;
+  readonly size: string;
+  readonly changed: string;
+  readonly modified: string;
+}
+export interface DockerViewerExecutableObservation {
+  readonly path: string;
+  readonly stat: DockerViewerFileStat;
+  readonly parents: readonly { readonly path: string; readonly uid: number; readonly mode: number }[];
+}
+export type DockerViewerSocketObservation = DockerViewerExecutableObservation;
+export interface DockerViewerExecutablePin extends DockerViewerExecutableObservation {
+  readonly entry: DockerViewerExecutableObservation;
+  readonly argv0: string;
+}
+export const DOCKER_VIEWER_EXECUTABLES = ['/bin/docker', '/bin/bash', '/bin/tmux'] as const;
+export type DockerViewerExecutable = (typeof DOCKER_VIEWER_EXECUTABLES)[number];
+export interface DockerViewerManifestObservation extends DockerViewerExecutableObservation {
+  readonly text: string;
+}
+/** One process as the hosted observer reads it from `/proc`: the same evidence the terminal owner reads
+ * (`reverie_contracts::docker_viewer::Observation`). DATA, never authority. */
+export interface DockerViewerProcessObservation {
+  readonly procfs: number;
+  readonly selfStat: string;
+  readonly selfNamespace: string;
+  readonly namespace: string;
+  readonly directoryUid: number;
+  readonly stat: string;
+  readonly statAfter: string;
+  readonly status: string;
+  readonly statusAfter: string;
+  readonly namespaceAfter: string;
+  readonly cmdline: Buffer;
+  readonly exe: string;
+  readonly exeStat: DockerViewerFileStat;
+  readonly executables: Readonly<Record<DockerViewerExecutable, DockerViewerExecutablePin>>;
+  readonly manifest: DockerViewerManifestObservation;
+}
+const viewerPin = z.object({ entry: z.string().min(1), executable: z.string().min(1), argv0: z.string().min(1) }).strict();
+const viewerManifest = z
+  .object({
+    version: z.literal(1),
+    purpose: z.literal('reverie-docker-viewer-executables-v1'),
+    executables: z.object({ '/bin/docker': viewerPin, '/bin/bash': viewerPin, '/bin/tmux': viewerPin }).strict(),
+  })
+  .strict();
+function observedFile(stat: fs.BigIntStats): DockerViewerFileStat {
+  return {
+    dev: String(stat.dev),
+    ino: String(stat.ino),
+    rdev: String(stat.rdev),
+    uid: Number(stat.uid),
+    gid: Number(stat.gid),
+    mode: Number(stat.mode),
+    size: String(stat.size),
+    changed: String(stat.ctimeNs),
+    modified: String(stat.mtimeNs),
+  };
+}
+function readBounded(file: string, maximum: number, owner = process.getuid!()): Buffer {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    const stat = fs.fstatSync(fd);
+    assert.ok(stat.isFile() && stat.uid === owner);
+    const out = Buffer.alloc(maximum + 1);
+    let offset = 0;
+    for (;;) {
+      const count = fs.readSync(fd, out, offset, out.length - offset, null);
+      offset += count;
+      assert.ok(offset <= maximum);
+      if (count === 0) return out.subarray(0, offset);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+function parentsOf(canonical: string) {
+  const parents: Array<{ path: string; uid: number; mode: number }> = [];
+  for (let parent = path.dirname(canonical); ; parent = path.dirname(parent)) {
+    assert.ok(parents.length < 128);
+    const stat = fs.lstatSync(parent);
+    parents.push({ path: parent, uid: stat.uid, mode: stat.mode });
+    if (parent === '/') break;
+  }
+  return parents;
+}
+function observedExecutable(file: string): DockerViewerExecutableObservation {
+  const canonical = fs.realpathSync(file);
+  assert.ok(path.isAbsolute(canonical) && canonical.length <= 4096 && !canonical.includes('\0'));
+  return { path: canonical, stat: observedFile(fs.statSync(canonical, { bigint: true })), parents: parentsOf(canonical) };
+}
+/** The hosted observer's own readonly read of the Office socket. The console no longer reads it. */
+export function readDockerViewerSocket(socketPath: string): DockerViewerSocketObservation {
+  assert.ok(
+    process.platform === 'linux' &&
+      path.isAbsolute(socketPath) &&
+      path.normalize(socketPath) === socketPath &&
+      socketPath.length <= 4096 &&
+      !/[\0\r\n]/.test(socketPath)
+  );
+  return {
+    path: fs.realpathSync(socketPath),
+    stat: observedFile(fs.lstatSync(socketPath, { bigint: true })),
+    parents: parentsOf(socketPath),
+  };
+}
+/** The hosted observer's own readonly `/proc` read of one process. The console no longer reads it: the terminal
+ * owner does. The packaged manifest sits beside the console in `lib/reverie/dist`. */
+export function readDockerViewerProcess(pid: number): DockerViewerProcessObservation {
+  assert.ok(process.platform === 'linux' && Number.isSafeInteger(pid) && pid > 1 && pid <= 2147483647);
+  const root = '/proc/' + pid,
+    directory = fs.lstatSync(root);
+  assert.ok(directory.isDirectory() && directory.uid === process.getuid!());
+  const selfStat = readBounded('/proc/self/stat', 8192).toString('utf8'),
+    before = readBounded(root + '/stat', 8192).toString('utf8');
+  const manifestFile = fileURLToPath(new URL('../../dist/docker-viewer-executables.json', import.meta.url));
+  const manifest = { ...observedExecutable(manifestFile), text: readBounded(manifestFile, 16384, 0).toString('utf8') };
+  const pins = viewerManifest.parse(JSON.parse(manifest.text));
+  const fixed = (name: DockerViewerExecutable): DockerViewerExecutablePin => {
+    const pin = pins.executables[name],
+      entry = observedExecutable(name),
+      leaf = observedExecutable(pin.executable);
+    assert.ok(entry.path === pin.entry && leaf.path === pin.executable);
+    return { ...leaf, entry, argv0: pin.argv0 };
+  };
+  return {
+    procfs: fs.statfsSync('/proc').type,
+    selfStat,
+    selfNamespace: fs.readlinkSync('/proc/self/ns/pid'),
+    namespace: fs.readlinkSync(root + '/ns/pid'),
+    directoryUid: directory.uid,
+    stat: before,
+    status: readBounded(root + '/status', 65536).toString('utf8'),
+    cmdline: readBounded(root + '/cmdline', 262144),
+    exe: fs.readlinkSync(root + '/exe'),
+    exeStat: observedFile(fs.statSync(root + '/exe', { bigint: true })),
+    executables: {
+      '/bin/docker': fixed('/bin/docker'),
+      '/bin/bash': fixed('/bin/bash'),
+      '/bin/tmux': fixed('/bin/tmux'),
+    },
+    manifest,
+    statusAfter: readBounded(root + '/status', 65536).toString('utf8'),
+    namespaceAfter: fs.readlinkSync(root + '/ns/pid'),
+    statAfter: readBounded(root + '/stat', 8192).toString('utf8'),
+  };
+}
 const uuid = z
     .string()
     .uuid()

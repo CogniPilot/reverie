@@ -116,6 +116,7 @@ describe('POST /api/webviews', () => {
           stored = layout;
         },
         getSessions: () => ({}),
+        staleSessionCandidates: () => [],
         getSessionOrder: () => [],
       } as never,
       sessions: live,

@@ -391,7 +391,7 @@ describe('the recovery construction path can create a resumed pane', () => {
     expect(session.claudeSessionIdPending).toBe(false);
   });
 
-  it('comes back idle, with no prompt sent and no autonomous loop armed', async () => {
+  it('comes back idle, with no prompt sent, whatever retired loop fields its record carries', async () => {
     const mux = new TmuxManager();
     const state = persistedSession({
       id: '0000002b-0033-4000-8000-000000000043',
@@ -406,8 +406,9 @@ describe('the recovery construction path can create a resumed pane', () => {
     // assertable here, because the test PTY echoes and the activity detector reads
     // that echo as work; in production the pane settles once the CLI finishes booting.
     expect(session.currentTaskId).toBeNull();
-    // The pass never touches the tracker, so a persisted Ralph loop stays cold.
-    expect(session.ralphTracker.enabled).toBe(false);
+    // Nothing reads the retired fields, so the session reports none of them.
+    expect(Object.hasOwn(session.toState(), 'ralphEnabled')).toBe(false);
+    expect(Object.hasOwn(session.toState(), 'respawnEnabled')).toBe(false);
   });
 
   it('keeps the owner it was persisted with, there being no request to read one from', async () => {

@@ -14,6 +14,11 @@ import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OWNER_COOKIE } from '../src/owner-auth/policy.js';
 
+// This server is called through inject and never started, so no front signs its owner in.
+vi.mock('../src/owner-auth/routes.js', async (original) =>
+  (await import('./helpers/console-sign-in.js')).withConsoleSignIn(await original())
+);
+
 type Internal = {
   app: FastifyInstance;
   cronService: CronService;

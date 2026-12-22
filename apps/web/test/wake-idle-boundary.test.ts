@@ -9,9 +9,7 @@ import { installRouteErrorHandler } from '../src/web/route-error-handler.js';
 import { createMockRouteContext } from './mocks/index.js';
 import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
 
-// Idle-only wake (`agent wake`) decided at the write, not before an await (independent PR70 review, 2026-10-29): the route's
-// early look is only a pre-check, a turn can start inside the wake-target probe, and an empty composer alone does not prove
-// idle. Same harness as wake-idle-race-witness.test.ts: the real route and a real Session over a fake mux.
+// Idle-only agent wake requires a current idle and empty composer at the write.
 const CODEX_EMPTY = '›\n  gpt-6.1-sol high · /owned/fixture\n? for shortcuts';
 const CLAUDE_EMPTY = '● Done.\n────────────────────────────────\n❯ \n────────────────────────────────\n  ⏵⏵ bypass permissions on (shift+tab to cycle)';
 const CLAUDE_DRAFT = CLAUDE_EMPTY.replace('❯ ', '❯ a half-typed note to myself');
@@ -22,7 +20,7 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
 
-async function harness(mode: 'claude' | 'codex' | 'opencode', screen: string, remoteWake: Record<string, unknown> = { hasWakeTarget: vi.fn(async () => false) }, sendInput = vi.fn(async () => true)) {
+async function harness(mode: 'claude' | 'codex' | 'opencode', screen: string, sendInput = vi.fn(async () => true)) {
   const app = Fastify({ logger: false });
   await app.register(fastifyCookie);
   const ctx = createMockRouteContext();
@@ -31,7 +29,7 @@ async function harness(mode: 'claude' | 'codex' | 'opencode', screen: string, re
   const session = new Session({ id: 'test-session-1', workingDir: '/tmp', mode: mode as never, useMux: true, mux: mux as never,
     muxSession: registry.subject });
   ctx.sessions.set(session.id, session as never);
-  registerSessionRoutes(app, ctx as never, { verifiedOwner: trustedFixtureOwner, remoteWake: remoteWake as never });
+  registerSessionRoutes(app, ctx as never, { verifiedOwner: trustedFixtureOwner });
   installRouteErrorHandler(app);
   await app.ready();
   cleanups.push(async () => {
@@ -74,29 +72,10 @@ describe('idle-only wake at the write boundary', () => {
     expect(response.json().recoveryRequired).toBeUndefined();
   });
 
-  it('never buffers an idle-only wake for a sleeping host, and refuses one that went busy while the host woke', async () => {
-    const remoteWake = {
-      hasWakeTarget: vi.fn(async () => true),
-      handleInput: vi.fn(async () => 'buffered'),
-      ensureAwake: vi.fn(async () => {
-        Object.assign(session, { _isWorking: true, _status: 'busy' });
-        return true;
-      }),
-    };
-    const h = await harness('codex', CODEX_EMPTY, remoteWake);
-    const session = h.session;
-    const response = await h.wake();
-    expect(remoteWake.handleInput).not.toHaveBeenCalled();
-    expect(remoteWake.ensureAwake).toHaveBeenCalledOnce();
-    expect(h.mux.sendInput).not.toHaveBeenCalled();
-    expect(response.json()).toMatchObject({success: false, errorCode: 'SESSION_BUSY', data: {delivered: false}});
-    expect(response.json().recoveryRequired).toBeUndefined();
-  });
-
   it('types one wake when two arrive together', async () => {
     let release!: (ok: boolean) => void;
     const sendInput = vi.fn(() => new Promise<boolean>((resolve) => { release = resolve; }));
-    const h = await harness('codex', CODEX_EMPTY, undefined, sendInput);
+    const h = await harness('codex', CODEX_EMPTY, sendInput);
     const first = h.wake(1);
     await vi.waitFor(() => expect(sendInput).toHaveBeenCalledOnce());
     const second = await h.wake(2);

@@ -81,7 +81,7 @@ async function postHook(harness: RouteTestHarness, event: string, data: Record<s
     url: '/api/hook-event',
     payload: { event, sessionId: SESSION_ID, data },
   });
-  expect(res.statusCode).toBe(200);
+  expect(res.statusCode, res.body).toBe(200);
 }
 
 async function listApprovals(harness: RouteTestHarness): Promise<Array<Record<string, unknown>>> {

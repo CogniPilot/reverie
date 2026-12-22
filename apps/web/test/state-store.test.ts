@@ -2,7 +2,7 @@
  * @fileoverview Tests for StateStore
  *
  * Tests the persistent JSON state storage including
- * debounced saves, state CRUD operations, and Ralph state management.
+ * debounced saves and state CRUD operations.
  */
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
@@ -11,7 +11,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
 // Import types before mocking
-import type { AppState, SessionState, TaskState, RalphSessionState } from '../src/types.js';
+import type { AppState, SessionState } from '../src/types.js';
 
 // We need to import without mocking to test the actual implementation
 import { StateStore, getStore } from '../src/state-store.js';
@@ -53,6 +53,23 @@ describe('StateStore', () => {
     } catch (e) {
       // Ignore cleanup errors
     }
+  });
+
+  it('preserves the current disk revision when an older store attempts a regular or acknowledged save', async () => {
+    const original = new StateStore(testFilePath);
+    original.setConfig({ maxConcurrentSessions: 3 });
+    original.saveNow();
+    const stale = new StateStore(testFilePath);
+    original.setConfig({ maxConcurrentSessions: 4 });
+    await original.saveNowAsync();
+    const saved = readFileSync(testFilePath, 'utf8');
+    stale.setConfig({ maxConcurrentSessions: 5 });
+    await stale.saveNowAsync();
+    expect(readFileSync(testFilePath, 'utf8')).toBe(saved);
+    await expect(stale.commitCronWatch(() => {})).rejects.toThrow('delivery held');
+    expect(stale.statePublicationHeld).toBe(false);
+    expect(readFileSync(testFilePath, 'utf8')).toBe(saved);
+    expect(JSON.parse(readFileSync(testFilePath + '.bak', 'utf8')).config.maxConcurrentSessions).toBe(3);
   });
 
   describe('constructor', () => {
@@ -222,6 +239,21 @@ describe('StateStore', () => {
       expect(store.getSession('non-existent')).toBeNull();
     });
 
+    it('publishes the native saved record even if its input or a prior read is later mutated', () => {
+      const store = new StateStore(testFilePath);
+      const sessionState = createMockSessionState('original');
+      sessionState.name = 'Saved name';
+      store.setSession(sessionState.id, sessionState);
+
+      sessionState.name = 'Late input mutation';
+      const read = store.getSessions()[sessionState.id]!;
+      read.name = 'Late read mutation';
+      store.saveNow();
+
+      expect(store.getSession(sessionState.id)?.name).toBe('Saved name');
+      expect(JSON.parse(readFileSync(testFilePath, 'utf-8')).sessions.original.name).toBe('Saved name');
+    });
+
     it('should remove sessions', () => {
       const store = new StateStore(testFilePath);
       store.setSession('session-1', createMockSessionState('session-1'));
@@ -335,64 +367,26 @@ describe('StateStore', () => {
       store.flush();
       expect(new StateStore(testFilePath).getSession(saved.id)).toEqual(saved);
     });
-  });
 
-  describe('task operations', () => {
-    it('should set and get tasks', () => {
+    it('retains archived SSH records when the stale-session sweep names them', () => {
       const store = new StateStore(testFilePath);
-      const taskState = createMockTaskState('task-1');
-
-      store.setTask('task-1', taskState);
-
-      expect(store.getTask('task-1')).toEqual(taskState);
-    });
-
-    it('should return null for non-existent task', () => {
-      const store = new StateStore(testFilePath);
-
-      expect(store.getTask('non-existent')).toBeNull();
-    });
-
-    it('should remove tasks', () => {
-      const store = new StateStore(testFilePath);
-      store.setTask('task-1', createMockTaskState('task-1'));
-
-      store.removeTask('task-1');
-
-      expect(store.getTask('task-1')).toBeNull();
-    });
-
-    it('should get all tasks', () => {
-      const store = new StateStore(testFilePath);
-      store.setTask('task-1', createMockTaskState('task-1'));
-      store.setTask('task-2', createMockTaskState('task-2'));
-
-      const tasks = store.getTasks();
-
-      expect(Object.keys(tasks)).toHaveLength(2);
-    });
-  });
-
-  describe('Ralph Loop state', () => {
-    it('should get and set Ralph Loop state', () => {
-      const store = new StateStore(testFilePath);
-
-      store.setRalphLoopState({ status: 'running', startedAt: 12345 });
-
-      const state = store.getRalphLoopState();
-      expect(state.status).toBe('running');
-      expect(state.startedAt).toBe(12345);
-    });
-
-    it('should merge partial updates', () => {
-      const store = new StateStore(testFilePath);
-
-      store.setRalphLoopState({ status: 'running' });
-      store.setRalphLoopState({ tasksCompleted: 5 });
-
-      const state = store.getRalphLoopState();
-      expect(state.status).toBe('running');
-      expect(state.tasksCompleted).toBe(5);
+      const saved = {
+        ...createMockSessionState('archived-ssh'),
+        remote: {
+          hostId: 'archive',
+          label: 'Archived SSH case',
+          host: 'historical.example.invalid',
+          username: 'fixture',
+          remotePath: '/owned/fixture',
+          owned: false,
+          remoteSessionName: 'reverie-legacy',
+        },
+      };
+      store.setSession(saved.id, saved);
+      store.setSession('scratch', createMockSessionState('scratch'));
+      expect(store.cleanupSessionsByIds(new Set([saved.id, 'scratch'])).cleaned.map(({ id }) => id)).toEqual(['scratch']);
+      store.flush();
+      expect(new StateStore(testFilePath).getSession(saved.id)).toEqual(saved);
     });
   });
 
@@ -439,13 +433,10 @@ describe('StateStore', () => {
       const store = new StateStore(testFilePath);
 
       store.setSession('session-1', createMockSessionState('session-1'));
-      store.setTask('task-1', createMockTaskState('task-1'));
 
       store.reset();
 
       expect(store.getSession('session-1')).toBeNull();
-      expect(store.getTask('task-1')).toBeNull();
-      expect(store.getAllRalphStates().size).toBe(0);
     });
 
     it('should preserve state file path in config', () => {
@@ -457,74 +448,16 @@ describe('StateStore', () => {
     });
   });
 
-  describe('ralph state operations', () => {
-    it('should get and set ralph state', () => {
-      const store = new StateStore(testFilePath);
-      const ralphState = createMockRalphState('session-1');
-
-      store.setRalphState('session-1', ralphState);
-
-      expect(store.getRalphState('session-1')).toEqual(ralphState);
-    });
-
-    it('should return null for non-existent ralph state', () => {
-      const store = new StateStore(testFilePath);
-
-      expect(store.getRalphState('non-existent')).toBeNull();
-    });
-
-    it('should update ralph state with partial merge', () => {
-      const store = new StateStore(testFilePath);
-
-      store.setRalphState('session-1', createMockRalphState('session-1'));
-      const updated = store.updateRalphState('session-1', { totalTodos: 10 });
-
-      expect(updated.totalTodos).toBe(10);
-      expect(updated.sessionId).toBe('session-1');
-    });
-
-    it('should create initial state on update if none exists', () => {
-      const store = new StateStore(testFilePath);
-
-      const state = store.updateRalphState('new-session', { totalTodos: 5 });
-
-      expect(state.sessionId).toBe('new-session');
-      expect(state.totalTodos).toBe(5);
-    });
-
-    it('should remove ralph state', () => {
-      const store = new StateStore(testFilePath);
-      store.setRalphState('session-1', createMockRalphState('session-1'));
-
-      store.removeRalphState('session-1');
-
-      expect(store.getRalphState('session-1')).toBeNull();
-    });
-
-    it('should get all ralph states', () => {
-      const store = new StateStore(testFilePath);
-      store.setRalphState('session-1', createMockRalphState('session-1'));
-      store.setRalphState('session-2', createMockRalphState('session-2'));
-
-      const allStates = store.getAllRalphStates();
-
-      expect(allStates.size).toBe(2);
-      expect(allStates.has('session-1')).toBe(true);
-      expect(allStates.has('session-2')).toBe(true);
-    });
-  });
-
   describe('flushAll', () => {
-    it('should flush both main and ralph state', () => {
+    it('should flush the main state and create no inner state file', () => {
       const store = new StateStore(testFilePath);
 
       store.setSession('session-1', createMockSessionState('session-1'));
-      store.setRalphState('session-1', createMockRalphState('session-1'));
 
       store.flushAll();
 
       expect(existsSync(testFilePath)).toBe(true);
-      expect(existsSync(testInnerPath)).toBe(true);
+      expect(existsSync(testInnerPath)).toBe(false);
     });
   });
 
@@ -533,16 +466,12 @@ describe('StateStore', () => {
       // Create and save state
       const store1 = new StateStore(testFilePath);
       store1.setSession('session-1', createMockSessionState('session-1'));
-      store1.setTask('task-1', createMockTaskState('task-1'));
-      store1.setRalphState('session-1', createMockRalphState('session-1'));
       store1.flushAll();
 
       // Create new instance and verify state is loaded
       const store2 = new StateStore(testFilePath);
 
       expect(store2.getSession('session-1')).toBeDefined();
-      expect(store2.getTask('task-1')).toBeDefined();
-      expect(store2.getRalphState('session-1')).toBeDefined();
     });
   });
 
@@ -692,10 +621,9 @@ describe('StateStore', () => {
     it('should produce output identical to JSON.stringify(state)', () => {
       const store = new StateStore(testFilePath);
 
-      // Add sessions, tasks, config changes
+      // Add sessions and config changes
       store.setSession('s1', createMockSessionState('s1'));
       store.setSession('s2', createMockSessionState('s2'));
-      store.setTask('t1', createMockTaskState('t1'));
       store.setConfig({ maxConcurrentSessions: 5 });
       store.addToGlobalStats(1000, 500, 0.05);
 
@@ -802,37 +730,5 @@ function createMockSessionState(id: string): SessionState {
     createdAt: Date.now(),
     caseName: 'test-case',
     mode: 'claude',
-  };
-}
-
-function createMockTaskState(id: string): TaskState {
-  return {
-    id,
-    prompt: 'Test prompt',
-    workingDir: '/tmp/test',
-    priority: 0,
-    dependencies: [],
-    status: 'pending',
-    assignedSessionId: null,
-    createdAt: Date.now(),
-    startedAt: null,
-    completedAt: null,
-    output: '',
-    error: null,
-  };
-}
-
-function createMockRalphState(sessionId: string): RalphSessionState {
-  return {
-    sessionId,
-    enabled: true,
-    loopActive: false,
-    totalTodos: 0,
-    completedTodos: 0,
-    completionPhrase: null,
-    expectedPhrase: null,
-    todoItems: [],
-    lastUpdated: Date.now(),
-    messageId: null,
   };
 }

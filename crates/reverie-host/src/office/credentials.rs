@@ -65,14 +65,11 @@ pub(super) fn headers(
         )
         .map_err(|_| OfficeError::Refused)?
         .bytes;
-        let secret = std::str::from_utf8(&raw).map_err(|_| OfficeError::Refused)?;
-        let secret = reverie_core::PythonTextRef::from_scalar_text(secret)
-            .trimmed()
-            .scalar_text()
-            .ok_or(OfficeError::Refused)?;
+        let secret = reverie_store::hook_secret::HookSecret::decode(&raw)
+            .map_err(|_| OfficeError::Refused)?;
         headers.insert(
             "x-reverie-hook-secret",
-            HeaderValue::from_str(&secret).map_err(|_| OfficeError::Refused)?,
+            HeaderValue::from_str(secret.value()).map_err(|_| OfficeError::Refused)?,
         );
     }
     Ok(headers)

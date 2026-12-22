@@ -98,9 +98,6 @@ export const MAX_MATCH_LENGTH = 200;
  */
 export const MAX_BUFFER_SCAN_BYTES = envInt('REVERIE_WAIT_BUFFER_SCAN_BYTES', 256 * 1024, 4 * 1024, 8 * 1024 * 1024);
 
-/** Characters of surrounding output returned either side of a wait-output match. */
-export const MAX_SNIPPET_CONTEXT = 80;
-
 /**
  * Clamp a caller-supplied timeout into [MIN_WAIT_MS, MAX_WAIT_MS].
  * Absent / non-numeric / non-finite input falls back to DEFAULT_WAIT_MS.

@@ -258,7 +258,7 @@ function runSummaryEventToItem(summary: RunSummary, event: RunSummaryEvent): Awa
     sessionName: summary.sessionName,
     timestamp: event.timestamp,
     category,
-    severity: runSummarySeverity(event, category),
+    severity: event.severity,
     title: event.title,
     detail: event.details,
     source: 'run_summary',
@@ -267,16 +267,8 @@ function runSummaryEventToItem(summary: RunSummary, event: RunSummaryEvent): Awa
 }
 
 function runSummaryCategory(event: RunSummaryEvent): AwayDigestCategory {
-  if (event.type === 'ralph_completion') return 'completed';
-  if (event.severity === 'error' || event.severity === 'warning' || event.type === 'state_stuck') {
-    return 'needs_attention';
-  }
+  if (event.severity === 'error' || event.severity === 'warning') return 'needs_attention';
   return 'informational';
-}
-
-function runSummarySeverity(event: RunSummaryEvent, category: AwayDigestCategory): AwayDigestSeverity {
-  if (category === 'completed') return 'success';
-  return event.severity;
 }
 
 function sessionToItem(session: AwayDigestSession, now: number): AwayDigestItem {

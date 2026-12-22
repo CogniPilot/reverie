@@ -2,12 +2,19 @@ use super::{Fixture, INVITED, PASSWORD, Running, account};
 use serde_json::{Value, json};
 use std::fs;
 
+#[path = "board/callers.rs"]
+mod callers;
 #[path = "board/decisions.rs"]
 mod decisions;
+#[path = "board/view.rs"]
+mod view;
+#[path = "board/waiting.rs"]
+mod waiting;
 #[path = "board/writes.rs"]
 mod writes;
 
 const ISSUES: &str = "/api/board/issues";
+const IDENTITY: &str = "/api/board/identity";
 
 fn issue(id: &str, status: &str, owner: &str) -> Value {
     json!({
@@ -132,6 +139,29 @@ async fn native_board_refuses_unverified_or_limited_readers_and_preserves_bad_fi
 
     data.write("board.json", json!({"version":1,"rev":8,"issues":[null]}));
     let invalid = fs::read(data.0.join("board.json")).unwrap();
+    data.write(
+        "company.json",
+        json!({"settings":[
+            {"owner":"other","ownerName":"Separate workspace"},
+            {"ownerName":"Shared Office"},
+        ]}),
+    );
+    assert_eq!(running.call("GET", IDENTITY, "", &[]).await.status, 401);
+    assert_eq!(
+        running
+            .call("GET", IDENTITY, "", &[("cookie", &guest)])
+            .await
+            .status,
+        403
+    );
+    let identity = running
+        .call("GET", IDENTITY, "", &[("cookie", &owner)])
+        .await;
+    assert_eq!(identity.status, 200);
+    assert_eq!(
+        identity.json["data"],
+        json!({"identity":{"kind":"owner","name":"Shared Office"}})
+    );
     assert_eq!(
         running
             .call("GET", ISSUES, "", &[("cookie", &owner)])

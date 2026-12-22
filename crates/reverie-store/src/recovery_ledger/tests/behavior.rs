@@ -2,7 +2,7 @@ use super::super::contract::Dimension;
 use super::super::journal::MAX_ACTIVE;
 use super::*;
 use std::sync::Barrier;
-use std::thread;
+use std::{thread, time::Duration};
 
 #[test]
 fn replays_original_receipts_and_fences_stale_idempotency_and_bindings() {
@@ -248,6 +248,9 @@ fn concurrent_connections_create_one_receipt_for_an_identical_request() {
                     let ledger = Ledger::open(&fixture.file);
                     barrier.wait();
                     let mut ledger = ledger.unwrap();
+                    // Exercise all four transactions even if another test
+                    // delays the writer beyond the production contention budget.
+                    ledger.db.busy_timeout(Duration::from_secs(5)).unwrap();
                     reserve(&mut ledger, &binding("a"), "request", 1000).unwrap()
                 })
             })

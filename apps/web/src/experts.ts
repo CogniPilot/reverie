@@ -1,26 +1,20 @@
 /**
- * @fileoverview Expert templates: owner instance data describing a specialist the owner (or a
- * delegate the owner names) can hire as a company employee with its own session.
+ * @fileoverview Expert templates and hires, as the console's hiring code sees them.
  *
- * The record lives in `experts.json` next to the other instance data, written whole (temp file,
- * fsync, rename, mode 0600). It is never part of the repository. When the file does not exist yet,
- * the first read seeds it from the JSON files in an optional seed directory.
- *
- * A template is a launch spec only: name, icon, role, persona, expertise, kind, launch defaults and
- * rooms. It has no data directory (the runtime always assigns one), no initial self-model and no
- * directive list, so a template can neither set nor remove the runtime's fixed defaults and
- * safeguards. Text that looks like a credential is refused, and the matched text is never echoed.
+ * `experts.json` is owned by the Rust store (`reverie_store::experts`), which checks the whole
+ * state on every read and before every write, seeds a missing file, and publishes under
+ * `experts.json.lock`. The Office answers the template, settings and hiring-permission routes
+ * from it directly. Hiring, hire requests, retiring and the budget stop are still here, so this
+ * file keeps the record types, the request schemas those routes parse with, and `ExpertStore`: a
+ * thin adapter that holds no copy of the file. Every read is the state now on disk, and every
+ * change replaces exactly the state it read, so neither writer can undo the other's change.
  */
 import { createHash } from 'node:crypto';
-import { promises as fs } from 'node:fs';
-import { basename, join } from 'node:path';
+import { dirname } from 'node:path';
 import { z } from 'zod';
-import { normalizeIcon } from './chatroom-store.js';
-import { writeCompanyStateFile } from './company-store.js';
 import { getCli } from './config/cli-registry/registry.js';
+import { nativeOffice, type NativeExpertsProblem } from './owner-auth/native-module.js';
 
-export const EXPERT_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/;
-export const MAX_EXPERT_TEMPLATES = 100;
 /** Hire records are kept (never trimmed); past this many, a new hire is refused. */
 export const MAX_HIRE_RECORDS = 5000;
 export const DAY_MS = 24 * 60 * 60 * 1000;
@@ -69,14 +63,6 @@ export function findCredential(value: unknown, path = ''): string | undefined {
   return undefined;
 }
 
-const oneLine = (max: number) =>
-  z
-    .string()
-    .trim()
-    .min(1)
-    .max(max)
-    .refine((s) => !/[\p{Cc}\u2028\u2029]/u.test(s), 'Use one line of text');
-
 export const ModelIdSchema = z
   .string()
   .max(100)
@@ -89,68 +75,39 @@ export const CliModeSchema = z
   .max(24)
   .refine((mode) => !!getCli(mode), 'Unknown CLI mode');
 
-/** What the owner sends for a template (the id is the path). Unknown keys are refused, not ignored. */
-export const ExpertTemplateBodySchema = z
-  .object({
-    id: z.string().optional(),
-    name: oneLine(40),
-    icon: z
-      .string()
-      .refine((s) => !!normalizeIcon(s), 'An icon is one emoji or at most two characters')
-      .transform((s) => normalizeIcon(s)!),
-    role: oneLine(80),
-    persona: z.string().trim().min(1).max(4000),
-    expertise: z.array(oneLine(60)).max(12).default([]),
-    kind: z.enum(['expert', 'implementer']).default('expert'),
-    defaults: z
-      .object({
-        mode: CliModeSchema,
-        model: ModelIdSchema.optional(),
-        effort: EffortSchema.optional(),
-        accountProfileId: AccountProfileIdSchema.optional(),
-      })
-      .strict(),
-    rooms: z.array(z.string().trim().min(1).max(100)).max(20).default([]),
-  })
-  .strict();
+/** A launch spec the owner keeps: no data directory, self-model or directive list. */
+export interface ExpertTemplate {
+  id: string;
+  name: string;
+  icon: string;
+  role: string;
+  persona: string;
+  expertise: string[];
+  kind: 'expert' | 'implementer';
+  defaults: { mode: string; model?: string; effort?: z.infer<typeof EffortSchema>; accountProfileId?: string };
+  rooms: string[];
+  createdAt: number;
+  updatedAt: number;
+}
 
-export const ExpertTemplateSchema = ExpertTemplateBodySchema.omit({ id: true }).extend({
-  id: z.string().regex(EXPERT_ID_PATTERN),
-  createdAt: z.number(),
-  updatedAt: z.number(),
-});
-export type ExpertTemplate = z.infer<typeof ExpertTemplateSchema>;
-
-export const ExpertSettingsSchema = z
-  .object({
-    /** Session ids (owner-managed) that may hire and retire on the owner's behalf. */
-    hireDelegates: z.array(z.string().trim().min(1).max(100)).max(20).default([]),
-    /** Employee identities; authorization follows only their current session. */
-    hireEmployeeDelegates: z.array(z.string().trim().min(1).max(100)).max(20).default([]),
-    /** Hires in any rolling 24 hours, across every caller. */
-    maxHiresPerDay: z.number().int().min(0).max(20).default(2),
-    /** Hires not yet retired. */
-    maxActive: z.number().int().min(0).max(50).default(5),
-    /** The room each hire and retirement is announced in. */
-    noticeRoomId: z.string().trim().min(1).max(100).optional(),
-    /** A delegate's hire must carry a budget stop. */
-    requireBudgetStopForDelegates: z.boolean().default(false),
-    /** The only directory (or below it) a delegate may give as `workingDir`; unset refuses delegate hires. */
-    delegateWorkingRoot: z
-      .string()
-      .min(1)
-      .max(4096)
-      .refine((p) => p.startsWith('/'), 'delegateWorkingRoot is an absolute path')
-      .optional(),
-    /** Minutes between the budget-stop checkpoint request and the retirement. */
-    budgetStopGraceMinutes: z.number().int().min(1).max(120).default(10),
-  })
-  .strict()
-  .refine(
-    (settings) => settings.hireDelegates.length + settings.hireEmployeeDelegates.length <= 20,
-    'Choose at most 20 hiring delegates across employee and legacy session permissions'
-  );
-export type ExpertSettings = z.infer<typeof ExpertSettingsSchema>;
+export interface ExpertSettings {
+  /** Session ids (owner-managed) that may hire and retire on the owner's behalf. */
+  hireDelegates: string[];
+  /** Employee identities; authorization follows only their current session. */
+  hireEmployeeDelegates: string[];
+  /** Hires in any rolling 24 hours, across every caller. */
+  maxHiresPerDay: number;
+  /** Hires not yet retired. */
+  maxActive: number;
+  /** The room each hire and retirement is announced in. */
+  noticeRoomId?: string;
+  /** A delegate's hire must carry a budget stop. */
+  requireBudgetStopForDelegates: boolean;
+  /** The only directory (or below it) a delegate may give as `workingDir`; unset refuses delegate hires. */
+  delegateWorkingRoot?: string;
+  /** Minutes between the budget-stop checkpoint request and the retirement. */
+  budgetStopGraceMinutes: number;
+}
 
 /** What a hire body sets: stop the hire once this plan's weekly usage reaches `weeklyPercent`. */
 export const BudgetStopBodySchema = z
@@ -160,61 +117,45 @@ export const BudgetStopBodySchema = z
   })
   .strict();
 
-export const BudgetStopSchema = BudgetStopBodySchema.extend({
+export interface BudgetStop extends z.infer<typeof BudgetStopBodySchema> {
   /** When the stop fired (the checkpoint request was sent); the retirement follows after the grace. */
-  triggeredAt: z.number().optional(),
+  triggeredAt?: number;
   /** The last "cannot be checked" notice, so it is posted at most once a day per hire. */
-  uncheckedNoticeAt: z.number().optional(),
+  uncheckedNoticeAt?: number;
   /** The last "could not retire" notice, so it is posted at most once an hour per hire. */
-  retireFailNoticeAt: z.number().optional(),
-});
-export type BudgetStop = z.infer<typeof BudgetStopSchema>;
+  retireFailNoticeAt?: number;
+}
 
 /** Launch return is a dispatch acknowledgement, never proof of readiness or current presence. */
-export const ExpertStartupSchema = z.discriminatedUnion('phase', [
-  z.object({ phase: z.literal('legacy') }).strict(),
-  z.object({ phase: z.literal('prepared'), sessionGeneration: z.number().int().positive() }).strict(),
-  z.object({ phase: z.literal('issued'), sessionGeneration: z.number().int().positive() }).strict(),
-  z.object({ phase: z.literal('launch-returned'), sessionGeneration: z.number().int().positive() }).strict(),
-  z.object({ phase: z.literal('recovery-required'), sessionGeneration: z.number().int().positive() }).strict(),
-  z.object({ phase: z.literal('not-issued'), sessionGeneration: z.number().int().positive() }).strict(),
-]);
-const LegacyExpertHireSchema = z.object({
-  id: z.string(),
-  templateId: z.string(),
-  sessionId: z.string(),
-  employeeId: z.string(),
+export type ExpertStartup =
+  | { phase: 'legacy' }
+  | {
+      phase: 'prepared' | 'issued' | 'launch-returned' | 'recovery-required' | 'not-issued';
+      sessionGeneration: number;
+    };
+
+export interface ExpertHire {
+  id: string;
+  templateId: string;
+  sessionId: string;
+  employeeId: string;
   /** Canonical company scope at hire time. Missing legacy values stay unscoped. */
-  owner: z.string().optional(),
+  owner?: string;
   /** 'owner' or 'agent:<session id>'. */
-  by: z.string(),
-  reason: z.string(),
-  hiredAt: z.number(),
-  status: z.enum(['active', 'retired']),
-  retiredAt: z.number().optional(),
-  retiredBy: z.string().optional(),
-  retireReason: z.string().optional(),
-  budgetStop: BudgetStopSchema.optional(),
+  by: string;
+  reason: string;
+  hiredAt: number;
+  status: 'active' | 'retired';
+  retiredAt?: number;
+  retiredBy?: string;
+  retireReason?: string;
+  budgetStop?: BudgetStop;
   /** Set when the owner hired by approving a delegate's request. */
-  requestId: z.string().optional(),
-});
-export const ExpertHireSchema = LegacyExpertHireSchema.extend({
-  startup: ExpertStartupSchema,
-  notice: z.enum(['unconfirmed', 'posted']).optional(),
-  audit: z.enum(['unconfirmed', 'recorded']).optional(),
-})
-  .strict()
-  .superRefine((hire, context) => {
-    if (hire.startup.phase === 'legacy') return;
-    for (const field of ['id', 'employeeId', 'sessionId'] as const)
-      if (!hire[field].trim())
-        context.addIssue({
-          code: 'custom',
-          path: [field],
-          message: 'A retained startup requires its exact non-empty identity',
-        });
-  });
-export type ExpertHire = z.infer<typeof ExpertHireSchema>;
+  requestId?: string;
+  startup: ExpertStartup;
+  notice?: 'unconfirmed' | 'posted';
+  audit?: 'unconfirmed' | 'recorded';
+}
 
 /** The binding a hire request holds on its template: every field, so a same-millisecond edit is a different template. */
 export function templateDigest(template: ExpertTemplate): string {
@@ -254,54 +195,39 @@ export const HireRequestFieldsSchema = z.object({
 });
 export type HireRequestFields = z.infer<typeof HireRequestFieldsSchema>;
 
-export const HireReservationSchema = z.discriminatedUnion('phase', [
-  z.object({ phase: z.literal('creation-issued'), at: z.number().finite() }).strict(),
-  z
-    .object({
-      phase: z.literal('session-bound'),
-      at: z.number().finite(),
-      sessionId: z
-        .string()
-        .min(1)
-        .refine((id) => !!id.trim()),
-    })
-    .strict(),
-]);
-export const ExpertHireRequestSchema = z.object({
-  id: z.string(),
-  /** Canonical owner at request time; missing legacy scope remains unscoped. */
-  owner: z.string().optional(),
-  templateId: z.string(),
-  /** sha256 of the whole template as it stood at the request; the hire refuses any other template, at every step. */
-  templateSha256: z.string().regex(/^[0-9a-f]{64}$/),
-  fields: HireRequestFieldsSchema,
-  /** 'agent:<session id>'. */
-  requestedBy: z.string(),
-  requestedAt: z.number(),
-  /** `approving` is held while the owner's hire runs, so a second approval cannot start another. */
-  status: z.enum(['pending', 'approving', 'approved', 'declined', 'withdrawn']),
-  decidedAt: z.number().optional(),
-  decidedBy: z.string().optional(),
-  note: z.string().optional(),
-  hireId: z.string().optional(),
-  /** A creation attempt may have no returned SID. Only session-bound carries the genuine returned SID. */
-  reservation: HireReservationSchema.optional(),
-});
-export type ExpertHireRequest = z.infer<typeof ExpertHireRequestSchema>;
+/** A creation attempt may have no returned SID. Only session-bound carries the genuine returned SID. */
+export type HireReservation =
+  | { phase: 'creation-issued'; at: number }
+  | { phase: 'session-bound'; at: number; sessionId: string };
 
-/** v1 is read for migration only; v2's literal version fences the previous v1 reader. */
-export const LegacyExpertStateSchema = z.object({
-  version: z.literal(1),
-  templates: z.array(ExpertTemplateSchema),
-  settings: ExpertSettingsSchema,
-  hires: z.array(LegacyExpertHireSchema),
-  hireRequests: z.array(ExpertHireRequestSchema).default([]),
-});
-export const ExpertStateSchema = LegacyExpertStateSchema.extend({
-  version: z.literal(2),
-  hires: z.array(ExpertHireSchema),
-}).strict();
-export type ExpertState = z.infer<typeof ExpertStateSchema>;
+export interface ExpertHireRequest {
+  id: string;
+  /** Canonical owner at request time; missing legacy scope remains unscoped. */
+  owner?: string;
+  templateId: string;
+  /** sha256 of the whole template as it stood at the request; the hire refuses any other template, at every step. */
+  templateSha256: string;
+  fields: HireRequestFields;
+  /** 'agent:<session id>'. */
+  requestedBy: string;
+  requestedAt: number;
+  /** `approving` is held while the owner's hire runs, so a second approval cannot start another. */
+  status: 'pending' | 'approving' | 'approved' | 'declined' | 'withdrawn';
+  decidedAt?: number;
+  decidedBy?: string;
+  note?: string;
+  hireId?: string;
+  reservation?: HireReservation;
+}
+
+/** The whole of `experts.json` as the Rust store checked it (a version 1 file is read as version 2). */
+export interface ExpertState {
+  version: 2;
+  templates: ExpertTemplate[];
+  settings: ExpertSettings;
+  hires: ExpertHire[];
+  hireRequests: ExpertHireRequest[];
+}
 
 /** An approval with an unresolved canonical-creation result keeps a capacity reservation across restarts. */
 export function expertHireUsage(
@@ -326,163 +252,29 @@ export function expertHireUsage(
   };
 }
 
-/** One-way startup journal. Employment retirement never supplies launch or readiness evidence. */
-function validateHireTransitions(previous: ExpertState, next: ExpertState): void {
-  const allowed: Record<ExpertHire['startup']['phase'], readonly ExpertHire['startup']['phase'][]> = {
-    legacy: ['legacy'],
-    prepared: ['prepared', 'issued', 'not-issued'],
-    issued: ['issued', 'launch-returned', 'recovery-required'],
-    'launch-returned': ['launch-returned'],
-    'recovery-required': ['recovery-required'],
-    'not-issued': ['not-issued'],
-  };
-  const ids = new Set<string>();
-  for (const hire of next.hires) {
-    if (ids.has(hire.id)) throw new ExpertError('Duplicate hire operation', 409);
-    ids.add(hire.id);
-    const old = previous.hires.find((row) => row.id === hire.id);
-    if (!old) {
-      if (!['prepared', 'not-issued'].includes(hire.startup.phase))
-        throw new ExpertError('A hire must begin before launch dispatch', 409);
-      continue;
-    }
-    if (
-      (old.status === 'retired' && hire.status !== 'retired') ||
-      old.employeeId !== hire.employeeId ||
-      old.sessionId !== hire.sessionId ||
-      old.owner !== hire.owner ||
-      old.requestId !== hire.requestId ||
-      old.templateId !== hire.templateId ||
-      old.by !== hire.by ||
-      old.hiredAt !== hire.hiredAt ||
-      old.reason !== hire.reason ||
-      !allowed[old.startup.phase].includes(hire.startup.phase) ||
-      (old.startup.phase !== 'legacy' &&
-        (hire.startup.phase === 'legacy' || old.startup.sessionGeneration !== hire.startup.sessionGeneration))
-    )
-      throw new ExpertError('Invalid retained hire startup transition or binding change', 409);
-  }
-  if (previous.hires.some((hire) => !ids.has(hire.id)))
-    throw new ExpertError('Retained hire history cannot be removed', 409);
-  validateHireRequestTransitions(previous, next);
-}
+/** How often a change is repeated on a fresh read when the Office changed the file in between. */
+const MAX_REPLACE_ATTEMPTS = 8;
 
-/** Preserve approval identity and correlate both directions of each newly introduced hire link. */
-function validateHireRequestTransitions(previous: ExpertState, next: ExpertState): void {
-  for (const request of previous.hireRequests) {
-    const current = next.hireRequests.find((row) => row.id === request.id);
-    if (
-      !current ||
-      current.owner !== request.owner ||
-      current.requestedBy !== request.requestedBy ||
-      current.templateId !== request.templateId ||
-      current.templateSha256 !== request.templateSha256 ||
-      JSON.stringify(current.fields) !== JSON.stringify(request.fields)
-    )
-      throw new ExpertError('Hire request identity and approved fields cannot be rewritten', 409);
-    if (!request.hireId && !request.reservation) continue;
-    if (
-      (request.hireId && current.hireId !== request.hireId) ||
-      (request.reservation &&
-        (!current.reservation ||
-          current.reservation.at !== request.reservation.at ||
-          (request.reservation.phase === 'session-bound' &&
-            (current.reservation.phase !== 'session-bound' ||
-              current.reservation.sessionId !== request.reservation.sessionId)))) ||
-      ['pending', 'declined', 'withdrawn'].includes(current.status)
-    )
-      throw new ExpertError('A linked hire approval cannot be cleared or replayed', 409);
-  }
-  const requestIds = new Set<string>();
-  for (const request of next.hireRequests) {
-    if (requestIds.has(request.id)) throw new ExpertError('Duplicate hire request identity', 409);
-    requestIds.add(request.id);
-    const old = previous.hireRequests.find((row) => row.id === request.id);
-    if (
-      request.reservation &&
-      !old?.reservation &&
-      (request.reservation.phase !== 'creation-issued' || request.status !== 'approving')
-    )
-      throw new ExpertError('A creation reservation must begin issued without an invented session identity', 409);
-    if (!request.hireId || request.hireId === old?.hireId) continue;
-    const hire = next.hires.find((row) => row.id === request.hireId);
-    if (
-      request.reservation?.phase !== 'session-bound' ||
-      !hire ||
-      hire.requestId !== request.id ||
-      hire.owner !== request.owner ||
-      hire.sessionId !== request.reservation.sessionId ||
-      hire.templateId !== request.templateId ||
-      hire.by !== 'owner' ||
-      !['approving', 'approved'].includes(request.status)
-    )
-      throw new ExpertError(
-        'A new hire approval link must match its reserved session, owner, template and request',
-        409
-      );
-  }
-  for (const hire of next.hires) {
-    if (hire.startup.phase === 'legacy' || !hire.requestId) continue;
-    const request = next.hireRequests.find((row) => row.id === hire.requestId);
-    if (
-      !request ||
-      request.hireId !== hire.id ||
-      request.owner !== hire.owner ||
-      request.reservation?.phase !== 'session-bound' ||
-      request.reservation.sessionId !== hire.sessionId ||
-      request.templateId !== hire.templateId
-    )
-      throw new ExpertError('A retained requested hire must match its exact approval reservation', 409);
-  }
+function refused(problem: NativeExpertsProblem | null | undefined): ExpertError {
+  return new ExpertError(problem?.message ?? 'Experts are unavailable', problem?.status ?? 503);
 }
-
-/** Validate one template body for `id`, or throw an ExpertError naming the field (never the matched text). */
-export function parseExpertTemplate(id: string, raw: unknown, now: number, previous?: ExpertTemplate): ExpertTemplate {
-  if (!EXPERT_ID_PATTERN.test(id))
-    throw new ExpertError('An expert id is lowercase letters, digits, - or _ (64 at most)');
-  const parsed = ExpertTemplateBodySchema.safeParse(raw);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    const field = issue?.path.join('.') || 'body';
-    throw new ExpertError(`${field}: ${issue?.message ?? 'invalid'}`);
-  }
-  const { id: bodyId, ...body } = parsed.data;
-  if (bodyId !== undefined && bodyId !== id) throw new ExpertError('The id in the body differs from the path');
-  const hit = findCredential(body);
-  if (hit) throw new ExpertError(`${hit}: looks like a credential; templates hold names only, never secrets`);
-  return { id, ...body, createdAt: previous?.createdAt ?? now, updatedAt: now };
-}
-
-export function parseExpertSettings(raw: unknown): ExpertSettings {
-  const parsed = ExpertSettingsSchema.safeParse(raw);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    throw new ExpertError(`${issue?.path.join('.') || 'body'}: ${issue?.message ?? 'invalid'}`);
-  }
-  return {
-    ...parsed.data,
-    hireDelegates: [...new Set(parsed.data.hireDelegates)],
-    hireEmployeeDelegates: [...new Set(parsed.data.hireEmployeeDelegates)],
-  };
-}
-
-const emptyState = (): ExpertState => ({
-  version: 2,
-  templates: [],
-  settings: ExpertSettingsSchema.parse({}),
-  hires: [],
-  hireRequests: [],
-});
 
 /**
- * One writer for `experts.json`. A missing file is seeded once from `seedDir` (when given); an
- * unreadable or invalid file is reported and never overwritten, so the owner's data is not lost.
+ * The hiring code's view of `experts.json` through the Rust store. It keeps no copy: `snapshot()`
+ * reads the checked state now on disk, and `update()` reads, changes that copy and replaces the
+ * file only if it still holds what was read, repeating on a fresh read otherwise. A damaged file is
+ * reported (503) and never overwritten. The Rust store applies the schema and the retained-hire
+ * rules to every write.
  */
 export class ExpertStore {
-  private state: ExpertState | undefined;
-  private chain: Promise<unknown> = Promise.resolve();
-  /** A rejected write can have renamed the file already. This process must not write stale cached state. */
+  /**
+   * A write of this process may or may not have reached the disk. The hiring code decides from
+   * this flag whether a failed step may be offered again, so it holds for the life of the process,
+   * as it always did.
+   */
   private writeUncertain = false;
+  /** The state a running change read; what `snapshot()` shows until that change is decided. */
+  private held: ExpertState | undefined;
 
   get storageUncertain(): boolean {
     return this.writeUncertain;
@@ -502,108 +294,52 @@ export class ExpertStore {
     private readonly now: () => number = Date.now
   ) {}
 
-  /** Load once (seeding a missing file); later calls return at once. Throws 503 on a damaged file. */
-  async load(): Promise<void> {
-    if (this.state) return;
-    const run = this.chain.then(async () => {
-      if (this.state) return;
-      let text: string | undefined;
-      try {
-        text = await fs.readFile(this.file, 'utf8');
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      }
-      if (text === undefined) {
-        const seeded = await this.seed();
-        if (seeded.templates.length) await writeCompanyStateFile(this.file, JSON.stringify(seeded, null, 2));
-        this.state = seeded;
-        return;
-      }
-      const parsed = (() => {
-        try {
-          const raw: unknown = JSON.parse(text);
-          const legacy = LegacyExpertStateSchema.safeParse(raw);
-          return ExpertStateSchema.safeParse(
-            legacy.success
-              ? {
-                  ...legacy.data,
-                  version: 2,
-                  hires: legacy.data.hires.map((hire) => ({ ...hire, startup: { phase: 'legacy' } })),
-                }
-              : raw
-          );
-        } catch {
-          return undefined;
-        }
-      })();
-      if (!parsed?.success)
-        throw new ExpertError(`${basename(this.file)} is damaged; fix or move it aside (nothing was changed)`, 503);
-      this.state = parsed.data;
-    });
-    this.chain = run.catch(() => {});
-    return run;
+  private read(): { state: ExpertState; text: string } {
+    const { state, problem } = nativeOffice().officeExpertsRead(dirname(this.file), this.seedDir, this.now());
+    if (problem || typeof state !== 'string') throw refused(problem);
+    return { state: JSON.parse(state) as ExpertState, text: state };
   }
 
-  private async seed(): Promise<ExpertState> {
-    const state = emptyState();
-    if (!this.seedDir) return state;
-    let names: string[];
-    try {
-      names = (await fs.readdir(this.seedDir)).filter((n) => n.endsWith('.json')).sort();
-    } catch {
-      return state;
-    }
-    for (const name of names) {
-      if (state.templates.length >= MAX_EXPERT_TEMPLATES) break;
-      try {
-        const raw = JSON.parse(await fs.readFile(join(this.seedDir, name), 'utf8')) as Record<string, unknown>;
-        const id = typeof raw?.id === 'string' ? raw.id : name.slice(0, -'.json'.length);
-        if (state.templates.some((t) => t.id === id)) continue;
-        state.templates.push(parseExpertTemplate(id, { ...raw, id }, this.now()));
-      } catch (error) {
-        console.error(`[experts] ignoring seed ${name}:`, error instanceof Error ? error.message : error);
-      }
-    }
-    return state;
+  /** Read the file now (seeding a missing one). Throws 503 on a damaged file. */
+  async load(): Promise<void> {
+    this.read();
   }
 
   snapshot(): ExpertState {
-    if (!this.state) throw new ExpertError('Expert templates are not loaded', 503);
-    return structuredClone(this.state);
+    return this.held ? structuredClone(this.held) : this.read().state;
   }
 
-  /** Publish only a confirmed write. A write rejection fences further writes until a fresh process reloads disk. */
+  /**
+   * Change the state on disk. `mutate` and `validateAuthority` run with no await before the
+   * replacement, so the authority checked is the authority published under. An unconfirmed write
+   * fences every later write of this process.
+   */
   async update<T>(mutate: (state: ExpertState) => T, validateAuthority: () => void = () => {}): Promise<T> {
-    await this.load();
-    const run = this.chain.then(async () => {
-      this.assertWritable();
-      validateAuthority();
-      const next = structuredClone(this.state!);
-      const result = mutate(next);
-      ExpertStateSchema.parse(next);
-      validateHireTransitions(this.state!, next);
-      let beforePublishRefusal: { proof: Error; cause: unknown } | undefined;
+    this.assertWritable();
+    for (let attempt = 0; attempt < MAX_REPLACE_ATTEMPTS; attempt++) {
+      const { state, text } = this.read();
+      let result: T;
+      let next: string;
+      this.held = state;
       try {
-        await writeCompanyStateFile(this.file, JSON.stringify(next, null, 2), () => {
-          try {
-            validateAuthority();
-          } catch (cause) {
-            // The canonical writer invokes this before rename. This exact private exception
-            // proves this publication was refused; no public flag/error text can stand in for it.
-            beforePublishRefusal = { proof: new Error('Expert publication authority refused'), cause };
-            throw beforePublishRefusal.proof;
-          }
-        });
-      } catch (error) {
-        if (beforePublishRefusal && error === beforePublishRefusal.proof) throw beforePublishRefusal.cause;
-        this.writeUncertain = true;
-        throw error;
+        validateAuthority();
+        const draft = structuredClone(state);
+        result = mutate(draft);
+        validateAuthority();
+        next = JSON.stringify(draft);
+      } finally {
+        this.held = undefined;
       }
-      this.state = next;
-      return structuredClone(result);
-    });
-    this.chain = run.catch(() => {});
-    return run;
+      const { replaced, problem } = nativeOffice().officeExpertsReplace(
+        dirname(this.file), this.seedDir, this.now(), text, next
+      );
+      if (problem) {
+        if (problem.uncertain) this.writeUncertain = true;
+        throw refused(problem);
+      }
+      if (replaced) return structuredClone(result);
+    }
+    throw new ExpertError('Experts kept changing while this change was saved (nothing was changed); try again', 503);
   }
 }
 

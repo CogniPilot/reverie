@@ -103,47 +103,6 @@ Object.assign(ReverieApp.prototype, {
     }
   },
 
-  // Remote auto-reconnect (COD-108)
-  _onRemoteSessionReconnected(data) {
-    const id = this.getShortId(data.sessionId);
-    this.showToast(`Remote session ${id} reconnected`, 'success');
-    // A successful reattach (the wake flow's own, or the watcher's) means the host is
-    // back: drop the "unreachable" banner without waiting out the poll interval.
-    if (this.activeSessionId === data.sessionId) this._pollHostReachability?.(true);
-  },
-
-  _onRemoteReconnectExhausted(data) {
-    const sessionId = data.sessionId;
-    const id = this.getShortId(sessionId);
-    // Auto-reconnect gave up after the bounded backoff. Surface a manual
-    // "Reconnect" affordance that re-triggers the attach path (force-reload the
-    // session, which re-runs the create/attach flow against the durable remote).
-    this.showToast(`Remote session ${id} dropped — auto-reconnect gave up`, 'error', {
-      duration: 15000,
-      action: {
-        label: 'Reconnect',
-        onClick: () => {
-          if (this.sessions && this.sessions.has(sessionId)) {
-            this.selectSession(sessionId, { forceReload: true });
-          } else {
-            this.showToast('Session no longer available', 'warning');
-          }
-        },
-      },
-    });
-  },
-
-
-  // Wake-on-LAN from user input on a sleeping remote host (see remote-wake.ts).
-  // ⚠️ The `remote:hostWaking` / `remote:hostWakeFailed` HANDLERS live in
-  // `host-wake-ui.js`, which owns the banner state. They are NOT redefined here:
-  // both files mix into `ReverieApp.prototype` and `host-wake-ui.js` is loaded
-  // later, so a second definition would silently shadow the banner update (and the
-  // toast would never fire — the exact silent no-op `sse-dispatch-table.test.ts`
-  // exists to prevent, which cannot see shadowing). The toasts are shown from the
-  // host-wake-ui handlers instead.
-
-
   // Bash tools
   _onBashToolStart(data) {
     this.handleBashToolStart(data.sessionId, data.tool);
@@ -6749,14 +6708,6 @@ Object.assign(ReverieApp.prototype, {
       const model = session ? (session.cliModel || '') : '';
       const modelShort = model.includes('opus') ? 'opus' : model.includes('sonnet') ? 'sonnet' : model.includes('haiku') ? 'haiku' : '';
 
-      // Ralph/Todo progress
-      const todoStats = session ? session.ralphTodoStats : null;
-      let todoHtml = '';
-      if (todoStats && todoStats.total > 0) {
-        const pct = Math.round((todoStats.completed / todoStats.total) * 100);
-        todoHtml = `<span class="process-stat todo-progress">${todoStats.completed}/${todoStats.total} (${pct}%)</span>`;
-      }
-
       // Format tokens
       let tokenHtml = '';
       if (tokens && tokens.total > 0) {
@@ -6785,7 +6736,6 @@ Object.assign(ReverieApp.prototype, {
             <div class="process-meta">
               ${tokenHtml}
               ${costHtml}
-              ${todoHtml}
               <span class="process-stat memory">${stats.memoryMB}MB</span>
               <span class="process-stat cpu">${stats.cpuPercent}%</span>
             </div>

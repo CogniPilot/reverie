@@ -183,9 +183,9 @@ const ID_ALT = IDS.join('|');
  * ⚠️ An earlier version of this guard matched `===` ONLY, and that was not a small gap: the
  * refactor it guards converted the `===` sites and left the negated ones, so 36
  * `mode !== '<id>'` branches survived it — 28 in session-routes.ts alone, including a
- * seven-mode chain auto-enabling Ralph under a comment asking the next person to keep it in
+ * seven-mode chain under a comment asking the next person to keep it in
  * step with a predicate BY HAND, while the sibling quick-start path already read
- * `capabilities.ralph`. A guard that sees half the shapes reports a count measured over the
+ * a capability. A guard that sees half the shapes reports a count measured over the
  * half it happens to catch.
  *
  * `switch`/`case` and `[...].includes(mode)` are here for the same reason: each is a way of
@@ -463,9 +463,9 @@ describe('declared-for-later fields', () => {
 
   it('still catches a read when there is one (anti-vacuity)', () => {
     // The check is only worth having if it fires, so prove it against a field that IS read.
-    // `capabilities.ralph` is live in session-routes; if this ever stops matching, the
+    // `capabilities.workDetect` is live in session.ts; if this ever stops matching, the
     // scanner has drifted and every assertion above is passing vacuously.
-    expect(outside).toMatch(/\.ralph\b/);
+    expect(outside).toMatch(/\.workDetect\b/);
     expect(DECLARED_FOR_LATER.length).toBeGreaterThan(0);
   });
 });

@@ -1,14 +1,10 @@
 /** Packaged controlplane-only Docker port. No HTTP-supplied endpoint or generic
  * command route. JSON creation avoids secret values in process argv.
  */
-import { execFile } from 'node:child_process';
 import { readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
-import { request, type ClientRequest } from 'node:http';
 import { DockerEmployeeContinuationError, noteDockerCommandSaid } from './docker-employee-continuation.js';
 import type { DockerTaskFailure } from './docker-continuation-task.js';
 import type { DockerSupersededHelperProof } from './docker-leftover-cleanup-data.js';
-import { classifyDockerResourceHelperFailure } from './docker-resource-helper-failure.js';
 import {
   prepareSeatDirectory,
   type DockerSeatDirectoryReceipt,
@@ -25,45 +21,27 @@ import {
   releaseOfficeNetwork,
   type OfficeNetwork,
 } from './docker-office-network.js';
-import { OFFICE_MODEL_OFFICE_LABEL, OFFICE_MODEL_PURPOSE } from './office-model-container.js';
+import { nativeOffice, type NativeDockerRunResult } from './owner-auth/native-module.js';
 import { probeWorkerTools, type DockerWorkerToolsProbeResult } from './docker-worker-tools-probe.js';
-/** The one configuration rejection whose cause the request itself can name: a
- * bind whose host folder does not exist. The Engine's text and the host path
- * are dropped; only the container-side target of the request's own mount that
- * the Engine named is kept. */
-export function missingBindTarget(body: Buffer, configuration: Readonly<Record<string, unknown>>): string | undefined {
-  let message: unknown;
+const CREATE_UNCONFIRMED = 'DOCKER_CONTINUATION_CREATE_UNCONFIRMED';
+
+async function confirmCreation(
+  request: InstanceType<ReturnType<typeof nativeOffice>['OfficeDockerCreate']>,
+  requireCurrent: () => void
+): Promise<string> {
+  let result;
   try {
-    message = (JSON.parse(body.toString('utf8')) as { message?: unknown } | null)?.message;
+    result = await request.issue();
   } catch {
-    return undefined;
+    throw new DockerEmployeeContinuationError(CREATE_UNCONFIRMED);
   }
-  const found =
-    typeof message === 'string' ? /bind source path does not exist: (\/[^\r\n\0]{0,4095})$/.exec(message) : null;
-  const mounts = (configuration.HostConfig as { Mounts?: unknown } | null | undefined)?.Mounts;
-  if (!found || !Array.isArray(mounts)) return undefined;
-  const targets = (mounts as Array<{ Type?: unknown; Source?: unknown; Target?: unknown } | null>).flatMap((mount) =>
-    mount?.Type === 'bind' && mount.Source === found[1] && typeof mount.Target === 'string' ? [mount.Target] : []
-  );
-  // eslint-disable-next-line no-control-regex
-  return targets[0] !== undefined && /^\/[^\u0000-\u001f\u007f]{0,4095}$/.test(targets[0]) ? targets[0] : undefined;
-}
-/** A completed rejection describes that response only. It grants no retry,
- * adoption or replacement authority; the continuation retains its issued fence. */
-function createFailure(status?: number, missingMountTarget?: string): DockerEmployeeContinuationError {
-  if (status === 400 && missingMountTarget !== undefined)
-    return new DockerEmployeeContinuationError('DOCKER_CONTINUATION_CREATE_BIND_SOURCE_MISSING', 409, {
-      cause: Object.freeze({ missingMountTarget }),
-    });
-  const code =
-    status === 400
-      ? 'DOCKER_CONTINUATION_CREATE_CONFIG_REJECTED'
-      : status === 404
-        ? 'DOCKER_CONTINUATION_CREATE_DEPENDENCY_MISSING'
-        : status === 409
-          ? 'DOCKER_CONTINUATION_CREATE_NAME_CONFLICT'
-          : 'DOCKER_CONTINUATION_CREATE_UNCONFIRMED';
-  return new DockerEmployeeContinuationError(code);
+  if (result.containerId !== undefined) {
+    requireCurrent();
+    return result.containerId;
+  }
+  const cause =
+    result.missingMountTarget === undefined ? undefined : Object.freeze({ missingMountTarget: result.missingMountTarget });
+  throw new DockerEmployeeContinuationError(result.code ?? CREATE_UNCONFIRMED, 409, cause && { cause });
 }
 export interface DockerEngineCommand {
   run(args: readonly string[], input?: string, timeoutMs?: number): Promise<string>;
@@ -109,7 +87,7 @@ export interface DockerEngineCommand {
   ): Promise<'removed' | 'absent'>;
   /** Whether an agent could be started and read in a laptop of this image, asked in one throwaway container of it
    * before any laptop is made from it (docker-worker-tools-probe.ts). Never throws for the image's sake. */
-  probeWorkerTools?(imageId: string, requireCurrent: () => void): Promise<DockerWorkerToolsProbeResult>;
+  probeWorkerTools?(imageId: string, requireCurrent: () => void, native?: boolean): Promise<DockerWorkerToolsProbeResult>;
   /** Removes one recorded laptop container that hosts only its own init. */
   removeIdleLaptop?(containerId: string, requireCurrent: () => void): Promise<void>;
   /** Stops (if running) and removes one container the owner asked to discard
@@ -233,10 +211,15 @@ export function dockerPoolCpuHelperRemovable(
 }
 // A pool helper is named only by the office's own repair, for an earlier
 // repair writer that a newer acknowledged one has superseded.
-const SUPERSEDED_HELPER_NAME = /^\/reverie-boxed-(?:ephemeral|identity|leaf-helper|pool-helper)-[a-f0-9]{64}$/,
+const SUPERSEDED_HELPER_NAME = /^\/reverie-boxed-(?:ephemeral|identity|leaf-helper|pool-helper|storage)-[a-f0-9]{64}$/,
+  STORAGE_HOLDER_NAME = /^\/reverie-boxed-storage-[a-f0-9]{64}$/,
   LAPTOP_IMAGE_TAG = /^reverie-boxed-(?:worker|source):[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/;
 /** Whether an inspected container is exactly the proven helper and has run to
- * its end. A created, running, paused, restarting or dead container is not. */
+ * its end. A created, running, paused, restarting or dead container is not.
+ *
+ * A storage holder is the one exception to "created": one that was created and never started ran nothing. Either
+ * way a holder is proved to carry only read-only bind mounts, so removing it (`rm` takes no `--volumes`) discards
+ * no data: it held directory handles, never the directories. */
 export function dockerSupersededHelperProven(
   row: {
     Id?: unknown;
@@ -244,13 +227,27 @@ export function dockerSupersededHelperProven(
     Image?: unknown;
     State?: Record<string, unknown> | null;
     Config?: { Labels?: Record<string, string> | null } | null;
+    Mounts?: unknown;
   } | null,
   containerId: string,
   proof: DockerSupersededHelperProof
 ): boolean {
   const expected = Object.entries(proof.labels),
     labels = row?.Config?.Labels ?? {},
-    state = row?.State;
+    state = row?.State,
+    holder = STORAGE_HOLDER_NAME.test(proof.name),
+    mounts = row?.Mounts;
+  if (
+    holder &&
+    !(
+      Array.isArray(mounts) &&
+      mounts.length <= 4 &&
+      mounts.every(
+        (mount) => !!mount && typeof mount === 'object' && mount.Type === 'bind' && mount.RW === false
+      )
+    )
+  )
+    return false;
   return (
     SUPERSEDED_HELPER_NAME.test(proof.name) &&
     expected.length >= 2 &&
@@ -262,7 +259,7 @@ export function dockerSupersededHelperProven(
     row?.Id === containerId &&
     row.Name === proof.name &&
     row.Image === proof.imageId &&
-    state?.Status === 'exited' &&
+    (state?.Status === 'exited' || (holder && state?.Status === 'created')) &&
     state.Running === false &&
     state.Paused === false &&
     state.Restarting === false &&
@@ -291,39 +288,16 @@ export function dockerLaptopContainerProven(
   );
 }
 const probeOrigin = Symbol('complete native read-only resource ESRCH');
-/** The whole stderr of a probe that only lost a process or thread while reading
- * it. An earlier helper prints the kernel's text alone; a later one may follow
- * it with the path it read and whose it was, in exactly this form. */
-const probeReadRace = new RegExp(
-  '^(?:BOXED_RESOURCE_IO: (?:No such process \\(os error 3\\)|No such file or directory \\(os error 2\\))' +
-    '(?: at (?:/[A-Za-z0-9._-]{1,255}){1,16})?' +
-    '(?: \\((?:box|(?:anchor|worker|member) [a-f0-9]{64}(?: task [1-9][0-9]{0,9})?)\\))?' +
-    '|BOXED_RESOURCE_PID_EXITED); effectIssued=false\\n$'
-);
-function probeArgs(args: readonly string[]): boolean {
-  return (
-    args.length >= 10 &&
-    args.length <= 512 &&
-    args[0] === 'exec' &&
-    /^[a-f0-9]{64}$/.test(args[1] ?? '') &&
-    args[2] === '/bin/reverie-docker-resources' &&
-    ['probe-pool', 'probe-worker'].includes(args[3] ?? '') &&
-    args.every((value) => typeof value === 'string' && value.length <= 4096 && !/[\r\n\0]/.test(value))
-  );
-}
-function probeDigest(args: readonly string[]): string {
-  return createHash('sha256').update(JSON.stringify(args)).digest('hex');
-}
 class ResourceProbeReadRace extends Error {
-  readonly #args: string;
+  readonly #args: readonly string[];
   constructor(origin: symbol, args: readonly string[]) {
     super('DOCKER_RESOURCE_PROBE_PROCESS_EXITED');
     if (origin !== probeOrigin) throw Error('Actual resource read required');
-    this.#args = probeDigest(args);
+    this.#args = args;
     Object.freeze(this);
   }
   matches(args: readonly string[]): boolean {
-    return this.#args === probeDigest(args);
+    return args.length === this.#args.length && this.#args.every((value, index) => value === args[index]);
   }
 }
 Object.freeze(ResourceProbeReadRace.prototype);
@@ -332,76 +306,59 @@ export function dockerResourceProbeRaceCode(error: unknown): 'DOCKER_RESOURCE_PR
   return error instanceof ResourceProbeReadRace ? 'DOCKER_RESOURCE_PROBE_PROCESS_EXITED' : undefined;
 }
 export function dockerResourceProbeReadRace(error: unknown, args: readonly string[]): boolean {
-  if (!(error instanceof ResourceProbeReadRace) || !probeArgs(args)) return false;
+  if (!(error instanceof ResourceProbeReadRace)) return false;
   try {
     return ResourceProbeReadRace.prototype.matches.call(error, args);
   } catch {
     return false;
   }
 }
+
+/** Keep the existing diagnostic shape for paired callers while Rust owns the process. */
+function dockerProcessError(result: NativeDockerRunResult, endpoint: string, args: readonly string[]): Error {
+  const cmd = ['/bin/docker', '--host', endpoint, ...args].join(' ');
+  if (result.status === 'spawn-error') {
+    return Object.assign(new Error('spawn /bin/docker ' + result.errno), { code: result.errno, cmd });
+  }
+  if (result.status === 'stdout-overflow' || result.status === 'stderr-overflow') {
+    const stream = result.status === 'stdout-overflow' ? 'stdout' : 'stderr';
+    return Object.assign(new RangeError(stream + ' maxBuffer length exceeded'), {
+      code: 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER',
+      cmd,
+    });
+  }
+  return Object.assign(new Error('Command failed: ' + cmd + '\n' + (result.stderr ?? '')), {
+    cmd,
+    code: result.exitCode ?? (result.status === 'io' ? 'EIO' : null),
+    killed: result.status === 'deadline',
+    signal: result.signal ?? null,
+  });
+}
+
 export class PackagedDockerEngineCommand implements DockerEngineCommand {
   constructor(private readonly endpoint = 'unix:///run/reverie-engine/docker.sock') {
     if (endpoint !== 'unix:///run/reverie-engine/docker.sock') throw Error('Fixed packaged Docker endpoint required');
   }
-  run(originalArgs: readonly string[], input?: string, timeoutMs = 30000): Promise<string> {
+  async run(originalArgs: readonly string[], input?: string, timeoutMs = 30000): Promise<string> {
     if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 30000)
-      return Promise.reject(Error('Invalid bounded Docker command deadline'));
+      throw Error('Invalid bounded Docker command deadline');
     const args = Object.freeze([...originalArgs]);
-    return new Promise((resolve, reject) => {
-      const child = execFile(
-        '/bin/docker',
-        ['--host', this.endpoint, ...args],
-        {
-          timeout: timeoutMs,
-          maxBuffer: 1024 * 1024,
-          encoding: 'utf8',
-          env: { PATH: process.env.PATH, HOME: process.env.HOME },
-        },
-        (error, stdout, stderr) => {
-          if (
-            error &&
-            error.code === 1 &&
-            error.killed === false &&
-            error.signal === null &&
-            input === undefined &&
-            stdout === '' &&
-            probeReadRace.test(stderr) &&
-            probeArgs(args)
-          )
-            reject(new ResourceProbeReadRace(probeOrigin, args));
-          else if (error) {
-            // What the command itself said goes with its rejection, for the office log only. A command that was
-            // handed private input on stdin is left out: whatever it printed may repeat that input.
-            if (input === undefined && typeof stderr === 'string') noteDockerCommandSaid(error, stderr);
-            reject(error);
-          } else resolve(stdout);
-        }
-      );
-      if (input !== undefined) {
-        child.stdin?.on('error', () => {});
-        child.stdin?.end(input);
-      }
-    });
+    const child = new (nativeOffice().OfficeDockerRun)(args, input, timeoutMs);
+    const result = await child.result();
+    const stdout = result.stdout ?? '',
+      stderr = result.stderr ?? '';
+    if (result.status === 'exited' && result.exitCode === 0) return stdout;
+    if (result.lostResourceProcess) throw new ResourceProbeReadRace(probeOrigin, args);
+    const error = dockerProcessError(result, this.endpoint, args);
+    // Stderr can repeat private stdin, so the office diagnostic only retains it for reads without stdin.
+    if (input === undefined) noteDockerCommandSaid(error, stderr);
+    throw error;
   }
   /** Reads the retained output of one exited helper and keeps only its class.
    * A failed helper prints nothing on stdout and one line on stderr; an Engine
    * error, any stdout or more output than one line can hold is `unknown`. */
   helperFailure(containerId: string): Promise<DockerTaskFailure> {
-    if (!/^[a-f0-9]{64}$/.test(containerId)) return Promise.reject(Error('Fixed resource helper container required'));
-    return new Promise((resolve) => {
-      execFile(
-        '/bin/docker',
-        ['--host', this.endpoint, 'container', 'logs', containerId],
-        {
-          timeout: 30000,
-          maxBuffer: 16384,
-          encoding: 'utf8',
-          env: { PATH: process.env.PATH, HOME: process.env.HOME },
-        },
-        (error, stdout, stderr) =>
-          resolve(error || stdout !== '' ? 'unknown' : classifyDockerResourceHelperFailure(stderr))
-      );
-    });
+    return nativeOffice().officeDockerHelperFailure(containerId);
   }
   async removeCreatedSource(name: string, containerId: string, requireCurrent: () => void): Promise<void> {
     if (!/^reverie-boxed-source-[a-f0-9]{64}$/.test(name) || !/^[a-f0-9]{64}$/.test(containerId))
@@ -533,8 +490,8 @@ export class PackagedDockerEngineCommand implements DockerEngineCommand {
   ): Promise<DockerNewEmployeeStorageReceipt> {
     return prepareNewEmployeeStorage(this, name, spec, requireCurrent);
   }
-  probeWorkerTools(imageId: string, requireCurrent: () => void): Promise<DockerWorkerToolsProbeResult> {
-    return probeWorkerTools(this, imageId, requireCurrent);
+  probeWorkerTools(imageId: string, requireCurrent: () => void, native = false): Promise<DockerWorkerToolsProbeResult> {
+    return probeWorkerTools(this, imageId, requireCurrent, undefined, undefined, native);
   }
   /** The office is the container this process runs in, as its own mount table names it. */
   async prepareOfficeNetwork(
@@ -704,128 +661,25 @@ export class PackagedDockerEngineCommand implements DockerEngineCommand {
     }
   }
   create(name: string, configuration: Readonly<Record<string, unknown>>, requireCurrent: () => void): Promise<string> {
-    if (!/^reverie-boxed-(?:(?:storage|anchor|pool|leaf)-)?[a-z0-9-]{1,100}$/.test(name))
-      throw Error('Fixed boxed destination name required');
-    return this.#post(name, configuration, requireCurrent);
+    return this.#post(name, configuration, false, requireCurrent);
   }
   /** Creates the office's model container (office-model-container.ts) under its one name: the office's own with
    * `-model` added, labelled with its purpose and its office. No other name or purpose is accepted here. */
   createOfficeModel(name: string, configuration: Readonly<Record<string, unknown>>): Promise<string> {
-    const labels = (configuration.Labels ?? {}) as Readonly<Record<string, unknown>>,
-      office = labels[OFFICE_MODEL_OFFICE_LABEL];
-    if (
-      typeof office !== 'string' ||
-      !/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/.test(office) ||
-      name !== office + '-model' ||
-      labels['org.reverie.purpose'] !== OFFICE_MODEL_PURPOSE
-    )
-      throw Error('Fixed office model container required');
-    return this.#post(name, configuration, () => {});
+    return this.#post(name, configuration, true, () => {});
   }
-  #post(name: string, configuration: Readonly<Record<string, unknown>>, requireCurrent: () => void): Promise<string> {
-    const body = Buffer.from(JSON.stringify(configuration));
-    if (body.length > 1024 * 1024) throw Error('Boxed Docker configuration exceeds bound');
+  #post(
+    name: string,
+    configuration: Readonly<Record<string, unknown>>,
+    officeModel: boolean,
+    requireCurrent: () => void
+  ): Promise<string> {
+    const request = new (nativeOffice().OfficeDockerCreate)(
+      name,
+      Buffer.from(JSON.stringify(configuration)),
+      officeModel
+    );
     requireCurrent();
-    return new Promise((resolve, reject) => {
-      let call: ClientRequest | undefined,
-        settled = false,
-        responseSeen = false;
-      const deadline = setTimeout(() => unknown(), 30000);
-      const rejectOnce = (error: unknown, destroy = false) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(deadline);
-        reject(error);
-        if (destroy) call?.destroy();
-      };
-      // Transport errors and incomplete responses never retain their raw text.
-      const unknown = () => rejectOnce(createFailure(), true);
-      try {
-        call = request(
-          {
-            socketPath: '/run/reverie-engine/docker.sock',
-            method: 'POST',
-            path: '/v1.45/containers/create?name=' + encodeURIComponent(name),
-            headers: { 'content-type': 'application/json', 'content-length': body.length },
-          },
-          (response) => {
-            responseSeen = true;
-            const chunks: Buffer[] = [];
-            let size = 0,
-              ended = false;
-            response.on('data', (chunk: Buffer) => {
-              if (settled) return;
-              if (!Buffer.isBuffer(chunk) || (size += chunk.length) > 65536) {
-                unknown();
-                return;
-              }
-              chunks.push(chunk);
-            });
-            response.on('error', unknown);
-            response.once('aborted', unknown);
-            response.once('close', () => {
-              if (!ended) unknown();
-            });
-            response.once('end', () => {
-              ended = true;
-              if (settled) return;
-              if (response.complete !== true) {
-                unknown();
-                return;
-              }
-              if (response.statusCode !== 201) {
-                rejectOnce(
-                  createFailure(
-                    response.statusCode,
-                    response.statusCode === 400 ? missingBindTarget(Buffer.concat(chunks), configuration) : undefined
-                  )
-                );
-                return;
-              }
-              let id: unknown;
-              try {
-                const bytes = Buffer.concat(chunks),
-                  text = bytes.toString('utf8');
-                if (!Buffer.from(text).equals(bytes)) throw Error('Invalid encoding');
-                const value = JSON.parse(text) as { Id?: unknown } | null;
-                id = value && !Array.isArray(value) ? value.Id : undefined;
-                if (typeof id !== 'string' || !/^[a-f0-9]{64}$/.test(id)) throw Error('Invalid identifier');
-              } catch {
-                unknown();
-                return;
-              }
-              try {
-                requireCurrent();
-              } catch (cause) {
-                rejectOnce(cause);
-                return;
-              }
-              settled = true;
-              clearTimeout(deadline);
-              resolve(id as string);
-            });
-          }
-        );
-        call.on('error', unknown);
-        call.once('close', () => {
-          if (!responseSeen) unknown();
-        });
-        call.setTimeout(30000, unknown);
-      } catch {
-        unknown();
-        return;
-      }
-      try {
-        requireCurrent();
-      } catch (cause) {
-        rejectOnce(cause, true);
-        return;
-      }
-      try {
-        call.end(body);
-      } catch {
-        unknown();
-      }
-    });
+    return confirmCreation(request, requireCurrent);
   }
 }

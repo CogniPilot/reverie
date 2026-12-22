@@ -339,6 +339,18 @@ export const CompanySettingsSchema = z.object({
    */
   acceptStorageRenumbering: z.boolean().optional(),
   /**
+   * The owner's standing answer when a resumed Claude conversation was started under another account, as after a
+   * plan move between two Claude accounts (`cross-account-resume-policy.ts`). Absent or `copy`: the office copies
+   * the conversation to the new account and continues; the move to that account is the owner's consent. `ask`, an
+   * explicit opt-in: the office types nothing and reports the question, which the supervisor escalates.
+   */
+  crossAccountResume: z.enum(['ask', 'copy']).optional(),
+  /** The same answer for single employees, by employee id. It wins over `crossAccountResume`. */
+  crossAccountResumeByEmployee: z
+    .record(z.string().uuid(), z.enum(['ask', 'copy']))
+    .refine((value) => Object.keys(value).length <= 256, 'At most 256 employees')
+    .optional(),
+  /**
    * The owner's standing defaults for a laptop. An employee who has no approved resource limits, or no laptop layout
    * on record, is given what the owner already approved for the other employees: the most restrictive of their
    * limits, and the layout all of their laptops share (docker-standing-defaults.ts). Nothing is given that some

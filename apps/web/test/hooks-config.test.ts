@@ -50,6 +50,7 @@ import {
   writeHooksConfig,
 } from '../src/hooks-config.js';
 
+import { startBehindFront } from './helpers/front.js';
 describe('generateHooksConfig', () => {
   it('should return an object with hooks key', () => {
     const config = generateHooksConfig();
@@ -888,7 +889,7 @@ describe('Hook Event API', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
 
     // Create a test session
@@ -1070,7 +1071,7 @@ describe('Hook Data Sanitization', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
 
     // Create a test session

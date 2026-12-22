@@ -103,7 +103,6 @@ function makeSession(id, name, mode, status, extra = {}) {
     totalCost: mode === 'claude' ? 0.12 : 0,
     inputTokens: mode === 'claude' ? 18000 : 0,
     outputTokens: mode === 'claude' ? 11500 : 0,
-    ralphEnabled: false,
     niceEnabled: false,
     niceValue: 10,
     color: 'default',
@@ -132,37 +131,16 @@ function makeSession(id, name, mode, status, extra = {}) {
     },
     autoClear: { enabled: false, threshold: 140000 },
     nice: { enabled: false, niceValue: 10 },
-    ralphLoop: null,
-    ralphTodos: [],
-    ralphTodoStats: { total: 0, completed: 0, percentComplete: 0 },
-    respawnEnabled: false,
-    respawnConfig: null,
-    respawn: null,
     claudeSessionId: `claude-${id}`,
     ...extra,
   };
 }
 
 function buildInitPayload(sessions) {
-  const respawnStatus = {};
-  for (const s of sessions) {
-    respawnStatus[s.id] = {
-      state: 'idle',
-      cycleCount: 0,
-      lastActivityTime: Date.now(),
-      timeSinceActivity: 0,
-      promptDetected: false,
-      workingDetected: false,
-      detection: {},
-      config: null,
-    };
-  }
-
   return {
     version: '0.1651',
     sessions,
     scheduledRuns: [],
-    respawnStatus,
     globalStats: {
       totalInputTokens: 145000,
       totalOutputTokens: 87000,
@@ -388,10 +366,6 @@ async function injectState(page, initPayload, terminalContent, activeSessionId) 
     const indicator = document.getElementById('connectionIndicator');
     if (indicator) indicator.remove();
 
-    // Hide respawn banner
-    const respawnBanner = document.getElementById('respawnBanner');
-    if (respawnBanner) respawnBanner.style.display = 'none';
-
     // Mock CPU/MEM stats
     const statsEl = document.getElementById('headerSystemStats');
     if (statsEl) {
@@ -483,8 +457,6 @@ async function captureDesktopWelcome(browser) {
       }
       const indicator = document.getElementById('connectionIndicator');
       if (indicator) indicator.remove();
-      const respawnBanner = document.getElementById('respawnBanner');
-      if (respawnBanner) respawnBanner.style.display = 'none';
 
       // Mock stats
       const statsEl = document.getElementById('headerSystemStats');

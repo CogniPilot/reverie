@@ -1,9 +1,28 @@
 //! Temporary Node transport for the native weekly chat archive.
 use napi::{Env, Task, bindgen_prelude::AsyncTask};
 use napi_derive::napi;
-use reverie_store::chat_archive::{Archive, ArchivedMessage, LegacyBatch, Week};
+use reverie_store::chat_archive::{Archive, ArchivedMessage, LegacyBatch, Week, chat_calendar};
 use serde::Deserialize;
 use std::{fmt::Display, sync::Arc};
+
+#[napi(object)]
+pub struct ChatCalendar {
+    pub day: String,
+    pub week: String,
+}
+
+#[napi]
+pub fn office_chat_calendar(at: f64, time_zone: Option<String>) -> napi::Result<ChatCalendar> {
+    if !at.is_finite() {
+        return Err(napi::Error::from_reason("Invalid chat timestamp"));
+    }
+    let calendar =
+        chat_calendar(at as i64, time_zone.as_deref().unwrap_or("UTC")).map_err(native_error)?;
+    Ok(ChatCalendar {
+        day: calendar.day,
+        week: calendar.week,
+    })
+}
 
 #[napi]
 pub struct OfficeChatArchive {

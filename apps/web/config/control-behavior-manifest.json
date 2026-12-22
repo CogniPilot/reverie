@@ -65,7 +65,6 @@
     "src/web/public/notification-manager.js",
     "src/web/public/office.html",
     "src/web/public/office.js",
-    "src/web/public/orchestrator-panel.js",
     "src/web/public/owner-login-guard.js",
     "src/web/public/owner-terminal-ui.js",
     "src/web/public/panels-ui.js",
@@ -75,11 +74,9 @@
     "src/web/public/plans.html",
     "src/web/public/previews.html",
     "src/web/public/previews.js",
-    "src/web/public/ralph-panel.js",
-    "src/web/public/ralph-wizard.js",
     "src/web/public/readmymind-ui.js",
     "src/web/public/reboot-restore-ui.js",
-    "src/web/public/respawn-ui.js",
+    "src/web/public/run-summary-ui.js",
     "src/web/public/sanitize-html.js",
     "src/web/public/session-lineage.js",
     "src/web/public/session-switcher.js",
@@ -114,7 +111,7 @@
       "title": "reconciles actual mux metadata independently after a lost reply and ignores an older repair acknowledgement",
       "assertions": [
         "expect(denied.status()).toBe(401)",
-        "expect(metadataRenames()).toBe(beforeRefusals)",
+        "expect(metadataPublications()).toBe(beforeRefusals)",
         "await phone.getByRole('button', { name: 'Reconcile current metadata', exact: true }).click()",
         "expect(writes).toBe(1)",
         "await phone.getByRole('button', { name: 'Refresh metadata status', exact: true }).click()",
@@ -123,7 +120,7 @@
         "expect(await phone.locator('#mainStatePublicationNotice').isVisible()).toBe(true)",
         "expect(writes).toBe(3)"
       ],
-      "outcome": "An actual original manager metadata rename loses its response. Real authenticated GET/SSE expose a separate incident; owner repair commits before its reply is lost, and explicit readback resolves it without replay. A delayed older repair ACK cannot clear the newer incident. Metadata reconciliation leaves an independent actual main-state publication fence intact; all synthetic employees remain OFF with no provider/input effects."
+      "outcome": "An actual original manager metadata publication loses its response. Real authenticated GET/SSE expose a separate incident; owner repair commits before its reply is lost, and explicit readback resolves it without replay. A delayed older repair ACK cannot clear the newer incident. Metadata reconciliation leaves an independent actual main-state publication fence intact; all synthetic employees remain OFF with no provider/input effects."
     },
     "office.owner-details.persisted": {
       "test": "test/office-server.browser.test.ts",
@@ -3694,10 +3691,6 @@
       "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: notification-manager.js"
     },
     {
-      "declaration": "src/web/public/index.html::external-script::orchestrator-panel.js",
-      "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: orchestrator-panel.js"
-    },
-    {
       "declaration": "src/web/public/index.html::external-script::owner-login-guard.js",
       "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: owner-login-guard.js"
     },
@@ -3710,14 +3703,6 @@
       "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: panels-ui.js"
     },
     {
-      "declaration": "src/web/public/index.html::external-script::ralph-panel.js",
-      "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: ralph-panel.js"
-    },
-    {
-      "declaration": "src/web/public/index.html::external-script::ralph-wizard.js",
-      "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: ralph-wizard.js"
-    },
-    {
       "declaration": "src/web/public/index.html::external-script::readmymind-ui.js",
       "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: readmymind-ui.js"
     },
@@ -3726,8 +3711,8 @@
       "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: reboot-restore-ui.js"
     },
     {
-      "declaration": "src/web/public/index.html::external-script::respawn-ui.js",
-      "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: respawn-ui.js"
+      "declaration": "src/web/public/index.html::external-script::run-summary-ui.js",
+      "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: run-summary-ui.js"
     },
     {
       "declaration": "src/web/public/index.html::external-script::sanitize-html.js",
@@ -3858,10 +3843,6 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:0135f45d38a8::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:021034ee8b0b::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
@@ -3879,10 +3860,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::button:0ac1da0cc439::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:0bd3d9a96c0a::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -3926,23 +3903,11 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:1aa3970fd97a::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:1c8c0c3f2fa8::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:1d8b4cd50029::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:1e155f27b208::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:1f508d51d8ed::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -3963,10 +3928,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::button:283fa13b802d::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:2877ca8b1da7::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4003,10 +3964,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::button:30fd2e5e8fe1::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:31a49a3a89c0::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4074,15 +4031,7 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:51513f7b1331::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:5184a5ba7be0::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:535c7f4e8f67::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4106,10 +4055,6 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:5820b061b522::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:583fc6a92293::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
@@ -4123,10 +4068,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::button:5a94b305b279::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:5acab064899a::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4174,18 +4115,6 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:690aebf643ec::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:717dc3b937d0::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:731205797da2::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:73957762b3e0::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
@@ -4215,10 +4144,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::button:7dd5929d3ebb::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:803a725bbfe2::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4254,31 +4179,11 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:8e4a32156544::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:8f0d43006281::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:8f847ea23930::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:9203c7874fa8::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:9617cdae1709::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:97ecd155401f::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:98c84815cc58::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4307,10 +4212,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::button:9f052fcfe452::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:a0de966e7c62::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4350,10 +4251,6 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:a98e1ef2bcfb::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:aaa56f70d0e2::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
@@ -4378,10 +4275,6 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:af79cce97d75::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:approvalsBtn::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
@@ -4402,10 +4295,6 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:b14a309597bd::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:b2d7a7801b4b::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
@@ -4422,19 +4311,7 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:b7a5ba852177::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:b7dbad9bedb0::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:bc4d533cb5fd::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:bd8d8498ff40::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4443,10 +4320,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::button:beafc25b00fe::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:bf547b45e004::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4526,14 +4399,6 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:cdfefe0ac052::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:cdfefe0ac052::2",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:cff23f5b1388::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
@@ -4554,27 +4419,7 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:d023782ba236::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:d19424531cc2::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:d24e809b56ea::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:d514c28ff760::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:d52c3674483e::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:d53cef7dd6a2::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4607,14 +4452,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::button:doctorRunBtn::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:e142900b4f73::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:e354544c66e8::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4659,10 +4496,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::button:ee3f252221eb::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:f0e438610c6d::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4754,15 +4587,7 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::button:modalEnableRespawnBtn::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::button:modalSessionPathCopy::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:modalStopRespawnBtn::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -4783,30 +4608,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::button:pushSubscribeBtn::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:ralphBackBtn::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:ralphDetachBtn::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:ralphMenuBtn::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:ralphNextBtn::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:ralphRollbackBtn::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:ralphStartBtn::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -5083,10 +4884,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::input:appSettingsPushEnabled::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:appSettingsRalphEnabled::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -5430,35 +5227,19 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::input:eventRalphAudio::1",
+      "declaration": "src/web/public/index.html::html::input:eventAutoClearAudio::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::input:eventRalphBrowser::1",
+      "declaration": "src/web/public/index.html::html::input:eventAutoClearBrowser::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::input:eventRalphEnabled::1",
+      "declaration": "src/web/public/index.html::html::input:eventAutoClearEnabled::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::input:eventRalphPush::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:eventRespawnAudio::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:eventRespawnBrowser::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:eventRespawnEnabled::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:eventRespawnPush::1",
+      "declaration": "src/web/public/index.html::html::input:eventAutoClearPush::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -5558,42 +5339,6 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::input:modalRalphEnabled::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:modalRalphMaxIterations::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:modalRalphMaxTodos::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:modalRalphPhrase::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:modalRalphTodoExpiration::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:modalRespawnAutoAccept::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:modalRespawnDuration::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:modalRespawnSendClear::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:modalRespawnSendInit::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::input:modalSessionName::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
@@ -5618,14 +5363,6 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::input:presetDescriptionInput::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:presetNameInput::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::input:quickDockerCpus::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
@@ -5647,18 +5384,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::input:quickStartCaseSearch::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:ralphAutoStartStep2::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:ralphCompletionPhrase::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:ralphEnableRespawn::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -5978,14 +5703,6 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::select:ralphCaseSelect::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::select:respawnPresetSelect::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::select:schAction::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
@@ -6078,23 +5795,7 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
-      "declaration": "src/web/public/index.html::html::summary:ffbaafa6f104::6",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
       "declaration": "src/web/public/index.html::html::textarea:cjkInput::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::textarea:modalRespawnKickstart::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::textarea:modalRespawnPrompt::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::textarea:ralphTaskDescription::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -7114,18 +6815,6 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; discovered source does not qualify this control."
     },
     {
-      "declaration": "src/web/public/orchestrator-panel.js::_renderOrchestratorActions::btn::embedded-control-markup:e7e20ea2b215",
-      "reason": "Detection gap: embedded-control-markup:e7e20ea2b215"
-    },
-    {
-      "declaration": "src/web/public/orchestrator-panel.js::_renderOrchestratorPhase::inline::embedded-control-markup:3a707259e19d",
-      "reason": "Detection gap: embedded-control-markup:3a707259e19d"
-    },
-    {
-      "declaration": "src/web/public/orchestrator-panel.js::_renderOrchestratorPhase::inline::embedded-control-markup:a8acd340a7dd",
-      "reason": "Detection gap: embedded-control-markup:a8acd340a7dd"
-    },
-    {
       "declaration": "src/web/public/owner-terminal-ui.js::connect::key::button:[binding label]",
       "reason": "No reviewed declaration-to-scenario behavioral contract; discovered source does not qualify this control."
     },
@@ -7154,8 +6843,8 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; discovered source does not qualify this control."
     },
     {
-      "declaration": "src/web/public/panels-ui.js::_renderMuxSessionsImmediate::inline::embedded-control-markup:fc7310c34979",
-      "reason": "Detection gap: embedded-control-markup:fc7310c34979"
+      "declaration": "src/web/public/panels-ui.js::_renderMuxSessionsImmediate::inline::embedded-control-markup:8f61de54ebce",
+      "reason": "Detection gap: embedded-control-markup:8f61de54ebce"
     },
     {
       "declaration": "src/web/public/panels-ui.js::_renderSubagentPanelImmediate::inline::embedded-control-markup:27bcee7d6eb6",
@@ -7386,39 +7075,11 @@
       "reason": "Detection gap: dynamic-constructor:9332ac7d5042"
     },
     {
-      "declaration": "src/web/public/ralph-panel.js::createRalphTaskCard::completeBtn::button:[binding label]",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; discovered source does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/ralph-panel.js::createRalphTaskCard::reopenBtn::button:[binding label]",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; discovered source does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/ralph-panel.js::createRalphTaskCard::retryBtn::button:[binding label]",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; discovered source does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/ralph-panel.js::showFixPlanModal::inline::embedded-control-markup:0a265b88f861",
-      "reason": "Detection gap: embedded-control-markup:0a265b88f861"
-    },
-    {
-      "declaration": "src/web/public/ralph-panel.js::showPlanHistoryModal::inline::embedded-control-markup:e3d3ece49db1",
-      "reason": "Detection gap: embedded-control-markup:e3d3ece49db1"
-    },
-    {
-      "declaration": "src/web/public/ralph-wizard.js::renderPlanChecklist::inline::embedded-control-markup:b975d0dc5d17",
-      "reason": "Detection gap: embedded-control-markup:b975d0dc5d17"
-    },
-    {
-      "declaration": "src/web/public/ralph-wizard.js::updateExistingPlanUI::inline::embedded-control-markup:a57d10c6a586",
-      "reason": "Detection gap: embedded-control-markup:a57d10c6a586"
-    },
-    {
       "declaration": "src/web/public/readmymind-ui.js::_rmmRender::row::button:[binding label]",
       "reason": "No reviewed declaration-to-scenario behavioral contract; discovered source does not qualify this control."
     },
     {
-      "declaration": "src/web/public/respawn-ui.js::downloadFile::a::a:[binding label]",
+      "declaration": "src/web/public/run-summary-ui.js::downloadFile::a::a:[binding label]",
       "reason": "No reviewed declaration-to-scenario behavioral contract; discovered source does not qualify this control."
     },
     {
@@ -7776,9 +7437,13 @@
     {
       "declaration": "src/web/public/index.html::external-script::docker-employee-recovery.js",
       "reason": "Detection gap: script dependency. The shipped dependency and actual module DOM initialization are checked by docker-recovery.script-dependency; real browser startup remains separately required."
+    },
+    {
+      "declaration": "src/web/public/index.html::html::button:95870dd67a7e::1",
+      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     }
   ],
-  "gapBudget": 1480,
+  "gapBudget": 1397,
   "limitations": [
     "This source ratchet recognizes named button/el/literalText/createElement constructors, static HTML tags and inline JavaScript. It is not an exhaustive JavaScript renderer analysis. Static explicitly focusable role=separator handles are inventoried as controls; other structural or runtime-generated roles remain outside this recognition.",
     "Dynamic labels/tags, embedded markup, semantic roles, duplicate declarations and external script dependencies remain explicit detection gaps, never inferred coverage.",

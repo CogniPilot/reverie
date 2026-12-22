@@ -10,16 +10,17 @@ import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { flattenOwnerSessionOrder, type TabLayout } from '../src/tab-layout.js';
 import { WebServer } from '../src/web/server.js';
 import { SseEvent } from '../src/web/sse-events.js';
-import type {Session} from '../src/session.js';
+import { Session } from '../src/session.js';
 import { StoreHold } from '../src/held-store.js';
 
+import { startBehindFront } from './helpers/front.js';
 describe('Stable HTTP contract (live server)', () => {
   let server: WebServer;
   let base: string;
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     base = `http://localhost:${server.boundPort}`;
   });
 
@@ -41,6 +42,48 @@ describe('Stable HTTP contract (live server)', () => {
     const body = await res.json();
     expect(body.data.sessionOrder).toEqual([]);
     expect(body.data).not.toHaveProperty('tabLayouts');
+  });
+
+  it('serves the native light session view on list, detail, and status reads', async () => {
+    const session = new Session({ workingDir: process.cwd(), mode: 'shell', name: 'Read fixture',
+      envOverrides: { OPENCODE_TEST_SECRET: 'private fixture value' } });
+    session.restoreTokens(17, 5, 0.125);
+    session.setAutoClear(true, 12_000);
+    session.setNice({ enabled: true, niceValue: -7 });
+    const internals = server as unknown as {
+      sessions: Map<string, Session>; cachedLightState: unknown; cachedSessionsList: unknown;
+    };
+    const resetCaches = () => {
+      internals.cachedLightState = null;
+      internals.cachedSessionsList = null;
+    };
+    internals.sessions.set(session.id, session);
+    resetCaches();
+    try {
+      const detail = await fetch(`${base}/api/v1/sessions/${session.id}`);
+      expect(detail.status).toBe(200);
+      const { data: row } = await detail.json();
+      expect(row).toMatchObject({
+        id: session.id, name: 'Read fixture', claudeSessionId: session.claudeSessionId,
+        watching: null, paneDialog: null, totalCost: 0.125, messageCount: 0,
+        bufferStats: { terminalBufferSize: 0, textOutputSize: 0, messageCount: 0 },
+        tokens: { input: 17, output: 5, total: 22 },
+        autoClear: { enabled: true, threshold: 12_000 },
+        nice: { enabled: true, niceValue: -7 },
+        taskStats: { total: 0, running: 0, completed: 0, failed: 0 }, taskTree: [],
+      });
+      for (const key of ['envOverrides', '__envOverrides', 'textOutput', 'terminalBuffer'])
+        expect(row).not.toHaveProperty(key);
+      expect(JSON.stringify(row)).not.toContain('private fixture value');
+      const listed = await fetch(`${base}/api/sessions`);
+      expect((await listed.json()).data).toContainEqual(row);
+      const status = await fetch(`${base}/api/status`);
+      expect((await status.json()).data.sessions).toContainEqual(row);
+    } finally {
+      internals.sessions.delete(session.id);
+      resetCaches();
+      await session.stop();
+    }
   });
 
   it('filters status order for regular users while admins and single-user mode retain the global projection', () => {

@@ -14,6 +14,8 @@ mod goal_mounts;
 #[cfg(target_os = "linux")]
 mod operations;
 #[cfg(target_os = "linux")]
+mod provider_view;
+#[cfg(target_os = "linux")]
 mod scope;
 #[cfg(target_os = "linux")]
 mod storage;
@@ -44,6 +46,9 @@ fn main() -> std::process::ExitCode {
             operations::configure_pool_cpu_max(&mut files, &input)
         }
         Command::ProbeWorker(input) => operations::probe_worker(&mut files, &input),
+        Command::ProviderView(input) => provider_view::run(input),
+        Command::ProbeProviderTools => provider_view::probe_tools(),
+        Command::ObserveInit => provider_view::observe_init(&mut files),
         Command::ConfigureHigh(input) => operations::configure_high(&mut files, &input),
         Command::RestoreHigh(input) => operations::restore_high(&mut files, &input),
         Command::ConfigureMemoryHigh(input) => {

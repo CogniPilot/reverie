@@ -104,6 +104,14 @@ describe('TaskTracker', () => {
       expect(task?.subagentType).toBe('general');
     });
 
+    it('preserves the UTF-16 boundary in a truncated prompt preview', () => {
+      const prompt = `${'a'.repeat(49)}🙂 more`;
+      tracker.processMessage({ message: { content: [
+        { type: 'tool_use', id: 'preview', name: 'Task', input: { prompt } },
+      ] } });
+      expect(tracker.getTask('preview')?.description).toBe(prompt.substring(0, 50));
+    });
+
     it('should not process non-Task tool_use', () => {
       tracker.processMessage({
         message: {
@@ -604,9 +612,7 @@ describe('TaskTracker', () => {
   });
 
   describe('Cleanup Logic', () => {
-    it('should cleanup old pending tool uses', () => {
-      // This tests the internal cleanup mechanism
-      // We simulate creating many pending tool uses
+    it('keeps running tasks beyond the completed-task retention limit', () => {
       for (let i = 0; i < 150; i++) {
         tracker.processMessage({
           message: {
@@ -620,9 +626,7 @@ describe('TaskTracker', () => {
         });
       }
 
-      // Even with 150 tasks created, pending tool uses should be limited
-      // (The actual limit is MAX_PENDING_TOOL_USES = 100)
-      expect(tracker.getAllTasks().size).toBeGreaterThan(0);
+      expect(tracker.getAllTasks().size).toBe(150);
     });
 
     it('should cleanup old completed tasks', () => {

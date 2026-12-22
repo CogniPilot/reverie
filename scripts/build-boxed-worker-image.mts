@@ -124,6 +124,9 @@ export function qualifiedImage(value: unknown): Image {
  * built with. The office and the deployment tool make no laptop from an image
  * without it: such an image has no tmux, so no agent can be started in it. */
 export const WORKER_TOOLS_LABEL = "org.reverie.worker-tools.manifest";
+export const WORKER_PROVIDER_PROBE_LABEL = "org.reverie.worker-provider-probe";
+export const WORKER_PLAN_INIT_PROBE_LABEL = "org.reverie.worker-plan-init-probe";
+export const WORKER_PLAN_SOURCE_READ_LABEL = "org.reverie.worker-plan-source-read";
 export function verifyOverlay(
   base: Image,
   target: Image,
@@ -141,6 +144,9 @@ export function verifyOverlay(
       ...(base.Config.Labels as ObjectData | undefined),
       "org.reverie.worker-client.manifest": manifest,
       [WORKER_TOOLS_LABEL]: toolsManifest,
+      [WORKER_PROVIDER_PROBE_LABEL]: "v1",
+      [WORKER_PLAN_INIT_PROBE_LABEL]: "v1",
+      [WORKER_PLAN_SOURCE_READ_LABEL]: "v1",
     },
   };
   assert(
@@ -524,6 +530,16 @@ export async function build(argv: string[]): Promise<void> {
       (await image(baseId)).Id === baseId,
   );
   verifyOverlay(base, target, manifest, toolsDigest);
+  const init = object(JSON.parse(await command([
+    "run", "--rm", "--network=none", "--read-only", "--cap-drop=ALL",
+    "--security-opt=no-new-privileges", "--user=65534:65534", "--no-healthcheck",
+    "--entrypoint", "/opt/reverie-worker-tools/reverie-docker-resources", id, "observe-init",
+  ])));
+  assert(
+    Object.keys(init).length === 1 && typeof init.startTicks === "string" &&
+      /^[1-9][0-9]{0,19}$/.test(init.startTicks),
+    "Image native plan init probe refused qualification",
+  );
   writePrivate(path.join(evidence, "result.json"), {
     qualified: true,
     baseImageId: baseId,

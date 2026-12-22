@@ -16,3 +16,6 @@ ENV TERMINFO_DIRS=/opt/reverie-worker-tools/share/terminfo
 ENV LOCALE_ARCHIVE=/opt/reverie-worker-tools/share/locale/locale-archive
 LABEL org.reverie.worker-client.manifest=${REVERIE_CLIENT_MANIFEST}
 LABEL org.reverie.worker-tools.manifest=${REVERIE_TOOLS_MANIFEST}
+LABEL org.reverie.worker-provider-probe=v1
+LABEL org.reverie.worker-plan-init-probe=v1
+LABEL org.reverie.worker-plan-source-read=v1

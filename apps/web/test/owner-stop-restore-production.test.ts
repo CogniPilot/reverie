@@ -48,14 +48,27 @@ describe('unknown stop protection through actual production restoreMuxSessions',
   // Server.stop persists toState without killing the native pane. restoreMuxSessions makes a new Session with the
   // same mux/session id and saved recipe. Execute that actual Session constructor/serialization boundary, without
   // starting a real website, provider, tmux, broker or model. The fake remote request remains accepted and unsettled.
+  f.session.setColor('red');
+  f.session.setPinned(true);
+  f.session.imageWatcherEnabled = true;
+  f.session.restoreTokens(21, 9, 0.42);
   const saved=f.session.toState();
   // Invoke the actual production restoreMuxSessions constructor/wiring, with external effects replaced by owned fixtures.
   const server=Object.create(WebServer.prototype) as any;
   const muxRecord={sessionId:f.session.id,muxName:'reverie-owned',pid:41,workingDir:saved.workingDir,mode:saved.mode,name:saved.name};
-  Object.assign(f.mux,{reconcileSessions:vi.fn(async()=>({alive:[f.session.id],dead:[],discovered:[]})),getSessions:vi.fn(()=>[muxRecord]),startStatsCollection:vi.fn()});
-  Object.assign(server,{mux:f.mux,sessions:new Map(),store:{getSession:()=>saved},lastRecordedTokens:new Map(),respawnControllers:new Map(),
+  Object.assign(f.mux,{reconcileSessions:vi.fn(async()=>({alive:[f.session.id],dead:[],discovered:[]})),getSessions:vi.fn(()=>[muxRecord])});
+  Object.assign(server,{mux:f.mux,terminals:{statsStart:vi.fn(async()=>{})},sessions:new Map(),store:{getSession:()=>saved},lastRecordedTokens:new Map(),
    planRebootRestoreOffer:vi.fn(async()=>{}),getClaudeModeConfig:vi.fn(async()=>({claudeMode:'default',allowedTools:[]})),
-   setupSessionListeners:vi.fn(async()=>{}),persistSessionState:vi.fn(),ensureHooksForRecoveredWorkspaces:vi.fn(async()=>{})});
+   setupSessionListeners: vi.fn(async (session: Session) => {
+    expect(session.toState()).toMatchObject({
+     color: 'red',
+     pinned: true,
+     pinnedAt: saved.pinnedAt,
+     imageWatcherEnabled: true,
+     inputTokens: 21,
+     outputTokens: 9,
+    });
+   }),persistSessionState:vi.fn(),ensureHooksForRecoveredWorkspaces:vi.fn(async()=>{})});
   vi.spyOn(Session.prototype,'startInteractive').mockResolvedValue(undefined);
   expect(await server.restoreMuxSessions()).toBe(true);
   const restored=server.sessions.get(f.session.id) as Session;expect(restored).toBeInstanceOf(Session);

@@ -11,6 +11,12 @@ pub enum ParseError {
     Depth,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UniqueParseError {
+    Json(ParseError),
+    DuplicateKey,
+}
+
 /// One open container. Levels past the bound keep no contents.
 enum Level {
     Array(Vec<Value>),
@@ -31,6 +37,7 @@ struct Parser<'a> {
     levels: Vec<Level>,
     max_depth: usize,
     too_deep: bool,
+    duplicate: Option<bool>,
 }
 
 /// What attaching a value to its container left the parser expecting.
@@ -43,23 +50,91 @@ enum Attached {
 
 /// Parses `text` as `JSON.parse` does, refusing nesting deeper than `max_depth` containers.
 pub fn parse(text: &str, max_depth: usize) -> Result<Value, ParseError> {
+    parse_with_policy(text, max_depth, None).0
+}
+
+/// Parses an authority document while refusing duplicate decoded keys.
+pub fn parse_unique(text: &str, max_depth: usize) -> Result<Value, UniqueParseError> {
+    let (result, duplicate) = parse_with_policy(text, max_depth, Some(false));
+    let value = result.map_err(UniqueParseError::Json)?;
+    if duplicate {
+        Err(UniqueParseError::DuplicateKey)
+    } else {
+        Ok(value)
+    }
+}
+
+fn parse_with_policy(
+    text: &str,
+    max_depth: usize,
+    duplicate: Option<bool>,
+) -> (Result<Value, ParseError>, bool) {
     let mut parser = Parser {
         scanner: Scanner { text, position: 0 },
         levels: Vec::new(),
         max_depth,
         too_deep: false,
+        duplicate,
     };
-    loop {
-        let Some(value) = parser.value()? else {
-            continue;
-        };
-        if let Some(top) = parser.close(value)? {
-            return parser.finish(top);
+    let result = parser.read().and_then(|top| parser.finish(top));
+    (result, parser.duplicate.unwrap_or_default())
+}
+
+/// Borrow one object's value slices. Syntax is checked without building
+/// unrelated nested values or imposing a depth bound on their contents.
+pub(crate) fn raw_members(text: &str) -> Result<Vec<(Vec<u16>, &str)>, ParseError> {
+    let mut scanner = Scanner { text, position: 0 };
+    scanner.whitespace();
+    scanner.expect(b'{')?;
+    scanner.whitespace();
+    let mut members = Vec::new();
+    if !scanner.eat(b'}') {
+        loop {
+            scanner.whitespace();
+            let key = scanner.key()?;
+            let value = raw_value(&mut scanner)?;
+            members.push((key, value));
+            if scanner.eat(b'}') {
+                break;
+            }
+            scanner.expect(b',')?;
         }
     }
+    scanner.whitespace();
+    scanner.expect_end()?;
+    Ok(members)
+}
+
+fn raw_value<'a>(scanner: &mut Scanner<'a>) -> Result<&'a str, ParseError> {
+    scanner.whitespace();
+    let start = scanner.position;
+    let mut parser = Parser {
+        scanner: Scanner {
+            text: scanner.text,
+            position: start,
+        },
+        levels: Vec::new(),
+        max_depth: 0,
+        too_deep: false,
+        duplicate: None,
+    };
+    parser.read()?;
+    scanner.position = parser.scanner.position;
+    Ok(scanner.text[start..scanner.position].trim_end_matches([' ', '\t', '\r', '\n']))
 }
 
 impl Parser<'_> {
+    fn read(&mut self) -> Result<Value, ParseError> {
+        loop {
+            let Some(value) = self.value()? else {
+                continue;
+            };
+            if let Some(top) = self.close(value)? {
+                return Ok(top);
+            }
+        }
+    }
+
     /// The next value, or `None` after opening a non-empty container.
     fn value(&mut self) -> Result<Option<Value>, ParseError> {
         self.scanner.whitespace();
@@ -104,7 +179,7 @@ impl Parser<'_> {
             let Some(level) = self.levels.last_mut() else {
                 return Ok(Some(value));
             };
-            match attach(&mut self.scanner, level, value)? {
+            match attach(&mut self.scanner, level, value, self.duplicate.as_mut())? {
                 Attached::Next => return Ok(None),
                 Attached::Closed => value = self.pop(),
             }
@@ -120,9 +195,8 @@ impl Parser<'_> {
     }
 
     fn finish(&self, top: Value) -> Result<Value, ParseError> {
-        if self.scanner.position != self.scanner.text.len() {
-            Err(ParseError::Syntax)
-        } else if self.too_deep {
+        self.scanner.expect_end()?;
+        if self.too_deep {
             Err(ParseError::Depth)
         } else {
             Ok(top)
@@ -134,6 +208,7 @@ fn attach(
     scanner: &mut Scanner<'_>,
     level: &mut Level,
     value: Value,
+    duplicate: Option<&mut bool>,
 ) -> Result<Attached, ParseError> {
     let (object, close) = match level {
         Level::Array(items) => {
@@ -141,6 +216,9 @@ fn attach(
             (false, b']')
         }
         Level::Object(object, key) => {
+            if let Some(duplicate) = duplicate {
+                *duplicate |= object.get_units(key).is_some();
+            }
             object.insert(std::mem::take(key), value);
             (true, b'}')
         }
@@ -161,6 +239,12 @@ fn attach(
 }
 
 impl Scanner<'_> {
+    fn expect_end(&self) -> Result<(), ParseError> {
+        (self.position == self.text.len())
+            .then_some(())
+            .ok_or(ParseError::Syntax)
+    }
+
     fn peek(&self) -> Option<u8> {
         self.text.as_bytes().get(self.position).copied()
     }

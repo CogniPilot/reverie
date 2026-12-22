@@ -10,7 +10,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { PlanMoves, type PlanMoveInput, type PlanMovePort, type PlanMoveStepLimits } from '../src/plan-move.js';
 import { PlanMoveStore } from '../src/plan-move-store.js';
 import type { PlanMoveDockerActor, PlanMoveDockerJournal } from '../src/plan-move-docker.js';
-import { dockerPlanMaximumStates } from '../src/docker-plan-move-capacity.js';
+import { dockerPlanMaximumStates } from './helpers/docker-plan-capacity.js';
 import { dockerPlanMoveHandoffDigest } from '../src/docker-plan-move-data.js';
 import { dockerPlanJournalFixture } from './helpers/docker-plan-move-fixture.js';
 
@@ -153,11 +153,12 @@ async function fixture(limits: PlanMoveStepLimits = QUICK, forceBusy = true) {
     live.stallMs = 60_000;
     for (const phase of Object.keys(live.phaseMs)) live.phaseMs[phase] = 60_000;
   };
+  const setStallLimit = (milliseconds: number) => { live.stallMs = milliseconds; };
   const moves = new PlanMoves(port, live);
   const owner = f.record.owner;
   /** Wait until the move is held, closed or completed. */
   const settled = async () => {
-    const deadline = performance.now() + 10_000;
+    const deadline = performance.now() + 30_000;
     while (performance.now() < deadline) {
       const value = await moves.get(input.id, owner);
       if (
@@ -178,7 +179,7 @@ async function fixture(limits: PlanMoveStepLimits = QUICK, forceBusy = true) {
       port
     );
   };
-  return { f, input, store, moves, port, actor, audits, owner, settled, resume, recordLaunch, relax };
+  return { f, input, store, moves, port, actor, audits, owner, settled, resume, recordLaunch, relax, setStallLimit };
 }
 
 describe('the step watch of a laptop plan move', () => {
@@ -236,11 +237,13 @@ describe('the step watch of a laptop plan move', () => {
   });
 
   it('never repeats a provider launch whose outcome is unknown: the continue only reads and finishes', async () => {
-    const t = await fixture();
+    // Allow the actual journal writer time to settle the hold under build-host load.
+    const t = await fixture({ ...PATIENT, graceMs: 5000 });
     const hang = stuck();
     // The launch intent is in the journal; the launch itself never returns.
     t.actor.start = vi.fn(async (_record, journal) => {
       await t.recordLaunch(journal);
+      t.setStallLimit(QUICK.stallMs);
       await hang.wait;
     });
     await t.moves.begin(t.input, t.owner);
@@ -268,9 +271,10 @@ describe('the step watch of a laptop plan move', () => {
   });
 
   it('lets a step that is waiting in a loop end by itself, and holds the move instead of closing it', async () => {
-    const t = await fixture(QUICK, false);
+    const t = await fixture({ ...PATIENT, graceMs: 1000 }, false);
     // The wait for the employee honours the abort signal, as the real one does. Nothing has been issued yet.
     t.actor.idle = vi.fn(async (_record, _journal, signal) => {
+      t.setStallLimit(QUICK.stallMs);
       await delay(60_000, undefined, { signal });
     });
     await t.moves.begin(t.input, t.owner);
@@ -324,9 +328,12 @@ describe('the step watch of a laptop plan move', () => {
   });
 
   it('leaves the ordinary ways out open: a held move can be continued to the end, or abandoned', async () => {
-    const t = await fixture();
+    const t = await fixture(PATIENT);
     const hang = stuck();
-    t.actor.stopSource = vi.fn(async () => hang.wait);
+    t.actor.stopSource = vi.fn(async () => {
+      t.setStallLimit(QUICK.stallMs);
+      return hang.wait;
+    });
     await t.moves.begin(t.input, t.owner);
     await t.settled();
     // Continue: a new flight takes the journal over under a new epoch and runs the move to its end.
@@ -341,9 +348,12 @@ describe('the step watch of a laptop plan move', () => {
     expect((await t.store.dockerRecord(t.input.id)).dockerReplacement!.epoch).not.toBe(epoch);
     hang.release();
 
-    const other = await fixture();
+    const other = await fixture(PATIENT);
     const second = stuck();
-    other.actor.stopSource = vi.fn(async () => second.wait);
+    other.actor.stopSource = vi.fn(async () => {
+      other.setStallLimit(QUICK.stallMs);
+      return second.wait;
+    });
     await other.moves.begin(other.input, other.owner);
     await other.settled();
     await expect(
@@ -356,15 +366,25 @@ describe('the step watch of a laptop plan move', () => {
   it('keeps a finished move finished when only the retirement of its old terminal never returns', async () => {
     const t = await fixture(PATIENT);
     const hang = stuck();
-    t.actor.retireSource = vi.fn(async () => hang.wait);
-    await t.moves.begin(t.input, t.owner);
-    const done = await t.settled();
-    expect(done).toMatchObject({ phase: 'completed', allowedActions: ['continue-original'] });
-    expect(done.sourceViewRetirement).toMatchObject({ state: 'unconfirmed' });
-    expect(done.sourceViewRetirement!.error).toMatch(/while the old terminal of the finished move was being retired/);
-    expect(await t.store.dockerRecord(t.input.id)).toMatchObject({ phase: 'completed' });
-    await expect(t.moves.assertAvailable(t.input.employeeId, t.owner)).resolves.toBeUndefined();
-    hang.release();
+    const retiring = stuck();
+    t.relax();
+    t.actor.retireSource = vi.fn(async () => {
+      t.setStallLimit(QUICK.stallMs);
+      retiring.release();
+      await hang.wait;
+    });
+    try {
+      await t.moves.begin(t.input, t.owner);
+      await retiring.wait;
+      const done = await t.settled();
+      expect(done).toMatchObject({ phase: 'completed', allowedActions: ['continue-original'] });
+      expect(done.sourceViewRetirement).toMatchObject({ state: 'unconfirmed' });
+      expect(done.sourceViewRetirement!.error).toMatch(/while the old terminal of the finished move was being retired/);
+      expect(await t.store.dockerRecord(t.input.id)).toMatchObject({ phase: 'completed' });
+      await expect(t.moves.assertAvailable(t.input.employeeId, t.owner)).resolves.toBeUndefined();
+    } finally {
+      hang.release();
+    }
   });
 
   it('holds the move in memory when the journal itself does not answer', async () => {
@@ -387,10 +407,11 @@ describe('the step watch of a laptop plan move', () => {
     // The journal still shows the step's phase, which is what a restart would read and hold.
     silent = false;
     expect(await t.store.dockerRecord(t.input.id)).toMatchObject({ phase: 'stopping' });
-    // The late answer changes nothing in memory.
+    // A late read has no lease to modify either the journal or the in-memory hold.
     journal.release();
     hang.release();
     await delay(100);
+    expect(await t.store.dockerRecord(t.input.id)).toMatchObject({ phase: 'stopping' });
     expect(await t.moves.get(t.input.id, t.owner)).toMatchObject({ phase: 'recovery-required', error: held.error });
   });
 

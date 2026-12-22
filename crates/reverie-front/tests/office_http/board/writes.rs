@@ -2,6 +2,13 @@ use super::{Fixture, INVITED, ISSUES, PASSWORD, Running, account, fs, json, seed
 use serde_json::Value;
 use std::os::unix::fs::symlink;
 
+#[path = "writes/entries.rs"]
+mod entries;
+#[path = "writes/import.rs"]
+mod import;
+#[path = "writes/notes.rs"]
+mod notes;
+
 const AUDIT: &str = "chatrooms.json.audit.jsonl";
 
 struct Writer<'a> {

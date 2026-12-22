@@ -81,3 +81,13 @@ fn capability_rejects_wrong_session_request_nonce_extra_fields_and_duplicates() 
         assert!(plan.attach_capability(&sid, bad.as_bytes()).is_err());
     }
 }
+
+#[test]
+fn verifies_only_a_well_formed_nonce_with_the_same_persisted_hash() {
+    let nonce = "c".repeat(64);
+    let hash = nonce_hash(&nonce).unwrap();
+    assert!(nonce_matches(&hash, &nonce));
+    assert!(!nonce_matches(&hash, &"d".repeat(64)));
+    assert!(!nonce_matches(&hash, &"C".repeat(64)));
+    assert!(!nonce_matches("damaged hash", &nonce));
+}

@@ -1,5 +1,11 @@
+import { sessionTerminal } from './helpers/session-terminal.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
 import { Session } from '../src/session.js';
+import { StateStore } from '../src/state-store.js';
 import { shellescape } from '../src/docker-hosts.js';
 import { EmployeeSchema } from '../src/company-types.js';
 import { dockerEmployeeSourceDigest } from '../src/docker-employee-store.js';
@@ -20,6 +26,8 @@ import { dockerProviderSocketLabel } from '../src/docker-employee-provider-view-
 import { rebootRestoreLaunchConfig, rebootResumeTarget } from '../src/utils/native-thread-profile.js';
 import { tmuxSourceCommands } from '../src/tmux-source-command.js';
 import type { SessionDocker, SessionMode, SessionState } from '../src/types.js';
+import { fakeTerminalOwner } from './helpers/fake-terminal-owner.js';
+import { fakeTmuxEffects } from './helpers/fake-tmux-effects.js';
 const eid = '10000000-0000-4000-8000-000000000001',
   sid = '20000000-0000-4000-8000-000000000002',
   oid = '30000000-0000-4000-8000-000000000003';
@@ -55,9 +63,9 @@ function docker(): SessionDocker {
     },
   };
 }
-function fixture(mode: 'claude' | 'codex' | 'hands' = 'claude') {
+function fixture(mode: 'claude' | 'codex' | 'hands' = 'claude', publicationStore?: StateStore) {
   const place = docker(),
-    session = new Session({ id: sid, workingDir: place.containerWorkdir, mode: mode as SessionMode, docker: place });
+    session = new Session({ id: sid, workingDir: place.containerWorkdir, mode: mode as SessionMode, docker: place, publicationStore });
   sessions.push(session);
   const binding = {
     version: 1 as const,
@@ -82,6 +90,36 @@ function fixture(mode: 'claude' | 'codex' | 'hands' = 'claude') {
   return { place, session, binding, opts };
 }
 describe('boxed original provider publication', () => {
+  it('honors the native recovery hold when the console reopens a saved boxed session', () => {
+    const root = mkdtempSync(join(tmpdir(), 'boxed-recovery-hold-'));
+    vi.stubEnv('REVERIE_DATA_DIR', root);
+    try {
+      const { session } = fixture();
+      const release = session.holdInputForRecovery();
+      expect(release).toBeTypeOf('function');
+      release?.();
+
+      const journal = join(root, `boxed-provider-recovery-${sid}.json`);
+      const row = {
+        version: 1, session: sid, continuation: oid, originalConversation: null,
+        binding: Array<number>(32).fill(4), freshConversation: '50000000-0000-4000-8000-000000000005',
+      };
+      writeFileSync(journal, JSON.stringify({ ...row, phase: 'stopIssued' }), { mode: 0o600 });
+      expect(session.holdInputForRecovery()).toBeUndefined();
+      const restored = new Session({ ...session.toPersistedState() });
+      sessions.push(restored);
+      expect(restored.holdInputForRecovery()).toBeUndefined();
+      expect(restored.captureInputAdmission()()).toBe(false);
+
+      writeFileSync(journal, JSON.stringify({ ...row, phase: 'finished' }));
+      const restoredRelease = restored.holdInputForRecovery();
+      expect(restoredRelease).toBeTypeOf('function');
+      restoredRelease?.();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each([undefined, 'session-v1'] as const)(
     'uses the same fixed %s namespace for one original launch and later kill',
     (runtimeNamespace) => {
@@ -586,6 +624,45 @@ describe('boxed original provider publication', () => {
 });
 
 describe('boxed provider command contract', () => {
+  it('puts only the separate fresh UUID in the provider argv and retains the Office identity', async () => {
+    const store = new StateStore(join(homedir(), 'fresh-launch-' + randomUUID() + '.json'));
+    const f = fixture('claude', store);
+    f.place.continuation!.planReplacement = { provider: 'anthropic', projectionDigest: '8'.repeat(64) };
+    const original = captureDockerEmployeeProviderLaunch(f.session, f.binding, () => {}, undefined, oid);
+    const publication = store.stageProviderLaunch(f.session, {
+      transport: 'docker',
+      current: () => true,
+      snapshot: () => f.session.toPersistedState(),
+    });
+    const effects = fakeTmuxEffects(effect =>
+      typeof effect === 'object' && 'launch' in effect ? { effected: 'refused' } : undefined,
+    );
+    const manager = new TmuxManager(fakeTerminalOwner({ effects: effects.transport }));
+    const archived = '55555555-5555-4555-8555-555555555555';
+    try {
+      await expect(manager.createSession({
+        sessionId: sid, mode: 'claude', workingDir: f.place.containerWorkdir, docker: f.place,
+        model: 'claude-sonnet-4-6', resumeSessionId: archived, claudeResumeCandidates: [archived],
+        dockerContinuationLaunch: original, providerLaunch: publication, providerSubject: f.session,
+        onProviderDispatch: () => publication.claim(),
+      })).rejects.toThrow('Tmux pane launch unconfirmed');
+      const commands = effects.seen.flatMap(effect =>
+        typeof effect === 'object' && 'launch' in effect && typeof effect.launch.program === 'string'
+          ? [effect.launch.program]
+          : [],
+      );
+      expect(commands).toHaveLength(1);
+      const encodedProviderFlag = tmuxSourceCommands([[`--session-id "${oid}"`]]).slice(1, -2);
+      expect(commands[0]).toContain(encodedProviderFlag);
+      expect(commands[0]!.match(/--session-id/g)).toHaveLength(1);
+      expect(commands[0]).toContain('REVERIE_SESSION_ID=' + sid);
+      expect(commands[0]).toContain('claude-sonnet-4-6');
+      expect(commands[0]).not.toMatch(/--resume|--claude-launch/);
+      expect(commands[0]).not.toContain(archived);
+    } finally {
+      manager.destroy();
+    }
+  });
   it('pins both actual control invocations and the captured exec vector despite a private provider daemon', () => {
     const privateEndpoint = 'unix:///private-worker/docker.sock';
     vi.stubEnv('DOCKER_HOST', privateEndpoint);
@@ -606,6 +683,7 @@ describe('boxed provider command contract', () => {
       f.place.containerWorkdir,
     ]);
     const target = actual.argv.indexOf(cid);
+    expect(actual.argv.slice(0, target)).toContain('REVERIE_MANAGED_CLAUDE_BRIEF=1');
     expect(target).toBeGreaterThan(6);
     expect(actual.argv.slice(target, target + 3)).toEqual([cid, 'sh', '-lc']);
     expect(actual.argv.at(-1)).toContain(f.opts.canonicalCommand);
@@ -659,6 +737,7 @@ describe('boxed provider command contract', () => {
       advisorModel: 'claude-opus-4-6',
     });
     expect(command).toContain('/opt/reverie-worker-client/bin/reverie worker-callback hook-event');
+    expect(command).toContain('/opt/reverie-worker-client/bin/reverie worker-callback session-brief');
     expect(command).toContain('worker-callback status-telemetry');
     expect(command).not.toMatch(/statusline-exporter.sh|REVERIE_HOOK_SECRET|curl|settings.json/);
     // Two bounded resume candidates plus the fresh branch each render one
@@ -715,9 +794,9 @@ describe('boxed provider command contract', () => {
     (f.session as unknown as { _muxSession: unknown })._muxSession = { sessionId: sid };
     expect(f.session.dockerContinuationLaunchedFor(f.binding)).toBe(true);
     expect(f.session.dockerContinuationViewCurrent).toBe(false);
-    (f.session as unknown as { _viewerClientLost: boolean })._viewerClientLost = true;
+    sessionTerminal(f.session).recordClientExit(true, true, false);
     expect(f.session.dockerContinuationLaunchedFor(f.binding)).toBe(false);
-    (f.session as unknown as { _viewerClientLost: boolean })._viewerClientLost = false;
+    sessionTerminal(f.session).viewerAttached();
     f.place.continuation!.operationId = '50000000-0000-4000-8000-000000000005';
     expect(f.session.dockerContinuationLaunchedFor(f.binding)).toBe(false);
     (f.session as unknown as { _muxSession: unknown })._muxSession = null;

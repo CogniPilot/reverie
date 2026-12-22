@@ -1,68 +1,11 @@
-/**
- * @fileoverview Blocking-wait registry backing the agent wait primitives.
- *
- * Reverie's only "tell me when" channel today is SSE, which an agent driving the
- * API from a shell tool cannot practically consume (it would have to hold a
- * streaming connection and parse events inline). This registry is the piece that
- * lets a request *block* until something happens instead, so an orchestrating
- * agent can `curl` and wait. Plan: `docs/agent-control-plan.md`.
- *
- * Two waiter kinds:
- * - **signal waiters** resolve on the first of a requested set of lifecycle
- *   signals (`idle`, `working`, `stop`, `blocked`, `exit`).
- * - **output waiters** resolve when a literal string appears in a session's
- *   ANSI-stripped output.
- *
- * ## What "ANSI-stripped output" means here
- *
- * `normalizeForMatch()` defines it, and it is a superset of `stripAnsi()`: that helper
- * knows three escape families and leaves the rest, which is enough for `ESC ( B` from a
- * stock bash prompt to break `match=tnode:` on a prompt that reads `tnode:`. Everything
- * downstream derives from one call to it, so the carry, the haystack and the snippet
- * window are all the same text. The returned `snippet` is then RENDERED from that window
- * (control bytes removed, blank runs collapsed) and so is not a byte-for-byte quotation
- * of what was matched — see `findMatch`.
- *
- * ## Signal provenance (why `stop` is the good one)
- *
- * `idle` / `working` / `exit` come from `Session`'s own events (heuristic: output
- * stabilization plus prompt detection), so `idle` can flap mid-turn when a spinner
- * pauses. `stop` and `blocked` come from Claude Code hooks (`POST /api/hook-event`)
- * and are definitive. Only `claude` mode installs those hooks, so `stop` and
- * `blocked` never fire for anything else: callers must be rejected up front rather
- * than left to hit the timeout. `hooksAvailableForMode()` keeps that rule in one
- * place, and it is keyed on the MODE rather than on `isExternalCliMode()` because
- * `shell` is not an external CLI yet installs no hooks either.
- *
- * ## Ordering contract for the wiring
- *
- * A session that exits must `notifySignal(id, 'exit')` BEFORE `cancelAll(id)`, so
- * a caller waiting on `exit` gets `signal: 'exit'` rather than `ended: true`.
- *
- * ## Lifetime discipline (24h sessions)
- *
- * Every waiter owns exactly one timer, cleared on resolve, and waiter sets are
- * deleted when they empty. Session teardown must call `cancelAll()` and shutdown
- * `stop()`: timers are deliberately NOT unref'd, because an unref'd timer can let
- * the process exit mid-wait and strand the HTTP response.
- *
- * Two things keep a slot from outliving its caller:
- * - `abortSignal`, so a client that hangs up frees its waiter immediately instead of
- *   holding one for the rest of its timeout. Routes wire it to `req.raw.on('close')`.
- * - the latched stopped flag, so a request that lands in the window between shutdown
- *   starting and the HTTP server actually closing cannot register a fresh waiter that
- *   nothing will ever cancel.
- *
- * This module holds no IO and no `Session` reference, which is what keeps it
- * unit-testable in isolation.
- */
-
-import { normalizeTerminalMatchText as normalizeForMatch } from '../utils/regex-patterns.js';
+/** Paired Office transport adapter for the Rust session wait registry. */
+import { nativeOffice } from '../owner-auth/native-module.js';
+import { FrontSessionWaits, type WaitReservation } from '../rust-front/terminal-waits.js';
+import { terminalReadsInFront, terminalsInFront, type TerminalLane } from '../rust-front/terminals.js';
 import {
   MAX_WAITERS_PER_SESSION,
   MAX_WAITERS_PER_OWNER,
   MAX_WAITERS_TOTAL,
-  MAX_SNIPPET_CONTEXT,
 } from '../config/agent-wait.js';
 import type { SessionMode, SessionStatus } from '../types.js';
 import { getCli } from '../config/cli-registry/registry.js';
@@ -83,8 +26,6 @@ export const WAIT_SIGNALS: readonly WaitSignal[] = ['idle', 'working', 'stop', '
  */
 export const DEFAULT_WAIT_SIGNALS: readonly WaitSignal[] = ['stop', 'idle', 'exit'];
 
-const SIGNAL_SET = new Set<string>(WAIT_SIGNALS);
-
 /** Result of parsing a caller-supplied `until` value. */
 export interface ParsedWaitSignals {
   /** Valid signals, deduped, in the order given. */
@@ -103,30 +44,12 @@ export interface ParsedWaitSignals {
  * @returns valid signals plus any unrecognized tokens
  */
 export function parseWaitSignals(raw: unknown): ParsedWaitSignals {
-  const tokens: string[] = [];
-  if (typeof raw === 'string') {
-    tokens.push(...raw.split(','));
-  } else if (Array.isArray(raw)) {
-    for (const entry of raw) {
-      if (typeof entry === 'string') tokens.push(...entry.split(','));
-    }
-  }
+  return nativeOffice().officeParseWaitSignals(waitParts(raw));
+}
 
-  const signals: WaitSignal[] = [];
-  const invalid: string[] = [];
-  const seen = new Set<string>();
-  for (const token of tokens) {
-    const value = token.trim().toLowerCase();
-    if (!value) continue;
-    if (!SIGNAL_SET.has(value)) {
-      if (!invalid.includes(value)) invalid.push(value);
-      continue;
-    }
-    if (seen.has(value)) continue;
-    seen.add(value);
-    signals.push(value as WaitSignal);
-  }
-  return { signals, invalid };
+function waitParts(raw: unknown): string[] {
+  if (typeof raw === 'string') return [raw];
+  return Array.isArray(raw) ? raw.filter((part): part is string => typeof part === 'string') : [];
 }
 
 /**
@@ -167,9 +90,6 @@ export function signalForStatus(status: SessionStatus): WaitSignal | null {
       return null;
   }
 }
-
-/** Signals that arrive only via Claude Code hooks, so only `claude` mode can emit them. */
-const HOOK_ONLY_SIGNALS: readonly WaitSignal[] = ['stop', 'blocked'];
 
 /** Per-session facts that can turn a mode's hook capability OFF for one session. */
 export interface HookCapabilityOptions {
@@ -300,22 +220,17 @@ export function resolveWaitSignals(
   raw: unknown,
   options: { mode: SessionMode } & HookCapabilityOptions
 ): ResolvedWaitSignals {
-  const parsed = parseWaitSignals(raw);
-  if (parsed.invalid.length > 0) {
+  const { until, invalid, unsupported } = nativeOffice().officeResolveWaitSignals(
+    waitParts(raw), hooksAvailableForMode(options.mode, options),
+  );
+  if (invalid.length > 0) {
     return {
       until: [],
-      error: `Unknown wait signal(s): ${parsed.invalid.join(', ')}. Valid: ${WAIT_SIGNALS.join(', ')}`,
+      error: `Unknown wait signal(s): ${invalid.join(', ')}. Valid: ${WAIT_SIGNALS.join(', ')}`,
     };
   }
 
-  const unsupported = new Set<WaitSignal>(hooksAvailableForMode(options.mode, options) ? [] : HOOK_ONLY_SIGNALS);
-
-  if (parsed.signals.length === 0) {
-    return { until: DEFAULT_WAIT_SIGNALS.filter((signal) => !unsupported.has(signal)), error: null };
-  }
-
-  const rejected = parsed.signals.filter((signal) => unsupported.has(signal));
-  if (rejected.length > 0) {
+  if (unsupported.length > 0) {
     return {
       until: [],
       // A dsh session is the one case where the mode is capable and THIS session
@@ -323,18 +238,18 @@ export function resolveWaitSignals(
       // caller looking for a bug that is really a setting they chose.
       error:
         getCli(options.mode)?.capabilities.hooks === 'always' && options.workspaceHookConfiguration !== undefined
-          ? `Signal(s) ${rejected.join(', ')} unavailable: this start's hook configuration is ${options.workspaceHookConfiguration}. ` +
+          ? `Signal(s) ${unsupported.join(', ')} unavailable: this start's hook configuration is ${options.workspaceHookConfiguration}. ` +
             'Inspect workspace hooks before a new authorized start, or use idle or exit.'
           : options.mode === 'deepseek'
           ? options.deepSeekBridgeUnreachable
-            ? `Signal(s) ${rejected.join(', ')} never fire for this deepseek session: it runs in a container or on ` +
+            ? `Signal(s) ${unsupported.join(', ')} never fire for this deepseek session: it runs in a container or on ` +
               `a remote host, where the local status bridge cannot reach the harness. Use idle or exit.`
-            : `Signal(s) ${rejected.join(', ')} never fire for this deepseek session: its status bridge is off ` +
+            : `Signal(s) ${unsupported.join(', ')} never fire for this deepseek session: its status bridge is off ` +
               `(deepSeekConfig.statusReporting: false), so nothing posts hook events. Use idle or exit.`
-          : `Signal(s) ${rejected.join(', ')} never fire for ${options.mode} sessions (no Claude Code hooks). Use idle or exit.`,
+          : `Signal(s) ${unsupported.join(', ')} never fire for ${options.mode} sessions (no Claude Code hooks). Use idle or exit.`,
     };
   }
-  return { until: parsed.signals, error: null };
+  return { until, error: null };
 }
 
 // ─── Results ─────────────────────────────────────────────────────────────────
@@ -442,7 +357,10 @@ export interface OutputWaitOptions extends WaitOptionsBase {
    * is touched, so a request that cannot get a slot never pays for the scan.
    */
   initialText?: string;
+  history?: WaitHistory;
 }
+
+export interface WaitHistory { recording: number; units: number }
 
 export interface SessionWaitRegistryOptions {
   maxWaitersPerSession?: number;
@@ -450,698 +368,178 @@ export interface SessionWaitRegistryOptions {
   maxWaitersTotal?: number;
 }
 
-// ─── Internal waiter records ─────────────────────────────────────────────────
-
-/** Bookkeeping every waiter carries, whichever kind it is. */
-interface WaiterBase {
-  startedAt: number;
-  timer: NodeJS.Timeout;
-  /** Effective timeout, echoed back in the result. */
-  timeoutMs: number;
-  /** Owner this waiter is charged to, if any. */
+export interface NativeWaitRequest {
+  session: string;
   owner?: string;
-  /** Detaches the abort listener; called on every removal path. */
-  detachAbort?: () => void;
+  timeoutMs: number;
+  aborted: boolean;
 }
 
-interface SignalWaiter extends WaiterBase {
-  until: Set<WaitSignal>;
-  settle: (result: SignalWaitResult) => void;
+type WaitResult = SignalWaitResult | OutputWaitResult;
+
+export interface NativeWaitLimit {
+  scope: 'session' | 'owner' | 'total';
+  message: string;
 }
 
-interface OutputWaiter extends WaiterBase {
-  /** Original-case needle, kept for reporting. */
-  needle: string;
-  /** Comparison form of the needle (lowercased when nocase). */
-  needleCmp: string;
-  nocase: boolean;
-  /** Tail of previously scanned text, so a match can straddle two chunks. */
-  carry: string;
-  settle: (result: OutputWaitResult) => void;
+interface NativePendingWait<T> {
+  id: number;
+  result: Promise<T>;
 }
 
-// ─── Registry ────────────────────────────────────────────────────────────────
+export type NativeAdmission<T> = NativePendingWait<T> | T | NativeWaitLimit;
 
-/**
- * Holds pending waiters keyed by session id.
- *
- * One instance is shared process-wide (`sessionWaits` below); tests construct
- * their own so no state leaks between cases.
- */
+export interface NativeSessionWaits {
+  readonly stopped: boolean;
+  capacity(session: string, owner?: string): NativeWaitLimit | null | undefined;
+  signalCount(session: string): number;
+  outputCount(session: string): number;
+  watchingOutput?(session: string): boolean;
+  sessionCount(session: string): number;
+  totalCount(): number;
+  ownerCount(owner: string): number;
+  waitSignal(request: NativeWaitRequest, until: readonly WaitSignal[], current: WaitSignal | undefined,
+    fresh: boolean): NativeAdmission<SignalWaitResult>;
+  waitOutput(request: NativeWaitRequest, needle: string, nocase: boolean,
+    initial: string | undefined, history?: WaitHistory): NativeAdmission<OutputWaitResult>;
+  notifySignal(session: string, signal: WaitSignal): number;
+  notifyOutput(session: string, chunk: string): number;
+  abort(id: number): void;
+  cancelSession(session: string): number;
+  endSession(session: string): number;
+  stop(): number;
+}
+
+/** Connects the console's request cancellation to the native wait. */
 export class SessionWaitRegistry {
-  private readonly signalWaiters = new Map<string, Set<SignalWaiter>>();
-  private readonly outputWaiters = new Map<string, Set<OutputWaiter>>();
-  /**
-   * Live waiter count per owner. A derived count would mean walking every waiter in
-   * the process on each registration, so it is maintained incrementally instead:
-   * incremented once at registration, decremented once in the remove* helpers, which
-   * are the only paths that take a waiter out of a set.
-   */
-  private readonly ownerCounts = new Map<string, number>();
-  /**
-   * Trailing bytes of a PTY chunk that look like the START of an ANSI sequence whose
-   * terminator has not arrived yet, held back until the next chunk completes it. Keyed
-   * by session because every output waiter on a session sees the same stream, which
-   * keeps `notifyOutput` at ONE `stripAnsi` per chunk rather than one per waiter.
-   * Deleted with the session's waiter set.
-   */
-  private readonly pendingAnsi = new Map<string, string>();
-  private readonly maxPerSession: number;
-  private readonly maxPerOwner: number;
-  private readonly maxTotal: number;
-  /** Latched by `stop()` / `cancelEverything()`. Never cleared: shutdown is one-way. */
-  private stopped = false;
+  private binding?: NativeSessionWaits;
+  private lane?: TerminalLane;
 
-  constructor(options: SessionWaitRegistryOptions = {}) {
-    this.maxPerSession = options.maxWaitersPerSession ?? MAX_WAITERS_PER_SESSION;
-    this.maxPerOwner = options.maxWaitersPerOwner ?? MAX_WAITERS_PER_OWNER;
-    this.maxTotal = options.maxWaitersTotal ?? MAX_WAITERS_TOTAL;
+  constructor(private readonly limits: SessionWaitRegistryOptions = {}) {}
+
+  connectFront(lane: TerminalLane): void {
+    const paired = terminalsInFront() && terminalReadsInFront() ? lane : undefined;
+    if (this.lane === paired) return;
+    this.lane = paired;
+    this.binding = undefined;
   }
 
-  // ── Counts (also the cap accounting) ──
+  get frontOwnsWaits(): boolean { return this.lane !== undefined; }
 
-  /** Pending signal waiters for a session. */
+  private get native(): NativeSessionWaits {
+    if (this.binding) return this.binding;
+    const total = this.limits.maxWaitersTotal ?? MAX_WAITERS_TOTAL;
+    const owner = this.limits.maxWaitersPerOwner ?? MAX_WAITERS_PER_OWNER;
+    const session = this.limits.maxWaitersPerSession ?? MAX_WAITERS_PER_SESSION;
+    return this.binding = this.lane
+      ? new FrontSessionWaits(this.lane, { total, owner, session })
+      : new (nativeOffice().OfficeSessionWaits)(total, owner, session);
+  }
+
   signalWaiterCount(sessionId: string): number {
-    return this.signalWaiters.get(sessionId)?.size ?? 0;
+    return this.binding?.signalCount(sessionId) ?? 0;
   }
 
-  /** Pending output waiters for a session. */
   outputWaiterCount(sessionId: string): number {
-    return this.outputWaiters.get(sessionId)?.size ?? 0;
+    return this.binding?.outputCount(sessionId) ?? 0;
   }
 
-  /** Pending waiters of both kinds for a session. */
   waiterCount(sessionId: string): number {
-    return this.signalWaiterCount(sessionId) + this.outputWaiterCount(sessionId);
+    return this.binding?.sessionCount(sessionId) ?? 0;
   }
 
-  /** Pending waiters of both kinds across every session. */
   totalWaiterCount(): number {
-    let total = 0;
-    for (const set of this.signalWaiters.values()) total += set.size;
-    for (const set of this.outputWaiters.values()) total += set.size;
-    return total;
+    return this.binding?.totalCount() ?? 0;
   }
 
-  /** Pending waiters of both kinds charged to one owner. */
   ownerWaiterCount(owner: string): number {
-    return this.ownerCounts.get(owner) ?? 0;
+    return this.binding?.ownerCount(owner) ?? 0;
   }
 
-  /** True once `stop()` / `cancelEverything()` has run: no new waiter can register. */
   get isStopped(): boolean {
-    return this.stopped;
+    return this.binding?.stopped ?? false;
   }
 
-  /**
-   * Throw if registering one more waiter would exceed a cap.
-   *
-   * PUBLIC so a route can check BEFORE doing expensive setup work. `/wait-output`'s
-   * `from=buffer` mode is the case that matters: reading `session.terminalBuffer`
-   * joins the whole 32MB accumulator, and paying that for a request that is about to
-   * be refused turns the cap into an amplifier instead of a protection. Both
-   * `waitForSignal` and `waitForOutput` call it themselves too, so a caller that skips
-   * the pre-check is still bounded.
-   *
-   * @throws {WaitCapacityError} naming the cap that was hit in `scope`.
-   */
   assertCapacity(sessionId: string, owner?: string): void {
-    if (this.totalWaiterCount() >= this.maxTotal) {
-      throw new WaitCapacityError(`Too many concurrent waits (scope: total, max ${this.maxTotal})`, 'total');
-    }
-    if (owner !== undefined && this.ownerWaiterCount(owner) >= this.maxPerOwner) {
-      throw new WaitCapacityError(
-        `Too many concurrent waits for this user (scope: owner, max ${this.maxPerOwner})`,
-        'owner'
-      );
-    }
-    if (this.waiterCount(sessionId) >= this.maxPerSession) {
-      throw new WaitCapacityError(
-        `Too many concurrent waits on this session (scope: session, max ${this.maxPerSession})`,
-        'session'
-      );
-    }
+    const refusal = this.native.capacity(sessionId, owner);
+    if (refusal) throw new WaitCapacityError(refusal.message, refusal.scope);
   }
 
-  private chargeOwner(owner: string | undefined): void {
-    if (owner === undefined) return;
-    this.ownerCounts.set(owner, (this.ownerCounts.get(owner) ?? 0) + 1);
-  }
-
-  private releaseOwner(owner: string | undefined): void {
-    if (owner === undefined) return;
-    const next = (this.ownerCounts.get(owner) ?? 0) - 1;
-    if (next > 0) this.ownerCounts.set(owner, next);
-    else this.ownerCounts.delete(owner);
-  }
-
-  /**
-   * Wire a caller's abort signal to `onAbort`, returning the detach function.
-   * Detaching matters even though request signals are short-lived: without it a
-   * caller reusing one controller across several waits accumulates listeners on it.
-   */
-  private attachAbort(signal: AbortSignal | undefined, onAbort: () => void): (() => void) | undefined {
-    if (!signal) return undefined;
-    signal.addEventListener('abort', onAbort, { once: true });
-    return () => signal.removeEventListener('abort', onAbort);
-  }
-
-  // ── Signal waits ──
-
-  /**
-   * Block until one of `until` fires, the timeout elapses, or the session ends.
-   *
-   * Resolves immediately (`immediate: true`) when the session's `currentSignal` is
-   * already in `until` and `requireTransition` is not set.
-   *
-   * @throws {WaitCapacityError} when a waiter cap is already reached.
-   */
   waitForSignal(sessionId: string, options: SignalWaitOptions): Promise<SignalWaitResult> {
-    const until = new Set(options.until);
-    const base = { signal: null, timedOut: false, immediate: false, waitedMs: 0, timeoutMs: options.timeoutMs };
-
-    // Nobody is listening / nothing can ever resolve: answer without taking a slot,
-    // and without a capacity throw the caller could not act on either way.
-    if (options.abortSignal?.aborted) return Promise.resolve({ ...base, ended: true, aborted: true });
-    if (this.stopped) return Promise.resolve({ ...base, ended: true, aborted: false });
-
-    if (!options.requireTransition && options.currentSignal && until.has(options.currentSignal)) {
-      return Promise.resolve({
-        signal: options.currentSignal,
-        timedOut: false,
-        immediate: true,
-        ended: false,
-        aborted: false,
-        waitedMs: 0,
-        timeoutMs: options.timeoutMs,
-      });
-    }
-
-    this.assertCapacity(sessionId, options.owner);
-
-    return new Promise<SignalWaitResult>((resolve) => {
-      let set = this.signalWaiters.get(sessionId);
-      if (!set) {
-        set = new Set<SignalWaiter>();
-        this.signalWaiters.set(sessionId, set);
-      }
-
-      const waiter: SignalWaiter = {
-        until,
-        startedAt: Date.now(),
-        timeoutMs: options.timeoutMs,
-        owner: options.owner,
-        timer: setTimeout(() => {
-          this.removeSignalWaiter(sessionId, waiter);
-          resolve({
-            signal: null,
-            timedOut: true,
-            immediate: false,
-            ended: false,
-            aborted: false,
-            waitedMs: Date.now() - waiter.startedAt,
-            timeoutMs: waiter.timeoutMs,
-          });
-        }, options.timeoutMs),
-        settle: resolve,
-      };
-      set.add(waiter);
-      this.chargeOwner(options.owner);
-      waiter.detachAbort = this.attachAbort(options.abortSignal, () => {
-        this.removeSignalWaiter(sessionId, waiter);
-        resolve({
-          signal: null,
-          timedOut: false,
-          immediate: false,
-          ended: true,
-          aborted: true,
-          waitedMs: Date.now() - waiter.startedAt,
-          timeoutMs: waiter.timeoutMs,
-        });
-      });
-    });
+    const admission = this.native.waitSignal(
+      request(sessionId, options), options.until, options.currentSignal ?? undefined,
+      options.requireTransition === true,
+    );
+    return this.bind(admission, options);
   }
 
-  /**
-   * Deliver a lifecycle signal. Every waiter for this session that asked for it
-   * resolves; the rest keep waiting.
-   *
-   * @returns how many waiters were resolved (0 is the overwhelmingly common case,
-   *          which is why this is safe to call from the session event hot path).
-   */
-  notifySignal(sessionId: string, signal: WaitSignal): number {
-    const set = this.signalWaiters.get(sessionId);
-    if (!set || set.size === 0) return 0;
-
-    // Snapshot: settling mutates the set.
-    let resolved = 0;
-    for (const waiter of [...set]) {
-      if (!waiter.until.has(signal)) continue;
-      this.removeSignalWaiter(sessionId, waiter);
-      waiter.settle({
-        signal,
-        timedOut: false,
-        immediate: false,
-        ended: false,
-        aborted: false,
-        waitedMs: Date.now() - waiter.startedAt,
-        timeoutMs: waiter.timeoutMs,
-      });
-      resolved++;
-    }
-    return resolved;
+  reserveFrontWait(reservation: WaitReservation): void {
+    const owner = this.native;
+    if (!(owner instanceof FrontSessionWaits)) throw new Error('The paired terminal wait owner is unavailable');
+    const refusal = owner.reserve(reservation);
+    if (refusal) throw new WaitCapacityError(refusal.message, refusal.scope);
   }
 
-  private removeSignalWaiter(sessionId: string, waiter: SignalWaiter): void {
-    clearTimeout(waiter.timer);
-    waiter.detachAbort?.();
-    const set = this.signalWaiters.get(sessionId);
-    if (!set) return;
-    // Guard on the delete: a second removal (abort racing a resolve) must not
-    // decrement the owner count twice and hand out a slot that is still in use.
-    if (!set.delete(waiter)) return;
-    this.releaseOwner(waiter.owner);
-    if (set.size === 0) this.signalWaiters.delete(sessionId);
-  }
-
-  // ── Output waits ──
-
-  /**
-   * Block until `match` appears in the session's output.
-   *
-   * **Literal matching only, deliberately.** `search-service.ts` avoids regex so
-   * there is no ReDoS surface, and this endpoint is more exposed still: the
-   * pattern is caller-supplied and the input is a live stream. herdr can offer
-   * `--regex` because Rust's regex crate is linear-time with no backtracking;
-   * JavaScript's `RegExp` backtracks.
-   *
-   * ⚠️ "New output" is not the same as "output produced after you asked". tmux
-   * REPAINTS the visible screen (on attach, resize, or a TUI redraw), and a repaint
-   * arrives as ordinary `terminal` data, so text that was already on screen can
-   * match a `from=now` wait. Observed live: a marker echoed a minute earlier matched
-   * instantly on a fresh wait. Callers must use a marker unique to the call
-   * (`echo DONE_$RANDOM`), not a generic one like `BUILD OK`.
-   *
-   * @throws {WaitCapacityError} when a waiter cap is already reached.
-   */
   waitForOutput(sessionId: string, options: OutputWaitOptions): Promise<OutputWaitResult> {
-    const nocase = options.nocase === true;
-    const needle = options.match;
-    const needleCmp = nocase ? needle.toLowerCase() : needle;
-    const base = {
-      matched: false,
-      timedOut: false,
-      immediate: false,
-      snippet: null,
-      waitedMs: 0,
-      timeoutMs: options.timeoutMs,
-    };
-
-    if (options.abortSignal?.aborted) return Promise.resolve({ ...base, ended: true, aborted: true });
-    if (this.stopped) return Promise.resolve({ ...base, ended: true, aborted: false });
-
-    // Capacity FIRST, deliberately: the `from=buffer` scan below strips ANSI over (and
-    // for nocase lowercases again) up to MAX_BUFFER_SCAN_BYTES, and the route has
-    // already joined the session's whole terminal buffer to produce it. Doing that for
-    // a request that is about to be refused is unbounded work at request rate with the
-    // caps providing no backpressure at all.
-    this.assertCapacity(sessionId, options.owner);
-
-    // `from=buffer`: scan what is already there before blocking.
-    let carry = '';
-    if (options.initialText) {
-      const text = normalizeForMatch(options.initialText);
-      const hit = findMatch(text, needleCmp, nocase);
-      if (hit) {
-        return Promise.resolve({
-          matched: true,
-          timedOut: false,
-          immediate: true,
-          ended: false,
-          aborted: false,
-          snippet: hit,
-          waitedMs: 0,
-          timeoutMs: options.timeoutMs,
-        });
-      }
-      carry = tailFor(text, needleCmp.length);
-    }
-
-    return new Promise<OutputWaitResult>((resolve) => {
-      let set = this.outputWaiters.get(sessionId);
-      if (!set) {
-        set = new Set<OutputWaiter>();
-        this.outputWaiters.set(sessionId, set);
-      }
-
-      const waiter: OutputWaiter = {
-        needle,
-        needleCmp,
-        nocase,
-        carry,
-        startedAt: Date.now(),
-        timeoutMs: options.timeoutMs,
-        owner: options.owner,
-        timer: setTimeout(() => {
-          this.removeOutputWaiter(sessionId, waiter);
-          resolve({
-            matched: false,
-            timedOut: true,
-            immediate: false,
-            ended: false,
-            aborted: false,
-            snippet: null,
-            waitedMs: Date.now() - waiter.startedAt,
-            timeoutMs: waiter.timeoutMs,
-          });
-        }, options.timeoutMs),
-        settle: resolve,
-      };
-      set.add(waiter);
-      this.chargeOwner(options.owner);
-      waiter.detachAbort = this.attachAbort(options.abortSignal, () => {
-        this.removeOutputWaiter(sessionId, waiter);
-        resolve({
-          matched: false,
-          timedOut: false,
-          immediate: false,
-          ended: true,
-          aborted: true,
-          snippet: null,
-          waitedMs: Date.now() - waiter.startedAt,
-          timeoutMs: waiter.timeoutMs,
-        });
-      });
-    });
+    const original = request(sessionId, options);
+    const admission = this.lane
+      ? this.native.waitOutput(original, options.match, options.nocase === true, undefined, options.history)
+      : this.native.waitOutput(original, options.match, options.nocase === true, options.initialText);
+    return this.bind(admission, options);
   }
 
-  /**
-   * Feed a raw PTY chunk to this session's output waiters.
-   *
-   * Called from the always-attached `terminal` listener, so it sits on the PTY hot
-   * path: it must stay a single Map lookup when nobody is waiting, which is why the
-   * no-waiter check comes before the ANSI strip.
-   *
-   * ⚠️ A PTY read boundary can fall INSIDE an escape sequence, which is routine under
-   * tmux (it emits SGR runs constantly). `stripAnsi` needs a complete sequence, so a
-   * split one used to survive the strip, land in the carry, and split the needle: the
-   * same text matched or not depending on where the kernel happened to cut the read.
-   * The incomplete tail is therefore held back in `pendingAnsi` and stripped together
-   * with the next chunk. That is the same class of bug the carry buffer exists to
-   * solve, one level down.
-   *
-   * @returns how many waiters matched.
-   */
+  notifySignal(sessionId: string, signal: WaitSignal): number {
+    return this.binding?.notifySignal(sessionId, signal) ?? 0;
+  }
+
   notifyOutput(sessionId: string, chunk: string): number {
-    const set = this.outputWaiters.get(sessionId);
-    if (!set || set.size === 0) return 0;
-
-    const pending = this.pendingAnsi.get(sessionId);
-    const split = splitTrailingEscape(pending ? pending + chunk : chunk);
-    if (split.pending) this.pendingAnsi.set(sessionId, split.pending);
-    else if (pending !== undefined) this.pendingAnsi.delete(sessionId);
-
-    const text = normalizeForMatch(split.text);
-    if (!text) return 0;
-
-    let resolved = 0;
-    for (const waiter of [...set]) {
-      // Prepend the tail of what this waiter already scanned so a match spanning
-      // two chunks is still found. Re-scanning the carry cannot double-fire: a
-      // needle wholly inside the carry would have matched on the previous pass.
-      const hay = waiter.carry + text;
-      const hit = findMatch(hay, waiter.needleCmp, waiter.nocase);
-      if (hit) {
-        this.removeOutputWaiter(sessionId, waiter);
-        waiter.settle({
-          matched: true,
-          timedOut: false,
-          immediate: false,
-          ended: false,
-          aborted: false,
-          snippet: hit,
-          waitedMs: Date.now() - waiter.startedAt,
-          timeoutMs: waiter.timeoutMs,
-        });
-        resolved++;
-        continue;
-      }
-      waiter.carry = tailFor(hay, waiter.needleCmp.length);
-    }
-    return resolved;
+    // Avoid crossing the native boundary with terminal text when nobody is watching it.
+    if (!(this.binding?.watchingOutput?.(sessionId) ?? this.outputWaiterCount(sessionId))) return 0;
+    return this.native.notifyOutput(sessionId, chunk);
   }
 
-  private removeOutputWaiter(sessionId: string, waiter: OutputWaiter): void {
-    clearTimeout(waiter.timer);
-    waiter.detachAbort?.();
-    const set = this.outputWaiters.get(sessionId);
-    if (!set) return;
-    if (!set.delete(waiter)) return;
-    this.releaseOwner(waiter.owner);
-    if (set.size === 0) {
-      this.outputWaiters.delete(sessionId);
-      // The held-back escape tail belongs to the waiter set; with nobody watching it
-      // would be a per-session string kept alive for the life of the process.
-      this.pendingAnsi.delete(sessionId);
-    }
-  }
-
-  // ── Teardown ──
-
-  /**
-   * Resolve every waiter for a session with `ended: true`.
-   *
-   * Call on session deletion and PTY teardown. A session that EXITS should
-   * `notifySignal(id, 'exit')` first, so an `until=exit` caller sees the signal
-   * rather than a bare `ended`.
-   *
-   * @returns how many waiters were resolved.
-   */
   cancelAll(sessionId: string): number {
-    let resolved = 0;
-
-    const signals = this.signalWaiters.get(sessionId);
-    if (signals) {
-      for (const waiter of [...signals]) {
-        this.removeSignalWaiter(sessionId, waiter);
-        waiter.settle({
-          signal: null,
-          timedOut: false,
-          immediate: false,
-          ended: true,
-          aborted: false,
-          waitedMs: Date.now() - waiter.startedAt,
-          timeoutMs: waiter.timeoutMs,
-        });
-        resolved++;
-      }
-    }
-
-    const outputs = this.outputWaiters.get(sessionId);
-    if (outputs) {
-      for (const waiter of [...outputs]) {
-        this.removeOutputWaiter(sessionId, waiter);
-        waiter.settle({
-          matched: false,
-          timedOut: false,
-          immediate: false,
-          ended: true,
-          aborted: false,
-          snippet: null,
-          waitedMs: Date.now() - waiter.startedAt,
-          timeoutMs: waiter.timeoutMs,
-        });
-        resolved++;
-      }
-    }
-
-    this.pendingAnsi.delete(sessionId);
-    return resolved;
+    return this.binding?.cancelSession(sessionId) ?? 0;
   }
 
-  /**
-   * Resolve every waiter in the process and refuse every later one.
-   *
-   * Shutdown must call this: waiter timers are not unref'd, so a pending 10-minute
-   * wait would otherwise hold the event loop open and strand its HTTP response.
-   *
-   * ⚠️ The latch is the point, not just the sweep. `server.stop()` cancels waiters
-   * well before `app.close()`, with several awaits in between (orchestrator teardown,
-   * scheduled-run stops that each await a session stop and a tmux kill), and the
-   * listener is still accepting requests throughout. A `GET .../wait?timeout=600000`
-   * landing in that window used to register a fresh waiter that nothing would ever
-   * cancel, stalling shutdown for up to `MAX_WAIT_MS` — exactly the outcome cancelling
-   * was meant to prevent. Once latched, a wait resolves at once with `ended: true`.
-   */
+  endSession(sessionId: string): number {
+    return this.binding?.endSession(sessionId) ?? 0;
+  }
+
   stop(): number {
-    this.stopped = true;
-    return this.cancelEverything();
+    return this.native.stop();
   }
 
-  /**
-   * Resolve every waiter in the process. Latches the stopped flag, so this is
-   * shutdown-shaped; `stop()` is the same call under the name that says so.
-   */
   cancelEverything(): number {
-    this.stopped = true;
-    let resolved = 0;
-    const ids = new Set([...this.signalWaiters.keys(), ...this.outputWaiters.keys()]);
-    for (const id of ids) resolved += this.cancelAll(id);
-    return resolved;
+    return this.stop();
+  }
+
+  async shutdown(): Promise<void> {
+    if (this.lane && !this.binding) return;
+    this.cancelEverything();
+    if (this.binding instanceof FrontSessionWaits) await this.binding.drain();
+  }
+
+  private bind<T extends WaitResult>(admission: NativeAdmission<T>, options: WaitOptionsBase): Promise<T> {
+    if ('scope' in admission) throw new WaitCapacityError(admission.message, admission.scope);
+    if (!('id' in admission)) return Promise.resolve(admission);
+    const signal = options.abortSignal;
+    if (!signal) return admission.result;
+    const binding = this.native;
+    const onAbort = () => binding.abort(admission.id);
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    return admission.result.finally(() => signal.removeEventListener('abort', onAbort));
   }
 }
 
-// ─── Shared helpers ──────────────────────────────────────────────────────────
-
-/**
- * C0 controls, DEL and the C1 block, minus tab / newline / carriage return. Removed
- * from the snippet so no byte that can reprogram the reading agent's terminal, or
- * begin a sequence that does, survives into the JSON response.
- *
- * Still needed after `normalizeForMatch`, which removes escape SEQUENCES: a bare BEL,
- * NUL or backspace carries no ESC and reaches the haystack intact.
- */
-// eslint-disable-next-line no-control-regex -- removing raw terminal control bytes is the point
-const SNIPPET_CONTROL_BYTES = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
-
-/**
- * Find `needleCmp` in `hay` and return a bounded window of surrounding text,
- * or null when absent. The snippet comes from the ORIGINAL-case text even in
- * nocase mode, so callers see what the terminal actually printed.
- *
- * ## Two texts, and they are not the same string
- *
- * Precision here matters, because an agent that cannot match something reaches for the
- * snippet to work out why:
- *
- * - **Matched**: `hay`, which is `normalizeForMatch()` output — ANSI-stripped and
- *   residue-stripped, with nothing else touched. `matched` is decided against exactly
- *   this, so it is byte-for-byte what a needle must appear in.
- * - **Returned**: a bounded window of that same text, then RENDERED for a human or an
- *   LLM to read: leftover control bytes removed, blank runs collapsed, trimmed.
- *
- * So the snippet is a rendering of the matched window, not a quotation of it. The
- * remaining differences cannot change whether a printable needle matched, but they are
- * real: a needle containing `\n\n` or a raw control byte is matchable and would not
- * appear verbatim in the snippet.
- *
- * Blank runs are collapsed for READABILITY ONLY. A real pane pads with dozens of `\r\n`
- * between the prompt and the match, which would otherwise fill the whole context window
- * with nothing and make the snippet useless to the agent reading it.
- *
- * Control bytes are dropped because, unlike `GET .../terminal`, this field is documented
- * as stripped and its consumer is an agent piping it through `jq` into its OWN terminal
- * pane, so a worker printing attacker-influenced bytes could otherwise reset or garble
- * the orchestrator's display. Whitespace is preserved; every other C0/C1 control and DEL
- * is removed.
- */
-function findMatch(hay: string, needleCmp: string, nocase: boolean): string | null {
-  const cmp = nocase ? hay.toLowerCase() : hay;
-  const idx = cmp.indexOf(needleCmp);
-  if (idx === -1) return null;
-
-  // ⚠️ `idx` indexes `cmp`, and the snippet is sliced out of `hay`. Those agree only
-  // while lowercasing preserves length, which it usually but not always does:
-  // 'İ' (U+0130) lowercases to TWO code units, so terminal output containing Turkish
-  // text, a filename or a git author line shifts every later index and the window
-  // slides off the match entirely. A length compare detects it for the cost of one
-  // integer read, so the common path stays exactly one `indexOf` and no allocation.
-  const drift = cmp.length - hay.length;
-  const start = drift === 0 ? idx : originalIndex(hay, idx, drift);
-  const matchEnd = drift === 0 ? idx + needleCmp.length : originalIndex(hay, idx + needleCmp.length, drift);
-
-  return hay
-    .slice(Math.max(0, start - MAX_SNIPPET_CONTEXT), Math.min(hay.length, matchEnd + MAX_SNIPPET_CONTEXT))
-    .replace(SNIPPET_CONTROL_BYTES, '')
-    .replace(/[\r\n]{2,}/g, '\n')
-    .trim();
+function request(session: string, options: WaitOptionsBase): NativeWaitRequest {
+  return {
+    session,
+    owner: options.owner,
+    timeoutMs: options.timeoutMs,
+    aborted: options.abortSignal?.aborted === true,
+  };
 }
 
-/**
- * Map an index in `hay.toLowerCase()` back to the equivalent index in `hay`, for the
- * rare case where the two differ in length by `drift`.
- *
- * `f(i) = hay.slice(0, i).toLowerCase().length` is non-decreasing and satisfies
- * `i <= f(i) <= i + drift` (no lowercase mapping ever shortens a string), which bounds
- * the answer to `[cmpIdx - drift, cmpIdx]` and lets a binary search find it in
- * `log2(drift)` steps rather than walking the string. Ties break low, so an index that
- * lands mid-expansion resolves to the character that expanded, which keeps the window
- * around the match rather than past it.
- */
-function originalIndex(hay: string, cmpIdx: number, drift: number): number {
-  let lo = Math.max(0, cmpIdx - drift);
-  let hi = Math.min(hay.length, cmpIdx);
-  while (lo < hi) {
-    const mid = Math.ceil((lo + hi) / 2);
-    if (hay.slice(0, mid).toLowerCase().length <= cmpIdx) lo = mid;
-    else hi = mid - 1;
-  }
-  return lo;
-}
-
-/**
- * Tail of `text` to carry into the next chunk. Long enough to complete a straddling
- * match and to give a later snippet some leading context.
- *
- * Callers pass the COMPARISON needle's length, not the original's: under `nocase` the
- * text that matches can be longer than the needle as typed (a needle of `İ` compares
- * as two code units, so two code units of pane output can satisfy one needle
- * character), and a carry sized from the shorter one drops a straddling match.
- */
-function tailFor(text: string, needleLength: number): string {
-  const keep = Math.max(needleLength - 1, MAX_SNIPPET_CONTEXT);
-  return keep >= text.length ? text : text.slice(text.length - keep);
-}
-
-/**
- * Longest tail held back as a possibly-incomplete escape sequence.
- *
- * Generous enough for a real OSC title (`ESC ] 0 ; <path> BEL`) to survive a chunk
- * split, small enough that an unterminated sequence cannot withhold meaningful output:
- * past this the tail is treated as ordinary text and released, so a malformed stream
- * degrades to the old behavior instead of stalling every match on the session.
- */
-const MAX_PENDING_ESCAPE = 512;
-
-/**
- * A tail that is a strict PREFIX of a sequence `normalizeForMatch` would remove: a lone
- * ESC, an unterminated `ESC [ …`, an unterminated string type (`ESC ] P X ^ _ …`), or
- * intermediate bytes still waiting for their final byte (`ESC (` before its `B`).
- * Anything else is either complete or not an escape at all, and both are safe to strip
- * now.
- *
- * ⚠️ The third branch must stay in lockstep with `ANSI_ESCAPE_RESIDUE`'s second one.
- * When the residue pass learned about `ESC ( B`, a chunk cut between the `(` and the `B`
- * became a NEW way to smuggle an escape into the haystack, since neither half is a
- * complete sequence on its own — the same bug one level down, which is what this
- * function exists to prevent.
- *
- * Deliberately without the `g` flag: a global pattern would carry `lastIndex` between
- * calls (see the repo-wide global-regex hazard) and this runs once per PTY chunk.
- */
-// eslint-disable-next-line no-control-regex -- matching raw terminal control bytes is the point
-const INCOMPLETE_ANSI_TAIL = /^\x1b(?:\[[0-9;?]*|[\]PX^_][^\x07\x1b]*|[\x20-\x2f]*)$/;
-
-/**
- * Split a raw chunk into the part that is safe to ANSI-strip now and a trailing
- * fragment to hold for the next chunk.
- *
- * Only the LAST `ESC` can be incomplete: anything before it is followed by an escape
- * introducer, so `stripAnsi` will consume or reject it on this pass either way.
- */
-function splitTrailingEscape(raw: string): { text: string; pending: string } {
-  const esc = raw.lastIndexOf('\x1b');
-  if (esc === -1) return { text: raw, pending: '' };
-
-  const tail = raw.slice(esc);
-  if (tail.length > MAX_PENDING_ESCAPE || !INCOMPLETE_ANSI_TAIL.test(tail)) {
-    return { text: raw, pending: '' };
-  }
-  return { text: raw.slice(0, esc), pending: tail };
-}
-
-/**
- * Process-wide registry used by the routes and the session/hook wiring.
- * Tests should construct their own `SessionWaitRegistry` instead of touching this.
- */
 export const sessionWaits = new SessionWaitRegistry();

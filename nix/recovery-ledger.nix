@@ -16,7 +16,7 @@ pkgs.rustPlatform.buildRustPackage {
   meta = {
     description = "Bounded stdio adapter for the private SQLite recovery ledger";
     mainProgram = "reverie-recovery-ledger";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 }

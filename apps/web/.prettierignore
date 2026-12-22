@@ -14,11 +14,8 @@ src/web/public/image-input.js
 src/web/public/input-cjk.js
 src/web/public/keyboard-accessory.js
 src/web/public/notification-manager.js
-src/web/public/orchestrator-panel.js
 src/web/public/panels-ui.js
-src/web/public/ralph-panel.js
-src/web/public/ralph-wizard.js
-src/web/public/respawn-ui.js
+src/web/public/run-summary-ui.js
 src/web/public/session-ui.js
 src/web/public/settings-ui.js
 src/web/public/sw.js

@@ -81,7 +81,6 @@ class NotificationManager {
       session_error: { enabled: true, browser: true, audio: false, push: false },
       respawn_cycle: { enabled: true, browser: false, audio: false, push: false },
       token_milestone: { enabled: true, browser: false, audio: false, push: false },
-      ralph_complete: { enabled: true, browser: true, audio: true, push: false },
       subagent_spawn: { enabled: false, browser: false, audio: false, push: false },
       subagent_complete: { enabled: false, browser: false, audio: false, push: false },
     };
@@ -234,12 +233,8 @@ class NotificationManager {
       'session-error': 'session_error',
       'session-crash': 'session_error',
       'session-stuck': 'idle_prompt',
-      'respawn-blocked': 'respawn_cycle',
-      'auto-accept': 'respawn_cycle',
+      // Saved under the key the retired respawn notifications shared with it.
       'auto-clear': 'respawn_cycle',
-      'ralph-complete': 'ralph_complete',
-      'circuit-breaker': 'respawn_cycle',
-      'exit-gate': 'ralph_complete',
       'subagent-spawn': 'subagent_spawn',
       'subagent-complete': 'subagent_complete',
       // Team lifecycle hooks are agent activity, not session-idle/stop alerts.

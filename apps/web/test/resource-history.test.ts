@@ -8,6 +8,7 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { callerOf, OWNER_COOKIE, registerOwnerPolicy } from '../src/owner-auth/policy.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { isCapabilityRequest, registerAuthMiddleware } from '../src/web/middleware/auth.js';
 import type { SessionPort } from '../src/web/ports/session-port.js';
 import { historyArguments, registerResourceHistoryRoutes } from '../src/resource-history.js';
@@ -27,7 +28,8 @@ describe('owner-only path-free resource history', () => {
     registerAuthMiddleware(app, false, '', owner);
     registerOwnerPolicy(app, { service: owner, ctx, isCapabilityRequest: req => isCapabilityRequest(req, ''),
       relations: { known: () => false, related: () => false, coordinated: () => false, upward: () => false, keeper: () => false, admin: () => false } });
-    registerOwnerRoutes(app, owner, false);
+    registerOwnerRoutes(app, owner);
+    registerConsoleSignIn(app, owner, false);
     read = vi.fn(async () => ({ version: 1, scope: 'shared-host-unattributed-observations', effectAuthority: false, points: [] }));
     registerResourceHistoryRoutes(app, req => callerOf(req, { service: owner, ctx }).kind === 'owner',
       { cli: '/nix/store/synthetic-observations/bin/reverie-resource-history', config: '/owner-selected/config.json' }, read);

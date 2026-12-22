@@ -2,11 +2,20 @@
  * @fileoverview Tab-layout server coordinator lifecycle, ownership, and version tests.
  */
 import { describe, expect, it, vi } from 'vitest';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { TabLayoutService } from '../src/tab-layout-service.js';
 import { SseEvent } from '../src/web/sse-events.js';
 import type { TabLayout } from '../src/tab-layout.js';
 
-type SessionFact = { id: string; owner?: string; createdAt: number; parentSessionId?: string; pinned?: boolean };
+type SessionFact = {
+  id: string;
+  owner?: string;
+  createdAt: number;
+  parentSessionId?: string;
+  pinned?: boolean;
+  remote?: { host: string };
+  nativePlanRetiredBy?: string;
+};
 
 function createHarness(
   options: {
@@ -29,6 +38,11 @@ function createHarness(
     getTabLayout: vi.fn((owner: string) => layouts[owner] ?? null),
     getTabLayouts: vi.fn(() => ({ ...layouts })),
     getSessions: vi.fn(() => persisted),
+    staleSessionCandidates: (excluded: ReadonlySet<string>) => {
+      const saved = new (nativeOffice().OfficeStateSessions)();
+      for (const [id, row] of Object.entries(persisted)) saved.set(id, JSON.stringify(row));
+      return saved.stale([...excluded]);
+    },
     getSessionOrder: vi.fn(() => [...order]),
     commitTabLayoutProjection: vi.fn(
       (updates: Readonly<Record<string, TabLayout>>, project: (latest: readonly string[]) => readonly string[]) => {
@@ -125,11 +139,9 @@ describe('TabLayoutService', () => {
       delete h.persisted.stale;
       return { count: 1, cleaned: [{ id: 'stale', owner: 'alice' }] };
     });
-    h.store.getSessions
-      .mockImplementationOnce(() => h.persisted)
-      .mockImplementationOnce(() => {
-        throw new Error('malformed persisted state');
-      });
+    h.store.getSessions.mockImplementationOnce(() => {
+      throw new Error('malformed persisted state');
+    });
 
     await expect(h.service.runStaleSessionCleanup(new Set(), cleanup)).rejects.toThrow('malformed persisted state');
 
@@ -141,12 +153,14 @@ describe('TabLayoutService', () => {
     expect(h.broadcastSessionOrder).not.toHaveBeenCalled();
   });
 
-  it('bulk-cleans multiple owners once each while preserving pinned stale records', async () => {
+  it('bulk-cleans multiple owners once each and keeps tabs for records protected by the store', async () => {
     const h = createHarness({
       layouts: {
         alice: existing([
           { kind: 'session', id: 'alice-stale' },
           { kind: 'session', id: 'alice-pinned' },
+          { kind: 'session', id: 'alice-remote' },
+          { kind: 'session', id: 'alice-retired' },
         ]),
         bob: existing([{ kind: 'session', id: 'bob-stale' }]),
       },
@@ -154,18 +168,24 @@ describe('TabLayoutService', () => {
         { id: 'bob-stale', owner: 'bob', createdAt: 1 },
         { id: 'alice-stale', owner: 'alice', createdAt: 2 },
         { id: 'alice-pinned', owner: 'alice', createdAt: 3, pinned: true },
+        { id: 'alice-remote', owner: 'alice', createdAt: 4, remote: { host: 'archive' } },
+        { id: 'alice-retired', owner: 'alice', createdAt: 5, nativePlanRetiredBy: 'move' },
       ],
     });
     h.service.markRestorationComplete();
-    const cleanup = vi.fn(() => {
-      delete h.persisted['alice-stale'];
-      delete h.persisted['bob-stale'];
+    const cleanup = vi.fn((ids: ReadonlySet<string>) => {
+      expect(ids).toEqual(new Set(['alice-stale', 'bob-stale']));
+      for (const id of ids) delete h.persisted[id];
       return { count: 2 };
     });
 
     await expect(h.service.runStaleSessionCleanup(new Set(), cleanup)).resolves.toEqual({ count: 2 });
 
-    expect(h.layouts.alice.ungrouped).toEqual([{ kind: 'session', id: 'alice-pinned' }]);
+    expect(h.layouts.alice.ungrouped).toEqual([
+      { kind: 'session', id: 'alice-pinned' },
+      { kind: 'session', id: 'alice-remote' },
+      { kind: 'session', id: 'alice-retired' },
+    ]);
     expect(h.layouts.bob.ungrouped).toEqual([]);
     expect(h.layouts.alice.version).toBe(8);
     expect(h.layouts.bob.version).toBe(8);

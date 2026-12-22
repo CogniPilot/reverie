@@ -34,15 +34,6 @@ export const MAX_CONCURRENT_SESSIONS = 50;
  */
 export const MAX_SSE_CLIENTS = 100;
 
-// ============================================================================
-// Todo Item Limits (Ralph Tracker)
-// ============================================================================
-
-/**
- * Maximum todo items to track per session.
- */
-export const MAX_TODOS_PER_SESSION = 500;
-
 /**
  * Maximum cron-job run-history records retained across all jobs. Oldest runs
  * (by startedAt) are pruned when exceeded — bounds state.json growth from

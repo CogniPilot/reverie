@@ -17,6 +17,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 const LOCAL_ORIGIN = 'http://localhost:5173';
 
 /** Open /api/events, read the response headers, then abort — it never ends on its own. */
@@ -42,7 +43,7 @@ describe('GET /api/events header inheritance', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 

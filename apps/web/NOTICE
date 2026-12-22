@@ -1,0 +1,13 @@
+Reverie
+Copyright 2026 Reverie contributors
+
+Reverie is distributed under the Apache License, Version 2.0. The MIT grant
+and copyright notice for earlier Reverie contributions are in LICENSE-MIT.
+
+The Reverie console includes code from Codeman.
+Copyright 2024-2026 Codeman Contributors
+The Codeman MIT license is in apps/web/LICENSE-Codeman in the source tree
+and LICENSE-Codeman in the console distribution.
+
+See THIRD_PARTY_NOTICES.md and the license files shipped with each component
+for attribution and license terms for third-party software.

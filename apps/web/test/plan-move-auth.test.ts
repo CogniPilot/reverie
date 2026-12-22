@@ -15,7 +15,7 @@ describe('plan move browser credential gate, independent of owner-auth log mode'
     await app.register(cookie);
     const sessions = new Map(record ? [['signed-in', record]] : []);
     let moved = false;
-    app.post('/api/plans/moves', (req, reply) => {
+    app.post('/api/plans/moves/force', (req, reply) => {
       const ownerAuth = ownerSession
         ? { session: (token: string | undefined) => (token === 'owner-cookie' ? ownerSession : undefined) }
         : undefined;
@@ -24,7 +24,7 @@ describe('plan move browser credential gate, independent of owner-auth log mode'
       return { success: true };
     });
     try {
-      const result = await app.inject({ method: 'POST', url: '/api/plans/moves', headers });
+      const result = await app.inject({ method: 'POST', url: '/api/plans/moves/force', headers });
       return { code: result.statusCode, moved };
     } finally {
       await app.close();

@@ -1,16 +1,14 @@
 use super::{Point, Tree, faults, fs, inject, injected};
-use crate::plan_usage_history::refresh;
-use reverie_contracts::plan_usage_history_v1::{FILE, History, MARKS_FILE, Observation, Request};
+use crate::plan_usage_history::{Samples, refresh};
+use reverie_contracts::plan_usage_history_v1::{FILE, History, MARKS_FILE, Observation};
 use std::{fs::File, os::unix::fs::PermissionsExt, path::Path, time::SystemTime};
 
-fn request(root: &Path, at: u64, observations: Vec<Observation>) -> Request {
-    Request {
-        root: root.to_str().unwrap().into(),
+fn request(root: &Path, at: u64, observations: Vec<Observation>) -> Samples<'_> {
+    Samples {
+        root,
         at: at.into(),
         observations,
         pending: History::new(),
-        forecasts: Vec::new(),
-        move_impact: None,
     }
 }
 

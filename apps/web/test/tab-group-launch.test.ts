@@ -71,7 +71,6 @@ function harness(caseData: Record<string, unknown>, extra: { mode?: string } = {
   app.getCaseSettings = () => ({});
   app.buildEnvOverrides = () => ({});
   app.getEffortSetting = () => undefined;
-  app.isRalphTrackerEnabledByDefault = () => false;
   app.getTerminalDimensions = () => null;
   app.isCliAvailable = () => true;
   app.loadQuickStartCases = () => {};

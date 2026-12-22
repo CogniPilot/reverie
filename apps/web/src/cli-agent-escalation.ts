@@ -65,6 +65,7 @@ async function call(
   else if (typeof data?.outcome === 'string')
     deps.io.out(`${data.outcome}${typeof data.detail === 'string' ? `: ${data.detail}` : ''}`);
   else deps.io.out(JSON.stringify(data));
+  if (data?.outcome === 'unconfirmed') return EXIT.error;
   return data?.outcome === 'refused' || data?.outcome === 'failed' ? EXIT.refused : EXIT.ok;
 }
 
@@ -90,6 +91,17 @@ export function registerEscalationCommands(agent: Command, run: Run): void {
         key === 'compact' || key === 'escape'
           ? call(deps, 'POST', id, 'input', { key })
           : Promise.resolve(fail(deps, 'The key is compact or escape.', EXIT.refused))
+      )
+    );
+  escalation
+    .command('copy-decision <id> <decision-id>')
+    .description('Apply the Copy step shown by the current escalation')
+    .option('--json', 'Machine-readable outcome')
+    .action((id: string, decisionId: string, options: { json?: boolean }) =>
+      run(Boolean(options.json), (deps) =>
+        UUID.test(decisionId)
+          ? call(deps, 'POST', id, 'decision', { decisionId, choice: 'copy' })
+          : Promise.resolve(fail(deps, 'Use the current decision id from the escalation.', EXIT.refused))
       )
     );
   escalation

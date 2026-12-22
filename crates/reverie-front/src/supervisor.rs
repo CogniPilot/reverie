@@ -19,6 +19,14 @@ use tokio::{
     time::Instant,
 };
 
+/// The canonical Office data directory and the terminal input lock the front holds for it.
+#[cfg(target_os = "linux")]
+type PairedLock = (
+    PathBuf,
+    std::sync::Arc<reverie_store::terminal_receipts::InputOwner>,
+);
+#[cfg(not(target_os = "linux"))]
+type PairedLock = std::convert::Infallible;
 pub(crate) struct Signals {
     pub(crate) received: watch::Receiver<Option<ShutdownRequest>>,
     task: JoinHandle<()>,
@@ -72,21 +80,44 @@ pub async fn run_installed(
             "Office data directory must be absolute",
         ));
     }
+    #[cfg(target_os = "linux")]
+    let input_owner = if let Some(root) = data.clone() {
+        Some(
+            tokio::task::spawn_blocking(move || {
+                use std::os::unix::fs::DirBuilderExt;
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .recursive(true)
+                    .create(&root)?;
+                let root = root.canonicalize()?;
+                let owner = reverie_store::terminal_receipts::InputOwner::acquire(&root)
+                    .map_err(io::Error::other)?;
+                Ok::<_, io::Error>((root, std::sync::Arc::new(owner)))
+            })
+            .await
+            .map_err(io::Error::other)??,
+        )
+    } else {
+        None
+    };
+    #[cfg(not(target_os = "linux"))]
+    let input_owner = None;
     let signals = Signals::start()?;
-    run_configured(spec, signals.received.clone(), tls, data).await
+    run_configured(spec, signals.received.clone(), tls, data, input_owner).await
 }
 #[cfg(test)]
 async fn run_with_signals(
     spec: InstalledChild,
     received: watch::Receiver<Option<ShutdownRequest>>,
 ) -> io::Result<i32> {
-    run_configured(spec, received, None, None).await
+    run_configured(spec, received, None, None, None).await
 }
 async fn run_configured(
     spec: InstalledChild,
     received: watch::Receiver<Option<ShutdownRequest>>,
     tls: Option<crate::tls::TlsFiles>,
     data: Option<PathBuf>,
+    input_owner: Option<PairedLock>,
 ) -> io::Result<i32> {
     let mut child = FrontChild::spawn(spec, data.as_deref())?;
     let owner_streams = OwnerStreams::default();
@@ -109,6 +140,30 @@ async fn run_configured(
             return Err(error);
         }
     };
+    // One owner of terminal state for the console's lane and the routes the front answers.
+    #[cfg(target_os = "linux")]
+    let (terminals, _terminal_lanes) = match crate::terminal_lane::Lanes::start(
+        &mut child,
+        data.as_deref(),
+        input_owner.as_ref().map(|(_, owner)| owner.clone()),
+    ) {
+        Ok(started) => started,
+        Err(error) => {
+            let _ = child.reap_by(Instant::now()).await;
+            return Err(error);
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let paired = input_owner.map(|(root, input_owner)| crate::office_http::paired::Inputs {
+        root,
+        sessions: sessions.clone(),
+        streams: owner_streams.clone(),
+        setup: setup.clone(),
+        input_owner,
+        terminals: terminals.clone(),
+    });
+    #[cfg(not(target_os = "linux"))]
+    let paired = input_owner.and(None);
     let _owner_sessions = match child.take_owner_sessions() {
         Ok(socket) => SessionLane::start(
             socket,
@@ -138,6 +193,7 @@ async fn run_configured(
         lost,
         tls,
         owner_streams,
+        paired,
     )));
     tokio::select! {
         status = child.wait() => {

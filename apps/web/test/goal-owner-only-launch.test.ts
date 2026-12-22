@@ -29,6 +29,11 @@ import { startConfiguredWebServer } from '../src/goal-web-launch.js';
 import { loadGoalPrivateBootstrap } from '../src/goal-private-bootstrap.js';
 import type { CompanyService } from '../src/company-service.js';
 
+// This server is called through inject and never started, so no front signs its owner in.
+vi.mock('../src/owner-auth/routes.js', async (original) =>
+  (await import('./helpers/console-sign-in.js')).withConsoleSignIn(await original())
+);
+
 const edge = vi.hoisted(() => ({ executable: '', helper: '', projections: 0, key: '', keyReads: 0 }));
 vi.mock('node:fs', async (original) => {
   const actual = await original<typeof import('node:fs')>();

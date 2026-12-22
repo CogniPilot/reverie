@@ -66,7 +66,7 @@ self-signed certificate, add `-k`.
 
 ## Endpoint map
 
-Roughly 235 handlers across 26 route modules. By domain:
+Roughly 200 handlers across 22 route modules. By domain:
 
 | Domain              | Handlers | Covers                                              |
 | ------------------- | -------- | --------------------------------------------------- |
@@ -74,12 +74,8 @@ Roughly 235 handlers across 26 route modules. By domain:
 | Sessions            | 34       | Create, input, terminal, wait, last response, kill.  |
 | Cases               | 34       | Create, link, clone, remote and docker cases.        |
 | Files               | 17       | Preview, edit, raw, attachments, path picker.        |
-| Orchestrator        | 10       | Plans and phases.                                     |
-| Ralph               | 9        | Loop control and configuration.                       |
 | Cron                | 9        | Jobs and run history.                                 |
 | Admin               | 8        | Multi-user administration.                            |
-| Plan                | 8        | Plan orchestration.                                   |
-| Respawn             | 7        | Respawn configuration and presets.                    |
 | Webviews            | 6        | Saved dashboards, plus the proxy.                     |
 | Mux                 | 5        | tmux operations.                                      |
 | Custom model endpoints | 5     | Saved OpenAI-compatible endpoints, and applying one to a session. |

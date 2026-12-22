@@ -6,7 +6,7 @@ import { join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { runInNewContext } from 'node:vm';
 
-const codexVersion = '0.177.3', claudeVersion = '2.1.346';
+const codexVersion = '0.179.0', claudeVersion = '2.1.353';
 const claudePrefix = root => join(root, 'data/tools/claude', claudeVersion);
 const codexPrefix = root => join(root, 'data/tools/codex', codexVersion);
 
@@ -225,8 +225,8 @@ test('reviewed Codex and Claude upgrades preserve accounts, workspace state, and
     assert.equal(f.run({ REVERIE_INSTALL_CLIS: 'codex claude' }).status, 0);
     assert.deepEqual(f.calls().slice(3).map(args => args.at(-1)), [`@anthropic-ai/claude-code@${claudeVersion}`, `@openai/codex@${codexVersion}`]);
     for (const [id, version, integrity] of [
-      ['codex', codexVersion, 'sha512-BsV11FZ+jcJCSurNPJjNBellFaer9zdc9V4U5JWDnxWuwxIyk7BiC3oVY8GSk4qF0Byewn3qf55TEDUqb98LPw=='],
-      ['claude', claudeVersion, 'sha512-V43QT4ASZlnSE5Jo0gUkg/JDWcjUS2OhQNuNp5d2ULYUj+NuvWg5LRCc4jizUSTnt63Pci6E+4aZOMDSX5whVA=='],
+      ['codex', codexVersion, 'sha512-lLH1ba5CW1xIqlyMLUttVB/zL+TZ+z+2BpBIJ0aczOooIhiNA+XgDpPiG9PMh4XwKAxFBwl5bPeyoiICYVRtgA=='],
+      ['claude', claudeVersion, 'sha512-bBT0iIYSrKzLLmCLj/dDVHGgTuofL7E5jlVm3agjgkTiMK+BXxnlWgHzt17rBNyaGyivaQWBLTGEStTWiYEEtw=='],
     ]) {
       const status = JSON.parse(readFileSync(join(id === 'codex' ? codexPrefix(f.root) : claudePrefix(f.root), `.install-${id}.json`), 'utf8'));
       assert.equal(status.version, version); assert.equal(status.registryIntegrity, integrity); assert.equal(status.state, 'ready');

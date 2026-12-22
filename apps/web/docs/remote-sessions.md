@@ -1,5 +1,7 @@
 # Remote Sessions (SSH)
 
+> Historical design. SSH terminal launch, reconnect and wake have been retired. Saved records and Office recordings remain readable.
+
 Reverie can run a session's agent on a **remote host over SSH** instead of the
 local machine. The agent (Claude, OpenCode, Codex, Antigravity, Gemini, Pi, Grok, or a plain shell)
 runs inside a `tmux` server **on the remote host**, so it survives the SSH

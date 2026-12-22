@@ -1,5 +1,5 @@
 /**
- * @fileoverview Reconciling the "provider launch outcome is unconfirmed" input hold (pure).
+ * @fileoverview Web adapter and response text for native provider hold reconciliation.
  *
  * A Session carries a launch denial whenever the office cannot prove what a provider
  * dispatch did: a dispatch that failed part-way in this process, or a saved launch
@@ -22,7 +22,7 @@
  */
 
 import { ApiErrorCode } from './types/api.js';
-import type { PaneLiveness } from './signal-target.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 /** What the caller says about the provider: nothing (`auto`), or the owner's own reading of the terminal. */
 export type ProviderHoldClaim = 'auto' | 'running' | 'not-running';
@@ -48,26 +48,6 @@ export type ProviderHoldHeldReason =
 
 export type ProviderScreenEvidence = 'working-line' | 'composer' | 'none';
 
-export interface ProviderHoldEvidence {
-  /** Pane liveness read before and after the screen capture. */
-  readonly before: PaneLiveness;
-  readonly after: PaneLiveness;
-  /** The pane pid the office registered for this session. */
-  readonly registeredPid: number | undefined;
-  readonly screen: ProviderScreenEvidence;
-  /** True when the pane's own command is the provider (a local pane), false for a viewer. */
-  readonly paneIsProvider: boolean;
-}
-
-export type ProviderHoldDecision =
-  | {
-      readonly outcome: 'confirmed';
-      readonly source: ProviderPresenceSource;
-      readonly evidence: 'working-line' | 'composer' | 'owner-attested';
-    }
-  | { readonly outcome: 'not-running'; readonly evidence: 'pane-exited' | 'owner-attested' }
-  | { readonly outcome: 'held'; readonly reason: ProviderHoldHeldReason };
-
 /**
  * What a pane capture says about the provider. A working line counts only for a CLI that
  * declares one, and a composer only by the CLI's `composerReadyMark` (never the prompt
@@ -75,33 +55,10 @@ export type ProviderHoldDecision =
  */
 export function providerScreenEvidence(
   text: string | null | undefined,
-  cli: { readonly composerReadyMark?: string; readonly workingLine?: RegExp | null }
+  cli: { readonly composerReadyMark?: string; readonly workingLine?: (text: string) => boolean }
 ): ProviderScreenEvidence {
-  if (!text) return 'none';
-  if (cli.workingLine) {
-    cli.workingLine.lastIndex = 0;
-    if (cli.workingLine.test(text)) return 'working-line';
-  }
-  return cli.composerReadyMark && text.includes(cli.composerReadyMark) ? 'composer' : 'none';
-}
-
-/** The reconciliation rule. Pure: the caller reads the pane and applies the result. */
-export function decideProviderHold(claim: ProviderHoldClaim, evidence: ProviderHoldEvidence): ProviderHoldDecision {
-  // Withdrawing input is always safe, so the owner's "not running" needs no corroboration.
-  if (claim === 'not-running') return { outcome: 'not-running', evidence: 'owner-attested' };
-  const { before, after } = evidence;
-  if (before.state === 'dead' || after.state === 'dead')
-    return evidence.paneIsProvider
-      ? { outcome: 'not-running', evidence: 'pane-exited' }
-      : { outcome: 'held', reason: 'viewer-pane-exited' };
-  if (before.state !== 'live' || after.state !== 'live') return { outcome: 'held', reason: 'pane-unreadable' };
-  const pid = evidence.registeredPid;
-  if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 0 || before.pid !== pid || after.pid !== pid)
-    return { outcome: 'held', reason: 'pane-changed' };
-  // The owner's reading replaces the screen match only. The pane must still be this session's live pane.
-  if (claim === 'running') return { outcome: 'confirmed', source: 'owner', evidence: 'owner-attested' };
-  if (evidence.screen === 'none') return { outcome: 'held', reason: 'provider-not-visible' };
-  return { outcome: 'confirmed', source: 'screen', evidence: evidence.screen };
+  const working = text ? cli.workingLine?.(text) ?? false : false;
+  return nativeOffice().officeProviderScreenEvidence(text ?? '', cli.composerReadyMark, working);
 }
 
 /** What a reconciliation did to one session. */

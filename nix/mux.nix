@@ -23,7 +23,7 @@ pkgs.rustPlatform.buildRustPackage {
   meta = {
     description = "List, inspect, attach and kill the Reverie console's tmux sessions";
     mainProgram = "reverie-mux";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 }

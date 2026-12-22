@@ -14,7 +14,7 @@ import { DockerEmployeeInspect, boxedOriginal } from '../../src/docker-employee-
 import { dockerContinuationDigest } from '../../src/docker-employee-continuation.js';
 import { DockerPlanInstaller } from '../../src/docker-plan-installer.js';
 import {
-  DOCKER_PROVIDER_VIEW_ENV,
+  dockerProviderViewEnvironment,
   DOCKER_PROVIDER_VIEW_PROGRAM,
   DOCKER_PROVIDER_VIEW_TMUX,
   dockerProviderRuntimeArguments,
@@ -249,10 +249,14 @@ const pane = z
     hooks: z.object({ kind: z.literal('generation'), generation: z.string().min(1).max(256) }).strict(),
   })
   .strict();
+export interface PlanOfficeRecoveredProvider {
+  conversation: string;
+  provider: z.infer<typeof pane>;
+}
 function nodeRead(row: DockerEmployeeContinuationRecord) {
   return [
     'exec',
-    ...DOCKER_PROVIDER_VIEW_ENV,
+    ...dockerProviderViewEnvironment(),
     row.destination!.containerId,
     '/opt/reverie-worker-client/bin/node',
     '--input-type=commonjs',
@@ -297,7 +301,8 @@ export function planOfficeVerifierReadAllowed(args: readonly string[], reads: re
 export async function verifyPlanOfficeMovedProvider(
   before: PlanOfficeBeforeMove,
   record: Json,
-  ports: PlanOfficePhysicalPorts
+  ports: PlanOfficePhysicalPorts,
+  recovery?: PlanOfficeRecoveredProvider & { handoffInputSha256: string }
 ) {
   const scenario = PlanOfficeMoveScenario.parse(before.scenario),
     old = DockerEmployeeContinuationRecord.parse(before.sourceRow),
@@ -307,6 +312,8 @@ export async function verifyPlanOfficeMovedProvider(
   hash.parse(before.canonicalAuthDigest);
   image.parse(before.workerImageId);
   uuid.parse(before.nativeThreadId);
+  const currentThread = uuid.parse(recovery?.conversation ?? before.nativeThreadId);
+  if (recovery) assert.notEqual(currentThread, before.nativeThreadId);
   assert.match(before.namespace, /^reverie-ci-plan-office-[a-f0-9]{32}$/);
   assert.ok(path.isAbsolute(before.fixtureRoot));
   assert.equal(path.basename(before.fixtureRoot), 'office-' + before.namespace.slice('reverie-ci-plan-office-'.length));
@@ -449,9 +456,10 @@ export async function verifyPlanOfficeMovedProvider(
       'Changed canonical authentication is held; no principal inference'
     );
     const nativeBefore = pane.parse(JSON.parse(await metadata(nodeRead(row))));
+    if (recovery) assert.deepEqual(nativeBefore, recovery.provider);
     const capture = [
       'exec',
-      ...DOCKER_PROVIDER_VIEW_ENV,
+      ...dockerProviderViewEnvironment(),
       row.destination!.containerId,
       DOCKER_PROVIDER_VIEW_TMUX,
       '-N',
@@ -478,7 +486,7 @@ export async function verifyPlanOfficeMovedProvider(
     assert.equal(session.providerInputHeld, false);
     assert.equal(session.isWorking, false);
     assert.equal(session.status, 'idle');
-    assert.equal(session.claudeSessionId, before.nativeThreadId);
+    assert.equal(session.claudeSessionId, currentThread);
     const resourcesResponse = await ports.ownerGet(
       '/api/company/employees/' + scenario.employeeId + '/docker-resources'
     );
@@ -519,7 +527,7 @@ export async function verifyPlanOfficeMovedProvider(
           report.purpose === 'synthetic-plan-provider-turn-v1' &&
           report.employeeId === scenario.employeeId &&
           report.sessionId === newSession &&
-          report.providerThread === before.nativeThreadId &&
+          report.providerThread === currentThread &&
           report.namespacePid === nativeBefore.panePid &&
           report.hookGenerationSha256 === createHash('sha256').update(nativeBefore.hooks.generation).digest('hex')
       );
@@ -535,8 +543,9 @@ export async function verifyPlanOfficeMovedProvider(
       ),
       'Target startup consuming-close/capsule proof unconfirmed'
     );
-    const handoff = reports.find(
+    const handoffs = reports.filter(
       (report) =>
+        (!recovery || report.inputSha256 === recovery.handoffInputSha256) &&
         report.state === 'idle' &&
         report.accountId === scenario.toAccount &&
         probe(report, 'plans --json') &&
@@ -544,6 +553,8 @@ export async function verifyPlanOfficeMovedProvider(
         probe(report, 'worker-callback hook-event --event stop') &&
         output.includes(planFixtureTurnBarrier(report))
     );
+    if (recovery) assert.equal(handoffs.length, 1, 'Recovery must submit the original handoff once');
+    const handoff = handoffs[0];
     assert.ok(handoff, 'Target handoff turn consuming-close/real callback proof unconfirmed');
     const publicHealth = await verifyPlanOfficePublicHealth(currentSnapshot.employee, {
       current,
@@ -566,7 +577,7 @@ export async function verifyPlanOfficeMovedProvider(
       sessionId: newSession,
       sessionGeneration: row.request.sessionGeneration,
       operationId: row.request.operationId,
-      nativeThreadId: before.nativeThreadId,
+      nativeThreadId: currentThread,
       pane: nativeAfter,
       canonicalAuthDigest: before.canonicalAuthDigest,
       installerInitial: installation.initial,
@@ -600,7 +611,7 @@ export async function verifyPlanOfficeReadyNative(
   ports.current();
   const output = await ports.metadata([
     'exec',
-    ...DOCKER_PROVIDER_VIEW_ENV,
+    ...dockerProviderViewEnvironment(),
     row.destination.containerId,
     DOCKER_PROVIDER_VIEW_TMUX,
     '-N',

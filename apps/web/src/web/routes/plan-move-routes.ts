@@ -2,10 +2,11 @@ import { dockerPlanMoveNotIssuedOf } from '../../plan-move-store.js';
 import { DockerEmployeeContinuationError } from '../../docker-employee-continuation.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { PlanMoveError, type PlanMoves, type PlanMoveExecutor } from '../../plan-move.js';
+import { PlanMoveError, type PlanMoves, type PlanMoveExecutor, type PlanMoveInput } from '../../plan-move.js';
+import type { PlanMoveDestination } from '../../plan-move-destination.js';
 import { ApiErrorCode, createErrorResponse } from '../../types.js';
 import { authenticatedPlanMover } from '../plan-move-auth.js';
-import { ownerFor, parseBody } from '../route-helpers.js';
+import { invalidBody, ownerFor, parseBody } from '../route-helpers.js';
 import type { AuthPort } from '../ports/auth-port.js';
 import { OwnPlanRecoveries, type OwnPlanRecovery } from '../../agent-plan-recovery.js';
 import type { OwnerAuthService } from '../../owner-auth/service.js';
@@ -13,6 +14,7 @@ import { RECOVERY_HEADER } from '../../worker-recovery-auth.js';
 import type { PlanRequestExecution } from '../../plan-request.js';
 import type { PlanJournalRecovery } from '../../agent-plan-journal-recovery.js';
 import { dockerWorkerIdentityOf } from '../../docker-worker-identity.js';
+import { nativeOffice } from '../../owner-auth/native-module.js';
 
 export interface ForcedRecoveryInput {
   id: string;
@@ -20,7 +22,19 @@ export interface ForcedRecoveryInput {
   sessionId: string;
   sessionGeneration?: number;
   toAccount: string;
+  returnToOffice?: true;
   handoff: string;
+}
+
+function parseForceRequest(body: unknown) {
+  const request = nativeOffice().OfficePlanForceRequest;
+  const wire = JSON.stringify(body);
+  try {
+    return request.parse(wire);
+  } catch (error) {
+    if (!(error instanceof Error)) throw error;
+    invalidBody(error.message);
+  }
 }
 
 const Identifier = z
@@ -35,7 +49,7 @@ export function registerPlanMoveRoutes(
   auth: Pick<AuthPort, 'authSessions'>,
   ownerAuth?: Pick<OwnerAuthService, 'session'>,
   execution?: (request: FastifyRequest) => PlanMoveExecutor,
-  targetMode?: (accountId: string) => Promise<'codex' | 'claude'>,
+  destinationFor?: (accountId: string) => Promise<PlanMoveDestination>,
   selfRecovery?: (request: FastifyRequest) => OwnPlanRecovery | undefined,
   nativeForce?: (request: FastifyRequest, input: ForcedRecoveryInput) => Promise<PlanRequestExecution | undefined>,
   nativeJournal?: (request: FastifyRequest, employeeId: string) => Promise<PlanJournalRecovery | undefined>,
@@ -173,34 +187,10 @@ export function registerPlanMoveRoutes(
           .send(createErrorResponse(ApiErrorCode.FORBIDDEN, 'Plan moves require the signed-in owner browser'));
     });
 
-    // Older tabs must not bypass the expert's approval by using the retired immediate-move endpoint.
-    routes.post('/api/plans/moves', async (_request, reply) =>
-      reply
-        .code(409)
-        .send(
-          createErrorResponse(
-            ApiErrorCode.CONFLICT,
-            'Create a plan request and let the expert prepare its handoff and approve the switch.'
-          )
-        )
-    );
-
     routes.post('/api/plans/moves/force', async (request, reply) => {
-      const input = parseBody(
-        z
-          .object({
-            id: Identifier,
-            employeeId: Identifier,
-            sessionId: Identifier,
-            sessionGeneration: z.number().int().positive().optional(),
-            toAccount: Identifier,
-            returnToOffice: z.literal(true).optional(),
-            handoff: z.string().trim().min(1).max(12000),
-          })
-          .strict(),
-        request.body
-      );
-      if (!execution || !targetMode)
+      const force = parseForceRequest(request.body);
+      const input = JSON.parse(force.input()) as ForcedRecoveryInput;
+      if (!execution || !destinationFor)
         return reply
           .code(503)
           .send(createErrorResponse(ApiErrorCode.OPERATION_FAILED, 'Owner force move is unavailable'));
@@ -211,42 +201,26 @@ export function registerPlanMoveRoutes(
           throw new PlanMoveError('Authenticated delegated plan recovery is unavailable or revoked', 403);
         const executor = delegated?.executor ?? execution(request),
           owner = ownerFor(request);
-        if (input.returnToOffice && (delegated || dockerWorkerIdentityOf(request) ||
-            request.headers['x-reverie-parent-session'] !== undefined))
+        const ownerBrowser = !delegated && !dockerWorkerIdentityOf(request) &&
+          request.headers['x-reverie-parent-session'] === undefined;
+        if (!force.permitsActor(ownerBrowser))
           throw new PlanMoveError('Returning an out-of-office employee with a move requires the owner', 403);
         const snapshot = await executor.snapshot(input.employeeId, owner);
-        if (input.returnToOffice && snapshot.backend !== 'docker')
-          throw new PlanMoveError('Returning with a move requires a boxed employee');
-        if (snapshot.sessionId !== input.sessionId)
-          throw new PlanMoveError('The expert changed; refresh before forcing a move');
-        if (
-          snapshot.backend === 'docker' &&
-          input.sessionGeneration !== undefined &&
-          snapshot.sessionGeneration !== input.sessionGeneration
-        )
-          throw new PlanMoveError('The expert generation changed; refresh before forcing a move');
-        const mode = await targetMode(input.toAccount);
+        const boxed = snapshot.backend === 'docker';
+        const refusal = force.sourceRefusal(boxed, snapshot.sessionId, snapshot.sessionGeneration);
+        if (refusal) throw new PlanMoveError(refusal);
+        const target = await destinationFor(input.toAccount);
         if (delegated && !delegated.authorized()) throw new PlanMoveError('The delegated plan permission changed', 403);
-        if (
-          [...input.handoff].some((character) => {
-            const code = character.charCodeAt(0);
-            return code === 127 || (code < 32 && ![9, 10, 13].includes(code));
-          })
-        )
-          throw new PlanMoveError('Use plain handoff text');
-        const data = await moves.begin(
-          {
-            ...input,
-            handoff: input.handoff.replace(/[\r\n]+/g, ' '),
-            fromAccount: snapshot.account,
-            forceBusy: true,
-            targetMode: mode,
-            ...(snapshot.backend === 'docker' ? { sessionGeneration: snapshot.sessionGeneration } : {}),
-            ...(snapshot.model ? { model: snapshot.model } : {}),
-          },
-          owner,
-          executor
-        );
+        let move: PlanMoveInput;
+        try {
+          move = JSON.parse(force.prepareMove(JSON.stringify(snapshot), target.mode)) as PlanMoveInput;
+        } catch (error) {
+          if (!(error instanceof Error)) throw error;
+          throw new PlanMoveError(error.message);
+        }
+        const data = target.reservation
+          ? await moves.begin(move, owner, executor, undefined, target.reservation)
+          : await moves.begin(move, owner, executor);
         return reply.code(202).send({ success: true, data });
       } catch (error) {
         return failure(reply, error, input);
@@ -259,14 +233,34 @@ export function registerPlanMoveRoutes(
     }));
 
     routes.post('/api/plans/moves/preview', async (request, reply) => {
-      const input = parseBody(z.object({ employeeId: Identifier, sessionId: Identifier }).strict(), request.body);
+      const input = parseBody(z.object({
+        employeeId: Identifier, sessionId: Identifier, toAccount: Identifier.optional(),
+      }).strict(), request.body);
       if (!execution)
         return reply.code(503).send(createErrorResponse(ApiErrorCode.OPERATION_FAILED, 'Move preview is unavailable'));
       try {
+        const requireOwner = () => {
+          if (!authenticatedPlanMover(request, auth.authSessions, ownerAuth))
+            throw new PlanMoveError('The owner sign-in changed while reading the move preview', 403);
+        };
+        if (input.toAccount) requireOwner();
         const snapshot = await execution(request).snapshot(input.employeeId, ownerFor(request));
         if (snapshot.sessionId !== input.sessionId)
           throw new PlanMoveError('The employee changed; refresh before moving');
-        return { success: true, data: snapshot };
+        if (!input.toAccount) return { success: true, data: snapshot };
+        if (!destinationFor) throw new PlanMoveError('Destination plan preview is unavailable', 503);
+        requireOwner();
+        let mode;
+        try {
+          mode = (await destinationFor(input.toAccount)).mode;
+        } catch (error) {
+          requireOwner();
+          if (error instanceof PlanMoveError && error.status === 409)
+            throw new PlanMoveError(error.message, 422);
+          throw error;
+        }
+        requireOwner();
+        return { success: true, data: { ...snapshot, destination: { account: input.toAccount, mode } } };
       } catch (error) {
         return failure(reply, error);
       }
@@ -324,8 +318,12 @@ export function registerPlanMoveRoutes(
             throw new PlanMoveError('The original employee changed', 403);
         }
         if (input.action === 'continue-original') {
-          nativeGuards.get(request)?.();
-          const data = await moves.continueDocker(request.params.id, input, owner, executor);
+          const authorize = nativeGuards.get(request) ?? (() => {
+            if (delegated) delegated.actor.assertCurrent();
+            else if (!authenticatedPlanMover(request, auth.authSessions, ownerAuth))
+              throw new PlanMoveError('The owner sign-in changed while continuing the move', 403);
+          });
+          const data = await moves.continueDocker(request.params.id, input, owner, executor, authorize);
           return reply.code(202).send({ success: true, data });
         }
         if (delegated && record && delegated.actor.employeeId === delegated.employeeId) {

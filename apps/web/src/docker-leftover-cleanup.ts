@@ -15,6 +15,8 @@ import {
   classifyDockerLeftoverImages,
   classifyDockerLeftovers,
   dockerLeftoverFacts,
+  dockerLeftoverKind,
+  dockerStorageHolderEnded,
   dockerLeftoverSourceImages,
   parseDockerSize,
   type DockerLeftoverContainer,
@@ -281,6 +283,14 @@ export class DockerLeftoverCleanup {
     for (const container of containers) {
       const helper = facts.retiredHelpers.get(container.id);
       if (helper) employees.add(helper.employeeId);
+      // An ended storage holder is removed only while its employee has nothing in flight either.
+      const holder = container.labels['reverie.box.storage.employee'];
+      if (
+        holder &&
+        dockerLeftoverKind(container.name) === 'storage-holder' &&
+        dockerStorageHolderEnded(container.state)
+      )
+        employees.add(holder);
     }
     for (const employeeId of [...employees].sort()) {
       if (this.deps.inFlight(employeeId)) flights.set(employeeId, 'laptop-operation');

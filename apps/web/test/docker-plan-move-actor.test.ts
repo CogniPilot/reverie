@@ -3,7 +3,7 @@ import * as planProtocol from '../src/docker-plan-protocol.js';
 import * as multiuser from '../src/config/multiuser.js';
 import { dockerPlanJournalFixture } from './helpers/docker-plan-move-fixture.js';
 import { dockerPlanRetirementFixture } from './helpers/docker-plan-retirement-fixture.js';
-import { dockerPlanSourceRecordCurrent, PLAN_MOVE_EARLIER_LAPTOP_IMAGE } from '../src/docker-plan-move-actor.js';
+import { dockerPlanSourceRecordCurrent } from '../src/docker-plan-move-actor.js';
 /** Real captured HTTP/HMAC requester, canonical CompanyStore/PlanMoveStore and
  * private native SourceReader over controlled Docker replies. This is NOT an
  * actual Docker/provider or complete move acceptance claim. */
@@ -18,7 +18,13 @@ import {
   type DockerPlanMoveComposition,
   requireDockerPlanPaidDispatch,
 } from '../src/docker-plan-move-actor.js';
-import { dockerPlanSourceFixture } from './helpers/docker-plan-source-fixture.js';
+import {
+  dockerPlanSourceFixture,
+  PLAN_INIT_LABEL,
+  PLAN_INIT_ROLE,
+  PLAN_SOURCE_READ_LABEL,
+  PLAN_SOURCE_READ_ROLE,
+} from './helpers/docker-plan-source-fixture.js';
 import { DockerEmployeeEngine, type DockerContainedResourceController } from '../src/docker-employee-engine.js';
 import { boxedOriginal } from '../src/docker-employee-engine-data.js';
 import { DockerEmployeeContinuationRecord } from '../src/docker-employee-continuation-data.js';
@@ -53,11 +59,11 @@ import {
   dockerPlanMoveHandoffDigest,
 } from '../src/docker-plan-move-data.js';
 import { dockerPlanMaterial } from '../src/docker-plan-material.js';
+import type { DockerPlanInitialReceipt } from '../src/docker-plan-install-data.js';
 import { dockerPlanMoveTargetRecipe } from '../src/docker-plan-move-recipe.js';
 import { DockerPlanMoveWork } from '../src/docker-plan-move-work.js';
 import { DockerPlanSourceHolder } from '../src/docker-plan-source-holder.js';
 import { dockerProviderRuntimeRecipeDigest } from '../src/docker-employee-source-correlation.js';
-import { DOCKER_PLAN_ACCOUNT_STATUS_PROGRAM } from '../src/docker-plan-account-status.js';
 import { DOCKER_PROVIDER_VIEW_PROGRAM } from '../src/docker-employee-provider-view-native.js';
 import { StateStore } from '../src/state-store.js';
 import { Session } from '../src/session.js';
@@ -65,14 +71,14 @@ import { PlanMoves, PlanMoveComposerNotReady } from '../src/plan-move.js';
 import { composerIsEmpty } from '../src/session-submit-verifier.js';
 import { classifyMoveError } from '../src/employee-supervisor-policy.js';
 import type { PlanMoveRecord, PlanMoveInput, PlanMoveExecutor, PlanMovePort } from '../src/plan-move.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { PlanMoveRequests } from '../src/plan-request.js';
 import {
   captureDockerPlanDisjointGeneration,
   requireDockerPlanDisjointGeneration,
 } from '../src/docker-plan-disjoint-generation.js';
-import { DockerPlanSourceProof, DockerPlanSourceReader, DOCKER_PLAN_INIT_PROGRAM } from '../src/docker-plan-source.js';
-import { DOCKER_PLAN_SOURCE_READ_PROGRAM } from '../src/docker-plan-source-native.js';
-import { dockerPlanMaximumStates } from '../src/docker-plan-move-capacity.js';
+import { DockerPlanSourceProof, DockerPlanSourceReader } from '../src/docker-plan-source.js';
+import { dockerPlanMaximumStates } from './helpers/docker-plan-capacity.js';
 import { registerPlanMoveRoutes } from '../src/web/routes/plan-move-routes.js';
 import type { PlanMoveDockerJournal } from '../src/plan-move-docker.js';
 import type { SessionState } from '../src/types.js';
@@ -81,6 +87,10 @@ afterEach(async () => {
   vi.restoreAllMocks();
   for (const close of cleanup.splice(0).reverse()) await close();
 });
+function requestDigest(input: PlanMoveInput): string {
+  return nativeOffice().OfficePlanMoveIntent.parse(JSON.stringify(input)).digest();
+}
+
 async function fixture(
   running = true,
   retainedAccount = false,
@@ -203,6 +213,8 @@ async function fixture(
             Entrypoint: ['/opt/reverie/perf/bin/reverie-worker-init'],
             Cmd: null,
             Labels: {
+              [PLAN_INIT_LABEL]: 'v1',
+              [PLAN_SOURCE_READ_LABEL]: 'v1',
               'org.reverie.worker-client.manifest':
                 replacement && args[2] === replacement.imageId
                   ? replacement.clientManifestDigest
@@ -424,7 +436,7 @@ async function fixture(
       retain,
     });
   const actor = baseActor.withRequesterAuthority(proof);
-  const selectedSeed = await actor.reserve(input, owner, 'd'.repeat(64)),
+  const selectedSeed = await actor.reserve(input, owner, requestDigest(input)),
     seed = retainedAccount
       ? DockerPlanMoveSeed.parse({
           ...selectedSeed,
@@ -872,7 +884,7 @@ async function publishedTargetFixture(
   let accountStatus: (() => Promise<void>) | undefined, liveAuthDigest: string | undefined;
   const baseRun = vi.mocked(native.command.run).getMockImplementation()!,
     run = vi.fn(async (args: readonly string[], input?: string) => {
-      if (args.includes(DOCKER_PLAN_ACCOUNT_STATUS_PROGRAM)) {
+      if (args.includes('plan-account-status')) {
         await accountStatus?.();
         return JSON.stringify({
           version: 1,
@@ -991,12 +1003,36 @@ async function publishedTargetFixture(
   };
 }
 describe('captured native plan actor before paid dispatch', () => {
+  it.each([PLAN_INIT_LABEL, PLAN_SOURCE_READ_LABEL])('refuses a replacement without %s before stopping the source', async (label) => {
+    const f = await fixture(true, false, true);
+    vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation(async (_digest, current) => current());
+    vi.spyOn(f.engine, 'observePool').mockResolvedValue(f.seed.source.record.pool!);
+    const run = f.run.getMockImplementation()!;
+    f.run.mockImplementation(async (args, input) => {
+      const wire = await run(args, input);
+      if (args[0] !== 'image' || args[2] !== f.seed.target.workerImage.imageId) return wire;
+      const images = JSON.parse(wire);
+      delete images[0].Config.Labels[label];
+      return JSON.stringify(images);
+    });
+    const before = await f.moves.dockerRecord(f.record.id);
+    await expect(f.freshActor().reserve(f.input, undefined, requestDigest(f.input))).rejects.toMatchObject({
+      code: 'DOCKER_PLAN_SOURCE_IMAGE_UNSUPPORTED',
+    });
+    await expect(f.freshActor().prepare(f.record, f.journal)).rejects.toMatchObject({
+      code: 'DOCKER_PLAN_SOURCE_IMAGE_UNSUPPORTED',
+    });
+    expect(await f.moves.dockerRecord(f.record.id)).toEqual(before);
+    expect(f.nativeCreate).not.toHaveBeenCalled();
+    expect(f.run.mock.calls.some(([args]) => args[0] === 'container' && args[1] === 'stop')).toBe(false);
+  });
+
   it('rejects unconfirmed cold storage before reserving a same-plan worker recovery', async () => {
     const f = await fixture(false);
     f.liveHome.mockRejectedValueOnce(Error('Unconfirmed original storage'));
     const before = await f.moves.dockerRecord(f.record.id);
     const input = { ...f.input, fromAccount: f.input.toAccount };
-    await expect(f.freshActor().reserve(input, undefined, 'd'.repeat(64))).rejects.toThrow('Unconfirmed original storage');
+    await expect(f.freshActor().reserve(input, undefined, requestDigest(input))).rejects.toThrow('Unconfirmed original storage');
     expect(await f.moves.dockerRecord(f.record.id)).toEqual(before);
     expect(f.nativeCreate).not.toHaveBeenCalled();
   });
@@ -1012,7 +1048,7 @@ describe('captured native plan actor before paid dispatch', () => {
       return image;
     });
     const before = await f.moves.dockerRecord(f.record.id);
-    const seed = await f.freshActor().reserve(f.input, undefined, 'd'.repeat(64));
+    const seed = await f.freshActor().reserve(f.input, undefined, requestDigest(f.input));
     expect(seed.source.observation.kind).toBe(running ? 'running' : 'stopped');
     expect(seed.target.workerImage).toEqual(f.seed.target.workerImage);
     expect(await f.moves.dockerRecord(f.record.id)).toEqual(before);
@@ -1052,7 +1088,7 @@ describe('captured native plan actor before paid dispatch', () => {
         return image;
       });
       const before = await f.moves.dockerRecord(f.record.id);
-      await expect(f.freshActor().reserve(f.input, undefined, 'd'.repeat(64))).rejects.toThrow();
+      await expect(f.freshActor().reserve(f.input, undefined, requestDigest(f.input))).rejects.toThrow();
       expect(await f.moves.dockerRecord(f.record.id)).toEqual(before);
       expect(f.nativeCreate).not.toHaveBeenCalled();
       expect(f.run.mock.calls.some(([a]) => a[0] === 'container' && ['start', 'stop'].includes(a[1]!))).toBe(false);
@@ -1073,7 +1109,7 @@ describe('captured native plan actor before paid dispatch', () => {
       { authSessions: null },
       undefined,
       () => executor,
-      async () => 'claude'
+      async () => ({ mode: 'claude' })
     );
     const payload = {
       id: f.input.id,
@@ -1401,9 +1437,9 @@ function syntheticSourceHolder(
         return helperId;
       }
     }
-    if (args.includes(helperId) && args.includes(DOCKER_PLAN_INIT_PROGRAM))
+    if (args.includes(helperId) && args.at(-1) === PLAN_INIT_ROLE)
       return JSON.stringify({ startTicks: '5000' });
-    if (args.includes(DOCKER_PLAN_SOURCE_READ_PROGRAM))
+    if (args[4] === PLAN_SOURCE_READ_ROLE)
         return JSON.stringify({
         version: 1,
         purpose: 'reverie-plan-source-home-v1',
@@ -2012,7 +2048,11 @@ describe('prepaid installed original across website pair changes', () => {
                 Config: {
                   Entrypoint: ['/opt/reverie/perf/bin/reverie-worker-init'],
                   Cmd: null,
-                  Labels: { 'org.reverie.worker-client.manifest': currentPair.clientManifestDigest },
+                  Labels: {
+                    'org.reverie.worker-client.manifest': currentPair.clientManifestDigest,
+                    [PLAN_INIT_LABEL]: 'v1',
+                    [PLAN_SOURCE_READ_LABEL]: 'v1',
+                  },
                 },
               },
             ]
@@ -2066,7 +2106,7 @@ describe('prepaid installed original across website pair changes', () => {
       },
       currentEngine
     );
-    const local = vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation((digest, current) => {
+    const local = vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation(async (digest, current) => {
       current();
       expect(digest).toBe(currentPair.clientManifestDigest);
       if (mode === 'local-digest') throw Error('installed current capsule mismatch');
@@ -2117,7 +2157,7 @@ describe('prepaid installed original across website pair changes', () => {
       const f = await fixture(true, false, true);
       const row = f.journal.read().seed.source.record;
       const pool = row.pool!;
-      vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation((_digest, current) => current());
+      vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation(async (_digest, current) => current());
       vi.spyOn(f.engine, 'observePool').mockResolvedValue(
         mode === 'missing' ? null : { ...pool, physicalDigest: 'e'.repeat(64),
           containerId: mode === 'foreign' ? 'd'.repeat(64) : pool.containerId });
@@ -2195,7 +2235,7 @@ describe('prepaid installed original across website pair changes', () => {
     // after the employee's laptop was stopped. It is refused before anything is stopped or created.
     const f = await fixture(true, false, true);
     const row = f.journal.read().seed.source.record;
-    vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation((_digest, current) => current());
+    vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation(async (_digest, current) => current());
     vi.spyOn(f.engine, 'observePool').mockResolvedValue({ ...row.pool!, physicalDigest: 'e'.repeat(64) });
     const earlier = {
       imageId: 'sha256:' + '2'.repeat(64),
@@ -2208,8 +2248,7 @@ describe('prepaid installed original across website pair changes', () => {
       imageId: earlier.imageId,
       clientManifestDigest: earlier.clientManifestDigest,
     }));
-    await expect(actor.prepare(f.record, f.journal)).rejects.toThrow(PLAN_MOVE_EARLIER_LAPTOP_IMAGE);
-    expect(PLAN_MOVE_EARLIER_LAPTOP_IMAGE).toContain('Nothing was stopped or changed');
+    await expect(actor.prepare(f.record, f.journal)).rejects.toThrow('Nothing was stopped or changed');
     expect(target).toHaveBeenCalledOnce();
     expect(f.journal.read()).toEqual(before);
     expect(f.nativeCreate).not.toHaveBeenCalled();
@@ -2234,7 +2273,7 @@ describe('prepaid installed original across website pair changes', () => {
       workerImageId: currentPair.imageId,
       clientManifestDigest: currentPair.clientManifestDigest,
     });
-    const local = vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation((digest, current) => {
+    const local = vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation(async (digest, current) => {
       current();
       expect(digest).toBe(currentPair.clientManifestDigest);
     });
@@ -2269,7 +2308,7 @@ describe('prepaid installed original across website pair changes', () => {
         workerImageId: pair.imageId,
         clientManifestDigest: pair.clientManifestDigest,
       });
-      vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation((digest, current) => {
+      vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation(async (digest, current) => {
         current();
         expect(digest).toBe(pair.clientManifestDigest);
         if (mode === 'local-protocol') throw Error('local protocol unavailable');
@@ -2324,7 +2363,7 @@ describe('prepaid installed original across website pair changes', () => {
       };
       const read = { ...f.journal, read: () => DockerPlanMoveJournalState.parse(changed) };
       const actor = f.actorWithConfiguration({ ...f.configuration, clientManifestDigest: '3'.repeat(64) });
-      const local = vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation((digest) => {
+      const local = vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation(async (digest) => {
         expect(digest).toBe(state.seed.target.workerImage.clientManifestDigest);
         throw Error('strict old pair refused');
       });
@@ -2368,6 +2407,27 @@ describe('fresh owner original-recovery composition', () => {
       },
       material.authDigest
     );
+    const retainedReceipt = (row: NonNullable<DockerPlanMoveJournalState['work']>): DockerPlanInitialReceipt => ({
+      version: 1,
+      purpose: 'reverie-plan-installed-v1',
+      readMode: 'initial',
+      operationId: row.request.operationId,
+      sessionId: row.request.sessionId,
+      containerId: row.destination!.containerId,
+      projectionDigest: selected.projectionDigest,
+      accountId: 'b',
+      provider: 'anthropic',
+      contextInputDigest: digest(context),
+      installedAuthDigest: material.authDigest,
+      observedAuthDigest: material.authDigest,
+      tokenDigest: 'a'.repeat(64),
+      contextDigest: 'b'.repeat(64),
+      observedContextDigest: 'b'.repeat(64),
+      homeDev: '11',
+      homeIno: '12',
+      configDev: '11',
+      configIno: '13',
+    });
     const target = dockerPlanMoveTargetRecipe(
       f.saved,
       f.accounts.get('b')!,
@@ -2434,6 +2494,11 @@ describe('fresh owner original-recovery composition', () => {
           },
         },
       });
+      work.tasks = work.tasks?.map((task) =>
+        task.role === 'identity-helper' && task.phase === 'completed'
+          ? { ...task, resultDigest: digest(retainedReceipt(work)) }
+          : task
+      );
       if (change === 'material') work.sourceDigest = '0'.repeat(64);
     });
     const checkpoint = f.journal.read(),
@@ -2445,6 +2510,11 @@ describe('fresh owner original-recovery composition', () => {
     const reopened = new PlanMoveStore(join(f.directory, 'moves.json'));
     const disk = await reopened.dockerRecord(original.id);
     expect(Object.hasOwn(disk.dockerReplacement!.work!, 'owner')).toBe(owner !== undefined);
+    const stateFile = join(f.directory, 'state.json');
+    const store = new StateStore(stateFile);
+    store.setSession(f.saved.id, f.saved);
+    store.saveNow();
+    Object.assign(f.ctx, { store });
     if (change === 'owner')
       await f.companyStore.update((s) => {
         s.employees[0]!.owner = 'different-owner';
@@ -2464,7 +2534,7 @@ describe('fresh owner original-recovery composition', () => {
     // Controlled native phase/receipt ports deliberately do not establish
     // Docker/provider acceptance. Real requester/current, runner, strict work
     // comparison and durable paid-intent CAS remain the subject of this test.
-    vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation((_d, current) => current());
+    vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation(async (_d, current) => current());
     vi.spyOn(DockerEmployeeEngine.prototype, 'inspectPlanReplacementProtocol').mockImplementation(async (_r, current) =>
       current()
     );
@@ -2484,27 +2554,7 @@ describe('fresh owner original-recovery composition', () => {
     vi.spyOn(DockerEmployeeEngine.prototype, 'initialPlanReplacementInstallation').mockImplementation(
       async (row, current) => {
         current();
-        return {
-          version: 1,
-          purpose: 'reverie-plan-installed-v1',
-          readMode: 'initial',
-          operationId: row.request.operationId,
-          sessionId: row.request.sessionId,
-          containerId: row.destination!.containerId,
-          projectionDigest: selected.projectionDigest,
-          accountId: 'b',
-          provider: 'anthropic',
-          contextInputDigest: digest(context),
-          installedAuthDigest: material.authDigest,
-          observedAuthDigest: material.authDigest,
-          tokenDigest: 'a'.repeat(64),
-          contextDigest: 'b'.repeat(64),
-          observedContextDigest: 'b'.repeat(64),
-          homeDev: '11',
-          homeIno: '12',
-          configDev: '11',
-          configIno: '13',
-        };
+        return retainedReceipt(row);
       }
     );
     vi.spyOn(DockerEmployeeEngine.prototype, 'observePlanReplacementWork').mockImplementation(async (row, current) => {
@@ -2519,7 +2569,7 @@ describe('fresh owner original-recovery composition', () => {
     });
     const rawRun = f.run.getMockImplementation()!;
     f.run.mockImplementation(async (args, input) =>
-      args.includes(DOCKER_PLAN_ACCOUNT_STATUS_PROGRAM)
+      args.includes('plan-account-status')
         ? JSON.stringify({
             version: 1,
             purpose: 'reverie-plan-account-status-v1',
@@ -2622,10 +2672,13 @@ describe('fresh owner original-recovery composition', () => {
       )
       .toBeTruthy();
     const after = await reopened.dockerRecord(original.id);
+    const persisted = JSON.parse(fs.readFileSync(stateFile, 'utf8')).sessions;
+    expect(persisted[f.saved.id]).toMatchObject({ id: f.saved.id });
     const issued = publish.mock.calls.filter(([, before, next]) => !before.paidDispatch && !!next.paidDispatch);
     if (change) {
       expect(issued).toHaveLength(0);
       expect(after.dockerReplacement!.paidDispatch).toBeUndefined();
+      expect(persisted[seed.target.sessionId]).toBeUndefined();
       if (change === 'material') expect(after.error).toBe('The held target material changed');
     } else {
       expect(after.error).not.toBe('The held target material changed');
@@ -2635,9 +2688,11 @@ describe('fresh owner original-recovery composition', () => {
         operationId: seed.target.operationId,
         containerId: work.destination!.containerId,
       });
-      // Publication intentionally stops at the fixture's unavailable saved-state
-      // writer; no provider launch/effect capability is claimed from these ports.
-      expect(after.error).toContain('setSession');
+      expect(persisted[seed.target.sessionId]).toMatchObject({ id: seed.target.sessionId });
+      expect(persisted[seed.target.sessionId].owner).toBe(owner);
+      // This fixture has no room transport. The checked saved-state write
+      // must finish before that transport is called and before provider launch.
+      expect(after.error).toContain('replaceSession');
     }
     expect(f.nativeCreate).not.toHaveBeenCalled();
   });
@@ -2667,7 +2722,7 @@ describe('fresh owner original-recovery composition', () => {
     let compatibilityReads = 0;
     // The local fixed CLI is a controlled compatibility DATA port. Actual
     // Actor/current, SourceReader, native continuation and Store claim stay real.
-    const protocol = vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation((_digest, current) => {
+    const protocol = vi.spyOn(planProtocol, 'requireDockerPlanProtocol').mockImplementation(async (_digest, current) => {
       current();
       compatibilityReads++;
       if (mode === 'closed-source') throw Error('bound original reached exact protocol boundary');

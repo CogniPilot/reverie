@@ -1,15 +1,11 @@
-/** Linux website-owned tmux attach client only. Never a pane/worker stop. */
+/** Linux website-owned tmux attach client only. Never a pane/worker stop. The terminal owner reads the tmux server,
+ * the client census and carries out the detach; this module checks the console's own PTY child. */
 import fs from 'node:fs';
-import cp from 'node:child_process';
 import { isDeepStrictEqual } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { IPty } from 'node-pty';
 import type { TerminalMultiplexer, MuxSession } from './mux-interface.js';
-// tmux sanitizes literal TABs to underscores in the C locale used by Nix.
-// A printable separator preserves field boundaries there; extra separators fail closed.
-const clientFormat = '#{client_pid}|#{client_tty}|#{client_name}|#{session_name}|#{pid}|#{socket_path}';
-const serverFormat = '#{pid}|#{socket_path}';
-const observationArgs = (socket: string): readonly string[] => ['-N', '-f', '/dev/null', '-L', socket];
+import { FrontAttachment } from './rust-front/terminal-attachments.js';
 function refuse(): never {
   throw Error('The original local tmux client is unconfirmed');
 }
@@ -61,28 +57,10 @@ function stable(record: MuxSession): unknown {
     createdAt: record.createdAt,
   };
 }
-function environment(): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = { TERM: 'xterm-256color' };
-  for (const key of ['PATH', 'HOME', 'TMPDIR', 'TMUX_TMPDIR', 'LANG', 'LC_ALL']) {
-    const value = process.env[key];
-    if (value !== undefined) out[key] = value;
-  }
-  return Object.freeze(out);
-}
-interface Client {
-  pid: number;
-  tty: string;
-  name: string;
-  session: string;
-  server: number;
-  socket: string;
-}
-/** Correlation DATA only. A consumer still requires both actual native owners. */
-export interface DockerLocalClientServerScope {
-  readonly serverPid: number;
-  readonly serverBirth: string;
-  readonly socketPath: string;
-  readonly socketStamp: string;
+/** The console's own client of a Docker viewer pane, as the terminal owner checks it. Correlation DATA only. */
+export interface DockerLocalClient {
+  readonly pid: number;
+  readonly tty: string;
 }
 /** Capture is minted by an actual own PTY child; it supplies no native grant.
  * Session must separately re-require its genuine stopped-source/target proof. */
@@ -100,7 +78,6 @@ export class DockerPlanLocalClient {
   readonly #socketPath: string;
   readonly #socketStamp: string;
   readonly #socket: string;
-  readonly #env: NodeJS.ProcessEnv;
   #fd: number | undefined;
   #exited = false;
   #closeFailed = false;
@@ -114,8 +91,7 @@ export class DockerPlanLocalClient {
     fd: number,
     server: number,
     serverBirth: string,
-    socketPath: string,
-    env: NodeJS.ProcessEnv
+    socketPath: string
   ) {
     this.#pty = pty;
     this.#mux = mux;
@@ -131,7 +107,6 @@ export class DockerPlanLocalClient {
     this.#socketPath = socketPath;
     this.#socketStamp = socketStamp(fs.lstatSync(socketPath, { bigint: true }));
     this.#socket = mux.muxSocket;
-    this.#env = env;
     pty.onExit(() => {
       this.#exited = true;
       const owned = this.#fd;
@@ -185,16 +160,7 @@ export class DockerPlanLocalClient {
       );
       const device = fs.fstatSync(fd, { bigint: true });
       if (!device.isCharacterDevice() || device.uid !== BigInt(process.getuid?.() ?? -1)) return refuse();
-      const env = environment(),
-        body = cp
-          .execFileSync('tmux', [...observationArgs(mux.muxSocket), 'display-message', '-p', serverFormat], {
-            encoding: 'utf8',
-            timeout: 1000,
-            maxBuffer: 8192,
-            env,
-          })
-          .trim(),
-        fields = body.split('|');
+      const fields = (mux.viewerServer?.() ?? '').split('|');
       if (fields.length !== 2 || !fields[1]?.startsWith('/') || /[\0\r\n]/.test(fields[1]) || fields[1].length > 4096)
         return refuse();
       const server = positive(fields[0]!),
@@ -217,25 +183,12 @@ export class DockerPlanLocalClient {
         fd,
         server,
         serverProc.birth,
-        fields[1]!,
-        env
+        fields[1]!
       );
       fd = undefined;
       return result;
     } finally {
       if (fd !== undefined) fs.closeSync(fd);
-    }
-  }
-  #command(args: readonly string[]): string {
-    try {
-      return cp.execFileSync('tmux', [...observationArgs(this.#socket), ...args], {
-        encoding: 'utf8',
-        timeout: 1000,
-        maxBuffer: 65536,
-        env: this.#env,
-      });
-    } catch {
-      return refuse();
     }
   }
   #currency(
@@ -264,18 +217,6 @@ export class DockerPlanLocalClient {
       return refuse();
     current();
   }
-  #census(): readonly Client[] {
-    const raw = this.#command(['list-clients', '-F', clientFormat]);
-    if (Buffer.byteLength(raw) > 65536) return refuse();
-    const lines = raw.trimEnd() ? raw.trimEnd().split('\n') : [];
-    if (lines.length > 128) return refuse();
-    return lines.map((line) => {
-      const f = line.split('|');
-      if (f.length !== 6 || !f[2] || !f[3] || f[4] !== String(this.#server) || f[5] !== this.#socketPath)
-        return refuse();
-      return { pid: positive(f[0]!), tty: f[1]!, name: f[2], session: f[3], server: this.#server, socket: f[5] };
-    });
-  }
   #live(): void {
     const seen = proc(this.#pid);
     if (
@@ -292,27 +233,17 @@ export class DockerPlanLocalClient {
     )
       return refuse();
   }
-  #attached(census: readonly Client[]): void {
-    const matches = census.filter(c => c.pid === this.#pid || c.tty === this.#tty || c.name === this.#tty);
-    if (matches.length !== 1 || matches[0]!.pid !== this.#pid || matches[0]!.tty !== this.#tty ||
-      matches[0]!.name !== this.#tty || matches[0]!.session !== this.#record.muxName) return refuse();
-  }
-  /** Read-only membership of this exact owned website client. The callback can
-   * only narrow it against a separately earned original outer-server proof. */
+  /** Read-only membership of this exact owned website client. The callback asks the terminal owner, which reads
+   * the client census itself and narrows it against its original outer-server proof. */
   requireAttached(pty: IPty | null, mux: TerminalMultiplexer | undefined, record: MuxSession | null,
-    current: () => void, pair: (scope: DockerLocalClientServerScope) => void): void {
+    current: () => void, pair: (client: DockerLocalClient) => void): void {
     const check = () => this.#currency(pty, mux, record, current);
     check();
     if (this.#exited || pty !== this.#pty) return refuse();
     this.#live();
-    const before = this.#census();
-    check(); this.#live(); this.#attached(before);
-    pair(Object.freeze({ serverPid: this.#server, serverBirth: this.#serverBirth,
-      socketPath: this.#socketPath, socketStamp: this.#socketStamp }));
-    const after = this.#census();
-    check(); this.#live(); this.#attached(after);
-    pair(Object.freeze({ serverPid: this.#server, serverBirth: this.#serverBirth,
-      socketPath: this.#socketPath, socketStamp: this.#socketStamp }));
+    pair(Object.freeze({ pid: this.#pid, tty: this.#tty }));
+    check();
+    this.#live();
     check();
   }
   async detach(
@@ -322,17 +253,14 @@ export class DockerPlanLocalClient {
     current: () => void
   ): Promise<void> {
     const check = () => this.#currency(pty, mux, record, current);
-    check();
-    const before = this.#census();
+    const client = Object.freeze({ pid: this.#pid, tty: this.#tty });
     check();
     if (!this.#exited) {
       this.#live();
-      this.#attached(before);
-      // No await between the last native identity check and this one-client
-      // effect. Default detach never sends a signal (-P) or selects other clients.
+      // The owner detaches this terminal's only client, listed on the server that answers now. Default detach never
+      // sends a signal (-P) or selects other clients.
       check();
-      this.#live();
-      this.#command(['detach-client', '-t', this.#tty]);
+      if (!(await this.#mux.detachViewerClient?.(this.#record, client))) return refuse();
       check();
     }
     const deadline = performance.now() + 2000;
@@ -343,9 +271,67 @@ export class DockerPlanLocalClient {
     }
     check();
     if (proc(this.#pid) !== undefined) return refuse();
-    const after = this.#census();
+    if (!(await this.#mux.viewerClientGone?.(this.#record, client))) return refuse();
     check();
-    if (after.some((c) => c.pid === this.#pid || c.tty === this.#tty || c.name === this.#tty)) return refuse();
   }
 }
 Object.freeze(DockerPlanLocalClient.prototype);
+
+/** The front proves the original PTY child before the server checks its client census. */
+export class FrontDockerPlanLocalClient {
+  readonly #placement: unknown;
+
+  constructor(
+    private readonly attachment: FrontAttachment,
+    private readonly originalMux: TerminalMultiplexer,
+    private readonly originalRow: MuxSession,
+  ) {
+    this.#placement = structuredClone(stable(originalRow));
+  }
+
+  private requirePlacement(mux: TerminalMultiplexer, row: MuxSession, current: () => void): void {
+    current();
+    if (mux !== this.originalMux || row !== this.originalRow ||
+      mux.getSession(row.sessionId) !== row || !isDeepStrictEqual(stable(row), this.#placement))
+      refuse();
+  }
+
+  requireAttached(pty: FrontAttachment | IPty | null, mux: TerminalMultiplexer, row: MuxSession,
+    current: () => void, pair: (client: DockerLocalClient) => void): void {
+    this.requirePlacement(mux, row, current);
+    if (pty !== this.attachment) return refuse();
+    this.attachment.confirmClient();
+    pair(this.identity());
+    this.attachment.confirmClient();
+    this.requirePlacement(mux, row, current);
+  }
+
+  async detach(
+    pty: FrontAttachment | IPty | null,
+    mux: TerminalMultiplexer,
+    row: MuxSession,
+    current: () => void,
+  ): Promise<void> {
+    this.requirePlacement(mux, row, current);
+    const client = this.identity();
+    if (!this.attachment.exitConfirmed) {
+      if (pty !== this.attachment) return refuse();
+      this.attachment.confirmClient();
+      if (!(await mux.detachViewerClient?.(row, client))) return refuse();
+    }
+    const deadline = performance.now() + 2000;
+    while (!this.attachment.exitConfirmed) {
+      this.requirePlacement(mux, row, current);
+      if (performance.now() >= deadline) return refuse();
+      await delay(10);
+    }
+    this.requirePlacement(mux, row, current);
+    if (!(await mux.viewerClientGone?.(row, client))) return refuse();
+    this.requirePlacement(mux, row, current);
+  }
+
+  private identity(): DockerLocalClient {
+    return Object.freeze({ pid: this.attachment.pid, tty: this.attachment.tty });
+  }
+}
+Object.freeze(FrontDockerPlanLocalClient.prototype);

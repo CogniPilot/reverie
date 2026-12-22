@@ -5,6 +5,8 @@ import { promises as fs, constants } from 'node:fs';
 import type { FileHandle } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { spawn } from 'node:child_process';
+import { setTimeout as delay } from 'node:timers/promises';
+import { nativeOffice, type NativePlanMoveJournalLock } from './owner-auth/native-module.js';
 
 export async function withCanonicalStateLock<T>(
   file: string,
@@ -33,5 +35,19 @@ export async function withCanonicalStateLock<T>(
     return await body();
   } finally {
     await handle.close();
+  }
+}
+
+export async function withPlanMoveFileLock<T>(
+  file: string,
+  body: (lock: NativePlanMoveJournalLock) => Promise<T>
+): Promise<T> {
+  await fs.mkdir(dirname(file), { recursive: true, mode: 0o700 });
+  const lock = new (nativeOffice().OfficePlanMoveJournalLock)(file);
+  try {
+    while (!lock.tryAcquire()) await delay(10);
+    return await body(lock);
+  } finally {
+    lock.close();
   }
 }

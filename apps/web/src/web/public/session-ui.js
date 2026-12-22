@@ -1,14 +1,14 @@
 /**
  * @fileoverview Quick start (case loading, session spawning for Claude/Shell/OpenCode/Codex/Gemini/Antigravity/Pi/Grok/DeepSeek),
  * session options modal (per-session settings, color picker, rename),
- * session options tabs (Ralph config tab), case settings (CRUD, links),
+ * session options tabs, case settings (CRUD, links),
  * create case modal, and mobile case picker.
  *
  * @mixin Extends ReverieApp.prototype via Object.assign
  * @dependency app.js (ReverieApp class, this.sessions, this.cases, this.activeSessionId)
  * @dependency constants.js (escapeHtml)
  * @dependency mobile-handlers.js (MobileDetection)
- * @loadorder 12 of 15 — loaded after panels-ui.js, before ralph-wizard.js
+ * @loadorder loaded after panels-ui.js
  */
 
 /**
@@ -167,7 +167,7 @@ function isExternalCliRunMode(mode) {
   return EXTERNAL_CLI_MODES.has(mode) || registryCliById(mode)?.kind === 'agent';
 }
 
-// Does this session lack the Claude-only features (Respawn, Ralph)? The registry's
+// Does this session lack the Claude-only features (limit auto-resume, prompt cache)? The registry's
 // `capabilities.external`, the flag the server's isExternalCliMode() reads. Not
 // isExternalCliRunMode(): that picks a launch path, and claude is `kind: 'agent'` too.
 function isExternalCliSession(mode) {
@@ -237,7 +237,7 @@ Object.assign(ReverieApp.prototype, {
     const normalized = [];
     const seen = new Set();
     for (const c of cases) {
-      if (!c?.name || seen.has(c.name)) continue;
+      if (!c?.name || c.location === 'remote' || seen.has(c.name)) continue;
       seen.add(c.name);
       normalized.push(c);
     }
@@ -2057,9 +2057,6 @@ Object.assign(ReverieApp.prototype, {
       // Find the highest existing w-number for THIS case to avoid duplicates
       const startNumber = this._nextCaseSessionStartNumber(caseName);
 
-      // Get global Ralph tracker setting
-      const ralphEnabled = this.isRalphTrackerEnabledByDefault();
-
       // Create all sessions in parallel for speed
       const sessionNames = [];
       for (let i = 0; i < tabCount; i++) {
@@ -2106,16 +2103,7 @@ Object.assign(ReverieApp.prototype, {
       }
       firstSessionId = sessionIds[0];
 
-      // Step 2: Configure Ralph for all sessions in parallel
-      await Promise.all(sessionIds.map(id =>
-        fetch(`/api/sessions/${id}/ralph-config`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ enabled: ralphEnabled, disableAutoEnable: !ralphEnabled })
-        })
-      ));
-
-      // Step 3: Start all sessions in parallel (biggest speedup)
+      // Step 2: Start all sessions in parallel (biggest speedup)
       this._appendSessionLaunchStatus(ownsLaunchTerminal, `Starting ${tabCount} session(s) in parallel...`);
       await Promise.all(sessionIds.map(id =>
         fetch(`/api/sessions/${id}/interactive`, { method: 'POST' })
@@ -2550,46 +2538,18 @@ Object.assign(ReverieApp.prototype, {
     const detachToggle = document.getElementById('sessionOptShowTabDetach');
     if (detachToggle) detachToggle.checked = this.hasTabDetachOverride(sessionId);
 
-    // Reset to an appropriate tab — Summary for external CLIs (Respawn/Ralph are Claude-only)
+    // Reset to an appropriate tab — Session for external CLIs (the Limits tab is Claude-only)
     const isAltMode = isExternalCliSession(session.mode);
-    this.switchOptionsTab(isAltMode ? 'summary' : 'respawn');
+    this.switchOptionsTab(isAltMode ? 'context' : 'limits');
 
-    // Update respawn status display and buttons
-    const respawnStatus = document.getElementById('sessionRespawnStatus');
-    const enableBtn = document.getElementById('modalEnableRespawnBtn');
-    const stopBtn = document.getElementById('modalStopRespawnBtn');
-
-    if (this.respawnStatus[sessionId]) {
-      respawnStatus.classList.add('active');
-      respawnStatus.querySelector('.respawn-status-text').textContent =
-        this.respawnStatus[sessionId].state || 'Active';
-      enableBtn.style.display = 'none';
-      stopBtn.style.display = '';
-    } else {
-      respawnStatus.classList.remove('active');
-      respawnStatus.querySelector('.respawn-status-text').textContent = 'Not active';
-      enableBtn.style.display = '';
-      stopBtn.style.display = 'none';
-    }
-
-    // Only show respawn section for claude mode sessions with a running process
-    const respawnSection = document.getElementById('sessionRespawnSection');
-    if (session.mode === 'claude' && session.pid) {
-      respawnSection.style.display = '';
-    } else {
-      respawnSection.style.display = 'none';
-    }
+    // Only show the prompt cache for claude mode sessions with a running process
+    const promptCacheSection = document.getElementById('sessionPromptCacheSection');
+    promptCacheSection.style.display = session.mode === 'claude' && session.pid ? '' : 'none';
 
     // Hide Claude-specific options for external CLI sessions
     const isExternalCli = isAltMode;
     const claudeOnlyEls = document.querySelectorAll('[data-claude-only]');
     claudeOnlyEls.forEach(el => { el.style.display = isExternalCli ? 'none' : ''; });
-
-    // Reset duration presets to default (unlimited)
-    this.selectDurationPreset('');
-
-    // Populate respawn config from saved state
-    this.loadSavedRespawnConfig(sessionId);
 
     // Populate auto-compact/clear from session state
     document.getElementById('modalAutoCompactEnabled').checked = session.autoCompactEnabled ?? false;
@@ -2639,36 +2599,6 @@ Object.assign(ReverieApp.prototype, {
     colorPicker?.querySelectorAll('.color-swatch').forEach(s => {
       s.classList.toggle('selected', s.dataset.color === currentColor);
     });
-
-    // Initialize respawn preset dropdown
-    this.renderPresetDropdown();
-    document.getElementById('respawnPresetSelect').value = '';
-    document.getElementById('presetDescriptionHint').textContent = '';
-
-    // Hide Ralph/Todo tab and Respawn tab for external CLI sessions (not supported)
-    const ralphTabBtn = document.querySelector('#sessionOptionsModal .set-rail-item[data-tab="ralph"]');
-    const respawnTabBtn = document.querySelector('#sessionOptionsModal .set-rail-item[data-tab="respawn"]');
-    if (isExternalCli) {
-      if (ralphTabBtn) ralphTabBtn.style.display = 'none';
-      if (respawnTabBtn) respawnTabBtn.style.display = 'none';
-      // Default to Context tab for external CLI sessions since Respawn is hidden
-      this.switchOptionsTab('context');
-    } else {
-      if (ralphTabBtn) ralphTabBtn.style.display = '';
-      if (respawnTabBtn) respawnTabBtn.style.display = '';
-    }
-
-    // Populate Ralph Wiggum form with current session values (skip for external CLI sessions)
-    if (!isExternalCli) {
-      const ralphState = this.ralphStates.get(sessionId);
-      this.populateRalphForm({
-        enabled: ralphState?.loop?.enabled ?? session.ralphLoop?.enabled ?? false,
-        completionPhrase: ralphState?.loop?.completionPhrase || session.ralphLoop?.completionPhrase || '',
-        maxIterations: ralphState?.loop?.maxIterations || session.ralphLoop?.maxIterations || 0,
-        maxTodos: ralphState?.loop?.maxTodos || session.ralphLoop?.maxTodos,
-        todoExpirationMinutes: ralphState?.loop?.todoExpirationMinutes || session.ralphLoop?.todoExpirationMinutes,
-      });
-    }
 
     const modal = document.getElementById('sessionOptionsModal');
 
@@ -2866,7 +2796,7 @@ Object.assign(ReverieApp.prototype, {
   },
 
   /**
-   * Session Options → Respawn → "Prompt cache": the main conversation's cache state as
+   * Session Options → Limits → "Prompt cache": the main conversation's cache state as
    * Claude Code reports it on the statusline (`session.promptCache`, v2.1.251+), worded by
    * the pure `ReveriePromptCache.format` (constants.js). Refreshed on open and on the
    * `session:promptCache` SSE event while the modal shows that session.
@@ -2918,87 +2848,6 @@ Object.assign(ReverieApp.prototype, {
     }
   },
 
-  async autoSaveRespawnConfig() {
-    if (!this.editingSessionId) return;
-    const config = {
-      updatePrompt: document.getElementById('modalRespawnPrompt').value,
-      sendClear: document.getElementById('modalRespawnSendClear').checked,
-      sendInit: document.getElementById('modalRespawnSendInit').checked,
-      kickstartPrompt: document.getElementById('modalRespawnKickstart').value.trim() || undefined,
-      autoAcceptPrompts: document.getElementById('modalRespawnAutoAccept').checked,
-    };
-    try {
-      await this._apiPut(`/api/sessions/${this.editingSessionId}/respawn/config`, config);
-    } catch {
-      // Silent save - don't interrupt user
-    }
-  },
-
-  async loadSavedRespawnConfig(sessionId) {
-    try {
-      const res = await fetch(`/api/sessions/${sessionId}/respawn/config`);
-      const data = await res.json();
-      if (data.success && data.data && data.data.config) {
-        const c = data.data.config;
-        document.getElementById('modalRespawnPrompt').value = c.updatePrompt || 'update all the docs and CLAUDE.md';
-        document.getElementById('modalRespawnSendClear').checked = c.sendClear ?? true;
-        document.getElementById('modalRespawnSendInit').checked = c.sendInit ?? true;
-        document.getElementById('modalRespawnKickstart').value = c.kickstartPrompt || '';
-        document.getElementById('modalRespawnAutoAccept').checked = c.autoAcceptPrompts ?? true;
-        // Restore duration if set
-        if (c.durationMinutes) {
-          const presetBtn = document.querySelector(`.duration-preset-btn[data-minutes="${c.durationMinutes}"]`);
-          if (presetBtn) {
-            this.selectDurationPreset(String(c.durationMinutes));
-          } else {
-            this.selectDurationPreset('custom');
-            document.getElementById('modalRespawnDuration').value = c.durationMinutes;
-          }
-        }
-      }
-    } catch {
-      // Ignore - use defaults
-    }
-  },
-
-  // Handle duration preset selection
-  selectDurationPreset(value) {
-    // Remove active from all buttons
-    document.querySelectorAll('.duration-preset-btn').forEach(btn => btn.classList.remove('active'));
-
-    // Find and activate the clicked button
-    const btn = document.querySelector(`.duration-preset-btn[data-minutes="${value}"]`);
-    if (btn) btn.classList.add('active');
-
-    // Show/hide custom input
-    const customInput = document.querySelector('.duration-custom-input');
-    const durationInput = document.getElementById('modalRespawnDuration');
-
-    if (value === 'custom') {
-      customInput.classList.add('visible');
-      durationInput.focus();
-    } else {
-      customInput.classList.remove('visible');
-      durationInput.value = ''; // Clear custom value when using preset
-    }
-  },
-
-  // Get selected duration from preset buttons or custom input
-  getSelectedDuration() {
-    const customInput = document.querySelector('.duration-custom-input');
-    const durationInput = document.getElementById('modalRespawnDuration');
-
-    if (customInput.classList.contains('visible')) {
-      // Custom mode - use input value
-      return durationInput.value ? parseInt(durationInput.value) : null;
-    } else {
-      // Preset mode - get from active button
-      const activeBtn = document.querySelector('.duration-preset-btn.active');
-      const minutes = activeBtn?.dataset.minutes;
-      return minutes ? parseInt(minutes) : null;
-    }
-  },
-
 
   // ═══════════════════════════════════════════════════════════════
   // Session Options Modal Tabs
@@ -3010,8 +2859,8 @@ Object.assign(ReverieApp.prototype, {
    * The chrome is the shared `set-*` settings surface, but unlike App Settings
    * (whose rail is a table of contents over one scrolling document) this rail
    * is a real switcher: exactly one `.set-section` is visible and the rest
-   * carry `.hidden`. Summary owns its own scroller and Respawn is long, so
-   * stacking them into a single document would bury both.
+   * carry `.hidden`. Summary owns its own scroller, so stacking the sections
+   * into a single document would bury it.
    */
   switchOptionsTab(tabName) {
     // Toggle active class on rail entries
@@ -3020,9 +2869,8 @@ Object.assign(ReverieApp.prototype, {
     });
 
     // Toggle hidden class on the sections
-    document.getElementById('respawn-tab').classList.toggle('hidden', tabName !== 'respawn');
+    document.getElementById('limits-tab').classList.toggle('hidden', tabName !== 'limits');
     document.getElementById('context-tab').classList.toggle('hidden', tabName !== 'context');
-    document.getElementById('ralph-tab').classList.toggle('hidden', tabName !== 'ralph');
     document.getElementById('summary-tab').classList.toggle('hidden', tabName !== 'summary');
 
     // A switched-to section starts at its own top, not at the scroll offset the
@@ -3033,52 +2881,6 @@ Object.assign(ReverieApp.prototype, {
     // Load run summary data when switching to summary tab
     if (tabName === 'summary' && this.editingSessionId) {
       this.loadRunSummary(this.editingSessionId);
-    }
-  },
-
-  getRalphConfig() {
-    return {
-      enabled: document.getElementById('modalRalphEnabled').checked,
-      completionPhrase: document.getElementById('modalRalphPhrase').value.trim(),
-      maxIterations: parseInt(document.getElementById('modalRalphMaxIterations').value) || 0,
-      maxTodos: parseInt(document.getElementById('modalRalphMaxTodos').value) || 50,
-      todoExpirationMinutes: parseInt(document.getElementById('modalRalphTodoExpiration').value) || 60
-    };
-  },
-
-  populateRalphForm(config) {
-    document.getElementById('modalRalphEnabled').checked = config?.enabled ?? false;
-    document.getElementById('modalRalphPhrase').value = config?.completionPhrase || '';
-    document.getElementById('modalRalphMaxIterations').value = config?.maxIterations || 0;
-    document.getElementById('modalRalphMaxTodos').value = config?.maxTodos || 50;
-    document.getElementById('modalRalphTodoExpiration').value = config?.todoExpirationMinutes || 60;
-  },
-
-  async saveRalphConfig() {
-    if (!this.editingSessionId) {
-      this.showToast('No session selected', 'warning');
-      return;
-    }
-
-    const config = this.getRalphConfig();
-
-    // If user is enabling Ralph, clear from closed set
-    if (config.enabled) {
-      this.ralphClosedSessions.delete(this.editingSessionId);
-    }
-
-    try {
-      const res = await fetch(`/api/sessions/${this.editingSessionId}/ralph-config`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(config)
-      });
-      const data = await res.json();
-      if (data.error) throw new Error(data.error);
-
-      this.showToast('Ralph config saved', 'success');
-    } catch (err) {
-      this.showToast('Failed to save Ralph config: ' + err.message, 'error');
     }
   },
 
@@ -3336,27 +3138,6 @@ Object.assign(ReverieApp.prototype, {
     this.toggleNewCaseCustomPath();
     document.getElementById('linkCaseName').value = '';
     document.getElementById('linkCasePath').value = '';
-    const remoteFields = [
-      'remoteCaseName',
-      'remoteCasePath',
-      'remoteHostId',
-      'remoteHostAddress',
-      'remoteHostUsername',
-      'remoteHostPort',
-      'remoteHostCodexCommand',
-      'remoteHostIdentityFile',
-      'remoteHostSocksProxy',
-      'remoteHostJumpHost',
-      'remoteHostExtraSshOptions',
-      // Wake-on-LAN: they belong to the HOST being configured, so leaving them filled in
-      // would carry one host's MAC/command onto the next host this form saves.
-      'remoteHostWakeMac',
-      'remoteHostWakeCommand',
-    ];
-    remoteFields.forEach(id => {
-      const el = document.getElementById(id);
-      if (el) el.value = '';
-    });
     this._resetCloneForm();
     // Cloning needs git ON THE SERVER: hide the whole tab rather than let it fail
     // at submit. Unknown reads as available (isCliAvailable's rule).
@@ -3438,11 +3219,9 @@ Object.assign(ReverieApp.prototype, {
           ? 'Create'
           : tabName === 'case-clone'
             ? 'Clone'
-            : tabName === 'case-remote'
-              ? 'Link Remote'
-              : tabName === 'case-docker'
-                ? 'Link Docker'
-                : 'Link';
+            : tabName === 'case-docker'
+              ? 'Link Docker'
+              : 'Link';
       submitBtns.forEach((btn) => {
         btn.style.display = '';
         btn.textContent = label;
@@ -3455,8 +3234,6 @@ Object.assign(ReverieApp.prototype, {
       document.getElementById('cloneRepoUrl').focus();
     } else if (tabName === 'case-link') {
       document.getElementById('linkCaseName').focus();
-    } else if (tabName === 'case-remote') {
-      document.getElementById('remoteCaseName').focus();
     } else if (tabName === 'case-docker') {
       document.getElementById('dockerCaseName').focus();
     }
@@ -3485,8 +3262,6 @@ Object.assign(ReverieApp.prototype, {
         await this.createCase();
       } else if (this.caseModalTab === 'case-clone') {
         await this.cloneCase();
-      } else if (this.caseModalTab === 'case-remote') {
-        await this.linkRemoteCase();
       } else if (this.caseModalTab === 'case-docker') {
         await this.linkDockerCase();
       } else {
@@ -4011,92 +3786,6 @@ Object.assign(ReverieApp.prototype, {
     });
   },
 
-  async linkRemoteCase() {
-    const name = document.getElementById('remoteCaseName').value.trim();
-    const remotePath = document.getElementById('remoteCasePath').value.trim();
-    const hostId = document.getElementById('remoteHostId').value.trim();
-    const host = document.getElementById('remoteHostAddress').value.trim();
-    const username = document.getElementById('remoteHostUsername').value.trim();
-    const codexCommand = document.getElementById('remoteHostCodexCommand').value.trim();
-    // COD-107 — port + advanced SSH connection options.
-    const portRaw = document.getElementById('remoteHostPort').value.trim();
-    const identityFile = document.getElementById('remoteHostIdentityFile').value.trim();
-    const socksProxy = document.getElementById('remoteHostSocksProxy').value.trim();
-    const jumpHost = document.getElementById('remoteHostJumpHost').value.trim();
-    // Wake-on-LAN: keep in sync with `_readRemoteHostFromForm` (the Discover path).
-    const wakeMac = document.getElementById('remoteHostWakeMac').value.trim();
-    const wakeCommand = document.getElementById('remoteHostWakeCommand').value.trim();
-    const extraSshOptions = document.getElementById('remoteHostExtraSshOptions').value
-      .split('\n')
-      .map(line => line.trim())
-      .filter(line => line.length > 0);
-
-    if (!name || !remotePath || !hostId || !host || !username) {
-      this.showToast('Please complete all required remote fields', 'error');
-      return;
-    }
-    if (!/^[a-zA-Z0-9_-]+$/.test(name) || !/^[a-zA-Z0-9_-]+$/.test(hostId)) {
-      this.showToast('Invalid name. Use only letters, numbers, hyphens, underscores.', 'error');
-      return;
-    }
-    if (!remotePath.startsWith('/')) {
-      this.showToast('Remote path must be absolute', 'error');
-      return;
-    }
-    let port;
-    if (portRaw) {
-      port = Number(portRaw);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) {
-        this.showToast('SSH port must be a number between 1 and 65535', 'error');
-        return;
-      }
-    }
-
-    try {
-      const hostPayload = {
-        id: hostId,
-        label: hostId,
-        host,
-        username,
-        ...(port ? { port } : {}),
-        ...(identityFile ? { identityFile } : {}),
-        ...(socksProxy ? { socksProxy } : {}),
-        ...(jumpHost ? { jumpHost } : {}),
-        ...(extraSshOptions.length ? { extraSshOptions } : {}),
-        ...(wakeMac ? { wakeMac } : {}),
-        ...(wakeCommand ? { wakeCommand } : {}),
-        ...(codexCommand ? { commands: { codex: codexCommand } } : {}),
-      };
-      const hostRes = await fetch('/api/remote-hosts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(hostPayload)
-      });
-      const hostData = await hostRes.json();
-      if (!hostData.success && hostData.errorCode !== 'ALREADY_EXISTS') {
-        throw new Error(hostData.error || 'Failed to save remote host');
-      }
-
-      const caseRes = await fetch('/api/cases/remote-link', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, hostId, remotePath })
-      });
-      const caseData = await caseRes.json();
-      if (caseData.success) {
-        this.closeCreateCaseModal();
-        this.showToast(`Remote case "${name}" linked`, 'success');
-        await this.loadQuickStartCases(name);
-        await this.saveLastUsedCase(name);
-      } else {
-        this.showToast(caseData.error || 'Failed to link remote case', 'error');
-      }
-    } catch (err) {
-      console.error('Failed to link remote case:', err);
-      this.showToast('Failed to link remote case: ' + err.message, 'error');
-    }
-  },
-
   /**
    * Reflect the "attach to an existing container" checkbox onto the modal so CSS
    * can swap which half of the Docker panel applies. An attribute rather than
@@ -4508,161 +4197,6 @@ Object.assign(ReverieApp.prototype, {
       }
     } catch (err) {
       this.showToast('Delete failed: ' + err.message, 'error');
-    }
-  },
-
-  // ═══════════════════════════════════════════════════════════════
-  // COD-105 — Discover + attach existing remote tmux sessions
-  // ═══════════════════════════════════════════════════════════════
-
-  /** Read the remote-host fields from the remote-case form into a host payload. */
-  _readRemoteHostFromForm() {
-    const hostId = document.getElementById('remoteHostId').value.trim();
-    const host = document.getElementById('remoteHostAddress').value.trim();
-    const username = document.getElementById('remoteHostUsername').value.trim();
-    const portRaw = document.getElementById('remoteHostPort').value.trim();
-    const identityFile = document.getElementById('remoteHostIdentityFile').value.trim();
-    const socksProxy = document.getElementById('remoteHostSocksProxy').value.trim();
-    const jumpHost = document.getElementById('remoteHostJumpHost').value.trim();
-    const codexCommand = document.getElementById('remoteHostCodexCommand').value.trim();
-    // Wake-on-LAN: keep in sync with `linkRemoteCase`'s inline payload.
-    const wakeMac = document.getElementById('remoteHostWakeMac').value.trim();
-    const wakeCommand = document.getElementById('remoteHostWakeCommand').value.trim();
-    const extraSshOptions = document.getElementById('remoteHostExtraSshOptions').value
-      .split('\n')
-      .map(line => line.trim())
-      .filter(line => line.length > 0);
-    let port;
-    if (portRaw) {
-      const n = Number(portRaw);
-      if (Number.isInteger(n) && n >= 1 && n <= 65535) port = n;
-    }
-    return {
-      id: hostId,
-      label: hostId,
-      host,
-      username,
-      ...(port ? { port } : {}),
-      ...(identityFile ? { identityFile } : {}),
-      ...(socksProxy ? { socksProxy } : {}),
-      ...(jumpHost ? { jumpHost } : {}),
-      ...(extraSshOptions.length ? { extraSshOptions } : {}),
-      ...(wakeMac ? { wakeMac } : {}),
-      ...(wakeCommand ? { wakeCommand } : {}),
-      ...(codexCommand ? { commands: { codex: codexCommand } } : {}),
-    };
-  },
-
-  /**
-   * Explicit Discover action (Decision A — never auto-runs on host select).
-   * Saves the host config (idempotent), then queries the host for `reverie-*`
-   * tmux sessions it didn't create and renders an Attach action per session.
-   */
-  async discoverRemoteSessions() {
-    const results = document.getElementById('remoteDiscoverResults');
-    const btn = document.getElementById('remoteDiscoverBtn');
-    const hostPayload = this._readRemoteHostFromForm();
-    if (!hostPayload.id || !hostPayload.host || !hostPayload.username) {
-      this.showToast('Fill in Host ID, address, and username first', 'error');
-      return;
-    }
-    if (!/^[a-zA-Z0-9_-]+$/.test(hostPayload.id)) {
-      this.showToast('Invalid Host ID. Use letters, numbers, hyphens, underscores.', 'error');
-      return;
-    }
-    if (btn) btn.disabled = true;
-    if (results) results.innerHTML = '<div class="form-hint">Discovering…</div>';
-    try {
-      // Persist the host so the discovery endpoint can resolve it by id (idempotent).
-      const hostRes = await fetch('/api/remote-hosts', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(hostPayload)
-      });
-      const hostData = await hostRes.json();
-      if (!hostData.success && hostData.errorCode !== 'ALREADY_EXISTS') {
-        throw new Error(hostData.error || 'Failed to save remote host');
-      }
-      const res = await fetch(`/api/remote-hosts/${encodeURIComponent(hostPayload.id)}/sessions`);
-      const data = await res.json();
-      if (!data.success) throw new Error(data.error || 'Discovery failed');
-      this._renderDiscoveredSessions(hostPayload.id, data.data.sessions || []);
-    } catch (err) {
-      console.error('Discover remote sessions failed:', err);
-      if (results) results.innerHTML = `<div class="form-hint" style="color: var(--error, #e06c75);">${escapeHtml(err.message)}</div>`;
-    } finally {
-      if (btn) btn.disabled = false;
-    }
-  },
-
-  /** Render the discovered remote sessions with an Attach action each. */
-  _renderDiscoveredSessions(hostId, sessions) {
-    const results = document.getElementById('remoteDiscoverResults');
-    if (!results) return;
-    if (!sessions.length) {
-      results.innerHTML = '<div class="form-hint">No <code>reverie-*</code> sessions running on this host (or it is unreachable).</div>';
-      return;
-    }
-    const now = Math.floor(Date.now() / 1000);
-    const rows = sessions.map(s => {
-      const ageSecs = Math.max(0, now - (s.created || 0));
-      const age = ageSecs < 3600 ? `${Math.floor(ageSecs / 60)}m` : ageSecs < 86400 ? `${Math.floor(ageSecs / 3600)}h` : `${Math.floor(ageSecs / 86400)}d`;
-      // COD-106 — show "shared · N clients" when more than one client is attached
-      // (genuinely collaborative), else a plain "attached" badge for a single client.
-      const clients = s.attachedClients != null ? s.attachedClients : s.attached ? 1 : 0;
-      const attachedBadge =
-        clients > 1
-          ? `<span class="case-location-badge" style="background: var(--warning, #e5c07b); color: #000;">shared · ${clients} clients</span>`
-          : clients === 1
-            ? '<span class="case-location-badge" style="background: var(--accent, #61afef);">attached</span>'
-            : '';
-      return `
-        <div class="remote-discover-item">
-          <div class="remote-discover-info">
-            <span class="remote-discover-name">${escapeHtml(s.name)} ${attachedBadge}</span>
-            <span class="form-hint">age ${age} · ${s.windows || 1} window(s)</span>
-          </div>
-          <button type="button" class="btn-toolbar" onclick="app.attachDiscoveredSession('${escapeHtml(hostId)}', '${escapeHtml(s.name)}')">Attach</button>
-        </div>`;
-    }).join('');
-    results.innerHTML = rows;
-  },
-
-  /**
-   * Create a NON-owned session that attaches to a discovered remote tmux session.
-   * Closing this tab detaches — it never kills the remote session.
-   */
-  async attachDiscoveredSession(hostId, remoteSessionName) {
-    try {
-      const createRes = await fetch('/api/sessions', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          mode: 'shell',
-          name: remoteSessionName,
-          attachRemoteSession: { hostId, remoteSessionName },
-        })
-      });
-      const createData = await createRes.json();
-      if (!createData.success) throw new Error(createData.error || 'Failed to create session');
-      const id = createData.data.session.id;
-      await fetch(`/api/sessions/${id}/shell`, { method: 'POST' });
-      const dims = this.getTerminalDimensions();
-      if (dims) {
-        await fetch(`/api/sessions/${id}/resize`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(dims)
-        });
-      }
-      this.closeCreateCaseModal();
-      this.showToast(`Attached to ${remoteSessionName} (detach on close)`, 'success');
-      this.activeSessionId = id;
-      await this.selectSession(id);
-      if (this.terminal && typeof this.terminal.focus === 'function') this.terminal.focus();
-    } catch (err) {
-      console.error('Attach discovered session failed:', err);
-      this.showToast('Failed to attach: ' + err.message, 'error');
     }
   },
 

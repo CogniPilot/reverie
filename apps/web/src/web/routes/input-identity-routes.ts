@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
-import type { BrowserInputIdentity } from '../../browser-input-identity.js';
+import { INPUT_IDENTITY_PATH, type BrowserInputIdentity } from '../../browser-input-identity.js';
 import { OWNER_COOKIE } from '../../owner-auth/policy.js';
 import { OwnerAuthError, type OwnerAuthService } from '../../owner-auth/service.js';
 import { AUTH_COOKIE_NAME, browserAuthSession } from '../middleware/auth.js';
@@ -15,7 +15,7 @@ export function registerInputIdentityRoutes(
 ): void {
   const scopes = new WeakMap<AuthSessionRecord, string>();
   const anonymousScope = randomUUID();
-  app.get('/api/input-identity', async (req, reply) => {
+  app.get(INPUT_IDENTITY_PATH, async (req, reply) => {
     reply.header('Cache-Control', 'no-store').header('Vary', 'Cookie, Authorization');
     try {
       if (req.headers['x-reverie-parent-session'] !== undefined || req.headers['x-reverie-service-token'] !== undefined)

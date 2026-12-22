@@ -5,9 +5,13 @@
  * has no dependency on session runtime, persistence, routes, or browser state.
  */
 
-export const MAX_TAB_GROUPS = 32;
-export const MAX_TAB_GROUP_NAME_LENGTH = 60;
-export const MAX_TAB_REFS = 512;
+import { nativeOffice } from './owner-auth/native-module.js';
+
+export const {
+  groups: MAX_TAB_GROUPS,
+  nameUnits: MAX_TAB_GROUP_NAME_LENGTH,
+  refs: MAX_TAB_REFS,
+} = nativeOffice().officeTabLayoutLimits();
 
 export type TabRefKind = 'session' | 'webview';
 
@@ -80,12 +84,6 @@ export class TabLayoutValidationError extends Error {
 
 const keyOf = (ref: Pick<TabRef, 'kind' | 'id'>): string => `${ref.kind}\u0000${ref.id}`;
 
-function assertRecord(value: unknown, label: string): asserts value is Record<string, unknown> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-    throw new TabLayoutValidationError(`${label} must be an object`);
-  }
-}
-
 function parseNonEmptyString(value: unknown, label: string): string {
   if (typeof value !== 'string' || value.length === 0) {
     throw new TabLayoutValidationError(`${label} must be a non-empty string`);
@@ -102,70 +100,12 @@ function parseName(value: unknown, label: string): string {
   return trimmed;
 }
 
-function parseRef(value: unknown, label: string): TabRef {
-  assertRecord(value, label);
-  if (value.kind !== 'session' && value.kind !== 'webview') {
-    throw new TabLayoutValidationError(`${label}.kind must be session or webview`);
-  }
-  const id = parseNonEmptyString(value.id, `${label}.id`);
-  if (value.placement !== undefined && value.placement !== 'manual') {
-    throw new TabLayoutValidationError(`${label}.placement must be manual when present`);
-  }
-  if (value.focus !== undefined && value.focus !== true) {
-    throw new TabLayoutValidationError(`${label}.focus must be true when present`);
-  }
-  const ref: TabRef = { kind: value.kind, id };
-  if (value.placement === 'manual') ref.placement = 'manual';
-  if (value.focus === true) ref.focus = true;
-  return ref;
-}
-
 function parseTabLayout(input: unknown, repairDuplicates: boolean): TabLayout {
-  assertRecord(input, 'layout');
-  if (!Number.isSafeInteger(input.version) || (input.version as number) < 0) {
-    throw new TabLayoutValidationError('layout.version must be a non-negative safe integer');
+  try {
+    return JSON.parse(nativeOffice().officeValidateTabLayout(JSON.stringify(input) ?? 'null', repairDuplicates)) as TabLayout;
+  } catch (error) {
+    throw new TabLayoutValidationError(error instanceof Error ? error.message : 'Invalid tab layout');
   }
-  if (!Array.isArray(input.groups)) throw new TabLayoutValidationError('layout.groups must be an array');
-  if (input.groups.length > MAX_TAB_GROUPS) {
-    throw new TabLayoutValidationError(`layout.groups cannot exceed ${MAX_TAB_GROUPS}`);
-  }
-  if (!Array.isArray(input.ungrouped)) throw new TabLayoutValidationError('layout.ungrouped must be an array');
-  const updatedAt = parseNonEmptyString(input.updatedAt, 'layout.updatedAt');
-  const groupIds = new Set<string>();
-  const refKeys = new Set<string>();
-  let refCount = input.ungrouped.length;
-  const parseStoredRef = (entry: unknown, label: string): TabRef => {
-    const ref = parseRef(entry, label);
-    const key = keyOf(ref);
-    if (!repairDuplicates && refKeys.has(key)) {
-      throw new TabLayoutValidationError(`duplicate ref: ${ref.kind}:${ref.id}`);
-    }
-    refKeys.add(key);
-    return ref;
-  };
-  const groups = input.groups.map((rawGroup, groupIndex): TabGroup => {
-    const label = `layout.groups[${groupIndex}]`;
-    assertRecord(rawGroup, label);
-    const id = parseNonEmptyString(rawGroup.id, `${label}.id`);
-    if (groupIds.has(id)) throw new TabLayoutValidationError(`duplicate group id: ${id}`);
-    groupIds.add(id);
-    if (!Array.isArray(rawGroup.refs)) throw new TabLayoutValidationError(`${label}.refs must be an array`);
-    refCount += rawGroup.refs.length;
-    return {
-      id,
-      name: parseName(rawGroup.name, `${label}.name`),
-      refs: rawGroup.refs.map((entry, refIndex) => parseStoredRef(entry, `${label}.refs[${refIndex}]`)),
-    };
-  });
-  if (refCount > MAX_TAB_REFS) {
-    throw new TabLayoutValidationError(`layout cannot contain more than ${MAX_TAB_REFS} refs`);
-  }
-  return {
-    version: input.version as number,
-    groups,
-    ungrouped: input.ungrouped.map((entry, index) => parseStoredRef(entry, `layout.ungrouped[${index}]`)),
-    updatedAt,
-  };
 }
 
 /** Validate and defensively clone a layout. Group names are normalized by trimming. */

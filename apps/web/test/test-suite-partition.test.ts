@@ -176,7 +176,7 @@ describe('test suite partition', () => {
     const checked = nixCheckedFiles(nixPackageSource(resolve(ROOT, 'test')));
     expect(checked).toContain('test/fixed-resume-message.test.ts');
     expect(checked).toContain('test/recovery-transaction.test.ts');
-    expect(checked).toContain('test/cli-agent-credentials.test.ts');
+    expect(checked).toContain('test/cli-agent-native.test.ts');
   });
 
   it('runs real SDK credential cases in an owned nonroot namespace before publishing positive authority', () => {

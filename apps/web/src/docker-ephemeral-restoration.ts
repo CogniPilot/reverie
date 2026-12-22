@@ -6,7 +6,7 @@ import type { DockerEmployeeContinuationRecord } from './docker-employee-continu
 import type { DockerEmployeeInspect } from './docker-employee-engine-data.js';
 import { probeDockerEmployeeStorage } from './docker-employee-storage.js';
 import type { DockerEngineCommand } from './docker-engine-command.js';
-import { DOCKER_OWNER_STOP_NATIVE_ENV } from './docker-owner-stop-native.js';
+import { dockerOwnerStopNativeEnvironment } from './docker-owner-stop-native.js';
 import { EphemeralDirectoryOwner } from './docker-ephemeral-directory.js';
 import {
   EphemeralAck,
@@ -68,7 +68,7 @@ export class DockerEphemeralRestoration {
       User: root.uid + ':' + root.gid,
       Entrypoint: [EPHEMERAL_NODE],
       Cmd: ['--input-type=commonjs', '--eval', EPHEMERAL_PREPARE_PROGRAM],
-      Env: DOCKER_OWNER_STOP_NATIVE_ENV,
+      Env: dockerOwnerStopNativeEnvironment(),
       OpenStdin: true,
       StdinOnce: false,
       AttachStdin: true,
@@ -304,7 +304,7 @@ export class DockerEphemeralRestoration {
   }
   async #readMountedLeaves(raw: DockerEmployeeInspect, owner: EphemeralDirectoryOwner): Promise<void> {
     if (raw.Config.User !== owner.root.uid + ':' + owner.root.gid) fail('DOCKER_EPHEMERAL_USER_CHANGED');
-    const env = DOCKER_OWNER_STOP_NATIVE_ENV.flatMap((value) => ['--env', value]);
+    const env = dockerOwnerStopNativeEnvironment().flatMap((value) => ['--env', value]);
     const seen = destination.parse(
       JSON.parse(
         await this.command.run([

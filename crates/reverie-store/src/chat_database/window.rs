@@ -1,4 +1,6 @@
 //! Durable changes and the last committed recent-message window share one owner.
+mod retirement;
+
 use super::{
     Batch, Error, RoomRecord, Store, StoredRoom,
     journaled::{JournalOutcome, JournalPlan, JournalRoom},
@@ -9,6 +11,7 @@ use crate::{
     chat_journal::{MAX_DEPTH, field, number, units},
 };
 use indexmap::IndexMap;
+pub use retirement::Retirement;
 use reverie_contracts::js_json::{self, Value};
 use serde::Serialize;
 use std::{
@@ -47,6 +50,11 @@ pub struct SyncResult {
     #[serde(flatten)]
     pub outcome: JournalOutcome,
     pub trimmed: Vec<Trimmed>,
+    #[serde(
+        rename = "retirementPending",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub retirement_pending: bool,
 }
 
 #[derive(Serialize)]
@@ -104,12 +112,25 @@ impl Store {
                 JournalOutcome::Committed
             }
         };
+        Ok(self.finish_window(outcome, batch, input))
+    }
+
+    fn finish_window(
+        &mut self,
+        outcome: JournalOutcome,
+        batch: Batch,
+        input: WindowInput<'_>,
+    ) -> SyncResult {
         let trimmed = if matches!(outcome, JournalOutcome::Committed) {
             self.window.publish(batch, input)
         } else {
             Vec::new()
         };
-        Ok(SyncResult { outcome, trimmed })
+        SyncResult {
+            outcome,
+            trimmed,
+            retirement_pending: false,
+        }
     }
 }
 

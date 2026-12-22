@@ -31,7 +31,7 @@
  * @mixin Extends ReverieApp.prototype via Object.assign
  * @dependency constants.js (ReverieSessionOrder, the shared row comparator)
  * @dependency app.js (this.sessions, this.cases, this.pendingHooks, selectSession, run)
- * @dependency ralph-panel.js (formatRelativeTime, the app's one relative-time formatter)
+ * @dependency app.js (formatRelativeTime, the app's one relative-time formatter)
  * @dependency mobile-handlers.js (MobileDetection)
  * @dependency session-ui.js (selectQuickStartCase for "New session here")
  * @loadorder 12.55 of 16, after webview-tabs.js, before entrance-animations.js

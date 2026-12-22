@@ -1,28 +1,9 @@
 //! Read-only ABI discovery before a plan switch may stop its source.
 #![forbid(unsafe_code)]
 use crate::install::{Failure, Result};
+use reverie_contracts::plan_install_receipt::PLAN_PROTOCOL;
+pub(super) use reverie_contracts::plan_install_receipt::RECEIPT_FIELDS;
 use std::{ffi::OsString, io::Write};
-pub(super) const RECEIPT_FIELDS: &[&str] = &[
-    "version",
-    "purpose",
-    "operationId",
-    "sessionId",
-    "containerId",
-    "projectionDigest",
-    "accountId",
-    "provider",
-    "contextInputDigest",
-    "readMode",
-    "installedAuthDigest",
-    "observedAuthDigest",
-    "tokenDigest",
-    "contextDigest",
-    "observedContextDigest",
-    "homeDev",
-    "homeIno",
-    "configDev",
-    "configIno",
-];
 pub(super) fn arguments(raw: &[OsString]) -> Option<Result<String>> {
     if raw.first().is_none_or(|v| v != "worker-client")
         || raw.get(1).is_none_or(|v| v != "plan-protocol")
@@ -46,7 +27,7 @@ pub(super) fn arguments(raw: &[OsString]) -> Option<Result<String>> {
 fn description() -> Result<Vec<u8>> {
     serde_json::to_vec(&serde_json::json!({
         "version": 1, "purpose": "reverie-plan-protocol-v1",
-        "protocol": 1, "receiptFields": RECEIPT_FIELDS,
+        "protocol": PLAN_PROTOCOL, "receiptFields": RECEIPT_FIELDS,
     }))
     .map_err(|e| Failure::new("protocol-json", e))
 }
@@ -102,7 +83,7 @@ mod tests {
         assert!(bytes.len() < 1024);
         let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(value["purpose"], "reverie-plan-protocol-v1");
-        assert_eq!(value["protocol"], 1);
+        assert_eq!(value["protocol"], 2);
         assert_eq!(value["receiptFields"].as_array().unwrap().len(), 19);
         assert_eq!(value.as_object().unwrap().len(), 4);
     }

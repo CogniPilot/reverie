@@ -21,7 +21,7 @@ in pkgs.rustPlatform.buildRustPackage {
   doCheck = true;
   meta = {
     description = "Build-only fixed Docker namespace and task perf seccomp producer";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
     mainProgram = "reverie-policy-artifacts";
   };

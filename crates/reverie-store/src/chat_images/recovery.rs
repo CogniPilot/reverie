@@ -9,7 +9,7 @@ impl ImageCache {
         let files = self
             .custody
             .cache()
-            .image_names()?
+            .names()?
             .into_iter()
             .collect::<BTreeSet<_>>();
         let Some((ledger, raw)) = record else {

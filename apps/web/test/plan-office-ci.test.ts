@@ -723,6 +723,7 @@ it('requires every supported scenario on PR/main and permits closed quoted manua
     'self-owner-force',
     'self-agent-force',
     'team-plan-move',
+    'self-provider-recovery',
   ]);
   expect(planOfficeCiSelections(['--ci', '--scenario', 'all'], env, 'linux', 'x64')).toEqual(PLAN_OFFICE_CI_SCENARIOS);
   for (const choice of PLAN_OFFICE_CI_SCENARIOS)
@@ -741,7 +742,7 @@ it('requires every supported scenario on PR/main and permits closed quoted manua
   ])
     expect(() => planOfficeCiSelections(['--ci', '--scenario', hostile], env, 'linux', 'x64')).toThrow();
 });
-it('awaits each isolated scenario before the next and runs all five once without changing the hosted environment', async () => {
+it('awaits each isolated scenario and runs each once without changing the hosted environment', async () => {
   let entered!: () => void, release!: () => void;
   const paused = new Promise<void>((resolve) => {
     entered = resolve;
@@ -1813,6 +1814,53 @@ it('requires both the ordinary-self result and separate real HMAC/physical-compl
   ])
     expect(() => requirePlanOfficeCiAcceptance(result, { ...proof, ...change }, root, employeeId)).toThrow();
   expect(() => requirePlanOfficeCiAcceptance(result, undefined, root, employeeId)).toThrow();
+});
+it('requires the same interrupted recovery, restarted control and settled worker before publishing recovery acceptance', () => {
+  const root = '/private/owned/office-' + instance;
+  const move = '22222222-2222-4222-8222-222222222222',
+    session = '33333333-3333-4333-8333-333333333333',
+    original = '44444444-4444-4444-8444-444444444444',
+    fresh = '55555555-5555-4555-8555-555555555555',
+    operation = '66666666-6666-4666-8666-666666666666',
+    control = 'a'.repeat(64), source = 'b'.repeat(64), worker = 'c'.repeat(64);
+  const result = {
+    status: 0, evidence: root, acceptedScenario: 'self-provider-recovery',
+    baselineReady: true, planMovesAccepted: true, providerRecoveryAccepted: true,
+    controlId: control, forceAccepted: false, refreshReuseAccepted: false,
+  };
+  const proof = {
+    id: move, employeeId, newSession: session, nativeThreadId: original, targetOperationId: operation,
+    sessionGeneration: 5, sourceContainerId: source, targetContainerId: worker,
+    fromAccount: 'ci-plan-a', toAccount: 'ci-plan-b', realCapsuleHmac: true, originalOnly: true,
+  };
+  const restart = {
+    control, previous: '2026-01-01T00:00:00Z', restarted: '2026-01-01T00:15:01Z',
+    phase: 'stopped', observedForMs: 900_500,
+  };
+  const completion = {
+    id: move, employeeId, sessionId: session, control, originalConversation: original,
+    freshConversation: fresh, originalWorker: worker, physicalReceipt: 'physical-move-' + move,
+  };
+  const physical = {
+    sourceId: source, targetId: worker, operationId: operation, sessionId: session,
+    sessionGeneration: 6, nativeThreadId: fresh, sourceStopped: true, actualCallbacksAndConsumingCloses: true,
+    handoffTurnId: '77777777-7777-4777-8777-777777777777',
+  };
+  const accept = (evidence?: { restart: unknown; completion: unknown; physical: unknown }) =>
+    requirePlanOfficeCiAcceptance(result, proof, root, employeeId, 'self-provider-recovery', undefined, evidence);
+  expect(accept({ restart, completion, physical })).toMatchObject({
+    providerRecoveryAccepted: true, officeReentryAccepted: true, ordinarySelfAccepted: false,
+  });
+  expect(() => accept()).toThrow();
+  for (const change of [
+    { restart: { ...restart, phase: 'finished' } },
+    { restart: { ...restart, observedForMs: 899_999 } },
+    { restart: { ...restart, restarted: restart.previous } },
+    { completion: { ...completion, freshConversation: original } },
+    { completion: { ...completion, originalWorker: source } },
+    { physical: { ...physical, operationId: session } },
+    { physical: { ...physical, actualCallbacksAndConsumingCloses: false } },
+  ]) expect(() => accept({ restart, completion, physical, ...change })).toThrow();
 });
 it.each([
   { mode: 'single', args: ['--ci'] },

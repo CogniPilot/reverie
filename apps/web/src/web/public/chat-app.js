@@ -16176,6 +16176,17 @@ class ReverieChatApp {
     }
     const top = feed.scrollTop;
     const pinned = feed.scrollHeight - top - feed.clientHeight < 40;
+    // A redraw (the room poll, a new message) rebuilds the edit box: carry its focus and caret across, so typing goes on.
+    const active = this.doc.activeElement;
+    const editing =
+      active?.classList?.contains('ca-edit-input') && feed.contains(active)
+        ? {
+            start: active.selectionStart,
+            end: active.selectionEnd,
+            direction: active.selectionDirection,
+            scroll: active.scrollTop,
+          }
+        : null;
     feed.replaceChildren();
     const messages = (history || this.room)?.messages || [];
     this._readMarkAt = this.serverFeatures.unread && !history ? Number(this.room?.userReadAt) || 0 : 0;
@@ -16194,6 +16205,19 @@ class ReverieChatApp {
     }
     for (const item of caFeedItems(messages, this._readMarkAt)) feed.append(this.feedNode(item));
     this.app._chatPendingDraw?.();
+    const editor = editing && this._editing ? this.msgEl(this._editing.id)?.querySelector('.ca-edit-input') : null;
+    if (editor) {
+      editor.focus({ preventScroll: true });
+      editor.setSelectionRange(editing.start, editing.end, editing.direction);
+      editor.scrollTop = editing.scroll;
+      // The person is typing in place: leave the feed where it is rather than jumping to the newest message.
+      feed.scrollTop = top;
+      this._feedStick = pinned;
+      this.renderSelectBar?.();
+      this.renderJumpBar();
+      this.markReadSoon();
+      return;
+    }
     feed.scrollTop = keepScroll && !pinned ? top : feed.scrollHeight;
     this._feedStick = !(keepScroll && !pinned);
     this.renderSelectBar?.();
@@ -16326,11 +16350,9 @@ class ReverieChatApp {
         this.app._chatHistoryChanged({
           action: 'history-cleared',
           roomId,
-          viewerId: this.humanSelf?.id || 'owner',
+          viewerId: res.data.historyViewerId,
           historyAfter: res.data.historyAfter,
         });
-        if (this.roomId === roomId)
-          await this.app._applyChatRoom(roomId, res.data, { quiet: true, switched: false, redraw: true });
         dlg.close();
         await this.refreshRooms({ keepRoom: true });
         this.toast('History cleared from your view on every device', 'info');

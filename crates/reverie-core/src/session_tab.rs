@@ -1,0 +1,114 @@
+//! Live tab settings carried through a session's saved record.
+use crate::chat_message::trim;
+
+pub struct SessionTab {
+    name: Vec<u16>,
+    name_source: String,
+    color: &'static str,
+    pinned: Option<f64>,
+    image_watcher: bool,
+    flicker_filter: bool,
+}
+
+impl SessionTab {
+    pub fn new(name: Vec<u16>, source: Option<String>) -> Self {
+        let name_source = source.unwrap_or_else(|| inferred_name_source(&name).into());
+        Self {
+            name,
+            name_source,
+            color: "default",
+            pinned: None,
+            image_watcher: false,
+            flicker_filter: false,
+        }
+    }
+
+    pub fn name(&self) -> &[u16] {
+        &self.name
+    }
+
+    pub fn name_source(&self) -> &str {
+        &self.name_source
+    }
+
+    pub fn rename(&mut self, name: Vec<u16>) {
+        self.name = name;
+        self.name_source = "manual".into();
+    }
+
+    pub fn auto_name(&mut self, name: &[u16]) -> bool {
+        let name = trim(name);
+        if self.name_source != "placeholder" || name.is_empty() {
+            return false;
+        }
+        self.name_source = "auto".into();
+        if self.name == name {
+            return false;
+        }
+        self.name = name.to_vec();
+        true
+    }
+
+    pub fn color(&self) -> &'static str {
+        self.color
+    }
+
+    pub fn set_color(&mut self, input: &str) {
+        const COLORS: [&str; 8] = [
+            "default", "red", "orange", "yellow", "green", "blue", "purple", "pink",
+        ];
+        if let Some(color) = COLORS.into_iter().find(|&color| color == input) {
+            self.color = color;
+        }
+    }
+
+    pub fn pinned_at(&self) -> Option<f64> {
+        self.pinned
+    }
+
+    pub fn set_pin(&mut self, pinned: bool, at: f64) {
+        self.pinned = pinned.then_some(at);
+    }
+
+    pub fn image_watcher(&self) -> bool {
+        self.image_watcher
+    }
+
+    pub fn set_image_watcher(&mut self, enabled: bool) {
+        self.image_watcher = enabled;
+    }
+
+    pub fn flicker_filter(&self) -> bool {
+        self.flicker_filter
+    }
+
+    pub fn set_flicker_filter(&mut self, enabled: bool) {
+        self.flicker_filter = enabled;
+    }
+}
+
+fn inferred_name_source(name: &[u16]) -> &'static str {
+    if name.is_empty() || generated_name(name) {
+        "placeholder"
+    } else {
+        "manual"
+    }
+}
+
+/// Match the saved w<n>-<case> and s<n>-<case> names assigned by the Office.
+pub fn generated_name(name: &[u16]) -> bool {
+    let [0x77 | 0x73, rest @ ..] = name else {
+        return false;
+    };
+    let Some(separator) = rest.iter().position(|&unit| unit == 0x2d) else {
+        return false;
+    };
+    let number = &rest[..separator];
+    let case = &rest[separator + 1..];
+    !number.is_empty()
+        && number.iter().all(|unit| (0x30..=0x39).contains(unit))
+        && !case.is_empty()
+        && case
+            .iter()
+            .all(|&unit| matches!(unit, 0x30..=0x39 | 0x41..=0x5a | 0x61..=0x7a | 0x2d | 0x5f))
+}

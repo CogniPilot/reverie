@@ -22,6 +22,7 @@ describe('SessionAutoOps auto-resume', () => {
   let writeCommand: ReturnType<typeof vi.fn>;
   let working: boolean;
   let stopped: boolean;
+  let tokens: number;
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -31,11 +32,12 @@ describe('SessionAutoOps auto-resume', () => {
     writeCommand = vi.fn(async () => true);
     working = false;
     stopped = false;
+    tokens = 0;
     ops = new SessionAutoOps({
       writeCommand,
       isWorking: () => working,
       isStopped: () => stopped,
-      getTotalTokens: () => 0,
+      getTotalTokens: () => tokens,
       getSessionId: () => 'test-session',
     });
   });
@@ -43,6 +45,33 @@ describe('SessionAutoOps auto-resume', () => {
   afterEach(() => {
     ops.destroy();
     vi.useRealTimers();
+  });
+
+  it('defers maintenance while working and reserves the terminal through cooldown', async () => {
+    const compact = vi.fn();
+    ops.on('autoCompact', compact);
+    ops.setAutoCompact(true, 1000, 'keep context');
+    ops.setAutoClear(true, 1000);
+
+    tokens = 1500;
+    working = true;
+    ops.checkAutoCompact();
+    ops.checkAutoClear();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(writeCommand).not.toHaveBeenCalled();
+    expect(ops.isClearing).toBe(false);
+
+    working = false;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(writeCommand).toHaveBeenCalledExactlyOnceWith('/compact keep context\r');
+    expect(compact).toHaveBeenCalledExactlyOnceWith({ tokens: 1500, threshold: 1000, prompt: 'keep context' });
+    ops.checkAutoClear();
+    expect(ops.isClearing).toBe(false);
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    ops.checkAutoClear();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(writeCommand).toHaveBeenLastCalledWith('/clear\r');
   });
 
   it('does nothing when disabled', () => {
@@ -129,6 +158,22 @@ describe('SessionAutoOps auto-resume', () => {
 
     await vi.advanceTimersByTimeAsync(ESC_DELAY_MS + 50);
     expect(writeCommand).toHaveBeenCalledWith('continue\r');
+  });
+
+  it('does not send continue when disabled while Escape is still being written', async () => {
+    let finishEscape!: (sent: boolean) => void;
+    writeCommand.mockImplementationOnce(() => new Promise<boolean>((resolve) => {
+      finishEscape = resolve;
+    }));
+    ops.setAutoResume(true);
+    ops.processCleanData(limitLine(10 * 60_000));
+    await vi.advanceTimersByTimeAsync(10 * 60_000 + BUFFER_MS + 100);
+    expect(writeCommand).toHaveBeenCalledWith('\x1b');
+
+    ops.setAutoResume(false);
+    finishEscape(true);
+    await vi.advanceTimersByTimeAsync(ESC_DELAY_MS + 50);
+    expect(writeCommand).toHaveBeenCalledTimes(1);
   });
 
   it('re-arms a retry when still limited after a resume attempt', async () => {

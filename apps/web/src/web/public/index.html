@@ -241,18 +241,6 @@
       <button class="offline-banner-retry" id="offlineBannerRetry" onclick="app.retryConnection()">Retry now</button>
     </div>
 
-    <!-- Remote-host unreachable: the machine SLEEPS, the local ssh pane stalls
-         silently (send-keys succeeds against it, so typed input would vanish) and
-         Reverie can wake it. Amber, not red: the session is fine, the host is
-         asleep. Without a configured wake target the action becomes "Configure
-         WoL" and opens the small config dialog. -->
-    <div class="offline-banner host-wake-banner" id="hostWakeBanner" role="status" hidden>
-      <span class="offline-banner-dot" aria-hidden="true"></span>
-      <span class="offline-banner-text" id="hostWakeBannerText">Remote host is unreachable</span>
-      <span class="offline-banner-detail" id="hostWakeBannerDetail"></span>
-      <button class="offline-banner-retry" id="hostWakeBannerAction" onclick="app.hostWakeAction()">Wake</button>
-    </div>
-
     <!-- Reboot-restore offer: shown when the server found sessions a host reboot
          killed and is asking whether to rebuild them. Populated by
          reboot-restore-ui.js; nothing is created until the user clicks. -->
@@ -279,139 +267,6 @@
         <span class="timer-meta" id="timerMeta">0 tasks | $0.00</span>
       </div>
       <button class="btn-icon-only" onclick="app.stopCurrentRun()" title="Stop" aria-label="Stop current run">&#x25A0;</button>
-    </div>
-
-    <!-- Respawn Banner - Compact 2-column layout -->
-    <div class="respawn-banner" id="respawnBanner" style="display: none;">
-      <div class="respawn-compact-layout">
-        <div class="respawn-status-col">
-          <div class="respawn-status-row1">
-            <span class="respawn-indicator">&#x21BB;</span>
-            <span class="respawn-state" id="respawnState">Watching</span>
-            <span class="detection-confidence" id="detectionConfidence"></span>
-            <span class="respawn-cycles">#<span id="respawnCycleCount">0</span></span>
-            <span class="respawn-timer" id="respawnTimer" style="display: none;"></span>
-            <span class="respawn-tokens" id="respawnTokens" style="display: none;"></span>
-            <button class="btn-icon-only" onclick="app.stopRespawn()" title="Stop Respawn" aria-label="Stop respawn">&#x25A0;</button>
-          </div>
-          <div class="respawn-status-row2" id="respawnStatusRow2">
-            <span class="detection-hook" id="detectionHook" style="display: none;"></span>
-            <span class="detection-ai-check" id="detectionAiCheck" style="display: none;"></span>
-            <span class="detection-status" id="detectionStatus"></span>
-            <span class="detection-waiting" id="detectionWaiting" style="display: none;"></span>
-            <div class="respawn-countdown-timers" id="respawnCountdownTimers"></div>
-          </div>
-        </div>
-        <div class="respawn-action-log" id="respawnActionLog"></div>
-      </div>
-    </div>
-
-    <!-- Orchestrator Loop Panel -->
-    <div class="orchestrator-panel" id="orchestratorPanel" style="display: none;">
-      <div class="orchestrator-header">
-        <span class="orchestrator-title">Orchestrator</span>
-        <span class="orchestrator-state-badge" id="orchestratorStateBadge">idle</span>
-        <div class="orchestrator-actions" id="orchestratorActions"></div>
-        <button class="orchestrator-close-btn" onclick="app.closeOrchestratorPanel()" title="Close">&times;</button>
-      </div>
-      <div class="orchestrator-body" id="orchestratorBody"></div>
-    </div>
-
-    <!-- Ralph / Todo Tracker Panel -->
-    <div class="ralph-panel collapsed" id="ralphStatePanel" style="display: none;">
-      <!-- Collapsed Summary Bar -->
-      <div class="ralph-summary" id="ralphSummary">
-        <div class="ralph-summary-content" onclick="app.toggleRalphStatePanel()">
-          <div class="ralph-ring-mini" id="ralphRingMini">
-            <svg viewBox="0 0 36 36" class="ralph-ring-svg">
-              <defs>
-                <linearGradient id="ralphGradientMini" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stop-color="#3ec8ee" />
-                  <stop offset="100%" stop-color="#2b8fd9" />
-                </linearGradient>
-              </defs>
-              <circle class="ralph-ring-bg" cx="18" cy="18" r="15.9" />
-              <circle class="ralph-ring-progress-mini" cx="18" cy="18" r="15.9" id="ralphRingMiniProgress" style="stroke-dashoffset: 100" />
-            </svg>
-            <span class="ralph-ring-text" id="ralphRingMiniText">0%</span>
-          </div>
-          <div class="ralph-summary-info">
-            <span class="ralph-title">Ralph / Todo Tracker</span>
-            <span class="ralph-status-badge" id="ralphStatusBadge">
-              <span class="ralph-status-dot"></span>
-              <span class="ralph-status-text">Idle</span>
-            </span>
-          </div>
-          <div class="ralph-summary-stats">
-            <span class="ralph-stat"><span class="ralph-stat-icon">&#x23F1;</span><span id="ralphStatTime">0m</span></span>
-            <span class="ralph-stat"><span class="ralph-stat-icon">&#x2713;</span><span id="ralphStatTasks">0/0</span></span>
-          </div>
-          <span class="ralph-toggle" id="ralphToggle">&#x25BC;</span>
-        </div>
-        <div class="ralph-controls">
-          <div class="ralph-menu-container">
-            <button class="btn-icon-sm" onclick="event.stopPropagation(); app.toggleRalphMenu()" title="Fix Plan Menu" id="ralphMenuBtn">&#x2630;</button>
-            <div class="ralph-dropdown" id="ralphDropdown">
-              <button onclick="event.stopPropagation(); app.showFixPlan(); app.closeRalphMenu()">View Fix Plan</button>
-              <button onclick="event.stopPropagation(); app.writeFixPlanToFile(); app.closeRalphMenu()">Write to File</button>
-              <button onclick="event.stopPropagation(); app.importFixPlanFromFile(); app.closeRalphMenu()">Import from File</button>
-              <hr>
-              <button onclick="event.stopPropagation(); app.resetCircuitBreaker(); app.closeRalphMenu()">Reset Circuit Breaker</button>
-            </div>
-          </div>
-          <button class="btn-icon-sm" onclick="event.stopPropagation(); app.toggleRalphDetach()" title="Detach/Attach panel" id="ralphDetachBtn">&#x29C9;</button>
-          <button class="btn-icon-sm" onclick="event.stopPropagation(); app.closeRalphTracker()" title="Close tracker">&times;</button>
-        </div>
-      </div>
-
-      <!-- Expanded Detail View - Compact horizontal layout -->
-      <div class="ralph-detail" id="ralphDetail">
-        <div class="ralph-detail-row">
-          <!-- Progress Ring -->
-          <div class="ralph-ring-compact">
-            <svg viewBox="0 0 100 100" class="ralph-ring-svg-large">
-              <defs>
-                <linearGradient id="ralphGradient" x1="0%" y1="0%" x2="100%" y2="100%">
-                  <stop offset="0%" stop-color="#3ec8ee" />
-                  <stop offset="100%" stop-color="#2b8fd9" />
-                </linearGradient>
-              </defs>
-              <circle class="ralph-ring-track" cx="50" cy="50" r="42" />
-              <circle class="ralph-ring-fill" cx="50" cy="50" r="42" id="ralphRingProgress" style="stroke-dashoffset: 264" />
-            </svg>
-            <div class="ralph-ring-center">
-              <div class="ralph-ring-percent" id="ralphRingPercent">0%</div>
-              <div class="ralph-ring-label">Complete</div>
-            </div>
-          </div>
-          <!-- Meta Info + Tasks unified -->
-          <div class="ralph-info-unified">
-            <div class="ralph-info-labels">
-              <div class="ralph-info-row">
-                <span class="ralph-info-label">Tasks</span>
-                <span class="ralph-tasks-count" id="ralphTasksCount">0/0</span>
-              </div>
-              <div class="ralph-info-row">
-                <span class="ralph-info-label">Phrase</span>
-                <code id="ralphPhrase">--</code>
-              </div>
-              <div class="ralph-info-row">
-                <span class="ralph-info-label">Elapsed</span>
-                <span id="ralphElapsed">0m</span>
-              </div>
-              <div class="ralph-info-row" id="ralphVersionRow" style="display: none;">
-                <span class="ralph-info-label">Plan</span>
-                <div class="ralph-version-info">
-                  <span class="version-badge" id="ralphPlanVersion">v1</span>
-                  <button class="rollback-btn" id="ralphRollbackBtn" onclick="app.showPlanHistory()" title="View history">history</button>
-                </div>
-              </div>
-            </div>
-            <div class="ralph-tasks-grid" id="ralphTasksGrid"></div>
-          </div>
-        </div>
-      </div>
-
     </div>
 
     <!-- Main Terminal Area -->
@@ -577,7 +432,6 @@
             <div class="history-list" id="historyList"></div>
           </div>
           <p class="welcome-hint">Or click Run to start</p>
-          <button class="welcome-ralph-link" onclick="app.showRalphWizard()">Start Ralph Loop &rarr;</button>
         </div>
       </div>
 
@@ -873,8 +727,6 @@
       </div>
 
       <div class="toolbar-right">
-        <!-- Orchestrator button hidden until feature is ready -->
-        <!-- <button class="btn-toolbar btn-sm" onclick="app.toggleOrchestratorPanel()" title="Orchestrator Loop">&#x2699; Orchestrator</button> -->
         <button class="btn-toolbar btn-sm btn-cron btn-cron--hidden" onclick="app.openCron()" title="Cron Jobs">&#x23F0; Cron</button>
         <!-- Git status of the active session's repository (git-status-ui.js). Optional and per-device
              (App Settings → Header & Panels → Bottom bar, default OFF), so it is hidden until that
@@ -1258,16 +1110,6 @@
             <div class="monitor-empty">No mux sessions</div>
           </div>
         </div>
-        <div class="monitor-section" id="monitorPlanAgentsSection" style="display: none;">
-          <div class="monitor-section-header">
-            <span>Plan Wizard Agents</span>
-            <span class="task-stats" id="monitorPlanAgentStats">0 active</span>
-            <button class="btn-toolbar btn-sm btn-danger" onclick="app.cancelPlanFromMonitor()" title="Cancel plan generation">Cancel</button>
-          </div>
-          <div class="monitor-section-body" id="monitorPlanAgentsBody">
-            <div class="monitor-empty">No plan agents</div>
-          </div>
-        </div>
         <div class="monitor-section" id="monitorSubagentsSection">
           <div class="monitor-section-header">
             <span>Background Agents</span>
@@ -1338,7 +1180,7 @@
       </div>
     </div>
 
-    <!-- Session Options Modal (includes Respawn Settings) -->
+    <!-- Session Options Modal -->
     <!-- Session Options: same `set-*` surface as App Settings, but the rail is a
          real switcher (one .set-section at a time) rather than a table of
          contents — see the settings-surface block in styles.css. -->
@@ -1354,17 +1196,13 @@
         <div class="set-body">
           <nav class="set-rail" id="sessionOptionsRail" aria-label="Session option sections">
             <div class="set-rail-items">
-              <button type="button" class="set-rail-item active" data-tab="respawn" data-claude-only onclick="app.switchOptionsTab('respawn')">
+              <button type="button" class="set-rail-item active" data-tab="limits" data-claude-only onclick="app.switchOptionsTab('limits')">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-                <span>Respawn</span>
+                <span>Limits</span>
               </button>
               <button type="button" class="set-rail-item" data-tab="context" onclick="app.switchOptionsTab('context')">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="6" rx="8" ry="3"/><path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6"/><path d="M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6"/></svg>
                 <span>Session</span>
-              </button>
-              <button type="button" class="set-rail-item" data-tab="ralph" data-claude-only onclick="app.switchOptionsTab('ralph')">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><polyline points="3 6 4 7 6 5"/><polyline points="3 12 4 13 6 11"/><polyline points="3 18 4 19 6 17"/></svg>
-                <span>Ralph / Todo</span>
               </button>
               <button type="button" class="set-rail-item" data-tab="summary" onclick="app.switchOptionsTab('summary')">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><polyline points="7 14 11 10 14 13 20 7"/></svg>
@@ -1375,13 +1213,13 @@
           </nav>
 
           <div class="set-doc" id="sessionOptionsDoc">
-            <!-- ══ Respawn ══════════════════════════════════════════════════ -->
-            <section class="set-section" id="respawn-tab" data-label="Respawn">
+            <!-- ══ Limits ═══════════════════════════════════════════════════ -->
+            <section class="set-section" id="limits-tab" data-label="Limits">
               <div class="set-section-head">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>
-                <h2>Respawn</h2>
+                <h2>Limits</h2>
               </div>
-              <p class="set-section-blurb">One autonomous work cycle, plus what to do when a usage limit pauses the session.</p>
+              <p class="set-section-blurb">What to do when a usage limit pauses the session, and the state of its prompt cache.</p>
 
               <!-- The one setting on this tab worth reading before anything
                    else, so it is a callout rather than the first row of a list:
@@ -1392,7 +1230,7 @@
                 </span>
                 <span class="set-callout-text">
                   <span class="set-callout-title">Auto-resume when the usage limit resets</span>
-                  <span class="set-callout-desc">Claude stops on a subscription limit ("limit reached &middot; resets 3pm") and sits there until you come back. Switch this on and Reverie waits out the reset, then continues the work on its own. Independent of the respawn loop below.</span>
+                  <span class="set-callout-desc">Claude stops on a subscription limit ("limit reached &middot; resets 3pm") and sits there until you come back. Switch this on and Reverie waits out the reset, then continues the work on its own.</span>
                   <span class="auto-resume-status" id="autoResumeStatus"></span>
                 </span>
                 <span class="switch switch-sm set-callout-switch"><input type="checkbox" id="modalAutoResumeEnabled" onchange="app.autoSaveAutoResume()"><span class="slider"></span></span>
@@ -1400,7 +1238,7 @@
 
               <!-- Hidden wholesale for non-claude sessions and for a session with
                    no live process (session-ui.js: openSessionOptions). -->
-              <div id="sessionRespawnSection">
+              <div id="sessionPromptCacheSection">
                 <!-- Claude Code (v2.1.251+) reports the main conversation's prompt-cache
                      state on the statusline; the exporter keeps it per session and this
                      row shows it live (session-ui.js: updatePromptCacheStatus). -->
@@ -1417,104 +1255,7 @@
                   </div>
                 </div>
 
-                <div class="set-group">
-                  <div class="set-group-head"><h4>Loop control</h4></div>
-                  <div class="set-group-body">
-                    <div class="set-row">
-                      <div class="set-row-text">
-                        <span class="set-row-label">Status</span>
-                        <div class="session-respawn-status" id="sessionRespawnStatus">
-                          <span class="respawn-status-indicator"></span>
-                          <span class="respawn-status-text">Not active</span>
-                        </div>
-                      </div>
-                      <div class="set-row-actions">
-                        <button class="btn-toolbar btn-success btn-sm" onclick="app.enableRespawnFromModal()" id="modalEnableRespawnBtn">Enable</button>
-                        <button class="btn-toolbar btn-danger btn-sm" onclick="app.stopRespawnFromModal()" id="modalStopRespawnBtn" style="display: none;">Stop</button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="set-group">
-                  <div class="set-group-head"><h4>Respawn loop</h4></div>
-                  <p class="set-group-hint">Whenever Claude goes idle, Reverie sends the update prompt, optionally runs /clear + /init, and kickstarts the next round &mdash; repeating for the chosen duration. Configure it here, then press Enable.</p>
-                  <div class="set-group-body">
-                    <div class="set-row set-row-block">
-                      <div class="set-row-text">
-                        <span class="set-row-label">Duration</span>
-                        <span class="set-row-desc">How long the loop keeps cycling before it stops on its own.</span>
-                      </div>
-                      <div class="duration-presets">
-                        <button type="button" class="duration-preset-btn" data-minutes="30" onclick="app.selectDurationPreset('30')">30m</button>
-                        <button type="button" class="duration-preset-btn" data-minutes="60" onclick="app.selectDurationPreset('60')">1h</button>
-                        <button type="button" class="duration-preset-btn" data-minutes="120" onclick="app.selectDurationPreset('120')">2h</button>
-                        <button type="button" class="duration-preset-btn" data-minutes="240" onclick="app.selectDurationPreset('240')">4h</button>
-                        <button type="button" class="duration-preset-btn" data-minutes="480" onclick="app.selectDurationPreset('480')">8h</button>
-                        <button type="button" class="duration-preset-btn active" data-minutes="" onclick="app.selectDurationPreset('')">&#8734;</button>
-                        <div class="duration-custom">
-                          <button type="button" class="duration-preset-btn" data-minutes="custom" onclick="app.selectDurationPreset('custom')">Custom</button>
-                          <div class="input-suffix input-suffix-sm duration-custom-input">
-                            <input type="number" id="modalRespawnDuration" value="" min="1" placeholder="min">
-                            <span>min</span>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-
-                    <div class="set-row set-row-block">
-                      <div class="set-row-text">
-                        <span class="set-row-label">Preset</span>
-                        <span class="set-row-desc">Load a saved loop configuration, or store the current one under a name.</span>
-                      </div>
-                      <div class="set-row-actions set-row-actions-wide">
-                        <select id="respawnPresetSelect" class="set-select" onchange="app.updatePresetDescription()">
-                          <option value="">-- Select preset --</option>
-                          <optgroup label="Built-in" id="builtinPresetsGroup">
-                          </optgroup>
-                          <optgroup label="Custom" id="customPresetsGroup">
-                          </optgroup>
-                        </select>
-                        <button type="button" class="btn-toolbar btn-sm" onclick="app.loadRespawnPreset()" title="Apply preset">Apply</button>
-                        <button type="button" class="btn-toolbar btn-sm" onclick="app.saveCurrentAsPreset()" title="Save current config as preset">Save As&hellip;</button>
-                      </div>
-                      <!-- Filled by updatePresetDescription() and CLEARED on every
-                           open, so it can never hold the row's own description. -->
-                      <span class="set-row-desc set-row-note" id="presetDescriptionHint"></span>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="set-group">
-                  <div class="set-group-head"><h4>Cycle steps</h4></div>
-                  <div class="set-group-body">
-                    <div class="set-row set-row-block">
-                      <div class="set-row-text">
-                        <span class="set-row-label">1. Update prompt</span>
-                        <span class="set-row-desc">Sent as soon as the session goes idle.</span>
-                      </div>
-                      <textarea id="modalRespawnPrompt" class="set-textarea" rows="1" placeholder="Prompt to send when idle" onchange="app.autoSaveRespawnConfig()">update all the docs and CLAUDE.md</textarea>
-                    </div>
-
-                    <!-- Real checkboxes, deliberately: these are numbered steps of
-                         one cycle, not a set of independent tags. -->
-                    <div class="set-row set-checks">
-                      <label class="set-check"><input type="checkbox" id="modalRespawnSendClear" checked onchange="app.autoSaveRespawnConfig()"><span>2. Send /clear</span></label>
-                      <label class="set-check"><input type="checkbox" id="modalRespawnSendInit" checked onchange="app.autoSaveRespawnConfig()"><span>3. Send /init</span></label>
-                      <label class="set-check" title="Presses Enter for plan approvals and default question options"><input type="checkbox" id="modalRespawnAutoAccept" checked onchange="app.autoSaveRespawnConfig()"><span>Auto-accept prompts</span></label>
-                    </div>
-
-                    <div class="set-row set-row-block">
-                      <div class="set-row-text">
-                        <span class="set-row-label">4. Kickstart prompt</span>
-                        <span class="set-row-desc">Sent only when /init finishes but Claude stays idle. Optional.</span>
-                      </div>
-                      <textarea id="modalRespawnKickstart" class="set-textarea" rows="1" placeholder="Optional: prompt if /init doesn't trigger work" onchange="app.autoSaveRespawnConfig()"></textarea>
-                    </div>
-                  </div>
-                </div>
-
-              </div><!-- End sessionRespawnSection -->
+              </div><!-- End sessionPromptCacheSection -->
             </section>
 
             <!-- ══ Context ══════════════════════════════════════════════════ -->
@@ -1646,79 +1387,13 @@
               </div>
             </section>
 
-            <!-- ══ Ralph / Todo ═════════════════════════════════════════════ -->
-            <section class="set-section hidden" id="ralph-tab" data-label="Ralph / Todo">
-              <div class="set-section-head">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 6h11"/><path d="M9 12h11"/><path d="M9 18h11"/><polyline points="3 6 4 7 6 5"/><polyline points="3 12 4 13 6 11"/><polyline points="3 18 4 19 6 17"/></svg>
-                <h2>Ralph / Todo</h2>
-              </div>
-              <p class="set-section-blurb">Loop and todo tracking read out of this session's output.</p>
-
-              <div class="set-group">
-                <div class="set-group-head"><h4>Tracker</h4></div>
-                <div class="set-group-body">
-                  <div class="set-row">
-                    <div class="set-row-text">
-                      <span class="set-row-label">Enable tracker</span>
-                      <span class="set-row-desc">Auto-detects loops and todos in Claude's output.</span>
-                    </div>
-                    <label class="switch switch-sm"><input type="checkbox" id="modalRalphEnabled"><span class="slider"></span></label>
-                  </div>
-                  <div class="set-row has-field">
-                    <div class="set-row-text">
-                      <span class="set-row-label">Completion phrase</span>
-                      <span class="set-row-desc">What Claude prints when the loop is done, without &lt;promise&gt; tags.</span>
-                    </div>
-                    <input type="text" id="modalRalphPhrase" class="set-input" placeholder="e.g. COMPLETE, DONE, FINISHED">
-                  </div>
-                </div>
-              </div>
-
-              <div class="set-group">
-                <div class="set-group-head"><h4>Limits</h4></div>
-                <div class="set-group-body">
-                  <div class="set-row">
-                    <div class="set-row-text">
-                      <span class="set-row-label">Max iterations</span>
-                      <span class="set-row-desc">0 = unlimited.</span>
-                    </div>
-                    <input type="number" id="modalRalphMaxIterations" class="set-num" value="0" min="0" max="1000">
-                  </div>
-                  <div class="set-row">
-                    <div class="set-row-text">
-                      <span class="set-row-label">Max todos</span>
-                      <span class="set-row-desc">Per session; the oldest are evicted first.</span>
-                    </div>
-                    <input type="number" id="modalRalphMaxTodos" class="set-num" value="50" min="1" max="500">
-                  </div>
-                  <div class="set-row">
-                    <div class="set-row-text">
-                      <span class="set-row-label">Todo expiration</span>
-                      <span class="set-row-desc">How long an untouched todo survives.</span>
-                    </div>
-                    <div class="set-row-actions">
-                      <input type="number" id="modalRalphTodoExpiration" class="set-num" value="60" min="1" max="1440">
-                      <span class="set-unit">min</span>
-                    </div>
-                  </div>
-                  <div class="set-row">
-                    <div class="set-row-text">
-                      <span class="set-row-label">Apply</span>
-                      <span class="set-row-desc">Ralph settings are the one group here that does not save on change.</span>
-                    </div>
-                    <button class="btn-toolbar btn-primary btn-sm" onclick="app.saveRalphConfig()">Save Ralph config</button>
-                  </div>
-                </div>
-              </div>
-            </section>
-
             <!-- ══ Summary ══════════════════════════════════════════════════ -->
             <section class="set-section hidden" id="summary-tab" data-label="Summary">
               <div class="set-section-head">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18"/><polyline points="7 14 11 10 14 13 20 7"/></svg>
                 <h2>Summary</h2>
               </div>
-              <p class="set-section-blurb">What this session has done: respawns, errors, idle stretches.</p>
+              <p class="set-section-blurb">What this session has done: errors, warnings, idle stretches.</p>
 
               <div class="set-group">
                 <div class="set-group-head"><h4>Timeline</h4><span class="set-scope" id="runSummarySessionInfo"></span></div>
@@ -1727,7 +1402,6 @@
                     <button class="filter-btn active" data-filter="all" onclick="app.filterRunSummary('all')">All</button>
                     <button class="filter-btn" data-filter="errors" onclick="app.filterRunSummary('errors')">Errors</button>
                     <button class="filter-btn" data-filter="warnings" onclick="app.filterRunSummary('warnings')">Warnings</button>
-                    <button class="filter-btn" data-filter="respawn" onclick="app.filterRunSummary('respawn')">Respawn</button>
                     <button class="filter-btn" data-filter="idle" onclick="app.filterRunSummary('idle')">Idle/Working</button>
                   </div>
                   <div class="run-summary-timeline" id="runSummaryTimeline">
@@ -2794,13 +2468,6 @@
                     </div>
                     <input type="text" id="appSettingsAllowedTools" class="set-input" placeholder="Read,Glob,Grep,Bash">
                   </div>
-                  <div class="set-row" data-search="ralph todo tracker loop">
-                    <div class="set-row-text">
-                      <span class="set-row-label">Ralph / Todo Tracker</span>
-                      <span class="set-row-desc">Auto-enable for new sessions. Otherwise it enables itself on Ralph pattern detection.</span>
-                    </div>
-                    <label class="switch switch-sm"><input type="checkbox" id="appSettingsRalphEnabled"><span class="slider"></span></label>
-                  </div>
                   <div class="set-row" data-search="agent teams experimental">
                     <div class="set-row-text">
                       <span class="set-row-label">Agent Teams</span>
@@ -2814,13 +2481,6 @@
                       <span class="set-row-desc">Install Reverie's hooks in each Claude workspace, so tab alerts, the Approvals Inbox and idle detection also work in linked cases and existing repos. Off leaves your repos untouched.</span>
                     </div>
                     <label class="switch switch-sm"><input type="checkbox" id="appSettingsWorkspaceHooks"><span class="slider"></span></label>
-                  </div>
-                  <div class="set-row" data-search="remote auto reconnect ssh">
-                    <div class="set-row-text">
-                      <span class="set-row-label">Remote auto-reconnect</span>
-                      <span class="set-row-desc">Reattach remote SSH sessions to their durable tmux after a dropped link.</span>
-                    </div>
-                    <label class="switch switch-sm"><input type="checkbox" id="appSettingsRemoteAutoReconnect"><span class="slider"></span></label>
                   </div>
                   <div class="set-row" data-search="nice priority cpu">
                     <div class="set-row-text">
@@ -3003,7 +2663,7 @@
               <div class="set-group">
                 <div class="set-group-head"><h4>Per event</h4><span class="set-scope">device</span></div>
                 <div class="set-group-body">
-                  <div class="event-type-grid" data-search="per event permission question idle response respawn task subagent">
+                  <div class="event-type-grid" data-search="per event permission question idle response auto-clear context subagent">
                     <div class="event-header">Event</div>
                     <div class="event-header">On</div>
                     <div class="event-header">Browser</div>
@@ -3034,17 +2694,11 @@
                     <input type="checkbox" id="eventStopPush">
                     <input type="checkbox" id="eventStopAudio">
 
-                    <div class="event-label">Respawn cycles</div>
-                    <input type="checkbox" id="eventRespawnEnabled" checked>
-                    <input type="checkbox" id="eventRespawnBrowser">
-                    <input type="checkbox" id="eventRespawnPush">
-                    <input type="checkbox" id="eventRespawnAudio">
-
-                    <div class="event-label">Task complete</div>
-                    <input type="checkbox" id="eventRalphEnabled" checked>
-                    <input type="checkbox" id="eventRalphBrowser" checked>
-                    <input type="checkbox" id="eventRalphPush">
-                    <input type="checkbox" id="eventRalphAudio" checked>
+                    <div class="event-label">Context auto-clear</div>
+                    <input type="checkbox" id="eventAutoClearEnabled" checked>
+                    <input type="checkbox" id="eventAutoClearBrowser">
+                    <input type="checkbox" id="eventAutoClearPush">
+                    <input type="checkbox" id="eventAutoClearAudio">
 
                     <div class="event-label">Subagent activity</div>
                     <input type="checkbox" id="eventSubagentEnabled">
@@ -3113,7 +2767,7 @@
                       <span class="set-row-label">Domain keywords</span>
                       <span class="set-row-desc">Comma-separated terms to boost recognition accuracy. Sent to Deepgram.</span>
                     </div>
-                    <input type="text" id="voiceKeyterms" class="set-input" placeholder="reverie, tmux, respawn, subagent">
+                    <input type="text" id="voiceKeyterms" class="set-input" placeholder="reverie, tmux, subagent">
                   </div>
                 </div>
               </div>
@@ -3289,10 +2943,6 @@
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
                 <span>Link Existing</span>
               </button>
-              <button type="button" class="set-rail-item" data-tab="case-remote">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z"/></svg>
-                <span>Remote</span>
-              </button>
               <button type="button" class="set-rail-item" data-tab="case-docker">
                 <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 12h18v4a3 3 0 0 1-3 3H6a3 3 0 0 1-3-3z"/><rect x="6" y="7" width="4" height="4"/><rect x="11" y="7" width="4" height="4"/><rect x="11" y="2.5" width="4" height="4"/></svg>
                 <span>Docker</span>
@@ -3458,92 +3108,6 @@
               <span class="form-hint">Choose an existing folder from this computer or enter its absolute path</span>
             </div>
           </div>
-          <!-- Remote Tab -->
-          <div class="set-section hidden" id="case-remote">
-            <div class="set-section-head">
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a15 15 0 0 1 0 18a15 15 0 0 1 0-18z"/></svg>
-              <h2>Remote</h2>
-            </div>
-            <p class="set-section-blurb">Run the agent on another machine over SSH, from a tab here.</p>
-            <div class="form-row">
-              <label>Case Name</label>
-              <input type="text" id="remoteCaseName" placeholder="gpu-work" pattern="[a-zA-Z0-9_-]+" autocomplete="off" autocapitalize="off" spellcheck="false">
-              <span class="form-hint">Name to identify this remote case in Reverie</span>
-            </div>
-            <div class="form-row">
-              <label>Remote Path</label>
-              <input type="text" id="remoteCasePath" placeholder="/home/user/projects/work" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-              <span class="form-hint">Absolute path on the remote host. Reverie will not create or delete it.</span>
-            </div>
-            <div class="form-row">
-              <label>Host ID</label>
-              <input type="text" id="remoteHostId" placeholder="gpu-box" pattern="[a-zA-Z0-9_-]+" autocomplete="off" autocapitalize="off" spellcheck="false">
-            </div>
-            <div class="form-row">
-              <label>SSH Host/IP</label>
-              <input type="text" id="remoteHostAddress" placeholder="10.0.0.42" autocomplete="off" autocapitalize="off" spellcheck="false">
-            </div>
-            <div class="form-row">
-              <label>SSH Username</label>
-              <input type="text" id="remoteHostUsername" placeholder="ubuntu" autocomplete="off" autocapitalize="off" spellcheck="false">
-            </div>
-            <div class="form-row">
-              <label>SSH Port</label>
-              <input type="number" id="remoteHostPort" placeholder="22" min="1" max="65535" autocomplete="off">
-              <span class="form-hint">Optional. Leave blank for the default port 22.</span>
-            </div>
-            <div class="form-row">
-              <label>Wake-on-LAN MAC</label>
-              <input type="text" id="remoteHostWakeMac" placeholder="04:d9:f5:80:c6:58" autocomplete="off" autocapitalize="off" spellcheck="false">
-              <span class="form-hint">Optional. Comma-separated for several NICs. Reverie sends the magic packet itself so a sleeping host can be woken from the session banner.</span>
-            </div>
-            <div class="form-row">
-              <label>Codex Command Override</label>
-              <input type="text" id="remoteHostCodexCommand" placeholder="exec codx personal" autocomplete="off" autocapitalize="off" spellcheck="false">
-              <span class="form-hint">Optional. Leave blank to use exec codex on the remote host.</span>
-            </div>
-            <details class="advanced-options">
-              <summary><svg class="set-adv-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg><span>Advanced SSH</span></summary>
-              <div class="advanced-options-content">
-                <div class="form-row">
-                  <label>Wake Command</label>
-                  <input type="text" id="remoteHostWakeCommand" placeholder="/home/user/bin/wake-this-host" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-                  <span class="form-hint">Optional override for the MAC above (takes precedence). A single executable path, run without a shell — use it when the host needs a router/other machine to send the packet.</span>
-                </div>
-                <div class="form-row">
-                  <label>Identity File</label>
-                  <input type="text" id="remoteHostIdentityFile" placeholder="~/.ssh/remote_ed25519" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-                  <span class="form-hint">Optional. Path to a private key on this machine (passed to ssh -i). Never the key contents.</span>
-                </div>
-                <div class="form-row">
-                  <label>SOCKS Proxy</label>
-                  <input type="text" id="remoteHostSocksProxy" placeholder="127.0.0.1:1080" autocomplete="off" autocapitalize="off" spellcheck="false">
-                  <span class="form-hint">Optional. host:port of a SOCKS5 proxy (e.g. cloudflared). Routes ssh through it via a ProxyCommand.</span>
-                </div>
-                <div class="form-row">
-                  <label>Jump Host</label>
-                  <input type="text" id="remoteHostJumpHost" placeholder="bastion@10.0.0.1:22" autocomplete="off" autocapitalize="off" spellcheck="false">
-                  <span class="form-hint">Optional. [user@]host[:port] for ssh -J (jump/bastion host).</span>
-                </div>
-                <div class="form-row">
-                  <label>Extra -o Options</label>
-                  <textarea id="remoteHostExtraSshOptions" rows="3" placeholder="StrictHostKeyChecking=accept-new&#10;ConnectTimeout=10" autocomplete="off" autocapitalize="off" spellcheck="false"></textarea>
-                  <span class="form-hint">Optional. One KEY=VALUE per line; each becomes an ssh -o option.</span>
-                </div>
-              </div>
-            </details>
-            <!-- COD-105 — discover + attach existing remote tmux sessions this Reverie didn't create. -->
-            <details class="advanced-options" id="remoteDiscoverSection">
-              <summary><svg class="set-adv-chev" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg><span>Discover existing sessions</span></summary>
-              <div class="advanced-options-content">
-                <span class="form-hint">Find <code>reverie-*</code> tmux sessions already running on this host (started by the remote's own Reverie or another instance) and attach to one. Attaching shares the session; closing the tab detaches it — it is never killed.</span>
-                <div class="form-row" style="margin-top: 8px;">
-                  <button type="button" class="btn-toolbar" id="remoteDiscoverBtn" onclick="app.discoverRemoteSessions()">Discover existing sessions</button>
-                </div>
-                <div id="remoteDiscoverResults" class="remote-discover-results"></div>
-              </div>
-            </details>
-          </div>
           <!-- Docker Tab -->
           <div class="set-section hidden" id="case-docker">
             <div class="set-section-head">
@@ -3686,189 +3250,6 @@
       </div>
     </div>
 
-    <!-- Ralph Loop Wizard Modal -->
-    <div class="modal" id="ralphWizardModal">
-      <div class="modal-backdrop"></div>
-      <div class="modal-content modal-wizard">
-        <div class="modal-header">
-          <h3>Start Ralph Loop</h3>
-          <div class="modal-header-actions">
-            <button class="modal-close" onclick="app.closeRalphWizard()" aria-label="Close Ralph wizard">&times;</button>
-          </div>
-        </div>
-
-        <!-- Wizard Progress Steps -->
-        <div class="wizard-progress">
-          <div class="wizard-step active" data-step="1">
-            <span class="wizard-step-number">1</span>
-            <span class="wizard-step-label">Describe</span>
-          </div>
-          <div class="wizard-step" data-step="2">
-            <span class="wizard-step-number">2</span>
-            <span class="wizard-step-label">Plan</span>
-          </div>
-          <div class="wizard-step" data-step="3">
-            <span class="wizard-step-number">3</span>
-            <span class="wizard-step-label">Launch</span>
-          </div>
-        </div>
-
-        <div class="modal-body">
-          <!-- Step 1: Task & Completion Setup -->
-          <div class="wizard-page wizard-page-compact" id="ralphWizardStep1">
-            <div class="wizard-step-intro">
-              <p>Describe your task below. Claude will generate an implementation plan with testing steps.</p>
-            </div>
-            <div class="form-row">
-              <label>What do you want to build?</label>
-              <div class="textarea-with-assist">
-                <textarea
-                  id="ralphTaskDescription"
-                  rows="3"
-                  placeholder="Build a REST API for user authentication with JWT tokens, login/logout endpoints, and password reset flow."></textarea>
-              </div>
-            </div>
-
-            <div class="wizard-inline-row">
-              <div class="wizard-inline-field">
-                <label>Working Directory <span id="existingPlanBadge" class="existing-plan-badge" style="display:none"></span></label>
-                <div class="case-select-inline">
-                  <select id="ralphCaseSelect" class="form-select" onchange="app.onRalphCaseChange()"></select>
-                  <button class="btn-toolbar btn-sm" onclick="app.showCreateCaseModal()">+</button>
-                </div>
-              </div>
-              <div class="wizard-inline-field wizard-inline-field-small">
-                <label>Iterations</label>
-                <div class="iteration-presets-compact">
-                  <button type="button" class="iteration-preset-btn active" data-iterations="10" onclick="app.selectIterationPreset(10)">10</button>
-                  <button type="button" class="iteration-preset-btn" data-iterations="25" onclick="app.selectIterationPreset(25)">25</button>
-                  <button type="button" class="iteration-preset-btn" data-iterations="50" onclick="app.selectIterationPreset(50)">50</button>
-                  <button type="button" class="iteration-preset-btn" data-iterations="0" onclick="app.selectIterationPreset(0)">&infin;</button>
-                </div>
-              </div>
-            </div>
-            <!-- Hidden completion phrase with default -->
-            <input type="hidden" id="ralphCompletionPhrase" value="COMPLETE">
-          </div>
-
-          <!-- Step 2: Plan Generation -->
-          <div class="wizard-page wizard-page-compact hidden" id="ralphWizardStep2">
-            <!-- Existing plan detected (shown when @fix_plan.md exists) -->
-            <div id="existingPlanSection" class="plan-section hidden">
-              <!-- Content populated by app.updateExistingPlanUI() -->
-            </div>
-
-            <!-- Loading state (shown during generation) -->
-            <div id="planGenerationLoading" class="plan-loading-state hidden">
-              <div class="plan-loading-content">
-                <div class="plan-spinner"></div>
-                <div class="plan-loading-text">
-                  <span class="plan-loading-title" id="planLoadingTitle">Starting Opus 4.5...</span>
-                  <span class="plan-loading-time" id="planLoadingTime">0s</span>
-                </div>
-              </div>
-              <p class="plan-loading-hint" id="planLoadingHint">Initializing deep reasoning model</p>
-              <div class="plan-loading-actions">
-                <button class="btn-toolbar btn-sm plan-cancel-btn" onclick="app.cancelPlanGeneration()">Stop</button>
-                <button class="btn-toolbar btn-sm" onclick="app.regeneratePlan()">Regenerate</button>
-              </div>
-              <!-- Auto-start toggle visible during generation -->
-              <div class="plan-autostart-toggle">
-                <label class="plan-autostart-label">
-                  <input type="checkbox" id="ralphAutoStartStep2" onchange="app.ralphWizardConfig.autoStart = this.checked">
-                  <span class="plan-autostart-text">Auto-launch when plan completes</span>
-                </label>
-              </div>
-            </div>
-
-            <!-- Stopped/Error state -->
-            <div id="planGenerationError" class="plan-section hidden">
-              <div class="plan-stopped-indicator" id="planStoppedIndicator">
-                <span class="plan-stopped-icon">&#x25A0;</span>
-                <span class="plan-stopped-text">Stopped</span>
-              </div>
-              <p class="plan-error-msg" id="planErrorMsg"></p>
-              <div class="plan-actions">
-                <button class="btn-toolbar btn-primary" onclick="app.generatePlan()">Regenerate Plan</button>
-              </div>
-              <p class="plan-skip-hint">Use <strong>Back</strong> to edit your task, or <strong>Next</strong> to continue without a plan</p>
-            </div>
-
-            <!-- Editor state -->
-            <div id="planEditor" class="plan-section hidden">
-              <div class="plan-editor-header">
-                <span>Implementation Plan <span class="plan-stats" id="planStats"></span></span>
-                <div class="plan-editor-actions">
-                  <div class="plan-option-group">
-                    <label>Detail:</label>
-                    <div class="plan-detail-btns">
-                      <button type="button" class="plan-detail-btn" data-detail="standard" onclick="app.setPlanDetail('standard')" title="Single-pass generation with Opus 4.5">Standard</button>
-                      <button type="button" class="plan-detail-btn active" data-detail="detailed" onclick="app.setPlanDetail('detailed')" title="Enhanced: parallel subagents + verification (slower but more thorough)">Enhanced</button>
-                    </div>
-                  </div>
-                  <button class="btn-toolbar btn-sm" onclick="app.regeneratePlan()">Regenerate</button>
-                </div>
-              </div>
-              <div id="planItemsList" class="plan-items-list"></div>
-            </div>
-          </div>
-
-          <!-- Step 3: Preview & Launch -->
-          <div class="wizard-page hidden" id="ralphWizardStep3">
-            <div class="ralph-preview-section">
-              <label>Prompt Preview</label>
-              <div class="ralph-prompt-preview" id="ralphPromptPreview"></div>
-            </div>
-
-            <div class="ralph-config-summary">
-              <div class="config-summary-row">
-                <span class="config-label">Completion Phrase:</span>
-                <code id="summaryPhrase">COMPLETE</code>
-              </div>
-              <div class="config-summary-row">
-                <span class="config-label">Max Iterations:</span>
-                <span id="summaryIterations">10</span>
-              </div>
-              <div class="config-summary-row">
-                <span class="config-label">Case:</span>
-                <span id="summaryCase">testcase</span>
-              </div>
-              <div class="config-summary-row" style="display: none;">
-                <span class="config-label">Plan:</span>
-                <span id="summaryPlan">-</span>
-              </div>
-            </div>
-
-            <!-- Advanced Options (Collapsible) -->
-            <details class="advanced-options">
-              <summary>Advanced Options</summary>
-              <div class="advanced-options-content">
-                <div class="form-row form-row-switch">
-                  <label>Enable Respawn</label>
-                  <label class="switch">
-                    <input type="checkbox" id="ralphEnableRespawn">
-                    <span class="slider"></span>
-                  </label>
-                  <span class="form-hint">Auto-restart sessions when context fills up (usually not needed)</span>
-                </div>
-              </div>
-            </details>
-          </div>
-        </div>
-
-        <!-- Wizard Footer -->
-        <div class="wizard-footer">
-          <button class="btn-toolbar" id="ralphBackBtn" onclick="app.ralphWizardBack()" style="display: none;">Back</button>
-          <div class="wizard-footer-right">
-            <button class="btn-toolbar" onclick="app.closeRalphWizard()">Cancel</button>
-            <button class="btn-toolbar btn-primary" id="ralphNextBtn" onclick="app.ralphWizardNext()">Next</button>
-            <button class="btn-toolbar btn-success" id="ralphStartBtn" onclick="app.startRalphLoop()" style="display: none;">Start Loop</button>
-          </div>
-        </div>
-      </div>
-    </div>
-
-
     <!-- Kill All Confirmation Modal -->
     <div class="modal" id="killAllModal">
       <div class="modal-backdrop" onclick="app.closeKillAllModal()"></div>
@@ -4002,31 +3383,6 @@
     </div>
   </div>
 
-  <!-- Save Preset Modal -->
-  <div class="modal" id="savePresetModal">
-    <div class="modal-backdrop" onclick="app.closeSavePresetModal()"></div>
-    <div class="modal-content modal-sm">
-      <div class="modal-header">
-        <h3>Save Respawn Preset</h3>
-        <button class="modal-close" onclick="app.closeSavePresetModal()" aria-label="Close">&times;</button>
-      </div>
-      <div class="modal-body">
-        <div class="form-row">
-          <label>Preset Name</label>
-          <input type="text" id="presetNameInput" placeholder="My Custom Preset" maxlength="30">
-        </div>
-        <div class="form-row">
-          <label>Description (optional)</label>
-          <input type="text" id="presetDescriptionInput" placeholder="When to use this preset" maxlength="100">
-        </div>
-      </div>
-      <div class="modal-footer">
-        <button class="btn btn-secondary" onclick="app.closeSavePresetModal()">Cancel</button>
-        <button class="btn btn-primary" onclick="app.confirmSavePreset()">Save Preset</button>
-      </div>
-    </div>
-  </div>
-
   <!-- Session Lifecycle Audit Log (floating window) -->
   <div id="lifecycleWindow" style="display:none;position:fixed;z-index:2000;top:60px;left:50%;transform:translateX(-50%);width:900px;max-width:95vw;min-width:400px;min-height:250px;height:520px;background:#111;border:1px solid #333;border-radius:8px;box-shadow:0 8px 32px rgba(0,0,0,0.6);resize:both;overflow:hidden">
     <div id="lifecycleWindowHeader" style="display:flex;align-items:center;justify-content:space-between;padding:6px 12px;background:#1a1a2e;border-bottom:1px solid #333;cursor:move;user-select:none;border-radius:8px 8px 0 0">
@@ -4111,36 +3467,6 @@
        text is set via value/textContent only: predictor output derives from
        observable (injectable) content, and the explicit click here is the
        security boundary (nothing is ever auto-sent). -->
-  <!-- Wake-on-LAN setup for a remote host whose session cannot be woken yet. Kept
-       deliberately small (host is fixed, only the wake fields are editable) so it can
-       be opened from the banner with one click. Persists via PUT /api/remote-hosts/:id. -->
-  <div class="modal" id="wakeConfigModal">
-    <div class="modal-backdrop" onclick="app.closeWakeConfigDialog()"></div>
-    <div class="modal-content">
-      <div class="modal-header">
-        <h3>Wake-on-LAN &middot; <span id="wakeConfigHostLabel"></span></h3>
-        <button class="modal-close" onclick="app.closeWakeConfigDialog()" aria-label="Close">&times;</button>
-      </div>
-      <div class="modal-body">
-        <div class="form-row">
-          <label>MAC address(es)</label>
-          <input type="text" id="wakeConfigMac" placeholder="04:d9:f5:80:c6:58" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-          <span class="form-hint">Comma-separated for several NICs. Reverie sends the magic packet itself (UDP port 9, broadcast).</span>
-        </div>
-        <div class="form-row">
-          <label>Wake command (optional)</label>
-          <input type="text" id="wakeConfigCommand" placeholder="/home/user/bin/wake-this-host" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false">
-          <span class="form-hint">Takes precedence over the MAC. A single executable path, run without a shell.</span>
-        </div>
-        <div class="form-hint" id="wakeConfigStatus"></div>
-      </div>
-      <div class="modal-footer">
-        <button class="btn-toolbar" onclick="app.closeWakeConfigDialog()">Cancel</button>
-        <button class="btn-toolbar btn-primary" id="wakeConfigSave" onclick="app.saveWakeConfig()">Save</button>
-      </div>
-    </div>
-  </div>
-
   <div class="modal" id="readMyMindModal">
     <div class="modal-backdrop" onclick="app.closeReadMyMind()"></div>
     <div class="modal-content readmymind-modal">
@@ -4215,9 +3541,7 @@
   <script defer src="terminal-tile.js"></script>
   <script defer src="terminal-split.js"></script>
   <script defer src="tile-grid.js"></script>
-  <script defer src="respawn-ui.js"></script>
-  <script defer src="ralph-panel.js"></script>
-  <script defer src="orchestrator-panel.js"></script>
+  <script defer src="run-summary-ui.js"></script>
   <script defer src="cron-ui.js"></script>
   <script defer src="settings-ui.js"></script>
   <script defer src="mobile-app.js"></script>
@@ -4249,7 +3573,6 @@
   <script defer src="hands-free.js"></script>
   <script defer src="account-ui.js"></script>
   <script defer src="update-notice.js"></script>
-  <script defer src="host-wake-ui.js"></script>
   <script defer src="webview-tabs.js"></script>
   <script defer src="mobile-overview.js"></script>
   <script defer src="home-sessions.js"></script>
@@ -4257,7 +3580,6 @@
   <script defer src="tab-families.js"></script>
   <script defer src="git-status-ui.js"></script>
   <script defer src="entrance-animations.js"></script>
-  <script defer src="ralph-wizard.js"></script>
   <script defer src="api-client.js"></script>
   <script defer src="subagent-windows.js"></script>
   <script defer src="ultracode-windows.js"></script>

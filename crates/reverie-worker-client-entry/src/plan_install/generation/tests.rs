@@ -419,7 +419,7 @@ fn live_auth_refresh_is_observed_without_claiming_initial_account_ack() {
     )
     .unwrap();
     assert_eq!(observed.purpose, "reverie-plan-live-observation-v1");
-    assert_eq!(observed.read_mode, "live");
+    assert_eq!(observed.read_mode, Mode::Live);
     assert_eq!(
         observed.installed_auth_digest,
         initial.installed_auth_digest
@@ -530,7 +530,7 @@ fn initial_receipt_binds_selected_account_and_input_context_separately_from_inod
     assert_eq!(installed.provider, value.provider);
     assert_eq!(
         installed.context_input_digest,
-        value.context.digest().unwrap()
+        input::context_digest(&value.context).unwrap()
     );
     assert_ne!(installed.context_input_digest, installed.context_digest);
     let fields = serde_json::to_value(&installed).unwrap();
@@ -570,7 +570,7 @@ fn initial_receipt_binds_selected_account_and_input_context_separately_from_inod
         conversation: None,
     };
     assert_eq!(
-        none.digest().unwrap(),
+        input::context_digest(&none).unwrap(),
         input::digest(br#"{"conversation":null,"roles":[],"source":{"kind":"none"}}"#)
     );
 }

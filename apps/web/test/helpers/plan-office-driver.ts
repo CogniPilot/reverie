@@ -44,7 +44,7 @@ import {
   type PlanOfficeWebsiteClientInput,
 } from './plan-office-viewer-repair.js';
 import {
-  DOCKER_PROVIDER_VIEW_ENV,
+  dockerProviderViewEnvironment,
   DOCKER_PROVIDER_VIEW_PROGRAM,
   dockerProviderRuntimeArguments,
   dockerProviderSocketLabel,
@@ -72,6 +72,12 @@ import {
 import { planOfficeForceChildArgs } from './plan-office-force-child.js';
 import { DockerPlanMoveJournalState, dockerPlanMoveHandoffDigest } from '../../src/docker-plan-move-data.js';
 import { PlanMoveStore } from '../../src/plan-move-store.js';
+import {
+  planOfficeRecoveryJournal,
+  recoveryInFlight,
+  verifyRecoveredProvider,
+  type PlanOfficeRecoveryJournal,
+} from './plan-office-provider-recovery.js';
 import { WORKER_CLIENT_ENTRY, parseWorkerClientReadback } from '../../src/worker-client-manifest.js';
 import { parseDockerPlanProtocol } from '../../src/docker-plan-protocol.js';
 import { boxedOriginal, DockerEmployeeInspect } from '../../src/docker-employee-engine-data.js';
@@ -91,7 +97,7 @@ export const PlanOfficeDriverInput = z
     version: z.literal(1),
     purpose: z.literal('reverie-ci-plan-office-baseline-v1'),
     acceptance: z
-      .enum(['baseline', 'ordinary-self', 'self-roundtrip', 'self-owner-force', 'self-agent-force', 'team-plan-move'])
+      .enum(['baseline', 'ordinary-self', 'self-provider-recovery', 'self-roundtrip', 'self-owner-force', 'self-agent-force', 'team-plan-move'])
       .default('baseline'),
     instance: z.string().regex(/^[a-f0-9]{32}$/),
     sourcePath: store,
@@ -178,7 +184,7 @@ export function requirePlanOfficeControlClient(
   parseDockerPlanProtocol(execute(command('plan-protocol')));
   const after = parseWorkerClientReadback(execute(command('status')), manifestDigest);
   assert.deepEqual(after, before, 'Actual website capsule changed during protocol qualification');
-  return { ...after, protocol: 1 as const, readOnly: true as const };
+  return { ...after, protocol: 2 as const, readOnly: true as const };
 }
 /** Normal owner prompt: mux strips LF and submits a separate Enter only for CR. */
 export function planOfficePermissionProbeInput(id: string) {
@@ -1046,6 +1052,9 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
             purpose: 'reverie-ci-plan-provider-v1',
             employeeId: employee.employeeId,
             accounts: ['ci-plan-a', 'ci-plan-b'],
+            ...(input.acceptance === 'self-provider-recovery'
+              ? { resumeDecision: { originalSession: employee.sessionId, conversation: employee.nativeThreadId } }
+              : {}),
             ...(input.acceptance === 'self-agent-force' ? { sdkForceEnabled: true } : {}),
             ...(input.acceptance === 'team-plan-move' &&
             employee.employeeId === input.bootstrap.employees[1]!.employeeId
@@ -1169,12 +1178,15 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
     const toolProgram =
       "const f=require('node:fs'),p=" +
       JSON.stringify(controlTools) +
-      ";for(const x of p){f.accessSync(x,f.constants.X_OK);if(!f.statSync(x).isFile())throw Error('Fixture executable missing');}process.stdout.write(JSON.stringify(p));";
+      ";for(const x of p){f.accessSync(x,f.constants.X_OK);if(!f.statSync(x).isFile())throw Error('Fixture executable missing');}" +
+      "const front=process.env.REVERIE_NATIVE_FRONT_BIN;" +
+      "if(!front?.startsWith('/nix/store/')||f.realpathSync(front)!==f.readlinkSync('/proc/1/exe'))throw Error('Fixture front does not own PID 1');" +
+      "process.stdout.write(JSON.stringify(p));";
     const actualTools = JSON.parse(
       driver.docker(['exec', control, controlNode, '--input-type=commonjs', '-e', toolProgram])
     );
     assert.deepEqual(actualTools, controlTools);
-    evidence.save('control-tools-qualified', { control, paths: actualTools, readOnly: true });
+    evidence.save('control-tools-qualified', { control, paths: actualTools, nativeFrontPidOne: true, readOnly: true });
     driver.owned(control, 'control');
     const client = requirePlanOfficeControlClient(control, input.clientManifestDigest, (args) => driver.docker(args));
     driver.owned(control, 'control');
@@ -1373,6 +1385,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
     let agentForceAccepted = false;
     let teamAccepted = false;
     let viewerRepairAccepted = false;
+    let providerRecoveryAccepted = false;
     const acceptance = input.acceptance;
     if (acceptance === 'team-plan-move') {
       const caller = input.bootstrap.employees[0]!,
@@ -1656,13 +1669,41 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
       viewerRepairAccepted = true;
       planMovesAccepted = teamAccepted = true;
     } else if (acceptance !== 'baseline') {
-      const originalControl = driver.owned(control, 'control').State as Json;
+      let originalControl = driver.owned(control, 'control').State as Json;
       const sameControl = () => {
         const observed = driver.owned(control, 'control').State as Json;
         assert.equal(observed.Running, true);
         assert.equal(observed.Pid, originalControl.Pid);
         assert.equal(observed.StartedAt, originalControl.StartedAt);
       };
+      const restartControl = async (checkStopped: () => void) => {
+        sameControl();
+        assert.ok(transport);
+        await transport.close();
+        sameControl();
+        driver.docker(['kill', '--signal', 'KILL', control]);
+        assert.equal((driver.owned(control, 'control').State as Json).Running, false);
+        checkStopped();
+        driver.docker(['start', control]);
+        const restarted = driver.owned(control, 'control').State as Json;
+        assert.equal(restarted.Running, true);
+        assert.notEqual(restarted.StartedAt, originalControl.StartedAt);
+        const previous = originalControl.StartedAt;
+        originalControl = restarted;
+        transport = await driver.controlTransport(control);
+        await waitForControlOwner(transport);
+        owner = await authenticateRestartedPlanOfficeOwner(transport.endpoint, path.join(evidence.root, 'auth'), control);
+        sameControl();
+        return { previous, restarted: restarted.StartedAt, owner };
+      };
+      const recovery = acceptance === 'self-provider-recovery' ? restartControl : undefined;
+      if (recovery) {
+        const settings = await data(await owner.request('/api/company/settings', 'PUT', {
+          crossAccountResume: 'ask', supervisorEnabled: true, supervisorAutoRepair: true,
+        }));
+        assert.equal((settings.settings as Json).crossAccountResume, 'ask');
+        assert.equal((settings.settings as Json).supervisorAutoRepair, true);
+      }
       const completed = await runPlanOfficeSelfSequence(acceptance, async (leg, previous) => {
         sameControl();
         const result = await runPlanOfficeMoveLeg(
@@ -1674,11 +1715,14 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
           sources[0]!.home as string,
           leg,
           previous,
-          planOfficeSelfLegKind(acceptance, leg)
+          planOfficeSelfLegKind(acceptance, leg),
+          undefined,
+          recovery
         );
         sameControl();
         return result;
       });
+      providerRecoveryAccepted = recovery !== undefined;
       if (completed.returned) {
         const ownerForce = completed.returned.scenario.kind === 'owner-force';
         const agentForce = completed.returned.scenario.kind === 'agent-force';
@@ -1732,6 +1776,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
       agentForceAccepted,
       teamAccepted,
       viewerRepairAccepted,
+      ...(providerRecoveryAccepted ? { providerRecoveryAccepted: true } : {}),
       acceptedScenario: input.acceptance,
       refreshReuseAccepted: false,
       forceAccepted: ownerForceAccepted || agentForceAccepted,
@@ -1808,7 +1853,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
       JSON.parse(
         metadata([
           'exec',
-          ...DOCKER_PROVIDER_VIEW_ENV,
+          ...dockerProviderViewEnvironment(),
           row.destination!.containerId,
           '/opt/reverie-worker-client/bin/node',
           '--input-type=commonjs',
@@ -1828,7 +1873,7 @@ async function runPlanOfficeTeamViewerRepair(p: {
     const row = selected().target.row;
     return metadata([
       'exec',
-      ...DOCKER_PROVIDER_VIEW_ENV,
+      ...dockerProviderViewEnvironment(),
       row.destination!.containerId,
       DOCKER_PROVIDER_VIEW_TMUX,
       '-N',
@@ -2290,7 +2335,12 @@ async function runPlanOfficeMoveLeg(
   leg: PlanOfficeSelfLeg = 'first',
   previous?: PlanOfficeSelfCompletion,
   kind: 'self' | 'owner-force' | 'agent-force' | 'team' = 'self',
-  actors?: { employeeId: string; callerEmployeeId: string; forbiddenIds: readonly string[] }
+  actors?: { employeeId: string; callerEmployeeId: string; forbiddenIds: readonly string[] },
+  restartRecovery?: (checkStopped: () => void) => Promise<{
+    previous: unknown;
+    restarted: unknown;
+    owner: Pick<Awaited<ReturnType<typeof enrollIsolatedPlanOfficeOwner>>, 'request'>;
+  }>
 ) {
   const direction = planOfficeSelfDirection(leg);
   if (kind === 'agent-force') assert.equal(leg, 'return');
@@ -2307,7 +2357,7 @@ async function runPlanOfficeMoveLeg(
     input.sourceProviders.find((item) => item.employeeId === initialEmployee.employeeId)?.mode ?? 'ordinary',
     'ordinary'
   );
-  const controlEpoch = driver.owned(control, 'control').State as Json;
+  let controlEpoch = driver.owned(control, 'control').State as Json;
   const current = () => {
     evidence.current();
     const actual = driver.owned(control, 'control').State as Json;
@@ -2554,6 +2604,83 @@ async function runPlanOfficeMoveLeg(
       )
     );
   };
+  const requestStarted = performance.now();
+  const moveStore = new PlanMoveStore(path.join(evidence.root, 'data/plan-moves.json'));
+  let interruptedRecovery: {
+    row: PlanOfficeRecoveryJournal;
+    paid: NonNullable<DockerPlanMoveJournalState['paidDispatch']>;
+    worker: readonly unknown[];
+  } | undefined;
+  const readRecovery = (session: string, continuation: string) => {
+    const file = path.join(evidence.root, 'data', 'boxed-provider-recovery-' + z.string().uuid().parse(session) + '.json');
+    try {
+      return planOfficeRecoveryJournal(readPrivate(file), { session, continuation, conversation: nativeThreadId });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
+  };
+  const workerIncarnation = (container: string) => {
+    const row = DockerEmployeeInspect.parse(driver.inspect(container));
+    assert.equal(row.Id, container);
+    assert.equal(row.State.Running, true);
+    return [row.Id, z.number().int().positive().parse(row.State.Pid), z.string().min(1).parse(row.State.StartedAt)] as const;
+  };
+  const observeRecovery = restartRecovery && (async (status: Json) => {
+    if (interruptedRecovery || (status.phase !== 'recovery-required' && status.movePhase !== 'checking')) return;
+    const journal = (await moveStore.dockerRecord(scenario.id)).dockerReplacement;
+    const paid = journal?.paidDispatch;
+    if (!journal || !paid || journal.companyPublication?.phase !== 'published') return;
+    assert.equal(journal.seed.moveId, scenario.id);
+    assert.equal(journal.sourceStop?.phase, 'closed');
+    if (journal.sourceReader) assert.equal(journal.sourceReader.phase, 'closed');
+    const attempt = readRecovery(paid.sessionId, paid.operationId);
+    if (!attempt || attempt.phase === 'reserved') return;
+    assert.ok(recoveryInFlight(attempt), 'The Office must be interrupted during the issued recovery');
+    const observedForMs = Math.floor(performance.now() - requestStarted);
+    assert.ok(observedForMs >= 15 * 60_000, 'Recovery ran before the production observation interval');
+    assert.equal(journal.handoff, undefined);
+    current();
+    const worker = workerIncarnation(paid.containerId);
+    const restarted = await restartRecovery(() => {
+      const stopped = readRecovery(attempt.session, attempt.continuation);
+      assert.ok(stopped && recoveryInFlight(stopped), 'The disposed Office must leave an unfinished recovery');
+      assert.equal(stopped.freshConversation, attempt.freshConversation);
+      interruptedRecovery = { row: stopped, paid, worker };
+    });
+    owner = restarted.owner;
+    controlEpoch = driver.owned(control, 'control').State as Json;
+    assert.equal(controlEpoch.StartedAt, restarted.restarted);
+    assert.deepEqual(workerIncarnation(paid.containerId), worker);
+    evidence.save('provider-recovery-restart-' + scenario.id, {
+      control, previous: restarted.previous, restarted: restarted.restarted,
+      phase: interruptedRecovery!.row.phase, observedForMs,
+    });
+  });
+  const verifyRecovery = restartRecovery && (async (record: Json) => {
+    const stopped = interruptedRecovery;
+    assert.ok(stopped, 'The Office restart was never witnessed during provider recovery');
+    assert.equal(record.newSession, stopped.row.session);
+    const finished = readRecovery(stopped.row.session, stopped.row.continuation);
+    assert.ok(finished);
+    const replacement = verifyRecoveredProvider(stopped.row, finished);
+    const move = await moveStore.dockerRecord(scenario.id);
+    assert.equal(move.phase, 'completed');
+    const journal = DockerPlanMoveJournalState.parse(move.dockerReplacement);
+    assert.equal(journal.seed.moveId, scenario.id);
+    assert.equal(journal.seed.target.accountId, scenario.toAccount);
+    for (const key of ['operationId', 'sessionId', 'containerId', 'recipeDigest'] as const)
+      assert.equal(journal.paidDispatch?.[key], stopped.paid[key]);
+    assert.equal(journal.handoff?.phase, 'submitted');
+    assert.equal(journal.handoff.digest, dockerPlanMoveHandoffDigest(journal.seed.handoff));
+    assert.deepEqual(workerIncarnation(stopped.paid.containerId), stopped.worker);
+    const state = readPrivate(path.join(evidence.root, 'data/state.json')) as Json;
+    const saved = (state.sessions as Record<string, Json>)[finished.session];
+    const chain = z.array(z.string()).parse(saved?.claudeSessionChain);
+    assert.equal(chain.at(-1), replacement.conversation);
+    assert.ok(chain.slice(0, -1).includes(nativeThreadId));
+    return { ...replacement, handoffInputSha256: createHash('sha256').update(journal.seed.handoff).digest('hex') };
+  });
   const record = await runPlanOfficeMoveScenario(scenario, {
     assertCurrent: async () => current(),
     ownerPost: async (p, body) => {
@@ -2598,14 +2725,24 @@ async function runPlanOfficeMoveLeg(
     },
     record: (name, value) => evidence.save(name, value),
     pause: () => wait(500),
-    verifyCompleted: async (_scenario, record) =>
-      verifyPlanOfficeMovedProvider(before, record, {
+    observeRecovery,
+    verifyCompleted: async (_scenario, record) => {
+      const recovery = await verifyRecovery?.(record);
+      await verifyPlanOfficeMovedProvider(before, record, {
         current,
         snapshot,
         ownerGet,
         metadata: async (args) => driver.docker([...args]),
         record: (name, value) => evidence.save(name, value),
-      }),
+      }, recovery);
+      if (recovery) {
+        evidence.save('provider-recovery-completed', {
+          id: scenario.id, employeeId: scenario.employeeId, sessionId: record.newSession,
+          control, originalConversation: nativeThreadId, freshConversation: recovery.conversation,
+          originalWorker: interruptedRecovery!.worker[0], physicalReceipt: 'physical-move-' + scenario.id,
+        });
+      }
+    },
   });
   const target = DockerEmployeeContinuationRecord.parse(snapshot().row);
   assert.equal(target.version, 3);

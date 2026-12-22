@@ -1,3 +1,4 @@
+import { sessionTerminal } from './helpers/session-terminal.js';
 import { acknowledgeMuxFixture } from './helpers/acknowledged-mux-fixture.js';
 import { StateStore } from '../src/state-store.js';
 import { registeredMuxFixture } from './helpers/registered-mux-fixture.js';
@@ -123,7 +124,7 @@ describe('verified owner dead-pane recovery',()=>{
   vi.unstubAllEnvs();const local=await setup();local.session.setPaneExit({status:0,at:Date.now()});
   const cleanup=vi.fn(async()=>{});const server={mux:{getPaneExitReadCount:()=>2},
    sessions:new Map([[worker.session.id,worker.session],[local.session.id,local.session]]),
-   cleanExitCloseAttempts:new Set<string>(),cleaningUp:new Set<string>(),cleanupSession:cleanup};
+   cleaningUp:new Set<string>(),cleanupSession:cleanup};
   const sweep=(WebServer.prototype as unknown as {closeCleanlyExitedSessions():void}).closeCleanlyExitedSessions;
   sweep.call(server);
   expect(cleanup).toHaveBeenCalledExactlyOnceWith(local.session.id,true,'agent exited cleanly (status 0)');
@@ -248,13 +249,12 @@ describe('verified owner recovery of a wedged laptop agent (stop-agent)',()=>{
  });
  it('does not ask for a stop while a start, restart or attach of the pane is in progress',async()=>{
   const f=await wedged();
-  vi.spyOn(f.session,'paneLifecycleInFlight','get').mockReturnValue(true);
+  sessionTerminal(f.session).beginLifecycle();
   const response=await f.app.inject({method:'POST',url:f.url,headers,payload:confirm(f)});
   expect(response.statusCode).toBe(409);expect(response.json().error).toContain('existing restart');
   expect(f.stop).not.toHaveBeenCalled();expect(ownerStopPending(f.session.id)).toBe(false);
-  (f.session as unknown as {_paneLifecycleOps:number})._paneLifecycleOps=1;  // and the hold itself refuses meanwhile
   expect(f.session.holdInputForRecovery()).toBeUndefined();
-  (f.session as unknown as {_paneLifecycleOps:number})._paneLifecycleOps=0;
+  sessionTerminal(f.session).finishLifecycle(Date.now());
  });
  it('passes the broker a dispatch deadline and a fresh fence for each stop',async()=>{
   const before=Date.now();const f=await wedged(undefined,undefined,{dispatchMs:25_000});
@@ -401,7 +401,7 @@ describe('an unsettled owner stop across a website restart',()=>{
  }
  it('writes the stop down before asking for it, so a restarted website keeps the input held and refuses a second recovery',async()=>{
   const laptopSays:{answer?:unknown}={};const f=await unconfirmed(async()=>{if(laptopSays.answer)return laptopSays.answer;throw new Error('settlement unavailable');});
-  expect(readdirSync(journal)).toEqual([`${f.session.id}.json`]);
+  expect(readdirSync(journal).sort()).toEqual(['.owner-stops.lock', `${f.session.id}.json`]);
   expect(statSync(join(journal,`${f.session.id}.json`)).mode&0o777).toBe(0o600);
   const restored=await restartedWebsite(f);
   expect(ownerStopPending(f.session.id)).toBe(true);
@@ -417,7 +417,7 @@ describe('an unsettled owner stop across a website restart',()=>{
   await Promise.all(resumeOwnerStops(f.laptop,(id)=>f.ctx.sessions.get(id),20));
   await vi.waitFor(()=>expect(ownerStopPending(f.session.id)).toBe(false));
   expect(f.laptop.settle.mock.calls.every(([id,asked])=>id===f.session.id&&asked===fence)).toBe(true);
-  expect(readdirSync(journal)).toEqual([]);
+  expect(readdirSync(journal)).toEqual(['.owner-stops.lock']);
   expect(await restored.writeViaMux('after the fence\r',{fromUser:true})).toBe(true);
   expect(f.keys).toEqual(['after the fence\r']);
  });
@@ -457,7 +457,7 @@ describe('an unsettled owner stop across a website restart',()=>{
   vi.spyOn(f.session,'restartDeadCli').mockResolvedValue(true);
   expect((await f.app.inject({method:'POST',url:f.url,headers,payload:{forceRestart:true,confirmSessionId:f.session.id}})).statusCode).toBe(200);
   useOwnerStopJournal(journal);
-  expect(ownerStopPending(f.session.id)).toBe(false);expect(readdirSync(journal)).toEqual([]);
+  expect(ownerStopPending(f.session.id)).toBe(false);expect(readdirSync(journal)).toEqual(['.owner-stops.lock']);
  });
  // Review control (stop-recovery-69878950-review-r5, recovery-server-recreate.private.test.ts), body unchanged.
  it('does not admit new work into the same native pane while its accepted stop remains unknown',async()=>{
@@ -493,7 +493,6 @@ describe('no new process at the mux while an owner stop is unsettled',()=>{
  afterEach(()=>useOwnerStopJournal());
  it('TmuxManager.respawnPane refuses before any tmux command when it is not admitted',async()=>{
   const {TmuxManager}=await import('../src/tmux-manager.js');
-  vi.spyOn(TmuxManager.prototype as never,'loadSessions').mockImplementation(()=>{});
   const mux=new TmuxManager();
   (mux as unknown as {sessions:Map<string,unknown>}).sessions.set('held-session',{muxName:'reverie-held',sessionId:'held-session',pid:41,mode:'opencode'});
   const env=vi.spyOn(mux as never,'_configureCliEnv' as never).mockImplementation((()=>{}) as never);

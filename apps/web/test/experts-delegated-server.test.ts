@@ -1,4 +1,7 @@
-/** Real server/auth/session hooks; only external CLI startup is replaced with no-op IO. */
+/**
+ * Real server/auth/session hooks; only external CLI startup is replaced with no-op IO. The Office answers the
+ * template and settings routes, so the owner's templates and settings are stored here through the same store.
+ */
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, mkdir, rm, readFile } from 'node:fs/promises';
 import fileIo from 'node:fs/promises';
@@ -14,8 +17,9 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { addSubscriptionProfile } from '../src/subscription-profiles.js';
 import { CompanyService } from '../src/company-service.js';
-import * as companyFiles from '../src/company-store.js';
+import { ExpertStore, type ExpertSettings, type ExpertTemplate } from '../src/experts.js';
 
+import { startBehindFront, throughFront } from './helpers/front.js';
 describe('delegated template hiring through the real enforce-mode server', () => {
   let server: WebServer, app: FastifyInstance, directory: string, delegate: string, stranger: string, roomId: string, profileId: string;
   let cookie: string;
@@ -23,17 +27,28 @@ describe('delegated template hiring through the real enforce-mode server', () =>
   const activations: Array<{ id: string; registered: boolean; joined: boolean }> = [];
   const headers = { host: 'localhost', origin: 'http://localhost' };
   const password = 'violet-saturn-kettle-82-Z';
-  const owner = (method: 'GET' | 'POST' | 'PUT', url: string, payload?: any) => app.inject({ method, url, headers: { ...headers, cookie }, payload });
+  // Rust answers the sign-in routes at the front's socket. Everything else here is the console's own.
+  const owner = (method: 'GET' | 'POST', url: string, payload?: any) =>
+    url.startsWith('/api/owner/')
+      ? throughFront(server, { method, url, headers: { ...headers, cookie }, payload })
+      : app.inject({ method, url, headers: { ...headers, cookie }, payload });
   const agent = (id: string, url: string, payload: any) => app.inject({ method: 'POST', url, headers: { ...headers, 'x-reverie-parent-session': id }, payload });
+  const experts = () => new ExpertStore(dataPath('experts.json'));
+  const readSettings = () => experts().snapshot().settings;
+  /** The owner's whole settings, as the Office's settings route stores them. The status is the route's. */
+  const saveSettings = async (settings: Record<string, unknown>) => {
+    await experts().update(state => { state.settings = settings as unknown as ExpertSettings; });
+    return { statusCode: 200 };
+  };
   const loginOwner = async () => {
-    const response = await app.inject({ method: 'POST', url: '/api/owner/login', headers, payload: { username: 'fixture-owner', password } });
+    const response = await throughFront(server, { method: 'POST', url: '/api/owner/login', headers, payload: { username: 'fixture-owner', password } });
     expect(response.statusCode).toBe(200);
     const session = response.cookies.find(item => item.name === 'reverie_owner')!;
     cookie = session.name + '=' + session.value;
   };
   const requestHire = async () => {
-    const settings = (await owner('GET', '/api/experts')).json().data.settings;
-    expect((await owner('PUT', '/api/experts-settings', { ...settings, hireDelegates: [delegate], maxActive: 20, maxHiresPerDay: 20 })).statusCode).toBe(200);
+    const settings = readSettings();
+    expect((await saveSettings({ ...settings, hireDelegates: [delegate], maxActive: 20, maxHiresPerDay: 20 })).statusCode).toBe(200);
     const response = await agent(delegate, '/api/experts/reviewer/hire-requests', { workingDir: directory, reason: 'Exercise revocable owner creation' });
     expect(response.statusCode).toBe(200);
     return response.json().data.request.id as string;
@@ -51,9 +66,9 @@ describe('delegated template hiring through the real enforce-mode server', () =>
     });
     const service = new OwnerAuthService({ store: new OwnerAuthStore(dataPath('owner-auth.json')), auditFile: dataPath('owner-auth-audit.jsonl'), setupEnabled: true });
     await service.setup('fixture-owner', password, password, '127.0.0.1');
-    server = new WebServer(0, false, true, '127.0.0.1'); await server.start();
+    server = new WebServer(0, false, true, '127.0.0.1'); await startBehindFront(server);
     app = (server as any).app;
-    const login = await app.inject({ method: 'POST', url: '/api/owner/login', headers, payload: { username: 'fixture-owner', password } });
+    const login = await throughFront(server, { method: 'POST', url: '/api/owner/login', headers, payload: { username: 'fixture-owner', password } });
     expect(login.statusCode).toBe(200);
     cookie = login.cookies.find(item => item.name === 'reverie_owner')!.name + '=' + login.cookies.find(item => item.name === 'reverie_owner')!.value;
     const create = async (name: string) => {
@@ -66,8 +81,9 @@ describe('delegated template hiring through the real enforce-mode server', () =>
     (server as any).chatroomService.addMember(roomId, delegate);
     const configDir = join(directory, 'selected-account'); await mkdir(configDir);
     profileId = (await addSubscriptionProfile({ label: 'Synthetic template account', provider: 'anthropic', configDir })).id;
-    expect((await owner('PUT', '/api/experts/reviewer', { name: 'Reviewer', icon: 'R', role: 'Code reviewer', persona: 'Review only assigned changes.', expertise: ['Testing'], defaults: { mode: 'claude', accountProfileId: profileId }, rooms: [roomId] })).statusCode).toBe(200);
-    expect((await owner('PUT', '/api/experts-settings', { hireDelegates: [delegate], noticeRoomId: roomId, delegateWorkingRoot: directory, maxActive: 3, maxHiresPerDay: 10 })).statusCode).toBe(200);
+    const template = { id: 'reviewer', name: 'Reviewer', icon: 'R', role: 'Code reviewer', persona: 'Review only assigned changes.', expertise: ['Testing'], kind: 'expert', defaults: { mode: 'claude', accountProfileId: profileId }, rooms: [roomId], createdAt: Date.now(), updatedAt: Date.now() };
+    await experts().update(state => { state.templates.push(template as ExpertTemplate); });
+    expect((await saveSettings({ hireDelegates: [delegate], noticeRoomId: roomId, delegateWorkingRoot: directory, maxActive: 3, maxHiresPerDay: 10 })).statusCode).toBe(200);
   }, 30000);
   afterAll(async () => { await server?.stop(); vi.restoreAllMocks(); await rm(directory, { recursive: true, force: true }); });
 
@@ -109,15 +125,15 @@ describe('delegated template hiring through the real enforce-mode server', () =>
     expect(response.json()).toMatchObject({ success: true, data: { hire: { notice: 'unconfirmed', startup: { phase: 'launch-returned' } } } });
     expect((server as any).sessions.size).toBe(before + 1);
     expect((server as any).companyService.view().employees.map((employee: any) => employee.name)).toEqual(['Reviewer', 'Reviewer 2']);
-    const settings = (await owner('GET', '/api/experts')).json().data.settings;
-    expect((await owner('PUT', '/api/experts-settings', { ...settings, maxActive: 1 })).statusCode).toBe(200);
+    const settings = readSettings();
+    expect((await saveSettings({ ...settings, maxActive: 1 })).statusCode).toBe(200);
     expect((await agent(delegate, '/api/experts/reviewer/hire', { workingDir: directory, reason: 'Review fixture changes' })).statusCode).toBe(409);
     expect((server as any).sessions.size).toBe(before + 1);
   });
 
   it('rechecks a delegate revoked while its hire waits behind another launch', async () => {
-    const settings = (await owner('GET', '/api/experts')).json().data.settings;
-    await owner('PUT', '/api/experts-settings', { ...settings, maxActive: 3 });
+    const settings = readSettings();
+    await saveSettings({ ...settings, maxActive: 3 });
     let signal!: () => void, release!: () => void;
     const entered = new Promise<void>(resolve => { signal = resolve; });
     const held = new Promise<void>(resolve => { release = resolve; });
@@ -131,7 +147,7 @@ describe('delegated template hiring through the real enforce-mode server', () =>
     const before = (server as any).sessions.size;
     const queued = agent(delegate, '/api/experts/reviewer/hire', { workingDir: directory, reason: 'Queued fixture review' }).then(response => response);
     await new Promise(resolve => setImmediate(resolve));
-    await owner('PUT', '/api/experts-settings', { ...settings, maxActive: 3, hireDelegates: [] });
+    await saveSettings({ ...settings, maxActive: 3, hireDelegates: [] });
     release();
     expect((await first).json().success).toBe(true);
     expect((await queued).statusCode).toBe(403);
@@ -140,13 +156,13 @@ describe('delegated template hiring through the real enforce-mode server', () =>
   });
 
   it('passes current delegate admission into the real launch adapter and retains identity after revocation', async () => {
-    const settings = (await owner('GET', '/api/experts')).json().data.settings;
-    await owner('PUT', '/api/experts-settings', { ...settings, hireDelegates: [delegate], maxActive: 20, maxHiresPerDay: 20 });
+    const settings = readSettings();
+    await saveSettings({ ...settings, hireDelegates: [delegate], maxActive: 20, maxHiresPerDay: 20 });
     let admittedBefore = false;
     let admittedAfter = true;
     vi.mocked(Session.prototype.startInteractive).mockImplementationOnce(async admitted => {
       admittedBefore = admitted?.() === true;
-      expect((await owner('PUT', '/api/experts-settings', { ...settings, hireDelegates: [], maxActive: 20, maxHiresPerDay: 20 })).statusCode).toBe(200);
+      expect((await saveSettings({ ...settings, hireDelegates: [], maxActive: 20, maxHiresPerDay: 20 })).statusCode).toBe(200);
       admittedAfter = admitted?.() === true;
       throw new Error('Synthetic launch admission revoked before external CLI effect');
     });
@@ -162,8 +178,8 @@ describe('delegated template hiring through the real enforce-mode server', () =>
   });
 
   it.each(['saveRuntimeRecipe', 'setDesiredRunning'] as const)('retains canonical identity when the real adapter rejects %s after interactive startup', async method => {
-    const settings = (await owner('GET', '/api/experts')).json().data.settings;
-    await owner('PUT', '/api/experts-settings', { ...settings, maxActive: 20, maxHiresPerDay: 20 });
+    const settings = readSettings();
+    await saveSettings({ ...settings, maxActive: 20, maxHiresPerDay: 20 });
     const before = activations.length;
     const cleanup = vi.spyOn(server as any, 'cleanupSession');
     const failure = vi.spyOn(CompanyService.prototype, method).mockRejectedValueOnce(new Error('Synthetic post-launch persistence rejection'));
@@ -176,7 +192,7 @@ describe('delegated template hiring through the real enforce-mode server', () =>
     expect((server as any).sessions.has(retained.sessionId)).toBe(true);
     expect((server as any).companyService.view().employees.find((employee: any) => employee.id === retained.employeeId))
       .toMatchObject({ sessionId: retained.sessionId, sessionGeneration: 1 });
-    const data = (await owner('GET', '/api/experts')).json().data;
+    const data = experts().snapshot();
     expect(data.hires.find((hire: any) => hire.id === retained.hireId))
       .toMatchObject({ employeeId: retained.employeeId, status: 'active', startup: { phase: 'recovery-required', sessionGeneration: 1 } });
     expect(cleanup).not.toHaveBeenCalled();
@@ -201,11 +217,12 @@ describe('delegated template hiring through the real enforce-mode server', () =>
       const kill = vi.spyOn((server as any).mux, 'killSession');
       let boundary: { mockRestore(): void };
       if (phase === 'reservation-publication') {
-        const actual = companyFiles.writeCompanyStateFile;
-        boundary = vi.spyOn(companyFiles, 'writeCompanyStateFile').mockImplementation(async (path, bytes, validate) => {
-          await actual(path, bytes, validate);
-          if (path === dataPath('experts.json') && JSON.parse(bytes).hireRequests.some((request: any) => request.id === requestId && request.reservation?.phase === 'creation-issued'))
+        const actual = ExpertStore.prototype.update;
+        boundary = vi.spyOn(ExpertStore.prototype, 'update').mockImplementation(async function (this: ExpertStore, mutate, validate) {
+          const result = await actual.call(this, mutate, validate);
+          if (this.snapshot().hireRequests.some(request => request.id === requestId && request.reservation?.phase === 'creation-issued'))
             await revoke(); // publication completed; its awaited Promise has not returned to the hire route
+          return result;
         });
       } else if (phase === 'async-preparation') {
         // The route context binds this method during startup; install the real-method interceptor before binding.
@@ -246,8 +263,8 @@ describe('delegated template hiring through the real enforce-mode server', () =>
 
   it.each(['owner-revoked', 'delegate-revoked', 'session-replaced', 'quota-lowered'] as const)(
     'refuses canonical publication at the actual CompanyStore beforeCommit boundary when %s', async kind => {
-      const settings = (await owner('GET', '/api/experts')).json().data.settings;
-      await owner('PUT', '/api/experts-settings', { ...settings, hireDelegates: [delegate], maxActive: 20, maxHiresPerDay: 20 });
+      const settings = readSettings();
+      await saveSettings({ ...settings, hireDelegates: [delegate], maxActive: 20, maxHiresPerDay: 20 });
       const requestId = kind === 'owner-revoked' ? await requestHire() : undefined;
       const employeesBefore = (server as any).companyService.view().employees.map((employee: any) => employee.id);
       const originalIds = new Set(employeesBefore);
@@ -273,9 +290,9 @@ describe('delegated template hiring through the real enforce-mode server', () =>
             genuineSid = candidate.sessionId;
             if (kind === 'owner-revoked') faultStatus = (await owner('POST', '/api/owner/logout')).statusCode;
             else if (kind === 'delegate-revoked')
-              faultStatus = (await owner('PUT', '/api/experts-settings', { ...settings, hireDelegates: [], maxActive: 20, maxHiresPerDay: 20 })).statusCode;
+              faultStatus = (await saveSettings({ ...settings, hireDelegates: [], maxActive: 20, maxHiresPerDay: 20 })).statusCode;
             else if (kind === 'quota-lowered')
-              faultStatus = (await owner('PUT', '/api/experts-settings', { ...settings, hireDelegates: [delegate], maxActive: 0, maxHiresPerDay: 20 })).statusCode;
+              faultStatus = (await saveSettings({ ...settings, hireDelegates: [delegate], maxActive: 0, maxHiresPerDay: 20 })).statusCode;
             else {
               original = (server as any).sessions.get(genuineSid);
               replacement = new Session({ id: genuineSid, workingDir: directory, mode: 'claude', owner: original!.owner });
@@ -312,7 +329,7 @@ describe('delegated template hiring through the real enforce-mode server', () =>
         if (original && genuineSid) (server as any).sessions.set(genuineSid, original);
         await replacement?.stop(false);
         if (kind === 'owner-revoked') await loginOwner();
-        await owner('PUT', '/api/experts-settings', { ...settings, hireDelegates: [delegate], maxActive: 20, maxHiresPerDay: 20 });
+        await saveSettings({ ...settings, hireDelegates: [delegate], maxActive: 20, maxHiresPerDay: 20 });
       }
     }
   );

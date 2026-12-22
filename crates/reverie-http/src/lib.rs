@@ -15,6 +15,11 @@ use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
     time::{Sleep, sleep},
 };
+#[cfg(feature = "platform-tls")]
+mod tls;
+#[cfg(feature = "platform-tls")]
+pub use tls::platform_tls;
+
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 pub type BoxStream = Box<dyn Stream>;

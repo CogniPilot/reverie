@@ -10,6 +10,7 @@ import { bootstrap } from '../src/owner-auth/admin.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { registerBotsPageRoutes } from '../src/web/routes/bots-page-routes.js';
 import { registerCronRoutes } from '../src/web/routes/cron-routes.js';
 import { CronService, type CronDeps } from '../src/cron/cron-service.js';
@@ -23,7 +24,8 @@ beforeAll(async () => {
   const password = (await bootstrap(store, 'fixture-owner')).oneTimePassword;
   const service = new OwnerAuthService({ store, auditFile: join(task, 'audit.jsonl') });
   await app.register(cookie);
-  registerOwnerRoutes(app, service, false);
+  registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
   const verifiedOwner = ownerVerifier({ service, ctx: { sessions: new Map() } as never });
   registerBotsPageRoutes(app, verifiedOwner);
   const jobs: Record<string, CronJob> = {},

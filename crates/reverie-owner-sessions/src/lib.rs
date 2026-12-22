@@ -8,7 +8,9 @@ use uuid::Uuid;
 
 mod office;
 pub mod worker_requests;
-pub use office::{BrowserAccess, BrowserTicket, MAX_OFFICE_FRAME, OfficeSessions};
+pub use office::{
+    BrowserAccess, BrowserInputScope, BrowserTicket, MAX_OFFICE_FRAME, OfficeSessions,
+};
 
 #[cfg(feature = "node-addon")]
 pub mod node;
@@ -183,7 +185,7 @@ fn random<const N: usize>() -> Result<[u8; N], Error> {
     Ok(bytes)
 }
 
-fn legacy_scope() -> Result<String, Error> {
+fn random_identifier() -> Result<String, Error> {
     let mut bytes = random::<16>()?;
     bytes[6] = (bytes[6] & 0x0f) | 0x40;
     bytes[8] = (bytes[8] & 0x3f) | 0x80;
@@ -213,7 +215,7 @@ impl Sessions {
         let fingerprint = account.fingerprint()?;
         slot.insert(Session {
             identity: key,
-            scope_id: legacy_scope()?,
+            scope_id: random_identifier()?,
             created_at: now,
             last_seen_at: now,
             presence_at: None,

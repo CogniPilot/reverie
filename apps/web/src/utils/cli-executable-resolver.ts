@@ -20,9 +20,8 @@
  *
  * Test hermeticity: under vitest (`process.env.VITEST`) the production host
  * short-circuits — IO primitives that were not injected become inert stubs, so
- * a suite can never scan the machine's PATH or spawn login shells (the same
- * rule as `IS_TEST_MODE` in tmux-manager and the VITEST gate in
- * `getClaudeCliVersion`). Tests opt back in through the injection hooks
+ * a suite can never scan the machine's PATH or spawn login shells. Tests opt
+ * back in through the injection hooks
  * (`runCommand`/`isExecutableFile` fakes do no real IO by construction) or, for
  * fixtures that need the real filesystem predicate against their own temp
  * files, via `allowRealIoUnderVitest`.
@@ -31,9 +30,9 @@
  */
 
 import { execFileSync } from 'node:child_process';
-import { accessSync, constants, statSync } from 'node:fs';
 import { basename, delimiter, dirname, isAbsolute, join } from 'node:path';
 import { EXEC_TIMEOUT_MS } from '../config/exec-timeout.js';
+import { isExecutableRegularFile } from './executable-file.js';
 import { loginShellArgs, resolveLocalShell } from './shell-resolver.js';
 
 const SAFE_BINARY_NAME = /^[a-z0-9][a-z0-9._-]*$/i;
@@ -120,17 +119,6 @@ export interface ProductionCliResolverHostOptions {
    * login-shell step, or it would spawn a real interactive shell.
    */
   allowRealIoUnderVitest?: boolean;
-}
-
-/** An executable regular file. Exported for `reverie doctor`, which must judge a candidate the same way. */
-export function isExecutableRegularFile(path: string): boolean {
-  try {
-    if (!statSync(path).isFile()) return false;
-    accessSync(path, constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
 }
 
 function parseLoginShellResult(output: string, binary: string): string | null {

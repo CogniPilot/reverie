@@ -29,6 +29,7 @@ on:
           - self-owner-force
           - self-agent-force
           - team-plan-move
+          - self-provider-recovery
 
 permissions:
   contents: read
@@ -203,12 +204,14 @@ jobs:
 
       - name: Build and load the checked Docker image
         run: |
+          set -o pipefail
           export TMPDIR="$HOME/scratch/reverie/tmp"
-          nix build .#dockerImage --out-link "$HOME/scratch/reverie/build/docker-image"
-          docker load --input "$HOME/scratch/reverie/build/docker-image"
+          stream="$HOME/scratch/reverie/build/docker-image-stream"
+          nix build .#dockerImage.stream --out-link "$stream"
+          "$stream" --repo_tag reverie:latest | docker image load
           docker tag reverie:latest "reverie:$GITHUB_SHA"
           docker image inspect --format '{{.Id}}' "reverie:$GITHUB_SHA" | tee image-id.txt
-          rm "$HOME/scratch/reverie/build/docker-image"
+          rm "$stream"
 
       - name: Retain the checked native clients for coverage runners
         if: github.ref == 'refs/heads/main' && steps.nix-cache.outputs.hit-primary-key != 'true'
@@ -581,6 +584,7 @@ jobs:
           test ! -e "$client" && test ! -L "$client"
           nix build .#workerNativeClient --out-link "$client" --print-build-logs --no-write-lock-file --max-jobs 2 --cores 2
           nix build .#backendNativeCli --out-link "$RUNNER_TEMP/native-hook-owner-store" --print-build-logs --no-write-lock-file --max-jobs 2 --cores 2
+          nix build .#rustFront --out-link "$RUNNER_TEMP/native-hook-front" --print-build-logs --no-write-lock-file --max-jobs 2 --cores 2
           # The image archive keeps no store reference to its guest helper, and a restored store
           # cache may lack it; the test compares the guest copy with this exact declared path.
           child="$RUNNER_TEMP/native-hook-worker-child"
@@ -615,6 +619,7 @@ jobs:
               --image "$(cat "$GITHUB_WORKSPACE/acceptance/native-hook-image-id")" \
               --worker-exec "$RUNNER_TEMP/native-hook-client/bin/reverie-worker-exec" \
               --owner-store "$RUNNER_TEMP/native-hook-owner-store/bin/reverie-backend" \
+              --front "$RUNNER_TEMP/native-hook-front/bin/reverie-front" \
               --host-tests "$host_test" --docker "$(command -v docker)" --tmux "$(command -v tmux)" \
               --output "$GITHUB_WORKSPACE/acceptance/native-hooks.json"
           ' 2>&1 | tee acceptance/native-hooks.log
@@ -915,7 +920,8 @@ jobs:
           result=$(nix build .#checks.x86_64-linux.webTestClients --max-jobs 2 --cores 2 --out-link "$RUNNER_TEMP/clients" --json)
           derivation=$(jq -er '.[0].drvPath' <<< "$result")
           echo "derivation=$(basename "$derivation" .drv)" >> "$GITHUB_OUTPUT"
-          echo "$RUNNER_TEMP/clients/reverie-backend/bin" >> "$GITHUB_PATH"
+          backend_bin=$(realpath "$RUNNER_TEMP/clients/reverie-backend/bin")
+          echo "$backend_bin" >> "$GITHUB_PATH"
           echo "NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=$RUNNER_TEMP/clients/route-handler/bin/reverie-route-handler" >> "$GITHUB_ENV"
           echo "NIX_REVERIE_TEST_OWNER_STORE=$RUNNER_TEMP/clients/reverie-backend/bin/reverie-backend" >> "$GITHUB_ENV"
       - name: Save the native clients before the web coverage run

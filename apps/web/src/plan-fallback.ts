@@ -69,6 +69,7 @@ import {
   type PlanSpread,
 } from './plan-forecast.js';
 import { PlanLimits } from './plan-fallback-limits.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 import {
   describePlanLimit,
   limitReason,
@@ -192,6 +193,7 @@ export interface PlanFallbackPorts {
   audit(entry: PlanFallbackAuditEntry): void;
   log(line: string): void;
   load(): PlanFallbackState;
+  storeReadable(): boolean;
   save(state: PlanFallbackState): Promise<void>;
 }
 
@@ -251,8 +253,7 @@ export class PlanFallback {
   readonly #stale = new Map<string, string>();
   readonly #signedOutSince = new Map<string, number>();
   readonly #background = new Map<string, number>();
-  /** When a screen on each plan last showed a usage limit, as another reader reported it (`noteMoneyScreen`). */
-  readonly #limitSeen = new Map<string, number>();
+  readonly #money = new (nativeOffice().OfficePlanMoney)();
   readonly #retryAt = new Map<string, number>();
   readonly #reports = new Map<string, PlanFallbackReport>();
   #open = new Map<string, PlanMoveRecord>();
@@ -324,9 +325,9 @@ export class PlanFallback {
     const rows = await this.#plans(this.ports.employees(), false).catch(() => undefined);
     const row = rows?.find((plan) => plan.id === accountId);
     const extraUsageAt = this.#state.extraUsage[accountId];
-    const limitAt = this.#limitSeen.get(accountId);
+    const limitAt = this.#money.limitAt(accountId) ?? undefined;
     return {
-      readable: row !== undefined,
+      readable: row !== undefined && this.ports.storeReadable(),
       payPerUse: row?.payPerUse === true,
       ...(extraUsageAt === undefined ? {} : { extraUsageAt }),
       ...(limitAt === undefined ? {} : { limitAt }),
@@ -338,9 +339,7 @@ export class PlanFallback {
    * usage limit on this plan. Extra usage is kept like the fallback's own sighting; a limit is kept in memory.
    */
   noteMoneyScreen(accountId: string, seen: 'extra-usage' | 'limit'): void {
-    const now = this.ports.now();
-    if (seen === 'extra-usage') this.#extraUsage(accountId, now);
-    else this.#limitSeen.set(accountId, now);
+    this.#rememberMoney(accountId, seen, this.ports.now());
   }
 
   /** The move requested here that has not closed yet. DATA only. */
@@ -410,6 +409,7 @@ export class PlanFallback {
     const now = this.ports.now(),
       kind = input.kind ?? 'choice';
     if (!this.ports.ready()) throw new PlanMoveError('The office is not ready to move anybody', 503);
+    if (!this.ports.storeReadable()) throw new PlanMoveError('The office cannot read its plan moves', 503);
     if (this.#state.inFlight || this.#requesting) throw new PlanMoveError(MOVE_IN_FLIGHT, 409);
     const employee = this.#employee(input.employeeId);
     // The office's own requests stand on the owner's standing grant; an appointed caller brings its own.
@@ -522,7 +522,7 @@ export class PlanFallback {
       lastMoveAt: { ...this.#state.lastMoveAt, [employee.id]: flight.at },
       ownMoves: ownMovesWith(this.#state.ownMoves, moveId, flight.at),
     };
-    await this.#save();
+    if (!(await this.#save())) throw new PlanMoveError('The office could not record the plan move', 503);
     const otherProvider = target.provider !== plan.provider;
     this.ports.audit({
       admin: flight.actor,
@@ -849,13 +849,15 @@ export class PlanFallback {
       : { kind: 'refused', reason: mark.reason, since: mark.since };
   }
 
-  async #save(): Promise<void> {
+  async #save(): Promise<boolean> {
     this.#dirty = false;
     try {
       await this.ports.save(this.#state);
+      return true;
     } catch (error) {
       this.#dirty = true;
       this.ports.log(`[plan-fallback] could not save: ${describe(error)}`);
+      return false;
     }
   }
 
@@ -1003,14 +1005,15 @@ export class PlanFallback {
       const run = nextRefusalRun(this.#runs.get(employee.id), reading, employee.plan!.id, now);
       if (run) this.#runs.set(employee.id, run);
       else this.#runs.delete(employee.id);
-      if (reading && reading.kind !== 'limit' && reading.extraUsage) this.#extraUsage(employee.plan!.id, now);
+      if (reading && reading.kind !== 'limit' && reading.extraUsage)
+        this.#rememberMoney(employee.plan!.id, 'extra-usage', now);
     }
   }
 
-  #extraUsage(accountId: string, now: number): void {
-    const last = this.#state.extraUsage[accountId];
-    if (last !== undefined && now - last < HOUR) return;
-    this.#state = { ...this.#state, extraUsage: { ...this.#state.extraUsage, [accountId]: now } };
+  #rememberMoney(accountId: string, seen: 'extra-usage' | 'limit', now: number): void {
+    const at = this.#money.note(accountId, seen, now, this.#state.extraUsage[accountId]);
+    if (at == null) return;
+    this.#state = { ...this.#state, extraUsage: { ...this.#state.extraUsage, [accountId]: at } };
     this.#dirty = true;
   }
 

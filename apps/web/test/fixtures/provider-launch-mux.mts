@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { mock } from 'node:test';
 import child from 'node:child_process';
 import fs from 'node:fs';
-import asyncFs from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { promisify } from 'node:util';
 import { createHash } from 'node:crypto';
@@ -106,11 +105,6 @@ const spawn = () => {
 };
 mock.module('node-pty', { namedExports: { spawn }, defaultExport: { spawn } });
 let failPublication = false;
-const originalRename = fs.renameSync;
-fs.renameSync = (...args: Parameters<typeof fs.renameSync>) => {
-  if (failPublication) throw new Error('synthetic pre-publication storage refusal');
-  originalRename(...args);
-};
 let release!: () => void;
 let queued!: () => void;
 const waiting = new Promise<void>((resolve) => {
@@ -120,24 +114,77 @@ const held = new Promise<void>((resolve) => {
   release = resolve;
 });
 let block = false;
-const originalAsyncRename = asyncFs.rename;
-asyncFs.rename = async (...args: Parameters<typeof asyncFs.rename>) => {
-  if (block && args[1] === stateFile) {
-    block = false;
-    queued();
-    await held;
-  }
-  await originalAsyncRename(...args);
-};
 syncBuiltinESMExports();
 
 const { StateStore } = await import('../../src/state-store.js');
 const { Session } = await import('../../src/session.js');
 const { TmuxManager } = await import('../../src/tmux-manager.js');
+const { nativeOffice } = await import('../../src/owner-auth/native-module.js');
 const { PROVIDER_LAUNCH_DISK_KEY } = await import('../../src/provider-launch-publication.js');
+
+const terminalProbe = nativeOffice();
+const publish = terminalProbe.officePublishMainState;
+mock.method(terminalProbe, 'officePublishMainState', (...args: Parameters<typeof publish>) => {
+  if (failPublication) return { code: 'STORE_IO', uncertain: false, cleanup: [] };
+  return publish(...args);
+});
+const save = terminalProbe.officeSaveMainState;
+mock.method(terminalProbe, 'officeSaveMainState', async (...args: Parameters<typeof save>) => {
+  if (block && args[0] === stateFile) {
+    block = false;
+    queued();
+    await held;
+  }
+  return save(...args);
+});
+// The terminal owner's tmux effects, recorded as the tmux commands they carry out.
+const quote = (text: string) => "'" + text.replace(/'/g, "'\\''") + "'";
+const socket = process.env.REVERIE_TMUX_SOCKET || 'reverie';
+const { fakeTmuxEffects } = await import('../helpers/fake-tmux-effects.js');
+const tmuxOwner = fakeTmuxEffects((effect) => {
+  if (effect === 'liveness')
+    return { text: { part: record(`tmux -L ${socket} list-panes -a -F #{pane_dead} #{pane_pid} #{session_name}`), rest: null } };
+  if (effect === 'serverPid') {
+    record(`tmux -L ${socket} display-message -p #{pid}`);
+    return { pid: null };
+  }
+  if (effect === 'trueColor') record(`tmux -L ${socket} set-option -sa terminal-overrides ",*:Tc"`);
+  if (typeof effect !== 'object') return undefined;
+  if ('create' in effect) {
+    const { name, historyLimit, environment } = effect.create;
+    record(`new-session -d -s ${name} history-limit ${historyLimit}`, { env: environment });
+    return { done: true };
+  }
+  if ('launch' in effect) {
+    const { name, program, onlyIfDead, environment } = effect.launch;
+    record(`tmux -L ${socket} respawn-pane${onlyIfDead ? '' : ' -k'} -c /tmp -t ${name} bash -c ${program as string}`, {
+      env: environment,
+    });
+    return afterEffect().then(() => ({ effected: 'applied' }));
+  }
+  if ('panePid' in effect) {
+    const pid = Number.parseInt(record(`tmux -L ${socket} display-message -t ${effect.panePid.name} -p #{pane_pid}`), 10);
+    return { pid: Number.isNaN(pid) ? null : pid };
+  }
+  if ('paneDead' in effect)
+    return { done: record(`tmux -L ${socket} display-message -t ${effect.paneDead.name} -p #{pane_dead}`).trim() === '1' };
+  if ('exists' in effect) {
+    record(`tmux -L ${socket} has-session -t ${effect.exists.name}`);
+    return { done: true };
+  }
+  if ('setEnvironment' in effect) {
+    const { name, key, value } = effect.setEnvironment;
+    record(`tmux -L ${socket} setenv -t ${quote(name)} ${value === null ? `-u ${key}` : `${key} ${quote(value as string)}`}`);
+  }
+  if ('hideStatus' in effect) record(`tmux -L ${socket} set-option -t "${effect.hideStatus.name}" status off`);
+  if ('mouse' in effect) record(`tmux -L ${socket} set-option -t "${effect.mouse.name}" mouse ${effect.mouse.on ? 'on' : 'off'}`);
+  if ('kill' in effect) record(`tmux -L ${socket} kill-session -t "=${effect.kill.name}"`);
+  return undefined;
+});
 const file = stateFile;
 const store = new StateStore(file);
-const mux = new TmuxManager();
+const { fakeTerminalOwner } = await import('../helpers/fake-terminal-owner.js');
+const mux = new TmuxManager(fakeTerminalOwner({ effects: tmuxOwner.transport }));
 const original = new Session({
   mode: 'shell',
   workingDir: root,
@@ -473,7 +520,7 @@ if (remoteScenario) {
   if (reconciled) {
     await waiting;
     const originalPid = mux.getSession(target.id)!.pid;
-    await mux.reconcileSessions();
+    await assert.rejects(mux.reconcileSessions(), /Terminal reconciliation is busy/);
     assert.equal(mux.getSession(target.id)!.pid, originalPid);
     assert.equal(await target.reattachRemote(), false);
     await assert.rejects(

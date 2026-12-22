@@ -1,6 +1,9 @@
 import { expect, it } from 'vitest';
 import { agentChatHandle, agentChatHandleBefore, agentChatPending, type AgentDeps, type RequestOptions } from '../src/cli-agent.js';
 
+const digest = 'a'.repeat(64);
+const proof = { kind: 'exact-read', recordedAt: 2_000_000_000_000 };
+
 it.each(['handled', 'superseded'])(
   'explicit CLI %s uses exact reads, checks response identity and never ACKs transport',
   async (disposition) => {
@@ -19,10 +22,11 @@ it.each(['handled', 'superseded'])(
             ? { rooms: [{ id: 'room', name: 'Room', members: [] }] }
             : request.method === 'POST'
               ? {
-                  source: { roomId: 'room', messageId: 'message' },
+                  source: { roomId: 'room', messageId: 'message', digest },
                   attention: {
                     disposition,
-                    ...(disposition === 'superseded' ? { replacement: { messageId: 'replacement' } } : {}),
+                    proof,
+                    ...(disposition === 'superseded' ? { replacement: { roomId: 'room', messageId: 'replacement', digest } } : {}),
                   },
                 }
               : { message: { id: wrong ? 'foreign' : messageId }, readToken: 'exact-token-' + messageId };
@@ -95,7 +99,10 @@ it('bulk handle --before lists own pending agent/bot notices and resolves each w
           : request.path === '/api/v1/chatrooms/notices/pending-before'
             ? { sourceReferences: [{ roomId: listRoom, messageId: 'one' }, { roomId: listRoom, messageId: 'two' }] }
             : request.method === 'POST'
-              ? { source: { roomId: 'room', messageId: (request.body as { messageId: string }).messageId }, attention: { disposition: 'handled' } }
+              ? {
+                  source: { roomId: 'room', messageId: (request.body as { messageId: string }).messageId, digest },
+                  attention: { disposition: 'handled', proof },
+                }
               : { message: { id }, readToken: 'exact-token-' + id };
       return { status: 200, text: '', json: { success: true, data } };
     },

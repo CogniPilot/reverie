@@ -18,17 +18,21 @@ base64.workspace = true
 clap.workspace = true
 getrandom.workspace = true
 http.workspace = true
-jiff.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
 nix = { workspace = true, features = ["fs", "user"] }
+reverie-agent-cli.workspace = true
 reverie-contracts.workspace = true
 reverie-core.workspace = true
 reverie-host.workspace = true
+reverie-http = { workspace = true, features = ["platform-tls"] }
 reverie-office-cli.workspace = true
 reverie-store.workspace = true
-reverie-time-zone.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shlex = "2.0.1"
+tokio.workspace = true
 zeroize = "=1.9.1"
 
 [lints]

@@ -85,6 +85,15 @@ fn append_plan_fields(body: &mut String, account: &PlanAccount) {
     body.push('}');
 }
 
+impl PlanAccount {
+    pub(crate) fn wire(&self) -> String {
+        let mut body = String::from("{");
+        append_plan_fields(&mut body, self);
+        body.push('}');
+        body
+    }
+}
+
 pub(super) fn append_profile_fields(body: &mut String, profile: &Profile, indent: &str) {
     let provider: Vec<_> = profile.provider.as_str().encode_utf16().collect();
     let fields = [

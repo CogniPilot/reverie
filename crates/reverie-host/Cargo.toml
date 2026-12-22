@@ -17,28 +17,31 @@ getrandom.workspace = true
 # host tool resolves the same nix features alone as together. The other host tools now also compile nix's
 # signal and process modules.
 nix = { workspace = true, features = ["term", "fs", "socket", "poll", "user", "signal", "time"] }
+rustix = { workspace = true, features = ["termios"] }
 reverie-core.workspace = true
 reverie-worker-client.workspace = true
+reverie-worker-client-manifest = { workspace = true, features = ["observe"] }
 reverie-diagnostics.workspace = true
 reverie-python-regex.workspace = true
 reverie-contracts.workspace = true
+reverie-pane-activity.workspace = true
 reverie-store.workspace = true
-reverie-http.workspace = true
+reverie-http = { workspace = true, features = ["platform-tls"] }
 http.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 http-body-util.workspace = true
 bytes.workspace = true
 tokio.workspace = true
-tokio-rustls.workspace = true
 base64.workspace = true
 unicode-normalization.workspace = true
+unicode-segmentation.workspace = true
+regex.workspace = true
 idna.workspace = true
-rustls.workspace = true
-rustls-platform-verifier.workspace = true
 
 [dev-dependencies]
 nix = { workspace = true, features = ["mount"] }
+rustls.workspace = true
 socket2.workspace = true
 sha2.workspace = true
 

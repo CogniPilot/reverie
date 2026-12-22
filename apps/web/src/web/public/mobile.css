@@ -77,7 +77,7 @@ html.mobile-init .file-browser-panel {
   }
 
   /* Push ALL content below fixed header (not just .main) so banners
-     (respawn, timer, orchestrator) between header and main are visible */
+     (timer) between header and main are visible */
   .app {
     padding-top: 54px;
   }
@@ -271,37 +271,6 @@ html.mobile-init .file-browser-panel {
 
   .subagent-window-body {
     font-size: 0.7rem;
-  }
-
-  /* ---- Respawn Banner: Tablet Optimizations ---- */
-
-  .respawn-banner {
-    padding: 0.25rem 0.5rem;
-    padding-left: calc(0.5rem + var(--safe-area-left));
-    padding-right: calc(0.5rem + var(--safe-area-right));
-    font-size: 0.65rem;
-  }
-
-  .respawn-compact-layout {
-    gap: 0.75rem;
-  }
-
-  .respawn-status-row1 {
-    gap: 0.4rem;
-  }
-
-  .respawn-action-log {
-    max-height: 2.6em;
-    font-size: 0.6rem;
-  }
-
-  .respawn-countdown-timer {
-    font-size: 0.55rem;
-  }
-
-  /* Respawn timer bar — slimmer on tablet */
-  .respawn-timer-bar {
-    width: 24px;
   }
 
   /* Show desktop voice button on tablet (hidden by max-width:1023px in styles.css,
@@ -515,7 +484,7 @@ html.mobile-init .file-browser-panel {
   }
 
   /* Push ALL content below fixed header (not just .main) so banners
-     (respawn, timer, orchestrator) between header and main are visible.
+     (timer) between header and main are visible.
      Bottom padding for the fixed toolbar (40px) so terminal content
      doesn't extend behind it. JS overrides paddingBottom on .main
      when keyboard is visible, and resetLayout() clears the inline
@@ -1905,38 +1874,9 @@ html.mobile-init .file-browser-panel {
     margin-bottom: 0.75rem;
   }
 
-  .welcome-ralph-link {
-    display: block;
-    margin: 0.75rem auto 0;
-  }
-
   .welcome-hint {
     font-size: 0.7rem;
     margin-top: 0.75rem;
-  }
-
-  /* Ralph wizard responsive */
-  .modal-wizard {
-    display: flex;
-    flex-direction: column;
-  }
-
-  .wizard-progress {
-    padding: 0.5rem;
-  }
-
-  .wizard-step {
-    padding: 0.3rem;
-  }
-
-  .wizard-step-number {
-    width: 24px;
-    height: 24px;
-    font-size: 0.7rem;
-  }
-
-  .wizard-step-label {
-    display: none;
   }
 
   /* Timer banner - includes safe area padding */
@@ -1945,182 +1885,37 @@ html.mobile-init .file-browser-panel {
     padding-right: calc(0.5rem + var(--safe-area-right));
   }
 
-  /* ---- Respawn Banner: Mobile Optimizations ---- */
-
-  .respawn-banner {
-    padding: 0.3rem 0.5rem;
-    padding-left: calc(0.5rem + var(--safe-area-left));
-    padding-right: calc(0.5rem + var(--safe-area-right));
-    font-size: 0.65rem;
-  }
-
   /* Stack banner vertically on mobile — status on top, action log below */
-  .respawn-compact-layout {
-    flex-direction: column;
-    gap: 0.15rem;
-  }
 
   /* Let status column shrink to fit */
-  .respawn-status-col {
-    flex-shrink: 1;
-    min-width: 0;
-    gap: 0.1rem;
-  }
 
   /* Row1: wrap allowed, key info prioritized via order */
-  .respawn-status-row1 {
-    flex-wrap: wrap;
-    gap: 0.25rem;
-    row-gap: 0.1rem;
-  }
 
   /* State label — smaller on phone, stays first */
-  .respawn-state {
-    font-size: 0.6rem;
-    padding: 0.05rem 0.3rem;
-  }
 
   /* Confidence badge — compact */
-  .respawn-banner .detection-confidence {
-    font-size: 0.5rem;
-    padding: 0.02rem 0.2rem;
-  }
 
   /* Cycles — compact */
-  .respawn-cycles {
-    font-size: 0.55rem;
-  }
 
   /* Run timer — compact */
-  .respawn-timer {
-    font-size: 0.55rem;
-    padding: 0 0.25rem;
-  }
 
   /* Tokens — compact, truncate if long */
-  .respawn-tokens {
-    font-size: 0.55rem;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-    max-width: 120px;
-  }
 
   /* Spinner icon — smaller on phone */
-  .respawn-indicator {
-    font-size: 0.65rem;
-  }
 
   /* Stop button — 36px touch target, pushed right */
-  .respawn-banner .btn-icon-only {
-    min-width: 36px;
-    min-height: 36px;
-    font-size: 1rem;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    margin-left: auto;
-    border-radius: 6px;
-    flex-shrink: 0;
-  }
 
   /* Row2: tighter spacing, smaller text */
-  .respawn-status-row2 {
-    font-size: 0.55rem;
-    gap: 0.3rem;
-    min-height: 0;
-    flex-wrap: wrap;
-  }
 
   /* Detection badges — smaller on phone */
-  .respawn-banner .detection-hook,
-  .respawn-banner .detection-ai-check,
-  .respawn-banner .detection-status {
-    font-size: 0.55rem;
-    padding: 0.02rem 0.2rem;
-  }
 
   /* Countdown timers — inline, no progress bars */
-  .respawn-countdown-timers {
-    gap: 0.2rem;
-  }
-
-  .respawn-countdown-timer {
-    font-size: 0.5rem;
-    padding: 0.02rem 0.2rem;
-    gap: 0.15rem;
-  }
 
   /* Hide progress bars on phone — values are enough */
-  .respawn-countdown-timer .respawn-timer-bar {
-    display: none;
-  }
 
   /* Action log — single-line strip below status, show latest entry only */
-  .respawn-action-log {
-    border-left: none;
-    border-top: 1px solid rgba(34, 197, 94, 0.15);
-    padding-left: 0;
-    padding-top: 0.15rem;
-    max-height: 1.4em;
-    font-size: 0.55rem;
-    overflow: hidden;
-  }
-
-  /* ---- Session Options Modal: Respawn Tab Mobile Optimizations ---- */
-
-  /* Respawn header — keep horizontal, compact */
-  .respawn-header {
-    flex-direction: row;
-    gap: 0.4rem;
-    align-items: center;
-  }
 
   /* Enable/Stop buttons — compact */
-  .respawn-header .respawn-actions {
-    display: flex;
-    gap: 0.3rem;
-    flex-shrink: 0;
-  }
-
-  .respawn-header .respawn-actions .btn-toolbar {
-    min-height: 28px !important;
-    font-size: 0.7rem !important;
-    padding: 0.2rem 0.5rem !important;
-    border-radius: 5px;
-  }
-
-  /* Duration preset buttons — one compact row */
-  .duration-presets {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.2rem;
-  }
-
-  .duration-preset-btn {
-    min-height: 24px;
-    padding: 0.1rem 0.4rem;
-    font-size: 0.6rem;
-    border-radius: 4px;
-    text-align: center;
-  }
-
-  .duration-custom {
-    display: flex;
-    gap: 0.2rem;
-    align-items: center;
-  }
-
-  .duration-custom-input.visible {
-    flex: 0 1 auto;
-  }
-
-  .duration-custom-input input {
-    width: 64px;
-    min-height: 24px;
-    font-size: 16px; /* Prevents iOS zoom */
-    padding: 0.1rem 0.3rem;
-  }
 
   /* Preset selector row — full-width dropdown, buttons below */
   .preset-selector {
@@ -2154,17 +1949,6 @@ html.mobile-init .file-browser-panel {
     padding: 0.3rem 0.5rem;
   }
 
-  /* Override inline min-height styles on respawn textareas */
-  #modalRespawnPrompt {
-    min-height: 32px !important;
-    max-height: 56px;
-  }
-
-  #modalRespawnKickstart {
-    min-height: 32px !important;
-    max-height: 48px;
-  }
-
   /* Checkboxes — compact touch area */
   #sessionOptionsModal .checkbox-inline {
     min-height: 30px;
@@ -2176,21 +1960,6 @@ html.mobile-init .file-browser-panel {
   #sessionOptionsModal .checkbox-inline input[type="checkbox"] {
     width: 18px;
     height: 18px;
-  }
-
-  /* Respawn-loop box title matches the auto-resume title; its cycle-step
-     checkboxes match the step labels */
-  #sessionOptionsModal .respawn-loop-title {
-    font-size: 0.75rem;
-  }
-
-  #sessionOptionsModal .respawn-loop-box .checkbox-inline {
-    font-size: 0.65rem;
-  }
-
-  /* Respawn options row — stack if needed */
-  #sessionOptionsModal .respawn-options-row {
-    gap: 0.5rem;
   }
 
   /* Form section headers — compact on mobile */
@@ -2265,39 +2034,7 @@ html.mobile-init .file-browser-panel {
     min-height: 36px;
   }
 
-  /* ---- Ralph Tab: Mobile Optimizations ---- */
-
-  /* Ralph limits grid — 2 columns on mobile */
-  .ralph-limits-grid {
-    grid-template-columns: 1fr 1fr;
-    gap: 0.5rem;
-  }
-
-  .ralph-limits-grid .form-col input[type="number"] {
-    font-size: 16px; /* Prevents iOS zoom */
-    min-height: 36px;
-    padding: 0.4rem 0.5rem;
-    border-radius: 6px;
-  }
-
-  /* Ralph phrase input — prevent iOS zoom */
-  #modalRalphPhrase {
-    font-size: 16px;
-    min-height: 40px;
-    border-radius: 6px;
-  }
-
   /* Save button — full width, proper touch target */
-  .ralph-config-actions {
-    margin-top: 1rem;
-  }
-
-  .ralph-config-actions .btn-toolbar {
-    width: 100%;
-    min-height: 44px;
-    font-size: 0.85rem;
-    border-radius: 8px;
-  }
 
   /* ---- Summary Tab: Mobile Optimizations ---- */
 
@@ -2341,16 +2078,6 @@ html.mobile-init .file-browser-panel {
 
   .auto-refresh-label {
     font-size: 0.7rem;
-  }
-
-  .ralph-panel {
-    font-size: 0.75rem;
-  }
-
-  .ralph-summary {
-    padding: 0.4rem 0.5rem;
-    padding-left: calc(0.5rem + var(--safe-area-left));
-    padding-right: calc(0.5rem + var(--safe-area-right));
   }
 
   /* Project insights panel - compact on mobile, visibility controlled by JS */

@@ -12,11 +12,8 @@ vi.mock('../../src/session-lifecycle-log.js', async (orig) => {
   const actual = await orig<typeof import('../../src/session-lifecycle-log.js')>();
   return { ...actual, getLifecycleLog: () => ({ log, query: async () => [] }) };
 });
+/** The terminal owner's reads of the old pane tree and of which of it outlived the restart. */
 const tree = { snapshot: vi.fn(() => [] as { pid: number; startTime: number }[]), left: vi.fn(() => [] as { pid: number; startTime: number }[]) };
-vi.mock('../../src/pane-survivors.js', () => ({
-  snapshotPaneTree: (pid: unknown) => tree.snapshot(pid as never),
-  survivors: (t: unknown) => tree.left(t as never),
-}));
 const disabled = new Set<string>();
 vi.mock('../../src/config/cli-registry/registry.js', async (orig) => {
   const actual = await orig<typeof import('../../src/config/cli-registry/registry.js')>();
@@ -44,6 +41,10 @@ describe('POST /api/sessions/:id/mode', () => {
     tree.left.mockReset().mockReturnValue([]);
     disabled.clear();
     h = await createRouteTestHarness((app, ctx) => registerSessionRoutes(app, ctx, { verifiedOwner: trustedFixtureOwner }));
+    Object.assign(h.ctx.mux, {
+      paneTree: async (pid: number) => tree.snapshot(pid as never),
+      survivors: async (t: unknown) => tree.left(t as never),
+    });
     h.ctx._session.mode = 'opencode';
     h.ctx._session.pinned = true;
     muxPid = 100;

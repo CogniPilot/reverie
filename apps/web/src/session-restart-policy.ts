@@ -1,4 +1,43 @@
 import type { Session } from './session.js';
+import { nativeOffice } from './owner-auth/native-module.js';
+
+export interface RestartEvidence {
+  busy: boolean;
+  working: boolean;
+  runningTasks: boolean;
+  openDialog: boolean;
+  lastSubmitAt: number;
+  lastActivityAt: number;
+}
+
+export interface NativeRuntimeFlights {
+  current(id: string): number | null | undefined;
+  claim(id: string): number | null | undefined;
+  release(id: string, generation: number): boolean;
+}
+
+let flights: NativeRuntimeFlights | undefined;
+
+function registry(): NativeRuntimeFlights {
+  return flights ??= new (nativeOffice().OfficeRuntimeFlights)();
+}
+
+export const runtimeSwitches = {
+  has(id: string): boolean {
+    return registry().current(id) != null;
+  },
+  claim(id: string): (() => void) | undefined {
+    const owner = registry();
+    const generation = owner.claim(id);
+    if (generation == null) return undefined;
+    return () => { owner.release(id, generation); };
+  },
+  delete(id: string): boolean {
+    const owner = registry();
+    const generation = owner.current(id);
+    return generation != null && owner.release(id, generation);
+  },
+};
 
 /** Work evidence, rather than the display status, protects a runtime transaction. */
 export function restartEligibility(
@@ -8,15 +47,12 @@ export function restartEligibility(
   >,
   now = Date.now()
 ): { blocked: boolean; recoverable: boolean } {
-  const recent = (stamp: number, window: number) => !Number.isFinite(stamp) || (stamp > 0 && now - stamp < window);
-  const busy = session.isBusy();
-  const recentWork =
-    recent(session.lastSubmitAt, 30_000) || ((busy || session.isWorking) && recent(session.lastActivityAt, 30_000));
-  const running = session.runningTaskCount > 0;
-  return {
-    blocked: running || session.isWorking || recentWork || Boolean(session.paneDialog),
-    // Owner confirmation can recover stale work detection, never a running task, an open dialog or input in the
-    // last two minutes. Raw terminal output is not counted here: a stuck agent keeps redrawing its status line.
-    recoverable: busy && !running && !session.paneDialog && !recent(session.lastSubmitAt, 120_000),
-  };
+  return nativeOffice().officeRestartEligibility({
+    busy: Boolean(session.isBusy()),
+    working: Boolean(session.isWorking),
+    runningTasks: session.runningTaskCount > 0,
+    openDialog: Boolean(session.paneDialog),
+    lastSubmitAt: session.lastSubmitAt ?? Number.NaN,
+    lastActivityAt: session.lastActivityAt ?? Number.NaN,
+  }, now);
 }

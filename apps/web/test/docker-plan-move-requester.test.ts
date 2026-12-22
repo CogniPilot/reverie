@@ -8,7 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PlanMoveStore } from '../src/plan-move-store.js';
 import { CompanyStore } from '../src/company-store.js';
-import * as companyPublication from '../src/company-store.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { withCanonicalStateLock } from '../src/canonical-state-lock.js';
 import { CompanyService, type CompanyServiceDeps } from '../src/company-service.js';
 import { EmployeeSchema } from '../src/company-types.js';
@@ -467,13 +467,39 @@ describe('bounded genuine disjoint journal admission', () => {
   it.each(['lost-ack', 'revoked-after-write', 'expired-after-write'] as const)(
     'retains the exact original after %s',
     async (change) => {
-      const f = await disjointAdmissionFixture(0),
-        write = companyPublication.writeCompanyStateFile;
-      vi.spyOn(companyPublication, 'writeCompanyStateFile').mockImplementationOnce(async (...args) => {
-        await write(...args);
-        if (change === 'lost-ack') throw Error('synthetic lost reservation ACK');
-        if (change === 'revoked-after-write') f.f.revokeKey();
-        else f.advance(20_001);
+      const f = await disjointAdmissionFixture(0);
+      const original = nativeOffice().OfficePlanMoveJournalLock.prototype;
+      const read = original.read;
+      vi.spyOn(original, 'read').mockImplementationOnce(async function (this: typeof original) {
+        const revision = await read.call(this);
+        return {
+          wire: () => revision.wire(),
+          reserveDocker: async (wire, capacity) => {
+            const reservation = await revision.reserveDocker(wire, capacity);
+            return {
+              requiresDisjointAdmission: () => reservation.requiresDisjointAdmission(),
+              stage: async () => {
+                const draft = await reservation.stage();
+                if (!draft) return draft;
+                return {
+                  wire: () => draft.wire(),
+                  reservedRow: () => draft.reservedRow(),
+                  discard: () => draft.discard(),
+                  publish: async (lock) => {
+                    await draft.publish(lock);
+                    if (change === 'lost-ack') throw Error('synthetic lost reservation ACK');
+                    if (change === 'revoked-after-write') f.f.revokeKey();
+                    else f.advance(20_001);
+                  },
+                };
+              },
+            };
+          },
+          archive: (lock, ids) => revision.archive(lock, ids),
+          stageDockerEdit: (id, expected, command, capacity) =>
+            revision.stageDockerEdit(id, expected, command, capacity),
+          prepare: (wire) => revision.prepare(wire),
+        };
       });
       await expect(f.moves.begin(f.f.input, undefined, f.port)).rejects.toThrow();
       const retained = await new PlanMoveStore(f.store.file).dockerRecord(f.f.record.id);

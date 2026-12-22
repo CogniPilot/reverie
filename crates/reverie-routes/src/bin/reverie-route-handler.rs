@@ -51,11 +51,6 @@ fn main() -> ExitCode {
             reverie_routes::plan_limits::assess,
         ),
         #[cfg(target_os = "linux")]
-        [option] if option == "--plan-usage-history" => catalogue(
-            reverie_contracts::plan_usage_history_v1::MAX_REQUEST_BYTES,
-            reverie_routes::plan_usage_history::refresh,
-        ),
-        #[cfg(target_os = "linux")]
         [option] if option == "--profile-mutation" => catalogue(MAX_REQUEST_BYTES, reverie_routes::subscription_profiles::change_profile),
         [option, value] if option == "--generation" => match value.parse::<u64>() {
             Ok(generation) if generation != 0 => channel(generation),

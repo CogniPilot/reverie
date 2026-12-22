@@ -19,9 +19,7 @@ afterEach(async () => {
   while (cleanups.length) await cleanups.pop()!();
 });
 
-// `holdAt`: where a plan move takes the composer after the route's early check passed. 'probe': during the route's wake-target
-// await; 'settle': after the agent's text went in, while it settles before Enter.
-async function harness(holdAt?: 'probe' | 'settle') {
+async function harness(holdAt?: 'settle') {
   let hold: (() => void) | undefined;
   let composer = '';
   const screen = () => CLAUDE_EMPTY.replace('❯ ', `❯ ${composer}`);
@@ -51,12 +49,7 @@ async function harness(holdAt?: 'probe' | 'settle') {
   ctx.sessions.set(session.id, session as never);
   const pty = { write: vi.fn() };
   Object.assign(session, { ptyProcess: pty });
-  const hasWakeTarget = vi.fn(async () => {
-    if (holdAt === 'probe') hold ??= session.pauseCapacityRetry();
-    await Promise.resolve();
-    return false;
-  });
-  registerSessionRoutes(app, ctx as never, { verifiedOwner: trustedFixtureOwner, remoteWake: { hasWakeTarget } as never });
+  registerSessionRoutes(app, ctx as never, { verifiedOwner: trustedFixtureOwner });
   installRouteErrorHandler(app);
   await app.ready();
   cleanups.push(async () => {
@@ -73,8 +66,6 @@ async function harness(holdAt?: 'probe' | 'settle') {
   return { session, keys, input, pty, service: ctx.terminalInput, release: () => hold?.(), seq: () => seq };
 }
 
-const BUSY = { status: 200, code: 'SESSION_BUSY' }; // the /api/v1 adapter maps it to 409
-const shape = (r: { statusCode: number; json(): { errorCode?: string } }) => ({ status: r.statusCode, code: r.json().errorCode });
 
 it('refuses an agent\'s send and wake while a plan move owns the composer, so its handoff is not appended to them', async () => {
   const { session, keys, input } = await harness();
@@ -101,29 +92,6 @@ it('refuses an agent\'s send and wake while a plan move owns the composer, so it
   expect(keys.slice(-2)).toEqual(['agent note', 'Enter']);
 });
 
-it('refuses an agent\'s send whose move hold began after the route\'s early check, on every write path, and hands its seq back', async () => {
-  for (const extra of [{}, { useMux: true }, { useMux: false }, { wait: true, waitTimeout: 1000 }]) {
-    const { session, keys, input, pty, release, seq } = await harness('probe');
-    const response = await input('agent note', true, false, extra);
-    if (extra.useMux === true) {
-      expect(response.json()).toEqual({pending: true});
-      await vi.waitFor(() => expect(session.inputSeqSpent('review', seq())).toBe(false));
-    } else expect(shape(response)).toEqual(BUSY);
-    expect(keys).toEqual([]); // zero text, zero Enter
-    expect(pty.write).not.toHaveBeenCalled(); // no raw fallback either
-    expect(session.shouldApplyInput('review', seq())).toBe(true); // nothing was typed, so the retry is not a duplicate
-    release();
-  }
-});
-
-it('refuses an agent\'s wake whose move hold began during the wake-target await', async () => {
-  const { session, keys, input, release, seq } = await harness('probe');
-  expect(shape(await input('wake', true, true))).toEqual(BUSY);
-  expect(keys).toEqual([]);
-  expect(session.shouldApplyInput('review', seq())).toBe(true);
-  release();
-});
-
 it('withholds Enter when a move takes the composer while the agent\'s text settles: typed-unsent, never replayed', async () => {
   for (const extra of [{}, { useMux: true }]) {
     const { session, keys, input, pty, release, seq, service } = await harness('settle');
@@ -142,13 +110,6 @@ it('withholds Enter when a move takes the composer while the agent\'s text settl
     expect(keys).toEqual(['agent note']);
     release();
   }
-});
-
-it('leaves a person\'s typing alone when a move takes the composer after the early check', async () => {
-  const { keys, input, release } = await harness('probe');
-  expect((await input('owner line', false)).json().success).not.toBe(false);
-  expect(keys).toEqual(['owner line', 'Enter']);
-  release();
 });
 
 it('keeps an agent\'s ordinary send ordinary with no move hold: not idle-only, and any key shape', async () => {

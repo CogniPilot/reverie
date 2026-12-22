@@ -550,17 +550,15 @@ async function hookHarness(session: Session, principal?: () => AuthUser) {
   const app = Fastify(); await app.register(cookie);
   if (principal) app.addHook('onRequest', async req => {Object.assign(req, {authUser: principal()});});
   const ctx = createMockRouteContext(); ctx.sessions.set(session.id, session as never);
-  const controller = {signalStopHook: vi.fn(), signalIdlePrompt: vi.fn(), signalElicitation: vi.fn()};
-  ctx.respawnControllers.set(session.id, controller as never);
   registerSessionRoutes(app, ctx as never, {verifiedOwner: trustedFixtureOwner});
   registerHookEventRoutes(app, ctx as never); registerApprovalRoutes(app, ctx as never); installResponseEnvelope(app); installRouteErrorHandler(app); await app.ready();
-  return {app, ctx, controller, post: (token: string | undefined, event = 'stop') => app.inject({method: 'POST', url: '/api/hook-event',
+  return {app, ctx, post: (token: string | undefined, event = 'stop') => app.inject({method: 'POST', url: '/api/hook-event',
     headers: token ? {'x-reverie-hook-generation': token} : {},
     payload: {event, sessionId: session.id, data: {session_id: 'untrusted-predecessor', transcript_path: '/tmp/synthetic-transcript'}}})};
 }
 it.each(['success', 'failure', 'stop'] as const)('rejects all predecessor mutations during controlled start and after %s', async outcome => {
   const start = await controlledMuxStart();
-  const {app, ctx, controller, post} = await hookHarness(start.session);
+  const {app, ctx, post} = await hookHarness(start.session);
   const adopt = vi.spyOn(start.session, 'adoptClaudeSessionId');
   const compaction = vi.spyOn(start.session, 'noteCompaction');
   try {
@@ -568,12 +566,16 @@ it.each(['success', 'failure', 'stop'] as const)('rejects all predecessor mutati
     expect(start.session.admitHookReport(start.token)).toBe('preparing');
     for (const token of [undefined, 'old-generation', start.token])
       for (const event of ['stop', 'prompt_submitted', 'compact_started', 'permission_prompt']) await post(token, event);
-    for (const effect of [adopt, compaction, ctx.persistSessionState, ctx.startTranscriptWatcher, ctx.broadcast,
-      controller.signalStopHook, controller.signalElicitation]) expect(effect).not.toHaveBeenCalled();
+    for (const effect of [adopt, compaction, ctx.persistSessionState, ctx.startTranscriptWatcher, ctx.broadcast])
+      expect(effect).not.toHaveBeenCalled();
     if (outcome === 'failure') {
       start.fail(); await expect(start.starting).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);
     } else {
-      if (outcome === 'stop') await start.session.stop(false);
+      if (outcome === 'stop') {
+        await start.session.stop(false);
+        expect(compaction).toHaveBeenCalledExactlyOnceWith('interrupted');
+        compaction.mockClear();
+      }
       start.succeed();
       if (outcome === 'stop') await expect(start.starting).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);
       else await start.starting;
@@ -581,8 +583,8 @@ it.each(['success', 'failure', 'stop'] as const)('rejects all predecessor mutati
     if (outcome !== 'success') {
       expect(start.session.admitHookReport(start.token)).toBe('refused');
       for (const event of ['stop', 'prompt_submitted', 'compact_started', 'permission_prompt']) await post(start.token, event);
-      for (const effect of [adopt, compaction, ctx.persistSessionState, ctx.startTranscriptWatcher, ctx.broadcast,
-        controller.signalStopHook, controller.signalElicitation]) expect(effect).not.toHaveBeenCalled();
+      for (const effect of [adopt, compaction, ctx.persistSessionState, ctx.startTranscriptWatcher, ctx.broadcast])
+        expect(effect).not.toHaveBeenCalled();
     } else {
       expect(start.session.admitHookReport(start.token)).toBe('current');
       await post(start.token, 'prompt_submitted'); expect(adopt).toHaveBeenCalledOnce();
@@ -622,7 +624,7 @@ it.each([true, false])('controlled respawn success=%s cannot admit old or unsett
   const settlement = deferred<number | null>();
   const respawn = restartTransport(session);
   respawn.mockImplementation(async options => {await acknowledgeMuxFixture(options); reached.resolve(options as never); return settlement.promise as never;});
-  const {app, ctx, controller, post} = await hookHarness(session);
+  const {app, ctx, post} = await hookHarness(session);
   const wait = app.inject({method: 'GET', url: `/api/sessions/${session.id}/wait?until=stop&fresh=1&timeout=2000`});
   await vi.waitFor(() => expect(sessionWaits.signalWaiterCount(session.id)).toBe(1));
   const restarting = session.restartCli(); const options = await reached.promise;
@@ -631,7 +633,7 @@ it.each([true, false])('controlled respawn success=%s cannot admit old or unsett
   const adopt = vi.spyOn(session, 'adoptClaudeSessionId'); const compaction = vi.spyOn(session, 'noteCompaction');
   try {
     for (const value of [old, token]) for (const event of ['stop', 'prompt_submitted', 'compact_started']) await post(value, event);
-    for (const effect of [adopt, compaction, ctx.broadcast, controller.signalStopHook]) expect(effect).not.toHaveBeenCalled();
+    for (const effect of [adopt, compaction, ctx.broadcast]) expect(effect).not.toHaveBeenCalled();
     settlement.resolve(success ? 999_999_994 : null);
     if (success) expect(await restarting).toBe(true);
     else await expect(restarting).rejects.toBeInstanceOf(ProviderDispatchUnconfirmedError);

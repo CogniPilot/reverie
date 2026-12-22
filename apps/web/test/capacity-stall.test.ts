@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { CAPACITY_RETRY_PROMPT, CapacityRetry, capacityStallLine, type CapacityRetryEvent } from '../src/capacity-stall.js';
+import { CapacityRetry, capacityStallLine, type CapacityRetryEvent } from '../src/capacity-stall.js';
 
 // Rows as `capture-pane -p -e` returned them from codex-cli 0.163.0 after a mock `server_is_overloaded`; synthetic text only.
 const ESC = '\u001b';
@@ -46,7 +46,7 @@ describe('CapacityRetry', () => {
     await vi.advanceTimersByTimeAsync(999);
     expect(state.sent).toEqual([]);
     await vi.advanceTimersByTimeAsync(1);
-    expect(state.sent).toEqual([CAPACITY_RETRY_PROMPT]);
+    expect(state.sent).toEqual(['continue']);
     retry.check(); // the retried turn failed the same way
     await vi.advanceTimersByTimeAsync(2_000);
     expect(state.sent).toHaveLength(2);
@@ -104,7 +104,7 @@ describe('CapacityRetry', () => {
     expect(state.sent).toEqual([]);
     late(); // releasing re-arms by itself, without waiting for another turn end
     await vi.advanceTimersByTimeAsync(1_000);
-    expect(state.sent).toEqual([CAPACITY_RETRY_PROMPT]);
+    expect(state.sent).toEqual(['continue']);
     retry.destroy();
   });
 

@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { classify, registerOwnerPolicy, OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { officeRouteAdmission } from './helpers/office-route-admission.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
@@ -111,7 +112,8 @@ describe.each(['off', 'log', 'enforce'] as const)('embassy guest routes under po
         keepers: () => service.keepers(),
       }),
     });
-    registerOwnerRoutes(app, service, false);
+    registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
     registerEmbassyGuestRoutes(app, client, ownerVerifier({ service, ctx }));
     await app.ready();
     expect(service.policy()).toBe(mode);

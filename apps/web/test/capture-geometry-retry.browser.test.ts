@@ -29,6 +29,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type BrowserContext, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 let baseUrl: string;
 
 let server: WebServer;
@@ -36,7 +37,7 @@ let browser: Browser;
 
 beforeAll(async () => {
   server = new WebServer(0, false, true); // testMode
-  await server.start();
+  await startBehindFront(server);
   baseUrl = `http://localhost:${server.boundPort}`;
   browser = await chromium.launch({ headless: true });
 }, 60_000);
@@ -328,7 +329,7 @@ describe('a capture bigger than the terminal', () => {
 
   it('replays once when the captured pane is wider', async () => {
     // A pane wider than the terminal damages the same frame a second way.
-    // `formatPaneSnapshot` paints every row out to the PANE's width, so a
+    // The tmux replay paints every row out to the pane's width, so a
     // narrower browser wraps each painted row, and the wrap on the last row
     // scrolls the whole frame up by one. The height here fits deliberately, so
     // the width is the only thing that can trigger the replay.

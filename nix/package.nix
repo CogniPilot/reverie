@@ -4,6 +4,7 @@ let
   manifest = builtins.fromJSON (builtins.readFile (src + "/apps/web/package.json"));
   consoleSkill = lib.cleanSource (src + "/skills/reverie");
   workerWebFixtures = import ./worker-web-fixtures.nix { inherit pkgs src; };
+  workerClientEntry = import ./worker-client-entry.nix { inherit pkgs src; };
   # Copy individual fixture files into the store. Interpolating ${src}/path
   # otherwise makes every repository edit an input to the console derivation.
   # Use the original snapshot for the selected files so read-only flake check
@@ -19,7 +20,7 @@ let
     version = manifest.version;
     src = lib.cleanSource (src + "/apps/web");
     nodejs = pkgs.nodejs_22;
-    npmDepsHash = "sha256-T93KVV1pCvWtWHaI2cPM/PjAkHkqHXfGPK2185mDKfw=";
+    npmDepsHash = "sha256-XQ75411hd7jrtPocVBIGpr5nLs+d9g22Tqq3MrYZdDQ=";
     nativeBuildInputs = [ pkgs.python3 pkgs.makeWrapper ];
     npmFlags = [ "--ignore-scripts" ];
     npmRebuildFlags = [ "--ignore-scripts" ];
@@ -47,12 +48,19 @@ let
       cp ${consoleFixture "crates/reverie-contracts/tests/fixtures/route-frames-v2/cases.json"} test/fixtures/route-frames-v2/cases.json
       cp ${consoleFixture "crates/reverie-contracts/tests/fixtures/employee-recovery-v1.json"} test/fixtures/employee-recovery-v1.json
       cp ${consoleFixture "crates/reverie-contracts/tests/fixtures/employee-recovery-diagnostics-v1.json"} test/fixtures/employee-recovery-diagnostics-v1.json
+      # The saved mux-sessions.json as the console's writer produced it, shared with the Rust writer.
+      mkdir -p test/fixtures/mux-sessions
+      cp ${consoleFixture "crates/reverie-application/tests/fixtures/mux-sessions/created.json"} test/fixtures/mux-sessions/created.json
+      cp ${consoleFixture "crates/reverie-application/tests/fixtures/mux-sessions/changed.json"} test/fixtures/mux-sessions/changed.json
+      cp ${consoleFixture "crates/reverie-application/tests/fixtures/mux-sessions/empty.json"} test/fixtures/mux-sessions/empty.json
       # The settings handler's TS byte goldens, and the two tables it compiles in.
       mkdir -p test/fixtures/settings test/fixtures/settings-v1
       cp ${consoleFixture "crates/reverie-routes/tests/fixtures/settings/cases.json"} test/fixtures/settings/cases.json
       cp ${consoleFixture "crates/reverie-routes/tests/fixtures/settings/goldens.json"} test/fixtures/settings/goldens.json
       cp ${consoleFixture "crates/reverie-contracts/src/settings_v1/error-status.json"} test/fixtures/settings-v1/error-status.json
       cp ${consoleFixture "crates/reverie-contracts/src/settings_v1/inherited-error-codes.json"} test/fixtures/settings-v1/inherited-error-codes.json
+      mkdir -p test/fixtures/agent-cli
+      cp ${consoleFixture "crates/reverie-agent-cli/command-paths.json"} test/fixtures/agent-cli/command-paths.json
       mkdir -p test/fixtures/control-coverage
       cp ${consoleFixture ".github/workflows/image.yml"} test/fixtures/control-coverage/image.yml
       # test/test-suite-partition.test.ts reads the npm test commands below from this copy.
@@ -70,17 +78,22 @@ let
       cp ${consoleFixture "nix/docker-resource-helper-image.nix"} build-fixtures/plan-office-source/nix/docker-resource-helper-image.nix
       cp -r ${consoleFixture "apps/web/scripts"} build-fixtures/plan-office-source/apps/web/scripts
       cp -r ${consoleFixture "apps/web/packages"} build-fixtures/plan-office-source/apps/web/packages
+      mkdir -p build-fixtures/plan-office-source/apps/web/src/config/cli-registry
+      cp ${consoleFixture "apps/web/src/config/cli-registry/claude-launch.json"} build-fixtures/plan-office-source/apps/web/src/config/cli-registry/
       cp -r ${consoleSkill} build-fixtures/plan-office-source/skills/reverie
 
     '';
     preBuild = "npm rebuild node-pty esbuild --offline --ignore-scripts=false";
     doCheck = true;
-    passthru = { inherit workerWebFixtures; };
+    passthru = { inherit workerWebFixtures workerClientEntry backendNativeCli rustFront rustRouteHandler; };
     nativeCheckInputs = [ pkgs.nix pkgs.git pkgs.tmux pkgs.curl pkgs.which pkgs.procps (lib.getBin pkgs.util-linux) backendNativeCli ] ++ lib.optionals pkgs.stdenv.isLinux [ pkgs.bubblewrap ];
     checkPhase = ''
       runHook preCheck
       export NIX_REVERIE_TEST_RUST_ROUTE_HANDLER=${rustRouteHandler}/bin/reverie-route-handler
       export NIX_REVERIE_TEST_OWNER_STORE=${backendNativeCli}/bin/reverie-backend
+      export NIX_REVERIE_TEST_WORKER_CLIENT=${workerClientEntry}/bin/reverie-worker-client-entry
+      # Every test server is served by this front, as the installed one is (test/helpers/front.ts).
+      export NIX_REVERIE_TEST_FRONT=${rustFront}/bin/reverie-front
       export NIX_TEST_RECOVERY_LEDGER=${lib.getExe recoveryLedger}
       export NIX_TEST_GOAL_WORKER_EXEC=${workerExec}/bin/reverie-worker-exec
       export NIX_TEST_GOAL_FIXTURE=${workerWebFixtures}/bin/reverie-goal-custody-fixture
@@ -131,7 +144,7 @@ let
         test/employee-disk-budget.test.ts test/employee-disk-budget-service.test.ts \
         test/employee-model-policy.test.ts test/employee-model-service.test.ts test/routes/employee-model-routes.test.ts \
         test/assignment-goal-policy.test.ts test/assignment-goal-service.test.ts \
-        test/pane-turn-outcome.test.ts test/chatroom-delivery-wake-backoff.test.ts test/init-wave.test.ts \
+        test/pane-turn-outcome.test.ts test/chatroom-delivery-wake-backoff.test.ts test/stuck-composer-delivery.test.ts test/init-wave.test.ts \
         test/chat-rooms-stale.test.ts test/client-churn.test.ts \
         test/docker-employee-continuation.test.ts \
         test/docker-employee-source-correlation.test.ts \
@@ -139,7 +152,7 @@ let
         test/docker-employee-engine.test.ts test/docker-laptop-seccomp.test.ts \
         test/docker-plan-install-data.test.ts \
         test/docker-plan-installer.test.ts \
-        test/docker-plan-source.test.ts test/docker-plan-source-data.test.ts test/docker-plan-move-recipe.test.ts test/docker-plan-protocol.test.ts test/docker-plan-account-status.test.ts test/docker-plan-move-actor.test.ts test/docker-plan-move-work.test.ts test/docker-plan-worker-inventory.test.ts test/docker-plan-local-client.test.ts test/docker-plan-source-native.test.ts test/docker-plan-source-holder.test.ts test/docker-plan-source-history.test.ts \
+        test/docker-plan-source.test.ts test/docker-plan-source-data.test.ts test/docker-plan-move-recipe.test.ts test/docker-plan-protocol.test.ts test/docker-plan-account-status.test.ts test/docker-plan-move-actor.test.ts test/docker-plan-move-work.test.ts test/docker-plan-worker-inventory.test.ts test/docker-plan-local-client.test.ts test/docker-plan-source-holder.test.ts test/docker-plan-source-history.test.ts \
         test/docker-plan-account.test.ts \
         test/docker-engine-command.test.ts test/docker-seat-directory.test.ts test/docker-exec-failure.test.ts test/docker-rebuild-live-launch.test.ts \
         test/plan-signin-sync.test.ts test/plan-signin-reconciler.test.ts test/docker-signin-holder.test.ts test/employee-supervisor-signin.test.ts test/docker-launch-sign-in.test.ts \
@@ -271,7 +284,7 @@ let
         test/retirement-admin-authority.test.ts test/retirement-authority-queue.test.ts \
         test/native-memory-journal-api.test.ts test/installed-memory-access.test.ts \
         test/memory-bridge-settlement.test.ts test/memory-scope-config.test.ts \
-        test/owner-auth-admin-grant.test.ts test/owner-auth-review.test.ts \
+        test/owner-auth-admin-grant.test.ts test/owner-auth-review.test.ts test/native-module-path.test.ts \
         test/experts-api.test.ts test/experts-delegated-server.test.ts test/delegated-session-create.test.ts test/self-update.test.ts \
         test/owner-auth-lock-portability.test.ts test/company-full-page.test.ts \
         test/service-installer.test.ts test/company-wake.test.ts test/host-worker-resume.test.ts test/host-worker-resume-reconnect.test.ts \
@@ -287,7 +300,7 @@ let
         test/owner-auth-fresh-enforce.test.ts test/routines-owner-middleware.test.ts \
         test/routes/status-page-auth.test.ts test/routes/status-page-routes.test.ts test/routes/html-view-routes.test.ts \
         test/routine-announcement-room.test.ts test/routine-announcement-server.test.ts \
-        test/owner-auth-board-decisions.test.ts test/board-decision-options.test.ts test/board-decision-fallback-current.test.ts test/cli-board.test.ts test/routes/board-routes.test.ts \
+        test/owner-auth-board-decisions.test.ts test/board-decision-options.test.ts test/cli-board.test.ts test/routes/board-routes.test.ts test/board-store-shared.test.ts \
         test/board-decision-config.test.ts test/routes/system-routes-settings-partial-put.test.ts \
         test/office-power-ui.test.ts test/company-lifecycle-fence.test.ts test/github-source.test.ts test/owner-first-setup.test.ts \
         test/fixed-github-watch.test.ts test/fixed-watch-delivery.test.ts test/fixed-watch-server.test.ts \
@@ -295,7 +308,7 @@ let
         test/cron-recovery-inflight.test.ts \
         test/owner-auth.test.ts test/owner-route-principals.test.ts test/routines-grants-owner.test.ts test/owner-setup-ui.test.ts \
         test/owner-name-onboarding.test.ts \
-        test/account-login.test.ts test/chat-workspace-delete.test.ts \
+        test/chat-workspace-delete.test.ts \
         test/routes/company-hire-routes.test.ts test/company-native-ui.test.ts \
         test/local-model-profile.test.ts test/routes/quick-start-custom-model.test.ts \
         test/plan-auth-status.test.ts test/plan-account-management.test.ts \
@@ -319,11 +332,12 @@ let
         test/managed-codex-trust.test.ts test/docker-employee-codex-workspace.test.ts test/codex-hook-trust.test.ts test/full-access-default.test.ts test/worker-execution.test.ts test/laptop-power.test.ts test/laptop-reconnect.test.ts test/employee-startup-order.test.ts test/worker-viewer-reconnect.test.ts test/worker-recovery-auth.test.ts test/native-worker-viewer-acceptance.test.ts test/worker-provider-health.test.ts \
         test/command-failure-routes.test.ts test/command-failure-ui.test.ts \
         test/expert-runtime-recipe.test.ts test/company-employee-restart.test.ts test/company-restart-ui.test.ts test/routes/session-mode-switch.test.ts \
-        test/claude-plan-usage.test.ts test/claude-usage-display.test.ts test/subscription-usage.test.ts test/plan-usage-compliance.test.ts test/plan-pace.test.ts \
+        test/claude-usage-display.test.ts test/subscription-usage.test.ts test/plan-usage-compliance.test.ts test/plan-pace.test.ts \
         test/plan-agent-burn.test.ts test/plan-agent-burn-wiring.test.ts test/plan-burn-cache-isolation.test.ts test/plan-agent-burn-ui.test.ts test/plan-move-impact-policy.test.ts \
         test/member-menu.test.ts test/menu-viewport.test.ts test/render-index-html.test.ts test/asset-content-version.test.ts \
         test/company-plans-navigation.test.ts test/company-plans-width.test.ts test/plan-five-hour-ui.test.ts \
         test/plan-move-runtime.test.ts test/plan-move-composer.test.ts test/plan-move-routes.test.ts test/plan-move-company.test.ts test/plan-move-launch.test.ts \
+        test/plan-move-destination.test.ts \
         test/plan-move-resources.test.ts test/plan-move-resource-runtime.test.ts \
         test/resource-owner-authority.test.ts test/resource-owner-office-authority.test.ts test/resource-native-client.test.ts \
         test/owner-registration-identity.test.ts test/owner-registration-durability.test.ts test/browser-input-identity.test.ts test/input-receipt-read.test.ts test/browser-input-protocol.test.ts test/input-private-view.test.ts \
@@ -339,7 +353,7 @@ let
         test/disk-stats.test.ts test/disk-stats-ui.test.ts test/routes/system-routes.test.ts test/shared-attachments.test.ts test/routes/file-routes.test.ts \
         test/chat-language-service.test.ts test/chat-plugins.test.ts test/chat-math-plugin.test.ts test/chat-code-highlighting.test.ts test/workspace-files.test.ts test/workspace-files-safety.test.ts test/workspace-publisher.test.ts \
         test/office-accounts.test.ts test/human-presence-ui.test.ts test/human-mentions-ui.test.ts test/bots-page.test.ts test/bots-ui.test.ts test/bots-disk-alarm-ui.test.ts test/bot-avatar.test.ts test/cron-service.test.ts test/office-navigation-ui.test.ts test/workspace-files-ui.test.ts test/preview-routes.test.ts
-      npm test -- test/agent-capabilities.test.ts test/chat-plugin-settings.test.ts test/resource-history.test.ts
+      npm test -- test/cli-agent-native.test.ts test/chat-plugin-settings.test.ts test/resource-history.test.ts
       npm test -- test/packet-check.test.ts test/cli-agent-publish.test.ts
       npm test -- test/browser-job-evidence.test.ts
       npm test -- test/cli-plans-banked-resets.test.ts
@@ -362,14 +376,16 @@ let
       )
       npm test -- test/rust-front/adapter.test.ts test/rust-front/fd-inheritance.test.ts test/rust-front/server-front.test.ts \
         test/rust-front/front-child.test.ts test/rust-front/receipts.test.ts test/rust-front/direct-child.test.ts \
-        test/rust-front/http-body.test.ts
+        test/rust-front/http-body.test.ts test/rust-front/owner-sessions.test.ts test/front-in-process.test.ts \
+        test/owner-session-sweep.test.ts test/rust-front/terminals.test.ts test/rust-front/terminals-front.test.ts \
+        test/rust-front/terminal-reads.test.ts test/rust-front/terminal-state.test.ts test/rust-front/mux-registry-front.test.ts \
+        test/rust-front/tmux-effects.test.ts
       npm test -- test/board-permissions.test.ts \
         test/publication-credentials.test.ts test/publication-routes.test.ts test/credential-status.test.ts \
-        test/employee-context.test.ts test/employee-context-routes.test.ts test/cli-agent-context.test.ts \
+        test/employee-context.test.ts test/employee-context-routes.test.ts \
         test/company-board-permissions-ui.test.ts test/company-publication-ui.test.ts \
         test/company-reporting-ui.test.ts test/company-core-context-ui.test.ts
-      npm test -- test/board-track.test.ts test/routes/board-track-routes.test.ts test/cli-board-track.test.ts
-      NIX_REVERIE_TEST_ROOT_CUSTODY=1 npm test -- test/cli-agent-credentials.test.ts
+      npm test -- test/board-track.test.ts test/cli-board-track.test.ts
       npm test -- test/routes/chat-attention.test.ts test/url-session-fragment.test.ts
       npm test -- test/chatroom-mentions.test.ts test/routes/chat-mentions.test.ts test/cli-agent-chat-mentions.test.ts \
         test/routes/chat-stale-notices.test.ts test/cli-agent-chat-stale.test.ts test/chatroom-turn-summary-stale-hint.test.ts
@@ -389,12 +405,12 @@ let
       # Keep the input ownership and newly supported reply/media regressions in artifact checks.
       npm test -- test/capacity-stall.test.ts test/capacity-hold-control.test.ts test/late-verifier-hold-control.test.ts \
         test/pending-writer-control.test.ts test/verifier-gate-cleared.test.ts test/wake-claude-invariant-control.test.ts \
-        test/wake-idle-boundary.test.ts test/wake-idle-invariant-control.test.ts test/wake-idle-race-witness.test.ts \
+        test/wake-idle-boundary.test.ts \
         test/write-gate-property.test.ts test/write-gate-unsent.test.ts test/tmux-manager.test.ts \
-        test/late-hold-control.test.ts test/opencode-late-hold-control.test.ts test/opencode-paste-hold-control.test.ts \
+ test/opencode-late-hold-control.test.ts test/opencode-paste-hold-control.test.ts \
         test/codex-paste-hold.test.ts test/plan-move-input-hold.test.ts test/opencode-shell-mode.test.ts \
-        test/remote-buffer-move-hold-control.test.ts test/opencode-verifier-hold-control.test.ts test/remote-wake.test.ts \
-        test/cli-agent.test.ts test/cli-agent-wake-employee.test.ts test/cli-agent-model.test.ts test/routes/session-input-delivery.test.ts \
+ test/opencode-verifier-hold-control.test.ts \
+        test/cli-agent.test.ts test/cli-agent-wake-employee.test.ts test/routes/session-input-delivery.test.ts \
         test/input-send-order.test.ts test/reliable-input-dedup.test.ts test/input-size-limit.test.ts test/browser-input-intake.test.ts test/office-update-routes.test.ts test/job.test.ts test/browser-input-caller-contracts.test.ts test/chatroom-archived-reply.test.ts \
         test/chatroom-inline-video.test.ts test/file-preview-session-svg.test.ts
       npm test -- test/case-removal.test.ts test/routes/case-delete-guard.test.ts
@@ -402,8 +418,8 @@ let
       # an npm test line here nor NIX_UNCHECKED_TESTS (config/test-suites.ts).
       npm test -- test/admin-routes.test.ts test/admin-ui.test.ts test/agent-case-marker.test.ts test/agent-memory-brief-route-class.test.ts \
         test/agent-memory-brief.test.ts test/agent-skill-endpoints-doc.test.ts test/agent-skill-source.test.ts \
-        test/agent-skill-targets.test.ts test/agent-skill.test.ts test/ai-idle-checker.test.ts test/antigravity-cli-resolver.test.ts \
-        test/antigravity-mode.test.ts test/api-generate-plan.test.ts test/api-responses.test.ts test/app-settings-structure.test.ts \
+        test/agent-skill-targets.test.ts test/agent-skill.test.ts test/antigravity-cli-resolver.test.ts \
+        test/antigravity-mode.test.ts test/api-responses.test.ts test/app-settings-structure.test.ts \
         test/approval-inbox.test.ts test/attachment-magic.test.ts test/auth-security.test.ts test/avatar-pack-manifest.test.ts \
         test/avatar-pack-profile-select.test.ts test/away-digest-ui.test.ts test/away-digest.test.ts test/base-path-server.test.ts \
         test/base-path.test.ts test/bash-tool-parser.test.ts test/board-blocker-severity.test.ts test/board-kanban-wontdo.test.ts \
@@ -431,14 +447,14 @@ let
         test/cli-agent-journal-import.test.ts test/cli-agent-journal.test.ts test/cli-agent-memory.test.ts test/cli-agent-poll-close.test.ts \
         test/cli-executable-resolver.test.ts test/cli-management-settings-ui.test.ts test/cli-newline-capability.test.ts \
         test/cli-registry-load.test.ts test/cli-registry-schema.test.ts test/cli-routine.test.ts test/cli-skill-target.test.ts \
-        test/cli-style.test.ts test/cod54-hook-event-auth.test.ts test/codex-plan-usage.test.ts test/codex-reasoning-effort-schema.test.ts \
+        test/cli-style.test.ts test/cod54-hook-event-auth.test.ts test/codex-reasoning-effort-schema.test.ts \
         test/codex-resume-alias-survives-start.test.ts test/codex-snapshot-replay.test.ts test/codex-terminal-output.test.ts \
         test/command-palette-ui.test.ts test/compaction-state.test.ts test/company-board-css.test.ts test/company-gpu-history-ui.test.ts \
         test/company-hire-requests-ui.test.ts test/company-hiring-ui.test.ts test/company-research-backend.test.ts \
         test/company-role-literals.test.ts
       npm test -- test/company-session-runtime.test.ts test/company-time-zone-ui.test.ts test/company-wake-ui.test.ts \
         test/config/instance.test.ts test/config/reverie-env.test.ts test/connection-indicator.test.ts test/connection-loss-ui.test.ts \
-        test/create-case-modal-structure.test.ts test/credential-references.test.ts test/cron-docs.test.ts test/cron-go-live.test.ts \
+        test/create-case-modal-structure.test.ts test/cron-docs.test.ts test/cron-go-live.test.ts \
         test/cron-run-preview.test.ts test/cron-schedule-preview.test.ts test/cron-time.test.ts test/ctrl-w-never-closes.test.ts \
         test/custom-model-endpoint-rediscovery.test.ts test/custom-model-injection-apply.test.ts \
         test/custom-model-injection-contract.test.ts test/custom-model-injection.test.ts test/custom-model-log-tail.test.ts \
@@ -467,8 +483,8 @@ let
         test/header-stats-style.test.ts test/heic-jpeg-core.test.ts test/help-modal-shortcuts.test.ts test/history-list-controls.test.ts \
         test/history-notice-reveal.test.ts test/history-truncation-notice.test.ts test/home-path-abbreviation.test.ts \
         test/home-screen-exited-rows.test.ts test/home-sessions.test.ts test/hook-secret-selfheal.test.ts test/hooks-config.test.ts \
-        test/host-gpu.test.ts test/version-backup.test.ts test/unknown-keys.test.ts test/data-check.test.ts test/host-wake-banner.test.ts test/host-window-detach.test.ts test/http-contract.test.ts \
-        test/http-range.test.ts test/i18n-branding.test.ts test/image-paste-trap.test.ts test/image-watcher.test.ts \
+        test/host-gpu.test.ts test/version-backup.test.ts test/unknown-keys.test.ts test/data-check.test.ts test/host-window-detach.test.ts test/http-contract.test.ts \
+        test/http-range.test.ts test/i18n-branding.test.ts test/image-watcher.test.ts \
         test/independent-pairing-cold-retirement.test.ts test/input-cjk.test.ts test/input-socket-map.test.ts test/integration-flows.test.ts \
         test/intent-store.test.ts test/journal-map.test.ts test/keyboard-shortcuts.test.ts test/laptop-stop-agent-client.test.ts \
         test/legacy-recall.test.ts test/link-provider-regex.test.ts test/local-echo-codex-gating.test.ts
@@ -481,15 +497,15 @@ let
         test/mobile-ime-preview.test.ts test/mobile-keyboard-bottom-padding.test.ts test/mobile-phone-row.test.ts \
         test/mobile-prompt-composer.test.ts test/mobile-shell-keyboard.test.ts test/mobile-tab-strip-chips.test.ts \
         test/mobile-tab-tap-zones.test.ts test/mobile-terminal-keys.test.ts test/mocks/mock-route-context-completeness.test.ts \
-        test/multiuser-auth.test.ts test/mux-factory.test.ts test/mux-session-metadata.test.ts test/office-scoped-action-publisher.test.ts test/network-auth-policy.test.ts test/network-host-guard.test.ts \
+        test/multiuser-auth.test.ts test/office-scoped-action-publisher.test.ts test/network-auth-policy.test.ts test/network-host-guard.test.ts \
         test/nice-wrapper.test.ts test/nix-image-build.test.ts test/node-pty-repair.test.ts test/notification-manager-noise.test.ts \
         test/npm-release.test.ts
       npm test -- test/omp-cli-resolver.test.ts test/omp-fresh-run-no-resume.test.ts test/omp-mode.test.ts test/omp-session-resolver.test.ts \
-        test/operation-lightspeed.test.ts test/orchestrator-loop.test.ts test/orchestrator-planner.test.ts \
+        test/operation-lightspeed.test.ts \
         test/overlay-compositing-hittest.test.ts test/owner-alert.test.ts test/owner-login-guard.test.ts test/owner-stop-dead-viewer.test.ts \
         test/owner-stop-journal.test.ts test/owner-stop-process-admission.test.ts test/owner-stop-restore-production.test.ts \
         test/ownership-scoping.test.ts test/pane-dialog.test.ts test/pane-exit-sweep.test.ts test/pane-history-memory.test.ts \
-        test/pane-survivors.test.ts test/paste-image-dir-shared.test.ts test/paste-image-gc.test.ts test/path-picker-hidden.test.ts \
+        test/paste-image-dir-shared.test.ts test/paste-image-gc.test.ts test/path-picker-hidden.test.ts \
         test/path-picker-sort.test.ts test/path-picker-ui.test.ts test/person-row-actions.test.ts test/phone-status-ui.test.ts \
         test/pi-cli-resolver.test.ts test/pi-mode.test.ts test/plan-move-auth.test.ts test/plan-move-processes.test.ts \
         test/plan-move-store.test.ts test/plan-move-docker-journal.test.ts test/plan-move-docker-runner.test.ts test/docker-plan-move-requester.test.ts test/docker-plan-move-capacity.test.ts test/plan-move.test.ts test/plan-request-refusal-reason.test.ts test/plan-usage-chip.test.ts \
@@ -498,16 +514,15 @@ let
       npm test -- test/plans-usage-resets.test.ts test/preview-envelope.test.ts test/previews-ui.test.ts test/proc-walk-bounds.test.ts \
         test/plan-move-owner-abandon.test.ts test/docker-plan-candidate-release.test.ts test/plan-move-step-watch.test.ts test/employee-supervisor-policy.test.ts test/employee-supervisor.test.ts test/employee-supervisor-office.test.ts test/docker-employee-supervisor-laptops.test.ts test/docker-supervisor-abandoned-candidate.test.ts test/office-self-restart.test.ts test/docker-worker-gpu-availability.test.ts test/employee-supervisor-gpu.test.ts test/employee-supervisor-ladder-fixes.test.ts test/supervisor-escalation.test.ts test/cli-agent-api.test.ts test/worker-client-follow.test.ts test/worker-client-refresh.test.ts test/employee-supervisor-requested-rebuild.test.ts test/docker-provider-view-absent.test.ts test/employee-supervisor-pool.test.ts test/docker-supervisor-pool.test.ts test/docker-storage-identity-journal.test.ts test/docker-laptop-limit-upkeep.test.ts test/chatroom-delivery-unsent-wake.test.ts test/company-supervisor-route.test.ts test/process-exit-wait.test.ts test/prompt-cache-status.test.ts test/provider-hold-reconcile.test.ts test/provider-launch-publication.test.ts test/native-custom-model-preflight.test.ts test/pty-interactive.test.ts test/push-endpoint-validation.test.ts \
         test/push-forged-actions.test.ts test/push-payload-host-title.test.ts test/python-float.test.ts test/qr-auth.test.ts test/quick-start.test.ts \
-        test/ralph-config.test.ts test/ralph-integration.test.ts test/ralph-loop-deep.test.ts test/ralph-loop.test.ts \
-        test/ralph-prompt.test.ts test/ralph-tracker.test.ts test/read-aloud-per-room.test.ts test/read-aloud-settings.test.ts \
+        test/read-aloud-per-room.test.ts test/read-aloud-settings.test.ts \
         test/readmymind-collectors.test.ts test/readmymind-context.test.ts test/readmymind-phone-key.test.ts \
         test/readmymind-predictor.test.ts test/redraw-toast-i18n.test.ts test/reliable-input-recovery.test.ts \
-        test/remote-auto-reconnect.test.ts test/remote-discover-attach.test.ts test/remote-files.test.ts test/remote-hosts.test.ts \
-        test/remote-kill-command.test.ts test/remote-pane-history.test.ts test/remote-shared-sessions.test.ts \
-        test/remote-ssh-limiter.test.ts test/remote-ssh-options.test.ts test/repo-status.test.ts test/respawn-adaptive-timing.test.ts \
-        test/respawn-controller.test.ts test/respawn-health.test.ts test/respawn-metrics.test.ts test/retired-retention.test.ts
-      npm test -- test/respawn-patterns.test.ts test/respawn-pty-breaker.test.ts test/respawn-session-id-collision.test.ts \
-        test/respawn-stop-race.test.ts test/respawn-team-awareness.test.ts test/response-viewer-external-links.test.ts \
+ test/remote-discover-attach.test.ts test/remote-files.test.ts test/remote-hosts.test.ts \
+ test/remote-shared-sessions.test.ts \
+        test/remote-ssh-limiter.test.ts test/remote-ssh-options.test.ts test/repo-status.test.ts \
+        test/retired-feature-data-round-trip.test.ts test/retired-retention.test.ts
+      npm test -- test/respawn-pty-breaker.test.ts test/respawn-session-id-collision.test.ts \
+        test/response-viewer-external-links.test.ts \
         test/response-viewer-file-links.test.ts test/response-viewer-last-turn.test.ts test/response-viewer-transcript.test.ts \
         test/response-viewer-turn-segments.test.ts test/resume-alias-all-clis.test.ts test/resume-guard.test.ts \
         test/resume-history-mode-fidelity.test.ts test/resume-name.test.ts test/reverie-credentials.test.ts test/reverie-isolation.test.ts \
@@ -529,14 +544,14 @@ let
         test/routes/file-routes-preview-thumbnail.test.ts test/routes/file-routes-range.test.ts test/routes/file-routes-remote.test.ts \
         test/routes/file-search-mode.test.ts test/routes/file-write-routes.test.ts test/routes/folder-grid-routes.test.ts \
         test/routes/git-status-routes.test.ts test/routes/hook-event-routes.test.ts test/routes/mcp-sync-routes.test.ts \
-        test/routes/mux-routes.test.ts test/routes/orchestrator-routes.test.ts test/routes/owner-avatar.test.ts \
-        test/routes/phone-status.test.ts test/routes/plan-routes.test.ts test/routes/ralph-routes.test.ts \
+        test/routes/owner-avatar.test.ts \
+        test/routes/phone-status.test.ts \
         test/routes/readmymind-routes.test.ts test/routes/reboot-restore-auto-pinned.test.ts \
-        test/routes/reboot-restore-rebuild-failure.test.ts test/routes/remote-discover-routes.test.ts test/routes/respawn-routes.test.ts \
+        test/routes/reboot-restore-rebuild-failure.test.ts \
         test/routes/scheduled-routes.test.ts test/routes/search-routes.test.ts test/routes/session-create-unreachable-path.test.ts
       npm test -- test/routes/session-custom-model.test.ts test/routes/session-name-routes.test.ts \
         test/routes/session-opencode-thread.test.ts test/routes/session-order-routes.test.ts test/routes/session-pin-routes.test.ts \
-        test/routes/session-remote-wake.test.ts test/routes/session-replacement-intent.test.ts test/routes/session-resume-guard.test.ts \
+ test/routes/session-replacement-intent.test.ts test/routes/session-resume-guard.test.ts \
         test/routes/session-routes-agent-skill.test.ts test/routes/session-routes-claude-last-response.test.ts \
         test/routes/session-routes-claude-model.test.ts test/routes/session-routes-codex-last-response.test.ts \
         test/routes/session-routes-external-cli-last-response.test.ts test/routes/session-routes-parent-lineage.test.ts \
@@ -555,8 +570,9 @@ let
         test/session-auto-resume.test.ts test/session-awaiting-workers.test.ts test/session-claude-conversation-chain.test.ts \
         test/session-close-fallback.test.ts test/session-config-model.test.ts test/session-display-model.test.ts \
         test/session-first-run-screens.test.ts \
+        test/cross-account-resume.test.ts \
         test/session-history-index.test.ts test/session-interactive-recovery.test.ts test/session-lineage-lines.test.ts \
-        test/session-list-layout.test.ts test/session-listener-wiring.test.ts test/session-manager.test.ts \
+        test/session-list-layout.test.ts test/session-listener-wiring.test.ts \
         test/session-options-structure.test.ts test/session-order-sse.test.ts test/session-order.test.ts test/session-overview-order.test.ts \
         test/session-pane-exit-ui.test.ts test/session-pane-exit.test.ts test/session-pin.test.ts test/session-prompt-cache.test.ts \
         test/session-resize-arbitration.test.ts test/session-restart-intent.test.ts test/session-retired-hidden.test.ts \
@@ -571,7 +587,7 @@ let
         test/split-pane-hidden-button-css.test.ts test/split-pane-per-device-setting.test.ts \
         test/split-pane-picker-listener-leak-unit.test.ts test/spreadsheet-preview.test.ts \
         test/spreadsheet-xlsx-core.test.ts test/sse-cors-headers.test.ts test/sse-dispatch-table.test.ts test/sse-events.test.ts \
-        test/sse-heartbeat.test.ts test/sse-policy-revocation.test.ts test/sse-registry-parity.test.ts test/sse-routing-remote.test.ts test/sse-staleness.test.ts test/sse-reconnect-backoff.test.ts \
+        test/sse-heartbeat.test.ts test/sse-policy-revocation.test.ts test/sse-registry-parity.test.ts test/sse-staleness.test.ts test/sse-reconnect-backoff.test.ts \
         test/sse-subscription-filter.test.ts test/sse-subscription-ownership.test.ts test/sse-tile-grid-filter.test.ts test/stale-expiration-map.test.ts \
         test/stalled-seat-alert.test.ts test/stalled-seat-notice-resolution.test.ts test/stalled-seat-notice-routing.test.ts \
         test/state-publication-status.test.ts test/state-store-publication.test.ts test/state-store-tab-layout.test.ts test/state-store.test.ts test/held-store.test.ts test/startup-optional-stores.test.ts test/static-cache-headers.test.ts \
@@ -584,9 +600,9 @@ let
         test/tab-layout-rail.test.ts test/tab-layout-restore-gate.test.ts test/tab-layout-service.test.ts \
         test/tab-layout-settings-i18n.test.ts test/tab-layout-sse.test.ts test/tab-layout.test.ts test/tab-name-rename-unclamp.test.ts \
         test/tab-orientation.test.ts test/tab-overflow.test.ts test/tab-rail-order.test.ts test/tab-rail-resize.test.ts \
-        test/tab-rail-search.test.ts test/tab-triage.test.ts test/task-queue.test.ts test/task-tracker.test.ts test/task.test.ts \
+        test/tab-rail-search.test.ts test/tab-triage.test.ts test/task-tracker.test.ts \
         test/team-watcher.test.ts test/teammate-terminal-ui.test.ts test/templates.test.ts test/terminal-auto-copy.test.ts test/terminal-buffer-flush.test.ts \
-        test/terminal-copy-clean.test.ts test/terminal-copy-selection.test.ts
+        test/terminal-clipboard.test.ts test/terminal-copy-clean.test.ts test/terminal-copy-selection.test.ts
       npm test -- test/terminal-flush-budget.test.ts test/terminal-font-settle.test.ts test/terminal-font-weight.test.ts \
         test/terminal-font.test.ts test/terminal-history-schema.test.ts test/terminal-history.test.ts \
         test/terminal-keycode229-recovery.test.ts test/terminal-layout-css.test.ts test/terminal-link-provider-target.test.ts \
@@ -605,14 +621,14 @@ let
         test/tile-grid-park-guards.test.ts test/tile-grid-per-device-setting.test.ts test/tile-grid-ranking.test.ts \
         test/tile-grid-restore.test.ts test/tile-grid-select-branch.test.ts test/tile-grid-shortcuts.test.ts \
         test/tile-grid-split-coexistence.test.ts test/tile-grid-sse-filter.test.ts test/tile-grid-zoom.test.ts \
-        test/tmux-capture-color.test.ts test/tmux-capture-full-history.test.ts test/tmux-pane-input.test.ts test/tmux-restart-recovery.test.ts \
-        test/tmux-scrollback-eol.test.ts test/tmux-window-size-query.test.ts test/toast-display-time.test.ts test/toolbar-attach.test.ts \
+        test/tmux-capture-full-history.test.ts test/tmux-restart-recovery.test.ts \
+        test/toast-display-time.test.ts test/toolbar-attach.test.ts \
         test/transcript-watcher.test.ts test/tui/tui-ansi.test.ts test/tui/tui-app.test.ts test/tui/tui-approvals.test.ts \
         test/tui/tui-client-sse.test.ts test/tui/tui-client.test.ts test/tui/tui-composer.test.ts test/tui/tui-digest.test.ts \
         test/tui/tui-e2e.test.ts test/tui/tui-keys.test.ts test/tui/tui-layout.test.ts test/tui/tui-model.test.ts \
         test/tui/tui-render.test.ts test/tui/tui-sse.test.ts test/types.test.ts test/ui-update-visibility.test.ts test/update-notice.test.ts
       npm test -- test/usage-limit-patterns.test.ts test/usage-telemetry.test.ts test/user-store.test.ts \
-        test/utils/buffer-accumulator.test.ts test/utils/cleanup-manager.test.ts test/utils/lru-map.test.ts test/process-fault-budget.test.ts test/pane-read-blocking.test.ts \
+        test/utils/cleanup-manager.test.ts test/utils/lru-map.test.ts test/process-fault-budget.test.ts test/pane-read-blocking.test.ts \
         test/utils/stale-expiration-map.test.ts test/validation-utilities.test.ts test/viewport-shape-change.test.ts \
         test/voice-input-target.test.ts test/voice-turn-heard.test.ts test/voice-turn-trace.test.ts test/wake-composer-ownership.test.ts \
         test/watching-no-alert.test.ts test/webhook-removal.test.ts test/webserver-bound-port.test.ts test/webview-auth-exemption.test.ts \
@@ -620,7 +636,7 @@ let
         test/webview-loopback-links.test.ts test/webview-lost-root-frame.test.ts test/webview-menu-rows.test.ts \
         test/webview-proxy-timeout.test.ts test/webview-proxy.test.ts test/webview-sse.test.ts test/wiki-home-index.test.ts \
         test/workflow-run-watcher.test.ts test/working-directory-schema.test.ts test/workspace-hooks-unreachable-mount.test.ts \
-        test/ws-connection-registry.test.ts test/ws-reconnect-plan.test.ts test/ws-state-lifecycle.test.ts test/xterm-private-api.test.ts
+        test/ws-reconnect-plan.test.ts test/ws-state-lifecycle.test.ts test/xterm-private-api.test.ts
       trap - ERR
       set -e +E
       if [ -s "$checkFailures" ]; then
@@ -634,7 +650,9 @@ let
       runHook preInstall
       npm prune --omit=dev --ignore-scripts
       mkdir -p "$out/lib/reverie" "$out/bin"
-      cp -r dist node_modules package.json skills scripts packages LICENSE "$out/lib/reverie/"
+      cp -r dist node_modules package.json skills scripts packages \
+        LICENSE LICENSE-MIT LICENSE-Codeman NOTICE "$out/lib/reverie/"
+      cp ${consoleFixture "THIRD_PARTY_NOTICES.md"} "$out/lib/reverie/THIRD_PARTY_NOTICES.md"
       # Keep fixed packaging metadata next to the compiled module that reads it.
       test -x ${pkgs.docker-client}/bin/docker
       test -x ${pkgs.docker-client}/libexec/docker/docker
@@ -656,7 +674,7 @@ let
         --add-flags "$out/lib/reverie/dist/index.js"
       runHook postInstall
     '';
-    meta = { mainProgram = "reverie"; license = lib.licenses.mit; platforms = lib.platforms.linux; };
+    meta = { mainProgram = "reverie"; license = lib.licenses.asl20; platforms = lib.platforms.linux; };
   };
   kokoro = import ./kokoro.nix { inherit pkgs src; };
   voiceService = import ./voice-service.nix { inherit pkgs src; };
@@ -779,7 +797,7 @@ let
   launcher = pkgs.writeShellScript "reverie-launcher" ''
     case "''${1:-}" in
       office) shift; exec ${backendNativeCli}/bin/reverie-backend --office "$@" ;;
-      whoami|channels|inbox|employees|chat) exec ${backendNativeCli}/bin/reverie-backend --office "$@" ;;
+      login|logout|whoami|channels|inbox|employees|chat|terminal) exec ${backendNativeCli}/bin/reverie-backend --office "$@" ;;
     esac
     export PATH=${installClis}/bin:${runtime}/bin:$PATH
     export REVERIE_MANAGED_INSTALL=nix
@@ -812,7 +830,7 @@ let
   # user's existing Node, Python, Codex, OpenCode, Git or compiler commands.
   reverie = pkgs.runCommand "reverie-${manifest.version}" {
     nativeBuildInputs = [ pkgs.makeWrapper ];
-    meta = { mainProgram = "reverie"; license = lib.licenses.mit; platforms = lib.platforms.linux; };
+    meta = { mainProgram = "reverie"; license = lib.licenses.asl20; platforms = lib.platforms.linux; };
     passthru = { inherit console runtime imageLaunchers; };
   } ''
     mkdir -p "$out/bin"

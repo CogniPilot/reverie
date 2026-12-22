@@ -25,7 +25,7 @@
  * The Codex parser consumes the read-only `account/rateLimits/read` app-server
  * response and selects only the main `codex` bucket, excluding model-specific
  * buckets. All functions are pure for testability. See
- * `test/usage-telemetry.test.ts` and `test/codex-plan-usage.test.ts`.
+ * `test/usage-telemetry.test.ts` and the Rust provider usage tests.
  *
  * @module usage-telemetry
  */
@@ -90,23 +90,6 @@ export interface RawPromptCache {
   /** Cache read tokens as a fraction of all input tokens this session, 0-1; null while those counts are all zero. */
   hit_ratio?: number | null;
   last_miss_cause?: { causes?: unknown } | null;
-}
-
-interface RawCodexRateLimitWindow {
-  usedPercent?: unknown;
-  windowDurationMins?: unknown;
-  resetsAt?: unknown;
-}
-
-interface RawCodexRateLimitSnapshot {
-  primary?: RawCodexRateLimitWindow | null;
-  secondary?: RawCodexRateLimitWindow | null;
-}
-
-interface RawCodexRateLimitsResponse {
-  rateLimits?: RawCodexRateLimitSnapshot | null;
-  rateLimitsByLimitId?: Record<string, RawCodexRateLimitSnapshot | null> | null;
-  rateLimitResetCredits?: { availableCount?: unknown; credits?: unknown } | null;
 }
 
 function clampPct(n: number): number {
@@ -181,49 +164,6 @@ export function parsePromptCache(data: RawStatuslinePayload | undefined): Prompt
     if (names.length) s.lastMissCauses = names;
   }
   return s;
-}
-
-/** Read the banked-reset summary out of an `account/rateLimits/read` result; null when it is absent. */
-export function parseCodexBankedResets(value: unknown): BankedResets | null {
-  const summary = (value as RawCodexRateLimitsResponse | null)?.rateLimitResetCredits;
-  if (!summary || typeof summary !== 'object') return null;
-  const count = Number(summary.availableCount);
-  if (!Number.isFinite(count) || count < 0) return null;
-  let earliest: number | null = null;
-  if (Array.isArray(summary.credits)) {
-    for (const credit of summary.credits) {
-      const c = credit as { status?: unknown; expiresAt?: unknown } | null;
-      if (!c || c.status !== 'available' || typeof c.expiresAt !== 'number' || !Number.isFinite(c.expiresAt)) continue;
-      const ms = Math.round(c.expiresAt * 1000);
-      if (earliest === null || ms < earliest) earliest = ms;
-    }
-  }
-  return { availableCount: Math.floor(count), earliestExpiresAt: earliest };
-}
-
-/** Normalize the main Codex app-server bucket into the chip's two known windows. */
-export function parseCodexRateLimitsResponse(value: unknown): StatusTelemetry | null {
-  if (!value || typeof value !== 'object') return null;
-  const response = value as RawCodexRateLimitsResponse;
-  const snapshot = response.rateLimitsByLimitId?.codex ?? response.rateLimits;
-  if (!snapshot || typeof snapshot !== 'object') return null;
-
-  const telemetry: StatusTelemetry = {};
-  for (const window of [snapshot.primary, snapshot.secondary]) {
-    if (!window || typeof window.usedPercent !== 'number' || !Number.isFinite(window.usedPercent)) continue;
-    if (window.windowDurationMins !== 300 && window.windowDurationMins !== 10_080) continue;
-    const resetsAt =
-      typeof window.resetsAt === 'number' && Number.isFinite(window.resetsAt) && window.resetsAt > 0
-        ? Math.round(window.resetsAt * 1000)
-        : 0;
-    const normalized = { usedPercentage: clampPct(window.usedPercent), resetAt: resetsAt };
-    if (window.windowDurationMins === 300) telemetry.fiveHour = normalized;
-    if (window.windowDurationMins === 10_080) telemetry.sevenDay = normalized;
-  }
-
-  const banked = parseCodexBankedResets(value);
-  if (banked) telemetry.bankedResets = banked;
-  return telemetry.fiveHour || telemetry.sevenDay ? telemetry : null;
 }
 
 /**

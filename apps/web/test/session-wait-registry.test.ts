@@ -3,8 +3,7 @@
  * wait primitives (`GET /api/sessions/:id/wait`, `.../wait-output`, and the
  * `wait` field on `POST .../input`). Plan: `docs/agent-control-plan.md`.
  *
- * The registry holds no IO and no Session reference, so everything here runs
- * against real (short) timers with no mocks beyond one clearTimeout spy.
+ * The registry holds no IO or Session reference, and uses real short deadlines.
  */
 import { describe, it, expect, vi } from 'vitest';
 import {
@@ -306,27 +305,29 @@ describe('SessionWaitRegistry: signal waits', () => {
     expect(reg.totalWaiterCount()).toBe(0);
   });
 
-  it('honors the exit-before-cancel ordering contract', async () => {
-    // The wiring must notify 'exit' BEFORE cancelAll, so an until=exit caller sees
-    // the signal rather than a bare ended.
+  it('reports an exit to matching waits and ends the remaining waiters', async () => {
     const reg = new SessionWaitRegistry();
     const promise = reg.waitForSignal('s1', { until: ['exit'], timeoutMs: 5000 });
-    reg.notifySignal('s1', 'exit');
-    expect(reg.cancelAll('s1')).toBe(0);
+    const remaining = reg.waitForSignal('s1', { until: ['stop'], timeoutMs: 5000 });
+    expect(reg.endSession('s1')).toBe(2);
     const result = await promise;
     expect(result.signal).toBe('exit');
     expect(result.ended).toBe(false);
+    expect(await remaining).toMatchObject({ signal: null, ended: true });
+    expect(reg.totalWaiterCount()).toBe(0);
   });
 
-  it('clears the timer when a signal resolves the wait', async () => {
+  it('releases an expired slot while the console event loop is blocked', async () => {
     const reg = new SessionWaitRegistry();
-    const spy = vi.spyOn(globalThis, 'clearTimeout');
-    const before = spy.mock.calls.length;
-    const promise = reg.waitForSignal('s1', { until: ['stop'], timeoutMs: 5000 });
-    reg.notifySignal('s1', 'stop');
-    await promise;
-    expect(spy.mock.calls.length).toBeGreaterThan(before);
-    spy.mockRestore();
+    const promise = reg.waitForSignal('s1', { until: ['stop'], timeoutMs: 10 });
+    const park = new Int32Array(new SharedArrayBuffer(4));
+    const deadline = performance.now() + 500;
+    while (reg.totalWaiterCount() !== 0 && performance.now() < deadline) {
+      Atomics.wait(park, 0, 0, 10);
+    }
+    expect(reg.totalWaiterCount()).toBe(0);
+    expect(reg.notifySignal('s1', 'stop')).toBe(0);
+    expect((await promise).timedOut).toBe(true);
   });
 
   it('echoes the effective timeout on every outcome', async () => {

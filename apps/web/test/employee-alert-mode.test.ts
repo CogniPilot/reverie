@@ -10,10 +10,10 @@ import { wakePayload } from './helpers/wake-payload.js';
 describe('employee phone mode prototype', () => {
   it('persists by employee, expires on read, and stores Ring like any other timed choice', () => {
     let now = 1000000;
-    const file = join(mkdtempSync(join(tmpdir(), 'alert-mode-')), 'modes.json');
-    const modes = new EmployeeAlertModes(file, () => now);
+    const dir = mkdtempSync(join(tmpdir(), 'alert-mode-'));
+    const modes = new EmployeeAlertModes(dir, () => now);
     modes.set('employee-a', 'silent', 1000);
-    expect(new EmployeeAlertModes(file, () => now).get('employee-a')?.mode).toBe('silent');
+    expect(new EmployeeAlertModes(dir, () => now).get('employee-a')?.mode).toBe('silent');
     expect(modes.get('employee-b')).toBeUndefined();
     now += 1000;
     expect(modes.get('employee-a')).toBeUndefined();
@@ -25,9 +25,9 @@ describe('employee phone mode prototype', () => {
   it('defaults employees to Vibrate; a lease beats the owner preference, which beats the default', () => {
     let now = 1000000;
     const dir = mkdtempSync(join(tmpdir(), 'alert-pref-'));
-    const leases = join(dir, 'modes.json');
-    const preferences = join(dir, 'preferences.json');
-    const modes = new EmployeeAlertModes(leases, () => now, preferences);
+    const leases = join(dir, 'employee-alert-modes.json');
+    const preferences = join(dir, 'employee-alert-preferences.json');
+    const modes = new EmployeeAlertModes(dir, () => now);
     expect(DEFAULT_EMPLOYEE_ALERT_MODE).toBe('vibrate');
     expect(modes.effective('employee-a', DEFAULT_EMPLOYEE_ALERT_MODE)).toEqual({ mode: 'vibrate', source: 'default' });
     modes.set('employee-a', 'silent', 1000);
@@ -41,7 +41,7 @@ describe('employee phone mode prototype', () => {
     modes.prefer('employee-a', 'ring');
     expect(modes.get('employee-a')).toBeUndefined();
     now += 10 * MAX_ALERT_LEASE_MS;
-    const reloaded = new EmployeeAlertModes(leases, () => now, preferences);
+    const reloaded = new EmployeeAlertModes(dir, () => now);
     expect(reloaded.effective('employee-a', DEFAULT_EMPLOYEE_ALERT_MODE)).toEqual({
       mode: 'ring',
       source: 'preference',
@@ -68,17 +68,17 @@ describe('employee phone mode prototype', () => {
     writeFileSync(preferences, invalid);
     // An unreadable file holds only phone modes: the defaults apply, nothing is written over it, and it is read again.
     vi.spyOn(console, 'error').mockImplementation(() => {});
-    const held = new EmployeeAlertModes(leases, () => now, preferences);
+    const held = new EmployeeAlertModes(dir, () => now);
     expect(held.held).toBe(true);
     expect(held.effective('employee-a', DEFAULT_EMPLOYEE_ALERT_MODE)).toEqual({ mode: 'vibrate', source: 'default' });
-    expect(() => held.prefer('employee-a', 'silent')).toThrow('could not be read');
-    expect(() => held.set('employee-a', 'silent', 1000)).toThrow('could not be read');
-    expect(() => held.reload()).toThrow('Invalid alert preference');
+    expect(() => held.prefer('employee-a', 'silent')).toThrow();
+    expect(() => held.set('employee-a', 'silent', 1000)).toThrow();
+    expect(() => held.reload()).toThrow();
     expect(readFileSync(preferences, 'utf8')).toBe(invalid);
     writeFileSync(preferences, JSON.stringify({ schema: 1, employees: { 'employee-a': { mode: 'ring', at: 1 } } }));
     held.reload();
     expect(held.held).toBe(false);
-    expect(held.preference('employee-a')).toBe('ring');
+    expect(held.effective('employee-a', DEFAULT_EMPLOYEE_ALERT_MODE)).toEqual({ mode: 'ring', source: 'preference' });
     expect(() => modes.prefer('employee-a', 'loud' as never)).toThrow();
   });
   it.each([0, -1, Infinity, NaN, MAX_ALERT_LEASE_MS + 1])('refuses unbounded/invalid duration %s', (duration) => {

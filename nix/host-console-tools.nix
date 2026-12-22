@@ -48,7 +48,7 @@ pkgs.rustPlatform.buildRustPackage {
   '';
   meta = {
     description = "Native memory and journal bridge plus the fixed installed MCP candidate, from one host build";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 }

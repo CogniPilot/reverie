@@ -1,110 +1,43 @@
 /** Read-only native source admission, independent of the disposable viewer.
  * A private source observation never grants STOP, CREATE or paid dispatch. */
-import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
+import { nativeOffice, type NativePlanSourceCapture, type NativePlanSourceProof, type NativePlanStopEffect } from './owner-auth/native-module.js';
 import { DockerEmployeeBinding, DockerEmployeeContinuationRecord } from './docker-employee-continuation-data.js';
-import { DockerEmployeeInspect, boxedOriginal, historicalBoxedInspect } from './docker-employee-engine-data.js';
-import { DockerEmployeeContinuationError, dockerContinuationDigest } from './docker-employee-continuation.js';
-import { parseWorkerClientReadback } from './worker-client-manifest.js';
-import { DOCKER_PROVIDER_VIEW_ENV, dockerPlanProviderSelection } from './docker-employee-provider-view-native.js';
+import { DockerEmployeeContinuationError } from './docker-employee-continuation.js';
+import { dockerPlanProviderSelection } from './docker-employee-provider-view-native.js';
 import { requireDockerEmployeeProviderView, type DockerEmployeeProviderView } from './docker-employee-engine.js';
 import type { SessionDocker } from './types/session.js';
 import type { DockerEngineCommand } from './docker-engine-command.js';
-import type { DockerPlanMoveSeed } from './docker-plan-move-data.js';
-
-/** Fixed bootstrap clears supplement the existing view protocol. A bare Docker
- * environment key removes it: an empty LD_SHOW_AUXV still enables loader output.
- * PackagedDockerEngineCommand passes only PATH/HOME, so the CLI cannot inherit
- * these keys from its own environment. No provider, write or signal is issued. */
-const DOCKER_PLAN_SOURCE_ENV = Object.freeze([
-  ...DOCKER_PROVIDER_VIEW_ENV,
-  ...[
-    'NODE_V8_COVERAGE',
-    'NODE_COMPILE_CACHE',
-    'NODE_REPL_EXTERNAL_MODULE',
-    'NODE_EXTRA_CA_CERTS',
-    'LD_DEBUG',
-    'LD_DEBUG_OUTPUT',
-    'LD_PROFILE',
-    'LD_TRACE_LOADED_OBJECTS',
-    'LD_SHOW_AUXV',
-    'LD_WARN',
-    'LD_VERBOSE',
-    'MALLOC_TRACE',
-  ].flatMap((key) => ['--env', key]),
-]);
-export const DOCKER_PLAN_INIT_PROGRAM = String.raw`const fs=require('node:fs');
-function refuse(){throw Error('Docker init identity unconfirmed');}
-if(fs.statfsSync('/proc').type!==0x9fa0)refuse();
-const status=fs.readFileSync('/proc/self/status','utf8');
-if(!/^NoNewPrivs:\s+1$/m.test(status)||!['CapInh','CapPrm','CapEff','CapAmb'].every(k=>new RegExp('^'+k+':\\s+0+$','m').test(status)))refuse();
-for(const path of ['/','/opt','/opt/reverie-worker-client','/opt/reverie-worker-client/bin']){const s=fs.lstatSync(path);if(!s.isDirectory()||s.uid!==0||(s.mode&0o022)!==0)refuse();}
-const file=fs.lstatSync('/opt/reverie-worker-client/bin/node');if(!file.isFile()||file.uid!==0||(file.mode&0o222)!==0||(file.mode&0o111)===0)refuse();
-function read(){const text=fs.readFileSync('/proc/1/stat','utf8'),end=text.lastIndexOf(') ');if(!text.startsWith('1 (')||end<0)refuse();const fields=text.slice(end+2).trim().split(/\s+/),ticks=fields[19];if(!/^[1-9][0-9]{0,19}$/.test(ticks||''))refuse();return ticks;}
-const a=read(),b=read();if(a!==b)refuse();process.stdout.write(JSON.stringify({startTicks:b})+'\n');`;
+import type { DockerPlanMoveJournalState, DockerPlanMoveSeed } from './docker-plan-move-data.js';
+import { PlanMoveError } from './plan-move.js';
 
 const origin = Symbol('actual Docker plan source observation');
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
-const sourceInspect = DockerEmployeeInspect.extend({
-  State: DockerEmployeeInspect.shape.State.extend({
-    Pid: z.number().int().nonnegative().max(2147483647),
-    Status: z.string().min(1).max(40),
-  }),
-});
-const nativeInit = z.object({ startTicks: z.string().regex(/^[1-9][0-9]{0,19}$/) }).strict();
+const SOURCE_UNCONFIRMED = 'DOCKER_PLAN_SOURCE_UNCONFIRMED';
 function refuse(): never {
-  throw new DockerEmployeeContinuationError('DOCKER_PLAN_SOURCE_UNCONFIRMED');
+  throw new DockerEmployeeContinuationError(SOURCE_UNCONFIRMED);
 }
-function subject(row: DockerEmployeeContinuationRecord) {
-  return {
-    employeeId: row.employeeId,
-    sessionId: row.request.sessionId,
-    sessionGeneration: row.request.sessionGeneration,
-    owner: row.owner,
-    sourceDigest: row.sourceDigest,
-    providerSourceDigest: row.version === 1 ? row.sourceDigest : row.providerSourceDigest,
-    onVacation: false,
-    desiredRunning: true,
-  };
-}
-/** How long a native observation of a plan move's source may be acted on. Its own reads run one after another; on a
- * busy machine they alone took more than the five seconds this once was, and every move was refused. */
-export const DOCKER_PLAN_PROOF_MS = 20_000;
 export class DockerPlanSourceProof {
-  readonly #rowDigest: string;
-  readonly #binding: DockerEmployeeBinding;
-  readonly #seen: DockerPlanMoveSeed['source']['observation'];
+  readonly #proof: NativePlanSourceProof;
   readonly #current: () => void;
-  readonly #at: number;
-  #revoked = false;
-  constructor(
-    token: symbol,
-    row: DockerEmployeeContinuationRecord,
-    binding: DockerEmployeeBinding,
-    seen: DockerPlanMoveSeed['source']['observation'],
-    current: () => void,
-    at: number
-  ) {
+  constructor(token: symbol, proof: NativePlanSourceProof, current: () => void) {
     if (token !== origin) refuse();
-    this.#rowDigest = dockerContinuationDigest(row);
-    this.#binding = Object.freeze(structuredClone(binding));
-    this.#seen = Object.freeze(structuredClone(seen));
+    this.#proof = proof;
     this.#current = current;
-    this.#at = at;
     Object.freeze(this);
   }
   require(row: DockerEmployeeContinuationRecord, binding: DockerEmployeeBinding): void {
-    if (this.#revoked) refuse();
+    if (this.#proof.revoked()) refuse();
     try {
       this.#current();
-      const age = performance.now() - this.#at;
-      if (age > DOCKER_PLAN_PROOF_MS) {
+      const { current, expiredAgeMs } = this.#proof.check(JSON.stringify(row), JSON.stringify(binding), performance.now());
+      if (expiredAgeMs != null) {
         // Static, bounded provenance only: never log row/binding, command,
         // environment, credentials or an arbitrary caught error. Revocation
         // below makes this a once-per-proof diagnostic, not a retry signal.
         try {
           console.warn('[docker-plan-source] proof expired', {
-            ageMs: Math.min(Math.floor(age), Number.MAX_SAFE_INTEGER),
+            ageMs: expiredAgeMs,
             stack: (new Error('[docker-plan-source] proof expired').stack ?? '')
               .split('\n')
               .slice(0, 9)
@@ -114,13 +47,11 @@ export class DockerPlanSourceProof {
         } catch {
           // Diagnostic transport failure must not replace the original refusal.
         }
-        refuse();
       }
-      if (age < 0 || this.#rowDigest !== dockerContinuationDigest(row) || !isDeepStrictEqual(binding, this.#binding))
-        refuse();
+      if (!current) refuse();
       this.#current();
     } catch (error) {
-      this.#revoked = true;
+      this.#proof.revoke();
       throw error;
     }
   }
@@ -129,7 +60,7 @@ export class DockerPlanSourceProof {
     binding: DockerEmployeeBinding
   ): DockerPlanMoveSeed['source']['observation'] {
     this.require(row, binding);
-    return structuredClone(this.#seen);
+    return JSON.parse(this.#proof.wire());
   }
 }
 Object.freeze(DockerPlanSourceProof.prototype);
@@ -164,107 +95,37 @@ export class DockerPlanSourceReader {
       refuse();
     }
   }
-  async #inspect(
-    row: DockerEmployeeContinuationRecord,
-    binding: DockerEmployeeBinding,
-    current: () => void
-  ): Promise<z.infer<typeof sourceInspect>> {
-    current();
-    const text = await this.#native(['container', 'inspect', binding.containerId]);
-    current();
-    let raw: z.infer<typeof sourceInspect>;
-    try {
-      raw = z.array(sourceInspect).length(1).parse(JSON.parse(text))[0]!;
-    } catch {
-      refuse();
-    }
-    const labels = raw.Config.Labels,
-      host = raw.HostConfig,
-      actual = boxedOriginal(
-        historicalBoxedInspect(raw, subject(row), this.#deployment, row.destination!),
-        subject(row),
-        this.#deployment,
-        true
-      );
-    if (
-      raw.Id !== binding.containerId ||
-      raw.Image !== binding.imageId ||
-      !isDeepStrictEqual(actual, row.destination) ||
-      labels?.['reverie.boxed.box'] !== this.#box ||
-      labels['reverie.boxed.operation'] !== binding.operationId ||
-      labels['reverie.boxed.generation'] !== String(binding.sessionGeneration) ||
-      labels['org.reverie.worker-client.manifest'] !== row.workerImage.clientManifestDigest ||
-      raw.State.Paused ||
-      raw.State.Restarting ||
-      raw.State.Dead ||
-      host.AutoRemove !== false ||
-      !isDeepStrictEqual(host.RestartPolicy, { Name: 'no', MaximumRetryCount: 0 }) ||
-      Number(raw.Config.User.split(':')[0]) === 0
-    )
-      refuse();
-    if (
-      raw.Mounts.some((m) =>
-        ['/opt/reverie-worker-client', '/opt/reverie-worker-tools', '/proc'].some(
-          (prefix) =>
-            m.Destination === '/' ||
-            m.Destination === prefix ||
-            prefix.startsWith(m.Destination + '/') ||
-            m.Destination.startsWith(prefix + '/')
-        )
-      )
-    )
-      refuse();
-    if (
-      raw.State.Running
-        ? raw.State.Pid <= 0
-        : raw.State.Pid !== 0 || !['created', 'exited'].includes(raw.State.Status ?? '')
-    )
-      refuse();
-    current();
-    return raw;
-  }
-  #checked(row: DockerEmployeeContinuationRecord, binding: DockerEmployeeBinding): void {
+  #checked(row: DockerEmployeeContinuationRecord, binding: DockerEmployeeBinding): NativePlanSourceCapture {
     try {
       DockerEmployeeContinuationRecord.parse(row);
       DockerEmployeeBinding.parse(binding);
-    } catch {
-      refuse();
-    }
-    if (
-      !row.destination ||
-      !['provider-issued', 'ready'].includes(row.phase) ||
-      binding.sessionId !== row.request.sessionId ||
-      binding.sessionGeneration !== row.request.sessionGeneration ||
-      binding.operationId !== row.request.operationId ||
-      binding.containerId !== row.destination.containerId ||
-      binding.imageId !== row.destination.imageId ||
-      binding.credentialId !== row.credentialId ||
-      binding.originalDigest !== dockerContinuationDigest(row.destination) ||
-      binding.policyDigest !== dockerContinuationDigest(row.policy)
-    )
-      refuse();
-  }
-  async #init(row: DockerEmployeeContinuationRecord, current: () => void): Promise<z.infer<typeof nativeInit>> {
-    current();
-    const text = await this.#native([
-      'exec',
-      ...DOCKER_PLAN_SOURCE_ENV,
-      row.destination!.containerId,
-      '/opt/reverie-worker-client/bin/node',
-      '--no-global-search-paths',
-      '--no-addons',
-      '--input-type=commonjs',
-      '-e',
-      DOCKER_PLAN_INIT_PROGRAM,
-    ]);
-    current();
-    if (Buffer.byteLength(text) > 4096) refuse();
-    try {
-      return nativeInit.parse(JSON.parse(text));
+      return nativeOffice().OfficePlanSourceCapture.bind(JSON.stringify(row), JSON.stringify(binding), this.#deployment, this.#box);
     } catch {
       refuse();
     }
   }
+  async #provider(row: DockerEmployeeContinuationRecord, binding: DockerEmployeeBinding, check: () => void): Promise<string> {
+    const view = await this.#view(row, check);
+    check();
+    requireDockerEmployeeProviderView(view, binding.sessionId, {
+      engine: 'docker',
+      containerName: binding.containerId,
+      image: binding.imageId,
+      owned: false,
+      daemonHost: 'unix:///run/reverie-engine/docker.sock',
+      continuation: {
+        apiUrl: this.#apiUrl,
+        operationId: binding.operationId,
+        employeeId: row.employeeId,
+        sessionGeneration: binding.sessionGeneration,
+        clientManifestDigest: row.workerImage.clientManifestDigest,
+        ...(row.version === 3 ? { planReplacement: dockerPlanProviderSelection(row.planReplacement) } : {}),
+      },
+    } as SessionDocker);
+    check();
+    return JSON.stringify(view.descriptor);
+  }
+
   async capture(
     row: DockerEmployeeContinuationRecord,
     binding: DockerEmployeeBinding,
@@ -272,97 +133,107 @@ export class DockerPlanSourceReader {
     force: boolean
   ): Promise<DockerPlanSourceProof> {
     current();
-    this.#checked(row, binding);
-    const rowDigest = dockerContinuationDigest(row);
+    const source = this.#checked(row, binding);
     const check = () => {
       current();
-      if (dockerContinuationDigest(row) !== rowDigest) refuse();
+      if (!source.matches(JSON.stringify(row), JSON.stringify(binding))) refuse();
     };
     await this.#image(row, check);
     check();
-    // Qualification may include preliminary native checks. All returned source
-    // facts are freshly sampled below, with the existing first/last bookends;
-    // their lifetime (`DOCKER_PLAN_PROOF_MS`) begins before that first dynamic sample.
-    const at = performance.now();
-    const first = await this.#inspect(row, binding, check);
-    if (!first.State.Running) {
-      const after = await this.#inspect(row, binding, check);
-      if (
-        after.State.Running ||
-        after.State.Pid !== 0 ||
-        first.State.Pid !== 0 ||
-        !isDeepStrictEqual(first.State, after.State)
-      )
-        refuse();
-      if (!force) refuse();
-      const proof = new DockerPlanSourceProof(
-        origin,
-        row,
-        binding,
-        { kind: 'stopped', terminalStateDigest: dockerContinuationDigest(after.State) },
-        check,
-        at
-      );
-      proof.require(row, binding);
-      return proof;
-    }
-    parseWorkerClientReadback(
-      await this.#native([
-        'exec',
-        binding.containerId,
-        '/opt/reverie-worker-client/bin/reverie',
-        'worker-client',
-        'status',
-        '--expected-digest',
-        row.workerImage.clientManifestDigest,
-      ]),
-      row.workerImage.clientManifestDigest
-    );
-    check();
-    const before = await this.#init(row, check);
-    let provider: { kind: 'observed'; viewDigest: string } | { kind: 'unobserved' } = { kind: 'unobserved' };
-    try {
-      const view = await this.#view(row, check);
-      check();
-      const d = view.descriptor;
-      requireDockerEmployeeProviderView(view, binding.sessionId, {
-        engine: 'docker',
-        containerName: binding.containerId,
-        image: binding.imageId,
-        owned: false,
-        daemonHost: 'unix:///run/reverie-engine/docker.sock',
-        continuation: {
-          apiUrl: this.#apiUrl,
-          operationId: binding.operationId,
-          employeeId: row.employeeId,
-          sessionGeneration: binding.sessionGeneration,
-          clientManifestDigest: row.workerImage.clientManifestDigest,
-          ...(row.version === 3
-            ? {
-                planReplacement: dockerPlanProviderSelection(row.planReplacement),
-              }
-            : {}),
-        },
-      } as SessionDocker);
-      check();
-      provider = { kind: 'observed', viewDigest: dockerContinuationDigest(d) };
-    } catch (error) {
-      check();
-      if (!force) throw error;
-    }
-    const after = await this.#inspect(row, binding, check),
-      last = await this.#init(row, check);
-    if (!after.State.Running || after.State.Pid !== first.State.Pid || !isDeepStrictEqual(before, last)) refuse();
-    const proof = new DockerPlanSourceProof(
-      origin,
-      row,
-      binding,
-      { kind: 'running', init: { pid: after.State.Pid, startTicks: last.startTicks }, provider },
-      check,
-      at
-    );
+    const observed = await this.#observe(source, row, binding, check, force);
+    const proof = new DockerPlanSourceProof(origin, observed, current);
     proof.require(row, binding);
     return proof;
+  }
+
+  async stopOriginal(
+    state: Readonly<DockerPlanMoveJournalState>,
+    current: () => void,
+    effect: (step: NativePlanStopEffect, requireCurrent: () => void) => Promise<void>
+  ): Promise<void> {
+    const { record, binding } = state.seed.source;
+    let failure: { cause: unknown } | undefined;
+    await nativeOffice().officeStopOriginalPlanSource(JSON.stringify(state), this.#deployment, this.#box, async (step) => {
+      try {
+        current();
+        if (step.action === 'read') {
+          const { action, arguments: args } = step.read;
+          const output = action === 'provider'
+            ? await this.#provider(record, binding, current).catch(() => {
+              current();
+              return null;
+            })
+            : await this.#readCurrent(args, current);
+          return output === null ? { kind: 'read' } : { kind: 'read', output };
+        }
+        if (step.action === 'qualify-image') {
+          await this.#image(record, current);
+        } else {
+          const requireCurrent = () => {
+            current();
+            if ('deadline' in step && !nativeOffice().officePlanStopObservationCurrent(step.deadline)) refuse();
+          };
+          requireCurrent();
+          await effect(step, requireCurrent);
+        }
+        current();
+        return { kind: 'acknowledged' };
+      } catch (cause) {
+        failure = { cause };
+        return { kind: 'refused' };
+      }
+    }).catch((error: unknown) => {
+      if (failure) throw failure.cause;
+      if (error instanceof Error && [SOURCE_UNCONFIRMED, 'DOCKER_PLAN_INIT_PROBE_UNSUPPORTED'].includes(error.message))
+        throw new DockerEmployeeContinuationError(error.message);
+      throw new PlanMoveError(error instanceof Error ? error.message : 'The original source stop is unconfirmed', 409);
+    });
+  }
+
+  async #observe(
+    source: NativePlanSourceCapture,
+    row: DockerEmployeeContinuationRecord,
+    binding: DockerEmployeeBinding,
+    check: () => void,
+    force: boolean
+  ): Promise<NativePlanSourceProof> {
+    let providerError: unknown;
+    let effectFailure: { cause: unknown } | undefined;
+    const proof = await source.observe(force, performance.now(), async ({ action, arguments: args }) => {
+      try {
+        check();
+        switch (action) {
+          case 'inspect':
+          case 'native-init':
+          case 'worker-client': return await this.#readCurrent(args, check);
+          case 'provider':
+            try {
+              return await this.#provider(row, binding, check);
+            } catch (error) {
+              check();
+              providerError = error;
+              return null;
+            }
+        }
+      } catch (cause) {
+        effectFailure = { cause };
+        throw cause;
+      }
+    }).catch((error: unknown) => {
+      if (effectFailure) throw effectFailure.cause;
+      if (error instanceof Error && [SOURCE_UNCONFIRMED, 'DOCKER_PLAN_INIT_PROBE_UNSUPPORTED'].includes(error.message))
+        throw new DockerEmployeeContinuationError(error.message);
+      throw error;
+    });
+    const observation: { kind: string } = JSON.parse(proof.wire());
+    if (observation.kind === 'provider-unavailable') throw providerError;
+    return proof;
+  }
+
+  async #readCurrent(args: readonly string[], check: () => void): Promise<string> {
+    const wire = await this.#native(args);
+    check();
+    return wire;
   }
 }
 Object.freeze(DockerPlanSourceReader.prototype);

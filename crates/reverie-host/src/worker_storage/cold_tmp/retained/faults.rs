@@ -12,6 +12,9 @@ thread_local! {static FAULT: std::cell::Cell<Option<Fault>>=const {std::cell::Ce
 pub(in crate::worker_storage) fn set(fault: Fault) {
     FAULT.with(|value| value.set(Some(fault)));
 }
+pub(crate) fn consumed() -> bool {
+    FAULT.with(|value| value.get().is_none())
+}
 pub(super) fn take(expected: Fault) -> bool {
     FAULT.with(|value| {
         if value.get() == Some(expected) {

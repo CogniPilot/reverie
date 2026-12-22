@@ -79,7 +79,7 @@ async function startServer() {
   serverProcess.stderr.on('data', (data) => {
     const msg = data.toString();
     // Log errors but don't exit - let the startup check handle port conflicts
-    if (!msg.includes('DeprecationWarning') && !msg.includes('[RalphTracker]') && !msg.includes('[Server] Restored')) {
+    if (!msg.includes('DeprecationWarning') && !msg.includes('[Server] Restored')) {
       console.log('Server stderr:', msg.trim());
     }
   });

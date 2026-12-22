@@ -7,26 +7,114 @@ import { officeRouteActionReceipt, type BrowserRouteObservation } from '../owner
 const FD = 4;
 const MAX_FRAME = 16 * 1024 + 128;
 const MAX_ACCOUNT_READ_REPLY = 64 * 1024;
+
+/**
+ * The bytes of the front's session lane. A read blocks until at least one byte arrives; it returns 0 once the lane
+ * has closed and throws an error whose code is EAGAIN when the front has not replied within the lane's deadline.
+ */
+export interface SessionWire {
+  read(buffer: Buffer, offset: number, length: number): number;
+  write(buffer: Buffer, offset: number, length: number): number;
+  close(): void;
+}
+
+/** The front's own child: the descriptor it inherited, whose socket carries the deadline. */
+const inherited: SessionWire = {
+  read: (buffer, offset, length) => readSync(FD, buffer, offset, length, null),
+  write: (buffer, offset, length) => writeSync(FD, buffer, offset, length),
+  close: () => closeSync(FD),
+};
+let wire = inherited;
 let failed = false;
+let pending: PendingReply | undefined;
+let reportedReadTimeout = false;
+
+interface PendingReply {
+  buffer: Buffer;
+  offset: number;
+  phase: 'length' | 'body';
+}
+
+// The socket deadline makes these syscalls interruptible when a child exits.
+// EINTR reports no byte progress, so resume at the same offset.
+function retryInterrupted(operation: () => number): number {
+  for (;;) {
+    try {
+      return operation();
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'EINTR')) throw error;
+    }
+  }
+}
 
 function writeAll(buffer: Buffer): void {
   let offset = 0;
   while (offset < buffer.length) {
-    const n = writeSync(FD, buffer, offset, buffer.length - offset);
+    const n = retryInterrupted(() => wire.write(buffer, offset, buffer.length - offset));
     if (n === 0) throw new Error('Owner session channel closed');
     offset += n;
   }
 }
 
-function readExact(length: number): Buffer {
-  const buffer = Buffer.alloc(length);
-  let offset = 0;
-  while (offset < length) {
-    const n = readSync(FD, buffer, offset, length - offset, null);
+function readPart(reply: PendingReply): void {
+  while (reply.offset < reply.buffer.length) {
+    const n = retryInterrupted(() => wire.read(reply.buffer, reply.offset, reply.buffer.length - reply.offset));
     if (n === 0) throw new Error('Owner session channel closed');
-    offset += n;
+    reply.offset += n;
   }
-  return buffer;
+}
+
+function readReply(reply: PendingReply): Buffer {
+  try {
+    if (reply.phase === 'length') {
+      readPart(reply);
+      const size = reply.buffer.readUInt32BE();
+      if (!size || size > MAX_ACCOUNT_READ_REPLY) throw new Error('Invalid owner session frame size');
+      reply.buffer = Buffer.alloc(size);
+      reply.offset = 0;
+      reply.phase = 'body';
+    }
+    readPart(reply);
+  } catch (error) {
+    // The socket's receive timeout reports EAGAIN. Resume at the byte already
+    // reached and discard that response before another request is sent.
+    if (error instanceof Error && 'code' in error && error.code === 'EAGAIN') {
+      if (!reportedReadTimeout) {
+        reportedReadTimeout = true;
+        console.warn('reverie: private owner session reply timed out (%s)', reply.phase);
+      }
+      throw new Error('Owner session channel unavailable');
+    }
+    throw failChannel('read');
+  }
+  pending = undefined;
+  return reply.buffer;
+}
+
+function failChannel(phase: 'read' | 'write'): Error {
+  failed = true;
+  pending = undefined;
+  try { wire.close(); } catch { /* The descriptor already disappeared. */ }
+  console.error('reverie: private owner session channel failed (%s)', phase);
+  return new Error('Owner session channel unavailable');
+}
+
+/**
+ * Reach the front's session lane through `next` instead of the inherited descriptor, with a fresh lane state. A
+ * server that runs outside the front's own child process has no fd 4: a test that keeps the server in its own
+ * process relays the lane (test/helpers/front.ts). The returned function puts the inherited descriptor back.
+ */
+export function useOwnerSessionWire(next: SessionWire): () => void {
+  const fresh = (selected: SessionWire) => {
+    wire = selected;
+    failed = false;
+    pending = undefined;
+    reportedReadTimeout = false;
+  };
+  fresh(next);
+  return () => {
+    if (wire === next) fresh(inherited);
+  };
 }
 
 export function ownerSessionsInFront(): boolean {
@@ -46,31 +134,10 @@ export function changeOfficeBrowserAccess(scope: string, active: boolean): void 
   accessChangeReceipt.parse(dispatch({ accessChange: { scope, active } }));
 }
 
-interface OfficeIdentityQuery {
-  token: string | undefined;
-  mixedIdentity: boolean;
-  crossSite: boolean;
-  blockedScopes: string[];
-  primaryName?: string;
-  primaryAvatar?: string;
-}
-
 const person = z.object({
   id: z.string(), username: z.string(), name: z.string(),
   role: z.enum(['owner', 'limited']), primary: z.boolean(), avatar: z.string().optional(),
 });
-
-const IdentityReceipt = z.union([
-  z.object({
-    status: z.literal(200),
-    data: z.object({ person }),
-  }),
-  z.object({ status: z.union([z.literal(401), z.literal(403), z.literal(503)]), error: z.string() }),
-]);
-
-export function dispatchOfficeIdentity(identity: OfficeIdentityQuery): z.infer<typeof IdentityReceipt> {
-  return IdentityReceipt.parse(dispatch({ identity }));
-}
 
 const accountStatus = z.strictObject({
   configured: z.boolean(), setupAvailable: z.boolean(), signedIn: z.boolean(),
@@ -81,24 +148,14 @@ const accountStatus = z.strictObject({
 
 export type AccountStatus = z.infer<typeof accountStatus>;
 export type AccountDevices = z.infer<typeof deviceList>;
-export interface AccountReadProof { mixedIdentity: boolean; crossSite: boolean }
-
-interface AccountReadQuery extends AccountReadProof {
-  token?: string;
-  blockedScopes: string[];
-  primaryProfile?: { name?: string; avatar?: string };
-}
-
 const readError = z.strictObject({ status: z.union([z.literal(401), z.literal(403), z.literal(503)]), error: z.string() });
 const statusRead = z.union([z.strictObject({ status: z.literal(200), data: accountStatus }), readError]);
-const deviceRead = z.union([z.strictObject({ status: z.literal(200), data: deviceList }), readError]);
 
-export function dispatchAccountStatus(account: AccountReadQuery) {
-  return statusRead.parse(dispatch({ accountRead: { ...account, view: 'status' } }, MAX_ACCOUNT_READ_REPLY));
-}
-
-export function dispatchAccountDevices(account: AccountReadQuery) {
-  return deviceRead.parse(dispatch({ accountRead: { ...account, view: 'devices' } }, MAX_ACCOUNT_READ_REPLY));
+/** The account flags a signed-out caller sees, which say whether first setup is open. */
+export function dispatchPublicAccountStatus(blockedScopes: string[]) {
+  return statusRead.parse(dispatch(
+    { accountRead: { mixedIdentity: false, crossSite: false, blockedScopes, view: 'status' } }, MAX_ACCOUNT_READ_REPLY,
+  ));
 }
 
 export type OfficeBrowserView = 'session' | { identity: { name?: string; avatar?: string } } | { admission: BrowserRouteObservation };
@@ -114,14 +171,6 @@ const BrowserReceipt = z.discriminatedUnion('outcome', [
 
 export function dispatchOfficeBrowser(token: string, blockedScopes: string[], touch: boolean, view: OfficeBrowserView) {
   return BrowserReceipt.parse(dispatch({ browser: { token, blockedScopes, touch, view } }));
-}
-
-const LogoutReceipt = z.discriminatedUnion('outcome', [
-  z.object({ outcome: z.literal('crossOrigin') }),
-  z.object({ outcome: z.literal('revoked'), scopes: z.array(z.string()).max(25) }),
-]);
-export function revokeOfficeBrowser(token: string, sameOrigin: boolean) {
-  return LogoutReceipt.parse(dispatch({ logout: { token, sameOrigin } }));
 }
 
 const BrowserStreamReceipt = z.discriminatedUnion('outcome', [
@@ -145,16 +194,19 @@ function dispatch(message: object, replyLimit = MAX_FRAME): unknown {
   if (!body.length || body.length > MAX_FRAME) throw new Error('Invalid owner session request size');
   const prefix = Buffer.alloc(4);
   prefix.writeUInt32BE(body.length);
+  if (pending) readReply(pending);
   try {
     writeAll(prefix);
     writeAll(body);
-    const size = readExact(4).readUInt32BE();
-    if (!size || size > replyLimit) throw new Error('Invalid owner session reply size');
-    return JSON.parse(readExact(size).toString('utf8')) as unknown;
   } catch {
-    // Once a frame is incomplete, the stream cannot be used for another request.
-    failed = true;
-    try { closeSync(FD); } catch { /* The descriptor already disappeared. */ }
-    throw new Error('Owner session channel unavailable');
+    throw failChannel('write');
+  }
+  pending = { buffer: Buffer.alloc(4), offset: 0, phase: 'length' };
+  const reply = readReply(pending);
+  if (reply.length > replyLimit) throw new Error('Invalid owner session reply size');
+  try {
+    return JSON.parse(reply.toString('utf8')) as unknown;
+  } catch {
+    throw new Error('Invalid owner session reply encoding');
   }
 }

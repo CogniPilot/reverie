@@ -135,7 +135,10 @@ impl Command {
     }
 
     pub fn authorize(&self, observations: &str) -> Result<()> {
-        let access = IssueAccess::parse(observations)?;
+        self.admit(&IssueAccess::parse(observations)?)
+    }
+
+    pub(in crate::board_state) fn admit(&self, access: &IssueAccess) -> Result<()> {
         if self.kind == Kind::Review || access.can_manage() || access.is_assignee() {
             return Ok(());
         }

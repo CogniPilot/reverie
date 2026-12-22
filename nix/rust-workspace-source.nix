@@ -1,5 +1,5 @@
 # Project one complete workspace-crate closure and its locked dependencies.
-# Callers list required crate directories; Cargo still validates that closure.
+# Select workspace dependency sources from the same lockfile closure as the packages.
 { pkgs, src, members, vendors ? [] }:
 let
   lib = pkgs.lib;
@@ -16,7 +16,7 @@ let
         ("crates/${name}" + lib.removePrefix (toString crateRoot) (toString path)) type;
     };
     manifest = builtins.fromTOML (builtins.readFile (original + "/crates/${name}/Cargo.toml"));
-  }) members;
+  }) workspaceMembers;
   vendorPaths = map (name: let crateRoot = original + "/vendor/${name}"; in {
     inherit name;
     path = builtins.path {
@@ -59,18 +59,28 @@ let
     startSet = map (name: entry (dependency name)) members;
     operator = item: map (name: entry (dependency name)) (item.package.dependencies or []);
   };
+  isWorkspaceDependency = { package, ... }:
+    !(package ? source)
+    && !(builtins.elem package.name members)
+    && builtins.pathExists (original + "/crates/${package.name}/Cargo.toml");
+  workspaceMembers = members ++ lib.sort builtins.lessThan (lib.unique (
+    map (item: item.package.name) (builtins.filter isWorkspaceDependency closure)
+  ));
   lockFile = (pkgs.formats.toml {}).generate "rust-workspace-Cargo.lock" {
     inherit (lock) version;
     package = map (item: item.package) (lib.sort (a: b: a.key < b.key) closure);
   };
   cargoManifest = (pkgs.formats.toml {}).generate "rust-workspace-Cargo.toml" {
     workspace = {
-      members = map (name: "crates/${name}") members;
+      members = map (name: "crates/${name}") workspaceMembers;
       inherit (manifest.workspace) resolver package lints;
       dependencies = lib.filterAttrs (name: _: builtins.elem name inheritedNames)
         manifest.workspace.dependencies;
     } // lib.optionalAttrs (vendors != []) { exclude = map (name: "vendor/${name}") vendors; };
     inherit (manifest) profile;
+  };
+  claudeLaunch = builtins.path {
+    path = original + "/apps/web/src/config/cli-registry/claude-launch.json";
   };
 in
 assert members != [] && builtins.length (lib.unique members) == builtins.length members;
@@ -85,6 +95,9 @@ assert lib.all (name: builtins.hasAttr name manifest.workspace.dependencies) inh
     cp ${cargoManifest} "$out/Cargo.toml"
     cp ${lockFile} "$out/Cargo.lock"
     ${lib.concatMapStringsSep "\n" (crate: ''cp -r ${crate.path} "$out/crates/${crate.name}"'') crates}
+  '' + lib.optionalString (builtins.elem "reverie-contracts" workspaceMembers) ''
+    mkdir -p "$out/apps/web/src/config/cli-registry"
+    cp ${claudeLaunch} "$out/apps/web/src/config/cli-registry/claude-launch.json"
   '' + lib.optionalString (vendors != []) ''
       mkdir -p "$out/vendor"
       ${lib.concatMapStringsSep "\n" (vendor: ''cp -r ${vendor.path} "$out/vendor/${vendor.name}"'') vendorPaths}

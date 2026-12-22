@@ -16,7 +16,7 @@ page says so and names the setting.
 | **Header, right**  | Status chips and panel buttons, most of them off by default.                            |
 | **Center**         | The terminal for the active session, or the home screen when nothing is selected.        |
 | **Bottom toolbar** | Run, Stop, Run Shell, the case picker, and the instance counter.                         |
-| **Overlays**       | Panels and modals: Respawn, Cron, Subagents, File Viewer, Settings.                      |
+| **Overlays**       | Panels and modals: Cron, Subagents, File Viewer, Settings.                               |
 
 ## Session list layout
 
@@ -114,7 +114,7 @@ across devices) and a tab that still carries its generated name, such as `w3-mya
 title from the first real prompt you submit, keeping the prefix: `w3-myapp: fix the login
 redirect`. The strip shows the title and keeps the prefix in the tooltip, and the next
 session in that case still counts up to `w4-myapp`. It happens once per session, only for
-prompts you type or send through the input API (never a Ralph, respawn, cron or approval
+prompts you type or send through the input API (never a cron or approval
 answer), and never for shells. Slash commands such as `/clear` do not become titles; the
 next prompt gets its turn. A name you set yourself, before or after, is never touched. The
 title is derived locally from the prompt's first sentence; no text leaves the machine.
@@ -277,9 +277,7 @@ Two extras depending on the device:
 
 | Panel            | Opened from                       | Covered in                                                       |
 | ---------------- | --------------------------------- | ---------------------------------------------------------------- |
-| Respawn          | Session Options                    | [Keeping Agents Running](Keeping-Agents-Running)                  |
-| Ralph            | Session Options                    | [Autonomous Loops](Autonomous-Loops)                              |
-| Orchestrator     | Toolbar                            | [Autonomous Loops](Autonomous-Loops)                              |
+| Limits           | Session Options                    | [Keeping Agents Running](Keeping-Agents-Running)                  |
 | Cron             | Bottom toolbar ⏰ (opt-in)         | [Cron Jobs](Cron-Jobs)                                            |
 | Subagents        | Automatic while agents run         | [Watching Agents Work](Watching-Agents-Work)                      |
 | Ultracode        | Header (opt-in)                    | [Watching Agents Work](Watching-Agents-Work)                      |

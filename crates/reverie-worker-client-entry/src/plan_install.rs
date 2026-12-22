@@ -1,10 +1,12 @@
 //! Fixed account-generation installation; no provider dispatch or host authority.
 #![forbid(unsafe_code)]
+pub(super) mod account_status;
 mod args;
 mod context;
 mod files;
 mod generation;
 mod input;
+pub(super) mod source_read;
 mod wire;
 use crate::install::{Failure, Result, join};
 pub(super) struct Arguments(args::Arguments);

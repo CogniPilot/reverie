@@ -6,6 +6,24 @@
  */
 
 import { describe, it, expect } from 'vitest';
+import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
+import type { Session } from '../src/session.js';
+
+it('keeps live session object identity and Map iteration across registration changes', () => {
+  const live = new LiveSessionMap();
+  const first = { id: 'first' } as Session;
+  const second = { id: 'second' } as Session;
+  const updatedSecond = { id: 'second' } as Session;
+  live.set(first.id, first).set(second.id, second);
+  const entries = live.entries();
+  expect(entries.next().value?.[1]).toBe(first);
+  expect(live.delete(first.id)).toBe(true);
+  live.set(second.id, updatedSecond).set(first.id, first);
+  expect(live.get(second.id)).toBe(updatedSecond);
+  expect(entries.next().value?.[1]).toBe(updatedSecond);
+  expect(entries.next().value?.[1]).toBe(first);
+  expect(entries.next().done).toBe(true);
+});
 
 describe('Session State Management', () => {
   describe('Session Mode Validation', () => {

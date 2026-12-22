@@ -14,9 +14,8 @@ pkgs.rustPlatform.buildRustPackage {
   cargoLock.lockFile = workspace.lockFile;
   cargoBuildFlags = [ "-p" "reverie-laptop-tools" ];
   cargoTestFlags = [ "-p" "reverie-laptop-tools" ];
-  REVERIE_TEST_MKFIFO = "${pkgs.coreutils}/bin/mkfifo";
   doCheck = true;
-  postInstall = ''
+  postInstall = (import ./project-license-files.nix { inherit src; destination = "$out/share/licenses/reverie-laptop-tools"; }) + ''
     notices="$out/share/doc/reverie-laptop-tools"
     mkdir -p "$notices"
     cp ${sourceFile "THIRD_PARTY_NOTICES.md"} "$notices/THIRD_PARTY_NOTICES.md"
@@ -27,7 +26,7 @@ pkgs.rustPlatform.buildRustPackage {
   '';
   meta = {
     description = "Native laptop development environment cache, tool launchers and Cargo defaults";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 }

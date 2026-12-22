@@ -17,6 +17,7 @@ import {
   SESSION_MAX_MS,
 } from '../src/owner-auth/service.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import {
   registerOwnerPolicy,
   classify,
@@ -60,7 +61,8 @@ describe('owner sign-in', () => {
       },
       now: () => clock,
     });
-    registerOwnerRoutes(app, service, false);
+    registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
     app.get('/api/sessions', async () => ({ success: true, data: 'list' }));
     app.put('/api/settings', async () => ({ success: true, data: 'changed' }));
     app.put('/api/company/employees/:id/session', async () => ({ success: true, data: 'bound' }));

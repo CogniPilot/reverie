@@ -17,6 +17,9 @@
  * owner switched that kind of step off in the company settings.
  */
 
+import { CROSS_ACCOUNT_OWNER_ACTION, type DecisionAge } from './session-first-run-screens.js';
+import { nativeOffice } from './owner-auth/native-module.js';
+
 /** Closed set. `needs-owner` covers every recognized state that only a person (or a granted agent) may settle. */
 export type SupervisorCondition =
   | 'healthy'
@@ -430,6 +433,7 @@ export interface SupervisorObservation {
        * fresh start shows the same menu until then.
        */
       readonly resetAt?: number;
+      readonly decisionAge?: DecisionAge;
     };
     /**
      * The office can never type into this terminal again: an input it may have sent was never confirmed, and
@@ -631,22 +635,11 @@ export function readTerminalTurn(
 }
 
 /**
- * What Claude shows on the last rows of its pane once its sign-in was refused: the footer above its composer, or
- * the error line of the turn that just ended (Stan's pane on 2026-12-06 showed only the second).
- */
-const SIGNED_OUT_FOOTER = /Not logged in · Run \/login|Login expired · Please run \/login/;
-const SIGNED_OUT_ROWS = 8;
-
-/**
  * Does an idle pane say its agent is not signed in? Only the last rows count, where the client writes it after the
  * turn that failed; words further up are history or a quote. False when the pane could not be read.
  */
 export function readSignedOutPane(screen: string | null | undefined): boolean {
-  if (!screen) return false;
-  // eslint-disable-next-line no-control-regex
-  const rows = screen.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '').split('\n');
-  while (rows.length && !rows.at(-1)!.trim()) rows.pop();
-  return rows.slice(-SIGNED_OUT_ROWS).some((row) => SIGNED_OUT_FOOTER.test(row));
+  return !!screen && nativeOffice().officePaneSignedOut(screen);
 }
 
 /** An office terminal that can also say which provider start-up screen its pane is parked on. */
@@ -658,6 +651,7 @@ export interface SupervisedScreenTerminal extends SupervisedTerminal {
     readonly answering: boolean;
     readonly shown?: 'widget' | 'launch' | 'words';
     readonly resetAt?: number;
+    readonly decisionAge?: DecisionAge;
   } | null;
 }
 
@@ -694,6 +688,9 @@ export function readParkedScreen(
       answering: screen.answering,
       proof: screen.shown,
       ...(screen.resetAt === undefined ? {} : { resetAt: screen.resetAt }),
+      ...(screen.kind === 'decision' && screen.shown === 'widget' && screen.decisionAge
+        ? { decisionAge: screen.decisionAge }
+        : {}),
     },
   };
 }
@@ -943,6 +940,15 @@ const CODES: Readonly<Record<string, readonly [SupervisorCodeKind, string]>> = {
     "The container engine could not give {name}'s laptop the GPU, so it did not start. The office makes it again without the GPU.",
   ],
   DOCKER_CONTINUATION_DESTINATION_UNCONFIRMED: ['rebuild', "{name}'s laptop container cannot be found."],
+  // A create or a start recorded as issued that left nothing behind: the request sent again issues it again.
+  DOCKER_CONTINUATION_DESTINATION_NOT_CREATED: [
+    'retry',
+    "{name}'s new laptop was asked for and not made yet; the office asks for it again.",
+  ],
+  DOCKER_CONTINUATION_START_NOT_ISSUED: [
+    'retry',
+    "{name}'s new laptop was made and never started; the office starts it again.",
+  ],
   DOCKER_CONTINUATION_DESTINATION_NOT_STOPPED: [
     'rebuild',
     "{name}'s new laptop was already running before the office started it.",
@@ -1325,6 +1331,8 @@ function continueMoveGate(
   // spent against that, and the wait has no end of its own (see `abandonMoveGate`).
   const pool = poolWait(observed, now, policy);
   if (pool) return pool;
+  // No continue signs the new session in; the move is closed instead (`targetSignedOut`).
+  if (targetSignedOut(observed)) return { kind: 'skip' };
   // A move whose new laptop is up is finished between its agent's turns: see `moveTargetUp`.
   const up = moveTargetUp(observed);
   if (up === 'idle') return { kind: 'ok' };
@@ -1365,11 +1373,27 @@ function moveTargetUp(observed: SupervisorObservation): 'working' | 'idle' | 'un
   if (!move?.docker || move.targetBound !== true || move.phase !== 'recovery-required') return undefined;
   if (session.providerHealth === 'dead' || session.runtimeHealth === 'dead' || session.startupScreen) return undefined;
   // An agent that is not signed in is not up: no continue gets it past that, and the sign-in repair skips an
-  // employee whose move is open. Such a move is closed on the usual times, after which the repair reaches the
-  // laptop (Stan, 2026-12-06: held more than two hours at "Login expired").
+  // employee whose move is open. Such a move is closed at once (`targetSignedOut`), after which the repair reaches
+  // the laptop (Stan, 2026-12-06: held more than two hours at "Login expired").
   if (session.signedOut) return undefined;
   if (session.available && (session.turn === 'working' || session.turn === 'idle')) return session.turn;
   return session.providerHealth === 'healthy' ? 'unread' : undefined;
+}
+
+/**
+ * A held laptop move published its new session, the employee works there, and the agent there is signed out: its
+ * pane says so (`readSignedOutPane`), or it sits at the provider's sign-in screen. The move kept its own copy of the
+ * sign-in in the candidate, which no later sign-in at the office reaches, so no continue finishes it, and the
+ * laptop's sign-in repair waits for every open move. Such a move is closed at once, without the times a held move
+ * is otherwise given and without a continue of this process first: the employee stays on the new session, and the
+ * sign-in repair, which keeps the conversation, takes it from there. Otto, 2026-12-19: his move waited more than
+ * four hours for the next round of repair steps at "Login expired" while the plan was signed in at the office.
+ */
+function targetSignedOut(observed: SupervisorObservation): boolean {
+  const move = observed.move,
+    session = observed.session;
+  if (!move?.docker || move.targetBound !== true || move.phase !== 'recovery-required') return false;
+  return session.signedOut === true || session.startupScreen?.kind === 'credential';
 }
 
 /**
@@ -1415,6 +1439,7 @@ function abandonMoveGate(
   // times start again once the pool is back.
   const pool = move.docker ? poolWait(observed, now, policy) : undefined;
   if (pool) return pool;
+  if (targetSignedOut(observed)) return { kind: 'ok' };
   // A move whose new laptop is up is never closed: it is continued between its agent's turns (`moveTargetUp`).
   if (moveTargetUp(observed)) return { kind: 'skip' };
   const outside = move.docker ? moveCauseOutside(observed) : undefined,
@@ -1830,6 +1855,8 @@ function withHandoff(observed: SupervisorObservation, base: SupervisorClassifica
 const SCREEN_PROBLEM = 'screen:';
 /** The code of an agent stopped at the provider's usage-limit menu, short of its composer. */
 export const USAGE_LIMIT_SCREEN = 'usage-limit-screen';
+/** The code of an agent stopped at a provider question that is the owner's to answer. */
+export const OWNER_DECISION_SCREEN = 'owner-decision-screen';
 
 /**
  * The problem a history names is an agent parked on a provider start-up screen, which the office proved by more than
@@ -1862,6 +1889,14 @@ function classifyAlone(observed: SupervisorObservation): SupervisorClassificatio
       });
     if (screen.kind === 'first-run' && screen.answering)
       return classified('waiting-first-run-screen', `${name} is starting: the office is answering ${screen.label}.`);
+    // A choice that is the owner's (Claude's question about a conversation from another account). Starting the agent
+    // again shows it again, and an Enter would pick its default, which ends the agent: the owner is asked.
+    if (screen.kind === 'decision')
+      return classified('needs-owner', `${name} is waiting at ${screen.label}. That choice is the owner's.`, {
+        code: OWNER_DECISION_SCREEN,
+        fingerprint,
+        needsHuman: CROSS_ACCOUNT_OWNER_ACTION,
+      });
     if (screen.resetAt !== undefined)
       return classified(
         'stuck-first-run-screen',
@@ -1891,6 +1926,7 @@ function classifyAlone(observed: SupervisorObservation): SupervisorClassificatio
     );
   }
   const laptop = classifyLaptop(observed);
+  if (laptop.condition === 'healthy' && observed.session.signedOut) return signedOutAgent(observed);
   // What decides the repair is said first. The code and the problem's clock stay those of the lost terminal.
   return terminalHeldForGood(observed, laptop.condition)
     ? {
@@ -1900,6 +1936,23 @@ function classifyAlone(observed: SupervisorObservation): SupervisorClassificatio
           'current turn has ended.',
       }
     : laptop;
+}
+
+/** The problem of an agent whose pane says it is signed out (`signedOutAgent`). */
+const SIGNED_OUT_PROBLEM = 'signed-out';
+
+/**
+ * An agent in a laptop that is otherwise in order, whose idle pane says its sign-in was refused
+ * (`readSignedOutPane`). It is never healthy, whatever its provider's health says: the agent runs and takes no turn.
+ * It takes the path of a sign-in screen: the plan's sign-in is put into the laptop, and the agent is started again
+ * between its turns (`signedOutGate`). Only a plan that is signed in nowhere is said to a person.
+ */
+function signedOutAgent(observed: SupervisorObservation): SupervisorClassification {
+  return classified('needs-sign-in', `${observed.name}'s agent is signed out: its sign-in was refused.`, {
+    code: observed.planSignedIn === false ? 'plan-signed-out' : 'signed-out-pane',
+    fingerprint: SIGNED_OUT_PROBLEM,
+    ...(observed.planSignedIn === false ? { needsHuman: signedOutAtOffice(observed) } : {}),
+  });
 }
 
 /** What is said while the office itself is signed out of the plan. Information: the office goes on trying. */
@@ -2370,6 +2423,8 @@ function parkedScreenGate(
   if (relaunch && (!flags.relaunchAvailable || observed.laptop.record?.version === 3)) return { kind: 'skip' };
   if (screen.kind === 'credential' && signedInNowhere(observed, history))
     return relaunch ? { kind: 'skip' } : { kind: 'human', needsHuman: signedOutEverywhere(observed) };
+  // Neither a fresh start nor a new laptop answers the owner's choice; both would only meet it again.
+  if (screen.kind === 'decision') return relaunch ? { kind: 'skip' } : { kind: 'human', needsHuman: CROSS_ACCOUNT_OWNER_ACTION };
   // A fresh start meets the same menu until the limit resets. The plan fallback moves the employee to a plan with
   // room meanwhile (plan-fallback.ts reads the same limit off this screen); nothing here would help before then.
   if (screen.resetAt !== undefined && now < screen.resetAt)
@@ -2389,6 +2444,33 @@ function parkedScreenGate(
   return relaunch && between.kind === 'ok' && !between.preconditions?.includes('agent-parked-at-screen')
     ? { kind: 'wait', waitingFor: HELD_INPUT_WAIT.unknown }
     : between;
+}
+
+/**
+ * Starting an agent again whose pane says it is signed out (`signedOutAgent`), once the plan's sign-in was put into
+ * its laptop: a relaunch where the office can do that, otherwise a rebuild, which keeps the home directory and
+ * continues the saved conversation. The agent reached its composer, so this is the rule of every laptop an agent
+ * runs in: between its turns (`betweenTurnsGate`), proved again by the step. Rebuilds are only spaced out by the
+ * limit per day, as for a parked agent: the agent loses nothing to the try, and takes no turn without it. A plan
+ * that is signed in nowhere is not restarted, as at the sign-in screen.
+ */
+function signedOutGate(
+  action: 'relaunch-provider' | 'rebuild-laptop',
+  observed: SupervisorObservation,
+  history: SupervisorHistory,
+  flags: SupervisorFlags,
+  now: number,
+  policy: SupervisorPolicy
+): Gate {
+  if (!observed.boxed || moveOwnsLaptop(observed.move)) return { kind: 'skip' };
+  const relaunch = action === 'relaunch-provider';
+  if (relaunch && (!flags.relaunchAvailable || observed.laptop.record?.version === 3)) return { kind: 'skip' };
+  if (signedInNowhere(observed, history))
+    return relaunch ? { kind: 'skip' } : { kind: 'human', needsHuman: signedOutEverywhere(observed) };
+  const limit = relaunch
+    ? undefined
+    : spacedRebuildLimit(observed, history, now, policy, REBUILD_RUNNING_BY_HAND, 'whose agent is signed out');
+  return limit ?? betweenTurnsGate(observed, history, now, policy, ['agent-between-turns']);
 }
 
 /**
@@ -2912,13 +2994,14 @@ function gate(
         flags.signInRepairAvailable === true &&
         observed.boxed &&
         !moveOwnsLaptop(observed.move) &&
-        observed.session.startupScreen?.kind === 'credential' &&
+        (observed.session.startupScreen?.kind === 'credential' || base?.fingerprint === SIGNED_OUT_PROBLEM) &&
         !signInAnswered(observed, history)
         ? { kind: 'ok' }
         : { kind: 'skip' };
     case 'relaunch-provider':
       // An agent on a start-up screen is started again only on proof that it is parked there.
       if (observed.session.startupScreen) return parkedScreenGate(action, observed, history, flags, now, policy);
+      if (base?.fingerprint === SIGNED_OUT_PROBLEM) return signedOutGate(action, observed, history, flags, now, policy);
       return flags.relaunchAvailable && observed.laptop.record?.version !== 3 ? { kind: 'ok' } : { kind: 'skip' };
     case 'abandon-move':
       return abandonMoveGate(observed, history, now, policy);
@@ -2928,6 +3011,7 @@ function gate(
       if (seen?.code && SHARED_POOL_CODES.has(seen.code)) return { kind: 'human', needsHuman: REPAIR_POOL_BY_HAND };
       if (base?.code === SUPERVISOR_GPU_RETURNED) return gpuReturnGate(observed, history, now, policy);
       if (observed.session.startupScreen) return parkedScreenGate(action, observed, history, flags, now, policy);
+      if (base?.fingerprint === SIGNED_OUT_PROBLEM) return signedOutGate(action, observed, history, flags, now, policy);
       return heldInput
         ? heldInputRebuildGate(observed, history, flags, now, policy)
         : rebuildGate(observed, history, now, policy, base);
@@ -3051,6 +3135,8 @@ export function assessEmployee(
   });
   if (!path.length) {
     if (base.code === RUNTIME_CHANGED) return result(idle(OFFICE_RESTART_WAIT));
+    if (base.code === OWNER_DECISION_SCREEN && observed.session.startupScreen?.decisionAge?.expired)
+      return result(idle('a scoped answer to the cross-account prompt, which has stayed on the same choice for at least 15 minutes'));
     // A screen the office is answering has its own short clock: the scan ends within minutes, and the screen is
     // then gone or the agent is started again (`stuck-first-run-screen`). It is never called stalled.
     if (base.condition === 'waiting-first-run-screen') return result(idle(FIRST_RUN_WAIT));

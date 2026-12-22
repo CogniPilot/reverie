@@ -3,6 +3,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 let baseUrl: string;
 
 describe('TerminalTile in a real browser', () => {
@@ -12,7 +13,7 @@ describe('TerminalTile in a real browser', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage();
@@ -59,7 +60,7 @@ describe('TerminalTile in a real browser', () => {
         const check = () => (pane._wsReady ? resolve(undefined) : setTimeout(check, 100));
         check();
       });
-      pane.ws.send(JSON.stringify({ t: 'i', d: 'SPLITPANE_MARKER\r' }));
+      pane.ws.send(JSON.stringify({ t: 'i', d: 'SPLITPANE_MARKER\r', useMux: false }));
 
       const hasEcho = await new Promise((resolve) => {
         const deadline = Date.now() + 5000;
@@ -118,11 +119,12 @@ describe('TerminalTile in a real browser', () => {
       // the PTY. Re-sending until the capture shows it is just belt and braces.
       const deadline = Date.now() + 8000;
       for (;;) {
-        await fetch(`/api/sessions/${id}/input`, {
+        const input = await fetch(`/api/sessions/${id}/input`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', 'X-Reverie-Input-Protocol': '2' },
           body: JSON.stringify({ input: 'PRE_EXISTING_MARKER\r', useMux: false }),
         });
+        if (!input.ok) throw new Error(`fixture input failed: ${input.status} ${await input.text()}`);
         await new Promise((r) => setTimeout(r, 400));
         const res2 = await fetch(`/api/sessions/${id}/terminal?full=1`);
         const buffer = (await res2.json())?.data?.terminalBuffer ?? '';

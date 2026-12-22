@@ -19,6 +19,7 @@ import WebSocket from 'ws';
 import { WebServer } from '../src/web/server.js';
 import { TmuxManager } from '../src/tmux-manager.js';
 
+import { startBehindFront } from './helpers/front.js';
 vi.spyOn(TmuxManager, 'isTmuxAvailable').mockReturnValue(true);
 
 interface RawResponse {
@@ -70,7 +71,7 @@ let server: WebServer;
 beforeAll(async () => {
   delete process.env.REVERIE_PASSWORD; // guard must work even on the no-auth default
   server = new WebServer(0, false, true);
-  await server.start();
+  await startBehindFront(server);
 });
 
 afterAll(async () => {

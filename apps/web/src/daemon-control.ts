@@ -137,7 +137,9 @@ export function parsePidFileContents(text: string): number | null {
  * Pids are recycled, and a stale pidfile pointing at whatever inherited the
  * number is a live footgun: `reverie web --stop` must not SIGTERM an unrelated
  * process. Both the npm bin (`reverie`/`aireverie`) and the direct entry
- * (`node dist/index.js web`, `tsx src/index.ts web`) have to match.
+ * (`node dist/index.js web`, `tsx src/index.ts web`) have to match. So does the
+ * native front that command becomes in the same process: its arguments name the
+ * entry script and end with the same `web` arguments.
  */
 export function looksLikeReverieWeb(command: string | null | undefined): boolean {
   if (!command) return false;

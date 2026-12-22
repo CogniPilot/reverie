@@ -14,6 +14,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 describe('Run dropdown on a phone', () => {
   let server: WebServer;
   let browser: Browser;
@@ -21,7 +22,7 @@ describe('Run dropdown on a phone', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     browser = await chromium.launch({ headless: true });
     const context = await browser.newContext({
       viewport: { width: 390, height: 640 },

@@ -12,11 +12,13 @@ import { z } from 'zod';
 import { runOwnedProcess } from './lib/owned-process.js';
 import { nativeHookCaseDirectory } from './lib/native-hook-case.js';
 
+import { startBehindFront } from '../test/helpers/front.js';
 const options = parseArgs({
   options: {
     image: { type: 'string' },
     'worker-exec': { type: 'string' },
     'owner-store': { type: 'string' },
+    front: { type: 'string' },
     'host-tests': { type: 'string' },
     docker: { type: 'string' },
     tmux: { type: 'string' },
@@ -33,13 +35,14 @@ const image = z
   .string()
   .regex(/^sha256:[a-f0-9]{64}$/)
   .parse(required('image'));
-const executable = (name: 'worker-exec' | 'owner-store' | 'host-tests' | 'docker' | 'tmux') => {
+const executable = (name: 'worker-exec' | 'owner-store' | 'front' | 'host-tests' | 'docker' | 'tmux') => {
   const path = realpathSync(required(name));
   assert(lstatSync(path).isFile(), `Expected --${name} executable`);
   return path;
 };
 const client = executable('worker-exec'),
   ownerStore = executable('owner-store'),
+  front = executable('front'),
   hostTests = executable('host-tests'),
   docker = executable('docker'),
   tmux = executable('tmux');
@@ -268,7 +271,9 @@ async function exercise(root: string) {
       'REVERIE_USERNAME=native-fixture-owner\nREVERIE_PASSWORD=Synthetic-only-native!82-orbit\n',
       { mode: 0o600 }
     );
-    await server.start();
+    // The packaged front serves this console and answers the owner's sign-in below.
+    process.env.NIX_REVERIE_TEST_FRONT = front;
+    await startBehindFront(server);
     const origin = 'http://127.0.0.1:' + server.boundPort;
     const fetchOwned = (path: string, method = 'GET', body?: unknown) =>
       fetch(origin + path, {

@@ -13,6 +13,7 @@ import {
   requirePlanOfficeDependencyLock,
   requirePlanOfficeViewerExecutables,
   buildPlanOffice,
+  PLAN_OFFICE_JSON_MODULES,
   PLAN_OFFICE_TEST_ENTRIES,
 } from '../scripts/build-plan-office.mjs';
 const repositorySource = path.resolve('../..');
@@ -155,7 +156,7 @@ it('refuses a mismatched executable ABI before the actual current-source builder
   const prefix = '/nix/store/' + 'a'.repeat(32) + '-build-input',
     root = fs.mkdtempSync(path.join(os.tmpdir(), 'office-executable-input-')),
     output = path.join(root, 'output');
-  const inputs = ['source', 'modules', 'esbuild', 'node', 'docker', 'viewer-executables'];
+  const inputs = ['source', 'modules', 'esbuild', 'node', 'docker', 'viewer-executables', 'backend'];
   const realpath = fs.realpathSync,
     stat = fs.statSync,
     read = fs.readFileSync;
@@ -227,10 +228,11 @@ it('imports the actual unbundled canary graph without Driver and closes startup 
     for (const file of Object.keys(graph.metafile!.inputs)) {
       let output: string;
       if (file.startsWith('src/') && file.endsWith('.ts')) output = 'dist/' + file.slice(4).replace(/\.ts$/, '.js');
+      else if (PLAN_OFFICE_JSON_MODULES.some((asset) => file === 'src/' + asset)) output = 'dist/' + file.slice(4);
       else if ((PLAN_OFFICE_TEST_ENTRIES as readonly string[]).includes(file))
         output = file.replace(/\.[cm]?ts$/, '.js');
       else if (file === 'test/fixtures/boxed-canary-fixture-contract.mjs') output = file;
-      else throw Error('Actual driver graph contains an unshipped module');
+      else throw Error('Actual driver graph contains unshipped module ' + file);
       const text = fs.readFileSync(path.join(web, file), 'utf8');
       const compiled =
         file.endsWith('.ts') || file.endsWith('.mts')
@@ -344,7 +346,7 @@ function evaluate(
     good +
     '";}; }'
 ) {
-  const code = `let pkgs={lib.optionalAttrs=condition: value: if condition then value else {};runCommand=name: attrs:  script: "/fake/"+name;buildEnv=attrs: { outPath="/fake/platform"; inherit (attrs) paths; };closureInfo=attrs: "/fake/closure";writeText=name: text: if name == "reverie-helper-image-identity" then "/fake/identity-" + builtins.hashString "sha256" text else "/fake/config";dockerTools.buildLayeredImage=x: x;nodejs_22="/fake/node";esbuild="/fake/esbuild";bashInteractive="/fake/bash";coreutils="/fake/core";findutils="/fake/find";gnugrep="/fake/grep";gnused="/fake/sed";gawk="/fake/awk";util-linux="/fake/util";python3="/fake/python";docker-client="/fake/docker";tmux="/fake/tmux";which="/fake/which";procps="/fake/procps";}; f=import ${JSON.stringify(factory)} ({inherit pkgs;src="/owning/source";dependencyConsole="/deps-only";imageNamespace="${ns}";clientCapsule=${JSON.stringify(clientFixture)};clientManifestDigest="${fixtureManifestDigest}";initCapsule="/init";workerTools="/tools";workerToolsManifestDigest="${toolsManifestDigest}";resourceHelper="/helper";backendCli="/backend";} // {${overrides}}); in ${expression}`;
+  const code = `let pkgs={lib.optionalAttrs=condition: value: if condition then value else {};runCommand=name: attrs:  script: "/fake/"+name;buildEnv=attrs: { outPath="/fake/platform"; inherit (attrs) paths; };closureInfo=attrs: "/fake/closure";writeText=name: text: if name == "reverie-helper-image-identity" then "/fake/identity-" + builtins.hashString "sha256" text else "/fake/config";dockerTools.buildLayeredImage=x: x;nodejs_22="/fake/node";esbuild="/fake/esbuild";bashInteractive="/fake/bash";coreutils="/fake/core";findutils="/fake/find";gnugrep="/fake/grep";gnused="/fake/sed";gawk="/fake/awk";util-linux="/fake/util";python3="/fake/python";docker-client="/fake/docker";tmux="/fake/tmux";which="/fake/which";procps="/fake/procps";}; f=import ${JSON.stringify(factory)} ({inherit pkgs;src="/owning/source";dependencyConsole={outPath="/deps-only";backendNativeCli="/backend";rustFront="/front";rustRouteHandler="/route-handler";};imageNamespace="${ns}";clientCapsule=${JSON.stringify(clientFixture)};clientManifestDigest="${fixtureManifestDigest}";initCapsule="/init";workerTools="/tools";workerToolsManifestDigest="${toolsManifestDigest}";resourceHelper="/helper";} // {${overrides}}); in ${expression}`;
   const result = spawnSync('nix-instantiate', ['--store', 'dummy://', '--eval', '--strict', '--expr', code], {
     encoding: 'utf8',
     timeout: 10000,
@@ -372,6 +374,7 @@ it('preserves ordinary current-source control and fixed unprivileged worker imag
       `test "$(sha256sum opt/reverie-worker-tools/manifest.json | cut -d' ' -f1)" = '${toolsManifestDigest}'`
     );
     expect(laptop.fakeRootCommands).toContain('test -x opt/reverie-worker-tools/bin/tmux');
+    expect(laptop.fakeRootCommands).toContain('ln -s /opt/reverie-ci-plan-provider/bin/claude bin/claude');
   }
   expect(v.metadata.workerToolsManifestDigest).toBe(toolsManifestDigest);
   expect(v.worker.fakeRootCommands).toContain('cp /helper/bin/reverie-docker-resources');
@@ -417,6 +420,10 @@ it('preserves ordinary current-source control and fixed unprivileged worker imag
   expect(v.control.config.Env).toContain('REVERIE_RUNTIME_BACKEND=boxed-docker-v1');
   expect(v.control.config.Env).toContain('REVERIE_DATA_DIR=/fixture/data');
   expect(v.control.config.Env).toContain('REVERIE_ALLOWED_HOSTS=reverie');
+  expect(v.control.config.Env).toContain('REVERIE_NATIVE_FRONT_BIN=/front/bin/reverie-front');
+  expect(v.control.fromImage.contents).toContain('/front');
+  expect(v.control.config.Env).toContain('REVERIE_OWNER_STORE_BIN=/backend/bin/reverie-backend');
+  expect(v.control.config.Env).toContain('REVERIE_RUST_ROUTE_HANDLER=/route-handler/bin/reverie-route-handler');
   expect(v.control.config.Env).not.toContainEqual(expect.stringMatching(/BROKER|WORKER_SOCKET/));
 });
 it('gives each laptop the native launch selector the office starts Claude through', () => {
@@ -547,9 +554,13 @@ it('resolves mandatory assets against the actual monorepo layout and canonical r
   expect(assets.map((asset) => [path.relative(source, asset.source), asset.destination])).toEqual([
     ['apps/web/scripts', 'scripts'],
     ['apps/web/packages', 'packages'],
+    ['apps/web/src/config/cli-registry/claude-launch.json', 'dist/config/cli-registry/claude-launch.json'],
     ['skills/reverie', 'skills/reverie'],
   ]);
-  for (const asset of assets) expect(fs.lstatSync(asset.source).isDirectory(), asset.source).toBe(true);
+  for (const asset of assets) {
+    const input = fs.lstatSync(asset.source);
+    expect(asset.destination.endsWith('.json') ? input.isFile() : input.isDirectory(), asset.source).toBe(true);
+  }
   const skill = assets.find((asset) => asset.destination === 'skills/reverie')!;
   expect(fs.statSync(path.join(skill.source, 'SKILL.md')).isFile()).toBe(true);
   expect(fs.readFileSync(path.join(skill.source, 'SKILL.md'), 'utf8').length).toBeGreaterThan(100);

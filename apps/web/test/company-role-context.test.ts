@@ -1,10 +1,11 @@
+import { WAKE_LINE } from './helpers/wake-payload.js';
 import { describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ChatroomService } from '../src/chatroom-service.js';
 import { employeeProfileContext, employeeBriefContext } from '../src/company-types.js';
-import { buildBriefing, buildDeliveryLine, MAX_DELIVERY_CHARS, MAX_NOTICES_PER_SESSION, WAKE_LINE } from '../src/chatroom-delivery.js';
+import { buildBriefing, buildDeliveryLine, MAX_DELIVERY_CHARS, MAX_NOTICES_PER_SESSION } from '../src/chatroom-delivery.js';
 import { renderTurnSummary, TURN_SUMMARY_MAX_CHARS } from '../src/chatroom-turn-summary.js';
 import { QUOTE_CLOSE, QUOTE_REOPEN } from '../src/pane-quote.js';
 import { agentChatSummary, type AgentDeps } from '../src/cli-agent.js';

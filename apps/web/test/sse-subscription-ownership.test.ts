@@ -9,6 +9,7 @@ import { SseEvent } from '../src/web/sse-events.js';
 import { CleanupManager } from '../src/utils/index.js';
 import type { AuthSessionRecord } from '../src/web/ports/auth-port.js';
 import { SseStreamManager, type SseSubscriptionBinding } from '../src/web/sse-stream-manager.js';
+import { startBehindFront } from './helpers/front.js';
 function client() {
   const frames: string[] = [];
   return {
@@ -169,7 +170,7 @@ it('permits only explicitly acknowledged public view filters and revokes them wh
       const timer = setTimeout(() => deadline.abort(), 5_000);
       let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
       try {
-        await server.start();
+        await startBehindFront(server);
         const origin = 'http://127.0.0.1:' + server.boundPort;
         const stream = await fetch(origin + '/api/events?clientId=' + mode + '-stream', { signal: deadline.signal });
         expect(stream.status).toBe(200);

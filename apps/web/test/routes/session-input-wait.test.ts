@@ -118,6 +118,22 @@ describe('POST /api/sessions/:id/input without a completion wait', () => {
 });
 
 describe('POST /api/sessions/:id/input with wait', () => {
+  it('releases the input reservation when the wait owner fails before dispatch', async () => {
+    const { app, ctx } = await harness();
+    const input = { input: 'x', clientId: 'wait-admission-failure', seq: 1, useMux: false };
+    const admission = vi.spyOn(sessionWaits, 'waitForSignal').mockImplementationOnce(() => {
+      throw new Error('Wait owner unavailable');
+    });
+    try {
+      const failed = await send(app, { ...input, wait: 'stop' });
+      expect(failed.statusCode).toBe(500);
+      expect(ctx._session.writeBuffer).toEqual([]);
+      expect((await send(app, input)).statusCode).toBe(200);
+      expect(ctx._session.writeBuffer).toEqual(['x']);
+    } finally {
+      admission.mockRestore();
+    }
+  });
   it('registers the waiter BEFORE the write, so the pre-existing idle state cannot satisfy it', async () => {
     // The mock session is idle. A naive send-then-wait would answer immediately with
     // that stale idle; this must block until a real transition.

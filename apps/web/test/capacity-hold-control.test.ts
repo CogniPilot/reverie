@@ -18,8 +18,8 @@ it('invariant: a plan-move capacity hold forbids the pending retry Enter after t
  const session=new Session({id:registry.subject.sessionId,workingDir:'/tmp',mode:'codex',useMux:true,mux:mux as never,
   muxSession:registry.subject});
  try{
-  const retry=(session as unknown as {_capacityRetry: {deps: {delaysMs: number[]}; check(): void}})._capacityRetry;expect(retry).toBeTruthy();retry.deps.delaysMs=[1];retry.check();
-  await vi.advanceTimersByTimeAsync(1);
+  const retry=(session as unknown as {_capacityRetry: {check(): void}})._capacityRetry;expect(retry).toBeTruthy();retry.check();
+  await vi.advanceTimersByTimeAsync(60_000);
   expect(typed).toHaveBeenCalledExactlyOnceWith('continue');expect(held).toBe(true);
   expect(enterDuringHold).not.toHaveBeenCalled();
  }finally{release?.();Object.assign(session,{ptyProcess:null,_muxSession:null});await session.stop(false);vi.useRealTimers();}

@@ -25,7 +25,7 @@ import {
   AUTH_FAILURE_MAX,
   AUTH_FAILURE_WINDOW_MS,
 } from '../../config/auth-config.js';
-import { getHookSecret, HOOK_SECRET_HEADER } from '../../config/hook-secret.js';
+import { matchesHookSecret, HOOK_SECRET_HEADER } from '../../config/hook-secret.js';
 import { isMultiUserMode } from '../../config/multiuser.js';
 import {
   findUser,
@@ -201,9 +201,7 @@ function checkHookSecretBypass(
     const ip = req.ip;
     const isLoopback = ip === '127.0.0.1' || ip === '::1' || ip === '::ffff:127.0.0.1';
     if (isLoopback) {
-      const presented = Buffer.from(req.headers[HOOK_SECRET_HEADER.toLowerCase()]?.toString() ?? '');
-      const expected = Buffer.from(getHookSecret());
-      if (presented.length === expected.length && timingSafeEqual(presented, expected)) {
+      if (matchesHookSecret(req.headers[HOOK_SECRET_HEADER.toLowerCase()])) {
         return 'bypass';
       }
       const hookIp = req.ip;

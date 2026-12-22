@@ -39,6 +39,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 const PROBE_ID = 'tile-scroll-probe';
 
 type Snap = { rows: number; baseY: number; viewportY: number; localRows: number; sent: Array<[string, string]> };
@@ -50,7 +51,7 @@ describe('TerminalTile wheel paging in a real browser', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage({ viewport: { width: 1280, height: 900 }, deviceScaleFactor: 1 });
     await page.goto(`http://localhost:${server.boundPort}`, { waitUntil: 'domcontentloaded' });

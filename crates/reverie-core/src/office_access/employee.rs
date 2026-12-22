@@ -32,6 +32,7 @@ pub struct Employee<'a> {
 }
 
 /// Created from authenticated request facts and current company and terminal observations.
+#[derive(Clone)]
 pub struct Caller {
     owner: Option<String>,
     employee: String,

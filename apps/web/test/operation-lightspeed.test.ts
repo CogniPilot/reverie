@@ -16,6 +16,7 @@ import { safeRmHomeTree } from './mocks/index.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
+import { startBehindFront } from './helpers/front.js';
 // Helper to parse SSE events from raw text
 function parseSSEEvents(text: string): Array<{ event: string; data: unknown }> {
   const events: Array<{ event: string; data: unknown }> = [];
@@ -106,7 +107,7 @@ describe('Operation Lightspeed', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     baseUrl = `http://localhost:${server.boundPort}`;
   });
 

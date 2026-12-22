@@ -1,5 +1,6 @@
 /** External-model fixture protocol only. CLI replies/receipts are DATA, never native grants. */
 import { createHash, randomUUID } from 'node:crypto';
+import { setTimeout as wait } from 'node:timers/promises';
 import { z } from 'zod';
 import { WORKER_CLIENT_ENTRY } from '../../src/worker-client-manifest.js';
 import { PlanRequestId } from '../../src/plan-request-capability.js';
@@ -16,6 +17,7 @@ export const PlanProviderFixtureContract = z
     pauseBeforeApproval: z.boolean(),
     approvalAllowlistOnly: z.boolean().optional(),
     sdkForceEnabled: z.literal(true).optional(),
+    resumeDecision: z.object({ originalSession: z.string().uuid(), conversation: z.string().uuid() }).strict().optional(),
   })
   .strict()
   .refine(
@@ -45,6 +47,7 @@ export interface PlanProviderFixtureReport {
   hookGenerationSha256: string;
   requestId: string | null;
   accountId: string | null;
+  inputSha256?: string;
   state: 'idle' | 'cooperation-disabled' | 'denied' | 'already-attempted' | 'approval-returned' | 'unknown';
   probes: { args: readonly string[]; exitCode: number | null; stdoutSha256: string; stderrSha256: string }[];
   limitation: 'External fake provider only; no native, permission, policy or paid-dispatch proof.';
@@ -117,22 +120,17 @@ export function planFixtureTurnBarrier(
 }
 /** Only the ordinary generated managed callbacks may be represented by this SDK fake. */
 export function requirePlanFixtureHooks(value: unknown): void {
-  const hook = (event: string) =>
-    z.tuple([
-      z
-        .object({
-          hooks: z.tuple([
-            z
-              .object({
-                type: z.literal('command'),
-                command: z.literal(WORKER_CLIENT_ENTRY + ' worker-callback hook-event --event ' + event),
-              })
-              .passthrough(),
-          ]),
-        })
-        .passthrough(),
-    ]);
-  z.object({ hooks: z.object({ Stop: hook('stop'), UserPromptSubmit: hook('prompt_submitted') }).passthrough() })
+  const hook = (callback: string, asyncRewake?: true) => z.object({
+    hooks: z.tuple([z.object({
+      type: z.literal('command'),
+      command: z.literal(WORKER_CLIENT_ENTRY + ' worker-callback ' + callback),
+      asyncRewake: asyncRewake ? z.literal(true) : z.undefined().optional(),
+    }).passthrough()]),
+  }).passthrough();
+  z.object({ hooks: z.object({
+    Stop: z.tuple([hook('hook-event --event stop'), hook('chat-wake', true)]),
+    UserPromptSubmit: z.tuple([hook('hook-event --event prompt_submitted'), hook('chat-context UserPromptSubmit')]),
+  }).passthrough() })
     .passthrough()
     .parse(value);
 }
@@ -212,16 +210,29 @@ export class BoxedPlanProviderFixture {
     this.ports.output(`BCPLAN_${barrier}\n${turnBarrier}\nshift+tab to cycle permissions\n❯ `);
     return report;
   }
-  async start() {
+  async start(waitForAdmission = false) {
     const report = this.#report();
-    await this.#capability(report);
+    const deadline = performance.now() + 120_000;
+    for (;;) {
+      try {
+        await this.#capability(report);
+        break;
+      } catch (error) {
+        if (!waitForAdmission || performance.now() >= deadline) throw error;
+        // The journal holds admission until the Office adopts this process.
+        // Keep the provider alive and retry only the read-only capability.
+        report.probes.length = 0;
+        await wait(500);
+      }
+    }
     if (this.contract.exhausted) this.ports.output("You've hit your limit. Please try again later.\n");
     return this.#idle(report);
   }
-  async turn() {
+  async turn(input?: string) {
     if (this.#busy) return undefined;
     this.#busy = true;
     const report = this.#report();
+    if (this.contract.resumeDecision && input !== undefined) report.inputSha256 = digest(input);
     try {
       await this.#probe(
         report,

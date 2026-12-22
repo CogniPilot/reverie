@@ -4,8 +4,10 @@
 mod parse;
 mod stringify;
 
-pub use parse::{ParseError, parse};
-pub use stringify::{array_index, number, quote, stringify, stringify_sorted};
+pub(crate) use parse::raw_members;
+pub use parse::{ParseError, UniqueParseError, parse, parse_unique};
+pub(crate) use stringify::stringify_object;
+pub use stringify::{array_index, number, quote, stringify, stringify_indented, stringify_sorted};
 
 use std::collections::HashMap;
 
@@ -19,6 +21,16 @@ pub enum Value {
     Object(Object),
 }
 
+pub(crate) fn truthy(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Bool(value) => *value,
+        Value::Number(value) => *value != 0.0 && !value.is_nan(),
+        Value::String(value) => !value.is_empty(),
+        Value::Array(_) | Value::Object(_) => true,
+    }
+}
+
 /// Own properties in creation order. As `JSON.parse` defines a repeated key, it keeps its first
 /// position and takes its last value; `__proto__` is an ordinary key.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -28,6 +40,26 @@ pub struct Object {
 }
 
 impl Object {
+    /// Own enumerable properties copied by JavaScript object spread.
+    pub fn spread(value: Option<&Value>) -> Self {
+        let mut result = Self::default();
+        match value {
+            Some(Value::Object(object)) => return object.clone(),
+            Some(Value::Array(items)) => {
+                for (index, value) in items.iter().enumerate() {
+                    result.set(&index.to_string(), value.clone());
+                }
+            }
+            Some(Value::String(units)) => {
+                for (index, unit) in units.iter().enumerate() {
+                    result.set(&index.to_string(), Value::String(vec![*unit]));
+                }
+            }
+            _ => {}
+        }
+        result
+    }
+
     pub fn set(&mut self, key: &str, value: Value) {
         self.insert(key.encode_utf16().collect(), value);
     }
@@ -77,6 +109,11 @@ impl Object {
     /// Entries in creation order (not the order `JSON.stringify` writes them).
     pub fn entries(&self) -> &[(Vec<u16>, Value)] {
         &self.entries
+    }
+
+    /// Consume the object and retain its property creation order.
+    pub fn into_entries(self) -> Vec<(Vec<u16>, Value)> {
+        self.entries
     }
 
     pub fn len(&self) -> usize {

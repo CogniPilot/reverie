@@ -3,10 +3,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import Fastify, { type FastifyInstance } from 'fastify';
 import { mkdtemp, chmod, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { Readable } from 'node:stream';
+import { join, resolve } from 'node:path';
+import { spawn } from 'node:child_process';
 import { Session } from '../src/session.js';
-import { workerCallback } from '../src/worker-client-callback.js';
 import {
   DockerWorkerIdentityAuthentication,
   registerDockerWorkerIdentity,
@@ -37,6 +36,22 @@ const payload = {
   model: { display_name: 'Synthetic Claude' },
   context_window: { used_percentage: 7, total_input_tokens: 1200, total_output_tokens: 12 },
 };
+
+function runStatus(input: unknown, env: NodeJS.ProcessEnv) {
+  const entry = process.env.NIX_REVERIE_TEST_WORKER_CLIENT ??
+    resolve(process.env.CARGO_TARGET_DIR ?? '../../target', 'debug', 'reverie-worker-client-entry');
+  return new Promise<{ status: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+    const child = spawn(entry, ['worker-callback', 'status-telemetry'], { env, timeout: 10_000 });
+    let stdout = '', stderr = '';
+    child.stdout.on('data', (chunk: Buffer) => { stdout += chunk.toString(); });
+    child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString(); });
+    child.once('error', reject);
+    child.stdin.once('error', reject);
+    child.once('close', (status) => resolve({ status, stdout, stderr }));
+    child.stdin.end(JSON.stringify(input));
+  });
+}
+
 async function fixture(mandatory = true) {
   const directory = await mkdtemp(join(tmpdir(), 'worker-status-'));
   await chmod(directory, 0o700);
@@ -80,11 +95,10 @@ async function fixture(mandatory = true) {
   };
 }
 describe('actual status telemetry worker wire', () => {
-  it('roundtrips the real route/envelope through workerCallback and records the actual session model', async () => {
+  it('roundtrips the native worker through the real Office route and records the session model', async () => {
     const f = await fixture();
-    expect(await workerCallback('status-telemetry', undefined, Readable.from(JSON.stringify(payload)), f.env)).toBe(
-      'Synthetic Claude  in:1,200 out:12  ctx:7%'
-    );
+    const output = await runStatus({ ...payload, session_id: OTHER }, f.env);
+    expect(output).toEqual({ status: 0, stdout: 'Synthetic Claude  in:1,200 out:12  ctx:7%\n', stderr: '' });
     expect(f.session.toState().displayModel).toEqual({ model: 'Synthetic Claude', source: 'statusline' });
     const response = await f.app.inject({
       method: 'POST',
@@ -115,9 +129,7 @@ describe('actual status telemetry worker wire', () => {
       expect(f.session.toState().displayModel).toBeUndefined();
     }
     f.revoke();
-    await expect(
-      workerCallback('status-telemetry', undefined, Readable.from(JSON.stringify(payload)), f.env)
-    ).rejects.toThrow('delivery unconfirmed');
+    expect(await runStatus(payload, f.env)).toMatchObject({ status: 1, stdout: '' });
     expect(f.session.toState().displayModel).toBeUndefined();
   });
   it('preserves legacy text/plain and empty unknown-session responses under the global envelope', async () => {

@@ -23,5 +23,5 @@ in pkgs.rustPlatform.buildRustPackage {
     cargo test --locked --release --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget} -p reverie-elf-bundle \
       -- --ignored --exact libraries::tests::equal_bytes_at_distinct_origins_cannot_hide_conflicting_dependency_contents
   '';
-  meta = { description = "Build-time fixed worker tmux capsule"; license = pkgs.lib.licenses.mit; platforms = pkgs.lib.platforms.linux; };
+  meta = { description = "Build-time fixed worker tmux capsule"; license = pkgs.lib.licenses.asl20; platforms = pkgs.lib.platforms.linux; };
 }

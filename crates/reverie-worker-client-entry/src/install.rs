@@ -1,9 +1,10 @@
 //! Fixed private credential bootstrap. Correlation DATA never grants a provider start.
 mod filesystem;
 mod input;
-use serde::{Deserialize, Serialize};
+pub(super) use input::read_bounded;
+use serde::Serialize;
 use sha2::{Digest, Sha256};
-use std::{error::Error, ffi::OsString, io::Write, process::Stdio};
+use std::{error::Error, ffi::OsString, io::Write};
 pub(super) type Result<T> = std::result::Result<T, Failure>;
 #[derive(Debug)]
 pub(super) struct Failure {
@@ -21,6 +22,14 @@ impl Failure {
     }
     pub(super) fn refused(phase: &'static str) -> Self {
         Self::new(phase, std::io::Error::other(phase))
+    }
+    #[cfg(target_os = "linux")]
+    pub(super) fn phase(&self) -> &'static str {
+        if self.cleanup.is_empty() {
+            self.phase
+        } else {
+            "close"
+        }
     }
 }
 impl std::fmt::Display for Failure {
@@ -105,7 +114,7 @@ fn valid_digest(value: &str) -> bool {
             .bytes()
             .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
 }
-fn session() -> Result<String> {
+pub(super) fn session() -> Result<String> {
     let sid =
         std::env::var("REVERIE_SESSION_ID").map_err(|error| Failure::new("session", error))?;
     if !valid_session(&sid) {
@@ -123,47 +132,8 @@ fn valid_session(value: &str) -> bool {
             }
         })
 }
-#[derive(Deserialize, Serialize)]
-#[serde(deny_unknown_fields, rename_all = "camelCase")]
-struct CapsuleReadback {
-    version: u8,
-    purpose: String,
-    manifest_digest: String,
-    entry_sha256: String,
-    files_checked: u16,
-    node_major: u8,
-    owner_uid: u32,
-}
 pub(super) fn qualify(digest: &str) -> Result<()> {
-    let args = ["worker-client", "status", "--expected-digest", digest].map(OsString::from);
-    let mut command = super::command(&args, []).map_err(Failure::refused)?;
-    let output = command
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .map_err(|error| Failure::new("capsule-check", error))?;
-    if !output.status.success() || output.stdout.len() > 4096 {
-        return Err(Failure::refused("capsule-check"));
-    }
-    let value: CapsuleReadback = serde_json::from_slice(&output.stdout)
-        .map_err(|error| Failure::new("capsule-check", error))?;
-    if value.version != 1
-        || value.purpose != "reverie-worker-client-readback-v1"
-        || value.manifest_digest != digest
-        || value.node_major != 22
-        || value.owner_uid != 0
-        || !(4..=256).contains(&value.files_checked)
-        || !valid_digest(&value.entry_sha256)
-    {
-        return Err(Failure::refused("capsule-check"));
-    }
-    let mut canonical =
-        serde_json::to_vec(&value).map_err(|error| Failure::new("capsule-check", error))?;
-    canonical.push(b'\n');
-    if canonical != output.stdout {
-        return Err(Failure::refused("capsule-check"));
-    }
-    Ok(())
+    super::client_qualification::qualify(digest).map(|_| ())
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]

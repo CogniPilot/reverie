@@ -398,7 +398,7 @@ export class SseStreamManager {
     // Performance optimization: serialize JSON once for all clients.
     // Only append Cloudflare tunnel padding for latency-sensitive events —
     // Recovery events need immediate proxy flush; low-frequency metadata events
-    // (session:created, ralph:*, respawn:*, etc.) don't need padding.
+    // (session:created, hook:*, etc.) don't need padding.
     // Note: session:terminal has its own padding in flushSessionTerminalBatch().
     const needsPadding =
       this._isTunnelActive && (event === SseEvent.SessionNeedsRefresh || event === SseEvent.StatePublicationHeld ||
@@ -415,7 +415,7 @@ export class SseStreamManager {
     // Subscription filtering is intentionally NOT applied here. The
     // `?sessions=` filter is intended to suppress only the high-volume
     // terminal stream — lifecycle/metadata events (session:created,
-    // session:updated, ralph:*, hook:*, etc.) are needed for correct UI
+    // session:updated, hook:*, etc.) are needed for correct UI
     // state across all sessions even when the client subscribes to a single
     // active session's terminal output. Terminal events bypass this method
     // entirely (see flushSessionTerminalBatch — it applies the filter).

@@ -27,6 +27,7 @@ export interface EscalationRouteAuthentication {
 
 const Id = z.object({ id: z.string().uuid() }).strict();
 const Input = z.object({ key: z.enum(ESCALATION_KEYS) }).strict();
+const Decision = z.object({ decisionId: z.string().uuid(), choice: z.literal('copy') }).strict();
 const Line = (max: number) => z.string().trim().min(1).max(max);
 const PlanChoice = z
   .object({
@@ -112,6 +113,12 @@ export function registerSupervisorEscalationRoutes(
     answer(reply, () => {
       const { id, caller, escalations } = scoped(request);
       return escalations.input(id, caller, Input.parse(request.body).key);
+    })
+  );
+  app.post('/api/company/escalations/:id/decision', async (request, reply) =>
+    answer(reply, () => {
+      const { id, caller, escalations } = scoped(request);
+      return escalations.copyDecision(id, caller, Decision.parse(request.body).decisionId);
     })
   );
   app.post('/api/company/escalations/:id/rebuild', async (request, reply) =>

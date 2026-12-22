@@ -18,6 +18,7 @@ import { base32Decode, hotp, totpStep } from './helpers/authenticator.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService, ONE_TIME_TTL_MS } from '../src/owner-auth/service.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { classify, registerOwnerPolicy, OWNER_COOKIE, DEVICE_COOKIE } from '../src/owner-auth/policy.js';
 import { relations, runtimeLineage, type RelationSources } from '../src/owner-auth/relations.js';
 import { OWNER_SCRIPT, safeNext } from '../src/owner-auth/pages.js';
@@ -90,7 +91,8 @@ describe('owner sign-in review fixes', () => {
       relations: relations(sources()),
       now: () => clock,
     });
-    registerOwnerRoutes(app, service, false);
+    registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
     app.put('/api/settings', async () => ({ success: true }));
     app.get('/ws/sessions/:id/terminal', async () => ({ success: true }));
     app.post('/api/sessions/:id/input', async () => ({ success: true }));

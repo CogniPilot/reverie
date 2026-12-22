@@ -22,6 +22,7 @@ import { registerVoiceTurnRoutes } from '../../src/web/routes/voice-turn-routes.
 import { OwnerAuthStore } from '../../src/owner-auth/store.js';
 import { OwnerAuthService } from '../../src/owner-auth/service.js';
 import { registerOwnerRoutes } from '../../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from '../helpers/console-sign-in.js';
 import { OWNER_COOKIE, registerOwnerPolicy } from '../../src/owner-auth/policy.js';
 import { ownerVerifier } from '../../src/owner-auth/marks.js';
 import * as admin from '../../src/owner-auth/admin.js';
@@ -71,7 +72,8 @@ describe('chatroom owner marks', () => {
         isCapabilityRequest: () => false,
         relations: { known: () => true, related: (a, b) => a === b, upward: () => false, keeper: () => false } as never,
       });
-      registerOwnerRoutes(fastify, auth, false);
+      registerOwnerRoutes(fastify, auth);
+    registerConsoleSignIn(fastify, auth, false);
       service = new ChatroomService({ file, getSession: (id) => c.sessions.get(id), broadcast: () => {} });
       const verifiedOwner = ownerVerifier(deps);
       registerChatroomRoutes(fastify, c, service, new ChatFileStore(join(dir, 'files')), verifiedOwner,

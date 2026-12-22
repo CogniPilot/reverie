@@ -99,7 +99,10 @@ parked survives an office restart, which only attaches to running panes
 named with the reset it states, and the agent is not restarted before that
 reset while the plan fallback moves the employee to a plan with room
 (`apps/web/test/employee-supervisor-policy.test.ts`,
-`apps/web/test/session-first-run-screens.test.ts`); and an escalation that ran
+`apps/web/test/session-first-run-screens.test.ts`); Claude's question about a
+conversation from another account is answered "copy" by default, the move
+being the owner's consent, and never "Exit" or "Go Back"
+(`apps/web/test/cross-account-resume.test.ts`); and an escalation that ran
 to its deadline with nothing changed is followed by another agent fifteen
 minutes later (the same agent after six hours), with one line in the office
 room and what the agent did on record (`apps/web/test/supervisor-escalation.test.ts`).

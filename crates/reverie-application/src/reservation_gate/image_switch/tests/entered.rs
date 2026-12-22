@@ -47,6 +47,9 @@ fn pending(tree: &Tree) -> std::path::PathBuf {
 }
 #[test]
 fn entered_image_owner_aborts_original_admission_without_publication_or_marker_change() {
+    crate::test_process::owning_case!(
+        entered_image_owner_aborts_original_admission_without_publication_or_marker_change
+    );
     let tree = Tree::new();
     let source = source();
     let gate = tree.gate(&source, true);

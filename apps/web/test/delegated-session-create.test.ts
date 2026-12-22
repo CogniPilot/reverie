@@ -501,10 +501,10 @@ describe('private delegated session-create authority', () => {
     const startInteractive = vi.fn(async () => { throw new Error('provider start must not be reached'); });
     const session = { id: other, owner: undefined, mode: 'codex', isBusy: () => false, startInteractive };
     const context: any = {
-      sessions: new Map([[other, session]]), store: { getConfig: () => ({ ralphEnabled: false }) }, mux: {},
+      sessions: new Map([[other, session]]), store: { getConfig: () => ({}) }, mux: {},
       setupSessionListeners: async () => { await Promise.resolve(); authorized = false; },
     };
-    registerSessionRoutes(registration, context, { remoteWake: {} as any });
+    registerSessionRoutes(registration, context);
     const req: any = { method: 'POST', url: `/api/sessions/${other}/interactive`, routeOptions: { url: '/api/sessions/:id/interactive' }, params: { id: other }, headers: { 'x-reverie-parent-session': id }, body: undefined };
     await withDelegatedSessionStart({ sessionId: id, owner: undefined, targetSessionId: other, authorized: () => authorized }, async () => {
       expect(claimDelegatedSessionCreate(req, id)).toBe(true);

@@ -7,6 +7,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 const ENV = {
   ...process.env,
   GIT_AUTHOR_NAME: 'T',
@@ -85,7 +86,7 @@ describe('Git status indicator in a real browser', () => {
     write('new file.txt', 'n\n');
 
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
     page.on('request', (r) => {

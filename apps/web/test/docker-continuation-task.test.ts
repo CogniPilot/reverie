@@ -6,7 +6,6 @@ import {
   DOCKER_TASK_ATTEMPT_LIMIT,
   DockerContinuationTask,
   DockerSingleAttemptTask,
-  allowedDockerTaskTransition,
   dockerTaskAttempt,
   dockerTaskFailureRetryable,
 } from '../src/docker-continuation-task.js';
@@ -62,67 +61,9 @@ describe('records written before the leaf writer could be rerun', () => {
       containerId: hex('c'),
     });
   });
-  it('keeps the earlier transitions exactly', () => {
-    const [issued, made, started, live, done] = persisted.slice(0, 5).map(task);
-    expect(allowedDockerTaskTransition(undefined, issued!)).toBe(true);
-    expect(allowedDockerTaskTransition(issued, made!)).toBe(true);
-    expect(allowedDockerTaskTransition(made, started!)).toBe(true);
-    expect(allowedDockerTaskTransition(made, live!)).toBe(true);
-    expect(allowedDockerTaskTransition(started, live!)).toBe(true);
-    expect(allowedDockerTaskTransition(started, done!)).toBe(true);
-    expect(allowedDockerTaskTransition(live, done!)).toBe(true);
-    for (const [before, next] of [
-      [undefined, made],
-      [issued, started],
-      [issued, done],
-      [made, done],
-      [started, made],
-      [done, started],
-      [done, issued],
-      [live, started],
-    ] as const)
-      expect(allowedDockerTaskTransition(before, next!)).toBe(false);
-    expect(allowedDockerTaskTransition(started, task({ ...done, containerId: hex('e') }))).toBe(false);
-    expect(allowedDockerTaskTransition(started, task({ ...done, name: second.name }))).toBe(false);
-    expect(allowedDockerTaskTransition(started, task({ ...done, imageId: 'sha256:' + hex('b') }))).toBe(false);
-  });
 });
 
 describe('the terminal failed phase', () => {
-  it('follows only a started or running leaf writer on the same container', () => {
-    const started = task({ ...leaf, phase: 'start-issued', containerId: hex('c') });
-    const live = task({ ...leaf, phase: 'running', containerId: hex('c'), initPid: 9, initStartTicks: '5' });
-    expect(allowedDockerTaskTransition(started, failed('lost-process'))).toBe(true);
-    expect(allowedDockerTaskTransition(live, failed('unknown', { exitCode: 137 }))).toBe(true);
-    expect(allowedDockerTaskTransition(started, failed('lost-process', { containerId: hex('e') }))).toBe(false);
-    expect(allowedDockerTaskTransition(started, failed('lost-process', { name: second.name }))).toBe(false);
-    expect(allowedDockerTaskTransition(started, failed('lost-process', { attempt: 2 }))).toBe(false);
-    for (const phase of ['create-issued', 'created', 'completed'] as const)
-      expect(
-        allowedDockerTaskTransition(
-          task({
-            ...leaf,
-            phase,
-            ...(phase === 'create-issued' ? {} : { containerId: hex('c') }),
-            ...(phase === 'completed' ? { resultDigest: hex('d') } : {}),
-          }),
-          failed('lost-process')
-        )
-      ).toBe(false);
-    expect(allowedDockerTaskTransition(undefined, failed('lost-process'))).toBe(false);
-  });
-  it('is never acknowledged, restarted or completed afterwards', () => {
-    const before = failed('lost-process');
-    for (const next of [
-      { ...leaf, phase: 'completed', containerId: hex('c'), resultDigest: hex('d') },
-      { ...leaf, phase: 'start-issued', containerId: hex('c') },
-      { ...leaf, phase: 'running', containerId: hex('c'), initPid: 9, initStartTicks: '5' },
-      { ...leaf, phase: 'created', containerId: hex('c') },
-      { ...leaf, phase: 'create-issued' },
-      { ...leaf, phase: 'failed', containerId: hex('c'), exitCode: 1, failure: 'deadline' },
-    ])
-      expect(allowedDockerTaskTransition(before, task(next))).toBe(false);
-  });
   it('exists for the leaf and pool writers only, with a closed class and a real exit status', () => {
     // The shared pool's one-shot writer may end as a recorded failure and be followed by another attempt.
     expect(DockerContinuationTask.safeParse({ ...failed('lost-process'), role: 'pool-helper' }).success).toBe(true);
@@ -147,73 +88,23 @@ describe('the terminal failed phase', () => {
 });
 
 describe('the next attempt', () => {
-  const next = task({ ...second, phase: 'create-issued' });
-  it('follows a failure that was a lost read or a deadline, under its own name and the next index', () => {
-    expect(allowedDockerTaskTransition(failed('lost-process'), next)).toBe(true);
-    expect(allowedDockerTaskTransition(failed('deadline'), next)).toBe(true);
-    expect(
-      allowedDockerTaskTransition(failed('lost-process'), task({ ...second, phase: 'create-issued', attempt: 3 }))
-    ).toBe(false);
-    expect(allowedDockerTaskTransition(failed('lost-process'), task({ ...leaf, phase: 'create-issued' }))).toBe(false);
-    expect(
-      allowedDockerTaskTransition(failed('lost-process'), task({ ...second, name: leaf.name, phase: 'create-issued' }))
-    ).toBe(false);
-    expect(
-      allowedDockerTaskTransition(failed('lost-process'), task({ ...second, phase: 'created', containerId: hex('e') }))
-    ).toBe(false);
-  });
   it.each(['refused', 'close-unconfirmed', 'unknown'] as const)('never follows a %s failure', (failure) => {
     expect(dockerTaskFailureRetryable(failure)).toBe(false);
-    expect(allowedDockerTaskTransition(failed(failure), next)).toBe(false);
-  });
-  it('carries its index through every open phase and cannot change it', () => {
-    const made = task({ ...second, phase: 'created', containerId: hex('e') });
-    const started = task({ ...second, phase: 'start-issued', containerId: hex('e') });
-    const { attempt: _attempt, ...unnumbered } = second;
-    expect(allowedDockerTaskTransition(next, made)).toBe(true);
-    expect(allowedDockerTaskTransition(made, started)).toBe(true);
-    expect(dockerTaskAttempt(started)).toBe(2);
-    expect(
-      allowedDockerTaskTransition(made, task({ ...unnumbered, phase: 'start-issued', containerId: hex('e') }))
-    ).toBe(false);
-    expect(
-      allowedDockerTaskTransition(made, task({ ...second, attempt: 3, phase: 'start-issued', containerId: hex('e') }))
-    ).toBe(false);
-    const again = task({ ...second, phase: 'failed', containerId: hex('e'), exitCode: 1, failure: 'lost-process' });
-    expect(allowedDockerTaskTransition(started, again)).toBe(true);
-    expect(
-      allowedDockerTaskTransition(
-        again,
-        task({ ...leaf, name: 'reverie-boxed-leaf-helper-' + hex('5'), phase: 'create-issued', attempt: 3 })
-      )
-    ).toBe(true);
   });
   it('is acknowledged without its index, in the shape an office that predates the rerun reads', () => {
-    const started = task({ ...second, phase: 'start-issued', containerId: hex('e') });
     const { attempt: _attempt, ...unnumbered } = second;
     const done = task({ ...unnumbered, phase: 'completed', containerId: hex('e'), resultDigest: hex('d') });
-    expect(allowedDockerTaskTransition(started, done)).toBe(true);
     expect(dockerTaskAttempt(done)).toBe(1);
     expect(DockerSingleAttemptTask.parse(JSON.parse(JSON.stringify(done)))).toEqual(done);
     expect(
       DockerContinuationTask.safeParse({ ...second, phase: 'completed', containerId: hex('e'), resultDigest: hex('d') })
         .success
     ).toBe(false);
-    expect(allowedDockerTaskTransition(started, { ...done, attempt: 2 } as never)).toBe(false);
-    expect(allowedDockerTaskTransition(started, task({ ...done, name: leaf.name }))).toBe(false);
   });
   it('stops at the attempt limit', () => {
-    const last = failed('lost-process', { attempt: DOCKER_TASK_ATTEMPT_LIMIT });
     expect(
       DockerContinuationTask.safeParse({ ...second, phase: 'create-issued', attempt: DOCKER_TASK_ATTEMPT_LIMIT + 1 })
         .success
-    ).toBe(false);
-    expect(
-      allowedDockerTaskTransition(last, {
-        ...second,
-        phase: 'create-issued',
-        attempt: DOCKER_TASK_ATTEMPT_LIMIT + 1,
-      })
     ).toBe(false);
     for (const attempt of [0, 1, 1.5])
       expect(DockerContinuationTask.safeParse({ ...second, phase: 'create-issued', attempt }).success).toBe(false);

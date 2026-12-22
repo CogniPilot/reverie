@@ -1,4 +1,6 @@
 import { bindInitialLaunchAdmission, captureLaunchProtocolAdmission } from '../../initial-launch-admission.js';
+import { TerminalLaneFault } from '../../rust-front/terminal-lane-fault.js';
+import type { Effected } from '../../rust-front/tmux-effects.js';
 import { incompatibleLegacyThreadBinding, legacyThreadBinding } from '../../legacy-thread-binding.js';
 import {TerminalInputUnconfirmedError} from '../../terminal-input-outcome.js';
 import {WorkerViewerProviderLaunchError} from '../../worker-execution.js';
@@ -25,7 +27,6 @@ import { z } from 'zod';
 import { join, dirname, extname, basename } from 'node:path';
 import { homedir } from 'node:os';
 import { existsSync, statSync, mkdirSync, writeFileSync } from 'node:fs';
-import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { finished } from 'node:stream/promises';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -45,17 +46,14 @@ import {
   type GrokConfig,
   type DeepSeekConfig,
   type OmpConfig,
-  type RemoteHost,
 } from '../../types.js';
 import {
   Session,
   ProviderDispatchUnconfirmedError,
   cliTakesSessionModel,
-  isAltScreenStripMode,
   isExternalCliMode,
-  isMuxAltScreenOnlyStripMode,
-  isMuxMouseStripMode,
 } from '../../session.js';
+import { nativeOffice } from '../../owner-auth/native-module.js';
 import type { PaneCaptureOptions } from '../../mux-interface.js';
 import { providerInputHeldBody } from '../../provider-hold-reconcile.js';
 import { SseEvent } from '../sse-events.js';
@@ -105,23 +103,14 @@ import {
   type WaitSignal,
   type SignalWaitResult,
 } from '../session-wait-registry.js';
-import {
-  RemoteWakeRegistry,
-  REMOTE_WAKE_REQUEST_READY_TIMEOUT_MS,
-  createDefaultRemoteWakeDeps,
-  isProbeable,
-  type WakeableRemote,
-} from '../../remote-wake.js';
 import { clampWaitMs, MAX_BUFFER_SCAN_BYTES } from '../../config/agent-wait.js';
 import {
-  autoConfigureRalph,
   canAccessOwned,
   CASES_DIR,
   findPersistedSessionOrFail,
   findSessionOrFail,
   getAuthUser,
   isAdmin,
-  isPlainPromptInput,
   isWorkingDirAllowed,
   ownerFor,
   parseBody,
@@ -148,7 +137,7 @@ import {
 } from '../resume-guard.js';
 import { subscriptionLaunch } from './subscription-profile-routes.js';
 import { getCli } from '../../config/cli-registry/registry.js';
-import type { AgentSkillDir, NewlineSequence } from '../../config/cli-registry/types.js';
+import type { AgentSkillDir } from '../../config/cli-registry/types.js';
 import { resolveCliLaunchError } from '../../utils/cli-launcher.js';
 import { applyLaunchDefaults } from '../launch-defaults.js';
 import { legacyConfigForMode } from '../../session-cli-registry-bridge.js';
@@ -167,7 +156,6 @@ import { generateClaudeMd } from '../../templates/claude-md.js';
 import { imageWatcher } from '../../image-watcher.js';
 import { convertHeicToJpeg } from '../heic-jpeg-converter.js';
 import { getLifecycleLog } from '../../session-lifecycle-log.js';
-import { snapshotPaneTree, survivors } from '../../pane-survivors.js';
 import {
   mergeUnifiedSessions,
   filterAndPaginate,
@@ -190,15 +178,7 @@ import { MAX_INPUT_LENGTH, MAX_SESSION_NAME_LENGTH } from '../../config/terminal
 import { MAX_PASTE_IMAGE_BYTES, MAX_PASTE_VIDEO_BYTES } from '../../config/buffer-limits.js';
 import { VIDEO_ATTACHMENT_EXTENSIONS } from '../../attachment-registry.js';
 import { dataPath, getDataDir } from '../../config/instance.js';
-import {
-  checkRemoteTmuxAvailable,
-  readRemoteCases,
-  readRemoteHosts,
-  rehydrateRemoteHostFields,
-  toAttachedSessionRemote,
-  toSessionRemote,
-} from '../../remote-hosts.js';
-import { fetchRemoteScrollback } from '../../remote-pane-history.js';
+import { readRemoteCases } from '../../remote-hosts.js';
 import {
   checkDockerAvailable,
   checkDockerConfigDrift,
@@ -229,132 +209,14 @@ import { CompanyError, type CompanyService, type RuntimeRestartIntent } from '..
 import type { CompanyState } from '../../company-types.js';
 import type { DeferredLaunches } from '../../deferred-launch.js';
 import { normalizeIcon } from '../../chatroom-store.js';
+import { sessionsWithStats } from '../../rust-front/terminals.js';
 
 // Path to linked-cases registry (same file used by case-routes resolveCasePath)
 const LINKED_CASES_FILE = dataPath('linked-cases.json');
 const REVERIE_CONFIG_DIR = getDataDir();
-
-// Pre-compiled regex for terminal buffer cleaning (avoids per-request compilation)
-// eslint-disable-next-line no-control-regex
-const CLAUDE_BANNER_PATTERN = /\x1b\[1mClaud/;
-// eslint-disable-next-line no-control-regex
-const CTRL_L_PATTERN = /\x0c/g;
-const LEADING_WHITESPACE_PATTERN = /^[\s\r\n]+/;
-
-/**
- * Match xterm alternate-screen mode toggles + the standalone scrollback-erase.
- *
- * - DECSET/DECRST 47, 1047, 1049 = enter/exit alternate screen buffer
- *   (1049 also saves cursor and clears the alt buffer).
- * - CSI 3 J = erase saved lines (scrollback).
- *
- * Codex AND Claude Code emit `\x1b[?1049h` and clear-scrollback sequences (the
- * latter intermittently, e.g. full-screen pickers/dialogs). xterm.js obeys them
- * by switching to the alt buffer (no native scrollback) and wiping saved lines,
- * so the user's conversation history disappears on every tab switch / pane
- * refresh (and scroll-up breaks live). Stripping these from the replayed byte
- * stream keeps everything in the main buffer with scrollback intact. Mirrors the
- * live-stream strip in Session._handleTerminalOutput (isAltScreenStripMode).
- */
-// eslint-disable-next-line no-control-regex
-const ALT_SCREEN_TOGGLE_PATTERN = /\x1b\[\?(?:47|1047|1049)[hl]/g;
-// eslint-disable-next-line no-control-regex
-const ERASE_SCROLLBACK_PATTERN = /\x1b\[3J/g;
-// Mouse-tracking enables (X10/button/any-event/UTF-8/SGR/alt-scroll) — once on,
-// xterm.js forwards wheel events to the app instead of scrolling the viewport.
-// Live streams are stripped at the source, but buffers persisted BEFORE that
-// strip existed can still carry them; strip on replay for parity.
-// eslint-disable-next-line no-control-regex
-const MOUSE_TRACKING_PATTERN = /\x1b\[\?(?:1000|1001|1002|1003|1005|1006|1007)[hl]/g;
-
-/**
- * The replay half of the strip parity triangle: what `_handleTerminalOutput` (session.ts)
- * removes from the live stream, removed again from a stored buffer before it is replayed,
- * because a buffer recorded before the live-side strip existed (or by an older server)
- * still carries the sequences, and one replayed enable is enough to re-park xterm.
- *
- * - `strip-full` (claude/codex/gemini): alt-screen toggles, `3J` and mouse DECSETs.
- *   xterm obeys the toggles by switching to its scrollback-less alt buffer and wiping
- *   saved lines, so history disappeared on tab switch.
- * - `strip-mux-and-mouse` (opencode, tmux-backed): alt-screen toggles and mouse DECSETs.
- *   A replayed tracking enable parks xterm in report mode, where a drag goes to the CLI
- *   instead of selecting text (and Ctrl+C without a selection is opencode's app_exit).
- *   `3J` stays: a TUI is not a `clear` consumer.
- * - every other mode, tmux-backed: tmux's own client smcup only (#205).
- *
- * Exported so the parity with the live strip is a test (claude-scrollback-strip.test.ts).
- */
-export function stripReplayBuffer(buffer: string, mode: SessionMode, usesMux: boolean): string {
-  if (isAltScreenStripMode(mode)) {
-    return buffer
-      .replace(ALT_SCREEN_TOGGLE_PATTERN, '')
-      .replace(ERASE_SCROLLBACK_PATTERN, '')
-      .replace(MOUSE_TRACKING_PATTERN, '');
-  }
-  if (isMuxMouseStripMode(mode, usesMux)) {
-    return buffer.replace(ALT_SCREEN_TOGGLE_PATTERN, '').replace(MOUSE_TRACKING_PATTERN, '');
-  }
-  if (isMuxAltScreenOnlyStripMode(mode, usesMux)) return buffer.replace(ALT_SCREEN_TOGGLE_PATTERN, '');
-  return buffer;
-}
-
-/**
- * Strip redundant Ink spinner/status-bar redraw frames from the terminal buffer.
- * Ink (Claude Code's TUI) uses absolute cursor positioning (CSI n d = VPA) to animate
- * the spinner and update the status bar. During long thinking phases, these frames
- * accumulate to 500KB+ of repeated overwrites to the same rows.
- *
- * Strategy: detect "redraw clusters" — dense runs of VPA escapes where each is within
- * FRAME_GAP bytes of the previous (i.e. continuous rerendering of the same UI region).
- * Collapse each big cluster down to just the bytes from its last VPA onwards (the final
- * frame). Content *between* clusters (Claude's streamed response text) is preserved.
- *
- * Without clustering, a single first-VPA-finds-all approach would discard the entire
- * conversation after Claude's first render — losing 100KB+ of legitimate scrollback.
- */
-export function stripInkRedrawBloat(buffer: string): string {
-  // eslint-disable-next-line no-control-regex
-  const vpaRe = /\x1b\[\d+d/g;
-  const positions: number[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = vpaRe.exec(buffer)) !== null) {
-    positions.push(m.index);
-  }
-  if (positions.length < 10) return buffer; // Too few VPAs to be bloat
-
-  // Group consecutive VPAs into clusters separated by gaps > FRAME_GAP.
-  // Within a cluster, VPAs are close together (continuous rerenders).
-  // Between clusters, real terminal output (response text) lives.
-  const FRAME_GAP = 8 * 1024; // 8KB — one Ink frame is typically 1-4KB
-  const MIN_BLOAT_SIZE = 32 * 1024; // Only collapse clusters spanning >= 32KB
-
-  const clusters: { start: number; end: number }[] = [];
-  let cs = positions[0];
-  let ce = positions[0];
-  for (let i = 1; i < positions.length; i++) {
-    if (positions[i] - ce <= FRAME_GAP) {
-      ce = positions[i];
-    } else {
-      clusters.push({ start: cs, end: ce });
-      cs = positions[i];
-      ce = positions[i];
-    }
-  }
-  clusters.push({ start: cs, end: ce });
-
-  // For each big cluster, replace [start..end] with the bytes from `end` onwards
-  // (which contains the last frame's content up to where the next cluster, or
-  // post-cluster content, begins).
-  const parts: string[] = [];
-  let cursor = 0;
-  for (const cl of clusters) {
-    if (cl.end - cl.start < MIN_BLOAT_SIZE) continue;
-    parts.push(buffer.slice(cursor, cl.start));
-    cursor = cl.end;
-  }
-  parts.push(buffer.slice(cursor));
-  return parts.join('');
-}
+// The paired relay bounds private replay metadata at 128 MiB. Each capture code
+// unit may use up to six JSON bytes, so leave room for the enclosing metadata.
+const FRONT_REPLAY_CAPTURE_UNITS = 20 * 1024 * 1024;
 
 /**
  * Validate image bytes against a declared extension. Sniffs the first ~12 bytes
@@ -700,7 +562,7 @@ function currentSignalFor(session: { pid: number | null; status: SessionStatus }
 // So the liveness check has to ask the mux layer. `pid === null` still matters: it is
 // the right (and only) answer for a direct-PTY session, which has no pane to ask about.
 //
-// Cost control, because `isPaneDead()` is a synchronous `execSync` and `/wait` is
+// Cost control, because `isPaneDead()` is a synchronous tmux query and `/wait` is
 // polled in a loop by design:
 //   1. Only mux-backed sessions are probed at all.
 //   2. Only requests that actually wait probe — a plain `POST .../input` (the browser's
@@ -750,18 +612,6 @@ function workerIsDead(mux: InfraPort['mux'], session: LivenessSession, now: numb
 }
 
 /**
- * Release every waiter on a session whose worker has died, in the documented order.
- *
- * The same pair the PTY-exit listener and the delete path use, for the same reason:
- * `until=exit` callers get their signal, everyone else gets `ended: true` instead of
- * burning the rest of their timeout on feeds that will never produce anything.
- */
-function releaseWaitersForDeadWorker(sessionId: string): void {
-  sessionWaits.notifySignal(sessionId, 'exit');
-  sessionWaits.cancelAll(sessionId);
-}
-
-/**
  * While a wait is parked on a mux-backed session, poll for the worker dying.
  *
  * Without this, a worker that dies DURING a wait is invisible: no `exit` event fires
@@ -781,7 +631,7 @@ function watchForDeadWorker(mux: InfraPort['mux'], session: LivenessSession, ses
   } else {
     const timer = setInterval(() => {
       if (!workerIsDead(mux, session)) return;
-      releaseWaitersForDeadWorker(sessionId);
+      sessionWaits.endSession(sessionId);
     }, PANE_DEATH_POLL_MS);
     // Auxiliary to the waiter's own timer, which is deliberately NOT unref'd; this one
     // must never be the reason the process stays up.
@@ -852,6 +702,89 @@ function fenceHookWait(session: Session, until: readonly WaitSignal[], abort: Ab
   return {changed: () => changed, release: () => {
     if (enabled) session.off('workspaceHookGenerationChanged', onChange);
   }};
+}
+
+type PairedWaitIntent =
+  | { kind: 'output'; match: string; nocase: boolean; fromBuffer: boolean }
+  | { kind: 'signal'; until: readonly WaitSignal[]; current: WaitSignal | null; fresh: boolean };
+
+const INPUT_WAIT_HANDOFF = 'x-reverie-input-wait';
+const SELECT_TERMINAL_WAIT = 'x-reverie-terminal-wait';
+const waitPart = (text: string) => Buffer.from(text, 'utf16le').toString('base64');
+
+function waitReservationId(value: unknown): number | undefined {
+  if (typeof value !== 'string' || !/^[1-9]\d*$/.test(value)) return;
+  const id = Number(value);
+  return Number.isSafeInteger(id) ? id : undefined;
+}
+
+function waitSubject(req: FastifyRequest, session: Session, timeoutMs: number) {
+  const owner = ownerFor(req);
+  return {
+    session: waitPart(session.id), owner: owner === undefined ? null : waitPart(owner), timeoutMs, aborted: false,
+  };
+}
+
+function waitStatus(session: Session, paneDead: boolean) {
+  return { status: session.status, limitPaused: session.isLimitPaused, hookEpoch: session.workspaceHookEpoch, paneDead };
+}
+
+function pairedInputWait(
+  req: FastifyRequest, session: Session, timeoutMs: number, paneDead: boolean,
+  intent: Extract<PairedWaitIntent, { kind: 'signal' }>,
+) {
+  if (!sessionWaits.frontOwnsWaits) return;
+  const id = waitReservationId(req.headers[INPUT_WAIT_HANDOFF]);
+  const attachment = session.frontWaitAttachment();
+  const recording = session.terminalWaitRecording();
+  if (id === undefined || attachment === undefined || recording === undefined) return;
+  const wait = waitSubject(req, session, timeoutMs);
+  return { id, grant: { attachment, recording, wait, intent, ...waitStatus(session, paneDead) } };
+}
+
+/** The front supplies this header only on the private console connection. */
+function sendPairedWaitGrant(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  session: Session,
+  timeoutMs: number,
+  paneDead: boolean,
+  intent: PairedWaitIntent,
+): FastifyReply | undefined {
+  if (!sessionWaits.frontOwnsWaits) return;
+  const handoff = req.headers[SELECT_TERMINAL_WAIT];
+  const id = waitReservationId(handoff);
+  if (id === undefined && handoff !== 'renew') return;
+  const attachment = session.frontWaitAttachment();
+  const recording = session.terminalWaitRecording();
+  if (recording === undefined) {
+    if (handoff === 'renew') return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, 'Terminal session was replaced'));
+    return;
+  }
+  const grant = {
+    attachment: attachment ?? null,
+    recording,
+    wait: waitSubject(req, session, timeoutMs),
+    intent: intent.kind === 'signal' ? intent : {
+      kind: 'output' as const,
+      needle: waitPart(intent.match),
+      nocase: intent.nocase,
+      historyUnits: intent.fromBuffer ? MAX_BUFFER_SCAN_BYTES : 0,
+    },
+    ...waitStatus(session, paneDead),
+  };
+  if (id !== undefined) {
+    try {
+      sessionWaits.reserveFrontWait({ reserveReadWait: { id, grant } });
+    } catch (error) {
+      if (error instanceof WaitCapacityError) return reply.send(waitCapacityResponse(error));
+      if (error instanceof TerminalLaneFault && error.statusCode === 409)
+        return reply.code(409).send(createErrorResponse(ApiErrorCode.CONFLICT, error.message));
+      throw error;
+    }
+  }
+  return reply.header(SELECT_TERMINAL_WAIT, 'authorized')
+    .type('application/json').send(Buffer.from(JSON.stringify(grant)));
 }
 
 /**
@@ -926,40 +859,6 @@ export function resolveOmpConfigForCreate(
   return resolvedId ? { ...ompConfig, resumeSessionId: resolvedId } : ompConfig;
 }
 
-/**
- * The tmux history lines a full capture may read (`capture-pane -S -<n>`): the
- * optional `lines` query parameter, an integer of at least 1, never more than
- * the configured history limit; absent or malformed, the limit itself, as
- * before. A grid tile sends its own scrollback size: its xterm keeps no more
- * than that, while a capture of the whole history (tens of thousands of lines,
- * cut to `tail` only afterwards) is synchronous work on this event loop.
- */
-function captureHistoryLines(raw: string | undefined, historyLimit: number): number {
-  if (typeof raw !== 'string' || !/^\d{1,9}$/.test(raw)) return historyLimit;
-  const lines = Number(raw);
-  return lines >= 1 ? Math.min(lines, historyLimit) : historyLimit;
-}
-
-/**
- * `RemoteHost` → the wake registry's host shape. They differ in one field name only
- * (`id` in host config vs `hostId` on a session's `remote`), but the rename is load-
- * bearing: the registry keys its per-host wake state on `hostId`. The proxy fields
- * travel too: they are what tells the registry its probe cannot reach this host.
- */
-function wakeableHost(host: RemoteHost): WakeableRemote {
-  return {
-    hostId: host.id,
-    label: host.label,
-    host: host.host,
-    port: host.port,
-    wakeMac: host.wakeMac,
-    wakeCommand: host.wakeCommand,
-    jumpHost: host.jumpHost,
-    socksProxy: host.socksProxy,
-    extraSshOptions: host.extraSshOptions,
-  };
-}
-
 /** Persist a launch seed only once that runtime's conversation is known. */
 export async function persistDockerLaunchConversation(session: Session, configDir: string): Promise<void> {
   const seed = dockerLaunchConversationSeed(session);
@@ -970,10 +869,8 @@ export async function persistDockerLaunchConversation(session: Session, configDi
 export function registerSessionRoutes(
   app: FastifyInstance,
   ctx: SessionPort & EventPort & ConfigPort & InfraPort & AuthPort & TabLayoutPort,
-  /** Test seam: inject a registry with fake IO instead of the real TCP/WoL probes. */
   options: {
     verifiedOwner?: OwnerVerifier;
-    remoteWake?: RemoteWakeRegistry;
     company?: CompanyService;
     /** Rooms and the audit log, for a coordinator continuing a gone agent's conversation (resume-guard.ts). */
     resumeTakeover?: { rooms: () => readonly TakeoverRoom[]; audit: (entry: Record<string, unknown>) => Promise<void> };
@@ -982,12 +879,12 @@ export function registerSessionRoutes(
     /** The office's one-time permissions to save a quick start's session without launching it (deferred-launch.ts). */
     deferredLaunches?: Pick<DeferredLaunches, 'consume'>;
   } = {}
-): RemoteWakeRegistry {
+): void {
   registerInputReceiptRoutes(app, ctx);
   /** Bug 11: an explicit restart by the VERIFIED OWNER records running intent through the same guarded transaction as the
    * runtime route (CompanyService.prepareRuntimeRestart): intent is claimed BEFORE the launch, an owner Stop or vacation
    * that lands mid-start cancels it and wins, a failed start rolls it back. Non-owner callers and every automatic path
-   * (UI re-attach, respawn, cron, ralph, wake, observation) get no transaction and only fill missing intent. */
+   * (UI re-attach, respawn, cron, wake, observation) get no transaction and only fill missing intent. */
   const ownerRestart = async (req: FastifyRequest, session: Session, start: (stillCurrent: () => boolean, admitted: () => boolean) => Promise<boolean>): Promise<boolean> => {
     const intent =
       options.company && (options.verifiedOwner ?? NO_OWNER)(req)
@@ -1195,39 +1092,6 @@ export function registerSessionRoutes(
     return null;
   };
 
-  // Wake-on-LAN for sleeping remote hosts (see remote-wake.ts). One registry per
-  // route registration (= one web server) — the same shape as the process-wide
-  // `sessionWaits` singleton, but without the global.
-  //
-  // ⚠️ The ONLY caller that may wake a host is the input route below. The
-  // auto-reconnect watcher and boot recovery deliberately have no access to this
-  // registry: waking there would re-wake the host seconds after every suspend, so
-  // it could never stay asleep.
-  const remoteWake =
-    options.remoteWake ??
-    new RemoteWakeRegistry(
-      createDefaultRemoteWakeDeps({
-        noteReconnected: (sessionId, success) => {
-          // Duck-typed exactly like server.ts: TmuxManager owns the COD-108 backoff
-          // state, and the port interface does not expose it.
-          const mux = ctx.mux as unknown as { noteRemoteReconnect?: (id: string, ok: boolean) => void };
-          mux.noteRemoteReconnect?.(sessionId, success);
-        },
-        broadcast: (event, payload) => ctx.broadcast(event, payload),
-        log: (message) => console.log(message),
-        // The session's `remote` block is a launch-time snapshot, so a wake target
-        // configured later (banner's config dialog, or a hand-edited remote-hosts.json)
-        // is resolved here — throttled by the registry, and the host config is
-        // authoritative in BOTH directions (removing the field turns the feature off
-        // for a live session too).
-        resolveRemote: async (session) => {
-          const remote = session.remote;
-          if (!remote) return undefined;
-          const hosts = await readRemoteHosts(REVERIE_CONFIG_DIR);
-          return rehydrateRemoteHostFields(remote, new Map(hosts.map((host) => [host.id, host])));
-        },
-      })
-    );
   // ═══════════════════════════════════════════════════════════════
   // Auth
   // ═══════════════════════════════════════════════════════════════
@@ -1296,6 +1160,8 @@ export function registerSessionRoutes(
     if (capMsg) return createErrorResponse(ApiErrorCode.OPERATION_FAILED, capMsg);
 
     const body = parseBody(CreateSessionSchema, req.body);
+    if (body.attachRemoteSession)
+      return retiredRemoteSession(reply);
     let replacement: ReturnType<typeof replacementAdmission>;
     try {
       replacement = replacementAdmission(req, body.employeeId);
@@ -1333,7 +1199,7 @@ export function registerSessionRoutes(
       return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Choose an icon with at most two characters');
     }
     let spawnIdentity: ReturnType<CompanyService['prepareSpawn']> | undefined;
-    if (options.company && getCli(body.mode ?? 'claude')?.kind === 'agent' && !body.attachRemoteSession) {
+    if (options.company && getCli(body.mode ?? 'claude')?.kind === 'agent') {
       try {
         spawnIdentity = options.company.prepareSpawn({
           owner,
@@ -1357,55 +1223,7 @@ export function registerSessionRoutes(
         'model applies to claude sessions only; other CLIs take their model in their own config object, such as codexConfig.model'
       );
     }
-    // An attach launches nothing (the remote agent is already running), so a launch model
-    // or advisor would be dropped the same way, so both are refused, as they have been since
-    // they were added. The older launch fields (effort, envOverrides) predate this and keep
-    // their silent ignore here, since refusing them now would break existing callers.
-    if (body.attachRemoteSession && (body.model || body.advisorModel)) {
-      return createErrorResponse(
-        ApiErrorCode.INVALID_INPUT,
-        'model and advisorModel shape a new launch, and attachRemoteSession launches nothing; leave them out when attaching'
-      );
-    }
-    let workingDir = body.workingDir || process.cwd();
-    let remote = undefined;
-
-    // COD-105 — attach to a discovered (non-owned) remote tmux session. The
-    // remote session is already running, so we skip the tmux-prereq probe and
-    // build a NON-owned SessionRemote (detach-not-kill on close). Remote CASE
-    // creation (owned durable sessions) is handled by the dedicated case-create
-    // endpoint below, which #145 consolidated remote-host resolution into.
-    if (body.attachRemoteSession) {
-      // Remote hosts are admin-only infrastructure everywhere else (the list answers
-      // `[]` to a non-admin; write and discovery routes are `adminOnly`), and the wake
-      // below spawns the host's `wakeCommand` or broadcasts a packet. So the gate comes
-      // FIRST — before the host is even looked up — or an unprivileged account could
-      // invoke that executable for any configured `hostId` and only then be told the
-      // workingDir was outside its workspace (reproduced upstream: wake spy fired, 403).
-      if (isMultiUserMode() && !isAdmin(req)) {
-        return createErrorResponse(ApiErrorCode.FORBIDDEN, 'Remote hosts are admin-only in multi-user mode');
-      }
-      const { hostId, remoteSessionName } = body.attachRemoteSession;
-      const host = (await readRemoteHosts(REVERIE_CONFIG_DIR)).find((item) => item.id === hostId);
-      if (!host) return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Remote host not found');
-      // An explicit wake request is the only thing that may wake a host, and the user
-      // pressing Attach IS one (see quick-start for the same gate, and
-      // `remote-wake.ts` for what must never call this). Without it a sleeping host
-      // answers with an ssh failure that blames anything but the machine being asleep.
-      const hostWake = await remoteWake.ensureHostAwake(wakeableHost(host), {
-        timeoutMs: REMOTE_WAKE_REQUEST_READY_TIMEOUT_MS,
-        // No session yet, so the wake events name their requester (multi-user routing).
-        requestedBy: ownerFor(req),
-      });
-      if (hostWake === 'failed') {
-        return createErrorResponse(
-          ApiErrorCode.OPERATION_FAILED,
-          `${host.label} did not come back after a wake-on-LAN request — nothing was attached`
-        );
-      }
-      workingDir = `${host.username}@${host.host}:${remoteSessionName}`;
-      remote = toAttachedSessionRemote(host, remoteSessionName, workingDir);
-    }
+    const workingDir = body.workingDir || process.cwd();
 
     // Multi-user: shell mode is arbitrary command execution as the host account,
     // gated behind the same grant as bypass (section 6.3). Resolve the owner's grant
@@ -1480,7 +1298,7 @@ export function registerSessionRoutes(
     // and resolves it into an EPHEMERAL `claude --settings` CLI flag — never
     // written to disk, so a plain `claude` run outside Reverie is untouched —
     // and applies uniformly to every claude creation path (this route, cron,
-    // the Ralph Loop API, quick-start), not just this one. That resolution
+    // quick-start), not just this one. That resolution
     // also self-heals: it strips any legacy disk-written exporter an older
     // Reverie build left behind.
 
@@ -1491,7 +1309,7 @@ export function registerSessionRoutes(
     // process-cwd fallback is $HOME under installer-created services, and hooks
     // materializing in ~/.claude/settings.local.json was never asked for.
     let workspaceHookPreparation: WorkspaceHookPreparation | undefined;
-    if (!remote && body.workingDir) {
+    if (body.workingDir) {
       workspaceHookPreparation = await prepareWorkspaceHooks(workingDir, workspaceHookPolicy(body.mode ?? 'claude', 'sessionCreate'), {
         scaffold: false, enabled: () => ctx.getWorkspaceHooksEnabled(),
       });
@@ -1526,7 +1344,7 @@ export function registerSessionRoutes(
     // conditions as the hooks above, and only once the launch pre-flight passed, so a
     // CLI that cannot start leaves nothing in the workspace.
     const createSkillDir = agentSkillDir(getCli(body.mode ?? 'claude')?.capabilities);
-    if (!remote && body.workingDir && createSkillDir && (await ctx.getAgentSkillEnabled())) {
+    if (body.workingDir && createSkillDir && (await ctx.getAgentSkillEnabled())) {
       await injectAgentSkill(workingDir, createSkillDir);
     }
 
@@ -1535,7 +1353,7 @@ export function registerSessionRoutes(
     // named, unless the caller asks to refresh from the newest (resume-guard.ts).
     const validatedResumeId = body.resumeSessionId;
     const resumeWarnings: string[] = [];
-    if (validatedResumeId && getCli(body.mode ?? 'claude')?.capabilities.transcript === 'claude-jsonl' && !remote) {
+    if (validatedResumeId && getCli(body.mode ?? 'claude')?.capabilities.transcript === 'claude-jsonl') {
       const launchEnv = {
         ...(await clampEnvOverridesForOwner(owner, body.envOverrides)),
         ...subscriptionLaunch(req).env,
@@ -1575,8 +1393,7 @@ export function registerSessionRoutes(
     const launchBinding = legacyThreadBinding(mode);
     // Synced App Settings launch defaults (capabilities.launchDefaults, codex's model and
     // effort today) fill the CLI's own config object where the caller left it unset.
-    // Local launches only: a remote attach runs whatever the remote pane already runs.
-    const launchBody = remote ? body : await applyLaunchDefaults(mode, body);
+    const launchBody = await applyLaunchDefaults(mode, body);
     // Where a model override comes from is a capability, and the three answers are
     // genuinely different mechanisms:
     //   'flag'                 — the CLI takes --model, so read the value the caller sent
@@ -1679,7 +1496,6 @@ export function registerSessionRoutes(
         effort: body.effort,
         advisorModel: body.advisorModel,
         tmuxHistoryLimit: terminalHistoryConfig.tmuxHistoryLimit,
-        remote,
         owner,
         parentSessionId,
       });
@@ -1727,7 +1543,7 @@ export function registerSessionRoutes(
       // Pre-seed the agent skill's preamble cache so its §0 bootstrap is a two-line
       // loader (see seedAgentSessionPreamble). Local sessions of a CLI that takes the
       // skill; best-effort.
-      if (agentSkillDir(getCli(mode)?.capabilities) && !remote && (await ctx.getAgentSkillEnabled())) {
+      if (agentSkillDir(getCli(mode)?.capabilities) && (await ctx.getAgentSkillEnabled())) {
         await seedAgentSessionPreamble(session.id).catch((err: unknown) =>
           console.warn(`[agent-skill] preamble seed failed for ${session.id}: ${getErrorMessage(err)}`)
         );
@@ -2033,42 +1849,28 @@ export function registerSessionRoutes(
     const session = findSessionOrFail(ctx, id, req);
 
     // Use light state (no full buffers) — terminal buffer available via /terminal endpoint.
-    // Full buffers were 2-3MB and caused slowness when polled frequently (e.g. Ralph wizard).
+    // Full buffers were 2-3MB and caused slowness when polled frequently.
     return ctx.getSessionStateWithRespawn(session);
   });
 
   // ═══════════════════════════════════════════════════════════════
-  // Session Data (output, ralph state, run summary, active tools)
+  // Session Data (output, run summary, active tools)
   // ═══════════════════════════════════════════════════════════════
 
   // ========== Get Session Output ==========
 
-  app.get('/api/sessions/:id/output', async (req) => {
+  app.get('/api/sessions/:id/output', async (req, reply) => {
     const { id } = req.params as { id: string };
     const session = findSessionOrFail(ctx, id, req);
+    const snapshot = session.snapshotTextOutput?.();
+    if (snapshot !== undefined) reply.header('x-reverie-recorded-output', snapshot);
 
     return {
       success: true,
       data: {
-        textOutput: session.textOutput,
+        textOutput: snapshot === undefined ? session.textOutput : '',
         messages: session.messages,
         errorBuffer: session.errorBuffer,
-      },
-    };
-  });
-
-  // ========== Get Ralph State ==========
-
-  app.get('/api/sessions/:id/ralph-state', async (req) => {
-    const { id } = req.params as { id: string };
-    const session = findSessionOrFail(ctx, id, req);
-
-    return {
-      success: true,
-      data: {
-        loop: session.ralphLoopState,
-        todos: session.ralphTodos,
-        todoStats: session.ralphTodoStats,
       },
     };
   });
@@ -2113,10 +1915,11 @@ export function registerSessionRoutes(
 
   // ========== Run Prompt ==========
 
-  app.post('/api/sessions/:id/run', async (req) => {
+  app.post('/api/sessions/:id/run', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { prompt } = parseBody(RunPromptSchema, req.body);
     const session = findSessionOrFail(ctx, id, req);
+    if (session.remote) return retiredRemoteSession(reply);
     if (session.providerDispatchHeld) return createErrorResponse(ApiErrorCode.CONFLICT, new ProviderDispatchUnconfirmedError().message);
     if (session.terminalInputHeld) return createErrorResponse(ApiErrorCode.CONFLICT, new TerminalInputUnconfirmedError().message);
 
@@ -2145,9 +1948,9 @@ export function registerSessionRoutes(
 
   // ========== Start Interactive Mode ==========
 
-  app.post('/api/sessions/:id/interactive', async (req) => {
+  app.post('/api/sessions/:id/interactive', async (req, reply) => {
     const { id } = req.params as { id: string };
-    // Body is optional (auto-reattach callers send none) — same idiom as /interactive-respawn.
+    // Body is optional (auto-reattach callers send none).
     const bodyResult = req.body
       ? InteractiveStartSchema.safeParse(req.body)
       : { success: true as const, data: {} as { clearBreaker?: boolean } };
@@ -2156,6 +1959,7 @@ export function registerSessionRoutes(
     }
     const { clearBreaker } = bodyResult.data;
     const session = findSessionOrFail(ctx, id, req);
+    if (session.remote) return retiredRemoteSession(reply);
     if (ownerStopped(id)) return stoppedByOwner(); // Bug 17
 
     if (session.isBusy()) {
@@ -2163,30 +1967,6 @@ export function registerSessionRoutes(
     }
 
     try {
-      // Auto-detect completion phrase from CLAUDE.md BEFORE starting (only if globally
-      // enabled and not explicitly disabled by user).
-      //
-      // `isExternalCliMode()` is what the eight-mode `!==` chain this replaces was FOR: its
-      // own comment asked the next person to keep the list in step with that predicate by
-      // hand. Calling it instead is byte-identical today (claude and shell are the two
-      // non-external modes, exactly what the chain admitted) and cannot drift.
-      //
-      // ⚠️ Deliberately NOT `capabilities.ralph`, which the quick-start path below reads:
-      // that capability is claude-only, so using it here would stop auto-enabling Ralph for
-      // SHELL sessions, which this path has always done. The two paths genuinely disagree
-      // about shell, and they disagree upstream too — reconciling them is a behaviour change
-      // and belongs in its own PR, not in a refactor that is meant to change nothing.
-      if (
-        !isExternalCliMode(session.mode) &&
-        ctx.store.getConfig().ralphEnabled &&
-        !session.ralphTracker.autoEnableDisabled
-      ) {
-        autoConfigureRalph(session, session.workingDir, ctx);
-        if (!session.ralphTracker.enabled) {
-          session.ralphTracker.enable();
-        }
-      }
-
       // COD-118: ONLY an explicit user-initiated restart (body {clearBreaker:true})
       // clears a tripped PTY-exit circuit breaker. This endpoint is ALSO the frontend's
       // automatic re-attach path (selectSession auto-POSTs it for any pid===null
@@ -2230,9 +2010,10 @@ export function registerSessionRoutes(
 
   // ========== Start Shell Mode ==========
 
-  app.post('/api/sessions/:id/shell', async (req) => {
+  app.post('/api/sessions/:id/shell', async (req, reply) => {
     const { id } = req.params as { id: string };
     const session = findSessionOrFail(ctx, id, req);
+    if (session.remote) return retiredRemoteSession(reply);
     if (ownerStopped(id)) return stoppedByOwner(); // Bug 17
 
     if (session.isBusy()) {
@@ -2265,73 +2046,13 @@ export function registerSessionRoutes(
   // Terminal I/O (input, resize, buffer)
   // ═══════════════════════════════════════════════════════════════
 
-  // ========== Wake-on-LAN: state + manual trigger ==========
-  //
-  // Both routes are session-scoped (not host-scoped) because the wake flow needs the
-  // SESSION: a woken host whose pane is not reattached is still a dead terminal, and an
-  // exhausted COD-108 backoff never retries on its own. The probe in `/reachability` is
-  // the same cheap TCP connect the input path uses and it NEVER wakes a host — the UI
-  // decides that, with the button.
-
-  app.get('/api/sessions/:id/reachability', async (req) => {
-    const { id } = req.params as { id: string };
-    const session = findSessionOrFail(ctx, id, req);
-    const remote = session.remote;
-    if (!remote) {
-      return { success: true, data: { reachable: true, probeable: true, wakeConfigured: 'none' as const } };
-    }
-    const force = (req.query as { force?: string })?.force === '1';
-    // `reachable: null` + `probeable: false` for a host behind a jump host / SOCKS proxy:
-    // the probe cannot reach it, so the UI shows no banner and stops polling.
-    const reachable = await remoteWake.checkReachable(session, { force });
-    return {
-      success: true,
-      data: {
-        reachable,
-        probeable: isProbeable(remote),
-        wakeConfigured: await remoteWake.wakeConfigured(session),
-        host: remote.host,
-        label: remote.label,
-      },
-    };
-  });
-
-  app.post('/api/sessions/:id/wake', async (req) => {
-    const { id } = req.params as { id: string };
-    const session = findSessionOrFail(ctx, id, req);
-    if (!session.remote) {
-      return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Not a remote session');
-    }
-    // The UI uses this to route to the host config dialog instead of a dead button.
-    if (!(await remoteWake.hasWakeTarget(session))) {
-      return createErrorResponse(
-        ApiErrorCode.INVALID_INPUT,
-        'No wake-on-LAN target configured for this host (set a MAC address or a wake command)'
-      );
-    }
-    // The button is pressed from the SAME dashboard the create/attach paths are, under
-    // the same reverse proxy — so it holds the request open the same way and needs the
-    // same request budget, not the 90 s session default (see remote-wake.ts).
-    const woke = await remoteWake.ensureAwake(session, {
-      force: true,
-      timeoutMs: REMOTE_WAKE_REQUEST_READY_TIMEOUT_MS,
-    });
-    return {
-      success: true,
-      data: {
-        woke,
-        reachable: await remoteWake.checkReachable(session),
-        wakeConfigured: await remoteWake.wakeConfigured(session),
-      },
-    };
-  });
-
   // ========== Send Input ==========
 
   app.post('/api/sessions/:id/input', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { input, useMux, seq, clientId, wait, waitTimeout, ifIdle } = parseBody(SessionInputWithLimitSchema, req.body);
     const session = findSessionOrFail(ctx, id, req);
+    if (session.remote) return retiredRemoteSession(reply);
     if (browserInputNeedsReload(req, req.headers[INPUT_PROTOCOL_HEADER]))
       return reply.code(409).send({
         ...createErrorResponse(ApiErrorCode.CONFLICT, INPUT_RELOAD_MESSAGE),
@@ -2417,50 +2138,6 @@ export function registerSessionRoutes(
       return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'A plan move owns this session\'s composer; nothing was typed');
     }
 
-    // Wake-on-LAN (remote-wake.ts): a wake-enabled remote host that suspended leaves
-    // the local ssh pane STALLED, and `send-keys` succeeds against it — the bytes
-    // would vanish with no error anywhere. Give the registry the chance to probe the
-    // host, wake it, reattach, and own delivery before we write into nothing.
-    //
-    // Costs nothing for non-wake hosts (the `wakeCommand` guard) or while the host is
-    // known reachable inside the probe throttle window; the probe itself is a bare
-    // TCP connect on wake-enabled hosts only, at most once per
-    // REMOTE_WAKE_PROBE_MIN_INTERVAL_MS.
-    if (!duplicate && (await remoteWake.hasWakeTarget(session))) {
-      // An idle-only write must not be buffered: the registry would flush it later with no idle check at all. Wake the host,
-      // then let the gated write below decide.
-      if (wantsWait || ifIdle) {
-        // Send-and-wait keeps the response open anyway, so blocking on the wake is
-        // simpler and more correct than buffering (buffering would break the wait).
-        // A host that never comes back is an error here, as on the create/attach
-        // paths: writing into the stalled pane would answer `delivered:true` plus a
-        // timeout, which is the combination the API docs send callers to the wrong
-        // recovery for.
-        if (!(await remoteWake.ensureAwake(session))) {
-          // Nothing was typed, so a refused wake's seq is handed back for its retry.
-          receipt?.refuse();
-
-          return createErrorResponse(
-            ApiErrorCode.OPERATION_FAILED,
-            `${session.remote?.label ?? 'the remote host'} did not come back after a wake-on-LAN request — nothing was sent`
-          );
-        }
-      } else {
-        const outcome = await remoteWake.handleInput(session, inputStr, { agentInput: agentCaller });
-        // The registry holds the bytes and flushes them in order once the pane is
-        // reattached. The client's ACK is this 200 — a tagged retry is deduped
-        // (`shouldApplyInput` above already consumed the seq), so nothing is lost.
-        // `buffered` is additive to the historical bare `{}`; `dropped` says the chunk
-        // was over the wake buffer's cap and is GONE (a 200 with no field could not
-        // tell delivered from buffered from dropped).
-        if (outcome === 'buffered') {
-          if (!receipt?.acceptBuffered(ctx)) return unconfirmedInput();
-          return { buffered: true };
-        }
-        if (outcome === 'dropped') {receipt?.refuse(); return { buffered: true, dropped: true };}
-      }
-    }
-
     // Only a waiting request pays for the tmux probe: the browser's plain input path
     // (thousands of calls per session) must stay exec-free.
     // For an isolated/remote runtime, this pane is only its disposable viewer.
@@ -2476,16 +2153,26 @@ export function registerSessionRoutes(
     const workerDead = wantsWait && !terminalScope && workerIsDead(ctx.mux, session);
 
     const timeoutMs = clampWaitMs(waitTimeout ?? undefined);
+    const intent = {
+      kind: 'signal' as const, until, fresh: !duplicate,
+      current: duplicate ? currentSignalFor(session, workerDead) : null,
+    };
+    const paired = wantsWait ? pairedInputWait(req, session, timeoutMs, workerDead, intent) : undefined;
     // Same slot leak as the GET routes: a client that gives up mid-wait would
     // otherwise hold a waiter for the full timeout. Response-side, always — see
     // abortOnClientHangUp: on THIS route a request-side listener fires the moment the
     // JSON body finishes streaming and aborts every send-and-wait before it starts.
     const abort = abortOnClientHangUp(reply);
-    const hookFence = fenceHookWait(session, wantsWait ? until : [], abort);
+    const hookFence = fenceHookWait(session, paired ? [] : until, abort);
     let waitPromise: Promise<SignalWaitResult> | null = null;
     if (wantsWait) {
       try {
-        waitPromise = sessionWaits.waitForSignal(id, {
+        if (paired) {
+          const { attachment, recording, wait } = paired.grant;
+          sessionWaits.reserveFrontWait({ reserveInputWait: { id: paired.id, scope: {
+            attachment, recording, wait, until, current: intent.current, fresh: intent.fresh,
+          } } });
+        } else waitPromise = sessionWaits.waitForSignal(id, {
           until,
           timeoutMs,
           owner: ownerFor(req),
@@ -2494,30 +2181,26 @@ export function registerSessionRoutes(
           // in: it is idle right now, which is precisely why we are typing at it.
           // A DUPLICATE has no new turn coming, so it answers from the current state
           // instead of blocking for a transition that already happened.
-          requireTransition: !duplicate,
-          currentSignal: duplicate ? currentSignalFor(session, workerDead) : undefined,
+          requireTransition: intent.fresh,
+          currentSignal: intent.current,
         });
       } catch (err) {
+        // Admission failed before any terminal dispatch, so this input can be retried.
+        if (!duplicate) receipt?.refuse();
+        hookFence.release();
         if (err instanceof WaitCapacityError) {
-          // Nothing has been written yet, but `shouldApplyInput` already consumed the
-          // seq. Give it back or the caller's retry is rejected as a duplicate and the
-          // input is lost by the very mechanism meant to make delivery reliable.
-          if (!duplicate) receipt?.refuse();
-
-          hookFence.release();
           return waitCapacityResponse(err);
         }
-        hookFence.release();
         throw err;
       }
     }
-    const stopDeathWatch = wantsWait ? watchForDeadWorker(ctx.mux, session, id) : () => {};
+    const stopDeathWatch = wantsWait && !paired ? watchForDeadWorker(ctx.mux, session, id) : () => {};
     try {
 
     // Write input to PTY. Direct write is synchronous; writeViaMux
     // (tmux send-keys) is fire-and-forget to avoid blocking the HTTP response.
     // Every write here is `fromUser`: this route carries a person's prompt, or an
-    // agent's on their behalf, so it may name the tab (Ralph, respawn, cron and
+    // agent's on their behalf, so it may name the tab (cron and
     // approvals write through the session directly and never say so).
     //
     // Local PTY failures retain their historical rollback. A failed terminal
@@ -2525,7 +2208,8 @@ export function registerSessionRoutes(
     // receipt stays unconfirmed. A move gate that typed nothing is retryable.
     let terminalWriteUnconfirmed = false;
     const undoOnFailure = () => {
-      if (terminalWriteUnconfirmed || (terminalScope && !heldByMove && !idleRefused)) {
+      if (receipt?.notIssued || receipt?.held) return;
+      if (terminalWriteUnconfirmed || (terminalScope && !heldByMove && !heldByDecision && !idleRefused)) {
         terminalWriteUnconfirmed = true;
         receipt?.unconfirmed(new TerminalInputUnconfirmedError(), ctx);
         return;
@@ -2543,9 +2227,11 @@ export function registerSessionRoutes(
     // between): reported, never retried.
     let typedUnsent = false;
     let idleRefused = false;
-    // An agent's write refused before any byte because a plan move took the composer after the early check above (during the
-    // wake-target probe, say): busy, with the seq handed back for a retry once the move is done.
+    // An agent's write refused before any byte because a plan move took the composer after the early check above while the write was being prepared: busy, with the seq handed back for a retry once the move is done.
     let heldByMove = false;
+    let heldByDecision = false;
+    const decisionRefusal = () => createErrorResponse(ApiErrorCode.SESSION_BUSY,
+      'The provider is waiting at a decision screen. Automated input is held.');
     const muxFailure = (cause: unknown): false => {
       if (cause instanceof TerminalInputUnconfirmedError || session.terminalInputHeld) {
         typedUnsent = false;
@@ -2557,8 +2243,8 @@ export function registerSessionRoutes(
       return false;
     };
 
-    const writeRaw = (): boolean => {
-      try {return receipt?.writeRaw(rawOptions) ?? false;} catch (cause) {return muxFailure(cause);}
+    const writeRaw = async (): Promise<boolean> => {
+      try {return await receipt?.writeRaw(rawOptions) ?? false;} catch (cause) {return muxFailure(cause);}
     };
 
     // A plain prompt (`<text>\r`) goes through the mux even when the caller did not
@@ -2567,11 +2253,15 @@ export function registerSessionRoutes(
     // sat unsent (see isPlainPromptInput). The mux path types the text, presses Enter
     // separately and arms the SubmitVerifier. An explicit `useMux: false` keeps the
     // raw write for a caller that really wants it.
-    const autoMux = useMux === undefined && isPlainPromptInput(inputStr);
+    const autoMux = useMux === undefined && receipt?.useMux === true;
     // An agent's `send` (the request names its calling session) must not trip OpenCode's "!" shell-mode key;
     // a person's own typing, which names no session, is left exactly as typed.
     // An agent's write also answers to a plan move's hold at the write itself (agentInput); a person's typing does not.
-    const agentHold = agentCaller ? { agentInput: true, onMoveHeld: () => { heldByMove = true; } } : {};
+    const agentHold = agentCaller ? {
+      agentInput: true,
+      onMoveHeld: () => { heldByMove = true; },
+      onDecisionHeld: () => { heldByDecision = true; },
+    } : {};
     const muxOptions = agentCaller
       ? { fromUser: true, admitted: inputAdmission, opencodeGuard: true, ...agentHold, onTypedUnsent: () => { typedUnsent = true; } }
       : { fromUser: true, admitted: inputAdmission };
@@ -2579,7 +2269,8 @@ export function registerSessionRoutes(
     const rawOptions = { fromUser: true, admitted: inputAdmission, ...agentHold };
     // A terminal failure may have typed text: never replay through another write path.
     // Local fallback still respects the existing typed-unsent and move gates.
-    const mayFallBack = () => !terminalWriteUnconfirmed && !terminalScope && !typedUnsent && !heldByMove;
+    const mayFallBack = () => !terminalWriteUnconfirmed && !terminalScope && !typedUnsent && !heldByMove && !heldByDecision &&
+      !receipt?.notIssued && !receipt?.held;
 
     if (workerDead && !duplicate) {
       // An observed direct-provider dead pane is refused before any effect.
@@ -2598,7 +2289,7 @@ export function registerSessionRoutes(
       // Typed but Enter withheld is not "nothing was typed": the text sits unsent in the composer, so the seq stays spent
       // and a retry cannot type it a second time.
       if (!delivered && !typedUnsent) undoOnFailure();
-    } else if ((useMux || autoMux) && waitPromise) {
+    } else if ((useMux || autoMux) && wantsWait) {
       // The response is already staying open for the wait, so the tmux write can be
       // awaited here. This is the ONE path where a writeViaMux failure is observable.
       const ok = await receipt!.writeMux(muxOptions).catch(muxFailure);
@@ -2606,7 +2297,7 @@ export function registerSessionRoutes(
         delivered = true;
       } else if (mayFallBack()) {
         console.warn(`[Server] writeViaMux failed for session ${id}, falling back to direct write`);
-        delivered = writeRaw();
+        delivered = await writeRaw();
         if (!delivered) undoOnFailure();
       } else if (!typedUnsent) undoOnFailure();
     } else if (autoMux) {
@@ -2617,7 +2308,7 @@ export function registerSessionRoutes(
       const ok = await receipt!.writeMux(muxOptions).catch(muxFailure);
       if (!ok && mayFallBack()) {
         console.warn(`[Server] writeViaMux failed for session ${id}, falling back to direct write`);
-        if (!writeRaw()) undoOnFailure();
+        if (!await writeRaw()) undoOnFailure();
       } else if (!ok && !typedUnsent) undoOnFailure();
     } else if (useMux) {
       // Historical fire-and-forget: a 2xx accepts a still-pending write, it does
@@ -2625,46 +2316,46 @@ export function registerSessionRoutes(
       // terminal receipts settle asynchronously without replaying input.
       receipt!
         .writeMux(muxOptions)
-        .then((ok) => {
+        .then(async (ok) => {
           if (ok) return;
           if (typedUnsent) {
             return;
           }
           if (!mayFallBack()) return undoOnFailure();
           console.warn(`[Server] writeViaMux failed for session ${id}, falling back to direct write`);
-          if (!writeRaw()) undoOnFailure();
+          if (!await writeRaw()) undoOnFailure();
         })
-        .catch((cause) => {
+        .catch(async (cause) => {
           muxFailure(cause);
-          if (mayFallBack() && writeRaw()) return;
+          if (mayFallBack() && await writeRaw()) return;
           if (!typedUnsent) undoOnFailure();
         });
     } else {
       // A known missing PTY is retryable, never a delivery acknowledgement.
-      delivered = writeRaw();
+      delivered = await writeRaw();
       if (!delivered) undoOnFailure();
     }
-    if (typedUnsent) {
-      terminalWriteUnconfirmed ||= terminalScope;
-    }
-
     // A callback alone cannot settle an async writer: a later error still dominates.
-    if (!waitPromise && receipt?.pending) return {pending: true};
+    if (!wantsWait && receipt?.pending) return {pending: true};
 
     // An idle-only write (agent wake) was awaited above, so its outcome is known even without a wait: a refusal (a turn
     // just started, or a draft in the composer) must not read as accepted.
-    if (receipt?.held) return {...createErrorResponse(ApiErrorCode.CONFLICT,
-      'The original input subject changed. This request is held and will not be replayed.'), held: true, recoveryRequired: true};
-    if (heldByMove && !waitPromise) {
+    if (receipt?.held) {
+      if (wantsWait) abort.abort();
+      return {...createErrorResponse(ApiErrorCode.CONFLICT,
+        'The original input receipt is held and will not be replayed.'), held: true, recoveryRequired: true};
+    }
+    if (heldByMove) {
       return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'A plan move owns this session\'s composer; nothing was typed');
     }
-    if (!waitPromise && typedUnsent) return typedUnsentInput();
-    if (!waitPromise && terminalScope && idleRefused) return idleRefusal();
-    if (!waitPromise && terminalWriteUnconfirmed) return unconfirmedInput();
-    if (!waitPromise && receipt?.notIssued) return {...createErrorResponse(ApiErrorCode.SESSION_BUSY,
+    if (typedUnsent) return typedUnsentInput();
+    if (heldByDecision) return decisionRefusal();
+    if (terminalScope && idleRefused) return idleRefusal();
+    if (terminalWriteUnconfirmed) return unconfirmedInput();
+    if (!wantsWait && receipt?.notIssued) return {...createErrorResponse(ApiErrorCode.SESSION_BUSY,
       'Input was not issued because the terminal is unavailable or not accepting input; retry the same request when available.'),
       data: {delivered: false}};
-    if (!waitPromise) return ifIdle || typedUnsent ? (typedUnsent ? { delivered, typedUnsent } : { delivered }) : {};
+    if (!wantsWait) return ifIdle ? { delivered } : {};
 
       // `send-keys` SUCCEEDS against a dead pane — tmux is happy to write into a corpse
       // — so a truthful `delivered` cannot come from the write's return value alone.
@@ -2676,13 +2367,14 @@ export function registerSessionRoutes(
       const selfReleased = !delivered && !duplicate;
       if (selfReleased) abort.abort();
 
-      const result = await waitPromise;
-      if (heldByMove) {
-        return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'A plan move owns this session\'s composer; nothing was typed');
+      if (terminalScope && !delivered && !duplicate) return unconfirmedInput();
+      if (paired) {
+        return reply.header(INPUT_WAIT_HANDOFF, 'authorized').type('application/json').send(Buffer.from(JSON.stringify({
+          grant: paired.grant, delivery: { delivered, duplicate, workerDead, terminalScope },
+        })));
       }
-      if (typedUnsent) return typedUnsentInput();
-      if (terminalScope && idleRefused) return idleRefusal();
-      if (terminalWriteUnconfirmed || (terminalScope && !delivered && !duplicate)) return unconfirmedInput();
+
+      const result = await waitPromise!;
       if (terminalScope && (result.signal === 'exit' || result.ended)) {
         return createErrorResponse(
           ApiErrorCode.OPERATION_FAILED,
@@ -2694,7 +2386,6 @@ export function registerSessionRoutes(
         data: {
           delivered,
           duplicate,
-          ...(typedUnsent ? { typedUnsent } : {}),
           // The pane's own liveness, so a failed write is not mistaken for a dead worker: during a broker or website
           // pause the write fails while the worker keeps running, and restarting it would cut a live turn.
           workerDead,
@@ -2741,6 +2432,15 @@ export function registerSessionRoutes(
     // body to the next iteration instantly, turning the loop into a busy spin that
     // never observes the signal.
     reply.header('Cache-Control', 'no-store');
+    const timeoutMs = clampWaitMs(query.timeout);
+    const fresh = query.fresh === '1' || query.fresh === 'true';
+    if (req.headers[SELECT_TERMINAL_WAIT] === 'renew') {
+      const dead = workerIsDead(ctx.mux, session);
+      const probe = sendPairedWaitGrant(req, reply, session, timeoutMs, dead, {
+        kind: 'signal', until: [], current: currentSignalFor(session, dead), fresh,
+      });
+      if (probe) return probe;
+    }
 
     // Shared with the `wait` field on POST .../input: unknown token is a 400,
     // hook-only signals are rejected explicitly but dropped from the default.
@@ -2750,7 +2450,12 @@ export function registerSessionRoutes(
     // The value actually applied after clamping, echoed below: a caller that asked
     // for 30 minutes and silently got 10 could not otherwise tell a poll boundary
     // from a wedged worker, and would kill a session that was working fine.
-    const timeoutMs = clampWaitMs(query.timeout);
+    const dead = workerIsDead(ctx.mux, session);
+    const currentSignal = currentSignalFor(session, dead);
+    const native = sendPairedWaitGrant(req, reply, session, timeoutMs, dead, {
+      kind: 'signal', until, current: currentSignal, fresh,
+    });
+    if (native) return native;
 
     // Free the waiter when the caller hangs up; the response can no longer be sent by
     // then, so freeing the slot is the entire purpose.
@@ -2766,9 +2471,9 @@ export function registerSessionRoutes(
         timeoutMs,
         owner: ownerFor(req),
         abortSignal: abort.signal,
-        requireTransition: query.fresh === '1' || query.fresh === 'true',
+        requireTransition: fresh,
         // Read BEFORE awaiting: this is the state the caller is asking about.
-        currentSignal: currentSignalFor(session, workerIsDead(ctx.mux, session)),
+        currentSignal,
       });
 
       return {
@@ -2798,9 +2503,8 @@ export function registerSessionRoutes(
   // ========== Wait For Output (agent orchestration) ==========
   //
   // The companion to /wait: block until a literal string appears in this session's
-  // output. Same 200-on-timeout contract. Fed by the `terminal` listener in
-  // session-listener-wiring.ts, so what this scans is byte-for-byte what the pane
-  // printed, ANSI stripped.
+  // output. Same 200-on-timeout contract. The front feeds waits from attached
+  // terminals. The terminal listener feeds waits for direct clients.
   //
   // ⚠️ A tmux repaint replays text already on screen, so `from=now` can match
   // something printed before the request. Callers need a marker unique per call.
@@ -2825,27 +2529,27 @@ export function registerSessionRoutes(
     reply.header('Cache-Control', 'no-store');
 
     const timeoutMs = clampWaitMs(query.timeout);
-    const abort = abortOnClientHangUp(reply);
     const owner = ownerFor(req);
+    if (req.headers[SELECT_TERMINAL_WAIT] !== undefined) {
+      const native = sendPairedWaitGrant(req, reply, session, timeoutMs, workerIsDead(ctx.mux, session), {
+        kind: 'output', match: query.match, nocase: query.nocase === '1' || query.nocase === 'true',
+        fromBuffer: query.from === 'buffer',
+      });
+      if (native) return native;
+    }
+    const abort = abortOnClientHangUp(reply);
     // Output waiters are the ones a dead worker strands hardest: the feed simply stops.
     const stopDeathWatch = watchForDeadWorker(ctx.mux, session, id);
 
     try {
-      // Check the cap BEFORE touching the buffer. `session.terminalBuffer` is
-      // `BufferAccumulator.value`, which joins the WHOLE accumulator (up to 32MB)
-      // before the slice below takes its tail — so a request that is going to be
-      // rejected anyway must not pay for a full materialization first, or the cap
-      // provides no backpressure at all against a `from=buffer` loop.
+      // Refuse excess waits before reading any history.
       sessionWaits.assertCapacity(id, owner);
 
-      // `from=buffer` scans what already scrolled past before blocking. Bounded to a
-      // tail: the buffer runs to 32MB and this is a per-request ANSI strip.
-      let initialText: string | undefined;
-      if (query.from === 'buffer') {
-        const buffer = session.terminalBuffer;
-        initialText =
-          buffer.length > MAX_BUFFER_SCAN_BYTES ? buffer.slice(buffer.length - MAX_BUFFER_SCAN_BYTES) : buffer;
-      }
+      const paired = sessionWaits.frontOwnsWaits;
+      const recording = paired ? session.terminalWaitRecording() : undefined;
+      const fromBuffer = query.from === 'buffer';
+      if (fromBuffer && paired && recording === undefined)
+        throw new TerminalLaneFault(503, 'Terminal wait history is unavailable');
 
       const result = await sessionWaits.waitForOutput(id, {
         match: query.match,
@@ -2853,7 +2557,8 @@ export function registerSessionRoutes(
         timeoutMs,
         owner,
         abortSignal: abort.signal,
-        initialText,
+        initialText: fromBuffer && !paired ? session.terminalBuffer.slice(-MAX_BUFFER_SCAN_BYTES) : undefined,
+        history: recording === undefined ? undefined : { recording, units: fromBuffer ? MAX_BUFFER_SCAN_BYTES : 0 },
       });
 
       return {
@@ -2875,13 +2580,8 @@ export function registerSessionRoutes(
     }
   });
 
-  // ========== Send Named Key (tmux send-keys -H) ==========
-  // Sends raw hex bytes to tmux pane for keys like Shift+Enter / Ctrl+Enter.
-  // Uses send-keys -H (hex) to inject a newline chord: 0x0a (line feed) by default, or the CLI's
-  // own `capabilities.newline`. Claude Code's Ink input recognizes 0x0a as "insert newline" vs
-  // 0x0d (carriage return = submit).
-
-  app.post('/api/sessions/:id/send-key', async (req) => {
+  // ========== Send Composer Newline ==========
+  app.post('/api/sessions/:id/send-key', async (req, reply) => {
     const { id } = req.params as { id: string };
     const body = req.body as Record<string, unknown>;
     const key = typeof body?.key === 'string' ? body.key : '';
@@ -2891,54 +2591,66 @@ export function registerSessionRoutes(
     }
 
     const session = findSessionOrFail(ctx, id, req);
-    const muxName = session.muxName;
-    if (!muxName) {
+    if (session.remote) return retiredRemoteSession(reply);
+    if (!session.muxName) {
       return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'No tmux session');
     }
 
-    // Key names map to hex byte sequences. Ctrl+Enter is always a line feed; Shift+Enter is the
-    // CLI's own newline chord (`capabilities.newline`, default line feed), so a CLI that wants
-    // Esc+Enter declares it in the registry instead of being special-cased here.
-    const NEWLINE_HEX: Record<NewlineSequence, string[]> = {
-      'line-feed': ['0a'], // \n
-      'esc-enter': ['1b', '0d'], // ESC CR, the Alt/Option+Enter chord
-    };
-    const hex =
-      key === 'C-Enter'
-        ? NEWLINE_HEX['line-feed']
-        : NEWLINE_HEX[getCli(session.mode)?.capabilities.newline ?? 'line-feed'];
-
-    try {
-      // Route through the dedicated Reverie socket — bare `tmux` would target the
-      // user's default server and never find this session (same #80 regression class).
-      await new Promise<void>((resolve, reject) => {
-        execFile(
-          'tmux',
-          ['-L', ctx.mux.muxSocket, 'send-keys', '-H', '-t', muxName, ...hex],
-          { timeout: 5000 },
-          (err) => {
-            if (err) reject(err);
-            else resolve();
-          }
-        );
-      });
-    } catch (err) {
-      console.error('[Server] send-key failed:', err);
-      return createErrorResponse(ApiErrorCode.INTERNAL_ERROR, 'tmux send-keys failed');
+    const parent = req.headers['x-reverie-parent-session'];
+    const agent = typeof parent === 'string' && parent !== '';
+    const current = () => ctx.sessions.get(id) === session
+      && session.providerInputHeld === false && !session.terminalInputHeld && !session.viewerInputHeld
+      && (!agent || !session.composerHeldByMove);
+    const admitted = session.captureInputAdmission(current);
+    const chord = key === 'C-Enter' ? 'line-feed' : getCli(session.mode)?.capabilities.newline ?? 'line-feed';
+    const bytes = chord === 'esc-enter' ? '\x1b\r' : '\n';
+    if (agent && session.refusesAgentDecisionInput(bytes)) {
+      return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'The provider is waiting at a decision screen. Automated input is held.');
     }
-    // The bytes bypassed the session's write path, so tell the auto-name
-    // tracker about them or the two lines of a prompt join with no separator.
-    session.trackUserInput(hex.map((byte) => String.fromCharCode(parseInt(byte, 16))).join(''));
+    const native = session.rawInputHasNativeOutcome;
+    let outcome: Effected | 'held' = 'refused';
+    if (admitted()) {
+      outcome = native ? await session.writePairedNewline(chord, admitted) : await ctx.mux.sendNewline(id, chord, admitted);
+    }
+    if (outcome === 'held') {
+      return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'A previous terminal input is still held. Nothing was typed.');
+    }
+    if (outcome === 'refused') {
+      return createErrorResponse(ApiErrorCode.SESSION_BUSY, 'The terminal is unavailable for input. Nothing was typed.');
+    }
+    if (outcome === 'unconfirmed' || !admitted()) {
+      let persistenceUnconfirmed = false;
+      if (!native) {
+        session.holdUnconfirmedInput();
+        if (ctx.sessions.get(id) === session) {
+          try { ctx.persistSessionStateNow(session); } catch { persistenceUnconfirmed = true; }
+        }
+      }
+      return {
+        ...createErrorResponse(ApiErrorCode.OPERATION_FAILED, new TerminalInputUnconfirmedError().message),
+        recoveryRequired: true,
+        ...(persistenceUnconfirmed ? { sessionPersistence: 'unconfirmed' } : {}),
+      };
+    }
+    session.trackUserInput(bytes);
     return {};
   });
 
   // ========== Resize Terminal ==========
 
-  app.post('/api/sessions/:id/resize', async (req) => {
+  app.post('/api/sessions/:id/resize', async (req, reply) => {
     const { id } = req.params as { id: string };
     const { cols, rows, viewportType, force } = parseBody(ResizeSchema, req.body);
     const session = findSessionOrFail(ctx, id, req);
 
+    if (req.headers['x-reverie-terminal-resize'] === '1') {
+      const scope = session.frontTerminalResizeScope?.();
+      if (scope) {
+        const viewport = viewportType === 'desktop' ? 'desktop' : viewportType ? 'small' : 'unspecified';
+        reply.header('x-reverie-terminal-resize', JSON.stringify({ ...scope, cols, rows, viewport, force: force ?? false }));
+        return {};
+      }
+    }
     session.resize(cols, rows, { viewportType, force });
     // Answer with the geometry the PTY ACTUALLY holds, which is not always the
     // one asked for: `Session.resize` declines small-viewport requests while a
@@ -3735,6 +3447,19 @@ export function registerSessionRoutes(
       : { text: lastText, timestamp: lastTimestamp };
   }
 
+  // The paired front owns the public stream. This private round trip uses the
+  // same session authorization as a replay, including revocation.
+  app.get('/api/sessions/:id/terminal/stream', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const session = findSessionOrFail(ctx, id, req);
+    const recording = req.headers['x-reverie-terminal-view'] === '1'
+      ? session.frontTerminalStreamHandle() : undefined;
+    if (recording === undefined) return reply.code(503).send({
+      success: false, error: 'Terminal stream is unavailable', errorCode: 'SERVICE_UNAVAILABLE',
+    });
+    return reply.header('x-reverie-terminal-view', recording).code(204).send();
+  });
+
   // ========== Get Terminal Buffer ==========
 
   // Query params:
@@ -3748,24 +3473,18 @@ export function registerSessionRoutes(
     const query = req.query as { tail?: string; full?: string; lines?: string; alt?: string };
     const session = findSessionOrFail(ctx, id, req);
 
-    // `full=1` is the EXPLICIT full-history signal (COD-47): capture the ENTIRE
-    // tmux scrollback so history beyond the server byte buffer can be recovered.
-    // Requests WITHOUT it — shell selection/tab switches (`tail=`) and legacy
-    // no-param callers — keep the fast visible-frame capture.
-    const tailBytes = query.tail ? parseInt(query.tail, 10) : 0;
-    let isFullReload = query.full === '1' || query.full === 'true';
     const { tmuxHistoryLimit, terminalBufferMaxBytes } = await ctx.getTerminalHistoryConfig();
-
-    // Prepend the live tmux pane buffer so tab-switch replay shows the current
-    // on-screen frame, not just the accumulated byte history. This matters for
-    // TUI modes (codex/opencode) that repaint only their latest frame: the
-    // accumulated buffer alone replays as the idle banner. We clear the viewport
-    // (`\x1b[H\x1b[2J`) between the history and the live pane so they don't
-    // overlap. `captureActivePaneBuffer` is a no-op ('') under test mode and
-    // returns null when unavailable, in which case we fall back to history.
+    const replayQuery = {
+      full: typeof query.full === 'string' ? query.full : undefined,
+      lines: typeof query.lines === 'string' ? query.lines : undefined,
+      alt: typeof query.alt === 'string' ? query.alt : undefined,
+      tail: query.tail === undefined ? undefined : String(query.tail),
+    };
+    const replay = new (nativeOffice().OfficeTerminalReplay)(replayQuery, tmuxHistoryLimit, terminalBufferMaxBytes);
     const muxName = session.muxName;
     const owner = session.owner;
     const pane = ctx.mux.getSession(id);
+    const registeredPane = pane?.discovered ? undefined : pane ?? undefined;
     const panePid = pane?.pid;
     const sessionPid = session.pid;
     const sessionIsCurrent = () =>
@@ -3774,205 +3493,73 @@ export function registerSessionRoutes(
       session.muxName === muxName && session.pid === sessionPid &&
       ctx.mux.getSession(id) === pane && pane?.pid === panePid;
     const captureStartedAt = performance.now();
-    // The visible path used to pass no options at all. It passes one now for a
-    // single reason: `capturedGeometry` comes BACK on it, and the response has
-    // to tell the client what size the frame it is about to render was built
-    // for. See PaneCaptureOptions.capturedGeometry.
-    // `lines` bounds only the history a FULL capture reads; the visible-frame
-    // path reads no history and is untouched by it.
-    let captureOpts: PaneCaptureOptions = isFullReload
-      ? {
-          fullHistory: true,
-          historyLimitLines: captureHistoryLines(query.lines, tmuxHistoryLimit),
-          maxCaptureBytes: terminalBufferMaxBytes,
-        }
-      : {};
-    // A remote session's local pane only sees the remote tmux client's repaints,
-    // so its own scrollback is a fraction of the real one: read that from the
-    // remote tmux and splice it above the local frame. Null (host unreachable,
-    // no remote session, back-off) keeps the local capture as before.
-    if (isFullReload && session.remote && muxName && captureOpts.historyLimitLines !== undefined) {
-      const remoteScrollback = await fetchRemoteScrollback(
-        session.remote,
-        session.id,
-        captureOpts.historyLimitLines,
-        terminalBufferMaxBytes
-      );
-      if (remoteScrollback !== null) {
-        captureOpts.scrollbackOverride = remoteScrollback.scrollback;
-        captureOpts.scrollbackOverrideScreen = remoteScrollback.screen;
-      }
-    }
+    const historyLimitLines = replay.historyLines ?? undefined;
+    let captureOpts: PaneCaptureOptions = historyLimitLines === undefined
+      ? {}
+      : { fullHistory: true, historyLimitLines, maxCaptureBytes: terminalBufferMaxBytes };
     const capture = async (opts: PaneCaptureOptions): Promise<string | null> => {
       if (!sessionIsCurrent() || !paneIsCurrent() || !muxName) return null;
-      const buffer = await ctx.mux.captureActivePaneBuffer?.(muxName, opts);
+      const buffer = await ctx.mux.captureActivePaneBuffer?.(muxName, opts, registeredPane);
       return sessionIsCurrent() && paneIsCurrent() ? (buffer ?? null) : null;
     };
-    let liveMuxBuffer = await capture(captureOpts);
-    // tmux adds no history while a pane is in the alternate screen, and a
-    // nested tmux client (a remote SSH or Docker case, or `tmux` run by hand
-    // in a shell) holds its pane there for good, so the full capture above is
-    // one screen plus whatever came before. The byte recording still carries
-    // the scrollback, so a caller that opts in (a shell's automatic load,
-    // `alt=recording`) gets the old visible-frame load over it, tailed, rather
-    // than losing everything above the screen. `alternate_on` cannot tell a
-    // nested tmux from vim or less, so those take this path too while open:
-    // the load the shell had before tmux-rendered loads existed. Not when the
-    // history came from the remote tmux (`scrollbackOverride`): a remote pane is
-    // in the alternate screen only because it hosts that tmux's client, and
-    // the fallback would throw the remote scrollback away.
-    if (
-      isFullReload &&
-      query.alt === 'recording' &&
-      captureOpts.scrollbackOverride === undefined &&
-      captureOpts.capturedAlternateOn === true
-    ) {
-      isFullReload = false;
+    let liveBuffer = await capture(captureOpts);
+    if (replay.switchToRecording(captureOpts.capturedAlternateOn === true, captureOpts.scrollbackOverride !== undefined)) {
       captureOpts = {};
-      liveMuxBuffer = await capture(captureOpts);
-    }
-    if (!sessionIsCurrent()) {
-      return reply.code(404).send(createErrorResponse(ApiErrorCode.NOT_FOUND, 'Session not found'));
+      liveBuffer = await capture(captureOpts);
     }
     const captureFinishedAt = performance.now();
-    const hasLiveMuxBuffer = liveMuxBuffer !== null && liveMuxBuffer.length > 0;
-    const source: 'history' | 'mux-visible' | 'mux-full-history' = hasLiveMuxBuffer
-      ? isFullReload
-        ? 'mux-full-history'
-        : 'mux-visible'
-      : 'history';
-    // What the three row-preserving skips below must key on. `isFullReload` is
-    // only what the CLIENT ASKED FOR: when the capture comes back null — ENOBUFS,
-    // a timeout, a vanished pane, or a session with no mux at all — rawBuffer
-    // falls back to the byte history, which is a stream of successive frames with
-    // no row alignment to protect and every reason to be stripped.
-    const isFullCapture = isFullReload && hasLiveMuxBuffer;
-    let rawBuffer: string;
-    if (liveMuxBuffer !== null && liveMuxBuffer.length > 0) {
-      // Full-history capture is the RENDERED form of everything already in the
-      // byte buffer (up to tmux eviction) — return it alone. Prepending the byte
-      // history would replay the whole conversation twice: `\x1b[2J` clears only
-      // the viewport, not xterm scrollback. The history+clear+frame concat stays
-      // for the visible-frame path, where the single pane frame lacks history.
-      rawBuffer = isFullReload
-        ? liveMuxBuffer
-        : session.terminalBufferLength > 0
-          ? `${session.terminalBuffer}\x1b[H\x1b[2J${liveMuxBuffer}`
-          : liveMuxBuffer;
-    } else {
-      rawBuffer = session.terminalBuffer;
-    }
-    const fullSize = rawBuffer.length;
-    let truncated = false;
-    // WHY the reason and not just the boolean (#258): `truncated` is set at two
-    // sites that mean opposite things to a user. 'tail' is an intentional
-    // partial replay and the rest is still retained, so a `full=1` pull recovers
-    // it. 'capped' means we hit the byte ceiling — and on a full-history capture
-    // that is already everything tmux holds, so the oldest output is genuinely
-    // out of reach rather than one click away. Collapsing both into one flag is
-    // why the UI could only ever say "truncated for performance".
-    let truncationReason: 'capped' | 'tail' | null = null;
-    let cleanBuffer: string;
-
-    // A `lines=` bound shallower than tmux's history left the older lines in
-    // tmux: an intentional partial read, so 'tail', and a later pull with a
-    // deeper (or no) bound recovers them. Without this a bounded window looks
-    // like the whole history to the client. The byte cap below still wins.
-    // Only a bound the CLIENT set and below the configured ceiling counts:
-    // without `lines=` the bound is the ceiling itself, and on tmux before 3.7
-    // a live pane can hold more than a lowered ceiling, which no request can
-    // read, so calling that a recoverable cut would offer a button that can
-    // never return more.
-    // `historyLinesCut` tells the client this happened, apart from any byte
-    // cut below: `fullSize` counts only what tmux returned, so the bytes a
-    // later `tail` cut are not all that is left, and the client must not name
-    // them as the remainder.
-    const capturedHistoryLines = captureOpts.capturedHistoryLines;
-    const historyLinesCut =
-      isFullCapture &&
-      captureOpts.historyLimitLines !== undefined &&
-      captureOpts.historyLimitLines < tmuxHistoryLimit &&
-      capturedHistoryLines !== undefined &&
-      capturedHistoryLines > captureOpts.historyLimitLines;
-    if (historyLinesCut) {
-      truncated = true;
-      truncationReason = 'tail';
-    }
-
-    // Cap the payload EARLY — before the regex normalization passes below run
-    // over it. A full-history tmux capture can be tens of MB of scrollback;
-    // normalizing all of it would stall the event loop only to discard most
-    // bytes anyway. Keep the most RECENT bytes (slice from the end) and align
-    // to a line boundary so we never start mid-ANSI-escape.
-    if (terminalBufferMaxBytes > 0 && rawBuffer.length > terminalBufferMaxBytes) {
-      rawBuffer = rawBuffer.slice(-terminalBufferMaxBytes);
-      truncated = true;
-      truncationReason = 'capped';
-      const capNewline = rawBuffer.indexOf('\n');
-      if (capNewline > 0 && capNewline < 4096) {
-        rawBuffer = rawBuffer.slice(capNewline + 1);
-      }
-    }
-
-    // Strip redundant Ink spinner/status redraws BEFORE tailing.
-    // During long thinking phases, Ink rewrites the same rows thousands of times
-    // (500KB+). Without stripping, tail mode returns only spinner frames and
-    // the terminal appears empty when switching tabs.
-    // A full reload's buffer IS the rendered pane, one line per screen row, and
-    // it ends with an absolute cursor move back to the pane's own position.
-    // Every transform below that can DELETE A LINE would shift the rows out from
-    // under that position, leaving the caret a row off — on the composer's
-    // border rather than its input line. Redraw-bloat stripping exists for a
-    // byte stream of successive frames; a capture holds no successive frames.
-    let strippedBuffer =
-      isFullCapture || getCli(session.mode)?.capabilities.stripInkBloat === false
-        ? rawBuffer
-        : stripInkRedrawBloat(rawBuffer);
-
-    // Same strip as the live stream (session.ts), so a buffer recorded before the
-    // live-side strip existed cannot re-park xterm on replay. See stripReplayBuffer.
-    strippedBuffer = stripReplayBuffer(strippedBuffer, session.mode, session.usesMux);
-
-    if (tailBytes > 0 && strippedBuffer.length > tailBytes) {
-      // Fast path: tail from the end, skip expensive banner search on full 2MB buffer.
-      // Banner is near the top and gets discarded by tail anyway.
-      cleanBuffer = strippedBuffer.slice(-tailBytes);
-      truncated = true;
-      // 'capped' already means the oldest bytes are gone for good; a tail cut on
-      // top of it does not soften that, so the stronger reason wins.
-      truncationReason ??= 'tail';
-      // Avoid starting mid-ANSI-escape: find first newline within the first 4KB
-      // and start from there. This prevents xterm.js from parsing a partial escape
-      // sequence which corrupts cursor position for all subsequent Ink redraws.
-      const firstNewline = cleanBuffer.indexOf('\n');
-      if (firstNewline > 0 && firstNewline < 4096) {
-        cleanBuffer = cleanBuffer.slice(firstNewline + 1);
-      }
-    } else {
-      // Full buffer: clean junk before actual Claude content
-      cleanBuffer = strippedBuffer;
-
-      // Find where Claude banner starts (has color codes before "Claude")
-      // Skipped for a full reload: the banner sits at whatever row the pane has
-      // it, and cutting to it would drop the blank rows above and move every
-      // row up by that many.
-      const claudeMatch = isFullCapture ? null : cleanBuffer.match(CLAUDE_BANNER_PATTERN);
-      if (claudeMatch && claudeMatch.index !== undefined && claudeMatch.index > 0) {
-        let lineStart = claudeMatch.index;
-        while (lineStart > 0 && cleanBuffer[lineStart - 1] !== '\n') {
-          lineStart--;
+    const deleted = () => reply.code(404).send(createErrorResponse(ApiErrorCode.NOT_FOUND, 'Session not found'));
+    const replayInput = (text: string | null) => {
+      const capabilities = getCli(session.mode)?.capabilities;
+      return {
+        capture: text === null ? undefined : {
+          text, cols: captureOpts.capturedGeometry?.cols, rows: captureOpts.capturedGeometry?.rows,
+          historyLines: captureOpts.capturedHistoryLines,
+        },
+        remote: Boolean(session.remote),
+        usesMux: session.usesMux,
+        alternateScreen: capabilities?.altScreen,
+        collapseRedraws: capabilities?.stripInkBloat !== false,
+      };
+    };
+    if (!sessionIsCurrent()) return deleted();
+    const currentCapture = paneIsCurrent() ? liveBuffer : null;
+    const largeCapture = currentCapture !== null && currentCapture.length > FRONT_REPLAY_CAPTURE_UNITS;
+    if (req.headers['x-reverie-terminal-replay'] === '1' && (!largeCapture || session.stageFrontReplayCapture)) {
+      let pairedCapture = currentCapture;
+      let staged: number | undefined;
+      if (largeCapture) {
+        staged = await session.stageFrontReplayCapture(currentCapture, () => sessionIsCurrent() && paneIsCurrent());
+        if (!sessionIsCurrent()) return deleted();
+        if (!paneIsCurrent()) {
+          pairedCapture = null;
+          staged = undefined;
         }
-        cleanBuffer = cleanBuffer.slice(lineStart);
+      }
+      const snapshot = largeCapture && pairedCapture && staged === undefined
+        ? undefined : session.frontTerminalReplaySnapshot?.(replay, Boolean(pairedCapture));
+      if (snapshot !== undefined) {
+        reply.header('x-reverie-recorded-replay', snapshot);
+        if (staged !== undefined) reply.header('x-reverie-recorded-capture', staged);
+        reply.header('Server-Timing', `capture;dur=${(captureFinishedAt - captureStartedAt).toFixed(1)}`);
+        return {
+          success: true,
+          data: {
+            ...replayInput(staged === undefined ? pairedCapture : ''),
+            query: { full: replay.historyLines == null ? undefined : replayQuery.full, lines: replayQuery.lines, tail: replayQuery.tail },
+            historyLimit: tmuxHistoryLimit,
+            maxUnits: terminalBufferMaxBytes,
+            status: session.status,
+          },
+        };
       }
     }
-
-    // Remove Ctrl+L and leading whitespace (cheap on tailed subset)
-    // Leading whitespace goes too, except on a full reload where a leading
-    // blank line is the pane's own first row and dropping it shifts every row
-    // up by one.
-    cleanBuffer = cleanBuffer.replace(CTRL_L_PATTERN, '');
-    if (!isFullCapture) cleanBuffer = cleanBuffer.replace(LEADING_WHITESPACE_PATTERN, '');
-
+    let prepared = await session.prepareTerminalReplay(replay, replayInput(currentCapture));
+    if (!sessionIsCurrent()) return deleted();
+    if (currentCapture !== null && !paneIsCurrent()) {
+      prepared = await session.prepareTerminalReplay(replay, replayInput(null));
+      if (!sessionIsCurrent()) return deleted();
+    }
     const finishedAt = performance.now();
     reply.header(
       'Server-Timing',
@@ -3980,49 +3567,7 @@ export function registerSessionRoutes(
         `prepare;dur=${(finishedAt - captureFinishedAt).toFixed(1)}, ` +
         `total;dur=${(finishedAt - routeStartedAt).toFixed(1)}`
     );
-
-    return {
-      terminalBuffer: cleanBuffer,
-      status: session.status,
-      fullSize,
-      truncated,
-      truncationReason,
-      // The `lines=` bound left older lines in tmux (see above): the remainder
-      // is more than `fullSize - retainedBytes`, by an amount unknown here.
-      historyLinesCut,
-      // `retainedBytes` is what this response actually carries; `fullSize` is
-      // what existed before the cut. The gap is what the indicator reports.
-      retainedBytes: cleanBuffer.length,
-      source,
-      // The pane geometry this frame was drawn for. A visible-frame capture
-      // positions every row absolutely, so a client whose terminal has fewer
-      // rows than this overwrites its last line with the overflow and loses
-      // the rows underneath. The client compares these against its own size.
-      //
-      // BOTH FIELDS ARE ABSENT unless this response really carries a capture,
-      // and that is the honest answer rather than a gap to paper over. Two
-      // separate things can leave a frame unpositioned. The cursor query is
-      // what produces the absolute addressing in the first place, so a capture
-      // that lost it returned a raw frame with no row positioning in it. And a
-      // capture can report geometry and STILL hand back nothing: the
-      // full-history path returns '' for a pane holding nothing visible, which
-      // drops `source` to `history` while `capturedGeometry` is already
-      // written, so the geometry has to be suppressed HERE rather than trusted
-      // to be missing. Naming a size for a body that is the byte stream would
-      // describe a frame that was never drawn and invite the client to repair
-      // damage that does not exist.
-      captureCols: hasLiveMuxBuffer ? captureOpts.capturedGeometry?.cols : undefined,
-      captureRows: hasLiveMuxBuffer ? captureOpts.capturedGeometry?.rows : undefined,
-      // Rows tmux holds above the visible frame, which is the most a `full=1`
-      // pull can add. `truncated` measures the BYTE stream, and for a pane that
-      // keeps no scrollback (a fullscreen CLI in the alternate screen) the bytes
-      // a tail cut drops are old repaints that no request can bring back, so a
-      // client must not offer to load them. Absent when the pane was not read,
-      // and for a remote session: its local pane hosts the remote tmux client in
-      // the alternate screen, so it always reports 0, while a `full=1` load reads
-      // the real scrollback from the remote tmux (`fetchRemoteScrollback`).
-      paneHistoryLines: hasLiveMuxBuffer && !session.remote ? captureOpts.capturedHistoryLines : undefined,
-    };
+    return { ...prepared, status: session.status };
   });
 
   // ═══════════════════════════════════════════════════════════════
@@ -4215,11 +3760,14 @@ export function registerSessionRoutes(
 
     if (session.providerDispatchHeld) return refuse(409, ApiErrorCode.CONFLICT, new ProviderDispatchUnconfirmedError().message);
     if (session.terminalInputHeld) return refuse(409, ApiErrorCode.CONFLICT, new TerminalInputUnconfirmedError().message);
-    modeSwitches.add(id);
+    const release = modeSwitches.claim(id);
+    if (!release) return refuse(409, ApiErrorCode.CONFLICT, 'A switch of this session is already running');
     try {
       const from = session.mode;
       const oldPid = muxRecord.pid ?? null;
-      const oldTree = snapshotPaneTree(oldPid);
+      // `respawn-pane -k` replaces the command, but a CLI that ignores SIGHUP/SIGTERM can outlive it, detached from
+      // the pane. Only reported: nothing is signalled for it.
+      const oldTree = await ctx.mux.paneTree(oldPid);
       getLifecycleLog().log({
         event: 'mode_set',
         sessionId: id,
@@ -4256,7 +3804,7 @@ export function registerSessionRoutes(
       }
       persistAndBroadcastSession(ctx, session);
       const newPid = ctx.mux.getSession(id)?.pid ?? null;
-      const leftover = survivors(oldTree).map((p) => p.pid);
+      const leftover = (await ctx.mux.survivors(oldTree)).map((p) => p.pid);
       getLifecycleLog().log({
         event: 'mode_set',
         sessionId: id,
@@ -4267,7 +3815,7 @@ export function registerSessionRoutes(
       });
       return { success: true, data: { from, to: mode, oldPid, newPid, survivors: leftover } };
     } finally {
-      modeSwitches.delete(id);
+      release();
     }
   });
 
@@ -4495,10 +4043,8 @@ export function registerSessionRoutes(
       return createErrorResponse(ApiErrorCode.FORBIDDEN, 'Shell sessions require the can-bypass-permissions grant');
     }
 
-    // Resolve the remote case FIRST — the CLI executes on the REMOTE host over ssh,
-    // so the LOCAL availability gates below (isCodexAvailable() etc.) don't apply and
-    // would wrongly reject a machine that hasn't got the CLI installed locally.
-    let remote = undefined;
+    // An archived SSH case still reserves its name for its owner. Never
+    // reinterpret its path as a local or Docker workspace.
     let docker = undefined;
     let dockerResumeId: string | undefined;
     let casePath: string | null = null;
@@ -4518,84 +4064,12 @@ export function registerSessionRoutes(
         );
     if (newCaseOnly && (remoteCase || dockerCase))
       return createErrorResponse(ApiErrorCode.ALREADY_EXISTS, 'That case already exists. Choose a distinct expert name.');
-    if (remoteCase) {
-      const host = (await readRemoteHosts(REVERIE_CONFIG_DIR)).find((item) => item.id === remoteCase.hostId);
-      if (!host) return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Remote host not found');
-
-      // Per-session config that is applied to the LOCAL tmux/CLI wrapper (env vars via
-      // tmux setenv, effort/model CLI args, codex/gemini/antigravity/opencode config) does NOT
-      // cross ssh, so it would silently no-op. Reject rather than pretend it worked —
-      // remote command/env customization goes through the per-host command override.
-      if (
-        subscriptionLaunch(req).selection ||
-        (envOverrides && Object.keys(envOverrides).length > 0) ||
-        effort ||
-        advisorModel ||
-        modelOverride !== undefined ||
-        codexConfig ||
-        geminiConfig ||
-        antigravityConfig ||
-        piConfig ||
-        grokConfig ||
-        deepSeekConfig ||
-        ompConfig ||
-        openCodeConfig ||
-        customModel
-      ) {
-        return createErrorResponse(
-          ApiErrorCode.INVALID_INPUT,
-          'envOverrides, effort, advisorModel, modelOverride, per-CLI config, and custom model endpoints are not supported for remote cases (they do not cross ssh). Configure the remote command via the host command override instead.'
-        );
-      }
-
-      // The user pressing "Run" on a case whose host is asleep IS an explicit wake
-      // request (docs/remote-sessions.md §Wake-on-LAN), and the tmux probe below would
-      // otherwise fail with "could not verify tmux on remote host …" — an ssh failure
-      // that blames tmux for a machine that is merely suspended. Wired HERE, in the HTTP
-      // route, and deliberately NOT in the shared session service: `cron-service.ts`
-      // builds sessions through the service, and a wake down there would re-wake the
-      // host on every schedule (the failure invariant #1 exists to prevent).
-      const hostWake = await remoteWake.ensureHostAwake(wakeableHost(host), {
-        timeoutMs: REMOTE_WAKE_REQUEST_READY_TIMEOUT_MS,
-        // No session yet, so the wake events name their requester (multi-user routing).
-        requestedBy: ownerFor(req),
-      });
-      if (hostWake === 'failed') {
-        return createErrorResponse(
-          ApiErrorCode.OPERATION_FAILED,
-          `${host.label} did not come back after a wake-on-LAN request — the session was not started`
-        );
-      }
-
-      // tmux is a hard prerequisite on the remote host (the agent runs inside a remote
-      // tmux server so it survives ssh drops). Probe before spawning so a missing tmux
-      // surfaces a clear, structured error instead of a dead "tmux: command not found" pane.
-      const tmuxCheck = await checkRemoteTmuxAvailable(host);
-      if (!tmuxCheck.ok) {
-        // An unreachable host and a host without tmux fail the same way over ssh, so the
-        // probe's own message would send the user hunting for a tmux install. Ask the
-        // registry (which just probed, when it woke the host) which of the two it is.
-        // `=== false` on purpose: a proxied host answers `null` (the probe cannot reach
-        // it), and an unknown verdict must not replace the real ssh error with
-        // "not reachable" over a host that is fine.
-        if ((await remoteWake.checkHostReachable(wakeableHost(host))) === false) {
-          return createErrorResponse(
-            ApiErrorCode.OPERATION_FAILED,
-            hostWake === 'no-target'
-              ? `${host.label} (${host.host}) is not reachable, and this host has no wake-on-LAN target — configure a MAC address or a wake command first`
-              : `${host.label} (${host.host}) is not reachable`
-          );
-        }
-        return createErrorResponse(ApiErrorCode.OPERATION_FAILED, tmuxCheck.error || 'remote host is missing tmux');
-      }
-
-      casePath = remoteCase.remotePath;
-      remote = toSessionRemote(host, remoteCase);
-    } else if (dockerCase) {
+    if (remoteCase)
+      return retiredRemoteSession(reply);
+    if (dockerCase) {
       // Docker case: the CLI executes INSIDE a container via local tmux + `docker
-      // exec`, so the LOCAL availability gates below don't apply. Mirror the remote
-      // branch's rejection of per-session config that would not cross into the
-      // container (it would silently no-op). (Ownership is enforced in the .find above.)
+      // exec`, so local availability gates do not apply. Reject per-session
+      // settings that cannot cross into the container.
       const host = (await readDockerHosts(REVERIE_CONFIG_DIR)).find((item) => item.id === dockerCase.hostId);
       if (!host) return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Docker host not found');
       if (
@@ -4738,16 +4212,13 @@ export function registerSessionRoutes(
       }
     }
 
-    // By this point casePath is guaranteed non-null: for remote cases it was set from remoteCase.remotePath,
-    // for local cases the !casePath guard above returned early. TypeScript can't narrow across the if/else.
+    // Docker and local resolution both establish the host workspace above.
     const resolvedCasePath = casePath as string;
 
     // Multi-user linchpin (section 6.2): confine the resolved workingDir to the caller's
-    // own case space BEFORE any mkdir/scaffold below creates or mutates it. Applies to
-    // LOCAL and DOCKER cases (docker.hostWorkspacePath is a real host dir the file routes
-    // trust); skipped for REMOTE, whose path is an ssh path that would spuriously fail
-    // realpath confinement. No-op for admins / single-user mode.
-    if (!remote && !isWorkingDirAllowed(getAuthUser(req), resolvedCasePath)) {
+    // own case space before any creation or scaffolding, including Docker's
+    // host workspace. No-op for admins and single-user mode.
+    if (!isWorkingDirAllowed(getAuthUser(req), resolvedCasePath)) {
       return createErrorResponse(ApiErrorCode.FORBIDDEN, 'case path is outside your workspace');
     }
 
@@ -4755,7 +4226,7 @@ export function registerSessionRoutes(
     // that stopped answering, and a synchronous check there froze the whole server.
     // Only a DEFINITE absence may scaffold a new case; "did not answer" must not
     // create one over the top of where the real case is mounted.
-    const localCaseState = remote || docker ? undefined : await probePathKind(resolvedCasePath, { pastCap: true });
+    const localCaseState = docker ? undefined : await probePathKind(resolvedCasePath, { pastCap: true });
     if (localCaseState === 'unknown') {
       return createErrorResponse(
         ApiErrorCode.OPERATION_FAILED,
@@ -4811,7 +4282,7 @@ export function registerSessionRoutes(
       } catch (err) {
         return createErrorResponse(ApiErrorCode.OPERATION_FAILED, `Failed to create case: ${getErrorMessage(err)}`);
       }
-    } else if (!remote && !docker) {
+    } else if (!docker) {
       // EXISTING case directory (a linked case, a cloned repo, anything Reverie did
       // not scaffold): install-or-refresh per the setting (see applyWorkspaceHooks).
       // Other modes keep the narrower COD-91 self-heal unconditionally: only claude
@@ -4830,7 +4301,7 @@ export function registerSessionRoutes(
     // remote cases, whose casePath lives on another host. Docker cases qualify:
     // hostWorkspacePath is a real host dir and the skill crosses the bind mount.
     const quickStartSkillDir = agentSkillDir(getCli(mode)?.capabilities);
-    if (!remote && quickStartSkillDir && (await ctx.getAgentSkillEnabled())) {
+    if (quickStartSkillDir && (await ctx.getAgentSkillEnabled())) {
       await injectAgentSkill(resolvedCasePath, quickStartSkillDir);
     }
 
@@ -4867,7 +4338,7 @@ export function registerSessionRoutes(
     // Strip stale disk entries for keys this request is actively setting (Claude only —
     // see POST /api/sessions for full rationale).
     // Same chain, same replacement as the create path above: byte-identical, drift-proof.
-    if (!isExternalCliMode(mode) && !remote && envOverrides && Object.keys(envOverrides).length > 0) {
+    if (!isExternalCliMode(mode) && envOverrides && Object.keys(envOverrides).length > 0) {
       await stripCaseEnvKeys(resolvedCasePath, Object.keys(envOverrides));
     }
 
@@ -4901,7 +4372,7 @@ export function registerSessionRoutes(
       ompConfig,
     };
     const qsLaunchConfigs =
-      remote || docker ? qsRequestConfigs : await applyLaunchDefaults(mode, qsRequestConfigs, !!customModel);
+      docker ? qsRequestConfigs : await applyLaunchDefaults(mode, qsRequestConfigs, !!customModel);
     // ⚠️ The model is read from a bag WITHOUT ompConfig, as it always was here: quick-start
     // has never taken omp's session model from ompConfig (the create path does). Kept as
     // found rather than changed in passing.
@@ -5107,7 +4578,6 @@ export function registerSessionRoutes(
       subscriptionProfile: subscriptionLaunch(req).selection,
       effort,
       advisorModel,
-      remote,
       docker,
       resumeSessionId: dockerResumeId,
       tmuxHistoryLimit: qsTerminalHistoryConfig.tmuxHistoryLimit,
@@ -5158,16 +4628,6 @@ export function registerSessionRoutes(
       session.setCustomModel(qsCustomModelBookkeeping, qsCustomModelAppliedEnvOverrides);
     }
 
-    // Auto-detect completion phrase from CLAUDE.md BEFORE broadcasting
-    // so the initial state already has the phrase configured (only if globally enabled)
-    if (getCli(mode)?.capabilities.ralph && !remote && !docker && ctx.store.getConfig().ralphEnabled) {
-      autoConfigureRalph(session, resolvedCasePath, ctx);
-      if (!session.ralphTracker.enabled) {
-        session.ralphTracker.enable();
-        session.ralphTracker.enableAutoEnable(); // Allow re-enabling on restart
-      }
-    }
-
     const tabLayout = await ctx.addSession(session, tabGroupId ? { tabGroupId } : undefined, qsProtocolAdmitted);
     ctx.store.incrementSessionsCreated();
     ctx.persistSessionState(session);
@@ -5175,7 +4635,7 @@ export function registerSessionRoutes(
     // Pre-seed the agent skill's preamble cache so its §0 bootstrap is a two-line
     // loader (see seedAgentSessionPreamble). Local sessions of a CLI that takes the
     // skill; best-effort.
-    if (agentSkillDir(getCli(mode)?.capabilities) && !remote && !docker && (await ctx.getAgentSkillEnabled())) {
+    if (agentSkillDir(getCli(mode)?.capabilities) && !docker && (await ctx.getAgentSkillEnabled())) {
       await seedAgentSessionPreamble(session.id).catch((err: unknown) =>
         console.warn(`[agent-skill] preamble seed failed for ${session.id}: ${getErrorMessage(err)}`)
       );
@@ -6088,26 +5548,18 @@ export function registerSessionRoutes(
       // Best-effort, same as the two scans above.
     }
 
-    // Mux process stats (best-effort; guard against mocks lacking the method).
+    // Mux process stats (best-effort). The Rust terminal owner samples; without its lane the
+    // sessions are listed with no statistics.
     let mux: MuxStatInput[] = [];
     try {
-      const getStats = (ctx.mux as { getSessionsWithStats?: () => Promise<unknown[]> }).getSessionsWithStats;
-      if (typeof getStats === 'function') {
-        const muxSessions = (await getStats.call(ctx.mux)) as Array<{
-          sessionId: string;
-          muxName?: string;
-          mode?: string;
-          remote?: unknown;
-          stats?: { memoryMB: number; cpuPercent: number };
-        }>;
-        mux = muxSessions.map((m) => ({
-          sessionId: m.sessionId,
-          muxName: m.muxName,
-          mode: m.mode,
-          remote: m.remote !== undefined ? true : undefined,
-          stats: m.stats ? { memoryMB: m.stats.memoryMB, cpuPercent: m.stats.cpuPercent } : undefined,
-        }));
-      }
+      const muxSessions = await sessionsWithStats(ctx.terminals, () => ctx.mux.getSessions());
+      mux = muxSessions.map((m) => ({
+        sessionId: m.sessionId,
+        muxName: m.muxName,
+        mode: m.mode,
+        remote: m.remote !== undefined ? true : undefined,
+        stats: m.stats ? { memoryMB: m.stats.memoryMB, cpuPercent: m.stats.cpuPercent } : undefined,
+      }));
     } catch {
       // Mux stats are optional.
     }
@@ -6488,12 +5940,10 @@ export function registerSessionRoutes(
 
     return { path: filepath, filename };
   });
+}
 
-  // Returned so the server can own the registry's LIFETIME (drop state when a session is
-  // cleaned up on any of its paths, resolve in-flight wakes on shutdown). The wake-CAPABLE
-  // code stays here: `test/remote-wake.test.ts` pins that `server.ts` calls nothing but
-  // `drop`/`stop` on this handle, so no timer path can reach a wake through it.
-  return remoteWake;
+function retiredRemoteSession(reply: FastifyReply) {
+  return reply.code(410).send(createErrorResponse(ApiErrorCode.OPERATION_FAILED, 'Remote SSH sessions are retired'));
 }
 
 /** A spawn refused by the company keeps its own meaning: a name clash is a 409, an unknown employee a 404, a foreign caller a 403. */
@@ -6507,7 +5957,7 @@ function spawnRefusalCode(error: unknown): ApiErrorCode {
 
 /** The thread an employee's replacement resumes: the employee's own, else the one the replaced session was running. */
 function employeeThread(
-  ctx: { store: { getSession(id: string): { openCodeConfig?: { continueSession?: unknown } } | undefined } },
+  ctx: { store: { getSession(id: string): { openCodeConfig?: { continueSession?: unknown } } | null | undefined } },
   identity: { threadId?: string; replacesSessionId?: string } | undefined
 ): string | undefined {
   if (!identity) return undefined;
@@ -6536,7 +5986,7 @@ const REPLACEMENT_LEASE_MS = 120_000;
 async function claimEmployeeThread(
   ctx: {
     sessions: ReadonlyMap<string, { id: string; name: string }>;
-    store: { getSession(id: string): { openCodeConfig?: { continueSession?: unknown } } | undefined };
+    store: { getSession(id: string): { openCodeConfig?: { continueSession?: unknown } } | null | undefined };
     cleanupSession(id: string, killMux: boolean, reason?: string): Promise<void>;
   },
   identity: { employeeId?: string; replacesSessionId?: string } | undefined,

@@ -5,6 +5,12 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { DockerEmployeeContinuationError, dockerContinuationDigest } from './docker-employee-continuation.js';
 import { dockerRecoveryGuidance } from './docker-recovery-guidance.js';
 import { planMoveErrorCode } from './plan-move-error-code.js';
+import {
+  nativeOffice,
+  type NativePlanMoveAction,
+  type NativePlanMoveLease,
+  type NativePlanMoveMode,
+} from './owner-auth/native-module.js';
 import { DockerPlanMoveJournalState } from './docker-plan-move-data.js';
 import type { PlanMoveDockerJournal, PlanMoveDockerJournalStore } from './plan-move-docker.js';
 import {
@@ -52,40 +58,22 @@ function frozen<T>(value: T): Readonly<T> {
   }
   return value;
 }
-export async function reserveDockerPlanMove(
-  record: PlanMoveRecord,
+export async function prepareDockerPlanSeed(
   input: PlanMoveInput,
+  owner: string | undefined,
+  requestDigest: string,
   executor: PlanMoveExecutor,
   store: PlanMoveDockerJournalStore | undefined
-): Promise<void> {
+) {
   const actor = executor.dockerReplacement;
   if (!actor || !store) throw new PlanMoveError('The Docker plan transaction is unavailable', 503);
-  if (input.resourceIntent || input.purpose)
-    throw new PlanMoveError('Docker plan moves cannot inherit a resource transaction');
-  const seed = await actor.reserve(frozen(structuredClone(input)), record.owner, record.requestDigest!);
-  const state = DockerPlanMoveJournalState.parse({
-    version: 1,
-    purpose: 'docker-plan-replacement-v1',
-    epoch: randomUUID(),
-    seed,
-  });
-  if (
-    seed.moveId !== record.id ||
-    seed.requestDigest !== record.requestDigest ||
-    seed.source.record.employeeId !== record.employeeId ||
-    seed.source.record.owner !== record.owner ||
-    seed.source.binding.sessionId !== record.oldSession ||
-    seed.target.accountId !== record.toAccount ||
-    seed.forceBusy !== input.forceBusy ||
-    seed.handoff !== input.handoff
-  )
-    throw new PlanMoveError('The Docker reservation changed the approved move');
-  record.newSession = seed.target.sessionId;
-  record.dockerReplacement = state;
+  const seed = await actor.reserve(frozen(structuredClone(input)), owner, requestDigest);
+  return { kind: 'reserved' as const, seed: JSON.stringify(seed), epoch: randomUUID() };
 }
 export interface DockerPlanMoveFlight {
-  /** Exact in-memory original owner. No native effect authority is conferred. */
-  current(): void;
+  /** Effects require the current owner. A published journal view can outlive the lease. */
+  current(publishedRead?: boolean): void;
+  lease: NativePlanMoveLease;
   signal: AbortSignal;
   /** The move was taken from this flight because its step never returned. It must not touch the record any more:
    * the move is held by its owner, and may already be in another flight's hands. */
@@ -106,7 +94,7 @@ export async function runDockerPlanMove(
   executor: PlanMoveExecutor,
   store: PlanMoveDockerJournalStore,
   flight: DockerPlanMoveFlight,
-  mode: 'new' | 'continue' | 'adopt' | 'reconcile' = 'new'
+  mode: NativePlanMoveMode = 'new'
 ): Promise<PlanMoveSourceViewRetirement | undefined> {
   const actor = executor.dockerReplacement;
   if (!actor || !record.dockerReplacement) throw new PlanMoveError('The original Docker actor is unavailable', 503);
@@ -114,9 +102,9 @@ export async function runDockerPlanMove(
   const seedDigest = dockerContinuationDigest(cursor.seed);
   let publication: PlanMoveDockerJournal['publication'] = 'admitting';
   const completedBefore = record.phase === 'completed';
-  const stable = () => {
+  const stable = (readOnly = false) => {
     if (publication === 'failed') throw new PlanMoveError('The Docker move requires original recovery');
-    flight.current();
+    flight.current(readOnly && publication === 'published');
     if (dockerContinuationDigest(cursor.seed) !== seedDigest)
       throw new PlanMoveError('The original Docker seed changed');
     if (publication === 'admitting') actor.current(record, cursor);
@@ -151,7 +139,7 @@ export async function runDockerPlanMove(
       return publication;
     },
     current: () => {
-      stable();
+      stable(true);
       if (publication === 'admitting') {
         if (mode === 'reconcile') store.readCurrent(record.id, cursor.epoch, seedDigest);
         else store.current(record.id, cursor.epoch, seedDigest);
@@ -221,83 +209,103 @@ export async function runDockerPlanMove(
       };
     }
   };
-  try {
-    if (mode !== 'new') {
+  let originalProof: unknown;
+  const publishPhase = (next: PlanMoveRecord['phase'] | null | undefined) => {
+    if (!next) throw new PlanMoveError('The Docker plan step requires its journal phase');
+    return phase(next);
+  };
+  const stopSource = async (checkSource: boolean, next?: PlanMoveRecord['phase'] | null) => {
+    // Invoke the last source gate in the same turn as the phase publication.
+    if (checkSource) executor.beforeSourceStop?.(record);
+    await publishPhase(next);
+    await actor.stopSource(record, journal);
+    journal.current();
+  };
+  const actions: Record<Exclude<NativePlanMoveAction, 'retire-source'>,
+    (next?: PlanMoveRecord['phase'] | null) => void | Promise<void>> = {
+    'inspect-original': async () => {
       flight.current();
       flight.signal.throwIfAborted();
       await actor.bindOriginalRequester?.(record);
       flight.current();
       flight.signal.throwIfAborted();
-      // A new HTTP request earns an actual original native proof before the
-      // atomic epoch takeover. Issued paid work never enters this path.
-      const proof = await readyRead(() => actor.inspectForContinuation(record, journal));
-      if (mode === 'continue') {
-        actor.requireContinuation(proof, cursor);
-        adopt(
-          await store.claim(record.id, cursor, randomUUID(), () => actor.requireContinuation(proof, cursor), stable)
-        );
-      } else if (!cursor.paidDispatch) throw new PlanMoveError('No issued provider exists to inspect');
-    }
-    if (mode === 'reconcile') {
-      if (
-        cursor.work?.phase !== 'ready' ||
-        cursor.companyPublication?.phase !== 'published' ||
-        cursor.handoff?.phase !== 'submitted'
-      )
-        throw new PlanMoveError('Completed Docker history is inconsistent');
-      const fence = checkedFence(await readyRead(() => actor.verify(record, journal)));
-      fence();
-      journal.current();
-      record.phase = 'completed';
-      delete record.error;
-      publication = 'published';
-      stable();
-      return retireSource();
-    }
-    journal.current();
-    if (mode !== 'adopt') {
-      if (!cursor.seed.forceBusy && !cursor.sourceStop) await actor.idle(record, journal, flight.signal);
+      originalProof = await readyRead(() => actor.inspectForContinuation(record, journal));
+    },
+    'claim-unissued': async () => {
+      actor.requireContinuation(originalProof, cursor);
+      adopt(await store.claim(record.id, cursor, randomUUID(), () => actor.requireContinuation(originalProof, cursor), stable));
+    },
+    fence: () => journal.current(),
+    'wait-for-idle': () => actor.idle(record, journal, flight.signal),
+    prepare: async (next) => {
       flight.signal.throwIfAborted();
-      await phase('creating');
+      await publishPhase(next);
       await actor.prepare(record, journal);
       journal.current();
       await executor.audit({ ...record, phase: 'stopping' });
       journal.current();
       flight.signal.throwIfAborted();
-      // The last read before the source is stopped. A forced move skips the agent's idle gate above, so a turn that
-      // started since the move was asked for is caught here, and the move is held instead (see `beforeSourceStop`).
-      if (!cursor.sourceStop) executor.beforeSourceStop?.(record);
-      await phase('stopping');
-      await actor.stopSource(record, journal);
-      journal.current();
-      await phase('starting');
+    },
+    'stop-with-gate': (next) => stopSource(true, next),
+    'stop-with-receipt': (next) => stopSource(false, next),
+    launch: async (next) => {
+      await publishPhase(next);
       await actor.start(record, journal);
       journal.current();
-    }
-    await phase('checking');
-    let fence = checkedFence(await readyRead(() => actor.verify(record, journal)));
-    fence();
-    await actor.finalize(record, journal);
-    journal.current();
-    // Finalize publishes the binding and submits its once-only work handoff.
-    // Re-earn the actual running placement after those asynchronous effects.
-    fence = checkedFence(await readyRead(() => actor.verify(record, journal)));
-    fence();
-    await executor.audit({ ...record, phase: 'completed' });
-    journal.current();
-    fence();
-    await phase('completed');
-    return retireSource();
-  } catch (error) {
-    publication = 'failed';
-    if (flight.released?.()) return undefined;
-    if (mode === 'reconcile' && completedBefore) {
+    },
+    verify: async (next) => {
+      await publishPhase(next);
+      checkedFence(await readyRead(() => actor.verify(record, journal)))();
+    },
+    'publish-handoff': async () => {
+      await actor.finalize(record, journal);
+      journal.current();
+    },
+    commit: async (next) => {
+      const fence = checkedFence(await readyRead(() => actor.verify(record, journal)));
+      fence();
+      await executor.audit({ ...record, phase: 'completed' });
+      journal.current();
+      fence();
+      await publishPhase(next);
+    },
+    'confirm-completed': async () => {
+      checkedFence(await readyRead(() => actor.verify(record, journal)))();
+      journal.current();
       record.phase = 'completed';
-      return {
-        state: 'unconfirmed',
-        error: (error instanceof Error ? error.message : 'Previous terminal cleanup unavailable').slice(0, 4000),
-      };
-    }
+      delete record.error;
+      publication = 'published';
+      stable();
+    },
+  };
+  const observe = () => ({
+    forceBusy: cursor.seed.forceBusy,
+    sourceStop: cursor.sourceStop !== undefined,
+    paidDispatch: cursor.paidDispatch !== undefined,
+    destinationReady: cursor.work?.phase === 'ready',
+    companyPublished: cursor.companyPublication?.phase === 'published',
+    handoffSubmitted: cursor.handoff?.phase === 'submitted',
+  });
+  let effectFailure: { error: unknown } | undefined;
+  try {
+    const retirement = await flight.lease.drivePlanMove(mode, observe(), async (step) => {
+      try {
+        if (!flight.lease.current()) throw new PlanMoveError('The original Docker move flight changed');
+        if (step.action === 'retire-source') {
+          const retired = await retireSource();
+          return retired ? { kind: 'retired', retirement: retired } : { kind: 'retired' };
+        }
+        await actions[step.action](step.phase);
+        return { kind: 'observed', observation: observe() };
+      } catch (error) {
+        effectFailure = { error };
+        return { kind: 'refused' };
+      }
+    });
+    return retirement ?? undefined;
+  } catch (failure) {
+    const error = effectFailure ? effectFailure.error : failure;
+    publication = 'failed';
     // A changed credential snapshot cannot satisfy the original reservation.
     // Release it only after the store's exact-cursor CAS confirms nothing was issued.
     // A step the watch told to stop is not a cancellation: the move stays held, as an office restart would leave it.
@@ -306,19 +314,26 @@ export async function runDockerPlanMove(
       timedOut = reason instanceof PlanMoveStepTimedOut ? reason : undefined,
       cancelled = flight.signal.aborted && !timedOut,
       cut = error === timedOut || (error instanceof Error && error.name === 'AbortError');
-    const failedBeforeEffects =
-      ((cancelled && record.phase === 'waiting') ||
-        (error instanceof PlanMoveAccountSnapshotChanged && (mode === 'new' || mode === 'continue'))) &&
-      !cursor.material &&
-      !cursor.sourceStop &&
-      !cursor.sourceReader &&
-      !cursor.work &&
-      !cursor.paidDispatch &&
-      !cursor.companyPublication &&
-      !cursor.handoff;
-    const failure = timedOut && cut ? timedOut : error,
-      message = dockerPlanMoveFailureMessage(failure).slice(0, 4000),
-      errorCode = planMoveErrorCode(failure);
+    const disposition = nativeOffice().officePlanMoveFailureAction(mode, {
+      phase: record.phase,
+      released: flight.released?.() ?? false,
+      completedBefore,
+      ownerCancelled: cancelled,
+      accountChanged: error instanceof PlanMoveAccountSnapshotChanged,
+      recordedEffects: Boolean(cursor.material || cursor.sourceStop || cursor.sourceReader || cursor.work ||
+        cursor.paidDispatch || cursor.companyPublication || cursor.handoff),
+    });
+    if (disposition === 'released') return undefined;
+    if (disposition === 'retain-completion') {
+      record.phase = 'completed';
+      return {
+        state: 'unconfirmed',
+        error: (error instanceof Error ? error.message : 'Previous terminal cleanup unavailable').slice(0, 4000),
+      };
+    }
+    const reasonToKeep = timedOut && cut ? timedOut : error,
+      message = dockerPlanMoveFailureMessage(reasonToKeep).slice(0, 4000),
+      errorCode = planMoveErrorCode(reasonToKeep);
     record.phase = 'recovery-required';
     record.error = message;
     if (errorCode === undefined) delete record.errorCode;
@@ -331,7 +346,7 @@ export async function runDockerPlanMove(
           record.id,
           cursor,
           {
-            phase: failedBeforeEffects ? 'failed' : 'recovery-required',
+            phase: disposition,
             error: message,
             ...(errorCode ? { errorCode } : {}),
           },

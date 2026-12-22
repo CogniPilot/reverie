@@ -11,6 +11,7 @@ import { bootstrap } from '../src/owner-auth/admin.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { previewControl, registerPreviewRoutes } from '../src/web/routes/preview-routes.js';
 
 const app = Fastify();
@@ -22,7 +23,8 @@ beforeAll(async () => {
   const password = (await bootstrap(store, 'fixture-owner')).oneTimePassword;
   const service = new OwnerAuthService({ store, auditFile: join(task, 'audit.jsonl') });
   await app.register(cookie);
-  registerOwnerRoutes(app, service, false);
+  registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
   registerPreviewRoutes(app, ownerVerifier({ service, ctx: { sessions: new Map() } as never }), control);
   await app.ready();
   const login = await app.inject({

@@ -13,6 +13,7 @@ import {
 import { dataPath } from '../src/config/instance.js';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 const ROOM = 'room-one';
 const OWNER = 'owner';
 const SELF = 'employee-one';
@@ -127,7 +128,7 @@ describe('the server delivers it', () => {
   let server: WebServer;
   beforeAll(async () => {
     server = new WebServer(0, false, true, '127.0.0.1');
-    await server.start();
+    await startBehindFront(server);
   });
   afterAll(async () => {
     await server.stop();

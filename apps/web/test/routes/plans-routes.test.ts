@@ -27,6 +27,7 @@ describe('plans routes', () => {
   let home: string;
   let sessions: PlanSessionLike[];
   let usageReads: number;
+  let service: PlanService;
   const savedHome = process.env.HOME;
   const usage: Record<string, { status: 'ready' | 'signed-out'; five?: number; week?: number }> = {};
 
@@ -88,7 +89,7 @@ describe('plans routes', () => {
       session('s-codex', 'w1-pr', 'codex'),
       session('s-shell', 'scratch', 'shell'),
     ];
-    const service = new PlanService({
+    service = new PlanService({
       reader: reader as never,
       sessions: () => sessions,
       coordinatorIds: () => ['s-orch'],
@@ -105,7 +106,7 @@ describe('plans routes', () => {
       }),
     });
     app = Fastify({ logger: false });
-    registerPlansRoutes(app, service, undefined, undefined, trustedFixtureOwner);
+    registerPlansRoutes(app, service, undefined, trustedFixtureOwner);
     installRouteErrorHandler(app);
     await app.ready();
   });
@@ -159,30 +160,27 @@ describe('plans routes', () => {
   });
 
   it('reads current allocation changes without usage reads or history writes', async () => {
-    const initial = await app.inject({ method: 'GET', url: '/api/plans/allocations' });
-    expect(initial.statusCode).toBe(200);
-    expect(initial.headers['cache-control']).toBe('no-store');
-    expect(initial.json().data.accounts.find((account: { id: string }) => account.id === 'openai-default').sessionIds).toEqual(['s-codex']);
+    const initial = await service.allocations();
+    expect(initial.accounts.find((account: { id: string }) => account.id === 'openai-default')!.sessionIds).toEqual(['s-codex']);
     mkdirSync(join(home, '.codex-accounts', 'primary'));
     const { addSubscriptionProfile } = await import('../../src/subscription-profiles.js');
     const registered = await addSubscriptionProfile({
       label: 'primary', provider: 'openai', configDir: join(home, '.codex-accounts', 'primary'),
     });
     sessions.find((current) => current.id === 's-codex')!.getEnvOverridesForPersist = () => ({ CODEX_HOME: join(home, '.codex-accounts', 'primary') });
-    const updated = (await app.inject({ method: 'GET', url: '/api/plans/allocations' })).json().data;
-    expect(updated.accounts.find((account: { id: string }) => account.id === 'openai-default').sessionIds).toEqual([]);
-    expect(updated.accounts.find((account: { id: string }) => account.id === registered.id).sessionIds).toEqual(['s-codex']);
+    const updated = await service.allocations();
+    expect(updated.accounts.find((account: { id: string }) => account.id === 'openai-default')!.sessionIds).toEqual([]);
+    expect(updated.accounts.find((account: { id: string }) => account.id === registered.id)!.sessionIds).toEqual(['s-codex']);
     expect(usageReads).toBe(0);
     expect(existsSync(join(home, 'plan-usage-history.json'))).toBe(false);
-    expect(updated.employees).toEqual([]);
     expect(JSON.stringify(updated)).not.toMatch(/configDir|token|password|pace|usedPercentage/);
   });
 
   it('prefers the explicit profile over an obsolete environment allocation', async () => {
     sessions.find((current) => current.id === 's-secondary')!.subscriptionProfile = { id: 'anthropic-default' };
-    const allocations = (await app.inject({ method: 'GET', url: '/api/plans/allocations' })).json().data.accounts;
-    expect(allocations.find((account: { id: string }) => account.id === 'anthropic-default').sessionIds).toContain('s-secondary');
-    expect(allocations.find((account: { id: string }) => account.id === 'acct-anthropic-secondary').sessionIds).not.toContain('s-secondary');
+    const allocations = (await service.allocations()).accounts;
+    expect(allocations.find((account: { id: string }) => account.id === 'anthropic-default')!.sessionIds).toContain('s-secondary');
+    expect(allocations.find((account: { id: string }) => account.id === 'acct-anthropic-secondary')!.sessionIds).not.toContain('s-secondary');
     expect(usageReads).toBe(0);
   });
 
@@ -193,9 +191,7 @@ describe('plans routes', () => {
     symlinkSync(join(home, '.claude-accounts', 'secondary'), alias);
     selected.getEnvOverridesForPersist = () => ({ CLAUDE_CONFIG_DIR: alias, CODEX_HOME: join(home, '.codex') });
     const ownerAllocation = async () => {
-      const reply = await app.inject({ method: 'GET', url: '/api/plans/allocations' });
-      expect(reply.statusCode).toBe(200);
-      return reply.json().data.accounts.find((account: { sessionIds: string[] }) =>
+      return (await service.allocations()).accounts.find((account: { sessionIds: string[] }) =>
         account.sessionIds.includes(selected.id)
       )?.id;
     };

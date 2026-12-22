@@ -1,8 +1,9 @@
 //! Canonical fingerprints for boxed launch approval and existing-provider correlation.
 use crate::{
+    boxed_provider::HookMode,
     docker_worker_selection::digest_value,
-    js_json::{self, Object, ParseError, Value},
-    native_thread::{Profile, RebootProtocol, object, parse_object, truthy},
+    js_json::{self, Object, ParseError, Value, truthy},
+    native_thread::{Profile, Reboot, RebootProtocol, object, parse_object},
 };
 use serde::Deserialize;
 
@@ -41,6 +42,52 @@ pub struct Protocol {
     claude_mode: Option<String>,
 }
 
+/// The shipped modes supported by the standalone provider observer. Callers
+/// must first establish that the installation uses the shipped definition.
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum StockProvider {
+    Claude,
+    Codex,
+    OpenCode,
+}
+
+impl StockProvider {
+    pub fn from_mode(mode: &str) -> Option<Self> {
+        match mode {
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "opencode" => Some(Self::OpenCode),
+            _ => None,
+        }
+    }
+
+    pub fn protocol(self) -> Protocol {
+        let (profile, reboot, claude_mode) = match self {
+            Self::Claude => (
+                Profile::ConversationChain,
+                Reboot::NativeRequired,
+                Some("dangerously-skip-permissions"),
+            ),
+            Self::Codex => (Profile::NestedResume, Reboot::NativeOrNew, None),
+            Self::OpenCode => (Profile::ForkableContinue, Reboot::NativeRequired, None),
+        };
+        Protocol {
+            thread: RebootProtocol {
+                profile: Some(profile),
+                reboot: Some(reboot),
+            },
+            claude_mode: claude_mode.map(str::to_owned),
+        }
+    }
+
+    pub fn hooks(self) -> HookMode {
+        match self {
+            Self::Claude => HookMode::Generation,
+            Self::Codex | Self::OpenCode => HookMode::None,
+        }
+    }
+}
+
 pub struct Source {
     employee: Object,
     saved: Object,
@@ -66,6 +113,63 @@ impl Source {
             saved: parse_object(saved)?,
             protocol,
         })
+    }
+
+    pub(crate) fn from_company(
+        employee: &str,
+        saved: &str,
+        protocol: Protocol,
+    ) -> Result<Self, ParseError> {
+        let persisted = parse_object(employee)?;
+        let mut employee = Object::default();
+        for (wire, field) in [
+            ("employeeId", "id"),
+            ("owner", "owner"),
+            ("sessionId", "sessionId"),
+            ("generation", "sessionGeneration"),
+            ("recipe", "runtimeRecipe"),
+            ("thread", "threadId"),
+        ] {
+            employee.set(wire, persisted.get(field).cloned().unwrap_or(Value::Null));
+        }
+        Ok(Self {
+            employee,
+            saved: parse_object(saved)?,
+            protocol,
+        })
+    }
+
+    /// Check the original session and its holds before relying on the saved recipe.
+    pub(crate) fn current_session(
+        &self,
+        session: &str,
+        owner: Option<&[u16]>,
+        container: Option<&str>,
+    ) -> bool {
+        let matches = |value: Option<&Value>, expected: &str| match value {
+            Some(Value::String(text)) => text.iter().copied().eq(expected.encode_utf16()),
+            _ => false,
+        };
+        let owner_matches = match (self.saved.get("owner"), owner) {
+            (None, None) => true,
+            (Some(Value::String(text)), Some(owner)) => text.as_slice() == owner,
+            _ => false,
+        };
+        matches(self.saved.get("id"), session)
+            && owner_matches
+            && !["remote", "providerDispatchHeld", "terminalInputHeld"]
+                .iter()
+                .any(|field| self.saved.get(field).is_some_and(truthy))
+            && self
+                .saved
+                .get("docker")
+                .filter(|value| truthy(value))
+                .is_none_or(|value| {
+                    container.is_some_and(|container| {
+                        object(value)
+                            .is_some_and(|docker| matches(docker.get("containerName"), container))
+                    })
+                })
     }
 
     pub fn launch_digest(&self) -> String {
@@ -160,10 +264,11 @@ impl Source {
 }
 
 pub fn runtime_recipe_digest(wire: &str, profile: Option<Profile>) -> Result<String, ParseError> {
-    Ok(digest_value(&project_recipe(
-        js_json::parse(wire, 128)?,
-        profile,
-    )))
+    Ok(projected_recipe_digest(js_json::parse(wire, 128)?, profile))
+}
+
+pub(crate) fn projected_recipe_digest(recipe: Value, profile: Option<Profile>) -> String {
+    digest_value(&project_recipe(recipe, profile))
 }
 
 fn project_recipe(value: Value, profile: Option<Profile>) -> Value {

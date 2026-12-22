@@ -1,3 +1,4 @@
+import { WAKE_LINE } from '../helpers/wake-payload.js';
 import assert from 'node:assert/strict';
 import Fastify from 'fastify';
 import { execFileSync, spawn } from 'node:child_process';
@@ -9,10 +10,15 @@ import { TmuxManager } from '../../src/tmux-manager.js';
 import { CompanyStore } from '../../src/company-store.js';
 import { CompanyService } from '../../src/company-service.js';
 import { WorkerViewerReconnect, registerWorkerViewerReconnect } from '../../src/worker-viewer-reconnect.js';
-import { ChatroomDelivery, WAKE_LINE } from '../../src/chatroom-delivery.js';
+import { ChatroomDelivery } from '../../src/chatroom-delivery.js';
 import { PendingDeliveryStore } from '../../src/chatroom-pending-delivery.js';
 import { expertRuntimeRecipe } from '../../src/expert-runtime-recipe.js';
 import { recordOwnerStop, ownerStopPending, useOwnerStopJournal } from '../../src/owner-stop-journal.js';
+import type { FrontChannel } from '../../src/rust-front/front.js';
+import { terminalOwner } from '../../src/rust-front/terminal-owner.js';
+import { TerminalLane } from '../../src/rust-front/terminals.js';
+import { FrontAttachment } from '../../src/rust-front/terminal-attachments.js';
+import { startBehindFront } from '../helpers/front.js';
 const root = process.env.FIXTURE_ROOT!,
   out = process.env.FIXTURE_RESULT!,
   sid = process.env.FIXTURE_SID!;
@@ -68,10 +74,17 @@ let mux: TmuxManager | undefined,
   delivery: ChatroomDelivery | undefined,
   store: PendingDeliveryStore | undefined;
 let finished = false;
+const lane = new TerminalLane();
+let front: FrontChannel | undefined;
 try {
+  await startBehindFront({
+    start: async (channel) => {
+      front = channel;
+    },
+  });
   // Admit the original viewer through the actual product constructor. A
   // manually registered record cannot recreate private attachment custody.
-  mux = new TmuxManager();
+  mux = new TmuxManager(terminalOwner(lane));
   const record = await mux.createSession({ sessionId: sid, workingDir: work, mode: 'codex', workerAttachOnly: true });
   await wait(
     () => native('capture-pane', '-p', '-t', name).includes('esc to interrupt'),
@@ -81,7 +94,8 @@ try {
   const firstViewerPID = Number(native('display-message', '-p', '-t', name, '#{pane_pid}'));
   assert.equal(record.pid, firstViewerPID);
   session = new Session({ id: sid, workingDir: work, mode: 'codex', useMux: true, mux, muxSession: record });
-  (session as any)._attachExistingMuxClient('isolated baseline attach');
+  const attachment = await (session as any)._attachExistingMuxClient('isolated baseline attach', () => {});
+  assert(attachment instanceof FrontAttachment);
   (session as any)._bindInteractivePty(false);
   await wait(() => session!.isWorking, 5000, 'real initial working detection');
   const recipe = JSON.stringify(expertRuntimeRecipe(session));
@@ -286,14 +300,8 @@ try {
   if (session) {
     const pty = (session as any).ptyProcess;
     if (pty) {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(resolve, 2000);
-        pty.onExit(() => {
-          clearTimeout(timer);
-          resolve();
-        });
-        pty.kill();
-      });
+      assert(pty instanceof FrontAttachment);
+      await pty.end();
     }
     (session as any).ptyProcess = null;
     (session as any)._muxSession = null;
@@ -302,5 +310,7 @@ try {
   try {
     native('kill-server');
   } catch {}
+  lane.close();
+  await front?.finish(10_000);
   writeFileSync(out, JSON.stringify(trace, null, 2) + '\n');
 }

@@ -1,4 +1,4 @@
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PlanMoveStore } from '../src/plan-move-store.js';
@@ -149,6 +149,18 @@ function harness(initial: PlanMoveRecord[] = []) {
 }
 
 describe('plan move transaction', () => {
+  it('reserves a move id only once across concurrent requests for different employees', async () => {
+    const h = harness();
+    const requests = [input, { ...input, employeeId: 'riley' }];
+    const results = await Promise.allSettled(requests.map((request) => h.moves.begin(request)));
+    await flush();
+    const winner = results.findIndex((result) => result.status === 'fulfilled');
+    expect(winner).toBeGreaterThanOrEqual(0);
+    expect(results[1 - winner].status).toBe('rejected');
+    expect(h.port.create).toHaveBeenCalledTimes(1);
+    expect(h.saved()).toMatchObject([{ id: input.id, employeeId: requests[winner].employeeId, phase: 'completed' }]);
+  });
+
   it('refreshes only an explicit same-account request through the unchanged stop-before-start transaction', async () => {
     const h = harness(), runtimeDigest = 'a'.repeat(64);
     h.port.snapshot = vi.fn(async () => ({ sessionId: 'old', name: 'Casey', account: 'first', working: false, mode: 'codex', runtimeDigest }));
@@ -248,18 +260,21 @@ describe('plan move transaction', () => {
 
   it('reserves an identifier while preflight is awaiting, even for a different employee', async () => {
     const test = harness();
-    let release!: () => void;
+    const entered = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<void>();
     test.port.snapshot = vi.fn(async () => {
-      await new Promise<void>((resolve) => {
-        release = resolve;
-      });
+      entered.resolve();
+      await pending.promise;
       return { sessionId: 'old', name: 'Casey', account: 'first', working: false };
     });
     const first = test.moves.begin(input);
-    await flush();
-    await expect(test.moves.begin({ ...input, employeeId: 'river' })).rejects.toThrow('already being prepared');
-    release();
-    await first;
+    await entered.promise;
+    try {
+      await expect(test.moves.begin({ ...input, employeeId: 'river' })).rejects.toThrow('already being prepared');
+    } finally {
+      pending.resolve();
+      await first;
+    }
   });
 
   it('lets the owner cancel a move while it waits, without starting or stopping anyone', async () => {
@@ -517,16 +532,50 @@ describe('owner journal recovery after restart', () => {
   });
 
   it('does not evict a recovery whose terminal save and acknowledgement are still pending at registry capacity', async () => {
-    const records = [interrupted(), ...Array.from({length: 99}, (_, i) => ({...interrupted(), id: `completed-${i}`, employeeId: `other-${i}`, phase: 'completed' as const}))];
-    const test = harness(records); let release!: () => void;
+    const directory = await mkdtemp(join(tmpdir(), 'recover-full-journal-'));
+    let release!: () => void;
+    let signalSaved!: () => void;
     const gate = new Promise<void>(done => { release = done; });
-    test.port.verifyRecovery = vi.fn(async () => () => {});
-    test.port.save = vi.fn(async rows => { if (rows.some(r => r.id === 'interrupted' && r.phase === 'completed')) await gate; });
-    const resolving = test.moves.resolve('interrupted', expected); await flush();
-    const next = test.moves.begin({...input, id: 'other-new', employeeId: 'someone-else'}); await flush();
-    expect(await test.moves.get('interrupted')).toBeDefined();
-    release(); await resolving; await next; await flush();
-    expect(await test.moves.get('interrupted')).toMatchObject({phase: 'completed', recoveryAction: 'adopt-existing'});
+    const saved = new Promise<void>(done => { signalSaved = done; });
+    const test = harness();
+    let resolving: Promise<PlanMoveRecord> | undefined;
+    try {
+      const store = new PlanMoveStore(join(directory, 'moves.json'));
+      const records = [interrupted(), ...Array.from({length: 99}, (_, i) => ({
+        ...interrupted(), id: `completed-${i}`, employeeId: i === 0 ? 'casey' : `other-${i % 5}`,
+        phase: 'completed' as const, at: i + 2,
+      }))];
+      await store.save(records);
+      test.port.load = () => store.load();
+      test.port.archiveSettled = (...args) => store.archiveSettled(...args);
+      test.port.recoveryPending = (record) => store.recoveryPending(record);
+      test.port.recoveryConfirmed = (record) => store.recoveryConfirmed(record);
+      test.port.verifyRecovery = vi.fn(async () => () => {});
+      let firstSave = true;
+      test.port.save = async (rows) => {
+        await store.save(rows);
+        if (firstSave) {
+          firstSave = false;
+          signalSaved();
+          await gate;
+        }
+      };
+      resolving = test.moves.resolve('interrupted', expected);
+      await Promise.race([saved, resolving.then(() => { throw new Error('expected a pending recovery acknowledgement'); })]);
+      await test.moves.begin({...input, id: 'other-new', employeeId: 'someone-else'});
+      await flush();
+      expect(await test.moves.get('interrupted')).toBeDefined();
+      expect(await readFile(store.historyFile, 'utf8')).not.toContain('"id":"interrupted"');
+      release();
+      await resolving;
+      expect(await test.moves.get('interrupted')).toMatchObject({phase: 'completed', recoveryAction: 'adopt-existing'});
+    } finally {
+      release();
+      await resolving?.catch(() => {});
+      for (let wait = 0; test.moves.stepsRunning() && wait < 100; wait++)
+        await new Promise((done) => setTimeout(done, 20));
+      await rm(directory, {recursive: true, force: true, maxRetries: 5, retryDelay: 50});
+    }
   });
 
 });
@@ -549,6 +598,25 @@ describe('plan move journal that cannot be read', () => {
 });
 
 describe('a full move journal', () => {
+  it('refuses a new move when retention cannot confirm any room', async () => {
+    const finished: PlanMoveRecord[] = Array.from({ length: 100 }, (_, index) => ({
+      id: 'retained-' + index,
+      employeeId: 'employee-' + index,
+      name: 'Someone',
+      oldSession: 'old-session-' + index,
+      fromAccount: 'first',
+      toAccount: 'second',
+      phase: 'completed',
+      at: index + 1,
+    }));
+    const h = harness(finished);
+    h.port.archiveSettled = vi.fn(async () => []);
+    await expect(h.moves.begin(input)).rejects.toThrow('full with retained plan history');
+    expect(h.port.archiveSettled).toHaveBeenCalledTimes(1);
+    expect(h.port.save).not.toHaveBeenCalled();
+    expect(h.saved()).toEqual(finished);
+  });
+
   it('moves its oldest finished moves to history so a new move still begins', async () => {
     const directory = await mkdtemp(join(tmpdir(), 'plan-move-full-'));
     let moves: PlanMoves | undefined;
@@ -570,7 +638,7 @@ describe('a full move journal', () => {
         ...h.port,
         load: () => store.load(),
         save: (records) => store.save(records),
-        archiveSettled: (ids) => store.archiveSettled(ids),
+        archiveSettled: (...args) => store.archiveSettled(...args),
       });
       await moves.begin(input);
       await flush();
@@ -580,7 +648,6 @@ describe('a full move journal', () => {
       // Each employee's newest finished move stays in the journal.
       for (const employee of ['casey', 'other-0', 'other-1', 'other-2', 'other-3', 'other-4'])
         expect(journal.some((row) => row.employeeId === employee && row.id !== input.id)).toBe(true);
-      const { readFile } = await import('node:fs/promises');
       const history = (await readFile(store.historyFile, 'utf8')).trim().split('\n').map((line) => JSON.parse(line).id);
       expect(history.length + journal.length).toBe(100);
       expect(history).toContain('old-0');

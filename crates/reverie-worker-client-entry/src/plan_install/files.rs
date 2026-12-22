@@ -4,11 +4,13 @@ use nix::{
     sys::stat::{FileStat, Mode, SFlag, fstat, fstatat, mkdirat},
     unistd::{close, geteuid, symlinkat},
 };
+use reverie_contracts::kernel_accounting;
 use sha2::{Digest, Sha256};
 use std::{
     fs::File,
     io::{Read, Write},
     mem::MaybeUninit,
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };
@@ -16,6 +18,20 @@ const DIR: OFlag = OFlag::O_RDONLY
     .union(OFlag::O_DIRECTORY)
     .union(OFlag::O_NOFOLLOW)
     .union(OFlag::O_CLOEXEC);
+
+fn mount_id(file: &File) -> Result<u64> {
+    let info = File::open(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))
+        .map_err(|error| Failure::new("mount", error))?;
+    let mut text = String::new();
+    info.take(4097)
+        .read_to_string(&mut text)
+        .map_err(|error| Failure::new("mount", error))?;
+    need(text.len() <= 4096, "mount")?;
+    kernel_accounting::mount_id(&text)
+        .ok()
+        .and_then(|id| id.as_str().parse().ok())
+        .ok_or_else(|| Failure::refused("mount"))
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Identity {
     pub(super) dev: u64,
@@ -64,10 +80,12 @@ struct Held {
     place: Place,
     identity: Identity,
     observed: Option<Stamp>,
+    mount: Option<u64>,
 }
 pub(super) struct Files {
     held: Vec<Held>,
     end: Instant,
+    read_only: bool,
     #[cfg(test)]
     pub(super) lose_close: Option<usize>,
     #[cfg(test)]
@@ -78,11 +96,22 @@ impl Files {
         Self {
             held: vec![],
             end: Instant::now() + Duration::from_secs(30),
+            read_only: false,
             #[cfg(test)]
             lose_close: None,
             #[cfg(test)]
             close_calls: 0,
         }
+    }
+    pub(super) fn reader() -> Self {
+        Self {
+            end: Instant::now() + Duration::from_secs(25),
+            read_only: true,
+            ..Self::new()
+        }
+    }
+    pub(super) fn is_read_only(&self) -> bool {
+        self.read_only
     }
     pub(super) fn file(&self, id: usize) -> Result<&File> {
         self.held
@@ -106,6 +135,7 @@ impl Files {
             file: Some(file),
             place,
             observed: None,
+            mount: None,
             identity: Identity {
                 dev: 0,
                 ino: 0,
@@ -114,7 +144,17 @@ impl Files {
                 mode: 0,
             },
         });
-        self.held[id].identity = self.stamp(id)?.identity;
+        let actual = self.stamp(id)?;
+        self.held[id].identity = actual.identity;
+        if self.read_only {
+            let mount = mount_id(self.file(id)?)?;
+            if let Place::Child(parent, _) | Place::Alias(parent) = self.held[id].place {
+                need(self.held[parent].mount == Some(mount), "mount")?;
+            }
+            self.held[id].mount = Some(mount);
+            self.held[id].observed = Some(actual);
+            self.check(id)?;
+        }
         Ok(id)
     }
     pub(super) fn deadline(&self) -> Result<()> {
@@ -123,27 +163,38 @@ impl Files {
     pub(super) fn current(&self) -> Result<()> {
         self.deadline()?;
         for (id, node) in self.held.iter().enumerate() {
-            if node.file.is_none() {
-                continue;
+            if node.file.is_some() {
+                self.check(id)?;
             }
-            let actual = self.stamp(id)?;
-            need(
-                actual.identity == node.identity
-                    && node.observed.is_none_or(|stamp| stamp == actual),
-                "file-currency",
-            )?;
-            let named = match &node.place {
-                Place::Root(path) => {
-                    fstatat(nix::fcntl::AT_FDCWD, path, AtFlags::AT_SYMLINK_NOFOLLOW)
-                        .map(Stamp::from)
-                        .map_err(|e| Failure::new("root-currency", e))?
-                }
-                Place::Child(parent, name) => self.named(*parent, name)?,
-                Place::Alias(parent) => self.stamp(*parent)?,
-            };
-            need(named == actual, "named-currency")?;
         }
         Ok(())
+    }
+    fn check(&self, id: usize) -> Result<()> {
+        self.deadline()?;
+        let node = &self.held[id];
+        let actual = self.stamp(id)?;
+        need(
+            actual.identity == node.identity && node.observed.is_none_or(|stamp| stamp == actual),
+            "file-currency",
+        )?;
+        let named = match &node.place {
+            Place::Root(path) => fstatat(nix::fcntl::AT_FDCWD, path, AtFlags::AT_SYMLINK_NOFOLLOW)
+                .map(Stamp::from)
+                .map_err(|e| Failure::new("root-currency", e))?,
+            Place::Child(parent, name) => self.named(*parent, name)?,
+            Place::Alias(parent) => self.stamp(*parent)?,
+        };
+        need(named == actual, "named-currency")
+    }
+    fn boundary(&self, id: usize) -> Result<()> {
+        // A read-only traversal pins every object and checks the full tree before
+        // returning. Check the immediate entry here to avoid rescanning it all
+        // for every sibling in a large history directory.
+        if self.read_only {
+            self.check(id)
+        } else {
+            self.current()
+        }
     }
     pub(super) fn root(&mut self, path: &Path, uid: u32, private: bool) -> Result<usize> {
         let file = open(path, DIR, Mode::empty())
@@ -151,16 +202,17 @@ impl Files {
             .map_err(|e| Failure::new("root-open", e))?;
         let id = self.add(file, Place::Root(path.to_owned()))?;
         self.directory(id, uid, private)?;
-        self.current()?;
+        self.boundary(id)?;
         Ok(id)
     }
     fn directory(&self, id: usize, uid: u32, private: bool) -> Result<()> {
         let v = self.stamp(id)?.identity;
+        let mode_mask = if self.read_only { 0o777 } else { 0o7777 };
         need(
             SFlag::from_bits_truncate(v.mode) == SFlag::S_IFDIR
                 && v.uid == uid
                 && v.mode & 0o022 == 0
-                && (!private || v.mode & 0o7777 == 0o700),
+                && (!private || v.mode & mode_mask == 0o700),
             "directory-custody",
         )
     }
@@ -172,8 +224,9 @@ impl Files {
         private: bool,
     ) -> Result<usize> {
         need(super::input::component(name), "directory-component")?;
-        self.current()?;
+        self.boundary(parent)?;
         if create {
+            need(!self.read_only, "source-readonly")?;
             match mkdirat(self.file(parent)?, name, Mode::from_bits_truncate(0o700)) {
                 Ok(()) => self.sync(parent)?,
                 Err(nix::errno::Errno::EEXIST) => (),
@@ -185,20 +238,21 @@ impl Files {
             .map_err(|e| Failure::new("directory-open", e))?;
         let id = self.add(file, Place::Child(parent, name.to_owned()))?;
         self.directory(id, geteuid().as_raw(), private)?;
-        self.current()?;
+        self.boundary(id)?;
         Ok(id)
     }
     pub(super) fn identity(&self, id: usize) -> Result<Identity> {
         Ok(self.stamp(id)?.identity)
     }
     pub(super) fn sync(&self, id: usize) -> Result<()> {
+        need(!self.read_only, "source-readonly")?;
         self.file(id)?
             .sync_all()
             .map_err(|e| Failure::new("directory-sync", e))
     }
     pub(super) fn absent(&self, parent: usize, name: &str) -> Result<bool> {
         need(super::input::component(name), "file-component")?;
-        self.current()?;
+        self.boundary(parent)?;
         match fstatat(self.file(parent)?, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
             Ok(_) => Ok(false),
             Err(nix::errno::Errno::ENOENT) => Ok(true),
@@ -213,7 +267,12 @@ impl Files {
                 && v.identity.mode & 0o022 == 0
                 && v.links == 1
                 && v.bytes >= 0
-                && (!private || v.identity.mode & 0o7777 == 0o600),
+                && (!private
+                    || if self.read_only {
+                        v.identity.mode & 0o077 == 0
+                    } else {
+                        v.identity.mode & 0o7777 == 0o600
+                    }),
             "file-custody",
         )?;
         Ok(v)
@@ -226,7 +285,7 @@ impl Files {
         private: bool,
     ) -> Result<Vec<u8>> {
         need(super::input::component(name), "file-component")?;
-        self.current()?;
+        self.boundary(parent)?;
         let file = openat(
             self.file(parent)?,
             name,
@@ -245,11 +304,13 @@ impl Files {
                 .read_to_end(&mut bytes)
                 .map_err(|e| Failure::new("file-read", e))?;
             need(
-                bytes.len() <= limit && self.stamp(id)? == before,
+                bytes.len() <= limit
+                    && bytes.len() as u64 == before.bytes as u64
+                    && self.stamp(id)? == before,
                 "file-read-currency",
             )?;
             self.held[id].observed = Some(before);
-            self.current()?;
+            self.boundary(id)?;
             Ok(bytes)
         })();
         self.retain_read(id, result)
@@ -278,7 +339,7 @@ impl Files {
     }
     pub(super) fn hash_file(&mut self, parent: usize, name: &str, limit: u64) -> Result<String> {
         need(super::input::component(name), "file-component")?;
-        self.current()?;
+        self.boundary(parent)?;
         let file = openat(
             self.file(parent)?,
             name,
@@ -292,7 +353,7 @@ impl Files {
             self.hash_contents(id, limit).and_then(|value| {
                 need(self.stamp(id)? == before, "hash-retain-currency")?;
                 self.held[id].observed = Some(before);
-                self.current()?;
+                self.boundary(id)?;
                 Ok(value)
             })
         });
@@ -321,7 +382,7 @@ impl Files {
             total == before.bytes as u64 && self.stamp(id)? == before,
             "hash-currency",
         )?;
-        self.current()?;
+        self.boundary(id)?;
         Ok(format!("{:x}", hash.finalize()))
     }
     fn retain_read<T>(&mut self, id: usize, result: Result<T>) -> Result<T> {
@@ -339,6 +400,7 @@ impl Files {
         self.current()
     }
     pub(super) fn write_new(&mut self, parent: usize, name: &str, bytes: &[u8]) -> Result<()> {
+        need(!self.read_only, "source-readonly")?;
         need(super::input::component(name), "file-component")?;
         self.current()?;
         let file = openat(
@@ -367,6 +429,7 @@ impl Files {
         )
     }
     pub(super) fn link(&mut self, parent: usize, name: &str, target: &Path) -> Result<()> {
+        need(!self.read_only, "source-readonly")?;
         need(super::input::component(name), "link-component")?;
         self.current()?;
         symlinkat(target, self.file(parent)?, name).map_err(|e| Failure::new("context-link", e))?;
@@ -374,8 +437,21 @@ impl Files {
         self.link_matches(parent, name, target)
     }
     pub(super) fn link_matches(&mut self, parent: usize, name: &str, target: &Path) -> Result<()> {
+        let actual = self.link_target(parent, name)?;
+        need(
+            actual.as_os_str().as_encoded_bytes() == target.as_os_str().as_encoded_bytes(),
+            "context-link-currency",
+        )
+    }
+    pub(super) fn kind(&self, parent: usize, name: &str) -> Result<SFlag> {
+        need(super::input::component(name), "file-component")?;
+        self.boundary(parent)?;
+        let stamp = self.named(parent, name)?;
+        Ok(SFlag::from_bits_truncate(stamp.identity.mode))
+    }
+    pub(super) fn link_target(&mut self, parent: usize, name: &str) -> Result<PathBuf> {
         need(super::input::component(name), "link-component")?;
-        self.current()?;
+        self.boundary(parent)?;
         let file = openat(
             self.file(parent)?,
             name,
@@ -391,13 +467,10 @@ impl Files {
                 && identity.uid == geteuid().as_raw(),
             "link-custody",
         )?;
-        let actual = readlinkat(self.file(parent)?, name)
-            .map_err(|e| Failure::new("context-link-read", e))?;
-        need(
-            actual.as_encoded_bytes() == target.as_os_str().as_encoded_bytes(),
-            "context-link-currency",
-        )?;
-        self.current()
+        let actual =
+            readlinkat(self.file(id)?, "").map_err(|e| Failure::new("context-link-read", e))?;
+        self.boundary(id)?;
+        Ok(PathBuf::from(actual))
     }
     pub(super) fn publish_directory(
         &mut self,
@@ -406,6 +479,7 @@ impl Files {
         final_name: &str,
         id: usize,
     ) -> Result<()> {
+        need(!self.read_only, "source-readonly")?;
         need(
             super::input::component(pending) && super::input::component(final_name),
             "generation-component",
@@ -424,7 +498,7 @@ impl Files {
         self.current()
     }
     pub(super) fn names(&mut self, parent: usize) -> Result<Vec<String>> {
-        self.current()?;
+        self.boundary(parent)?;
         let file = openat(self.file(parent)?, ".", DIR, Mode::empty())
             .map(File::from)
             .map_err(|e| Failure::new("inventory-open", e))?;
@@ -433,7 +507,7 @@ impl Files {
         let result = self.read_names(cursor).and_then(|names| {
             need(self.stamp(parent)? == before, "inventory-currency")?;
             self.held[parent].observed = Some(before);
-            self.current()?;
+            self.boundary(parent)?;
             Ok(names)
         });
         let closed = self.close_one(cursor);
@@ -444,10 +518,11 @@ impl Files {
         let mut raw = rustix::fs::RawDir::new(self.file(cursor)?, &mut buffer);
         let mut names = vec![];
         let mut seen = 0;
+        let limit = if self.read_only { 4098 } else { 130 };
         while let Some(entry) = raw.next() {
             self.deadline()?;
             seen += 1;
-            need(seen <= 130, "inventory-bound")?;
+            need(seen <= limit, "inventory-bound")?;
             let entry = entry.map_err(|e| Failure::new("inventory-read", e))?;
             let name = entry
                 .file_name()
@@ -464,10 +539,11 @@ impl Files {
             !names.windows(2).any(|v| v[0] == v[1]),
             "inventory-duplicate",
         )?;
-        self.current()?;
+        self.boundary(cursor)?;
         Ok(names)
     }
     pub(super) fn new_child(&mut self, parent: usize, name: &str) -> Result<usize> {
+        need(!self.read_only, "source-readonly")?;
         need(super::input::component(name), "directory-component")?;
         self.current()?;
         mkdirat(self.file(parent)?, name, Mode::from_bits_truncate(0o700))
@@ -482,6 +558,7 @@ impl Files {
         name: &str,
         remaining: &mut u64,
     ) -> Result<String> {
+        need(!self.read_only, "source-readonly")?;
         need(super::input::component(name), "copy-component")?;
         self.current()?;
         let file = openat(

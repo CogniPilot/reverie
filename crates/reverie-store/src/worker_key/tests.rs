@@ -21,6 +21,21 @@ impl Drop for Tree {
 }
 
 #[test]
+fn read_only_open_does_not_create_an_issuer() {
+    let base = Tree::new();
+    let path = base.0.join("not-issued");
+    assert!(WorkerKey::open_existing(&path).is_err());
+    assert!(!path.exists());
+    fs::DirBuilder::new().mode(0o700).create(&path).unwrap();
+    assert!(WorkerKey::open_existing(&path).is_err());
+    assert!(path.read_dir().unwrap().next().is_none());
+    let created = WorkerKey::open(&path).unwrap();
+    let existing = WorkerKey::open_existing(&path).unwrap();
+    assert_eq!(created.instance_id(), existing.instance_id());
+    assert_eq!(created.key(), existing.key());
+}
+
+#[test]
 fn reopens_the_original_office_record_and_revokes_on_identical_inode_replacement() {
     let tree = Tree::new();
     let file = tree.0.join(KEY_FILE);

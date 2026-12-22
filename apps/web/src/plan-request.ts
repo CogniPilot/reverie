@@ -1,10 +1,11 @@
-import { PlanRequestSchema, type PlanRequestRecord, type PlanRequestView } from './plan-request-data.js';
-export { PlanRequestSchema, type PlanRequestRecord, type PlanRequestView } from './plan-request-data.js';
+import { parsePlanRequestRecord, type PlanRequestRecord, type PlanRequestView } from './plan-request-data.js';
+export type { PlanRequestRecord, PlanRequestView } from './plan-request-data.js';
 import { dockerPlanMoveNotIssuedOf } from './plan-move-store.js';
 import { containsHandoffControls } from './text-controls.js';
-import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { PlanMoveError, type PlanMoveExecutor, type PlanMoves, type PlanMoveSnapshot } from './plan-move.js';
+import { PlanMoveError, type PlanMoveExecutor, type PlanMoveInput, type PlanMoves, type PlanMoveSnapshot } from './plan-move.js';
+import type { PlanMoveDestination } from './plan-move-destination.js';
 import { accountReplacementProfile } from './utils/account-replacement-profile.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 export interface PlanRequestExecution {
   executor: PlanMoveExecutor;
@@ -20,7 +21,7 @@ export interface PlanRequestPort {
     snapshot: PlanMoveSnapshot,
     target: string,
     owner?: string
-  ): Promise<{ mode: 'codex' | 'claude' } | void>;
+  ): Promise<PlanMoveDestination | void>;
   capability: {
     write(value: { requestId: string; sessionId: string; nonce: string }): Promise<string>;
     remove(sessionId: string, id: string): Promise<void>;
@@ -35,7 +36,6 @@ export interface PlanRequestPort {
 }
 const active = (phase: PlanRequestRecord['phase']) =>
   ['pending', 'reauthorize-required', 'executing', 'recovery-required'].includes(phase);
-const hash = (nonce: string) => createHash('sha256').update(nonce).digest('hex');
 const view = (record: PlanRequestRecord): PlanRequestView => {
   const { nonceHash: _nonceHash, ...safe } = record;
   return { ...safe };
@@ -54,25 +54,23 @@ export class PlanMoveRequests {
   private now() {
     return (this.port.now ?? Date.now)();
   }
-  private save() {
-    return this.port.save([...this.records.values()].map((record) => ({ ...record })));
+  private save(replacement?: PlanRequestRecord) {
+    return this.port.save([...this.records.values()].map((record) => ({
+      ...(replacement?.id === record.id ? replacement : record),
+    })));
   }
   private async init() {
     this.initialized ??= (async () => {
-      let changed = false;
-      for (const raw of await this.port.load()) {
-        const record = PlanRequestSchema.parse(raw);
-        if (record.phase === 'pending' || record.phase === 'reauthorize-required') {
-          record.phase = 'reauthorize-required';
-          delete record.nonceHash;
-          record.error =
-            'The server restarted. The owner must reauthorize this request before the expert can approve it.';
-          changed = true;
-          await this.port.capability.remove(record.sessionId, record.id).catch(() => {});
-        }
-        this.records.set(record.id, record);
+      const restored = nativeOffice().officeRestorePlanRequests(JSON.stringify(await this.port.load()));
+      const { records, retired } = JSON.parse(restored) as {
+        records: PlanRequestRecord[];
+        retired: Array<Pick<PlanRequestRecord, 'id' | 'sessionId'>>;
+      };
+      for (const { id, sessionId } of retired) {
+        await this.port.capability.remove(sessionId, id).catch(() => {});
       }
-      if (changed) await this.save();
+      for (const record of records) this.records.set(record.id, record);
+      if (retired.length) await this.save();
     })();
     await this.initialized;
   }
@@ -111,44 +109,41 @@ export class PlanMoveRequests {
         await this.save();
       }
     }
-    // A request which observed the journal hold must follow that SAME move's
-    // verified terminal adoption. Otherwise it would keep blocking after the
-    // move and its durable recovery acknowledgement have already settled.
-    if (record.phase === 'recovery-required') {
-      const move = await this.port.moves.get(record.id, record.owner);
-      if (
-        move?.phase === 'completed' &&
-        move.recoveryAction === 'adopt-existing' &&
-        move.sourceCleanupVerified === true &&
-        move.employeeId === record.employeeId &&
-        move.oldSession === record.sessionId &&
-        move.newSession === record.newSession &&
-        move.fromAccount === record.fromAccount &&
-        move.toAccount === record.toAccount
-      ) {
-        record.phase = 'completed';
-        record.movePhase = 'completed';
-        record.error = move.error;
-        await this.save();
-      }
+    if (record.phase !== 'executing' && record.phase !== 'recovery-required') return;
+    const move = await this.port.moves.get(record.id, record.owner);
+    const update = nativeOffice().officeReconcilePlanRequest(record.phase, {
+      id: record.id,
+      employee: record.employeeId,
+      sourceSession: record.sessionId,
+      targetSession: record.newSession,
+      sourceAccount: record.fromAccount,
+      targetAccount: record.toAccount,
+    }, move && {
+      identity: {
+        id: move.id,
+        employee: move.employeeId,
+        sourceSession: move.oldSession,
+        targetSession: move.newSession,
+        sourceAccount: move.fromAccount,
+        targetAccount: move.toAccount,
+      },
+      phase: move.phase,
+      adoptedExisting: move.recoveryAction === 'adopt-existing',
+      sourceCleanupVerified: move.sourceCleanupVerified === true,
+      progressChanged:
+        record.movePhase !== move.phase || record.newSession !== move.newSession || record.error !== move.error,
+    });
+    if (!update) return;
+    const next = { ...record };
+    if (update.follow && move) {
+      next.movePhase = move.phase;
+      next.newSession = move.newSession;
+      next.error = move.error;
     }
-    if (record.phase === 'executing') {
-      const move = await this.port.moves.get(record.id, record.owner);
-      if (move) {
-        const changed =
-          record.movePhase !== move.phase || record.newSession !== move.newSession || record.error !== move.error;
-        record.movePhase = move.phase;
-        record.newSession = move.newSession;
-        record.error = move.error;
-        if (['completed', 'failed', 'recovery-required'].includes(move.phase))
-          record.phase = move.phase as PlanRequestRecord['phase'];
-        if (changed) await this.save();
-      } else {
-        record.phase = 'failed';
-        record.error = 'Execution did not start. Inspect the current session before requesting again.';
-        await this.save();
-      }
-    }
+    if (update.phase != null) next.phase = update.phase;
+    if (update.error != null) next.error = update.error;
+    if (update.persist) await this.save(next);
+    Object.assign(record, next);
   }
   private audit(record: PlanRequestRecord, event: string) {
     return this.port.audit({
@@ -170,8 +165,8 @@ export class PlanMoveRequests {
   private async issue(record: PlanRequestRecord, execution: PlanRequestExecution): Promise<void> {
     const generation = ++this.issued;
     this.issues.set(record.id, generation);
-    const nonce = randomBytes(32).toString('hex');
-    record.nonceHash = hash(nonce);
+    const { nonce, nonceHash } = nativeOffice().officeIssuePlanApprovalNonce();
+    record.nonceHash = nonceHash;
     record.phase = 'pending';
     record.notified = false;
     delete record.error;
@@ -294,7 +289,7 @@ export class PlanMoveRequests {
         expiresAt: this.now() + 30 * 60_000,
         notified: false,
       };
-      PlanRequestSchema.parse(record);
+      parsePlanRequestRecord(record);
       this.records.set(record.id, record);
       await this.issue(record, execution);
       return view(record);
@@ -416,8 +411,7 @@ export class PlanMoveRequests {
       if (
         record.phase !== 'pending' ||
         !expected ||
-        !/^[a-f0-9]{64}$/.test(nonce) ||
-        !timingSafeEqual(Buffer.from(expected, 'hex'), Buffer.from(hash(nonce), 'hex'))
+        !nativeOffice().officePlanApprovalNonceMatches(expected, nonce)
       )
         throw new PlanMoveError('Approval is invalid, expired, or already used', 403);
       const execution = this.executions.get(id);
@@ -469,22 +463,21 @@ export class PlanMoveRequests {
         currentDecision();
         await this.audit(record, 'plan_request_approved');
         currentDecision();
-        const move = await this.port.moves.begin(
-          {
-            id: record.id,
-            employeeId: record.employeeId,
-            sessionId: record.sessionId,
-            fromAccount: record.fromAccount,
-            toAccount: record.toAccount,
-            forceBusy: false,
-            handoff: handoff.trim().replace(/[\r\n]+/g, ' '),
-            ...(record.model ? { model: record.model } : {}),
-            ...(record.targetMode ? { targetMode: record.targetMode } : {}),
-            ...(record.purpose ? { purpose: record.purpose, runtimeDigest: record.runtimeDigest } : {}),
-          },
-          record.owner,
-          executor
-        );
+        const input: PlanMoveInput = {
+          id: record.id,
+          employeeId: record.employeeId,
+          sessionId: record.sessionId,
+          fromAccount: record.fromAccount,
+          toAccount: record.toAccount,
+          forceBusy: false,
+          handoff: handoff.trim().replace(/[\r\n]+/g, ' '),
+          ...(record.model ? { model: record.model } : {}),
+          ...(record.targetMode ? { targetMode: record.targetMode } : {}),
+          ...(record.purpose ? { purpose: record.purpose, runtimeDigest: record.runtimeDigest } : {}),
+        };
+        const move = target?.reservation
+          ? await this.port.moves.begin(input, record.owner, executor, undefined, target.reservation)
+          : await this.port.moves.begin(input, record.owner, executor);
         record.movePhase = move.phase;
         record.newSession = move.newSession;
         await this.save();

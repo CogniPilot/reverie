@@ -67,7 +67,7 @@ describe('owner Clear history', () => {
     h.app._chatApi = async (url: string, opts: any) => {
       if (url.endsWith('/clear-history')) {
         clears++;
-        return { ok: true, data: makeDm({ messages: [], messageCount: 0, historyAfter: 1000 }) };
+        return { ok: true, data: { id: 'dm', historyViewerId: 'owner', historyAfter: 1000 } };
       }
       return original(url, opts);
     };

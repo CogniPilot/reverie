@@ -89,12 +89,13 @@ async function diskPermissions() {
   return employee!.permissions;
 }
 async function diskBudget(): Promise<ExpertSettings> {
-  // Import only after createIsolatedOffice has established its owned data root.
-  const [{ dataPath }, { ExpertStateSchema }] = await Promise.all([
+  // Import only after createIsolatedOffice has established its owned data root. The store decodes the saved file
+  // with the canonical schema and keeps no copy of it.
+  const [{ dataPath }, { ExpertStore }] = await Promise.all([
     import('../src/config/instance.js'),
     import('../src/experts.js'),
   ]);
-  return ExpertStateSchema.parse(JSON.parse(await readFile(dataPath('experts.json'), 'utf8'))).settings;
+  return new ExpertStore(dataPath('experts.json')).snapshot().settings;
 }
 async function setBudget(maxHiresPerDay: number, maxActive: number) {
   const before = await budget();

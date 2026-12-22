@@ -24,7 +24,7 @@ import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { isValidModelName, isValidMuxName } from './ai-checker-base.js';
+import { isValidModelName, isValidMuxName } from './shell-safe-names.js';
 import { getAugmentedPath } from './utils/index.js';
 import { getErrorMessage } from './types.js';
 

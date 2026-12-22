@@ -9,6 +9,7 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { registerOwnerPolicy, OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { registerAuthMiddleware } from '../src/web/middleware/auth.js';
 import * as admin from '../src/owner-auth/admin.js';
@@ -60,7 +61,8 @@ describe('trusted health metadata projection', () => {
         admin: () => false,
       },
     });
-    registerOwnerRoutes(app, service, false);
+    registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
     clock = NOW;
     const session = ctx.sessions.get('session-1')!;
     read = vi.fn(() => ({

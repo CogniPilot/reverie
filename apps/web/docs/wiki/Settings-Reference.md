@@ -144,7 +144,6 @@ instead of its native cloud backend. See [Custom Model Endpoints](Custom-Model-E
 | -------------------------------- | -------------------------------------------------------------------------------------------- |
 | Startup Mode                     | Claude's permission mode for new sessions. Default skips prompts; `auto` uses Anthropic's classifier-guarded mode; `normal` prompts; or give an explicit allowed-tools list. |
 | Allowed Tools                    | The list used by the explicit mode.                                                            |
-| Ralph / Todo Tracker             | Enables the Ralph loop surfaces.                                                               |
 | Agent Teams                      | Experimental teams. Also needs the CLI's own environment flag.                                 |
 | Reverie Agent Skill              | Under **All agent CLIs**. Injects the agent skill into each new session's case, where that session's CLI looks for skills (every CLI except Pi and a plain shell). Off by default. See [Driving Reverie From An Agent](Driving-Reverie-From-An-Agent). |
 | Remote auto-reconnect            | Reattaches dropped remote SSH sessions. On by default.                                         |
@@ -190,9 +189,8 @@ Per session, from the tab.
 
 | Panel            | Contains                                                                                   |
 | ---------------- | ------------------------------------------------------------------------------------------- |
-| **Respawn**      | Auto-resume on usage limit, the respawn cycle configuration, presets, duration. See [Keeping Agents Running](Keeping-Agents-Running). |
+| **Limits**       | Auto-resume on usage limit and the prompt cache readout. See [Keeping Agents Running](Keeping-Agents-Running). |
 | **Session**      | Name, working directory, environment overrides, per-tab pop-out override.                    |
-| **Ralph / Todo** | Loop configuration, iteration and todo caps, circuit breaker reset. See [Autonomous Loops](Autonomous-Loops). |
 | **Summary**      | What this session has done: tokens, activity, run summary.                                   |
 
 Panels that only make sense for Claude are hidden for other run modes rather than shown and
@@ -235,5 +233,5 @@ Some things are configured before the server starts, not in the UI:
 ## Read next
 
 - [The Dashboard](The-Dashboard) - what each control does once visible.
-- [Keeping Agents Running](Keeping-Agents-Running) - the Respawn panel in depth.
+- [Keeping Agents Running](Keeping-Agents-Running) - the Limits panel in depth.
 - [Agent CLIs](Agent-CLIs) - model, effort, and permission modes.

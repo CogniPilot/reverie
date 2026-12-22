@@ -1,0 +1,63 @@
+[
+  {
+    "sessionId": "0b9d6c1e-6c0f-4f38-9d2e-1f0a1b2c3d4e",
+    "muxName": "reverie-0b9d6c1e",
+    "pid": 5001,
+    "createdAt": 1797552000123,
+    "workingDir": "/home/user/project",
+    "mode": "claude",
+    "attached": true,
+    "name": "named later",
+    "respawnConfig": {
+      "enabled": false
+    },
+    "ralphEnabled": false
+  },
+  {
+    "sessionId": "7f3e2d1c-0b9a-4c8d-8e7f-6a5b4c3d2e1f",
+    "muxName": "reverie-7f3e2d1c",
+    "pid": 100000,
+    "createdAt": 1797552009000,
+    "workingDir": "/work/space dir",
+    "owner": "owner-a",
+    "mode": "shell",
+    "attached": false,
+    "name": "Größe \"x\" \\ naïve   😀 \u0007"
+  },
+  {
+    "2": "two",
+    "10": "ten",
+    "sessionId": "11111111-2222-4333-8444-555555555555",
+    "muxName": "reverie-11111111",
+    "pid": 1,
+    "createdAt": 1,
+    "workingDir": "/w",
+    "mode": "shell",
+    "attached": true,
+    "ralphEnabled": true,
+    "futureField": [
+      1,
+      2.5,
+      {
+        "a": null
+      },
+      0,
+      1e+21
+    ],
+    "respawnConfig": {
+      "enabled": true
+    },
+    "statusLine": "late"
+  },
+  {
+    "sessionId": "restored-reverie-ab12cd34",
+    "muxName": "reverie-ab12cd34",
+    "pid": 78,
+    "createdAt": 1797552000999,
+    "workingDir": "/",
+    "mode": "claude",
+    "attached": false,
+    "name": "Restored: reverie-ab12cd34",
+    "discovered": true
+  }
+]

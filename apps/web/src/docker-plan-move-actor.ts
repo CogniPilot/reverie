@@ -1,10 +1,10 @@
 import { captureDockerPlanSourceRetirement } from './docker-plan-source-retirement.js';
 import { releaseAbandonedPlanCandidate, type DockerPlanCandidateRelease } from './docker-plan-candidate-release.js';
 import { captureDockerPlanDisjointGeneration } from './docker-plan-disjoint-generation.js';
-import { dockerPlanAccountStatusArguments, DockerPlanAccountStatus } from './docker-plan-account-status.js';
 /** The one PlanMoves native actor. Request DATA cannot construct its captured
  * requester, native source observation or provider-dispatch admission. */
 import { randomUUID } from 'node:crypto';
+import { dirname } from 'node:path';
 import { z } from 'zod';
 import {
   DockerEmployeeBinding as Binding,
@@ -24,7 +24,6 @@ import {
   narrowDockerPlanSourceHistory,
 } from './docker-plan-source-history.js';
 import { dockerPlanMaterial, dockerPlanPayload, dockerPlanAuthDigest } from './docker-plan-material.js';
-import { dockerPlanMoveHandoffDigest } from './docker-plan-move-data.js';
 import { nativeThreadProfile } from './utils/native-thread-profile.js';
 import { submitRecoveryPrompt, recoveryComposerReady } from './company-recovery-prompt.js';
 import { planMoveComposerReadable, planMoveComposerReady } from './plan-move-composer.js';
@@ -43,8 +42,9 @@ import type { DockerContinuationSubject } from './docker-employee-continuation.j
 import type { RuntimeRefreshPolicy } from './account-replacement-policy.js';
 import { resolveClaudeModeForUsername } from './user-store.js';
 import { dockerPlanMoveTargetRecipe } from './docker-plan-move-recipe.js';
+import { planMoveRecipeInputs } from './plan-move-launch.js';
 import { requireDockerPlanProtocol } from './docker-plan-protocol.js';
-import type { CompanyEmployee } from './company-types.js';
+import type { CompanyEmployee, CompanyState } from './company-types.js';
 import type { SessionPort, ConfigPort, InfraPort } from './web/ports/index.js';
 import type { ChatroomService } from './chatroom-service.js';
 import type { PlanService, PlanAccount } from './plan-accounts.js';
@@ -67,7 +67,7 @@ import {
   requireDockerPlanMoveRequesterCurrent,
 } from './docker-plan-move-requester.js';
 import { requireDockerPlanDecisionScope } from './docker-plan-request-decision.js';
-import { DOCKER_PLAN_PROOF_MS, DockerPlanSourceReader } from './docker-plan-source.js';
+import { DockerPlanSourceReader } from './docker-plan-source.js';
 import { DockerPlanAccountSnapshot } from './docker-plan-account.js';
 import { dockerProviderRuntimeRecipeDigest } from './docker-employee-source-correlation.js';
 import type { DockerEmployeeEngine } from './docker-employee-engine.js';
@@ -85,6 +85,16 @@ import type { DockerRuntimeConfiguration } from './docker-employee-runtime.js';
 import type { SessionState } from './types.js';
 import { accountReplacementProfile } from './utils/account-replacement-profile.js';
 import { dockerReplacementKeepsLimits } from './docker-cpu-reservation-data.js';
+import { runTargetFlow, writeTargetCursor } from './docker-plan-target-effects.js';
+import {
+  nativeOffice,
+  type NativePlanIdentityEffect,
+  type NativePlanTargetDispatchStep,
+  type NativePlanTargetHandoffStep,
+  type NativePlanTargetIdentityStep,
+  type NativePlanTargetReply,
+  type NativePlanTargetVerifyStep,
+} from './owner-auth/native-module.js';
 
 type Context = SessionPort &
   ConfigPort &
@@ -102,7 +112,7 @@ export interface DockerPlanMoveComposition {
     row: DockerEmployeeContinuationRecord, authDigest: string, current: () => void
   ) => Promise<DockerEmployeeProviderView | undefined>;
   readonly provider: DockerEmployeeSessionProvider;
-  readonly configuration: Readonly<z.infer<typeof DockerRuntimeConfiguration>>;
+  readonly configuration: Readonly<DockerRuntimeConfiguration>;
   /** The image the office makes laptops from at this moment, where it selects one
    * (docker-laptop-image-selection.ts). Absent: the configured image. */
   readonly laptopImage?: () => { readonly imageId: string; readonly clientManifestDigest: string };
@@ -129,17 +139,6 @@ interface SourceSelection {
 function unavailable(message = 'The protected Docker plan transaction is not available'): never {
   throw new PlanMoveError(message, 503);
 }
-/**
- * A plan generation is installed in the new laptop by the worker client the office was built with; that pairing is
- * earned before a source is stopped (docker-plan-protocol.ts). While the office makes laptops from an earlier laptop
- * image, because its own cannot host an agent, the new laptop would carry that earlier image's client. Such a move is
- * refused here, in its preflight, instead of failing after the employee's laptop has been stopped.
- */
-export const PLAN_MOVE_EARLIER_LAPTOP_IMAGE =
-  'A plan move cannot be made right now: the office makes laptops from an earlier laptop image, because the image ' +
-  'it is configured with cannot host an agent, and that earlier image carries another worker client than this ' +
-  'office was built with. Nothing was stopped or changed, and the employee keeps their laptop. Plan moves work ' +
-  'again with an office release whose laptop image carries the worker tools.';
 function same(a: unknown, b: unknown): boolean {
   return isDeepStrictEqual(a, b);
 }
@@ -148,18 +147,47 @@ export function dockerPlanSourceRecordCurrent(
   before: DockerEmployeeContinuationRecord,
   actual: DockerEmployeeContinuationRecord | undefined
 ): boolean {
-  return (
-    !!actual &&
-    (same(before, actual) ||
-      (before.phase === 'provider-issued' &&
-        actual.phase === 'ready' &&
-        same(before, { ...actual, phase: 'provider-issued' })))
-  );
+  return !!actual && nativeOffice().officePlanMoveSourceCurrent(JSON.stringify(before), JSON.stringify(actual));
+}
+function publicationEffect<T>(effect: () => T): T {
+  try {
+    return effect();
+  } catch (error) {
+    throw new PlanMoveError(error instanceof Error ? error.message : 'The original company publication changed', 409);
+  }
+}
+function companyPublication(state: Readonly<DockerPlanMoveJournalState>) {
+  return publicationEffect(() => nativeOffice().officePlanCompanyPublication(JSON.stringify(state)));
+}
+function companyMoveWire({ employees, dockerEmployeeContinuations }: CompanyState): string {
+  return JSON.stringify({ employees, dockerEmployeeContinuations });
+}
+function applyCompanyMove(company: CompanyState, wire: string): void {
+  const patch = JSON.parse(wire) as {
+    continuationIndex: number;
+    continuation: DockerEmployeeContinuationRecord;
+  } & ({ employeeIndex: number; employee: CompanyEmployee } | { employee?: undefined });
+  if (patch.employee) company.employees[patch.employeeIndex] = patch.employee;
+  company.dockerEmployeeContinuations![patch.continuationIndex] = patch.continuation;
 }
 function publishedWork(input: unknown): WorkRecord {
   const row = WorkRecord.parse(input);
   Published.parse(row);
   return row;
+}
+interface HeldTargetViewer {
+  view: DockerEmployeeProviderView;
+  session: Session;
+}
+interface TargetHandoffInput {
+  session: Session;
+  admission: () => boolean;
+}
+interface TargetIdentityMaterial {
+  selection: Parameters<typeof dockerPlanPayload>[0];
+  auth: string;
+  contextSource: string | undefined;
+  closeReader: () => Promise<void>;
 }
 /** Cached login metadata and file digests cannot identify a refreshed OAuth
  * principal. Ordinary moves use the freshly selected canonical account. */
@@ -184,7 +212,7 @@ function requireCanonicalAccountSource(state: Readonly<DockerPlanMoveJournalStat
 export class DockerPlanMoveActor implements PlanMoveDockerActor {
   #registered = false;
   readonly #work = new Map<string, DockerPlanMoveWork>();
-  readonly #views = new Map<string, { view: DockerEmployeeProviderView; session: Session }>();
+  readonly #views = new Map<string, HeldTargetViewer>();
   readonly #holders = new Map<string, DockerPlanSourceHolder>();
   readonly #sourceStorage = new Map<string, {
     helper: DockerWorkerReattachHelper;
@@ -399,23 +427,34 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
         await this.#d.engine.planReplacementHome(selected.row, current, 'stopped', helper ? { helper } : undefined);
         current();
       }
+      const policy = await this.#policy(selected, current);
       const native = await this.#source.capture(selected.row, selected.binding, current, input.forceBusy);
       current();
       const observation = native.observation(selected.row, selected.binding);
-      if (input.fromAccount === input.toAccount && (!input.forceBusy || observation.kind !== 'stopped'))
-        throw new PlanMoveError('A same-plan recovery requires a confirmed stopped Docker worker', 409);
-      // The final target recipe is composed by the shared schema renderer before
-      // this seed can be returned. There is no effects-bearing placeholder seed.
-      return await this.#reserveRecipe(
-        input,
-        requestDigest,
-        selected,
-        account,
-        snapshot,
-        observation,
+      const intent = nativeOffice().OfficePlanMoveIntent.parse(JSON.stringify(input));
+      const { source, registry } = planMoveRecipeInputs(selected.saved, account, policy);
+      const evidence = JSON.stringify({
+        source: {
+          record: selected.row,
+          binding: selected.binding,
+          providerSourceDigest: selected.subject.providerSourceDigest,
+          observation,
+        },
+        recipe: { source, registry, policy },
+        target: { sessionId: randomUUID(), operationId: randomUUID(), credentialId: randomUUID(), at: Date.now() },
         workerImage,
-        current
-      );
+      });
+      let seed: string;
+      try {
+        seed = snapshot.prepareSeed(intent, requestDigest, evidence);
+      } catch (error) {
+        if (!(error instanceof Error) || error instanceof DockerEmployeeContinuationError ||
+            error instanceof PlanMoveError) throw error;
+        throw new PlanMoveError(error.message);
+      }
+      native.require(selected.row, selected.binding);
+      current();
+      return DockerPlanMoveSeed.parse(JSON.parse(seed));
     } finally {
       snapshot.close();
     }
@@ -438,64 +477,6 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
       allowedTools: session?.allowedTools ?? source.saved.allowedTools,
       niceConfig: session?.niceConfig,
     };
-  }
-  async #reserveRecipe(
-    input: Readonly<PlanMoveInput>,
-    requestDigest: string,
-    source: SourceSelection,
-    account: PlanAccount,
-    snapshot: DockerPlanAccountSnapshot,
-    observation: DockerPlanMoveSeed['source']['observation'],
-    workerImage: DockerEmployeeContinuationRecord['workerImage'],
-    current: () => void
-  ): Promise<DockerPlanMoveSeed> {
-    const sessionId = randomUUID(),
-      policy = await this.#policy(source, current),
-      target = dockerPlanMoveTargetRecipe(
-        source.saved,
-        account,
-        input,
-        { sessionId, owner: source.employee.owner, at: Date.now() },
-        policy,
-        { kind: 'template', sourceState: observation.kind }
-      );
-    current();
-    snapshot.require();
-    if (!nativeThreadProfile(target.saved.mode ?? 'claude'))
-      throw new PlanMoveError('A qualified stock target protocol is required', 409);
-    // Credentials come from the held canonical selection. Source history is
-    // resolved independently; it never selects refreshed account material.
-    const accountSource = { kind: 'canonical' as const };
-    current();
-    return DockerPlanMoveSeed.parse({
-      version: 1,
-      purpose: 'docker-plan-replacement-seed-v1',
-      moveId: input.id,
-      forceBusy: input.forceBusy,
-      ...(input.returnToOffice ? { returnToOffice: true } : {}),
-      handoff: input.handoff,
-      source: {
-        record: source.row,
-        binding: source.binding,
-        providerSourceDigest: source.subject.providerSourceDigest,
-        observation,
-      },
-      target: {
-        sessionId,
-        sessionGeneration: source.binding.sessionGeneration + 1,
-        operationId: randomUUID(),
-        credentialId: randomUUID(),
-        accountId: account.id,
-        runtimeNamespace: 'session-v1',
-        provider: account.provider,
-        model: accountReplacementProfile(target.saved.mode)?.model(target.saved),
-        accountSnapshotDigest: snapshot.descriptor.canonicalSnapshotDigest,
-        accountSource,
-        templateDigest: target.templateDigest,
-        workerImage,
-      },
-      requestDigest,
-    });
   }
   async #requireSourcePool(row: DockerEmployeeContinuationRecord, current: () => void): Promise<void> {
     let observed;
@@ -521,24 +502,9 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     requireCanonicalAccountSource(journal.read());
     this.current(record, journal.read());
     const state = journal.read();
-    // An already installed, unpaid original keeps its immutable target pair.
-    // The current website must validate its own pair, then read that original's
-    // actual fixed CLI. This observation grants no paid/effect capability.
-    const installedOriginal =
-      !state.paidDispatch &&
-      state.sourceStop?.phase === 'closed' &&
-      state.sourceReader?.phase === 'closed' &&
-      state.work?.phase === 'identity-ready' &&
-      state.work.destination !== undefined;
-    // A retained reservation with no issued native cursor also keeps its exact
-    // saved target. Validate it read-only, independently of the current website.
-    const unissuedOriginal = !state.paidDispatch && !state.sourceStop && !state.sourceReader && !state.work;
-    requireDockerPlanProtocol(
-      installedOriginal || unissuedOriginal
-        ? this.#d.configuration.clientManifestDigest
-        : state.seed.target.workerImage.clientManifestDigest,
-      () => journal.current()
-    );
+    const preparation = nativeOffice().OfficePlanImagePreparation.parse(JSON.stringify(state));
+    const protocolDigest = preparation.protocolDigest(this.#d.configuration.clientManifestDigest);
+    await requireDockerPlanProtocol(protocolDigest, () => journal.current());
     if (!nativeThreadProfile(state.seed.target.provider === 'anthropic' ? 'claude' : 'codex'))
       throw new PlanMoveError('The selected target protocol changed', 409);
     const policy = this.#d.store.newOperationPolicy(record.employeeId);
@@ -557,32 +523,27 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
       journal.current();
       // The image the candidate laptop would be made from, as the office decided it while the engine was asked
       // above. Still in the preflight: the source runs, and nothing has been stopped or created.
+      const configuredManifest = this.#d.configuration.clientManifestDigest;
       const laptop = this.#d.laptopImage?.() ?? {
         imageId: this.#d.configuration.workerImageId,
-        clientManifestDigest: this.#d.configuration.clientManifestDigest,
+        clientManifestDigest: configuredManifest,
       };
-      if (laptop.clientManifestDigest !== this.#d.configuration.clientManifestDigest)
-        throw new PlanMoveError(PLAN_MOVE_EARLIER_LAPTOP_IMAGE, 409);
-      if (installedOriginal || unissuedOriginal) {
-        if (
-          selected.sourceImageId !== state.seed.target.workerImage.sourceImageId ||
-          selected.imageId !== laptop.imageId ||
-          selected.clientManifestDigest !== laptop.clientManifestDigest
-        )
-          throw new PlanMoveError('The current default worker/client pair changed', 409);
-        if (installedOriginal)
-          await this.#workFor(record, journal).engine.inspectPlanReplacementProtocol(state.work!, () =>
-            journal.current()
-          );
-        else
-          await this.#d.engine.qualifyPlanReplacementImage(
-            state.seed.source.record.destination!,
-            state.seed.target.workerImage,
-            () => journal.current()
-          );
-        journal.current();
-      } else if (!same(selected, state.seed.target.workerImage))
-        throw new PlanMoveError('The selected target image changed', 409);
+      let action: ReturnType<typeof preparation.requireImage>;
+      try {
+        action = preparation.requireImage(JSON.stringify(selected), JSON.stringify(laptop), configuredManifest);
+      } catch (error) {
+        throw new PlanMoveError(error instanceof Error ? error.message : 'The selected target image changed', 409);
+      }
+      if (action === 'inspect-installed') {
+        await this.#workFor(record, journal).engine.inspectPlanReplacementProtocol(state.work!, () => journal.current());
+      } else if (action === 'qualify-reservation') {
+        await this.#d.engine.qualifyPlanReplacementImage(
+          state.seed.source.record.destination!,
+          state.seed.target.workerImage,
+          () => journal.current()
+        );
+      }
+      journal.current();
     } finally {
       target.snapshot.close();
     }
@@ -631,74 +592,29 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
   async stopSource(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal): Promise<void> {
     journal.current();
     requireCanonicalAccountSource(journal.read());
-    let state = journal.read();
+    const state = journal.read();
     this.current(record, state);
-    const seed = state.seed,
-      source = seed.source.record,
-      binding = seed.source.binding;
-    const observe = async () => {
-      const proof = await this.#source.capture(source, binding, () => journal.current(), true);
-      journal.current();
-      return proof.observation(source, binding);
-    };
-    let seen = await observe();
-    if (state.sourceStop?.phase === 'closed') {
-      if (seen.kind !== 'stopped') throw new PlanMoveError('The original source became live again', 409);
-      return;
-    }
-    if (state.sourceStop) {
-      if (seen.kind !== 'stopped') throw new PlanMoveError('The original source STOP outcome is unconfirmed', 409);
-    } else if (seen.kind === 'running') {
-      if (seed.source.observation.kind !== 'running' || !same(seen.init, seed.source.observation.init))
-        throw new PlanMoveError('The source init incarnation changed', 409);
-      // The replacement needs this holder after STOP. Establish its proof while
-      // the source can still work and before publishing an irreversible cursor.
-      await this.#d.engine.planReplacementHome(source, () => journal.current(), 'running', this.#retainedStorage(journal));
-      seen = await observe();
-      if (seen.kind !== 'running' || !same(seen.init, seed.source.observation.init))
-        throw new PlanMoveError('The source init incarnation changed', 409);
-      const next = {
-        ...state,
-        sourceStop: {
-          phase: 'issued' as const,
-          epoch: journal.epoch,
-          sourceContainerId: binding.containerId,
-          sourceConfigurationDigest: source.destination!.configurationDigest,
-          sourceInit: seen.init,
-        },
-      };
-      await journal.publish(state, next);
-      journal.current();
-      state = journal.read();
-      // One original exact-CID STOP. Lost replies are observed, never replayed.
-      const immediatelyBefore = await observe();
-      journal.current();
-      if (immediatelyBefore.kind !== 'running' || !same(immediatelyBefore.init, next.sourceStop.sourceInit))
-        throw new PlanMoveError('The source changed before its original STOP', 409);
-      try {
-        await this.#command.run(['container', 'stop', '--time', '5', binding.containerId]);
-      } catch {
-        journal.current();
-        throw new PlanMoveError('The original source STOP reply is unconfirmed', 409);
-      }
-      journal.current();
-      seen = await observe();
-      if (seen.kind !== 'stopped') throw new PlanMoveError('The original source is not closed', 409);
-    }
-    if (seen.kind !== 'stopped') throw new PlanMoveError('The original source closure is unavailable', 409);
-    state = journal.read();
-    await journal.publish(state, {
-      ...state,
-      sourceStop: {
-        phase: 'closed',
-        epoch: state.sourceStop?.epoch ?? journal.epoch,
-        sourceContainerId: binding.containerId,
-        sourceConfigurationDigest: source.destination!.configurationDigest,
-        sourceInit: seed.source.observation.kind === 'running' ? seed.source.observation.init : null,
-        terminalStateDigest: seen.terminalStateDigest,
-      },
+    await this.#source.stopOriginal(state, () => journal.current(), async (effect, requireCurrent) => {
+      switch (effect.action) {
+        case 'retain-storage':
+          await this.#d.engine.planReplacementHome(
+            state.seed.source.record, requireCurrent, 'running', this.#retainedStorage(journal)
+          );
+          break;
+        case 'publish':
+          requireCurrent();
+          await journal.publish(JSON.parse(effect.before), JSON.parse(effect.after));
+          break;
+        case 'stop':
+          requireCurrent();
+          try {
+            await this.#command.run(effect.arguments);
+          } catch {
+            journal.current();
+            throw new PlanMoveError('The original source STOP reply is unconfirmed', 409);
+          }
+        }
     });
-    journal.current();
   }
   /** Retain original work FD custody for the lifetime of published views. */
   close(): void {
@@ -849,18 +765,9 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     if (!same(home, actual)) throw new PlanMoveError('The retained account HOME changed', 409);
   }
   #binding(row: DockerEmployeeContinuationRecord): DockerEmployeeBinding {
-    if (!row.destination) throw new PlanMoveError('Original target is unavailable', 409);
-    return Binding.parse({
-      version: 1,
-      operationId: row.request.operationId,
-      credentialId: row.credentialId,
-      sessionId: row.request.sessionId,
-      sessionGeneration: row.request.sessionGeneration,
-      containerId: row.destination.containerId,
-      imageId: row.destination.imageId,
-      originalDigest: dockerContinuationDigest(row.destination),
-      policyDigest: dockerContinuationDigest(row.policy),
-    });
+    const wire = nativeOffice().officePlanMoveBinding(JSON.stringify(row));
+    if (!wire) throw new PlanMoveError('Original target is unavailable', 409);
+    return Binding.parse(JSON.parse(wire));
   }
   async #retained(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal) {
     const selected = journal.read().seed.target.accountSource;
@@ -1076,18 +983,17 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     const employee = this.#d.company.store.snapshot().employees.find((e) => e.id === record.employeeId);
     if (!employee || !same(employee.dockerBinding, seed.source.binding))
       throw new PlanMoveError('The original employee binding changed', 409);
-    const policy = await this.#policy({ employee, saved: source }, () => journal.current()),
-      target = dockerPlanMoveTargetRecipe(
-        source,
-        account,
-        input,
-        { sessionId: seed.target.sessionId, owner: record.owner, at: record.at },
-        policy,
-        { kind: 'resolved', nativeId: context.conversation?.nativeId ?? null }
-      );
+    const policy = await this.#policy({ employee, saved: source }, () => journal.current());
     journal.current();
-    if (target.templateDigest !== seed.target.templateDigest)
-      throw new PlanMoveError('The selected target recipe changed', 409);
+    const target = dockerPlanMoveTargetRecipe(
+      source,
+      account,
+      input,
+      { sessionId: seed.target.sessionId, owner: record.owner, at: record.at, expectedTemplateDigest: seed.target.templateDigest },
+      policy,
+      { kind: 'resolved', nativeId: context.conversation?.nativeId ?? null }
+    );
+    journal.current();
     const startsFresh = seed.forceBusy && context.source.kind === 'none';
     if (accountReplacementProfile(source.mode)?.provider === seed.target.provider && !startsFresh) {
       const actual = this.#d.ctx.store.getSession(source.id);
@@ -1201,18 +1107,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
         const transaction = this.#workFor(record, journal);
         await transaction.prepareNative();
         journal.current();
-        const row = transaction.row();
-        const initial = await transaction.engine.initialPlanReplacementInstallation(row, () => journal.current());
-        journal.current();
-        if (
-          initial.installedAuthDigest !== state.material.authDigest ||
-          initial.contextInputDigest !== dockerContinuationDigest(state.material.context)
-        )
-          throw new PlanMoveError('The installed original material changed', 409);
-        await this.#accountProbe(row, () => journal.current());
-        journal.current();
-        await transaction.engine.initialPlanReplacementInstallation(row, () => journal.current());
-        journal.current();
+        await this.#installTargetIdentity(journal, transaction);
         await this.#dispatch(record, journal, composed, transaction);
         return;
       }
@@ -1242,90 +1137,127 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
       const transaction = this.#workFor(record, journal);
       await transaction.prepareNative();
       journal.current();
-      let row = transaction.row();
-      if (row.phase === 'resources-ready') {
-        await transaction.phase('identity-issued');
-        row = transaction.row();
-      }
-      if (!row.destination) throw new PlanMoveError('The target destination is unavailable', 409);
-      const token = this.#d.authentication.issue(
-          {
-            employeeId: row.employeeId,
-            owner: row.owner,
-            sessionId: row.request.sessionId,
-            sessionGeneration: row.request.sessionGeneration,
-            containerId: row.destination.containerId,
-            credentialId: row.credentialId,
-          },
-          () => {
-            journal.current();
-            return true;
-          }
-        ),
-        payload = dockerPlanPayload(composed.selection, row.destination.containerId, auth, token);
-      if (row.phase === 'identity-issued') {
-        await transaction.engine.installPlanReplacement(row, payload, selected.contextSource, () => journal.current());
-        journal.current();
-        await transaction.phase('identity-ready');
-      }
-      row = transaction.row();
-      if (row.phase !== 'identity-ready') throw new PlanMoveError('The original target install is unconfirmed', 409);
-      await holder.close(record, journal);
-      journal.current();
-      await this.#accountProbe(row, () => journal.current());
-      journal.current();
-      await transaction.engine.observePlanReplacementInstallation(row, payload, selected.contextSource, () =>
-        journal.current()
-      );
-      journal.current();
+      await this.#installTargetIdentity(journal, transaction, {
+        selection: composed.selection,
+        auth,
+        contextSource: selected.contextSource,
+        closeReader: () => holder.close(record, journal),
+      });
       await this.#dispatch(record, journal, composed, transaction);
     } finally {
       candidateSnapshot?.close();
       target.snapshot.close();
     }
   }
+
+  async #installTargetIdentity(
+    journal: PlanMoveDockerJournal, transaction: DockerPlanMoveWork, material?: TargetIdentityMaterial
+  ): Promise<void> {
+    const current = () => journal.current(), engine = transaction.engine;
+    let exactPayload: string | undefined;
+    const payload = (row: WorkRecord) => exactPayload ??= this.#targetIdentityPayload(row, current, material);
+    await runTargetFlow<NativePlanTargetIdentityStep>(nativeOffice().officeInstallPlanTargetIdentity, journal, async (step) => {
+      if (step.action === 'write-cursor') return writeTargetCursor(journal, step);
+      const row = transaction.row();
+      const observed = await this.#targetIdentityEffect(step.effect, row, engine, current, material, payload);
+      journal.current();
+      return { kind: 'provisioned', cursor: JSON.stringify(journal.read()), observed: JSON.stringify(observed) };
+    });
+  }
+
+  async #targetIdentityEffect(
+    effect: NativePlanIdentityEffect,
+    row: WorkRecord,
+    engine: DockerEmployeeEngine,
+    current: () => void,
+    material: TargetIdentityMaterial | undefined,
+    payload: (row: WorkRecord) => string
+  ): Promise<unknown> {
+    switch (effect) {
+      case 'install': return engine.installPlanReplacement(row, payload(row), material?.contextSource, current);
+      case 'read-prepared': return engine.observePlanReplacementInstallation(row, payload(row), material?.contextSource, current);
+      case 'read-retained': return engine.initialPlanReplacementInstallation(row, current);
+      case 'check-account': return this.#accountProbe(row, current);
+      case 'close-reader':
+        if (!material) throw new PlanMoveError('The original source reader is unavailable', 409);
+        return material.closeReader();
+    }
+  }
+
+  #targetIdentityPayload(row: WorkRecord, current: () => void, material?: TargetIdentityMaterial): string {
+    if (!row.destination || !material) throw new PlanMoveError('The original target install is unavailable', 409);
+    const token = this.#d.authentication.issue({
+      employeeId: row.employeeId,
+      owner: row.owner,
+      sessionId: row.request.sessionId,
+      sessionGeneration: row.request.sessionGeneration,
+      containerId: row.destination.containerId,
+      credentialId: row.credentialId,
+    }, () => {
+      current();
+      return true;
+    });
+    return dockerPlanPayload(material.selection, row.destination.containerId, material.auth, token);
+  }
+
   async #dispatch(
     record: Readonly<PlanMoveRecord>,
     journal: PlanMoveDockerJournal,
     composed: { saved: SessionState; recipe: RuntimeRecipe },
     transaction: DockerPlanMoveWork
   ): Promise<void> {
+    journal.current();
     const row = transaction.row();
-    if (row.phase !== 'identity-ready' || journal.read().sourceReader?.phase !== 'closed')
-      throw new PlanMoveError('The original target is not ready for dispatch', 409);
-    const inert = await transaction.engine.observePlanReplacementWork(row, () => journal.current());
-    journal.current();
-    if (!inert || inert.provider.kind !== 'absent')
-      throw new PlanMoveError('The original target is not positively provider-absent', 409);
-    const state = journal.read();
-    if (state.paidDispatch) throw new PlanMoveError('The original paid intent already exists', 409);
-    const published = publishedWork({ ...row, phase: 'provider-issued' });
-    await journal.publish(state, {
-      ...state,
-      work: published,
-      paidDispatch: {
-        phase: 'issued',
-        epoch: journal.epoch,
-        operationId: row.request.operationId,
-        sessionId: row.request.sessionId,
-        containerId: row.destination!.containerId,
-        recipeDigest: row.sourceDigest,
-      },
+    await runTargetFlow<NativePlanTargetDispatchStep>(nativeOffice().officeDispatchPlanTarget, journal, async (step) => {
+      switch (step.action) {
+        case 'observe': {
+          const target = await transaction.engine.observePlanReplacementWork(row, () => journal.current());
+          journal.current();
+          return { kind: 'observation', wire: JSON.stringify(target) };
+        }
+        case 'write-cursor':
+          return writeTargetCursor(journal, step);
+        case 'validate-company':
+          this.#validateTargetPublication(journal, composed.saved, composed.recipe);
+          return { kind: 'acknowledged' };
+        case 'commit-session':
+          await this.#saveTargetSession(journal, composed.saved);
+          return { kind: 'acknowledged' };
+        case 'replace-rooms':
+          await this.#replaceTargetRooms(record, journal, composed.saved.id);
+          return { kind: 'acknowledged' };
+        case 'commit-company':
+          await this.#saveTargetCompany(journal, composed.recipe);
+          return { kind: 'acknowledged' };
+        case 'launch':
+          await this.#launchIssued(record, journal, row, transaction, publishedWork(JSON.parse(step.work)));
+          return { kind: 'acknowledged' };
+      }
     });
-    journal.current();
-    await this.#publish(record, journal, composed.saved, composed.recipe);
-    journal.current();
+  }
+
+  async #launchIssued(
+    record: Readonly<PlanMoveRecord>,
+    journal: PlanMoveDockerJournal,
+    row: WorkRecord,
+    transaction: DockerPlanMoveWork,
+    published: WorkRecord
+  ): Promise<void> {
+    const binding = this.#binding(published);
+    const material = journal.read().material;
+    const freshClaudeConversation = published.planReplacement.account.provider === 'anthropic' &&
+      material?.context.conversation === null ? binding.operationId : undefined;
     const current = this.#targetCurrent(record, journal),
-      admission = new NativePlanDispatch(published, this.#binding(published), () => {
+      admission = new NativePlanDispatch(published, binding, () => {
         if (journal.publication === 'failed') throw new PlanMoveError('The target publication failed', 409);
         if (journal.publication === 'admitting') {
           journal.current();
           transaction.engine.assertPreparationCurrent(row);
         }
         current();
-      });
-    await this.#d.provider.launchPlanReplacement(admission, published, this.#binding(published), () =>
-      admission.require(published, this.#binding(published))
+      }, freshClaudeConversation);
+    await this.#d.provider.launchPlanReplacement(admission, published, binding, () =>
+      admission.require(published, binding)
     );
     journal.current();
   }
@@ -1333,27 +1265,25 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     current();
     if (!row.destination) throw new PlanMoveError('The selected account target is unavailable', 409);
     const provider = row.planReplacement.account.provider;
+    const native = nativeOffice();
     let text: string;
     try {
       text = await this.#command.run(
-        dockerPlanAccountStatusArguments({
+        native.officePlanAccountStatusArguments(JSON.stringify({
+          clientManifestDigest: row.workerImage.clientManifestDigest,
           operationId: row.request.operationId,
           projectionDigest: row.planReplacement.account.projectionDigest,
           provider,
           containerId: row.destination.containerId,
-        })
+        }))
       );
     } catch {
       current();
       throw new PlanMoveError('The target account status is unconfirmed', 409);
     }
     current();
-    try {
-      const value = DockerPlanAccountStatus.parse(JSON.parse(text));
-      if (value.provider !== provider) throw Error();
-    } catch {
+    if (!native.officeVerifyPlanAccountStatus(text, provider))
       throw new PlanMoveError('The selected account is not authenticated', 409);
-    }
   }
   async #canonicalAccount(journal: PlanMoveDockerJournal, current: () => void): Promise<void> {
     journal.current();
@@ -1424,14 +1354,6 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
         throw new PlanMoveError('The original target binding or recipe changed', 409);
     };
   }
-  #publicationDigest(state: Readonly<DockerPlanMoveJournalState>): string {
-    const row = publishedWork(state.work);
-    return dockerContinuationDigest({
-      row: { ...row, phase: 'provider-issued' },
-      binding: this.#binding(row),
-      templateDigest: state.seed.target.templateDigest,
-    });
-  }
   /** Description only, for a target read short of its composer: the provider start-up screen it shows, if the office
    * can name one. One read-only pane capture; it types nothing and is no readiness or authority evidence. */
   #waitingAt(record: Readonly<PlanMoveRecord>, session: Session): PlanMoveWaitingAt | undefined {
@@ -1465,208 +1387,184 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     const screen = this.#d.ctx.mux?.capturePaneText?.(session.muxName, undefined, { escapes: true });
     return planMoveComposerReady(session.mode, screen);
   }
-  async #publish(
-    record: Readonly<PlanMoveRecord>,
-    journal: PlanMoveDockerJournal,
-    saved: SessionState,
-    recipe: RuntimeRecipe
+  #validateTargetPublication(journal: PlanMoveDockerJournal, saved: SessionState, recipe: RuntimeRecipe): void {
+    const publication = companyPublication(journal.read());
+    publicationEffect(() => {
+      publication.requireRecipe(JSON.stringify(recipe), nativeThreadProfile(recipe.mode)?.name);
+      publication.requireSession(JSON.stringify(saved));
+    });
+  }
+
+  async #saveTargetSession(journal: PlanMoveDockerJournal, saved: SessionState): Promise<void> {
+    const issued = companyPublication(journal.read()), savedWire = JSON.stringify(saved);
+    await this.#d.ctx.store.commitDockerPlanTarget(
+      saved,
+      (before) => publicationEffect(() => issued.projectSession(before, savedWire)),
+      () => journal.current()
+    );
+  }
+
+  async #replaceTargetRooms(
+    record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal, targetSession: string
   ): Promise<void> {
-    let state = journal.read();
-    const row = publishedWork(state.work),
-      binding = this.#binding(row),
-      digest = this.#publicationDigest(state);
-    if (dockerProviderRuntimeRecipeDigest(recipe) !== state.seed.target.templateDigest)
-      throw new PlanMoveError('The selected publication recipe changed', 409);
-    if (state.companyPublication && state.companyPublication.digest !== digest)
-      throw new PlanMoveError('The original company publication changed', 409);
-    if (!state.companyPublication) {
-      await journal.publish(state, { ...state, companyPublication: { phase: 'issued', digest } });
-      journal.current();
-    }
-    const existing = this.#d.ctx.store.getSession(saved.id);
-    if (existing && !same(existing, saved)) throw new PlanMoveError('The target saved session already differs', 409);
-    if (!existing) {
-      this.#d.ctx.store.setSession(saved.id, structuredClone(saved));
-      this.#d.ctx.store.saveNow();
-      journal.current();
-    }
-    state = journal.read();
-    if (state.companyPublication?.phase === 'published') {
-      this.#targetCurrent(record, journal)();
-      return;
-    }
-    const before = this.#d.company.store.snapshot().employees.find((e) => e.id === record.employeeId);
-    if (!before || !same(before.dockerBinding, state.seed.source.binding))
-      throw new PlanMoveError('The original employee publication changed', 409);
+    const state = journal.read();
+    publicationEffect(() => companyPublication(state).requireSource(companyMoveWire(this.#d.company.store.view())));
     requireDockerPlanMoveRequesterCurrent(this.#requester, record, state);
-    // The journal owns this migration; its current requester supplies authority.
     const by = record.owner ?? 'plan-move';
-    await this.#d.chat.replaceSession(record.oldSession, saved.id, by, (room) => room.owner === record.owner);
-    journal.current();
-    await this.#d.company.store.update(
+    await this.#d.chat.replaceSession(record.oldSession, targetSession, by, (room) => room.owner === record.owner);
+  }
+
+  async #saveTargetCompany(journal: PlanMoveDockerJournal, recipe: RuntimeRecipe): Promise<void> {
+    const issued = companyPublication(journal.read()), recipeWire = JSON.stringify(recipe);
+    const profile = nativeThreadProfile(recipe.mode)?.name;
+    await this.#d.company.store.updatePlanMove(
       (company) => {
         journal.current();
-        const employees = company.employees.filter((e) => e.id === record.employeeId),
-          employee = employees[0],
-          rows = (company.dockerEmployeeContinuations ??= []),
-          index = rows.findIndex((r) => r.employeeId === record.employeeId);
-        if (
-          employees.length !== 1 ||
-          !employee ||
-          employee.owner !== record.owner ||
-          !same(employee.dockerBinding, state.seed.source.binding) ||
-          employee.sessionId !== state.seed.source.binding.sessionId ||
-          employee.sessionGeneration !== state.seed.source.binding.sessionGeneration ||
-          (state.seed.returnToOffice && (!employee.onVacation || employee.desiredRunning !== false)) ||
-          index < 0 ||
-          !dockerPlanSourceRecordCurrent(state.seed.source.record, rows[index]) ||
-          company.employees.some((e) => e.id !== record.employeeId && e.sessionId === saved.id)
-        )
-          throw new PlanMoveError('The original company source changed', 409);
-        employee.sessionId = saved.id;
-        employee.sessionGeneration = row.request.sessionGeneration;
-        employee.runtimeRecipe = structuredClone(recipe);
-        employee.dockerBinding = structuredClone(binding);
-        employee.dockerResourcePolicy = structuredClone(row.policy);
-        if (state.seed.returnToOffice) {
-          employee.onVacation = false;
-          employee.desiredRunning = true;
-          employee.wakeAttempts = [];
-        }
-        rows[index] = structuredClone(row);
+        applyCompanyMove(company, publicationEffect(() => issued.publish(companyMoveWire(company), recipeWire, profile)));
       },
       () => journal.current()
     );
-    journal.current();
-    state = journal.read();
-    await journal.publish(state, { ...state, companyPublication: { phase: 'published', digest } });
-    journal.current();
   }
   async verify(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal): Promise<() => void> {
     journal.current();
     this.#views.delete(record.id);
-    let state = journal.read();
-    const row = publishedWork(state.work);
-    // Complete only this already-issued ready metadata transition after a lost
-    // CompanyStore ACK; it never starts or retypes anything.
-    if (row.phase === 'ready') {
-      const actual = this.#d.store.record(record.employeeId);
-      if (actual?.phase === 'provider-issued' && same({ ...actual, phase: 'ready' }, row)) {
-        await this.#d.company.store.update(
-          (company) => {
-            journal.current();
-            const rows = company.dockerEmployeeContinuations ?? [],
-              index = rows.findIndex((r) => r.employeeId === record.employeeId);
-            if (index < 0 || !same(rows[index], actual))
-              throw new PlanMoveError('The original ready metadata changed', 409);
-            rows[index] = structuredClone(row);
-          },
-          () => journal.current()
-        );
-        journal.current();
-      }
-    }
-    if (state.paidDispatch && state.companyPublication?.phase === 'issued') {
-      if (state.companyPublication.digest !== this.#publicationDigest(state))
-        throw new PlanMoveError('The original publication digest changed', 409);
-      const current = this.#targetCurrent(record, journal);
-      current();
-      await this.#accountProbe(row, () => {
-        journal.current();
-        current();
-      });
-      journal.current();
-      const observed = await this.#d.engine.captureProviderView(row, current);
-      journal.current();
-      const actual = this.#d.ctx.sessions.get(row.request.sessionId);
-      if (!actual?.docker) throw new PlanMoveError('The published target viewer is unavailable', 409);
-      observed.require(actual.id, actual.docker);
-      current();
-      const before = journal.read();
-      await journal.publish(before, {
-        ...before,
-        companyPublication: { phase: 'published', digest: state.companyPublication.digest },
-      });
-      journal.current();
-      state = journal.read();
-    }
-    if (!state.paidDispatch || state.companyPublication?.phase !== 'published')
-      throw new PlanMoveError('The target publication is incomplete', 409);
+    const row = publishedWork(journal.read().work);
     const current = this.#targetCurrent(record, journal);
+    const checked = () => {
+      journal.current();
+      current();
+    };
+    const companyTarget = (): NativePlanTargetReply => ({
+      kind: 'company-target', wire: JSON.stringify(this.#d.store.record(record.employeeId)),
+    });
+    let viewer: HeldTargetViewer | undefined;
+    await runTargetFlow<NativePlanTargetVerifyStep>(nativeOffice().officeVerifyPlanTarget, journal, async (step) => {
+      switch (step.action) {
+        case 'read-company-target':
+          return companyTarget();
+        case 'check-account':
+          await this.#accountProbe(row, checked);
+          if (viewer) this.#requireTargetViewer(viewer, checked);
+          break;
+        case 'observe-original-viewer':
+          await this.#observeOriginalViewer(row, checked);
+          break;
+        case 'observe-viewer':
+          viewer = await this.#observeTargetViewer(row, journal, checked);
+          break;
+        case 'require-composer':
+          this.#requireTargetComposer(record, this.#requireTargetViewer(viewer, checked).session);
+          break;
+        case 'commit-ready':
+          await this.#publishReady(journal);
+          journal.current();
+          return companyTarget();
+        case 'verify-canonical-account':
+          await this.#canonicalAccount(journal, current);
+          break;
+        case 'renew-viewer':
+          await this.#renewTargetViewer(journal, this.#requireTargetViewer(viewer, checked), checked);
+          break;
+        case 'write-cursor':
+          return writeTargetCursor(journal, step);
+      }
+      return { kind: 'acknowledged' };
+    });
+    const verified = this.#requireTargetViewer(viewer, checked);
+    this.#views.set(record.id, verified);
+    return () => { this.#requireTargetViewer(verified, current); };
+  }
+
+  async #observeOriginalViewer(row: WorkRecord, current: () => void): Promise<void> {
+    current();
+    const view = await this.#d.engine.captureProviderView(row, current);
+    const session = this.#d.ctx.sessions.get(row.request.sessionId);
+    if (!session?.docker) throw new PlanMoveError('The published target viewer is unavailable', 409);
+    this.#requireTargetViewer({ view, session }, current);
+  }
+
+  async #observeTargetViewer(
+    row: WorkRecord, journal: PlanMoveDockerJournal, current: () => void
+  ): Promise<HeldTargetViewer> {
     current();
     const view = await this.#publishedPlanView(row, journal, current);
-    journal.current();
-    current();
     const session = this.#d.ctx.sessions.get(row.request.sessionId);
-    if (!session || !session.docker) throw new PlanMoveError('The target application viewer is unavailable', 409);
-    view.require(session.id, session.docker);
+    if (!session?.docker) throw new PlanMoveError('The target application viewer is unavailable', 409);
+    const held = this.#requireTargetViewer({ view, session }, current);
+    if (!getCli(session.mode)?.capabilities.composerReadyMark)
+      throw new PlanMoveError('The target provider has no protected composer', 409);
+    return held;
+  }
+
+  #requireTargetComposer(record: Readonly<PlanMoveRecord>, session: Session): void {
     const mark = getCli(session.mode)?.capabilities.composerReadyMark;
     if (!mark) throw new PlanMoveError('The target provider has no protected composer', 409);
-    if (!state.handoff && (!this.#composerReady(session, mark) || session.pid === null))
+    if (nativeOffice().officeBoxedRecoveryPending(dirname(this.#d.company.store.file), session.id) ||
+        !this.#composerReady(session, mark) || session.pid === null)
       throw this.#notAtComposer(record, session);
-    await this.#accountProbe(row, () => {
-      journal.current();
-      current();
-    });
-    journal.current();
+  }
+
+  #requireTargetViewer(held: HeldTargetViewer | undefined, current: () => void): HeldTargetViewer {
     current();
-    view.require(session.id, session.docker);
-    if (row.phase === 'provider-issued') {
-      const before = journal.read();
-      await journal.publish(before, { ...before, work: { ...row, phase: 'ready' } });
-      journal.current();
-      await this.#d.company.store.update(
-        (company) => {
-          journal.current();
-          const index = company.dockerEmployeeContinuations?.findIndex((r) => r.employeeId === record.employeeId) ?? -1;
-          if (index < 0 || !same(company.dockerEmployeeContinuations![index], row))
-            throw new PlanMoveError('The target ready publication changed', 409);
-          company.dockerEmployeeContinuations![index] = publishedWork({ ...row, phase: 'ready' });
-        },
-        () => journal.current()
-      );
-      journal.current();
-    }
-    await this.#canonicalAccount(journal, current);
-    view.require(session.id, session.docker);
-    // The Engine view itself, as before: a pane observation that admits input never stands in for its renewal here.
+    if (!held?.session.docker || this.#d.ctx.sessions.get(held.session.id) !== held.session)
+      throw new PlanMoveError('The verified target viewer changed', 409);
+    held.view.require(held.session.id, held.session.docker);
+    return held;
+  }
+
+  async #renewTargetViewer(journal: PlanMoveDockerJournal, held: HeldTargetViewer, current: () => void): Promise<void> {
+    const { session } = held;
     if (session.providerDispatchHoldKind === 'loaded-intent' && !session.dockerContinuationViewCurrent) {
       if (!this.#d.renewPublishedView) throw new PlanMoveError('The original published target reader cannot be renewed', 409);
       await this.#d.renewPublishedView(publishedWork(journal.read().work), session, () => {
-        journal.current(); current();
-        if (this.#d.ctx.sessions.get(session.id) !== session || !session.docker)
-          throw new PlanMoveError('The original published target reader changed', 409);
-        view.require(session.id, session.docker);
+        this.#requireTargetViewer(held, current);
       });
-      journal.current(); current();
-      view.require(session.id, session.docker);
+      this.#requireTargetViewer(held, current);
     }
-    this.#views.set(record.id, { view, session });
-    return () => {
-      current();
-      if (this.#d.ctx.sessions.get(session.id) !== session || !session.docker)
-        throw new PlanMoveError('The verified target viewer changed', 409);
-      view.require(session.id, session.docker);
-    };
+  }
+  async #publishReady(journal: PlanMoveDockerJournal): Promise<void> {
+    const publication = companyPublication(journal.read());
+    await this.#d.company.store.updatePlanMove(
+      (company) => {
+        journal.current();
+        applyCompanyMove(company, publicationEffect(() => publication.ready(companyMoveWire(company))));
+      },
+      () => journal.current()
+    );
   }
   async finalize(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal): Promise<void> {
     journal.current();
-    let state = journal.read();
-    if (state.handoff?.phase === 'submitted') return;
-    if (state.handoff)
-      throw new PlanMoveError('The original handoff outcome is unconfirmed; it will not be typed again', 409);
+    let input: TargetHandoffInput | undefined;
+    await runTargetFlow<NativePlanTargetHandoffStep>(nativeOffice().officeFinalizePlanTarget, journal, async (step) => {
+      switch (step.action) {
+        case 'prepare-handoff':
+          input = await this.#prepareTargetHandoff(record, journal);
+          break;
+        case 'submit-handoff':
+          if (!input) throw new PlanMoveError('A fresh target view is required before handoff', 409);
+          await submitRecoveryPrompt(input.session, JSON.parse(step.prompt), input.admission, undefined, { fromUser: true });
+          journal.current();
+          break;
+        case 'write-cursor':
+          return writeTargetCursor(journal, step);
+      }
+      return { kind: 'acknowledged' };
+    });
+  }
+
+  async #prepareTargetHandoff(
+    record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal
+  ): Promise<TargetHandoffInput> {
     const held = this.#views.get(record.id);
     if (!held || !held.session.docker) throw new PlanMoveError('A fresh target view is required before handoff', 409);
     const current = this.#targetCurrent(record, journal);
-    current();
-    held.view.require(held.session.id, held.session.docker);
+    this.#requireTargetViewer(held, current);
     await this.#canonicalAccount(journal, current);
-    held.view.require(held.session.id, held.session.docker);
+    this.#requireTargetViewer(held, current);
     const inputCurrent = () => {
       try {
-        journal.current(); current();
-        if (this.#d.ctx.sessions.get(held.session.id) !== held.session || !held.session.docker) return false;
-        held.view.require(held.session.id, held.session.docker);
+        journal.current();
+        this.#requireTargetViewer(held, current);
         return true;
       } catch { return false; }
     };
@@ -1675,25 +1573,7 @@ export class DockerPlanMoveActor implements PlanMoveDockerActor {
     if (!mark || held.session.pid === null || !held.session.muxName || !inputAdmission() || !this.#composerReady(held.session, mark) ||
         !Session.prototype.composerProvablyIdle.call(held.session))
       throw new PlanMoveComposerNotReady();
-    await journal.publish(state, {
-      ...state,
-      handoff: { phase: 'issued', digest: dockerPlanMoveHandoffDigest(state.seed.handoff) },
-    });
-    journal.current();
-    await submitRecoveryPrompt(
-      held.session,
-      state.seed.handoff,
-      inputAdmission,
-      undefined,
-      { fromUser: true }
-    );
-    journal.current();
-    state = journal.read();
-    await journal.publish(state, {
-      ...state,
-      handoff: { phase: 'submitted', digest: dockerPlanMoveHandoffDigest(state.seed.handoff) },
-    });
-    journal.current();
+    return { session: held.session, admission: inputAdmission };
   }
   async inspectForContinuation(record: Readonly<PlanMoveRecord>, journal: PlanMoveDockerJournal): Promise<unknown> {
     journal.current();
@@ -1813,27 +1693,30 @@ class NativePlanDispatch {
   readonly #row: DockerEmployeeContinuationRecord;
   readonly #binding: DockerEmployeeBinding;
   readonly #current: () => void;
-  constructor(row: DockerEmployeeContinuationRecord, binding: DockerEmployeeBinding, current: () => void) {
+  readonly #freshClaudeConversation?: string;
+  constructor(row: DockerEmployeeContinuationRecord, binding: DockerEmployeeBinding, current: () => void, freshClaudeConversation?: string) {
     this.#row = structuredClone(row);
     this.#binding = structuredClone(binding);
     this.#current = current;
+    this.#freshClaudeConversation = freshClaudeConversation;
     Object.freeze(this);
   }
-  require(row: DockerEmployeeContinuationRecord, binding: DockerEmployeeBinding): void {
+  require(row: DockerEmployeeContinuationRecord, binding: DockerEmployeeBinding): string | undefined {
     this.#current();
     if (!same(row, this.#row) || !same(binding, this.#binding))
       throw new PlanMoveError('The original paid target changed', 409);
     this.#current();
+    return this.#freshClaudeConversation;
   }
 }
 export function requireDockerPlanPaidDispatch(
   proof: unknown,
   row: DockerEmployeeContinuationRecord,
   binding: DockerEmployeeBinding
-): void {
+): string | undefined {
   if (!(proof instanceof NativePlanDispatch))
     throw new PlanMoveError('The original native paid-dispatch actor is required', 409);
-  NativePlanDispatch.prototype.require.call(proof, row, binding);
+  return NativePlanDispatch.prototype.require.call(proof, row, binding);
 }
 class NativeContinuation {
   readonly #at = performance.now();
@@ -1855,13 +1738,11 @@ class NativeContinuation {
   }
   require(actor: DockerPlanMoveActor, state: Readonly<DockerPlanMoveJournalState>): void {
     this.#current();
-    const age = performance.now() - this.#at;
     if (
       this.#paid ||
       state.paidDispatch ||
       actor !== this.#actor ||
-      age < 0 ||
-      age > DOCKER_PLAN_PROOF_MS ||
+      !nativeOffice().officePlanEvidenceFresh(this.#at, performance.now()) ||
       dockerContinuationDigest(state) !== this.#digest
     )
       throw new PlanMoveError('The original pre-paid inspection changed', 409);

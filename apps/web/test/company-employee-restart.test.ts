@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { CompanyService } from '../src/company-service.js';
 import { CompanyStore } from '../src/company-store.js';
 import { ChatroomService, type ChatSessionLike } from '../src/chatroom-service.js';
+import { chatFixtureSql } from './helpers/chat-fixture-sql.js';
 import { wakePayload } from './helpers/wake-payload.js';
 
 interface Pane extends ChatSessionLike {
@@ -16,6 +17,7 @@ interface Pane extends ChatSessionLike {
 // rebind alone must migrate identity: the test never calls replaceSession for it.
 describe('permanent employee across three runtime replacements', () => {
   let directory: string;
+  let database: string;
   let company: CompanyService;
   let companyStore: CompanyStore;
   let chat: ChatroomService;
@@ -45,23 +47,39 @@ describe('permanent employee across three runtime replacements', () => {
     return value;
   }
 
+  async function openChat(): Promise<ChatroomService> {
+    const service = new ChatroomService({
+      file: join(directory, 'chatrooms.json'),
+      database,
+      getSession: (id) => panes.get(id),
+      broadcast: vi.fn(),
+      now: () => clock,
+    });
+    await service.init();
+    // No background poll: each delivery check explicitly flushes the queue.
+    service.delivery.stop();
+    return service;
+  }
+
+  function rejectRoomWrite(room: 'notices' | 'two'): () => void {
+    chatFixtureSql(database, `
+      CREATE TRIGGER reject_handoff AFTER UPDATE OF data ON rooms
+      WHEN json_extract(NEW.data, '$.name') = '${room}'
+      BEGIN SELECT RAISE(ABORT, 'fixture rejects handoff'); END;
+    `);
+    return () => { chatFixtureSql(database, 'DROP TRIGGER reject_handoff'); };
+  }
+
   beforeEach(async () => {
     directory = await mkdtemp(join(tmpdir(), 'employee-restart-'));
+    database = join(directory, 'chat.db');
     clock = Date.now();
     panes.clear();
     threads.clear();
     for (let i = 0; i <= 3; i++) pane(`worker-${i}`);
     companyStore = new CompanyStore(join(directory, 'company.json'));
     await companyStore.init();
-    chat = new ChatroomService({
-      file: join(directory, 'chatrooms.json'),
-      getSession: (id) => panes.get(id),
-      broadcast: vi.fn(),
-      now: () => clock,
-    });
-    await chat.init();
-    // No background poll: each delivery check explicitly flushes the queue.
-    chat.delivery.stop();
+    chat = await openChat();
     company = new CompanyService(companyStore, {
       getSession: (id) => panes.get(id),
       chatrooms: chat,
@@ -144,8 +162,7 @@ describe('permanent employee across three runtime replacements', () => {
       for (let old = 0; old < i; old++) expect(chat.roomsFor(`worker-${old}`)).toEqual([]);
     }
     await chat.stop();
-    await chat.init();
-    chat.delivery.stop();
+    chat = await openChat();
     const loaded = new CompanyStore(companyStore.file);
     await loaded.init();
     expect(loaded.snapshot().employees).toHaveLength(1);
@@ -229,10 +246,8 @@ describe('permanent employee across three runtime replacements', () => {
     const hired = await employee();
     const room = chat.createRoom('notices', undefined);
     chat.addMember(room.id, 'worker-0');
-    vi.spyOn(chat as any, 'changed').mockImplementationOnce(() => {
-      throw new Error('broadcast failed');
-    });
-    await heldMove(hired.id, 'worker-0', 'worker-1', 'broadcast failed');
+    const allowWrites = rejectRoomWrite('notices');
+    await heldMove(hired.id, 'worker-0', 'worker-1', 'The office could not save the room handoff').finally(allowWrites);
     expect(company.view().employees[0]).toMatchObject({sessionId: 'worker-0',
       bindingMigration: {from: 'worker-0', to: 'worker-1'}});
     expect(JSON.stringify(chat.room(room.id)!.messages)).not.toContain('moved to a new session');
@@ -258,19 +273,16 @@ describe('permanent employee across three runtime replacements', () => {
     const dm = chat.openDm('worker-0', undefined);
     const before = [...rooms, dm].map((r) => structuredClone(chat.room(r.id)!.members));
     const dmBefore = [...chat.room(dm.id)!.dm!];
-    const real = (chat as any).changed.bind(chat);
-    let calls = 0;
-    vi.spyOn(chat as any, 'changed').mockImplementation((...args: unknown[]) => {
-      if (++calls === 2) throw new Error('room two failed');
-      return real(...args);
-    });
-    await heldMove(hired.id, 'worker-0', 'worker-1', 'room two failed');
+    const savedRooms = () => chatFixtureSql(database, 'SELECT id, data FROM rooms ORDER BY id', { rows: true });
+    const savedBefore = savedRooms();
+    const allowWrites = rejectRoomWrite('two');
+    await heldMove(hired.id, 'worker-0', 'worker-1', 'The office could not save the room handoff').finally(allowWrites);
     expect(company.view().employees[0].sessionId).toBe('worker-0');
     [...rooms, dm].forEach((r, i) => expect(chat.room(r.id)!.members).toEqual(before[i]));
     expect(chat.room(dm.id)!.dm).toEqual(dmBefore);
+    expect(savedRooms()).toEqual(savedBefore);
     // The chatroom transaction restored its own rooms, but that is no canonical
     // binding undo receipt. Keep the published reservation and refuse replay.
-    vi.restoreAllMocks();
     await expect(company.rebind(hired.id, undefined, 'worker-1')).rejects.toThrow('reconciliation');
     expect(company.view().employees[0].bindingMigration).toMatchObject({from: 'worker-0', to: 'worker-1'});
     [...rooms, dm].forEach((r, i) => expect(chat.room(r.id)!.members).toEqual(before[i]));

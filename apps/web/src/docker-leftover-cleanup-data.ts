@@ -4,7 +4,8 @@
  * A helper is superseded only when a laptop record that the office itself
  * RETIRED (after the Engine positively listed that laptop absent) names this
  * exact container as its ephemeral-directory helper, identity installer or
- * leaf writer. Every other container is kept, with the reason. */
+ * leaf writer, or when it is an ended storage holder of an operation no current
+ * record names (`decideStorageHolder`). Every other container is kept, with the reason. */
 import { dockerContinuationDigest } from './docker-employee-continuation.js';
 import type { DockerEmployeeContinuationRecord } from './docker-employee-continuation-data.js';
 import { reprovisionHeads, type DockerAbsentContinuationRetirement } from './docker-absent-reprovision-data.js';
@@ -36,7 +37,8 @@ export type DockerLeftoverKeepReason =
   | 'foreign'
   /** A boxed name this cleanup has no rule for. */
   | 'unclassified'
-  /** Holds read-only handles on an employee's home and Nix store; its log is re-read. Never removed here. */
+  /** A storage holder that runs, or may: it holds read-only handles on an employee's home and Nix store, and its
+   * log is re-read. Only an ended one of an operation that no current record names is removed here. */
   | 'storage-holder'
   /** The shared pool anchor and its writers; pool reconciliation re-reads their logs. */
   | 'shared-pool'
@@ -229,7 +231,6 @@ export function dockerLeftoverKind(name: string): DockerLeftoverKind {
 const FIXED: Partial<Record<DockerLeftoverKind, DockerLeftoverKeepReason>> = {
   foreign: 'foreign',
   'other-boxed': 'unclassified',
-  'storage-holder': 'storage-holder',
   'pool-anchor': 'shared-pool',
   'pool-helper': 'shared-pool',
   'laptop-source': 'laptop',
@@ -356,6 +357,50 @@ function decide(
   }
   return { remove: helper };
 }
+/** Labels the storage holder of one operation carries (`DockerEmployeeStorage`), as the removal proves them again. */
+export function dockerStorageHolderProofLabels(boxId: string, employeeId: string, operationId: string) {
+  return {
+    'reverie.box.storage.box': boxId,
+    'reverie.box.storage.employee': employeeId,
+    'reverie.box.storage.operation': operationId,
+  };
+}
+/** A storage holder whose process has ended or never began: exited, or created and never started. It holds no
+ * directory open, and its only mounts are read-only binds, so removing it discards nothing. */
+export function dockerStorageHolderEnded(state: DockerLeftoverContainer['state']): boolean {
+  return (
+    (state.status === 'exited' || state.status === 'created') &&
+    !state.running &&
+    !state.paused &&
+    !state.restarting &&
+    !state.dead &&
+    state.pid === 0
+  );
+}
+/**
+ * A storage holder is removed only when it is ended, carries this box's labels and the name the holder of its
+ * operation is given, and no current record, binding or pending cursor names it or its operation. A running holder
+ * is what keeps an employee's directories identified, and one of an unfinished operation may be re-read, so both
+ * are kept. The rebuild of a laptop (`DockerAbsentReprovision`) accounts for exactly the same ended holders.
+ */
+function decideStorageHolder(
+  container: DockerLeftoverContainer,
+  scope: DockerLeftoverScope
+): { keep: DockerLeftoverKeepReason; detail?: string } | { remove: { employeeId: string; operationId: string } } {
+  const labels = container.labels,
+    employeeId = labels['reverie.box.storage.employee'] ?? '',
+    operationId = labels['reverie.box.storage.operation'] ?? '';
+  if (labels['reverie.box.storage.box'] !== scope.boxId) return { keep: 'foreign' };
+  if (!dockerStorageHolderEnded(container.state)) return { keep: 'storage-holder' };
+  if (!UUID.test(employeeId) || !UUID.test(operationId)) return { keep: 'unclassified' };
+  if (container.name !== '/reverie-boxed-storage-' + dockerContinuationDigest([scope.boxId, 'storage-holder', operationId]))
+    return { keep: 'record-mismatch' };
+  if (scope.facts.protectedIds.has(container.id) || scope.facts.liveOperations.has(operationId))
+    return { keep: 'current-operation' };
+  const flight = scope.facts.pending.get(employeeId) ?? scope.inFlight.get(employeeId);
+  if (flight !== undefined) return { keep: 'operation-in-flight', detail: flight };
+  return { remove: { employeeId, operationId } };
+}
 /** One decision per listed container, in ID order. `containers` must be the Engine's complete listing. */
 export function classifyDockerLeftovers(
   containers: readonly DockerLeftoverContainer[],
@@ -375,6 +420,29 @@ export function classifyDockerLeftovers(
         };
       const fixed = FIXED[kind];
       if (fixed) return { ...base, decision: 'keep' as const, reason: fixed };
+      if (kind === 'storage-holder') {
+        const decision = decideStorageHolder(container, scope);
+        if ('keep' in decision)
+          return {
+            ...base,
+            decision: 'keep' as const,
+            reason: decision.keep,
+            ...(decision.detail ? { detail: decision.detail } : {}),
+          };
+        const { employeeId, operationId } = decision.remove;
+        return {
+          ...base,
+          employeeId,
+          operationId,
+          decision: 'remove' as const,
+          reason: 'superseded-operation' as const,
+          proof: {
+            name: container.name,
+            imageId: container.imageId,
+            labels: dockerStorageHolderProofLabels(scope.boxId, employeeId, operationId),
+          },
+        };
+      }
       const removable = kind as RetiredHelper['kind'],
         decision = decide(container, removable, scope, present),
         helper = scope.facts.retiredHelpers.get(container.id) ?? undefined,

@@ -1,5 +1,5 @@
 import { describe, it, expect, afterEach, vi } from 'vitest';
-import fs from 'node:fs/promises';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
 import { registerPlanMoveRoutes } from '../src/web/routes/plan-move-routes.js';
@@ -10,7 +10,7 @@ import { mkdtemp, rm, readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { dockerPlanJournalFixture } from './helpers/docker-plan-move-fixture.js';
-import { dockerPlanMaximumStates, dockerPlanMaximumStateBytes } from '../src/docker-plan-move-capacity.js';
+import { dockerPlanMaximumStates, dockerPlanMaximumStateBytes } from './helpers/docker-plan-capacity.js';
 import { assertDockerPlanMoveTransition, DockerPlanMoveJournalState } from '../src/docker-plan-move-data.js';
 import { DockerEmployeeContinuationRecord } from '../src/docker-employee-continuation-data.js';
 import { dockerContinuationDigest } from '../src/docker-employee-continuation.js';
@@ -136,6 +136,8 @@ async function publishMaximum(
   return s.dockerPublish(record.id, issued, maximum, () => {});
 }
 describe('whole-document native settlement capacity', () => {
+  // The maximum-size cases publish multiple complete journal documents through the native store.
+  const maximumDocumentTimeoutMs = 180_000;
   it.each([undefined, 'session-v1'] as const)(
     'retains reserved %s namespace through every maximum-state/reload and refuses retrofit',
     (runtimeNamespace) => {
@@ -379,7 +381,7 @@ describe('whole-document native settlement capacity', () => {
     expect((await readFile(s.file)).byteLength).toBeLessThanOrEqual(8 * 1024 * 1024);
     expect(dockerPlanMoveNotIssuedOf(new Error('Plan move settlement capacity is unavailable'))).toBeUndefined();
     expect(dockerPlanMoveNotIssuedOf({ notIssued: receipt })).toBeUndefined();
-  });
+  }, maximumDocumentTimeoutMs);
   it('releases only immutable terminal growth reserve while retaining every source/account history', async () => {
     const s = await store(),
       rows: PlanMoveRecord[] = [];
@@ -416,7 +418,7 @@ describe('whole-document native settlement capacity', () => {
     await expect(s.save([{ ...rows[0]!, phase: 'recovery-required' }, ...rows.slice(1), next!.record])).rejects.toThrow(
       'immutable'
     );
-  });
+  }, maximumDocumentTimeoutMs);
   it('retains a failed unissued cursor as immutable history without reserving new effects forever', async () => {
     const s = await store(),
       f = candidate(0);
@@ -479,42 +481,24 @@ describe('whole-document native settlement capacity', () => {
     expect(() => DockerPlanMoveJournalState.parse({ ...created, sourceReader: { ...base, token: 'never' } })).toThrow();
   });
   it('never turns a lost consuming lock-close acknowledgement into not-issued authority', async () => {
-    const s = await store(),
-      rows: PlanMoveRecord[] = [];
-    let next: ReturnType<typeof candidate> | undefined;
-    for (let i = 0; i < 8; i++) {
-      const f = candidate(i, true);
-      try {
-        await s.save([...rows, f.record]);
-        rows.push(f.record);
-      } catch {
-        next = f;
-        break;
-      }
-    }
-    const before = await readFile(s.file, 'utf8'),
-      open = fs.open.bind(fs);
-    let lost = false;
-    vi.spyOn(fs, 'open').mockImplementation(async (...args) => {
-      const handle = await open(...args);
-      if (String(args[0]) === s.file + '.lock') {
-        const close = handle.close.bind(handle);
-        handle.close = async () => {
-          await close();
-          lost = true;
-          throw Error('Lost lock close acknowledgement');
-        };
-      }
-      return handle;
+    const s = await store();
+    const next = candidate(0).record;
+    const { dockerReplacement: _cursor, dockerSettlementBudget: _budget, ...historical } = next;
+    await s.save(Array.from({ length: 100 }, (_, index) => ({
+      ...historical, id: 'settled-' + index, phase: 'failed',
+    })));
+    const reserve = () => s.dockerReserve(next, () => {}).catch((error: unknown) => error);
+    expect(dockerPlanMoveNotIssuedOf(await reserve())).toBeDefined();
+    const before = await readFile(s.file, 'utf8');
+    const prototype = nativeOffice().OfficePlanMoveJournalLock.prototype;
+    const close = prototype.close;
+    const consumed = vi.spyOn(prototype, 'close').mockImplementationOnce(function (this: typeof prototype) {
+      close.call(this);
+      throw Error('Lost lock close acknowledgement');
     });
-    let error: unknown;
-    try {
-      await s.save([...rows, next!.record]);
-    } catch (value) {
-      error = value;
-    }
-    expect(lost).toBe(true);
-    expect(error).toBeInstanceOf(Error);
+    const error = await reserve();
+    expect(consumed).toHaveBeenCalledOnce();
+    expect(error).toEqual(Error('Lost lock close acknowledgement'));
     expect(dockerPlanMoveNotIssuedOf(error)).toBeUndefined();
     expect(await readFile(s.file, 'utf8')).toBe(before);
   });
@@ -565,7 +549,7 @@ describe('whole-document native settlement capacity', () => {
             mode: 'claude',
           }),
         }) as unknown as PlanMoveExecutor,
-      async () => 'claude'
+      async () => ({ mode: 'claude' })
     );
     await app.ready();
     try {

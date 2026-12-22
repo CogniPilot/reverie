@@ -24,10 +24,9 @@
  * `PlanMoveRequests.requestPlanMove`, which checks it again.
  */
 import { createHash } from 'node:crypto';
-import { detectUsageLimitPause } from './usage-limit-patterns.js';
-import { limitPromptSurface, readModelLimit } from './employee-model-policy.js';
 import { paneQuiet, type SupervisorTurn } from './employee-supervisor-policy.js';
 import { accountRefusal, failedAtOnce, paneTurns, type PaneTurn } from './pane-turn-outcome.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -65,7 +64,7 @@ export const PLAN_FALLBACK_POLICY: PlanFallbackPolicy = {
   employeeSpacingMs: HOUR,
   failedTargetMs: 6 * HOUR,
   noticeRepeatMs: 24 * HOUR,
-  extraUsageMs: 7 * 24 * HOUR,
+  get extraUsageMs() { return nativeOffice().officePlanExtraUsageHoldMs(); },
   roomFiveHour: 80,
   roomWeekly: 90,
 };
@@ -89,23 +88,13 @@ export type PlanScreenReading =
     }
   | { readonly kind: 'clear'; readonly extraUsage: boolean };
 
-/** Only the last rows count: a refusal further up is history the agent may have worked past. */
-const SCREEN_ROWS = 15;
-
-/** Words of a limit that resets by itself, in any provider's phrasing. Read before any refusal. */
-const LIMIT_WORDS =
-  /\b(?:usage limit|rate limit(?:ed)?|limit reached|hit your (?:\w+ )?limit|out of extra usage|try again (?:in|at)|resets? (?:at|in|on)?\s*\d|rate_limit_error|overloaded(?:_error)?|API Error:?\s*(?:429|529))\b/i;
-
-const EXTRA_USAGE = /\bextra usage\b/i;
-
 /** The rows `readPlanScreen` reads, for telling whether a screen changed since an earlier look. */
 export function bottomRows(screen: string): string {
-  return screen
-    .split('\n')
-    .map((row) => row.trimEnd())
-    .filter((row) => row.trim() !== '')
-    .slice(-SCREEN_ROWS)
-    .join('\n');
+  return nativeOffice().officeProviderBottomRows(screen);
+}
+
+export function readPlanUsage(screen: string, now: number): 'limit' | 'extra-usage' | 'clear' {
+  return nativeOffice().officeProviderScreenUsage(screen, now);
 }
 
 /** The provider's refusal on a turn that failed at once, or undefined. */
@@ -127,15 +116,9 @@ export function readPlanScreen(
   glyph: string
 ): PlanScreenReading | null {
   if (typeof screen !== 'string') return null;
-  const text = bottomRows(screen);
-  const extraUsage = EXTRA_USAGE.test(text);
-  if (
-    LIMIT_WORDS.test(text) ||
-    detectUsageLimitPause(text, now) !== null ||
-    limitPromptSurface(screen) !== null ||
-    readModelLimit(screen, now) !== null
-  )
-    return { kind: 'limit' };
+  const usage = readPlanUsage(screen, now);
+  if (usage === 'limit') return { kind: 'limit' };
+  const extraUsage = usage === 'extra-usage';
   const turns = paneTurns(screen, glyph);
   const reason = turnRefusal(turns.at(-1));
   if (reason === undefined) return { kind: 'clear', extraUsage };

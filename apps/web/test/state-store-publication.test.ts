@@ -1,48 +1,37 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import * as fs from 'node:fs';
-import * as asyncFs from 'node:fs/promises';
+import * as stateFile from '../src/state-file-publication.js';
+import { StateFileWriteError } from '../src/state-file-publication.js';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { inspect } from 'node:util';
 import { spawnSync } from 'node:child_process';
 import { dockerPlanRetirementFixture } from './helpers/docker-plan-retirement-fixture.js';
 import { StateStore, StatePublicationUnconfirmedError } from '../src/state-store.js';
-import { createInitialRalphSessionState } from '../src/types.js';
+import { Session } from '../src/session.js';
 import type { CronJob } from '../src/types/cron.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { dockerEmployeeProviderSourceDigest } from '../src/docker-employee-source-correlation.js';
+import { EmployeeSchema } from '../src/company-types.js';
+import type { SessionDocker } from '../src/types.js';
 
-vi.mock('node:fs', async (original) => {
-  const actual = await original<typeof import('node:fs')>();
-  return { ...actual, renameSync: vi.fn(actual.renameSync), fsyncSync: vi.fn(actual.fsyncSync),
-    closeSync: vi.fn(actual.closeSync), unlinkSync: vi.fn(actual.unlinkSync) };
+vi.mock('../src/state-file-publication.js', async (original) => {
+  const actual = await original<typeof import('../src/state-file-publication.js')>();
+  return { ...actual, publishStateFile: vi.fn(actual.publishStateFile), saveStateFile: vi.fn(actual.saveStateFile) };
 });
-vi.mock('node:fs/promises', async (original) => {
-  const actual = await original<typeof import('node:fs/promises')>();
-  return { ...actual, rename: vi.fn(actual.rename), unlink: vi.fn(actual.unlink) };
-});
-const real = await vi.importActual<typeof import('node:fs')>('node:fs');
-const realAsync = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+const writer = await vi.importActual<typeof import('../src/state-file-publication.js')>('../src/state-file-publication.js');
 const owned: StateStore[] = [];
-const sentinelFds: number[] = [];
 const retirementFixtures: Awaited<ReturnType<typeof dockerPlanRetirementFixture>>[] = [];
 beforeEach(() => {
-  vi.mocked(fs.renameSync).mockImplementation(real.renameSync);
-  vi.mocked(fs.fsyncSync).mockImplementation(real.fsyncSync);
-  vi.mocked(fs.closeSync).mockImplementation(real.closeSync);
-  vi.mocked(asyncFs.rename).mockImplementation(realAsync.rename);
-  vi.mocked(fs.unlinkSync).mockImplementation(real.unlinkSync);
-  vi.mocked(asyncFs.unlink).mockImplementation(realAsync.unlink);
+  vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
+  vi.mocked(stateFile.saveStateFile).mockImplementation(writer.saveStateFile);
   vi.useFakeTimers();
 });
 afterEach(async () => {
-  vi.mocked(fs.renameSync).mockImplementation(real.renameSync);
-  vi.mocked(fs.fsyncSync).mockImplementation(real.fsyncSync);
-  vi.mocked(fs.closeSync).mockImplementation(real.closeSync);
-  vi.mocked(asyncFs.rename).mockImplementation(realAsync.rename);
-  vi.mocked(fs.unlinkSync).mockImplementation(real.unlinkSync);
-  vi.mocked(asyncFs.unlink).mockImplementation(realAsync.unlink);
+  vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
+  vi.mocked(stateFile.saveStateFile).mockImplementation(writer.saveStateFile);
   for (const store of owned.splice(0)) if (!store.statePublicationHeld) await store.saveNowAsync();
   for (const f of retirementFixtures.splice(0)) { await f.old.stop(false); await f.target.stop(false); f.engine.close(); }
-  for (const fd of sentinelFds.splice(0)) real.closeSync(fd);
   vi.useRealTimers();
 });
 
@@ -67,27 +56,172 @@ async function pending(file = join(fs.mkdtempSync(join(tmpdir(), 'publication-')
   return { file, store, acknowledge };
 }
 
+it('acknowledges the replacement only after the queued main-state save and its own checked write', async () => {
+  const { file, store } = await pending();
+  const target = new Session({ workingDir: '/synthetic', name: 'replacement', mode: 'claude' }).toState();
+  const project = (before: string) => {
+    const state = JSON.parse(before) as { sessions: Record<string, typeof target> };
+    state.sessions[target.id] = target;
+    return JSON.stringify(state);
+  };
+  const release = Promise.withResolvers<void>();
+  const entered = Promise.withResolvers<void>();
+  vi.mocked(stateFile.saveStateFile).mockImplementationOnce(async (...args) => {
+    entered.resolve();
+    await release.promise;
+    await writer.saveStateFile(...args);
+  });
+  store.save();
+  const ordinary = store.saveNowAsync();
+  await entered.promise;
+  const acknowledge = vi.fn(() => {
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).sessions[target.id]).toMatchObject({ id: target.id });
+  });
+  const replacement = store.commitDockerPlanTarget(target, project, () => {}).then(acknowledge);
+  try {
+    await vi.advanceTimersByTimeAsync(0);
+    expect(store.getSession(target.id)).toBeNull();
+    expect(acknowledge).not.toHaveBeenCalled();
+    expect(JSON.parse(fs.readFileSync(file, 'utf8')).sessions[target.id]).toBeUndefined();
+  } finally {
+    release.resolve();
+  }
+  await Promise.all([ordinary, replacement]);
+  expect(acknowledge).toHaveBeenCalledOnce();
+});
+
+it('holds the plan move and restores its in-memory target when the main write is refused', async () => {
+  const { file, store } = await pending();
+  const target = new Session({ workingDir: '/synthetic', name: 'replacement', mode: 'claude' }).toState();
+  const before = fs.readFileSync(file, 'utf8');
+  vi.mocked(stateFile.publishStateFile).mockImplementationOnce(() => {
+    throw new StateFileWriteError(false, new Error('synthetic state write refusal'));
+  });
+  await expect(store.commitDockerPlanTarget(target, (state) => state, () => {}))
+    .rejects.toThrow('Target saved session publication unconfirmed');
+  expect(store.getSession(target.id)).toBeNull();
+  expect(fs.readFileSync(file, 'utf8')).toBe(before);
+});
+
+const adoptionIds = {
+  employee: '10000000-0000-4000-8000-000000000001',
+  session: '20000000-0000-4000-8000-000000000002',
+  operation: '30000000-0000-4000-8000-000000000003',
+  credential: '40000000-0000-4000-8000-000000000004',
+  earlier: '50000000-0000-4000-8000-000000000005',
+  fresh: '60000000-0000-4000-8000-000000000006',
+  generation: '70000000-0000-4000-8000-000000000007',
+};
+
+async function awaitingBoxedAdoption(root: string) {
+  const ids = adoptionIds;
+  const store = new StateStore(join(root, 'state.json'));
+  const destination = {
+    imageId: 'sha256:' + 'a'.repeat(64),
+    containerId: 'b'.repeat(64),
+    home: { type: 'bind', source: '/synthetic/home', destination: '/home/agent', readWrite: true },
+  };
+  const docker: SessionDocker = {
+    hostId: 'boxed', label: 'Boxed', engine: 'docker', image: destination.imageId, containerName: destination.containerId,
+    hostWorkspacePath: '/', containerWorkdir: '/synthetic/work', network: 'bridge', mountCredentials: false,
+    hooksEnabled: false, resumeOnStart: true, owned: false, daemonHost: 'unix:///run/reverie-engine/docker.sock',
+    continuation: {
+      operationId: ids.operation, employeeId: ids.employee, sessionGeneration: 5,
+      clientManifestDigest: 'c'.repeat(64), apiUrl: 'http://boxed-office:3000',
+    },
+  };
+  const session = new Session({
+    id: ids.session, workingDir: docker.containerWorkdir, mode: 'claude',
+    docker, publicationStore: store, claudeSessionChain: [ids.earlier],
+  });
+  const saved = { ...session.toPersistedState(), status: 'idle' as const };
+  store.setSession(ids.session, saved);
+  await store.saveNowAsync();
+
+  const policy = { pool: { minimum: 1, maximum: 8 } };
+  const native = nativeOffice();
+  const employee = EmployeeSchema.parse({
+    id: ids.employee, name: 'Casey', sessionId: ids.session, sessionGeneration: 5,
+    createdAt: 1, icon: 'C', position: 'Engineer', expertise: ['Testing'],
+    desiredRunning: true, runtimeRecipe: { mode: 'claude', workingDir: docker.containerWorkdir },
+    dockerBinding: {
+      version: 1, operationId: ids.operation, credentialId: ids.credential, sessionId: ids.session,
+      sessionGeneration: 5, containerId: destination.containerId, imageId: destination.imageId,
+      originalDigest: native.officeDockerDigest(JSON.stringify(destination)),
+      policyDigest: native.officeDockerDigest(JSON.stringify(policy)),
+    },
+  });
+  const sourceDigest = dockerEmployeeProviderSourceDigest(employee, saved);
+  fs.writeFileSync(join(root, 'company.json'), JSON.stringify({
+    employees: [employee],
+    dockerEmployeeContinuations: [{
+      version: 2, employeeId: ids.employee, credentialId: ids.credential, phase: 'ready', destination, policy,
+      request: { sessionId: ids.session, sessionGeneration: 5, operationId: ids.operation },
+      sourceDigest, providerSourceDigest: sourceDigest,
+    }],
+  }), { mode: 0o600 });
+  fs.writeFileSync(join(root, `boxed-provider-recovery-${ids.session}.json`), JSON.stringify({
+    version: 1, session: ids.session, continuation: ids.operation, originalConversation: ids.earlier,
+    binding: Array<number>(32).fill(4), freshConversation: ids.fresh, phase: 'freshObserved',
+    originalDecision: {
+      pane: JSON.stringify({ paneId: '%2', panePid: 41, paneStartTicks: '156',
+        hooks: { kind: 'generation', generation: 'earlier-hook' } }),
+      selection: 'exit',
+    },
+    start: {
+      generation: ids.generation, launchBinding: Array<number>(32).fill(5), providerBinding: Array<number>(32).fill(6),
+      replacement: {
+        paneId: '%2', panePid: 42, paneStartTicks: '160', incarnation: '{"Pid":8,"Running":true}', sourceDigest,
+      },
+    },
+  }), { mode: 0o600 });
+  const offer = native.officeBoxedRecoveryAdoption(root, ids.session);
+  if (offer == null) throw Error('The native store did not observe the synthetic adoption offer');
+  return { store, session, offer };
+}
+
+it.each([true, false])('reopens the boxed adoption writer only when the lost reply left the exact revision (%s)', async committed => {
+  const root = fs.mkdtempSync(join(tmpdir(), 'boxed-adoption-'));
+  let original: Session | undefined;
+  try {
+    const { store, session, offer } = await awaitingBoxedAdoption(root);
+    original = session;
+    const ids = adoptionIds;
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      if (committed) writer.publishStateFile(...args);
+      throw new StateFileWriteError(true, new Error('synthetic boxed adoption reply loss'));
+    });
+    const publish = store.commitBoxedRecoveryAdoption(session, offer, () => {
+      session.adoptClaudeSessionId(ids.fresh, { firstHand: true });
+    }, () => {});
+    if (committed) {
+      await publish;
+      expect(store.statePublicationHeld).toBe(false);
+      expect(store.getSession(ids.session)?.claudeSessionChain).toEqual([ids.earlier, ids.fresh]);
+      await store.commitConfig({ maxConcurrentSessions: 7 });
+      const reopened = new StateStore(join(root, 'state.json'));
+      expect(reopened.getConfig().maxConcurrentSessions).toBe(7);
+      expect(reopened.getSession(ids.session)?.claudeSessionChain).toEqual([ids.earlier, ids.fresh]);
+    } else {
+      await expect(publish).rejects.toBeInstanceOf(StatePublicationUnconfirmedError);
+      expect(store.statePublicationHeld).toBe(true);
+      await expect(store.commitConfig({ maxConcurrentSessions: 7 })).rejects.toBeInstanceOf(StatePublicationUnconfirmedError);
+      expect(new StateStore(join(root, 'state.json')).getSession(ids.session)?.claudeSessionChain).toEqual([ids.earlier]);
+    }
+    expect(nativeOffice().officeBoxedRecoveryPending(root, ids.session)).toBe(true);
+  } finally {
+    await original?.stop(false);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it.each(['rename-reply', 'directory-sync', 'directory-close'] as const)(
   'retains an uncertain acknowledged %s publication against every cached main-state writer', async (fault) => {
     const x = await pending();
-    if (fault === 'rename-reply') vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-      real.renameSync(from, to);
-      throw new Error('synthetic lost rename reply');
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args);
+      throw new StateFileWriteError(true, new Error('synthetic ' + fault));
     });
-    if (fault === 'directory-sync') {
-      let calls = 0;
-      vi.mocked(fs.fsyncSync).mockImplementation(fd => {
-        if (++calls === 2) throw new Error('synthetic directory sync error');
-        real.fsyncSync(fd);
-      });
-    }
-    if (fault === 'directory-close') {
-      let calls = 0;
-      vi.mocked(fs.closeSync).mockImplementation(fd => {
-        real.closeSync(fd);
-        if (++calls === 2) throw new Error('synthetic directory close error');
-      });
-    }
     const commit = x.store.commitCronWatch(x.acknowledge);
     const queued = x.store.saveNowAsync();
     await expect(commit).rejects.toBeInstanceOf(StatePublicationUnconfirmedError);
@@ -116,27 +250,21 @@ it.each(['rename-reply', 'directory-sync', 'directory-close'] as const)(
   }
 );
 
-it.each([1, 2])('never closes a consumed descriptor again after close %s reports an error', async (closeNumber) => {
+it.each([false, true])('routes consuming-close uncertainty to the hold only after publication (%s)', async uncertain => {
   const x = await pending();
-  let calls = 0;
-  vi.mocked(fs.closeSync).mockImplementation(fd => {
-    real.closeSync(fd);
-    if (++calls === closeNumber) {
-      const sentinel = real.openSync(x.file + '.sentinel', 'wx', 0o600);
-      sentinelFds.push(sentinel);
-      expect(sentinel).toBe(fd); // Physical fd reuse makes a second close observable.
-      throw new Error('synthetic consuming close failure');
-    }
+  vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+    if (uncertain) writer.publishStateFile(...args);
+    throw new StateFileWriteError(uncertain, new Error('synthetic consuming close failure'));
   });
   await expect(x.store.commitCronWatch(x.acknowledge)).rejects.toThrow();
-  expect(real.fstatSync(sentinelFds[0]).isFile()).toBe(true);
-  expect(calls).toBe(closeNumber);
-  expect(x.store.statePublicationHeld).toBe(closeNumber === 2);
+  expect(x.store.statePublicationHeld).toBe(uncertain);
 });
 
 it('a known pre-rename sync refusal retains pending evidence and allows a later checked commit', async () => {
   const x = await pending(), before = fs.readFileSync(x.file, 'utf8');
-  vi.mocked(fs.fsyncSync).mockImplementationOnce(() => { throw new Error('synthetic temp sync error'); });
+  vi.mocked(stateFile.publishStateFile).mockImplementationOnce(() => {
+    throw new StateFileWriteError(false, new Error('synthetic temp sync error'));
+  });
   await expect(x.store.commitCronWatch(x.acknowledge)).rejects.toThrow('delivery held');
   expect(x.store.statePublicationHeld).toBe(false);
   expect(fs.readFileSync(x.file, 'utf8')).toBe(before);
@@ -147,10 +275,10 @@ it('a known pre-rename sync refusal retains pending evidence and allows a later 
 
 it('a refused mutation does not acquire a publication fence or publish a new cursor', async () => {
   const x = await pending(), before = fs.readFileSync(x.file, 'utf8');
-  const rename = vi.mocked(fs.renameSync).mock.calls.length;
+  const rename = vi.mocked(stateFile.publishStateFile).mock.calls.length;
   await expect(x.store.commitCronWatch(() => { x.acknowledge(); throw new Error('authority revoked'); })).rejects.toThrow();
   expect(x.store.statePublicationHeld).toBe(false);
-  expect(fs.renameSync).toHaveBeenCalledTimes(rename);
+  expect(stateFile.publishStateFile).toHaveBeenCalledTimes(rename);
   expect(fs.readFileSync(x.file, 'utf8')).toBe(before);
   await x.store.commitCronWatch(x.acknowledge);
 });
@@ -161,8 +289,8 @@ it('retains both exact states when a first intent may have committed before its 
   delete old.watchState;
   x.store.setCronJob(old.id, old);
   await x.store.saveNowAsync();
-  vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-    real.renameSync(from, to); throw new Error('synthetic first intent reply loss');
+  vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+    writer.publishStateFile(...args); throw new StateFileWriteError(true, new Error('synthetic first intent reply loss'));
   });
   const error = await x.store.commitCronWatch(() => {
     const job = x.store.getCronJob('watch')!;
@@ -192,8 +320,8 @@ it('refuses reset before changing memory while an actual asynchronous writer own
   let entered!: () => void, release!: () => void;
   const writing = new Promise<void>(resolve => { entered = resolve; });
   const gate = new Promise<void>(resolve => { release = resolve; });
-  vi.mocked(asyncFs.rename).mockImplementationOnce(async (from, to) => {
-    entered(); await gate; await realAsync.rename(from, to);
+  vi.mocked(stateFile.saveStateFile).mockImplementationOnce(async (...args) => {
+    entered(); await gate; await writer.saveStateFile(...args);
   });
   const pendingWrite = x.store.saveNowAsync();
   await writing;
@@ -211,14 +339,14 @@ it.each(['sync', 'async'] as const)('fences an uncertain ordinary %s rename befo
   x.store.setConfig({ maxConcurrentSessions: 7 });
   let pendingWrite: Promise<void>;
   if (mode === 'sync') {
-    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-      real.renameSync(from, to); throw new Error('synthetic ordinary sync reply loss');
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args); throw new StateFileWriteError(true, new Error('synthetic ordinary sync reply loss'));
     });
     expect(() => x.store.saveNow()).toThrow(StatePublicationUnconfirmedError);
     pendingWrite = Promise.resolve();
   } else {
-    vi.mocked(asyncFs.rename).mockImplementationOnce(async (from, to) => {
-      await realAsync.rename(from, to); throw new Error('synthetic ordinary async reply loss');
+    vi.mocked(stateFile.saveStateFile).mockImplementationOnce(async (...args) => {
+      await writer.saveStateFile(...args); throw new StateFileWriteError(true, new Error('synthetic ordinary async reply loss'));
     });
     pendingWrite = x.store.saveNowAsync();
   }
@@ -237,50 +365,48 @@ it.each(['sync', 'async'] as const)('retains ordinary %s primary and cleanup fai
   const cleanup = new Error('synthetic unlink failure');
   let failure: unknown;
   if (mode === 'sync') {
-    vi.mocked(fs.renameSync).mockImplementationOnce(() => { throw primary; });
-    vi.mocked(fs.unlinkSync).mockImplementationOnce(() => { throw cleanup; });
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce(() => { throw new StateFileWriteError(true, primary, [cleanup]); });
     try { x.store.saveNow(); } catch (error) { failure = error; }
   } else {
-    vi.mocked(asyncFs.rename).mockRejectedValueOnce(primary);
-    vi.mocked(asyncFs.unlink).mockRejectedValueOnce(cleanup);
+    vi.mocked(stateFile.saveStateFile).mockRejectedValueOnce(new StateFileWriteError(true, primary, [cleanup]));
     failure = await x.store.saveNowAsync().catch((error: unknown) => error);
   }
   expect(failure).toBeInstanceOf(StatePublicationUnconfirmedError);
   expect((failure as StatePublicationUnconfirmedError).getPrivateEvidenceForReconciliation())
-    .toEqual({ error: primary, cleanupError: cleanup });
+    .toEqual({ error: primary, cleanupErrors: [cleanup] });
 });
 
 it.each(['state', 'parent.json/state', 'state.json'])(
-  'inner-state flush cannot overwrite a fenced main file at %s', async name => {
+  'a full flush cannot overwrite a fenced main file or its saved inner state at %s', async name => {
     const directory = fs.mkdtempSync(join(tmpdir(), 'publication-inner-'));
     const file = join(directory, name);
+    const innerFile = file.endsWith('.json') ? file.slice(0, -5) + '-inner.json' : file + '-inner.json';
+    const savedInner = '{"synthetic-inner":{"sessionId":"synthetic-inner","enabled":true}}';
+    fs.mkdirSync(dirname(innerFile), { recursive: true });
+    fs.writeFileSync(innerFile, savedInner);
     const x = await pending(file);
-    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-      real.renameSync(from, to); throw new Error('synthetic main publication reply loss');
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args); throw new StateFileWriteError(true, new Error('synthetic main publication reply loss'));
     });
     await expect(x.store.commitCronWatch(x.acknowledge)).rejects.toBeInstanceOf(StatePublicationUnconfirmedError);
     const published = fs.readFileSync(file, 'utf8');
-    x.store.setRalphState('synthetic-inner', createInitialRalphSessionState('synthetic-inner'));
     x.store.flushAll();
     expect(fs.readFileSync(file, 'utf8')).toBe(published);
-    const innerFile = file.endsWith('.json') ? file.slice(0, -5) + '-inner.json' : file + '-inner.json';
-    expect(JSON.parse(fs.readFileSync(innerFile, 'utf8'))['synthetic-inner'].sessionId).toBe('synthetic-inner');
+    expect(fs.readFileSync(innerFile, 'utf8')).toBe(savedInner);
     const restored = new StateStore(file);
     expect(restored.getCronJob('watch')?.postLastText).toBe('acknowledged cursor');
-    expect(restored.getRalphState('synthetic-inner')?.sessionId).toBe('synthetic-inner');
+    expect(fs.readFileSync(innerFile, 'utf8')).toBe(savedInner);
   }
 );
 
-it('keeps ordinary main and inner state distinct for an extensionless custom state file', () => {
+it('writes an extensionless custom state file and creates no inner state beside it', () => {
   const file = join(fs.mkdtempSync(join(tmpdir(), 'publication-distinct-')), 'state');
   const store = new StateStore(file);
   owned.push(store);
   store.setConfig({ maxConcurrentSessions: 7 });
-  store.setRalphState('synthetic-inner', createInitialRalphSessionState('synthetic-inner'));
   store.flushAll();
   expect(JSON.parse(fs.readFileSync(file, 'utf8')).config?.maxConcurrentSessions).toBe(7);
-  expect(JSON.parse(fs.readFileSync(file + '-inner.json', 'utf8'))['synthetic-inner'].sessionId)
-    .toBe('synthetic-inner');
+  expect(fs.existsSync(file + '-inner.json')).toBe(false);
 });
 
 it('notifies a fixed hold once after installing its fence and isolates subscriber failures', async () => {
@@ -303,9 +429,9 @@ it('notifies a fixed hold once after installing its fence and isolates subscribe
     throw new Error(secret);
   });
   const unsubscribe = x.store.onStatePublicationHold(observed);
-  vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-    real.renameSync(from, to);
-    throw new Error(secret);
+  vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+    writer.publishStateFile(...args);
+    throw new StateFileWriteError(true, new Error(secret));
   });
   const failure = await x.store.commitCronWatch(x.acknowledge).catch((error: unknown) => error);
   expect(failure).toBeInstanceOf(StatePublicationUnconfirmedError);
@@ -335,9 +461,9 @@ it('retains the original publication error and still notifies when its first dia
   });
   x.store.onStatePublicationHold(observed);
   try {
-    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-      real.renameSync(from, to);
-      throw publicationFailure;
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args);
+      throw new StateFileWriteError(true, publicationFailure);
     });
     const failure: unknown = await x.store.commitCronWatch(x.acknowledge).catch((error: unknown) => error);
     expect(failure).toBeInstanceOf(StatePublicationUnconfirmedError);
@@ -372,8 +498,7 @@ async function retirementBoundary() {
     claudeSessionChain: ['target-thread'], name: 'Current target' };
   store.setSession(source.id, source); store.setSession(target.id, target);
   await store.saveNowAsync();
-  vi.mocked(fs.renameSync).mockClear();
-  vi.mocked(fs.closeSync).mockClear();
+  vi.mocked(stateFile.publishStateFile).mockClear();
   vi.mocked(f.command.create).mockClear();
   vi.mocked(f.command.run).mockClear();
   return { ...f, file, store, source, targetState: target };
@@ -405,11 +530,11 @@ it('refuses saved Docker tuple replacement before the first retirement write', a
   const f = await retirementBoundary();
   const changed = { ...f.source, docker: { ...f.source.docker, containerName: 'c'.repeat(64) } };
   f.store.setSession(f.old.id, changed); await f.store.saveNowAsync();
-  vi.mocked(fs.renameSync).mockClear();
+  vi.mocked(stateFile.publishStateFile).mockClear();
   const before = fs.readFileSync(f.file, 'utf8');
   await expect(f.store.commitDockerPlanSourceRetirement(f.proof, f.old, true, () => {}))
     .rejects.toThrow('saved source view changed');
-  expect(fs.renameSync).not.toHaveBeenCalled();
+  expect(stateFile.publishStateFile).not.toHaveBeenCalled();
   expect(fs.readFileSync(f.file, 'utf8')).toBe(before);
   expect(f.store.getSession(f.old.id)?.nativePlanRetiredBy).toBeUndefined();
   expect(f.store.getSession(f.target.id)).toEqual(f.targetState);
@@ -431,7 +556,7 @@ it.each(['lifecycle', 'mux-write'] as const)('refuses source retirement during a
     expect(f.old.canRetireDockerPlanSourceView(f.proof)).toBe(false);
     expect(() => f.old.retireDockerPlanSourceView(f.proof)).toThrow('has not exited');
     expect(f.old.providerDispatchHeld).toBe(false);
-    expect(fs.renameSync).not.toHaveBeenCalled();
+    expect(stateFile.publishStateFile).not.toHaveBeenCalled();
     expect(f.store.getSession(f.old.id)).toEqual(f.source);
     expect(f.store.getSession(f.target.id)).toEqual(f.targetState);
   } finally { release(); await pending; }
@@ -442,17 +567,10 @@ it.each(['rename-reply', 'directory-close'] as const)(
     const f = await retirementBoundary();
     f.old.retireDockerPlanSourceView(f.proof);
     await f.store.commitDockerPlanSourceRetirement(f.proof, f.old, false, () => {});
-    vi.mocked(fs.closeSync).mockClear();
-    if (fault === 'rename-reply') vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-      real.renameSync(from, to); throw Error('synthetic lost retirement rename reply');
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args);
+      throw new StateFileWriteError(true, new Error('synthetic retirement ' + fault));
     });
-    else {
-      let calls = 0;
-      vi.mocked(fs.closeSync).mockImplementation(fd => {
-        real.closeSync(fd);
-        if (++calls === 2) throw Error('synthetic lost retirement directory close reply');
-      });
-    }
     await expect(f.store.commitDockerPlanSourceRetirement(f.proof, f.old, true, () => {}))
       .rejects.toBeInstanceOf(StatePublicationUnconfirmedError);
     expect(f.store.statePublicationHeld).toBe(true);
@@ -470,7 +588,7 @@ it('refuses a changed current target view before touching the saved original', a
   const f = await retirementBoundary();
   f.target.docker!.containerName = 'c'.repeat(64);
   await expect(f.store.commitDockerPlanSourceRetirement(f.proof, f.old, true, () => {})).rejects.toThrow();
-  expect(fs.renameSync).not.toHaveBeenCalled();
+  expect(stateFile.publishStateFile).not.toHaveBeenCalled();
   expect(f.store.getSession(f.old.id)).toEqual(f.source);
   expect(f.store.getSession(f.target.id)).toEqual(f.targetState);
 });

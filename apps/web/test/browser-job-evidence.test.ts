@@ -9,6 +9,7 @@ import {OwnerAuthStore} from '../src/owner-auth/store.js';
 import {OwnerAuthService} from '../src/owner-auth/service.js';
 import {registerOwnerPolicy,OWNER_COOKIE} from '../src/owner-auth/policy.js';
 import {registerOwnerRoutes} from '../src/owner-auth/routes.js';
+import {registerConsoleSignIn} from './helpers/console-sign-in.js';
 import {ownerVerifier} from '../src/owner-auth/marks.js';
 import {registerAuthMiddleware,isCapabilityRequest} from '../src/web/middleware/auth.js';
 import {ChatroomService} from '../src/chatroom-service.js';
@@ -34,7 +35,7 @@ describe('fixed browser job canonical evidence',()=>{
    toState:()=>({model:'fixture-model'}),getCustomModelForPersist:()=>undefined}as unknown as Session;
   const sessions=new Map([[SID,session]]),ctx={sessions}as unknown as SessionPort;
   app=Fastify();await app.register(cookie);owner=new OwnerAuthService({store:new OwnerAuthStore(join(dir,'owner.json')),auditFile:join(dir,'audit.jsonl'),setupEnabled:true});
-  registerAuthMiddleware(app,false,'',owner);registerOwnerPolicy(app,{service:owner,ctx,isCapabilityRequest:req=>isCapabilityRequest(req,''),relations:{known:id=>sessions.has(id),related:(a,b)=>a===b,coordinated:()=>false,upward:()=>false,keeper:()=>false,admin:()=>false}});registerOwnerRoutes(app,owner,false);
+  registerAuthMiddleware(app,false,'',owner);registerOwnerPolicy(app,{service:owner,ctx,isCapabilityRequest:req=>isCapabilityRequest(req,''),relations:{known:id=>sessions.has(id),related:(a,b)=>a===b,coordinated:()=>false,upward:()=>false,keeper:()=>false,admin:()=>false}});registerOwnerRoutes(app,owner);registerConsoleSignIn(app,owner,false);
   chat=new ChatroomService({file:join(dir,'chat.json'),getSession:id=>sessions.get(id),broadcast:()=>{},deferDeliveryRecovery:true});await chat.init();
   company=new CompanyStore(join(dir,'company.json'));await company.init();await company.update(s=>{s.employees.push({id:EID,createdAt:Date.now(),name:'Synthetic member',icon:'🧪',position:'Member',expertise:['testing'],sessionId:SID,sessionGeneration:3,runtimeRecipe:recipe,desiredRunning:true,permissions:{recoverEmployees:false,moveOwnPlan:false,managePlans:false},onVacation:false,researchEnabled:false,sleepEnabled:false,dreamEnabled:false,wakeAttempts:[]});});
   registerChatroomRoutes(app,ctx,chat,new ChatFileStore(join(dir,'files')),ownerVerifier({service:owner,ctx}),undefined,()=>EID,{human:req=>owner.identity(req.cookies?.[OWNER_COOKIE]),messageOwner:id=>owner.isMessageOwner(id)});

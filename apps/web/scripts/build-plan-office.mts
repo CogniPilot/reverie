@@ -70,9 +70,15 @@ export function planOfficeAssetSources(source: string) {
   return [
     { source: path.join(source, 'apps/web/scripts'), destination: 'scripts' },
     { source: path.join(source, 'apps/web/packages'), destination: 'packages' },
+    ...PLAN_OFFICE_JSON_MODULES.map((file) => ({
+      source: path.join(source, 'apps/web/src', file),
+      destination: 'dist/' + file,
+    })),
     { source: path.join(source, 'skills/reverie'), destination: 'skills/reverie' },
   ];
 }
+/** JSON imports retained by the per-module product build. */
+export const PLAN_OFFICE_JSON_MODULES = ['config/cli-registry/claude-launch.json'] as const;
 /** Explicit non-bundled test module graph shipped next to the ordinary current-source control. */
 export const PLAN_OFFICE_TEST_ENTRIES = [
   'test/fixtures/plan-office-bootstrap.ts',
@@ -86,6 +92,7 @@ export const PLAN_OFFICE_TEST_ENTRIES = [
   'test/helpers/plan-office-force-child.ts',
   'test/helpers/plan-office-viewer-repair.ts',
   'test/helpers/plan-office-move-verifier.ts',
+  'test/helpers/plan-office-provider-recovery.ts',
   'test/helpers/boxed-plan-provider.ts',
   'test/helpers/docker-continuation-auth-canary.ts',
   'test/fixtures/plan-office-canary.mts',
@@ -109,7 +116,9 @@ function buildPlanOfficeAtStage(args: readonly string[], entered: (stage: PlanOf
     const key = args[i]!,
       value = args[i + 1];
     if (
-      !['--source', '--modules', '--esbuild', '--node', '--docker', '--viewer-executables', '--output'].includes(key) ||
+      ![
+        '--source', '--modules', '--esbuild', '--node', '--docker', '--viewer-executables', '--backend', '--output',
+      ].includes(key) ||
       !value ||
       flags.has(key)
     )
@@ -130,6 +139,7 @@ function buildPlanOfficeAtStage(args: readonly string[], entered: (stage: PlanOf
     esbuild = input('--esbuild', false),
     node = input('--node', false),
     docker = input('--docker', false),
+    backend = input('--backend', false),
     viewerExecutables = input('--viewer-executables', false);
   if (fs.statSync(viewerExecutables).size > 16384) throw Error('Bounded viewer executable metadata required');
   const viewerExecutableBytes = fs.readFileSync(viewerExecutables, 'utf8');
@@ -263,7 +273,12 @@ function buildPlanOfficeAtStage(args: readonly string[], entered: (stage: PlanOf
       smokeInstance,
     ],
     runtime,
-    { HOME: smoke, TMPDIR: smoke, PATH: path.dirname(node), LANG: 'C.UTF-8' }
+    {
+      HOME: smoke,
+      TMPDIR: smoke,
+      PATH: [path.dirname(node), path.dirname(backend)].join(path.delimiter),
+      LANG: 'C.UTF-8',
+    }
   );
   entered('build-metadata');
   fs.writeFileSync(

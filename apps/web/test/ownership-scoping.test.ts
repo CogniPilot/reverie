@@ -15,6 +15,7 @@ import { TmuxManager } from '../src/tmux-manager.js';
 import { createUser, invalidateUsersCache } from '../src/user-store.js';
 import { canAccessOwned, findSessionOrFail, sessionCapacityState } from '../src/web/route-helpers.js';
 
+import { startBehindFront } from './helpers/front.js';
 vi.spyOn(TmuxManager, 'isTmuxAvailable').mockReturnValue(true);
 
 const basic = (u: string, p: string) => 'Basic ' + Buffer.from(`${u}:${p}`).toString('base64');
@@ -58,7 +59,7 @@ beforeAll(async () => {
   await createUser({ username: 'bob', role: 'user', password: 'bobpass1234' });
 
   server = new WebServer(0, false, true);
-  await server.start();
+  await startBehindFront(server);
 });
 
 afterAll(async () => {

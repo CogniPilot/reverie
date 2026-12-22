@@ -3,12 +3,27 @@ mod board;
 pub mod chat;
 mod employee;
 mod frames;
+mod hooks;
 mod identity;
 mod journal;
 mod people;
+mod plan_allocations;
+mod plan_logins;
+mod plan_moves;
+mod plan_profiles;
+mod sign_in;
+mod terminal;
 use clap::{Parser, Subcommand};
+pub use hooks::{
+    BOXED_CALLBACK_BYTES, CHAT_WAKE_WINDOW_SECONDS, COMPACT_FINISHED, ChatWake, chat_context,
+    chat_wake, compaction_callback, provider_callback, status_callback,
+};
 use http::Uri;
 pub use identity::selected_worker_identity;
+pub use journal::brief::{PATH as JOURNAL_BRIEF_PATH, protocol as journal_brief_protocol};
+pub use reverie_contracts::office_hook::{
+    BoxedClaudeSettings, ChatContextEvent, MANAGED_CLAUDE_BRIEF, boxed_claude_settings,
+};
 
 /// Run a Board card client over the existing scoped agent transport.
 pub fn board_write_protocol() -> ExitCode {
@@ -30,13 +45,14 @@ use std::{
 #[command(
     name = "reverie",
     about = "Inspect your Office without opening a browser",
-    after_help = "Start here\n  reverie whoami                       Check the authenticated session\n  reverie channels list --json         Find channel names and IDs\n  reverie chat read 'Office' --unread  Read the next employee history page\n  reverie employees list               Check directory access\n  reverie inbox --session-stdin        Read human unread counts from the API\n  reverie office plans                 Inspect visible provider quotas\n\nAuthentication\n  Set REVERIE_API_URL to HTTPS or loopback HTTP. A laptop uses its installed\n  identity. Humans pipe the reverie_owner token with --session-stdin. Never put\n  credentials on the command line. Exact reads only acknowledge with --acknowledge.\n\nAutomation\n  Most commands emit a versioned JSON result. Plans keeps its existing account\n  list and account object formats. See reverie office plans --help."
+    after_help = "Start here\n  reverie login                        Sign in once as a human\n  reverie whoami                       Check the authenticated session\n  reverie channels list --json         Find channel names and IDs\n  reverie chat read 'Office' --unread  Read the next employee history page\n  reverie employees list               Check directory access\n  reverie inbox                        Read human unread counts after login\n  reverie office plans                 Inspect visible provider quotas\n\nAuthentication\n  Set REVERIE_API_URL to HTTPS or loopback HTTP. A laptop uses its installed\n  identity. Humans run reverie login once. It asks for the username and password,\n  then keeps the session in a private file for later commands on this computer.\n  reverie logout ends that session. A reverie_owner token piped with\n  --session-stdin still works and takes precedence. Never put credentials on the\n  command line. Exact reads only acknowledge with --acknowledge.\n\nAutomation\n  Most commands emit a versioned JSON result. Plans keeps its existing account\n  list and account object formats. See reverie office plans --help."
 )]
 struct Args {
-    /// Emit a single machine-readable JSON result.
+    /// Emit JSON. Terminal watch emits one JSON object per event.
     #[arg(long, global = true)]
     json: bool,
-    /// Read a human Office session from a pipe. Never pass the secret as an argument.
+    /// Read a human Office session from a pipe instead of the one saved by login.
+    /// Never pass the secret as an argument.
     #[arg(long, global = true)]
     session_stdin: bool,
     #[command(subcommand)]
@@ -45,6 +61,13 @@ struct Args {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Sign in as a human and keep the session for later commands.
+    #[command(
+        after_help = "Run reverie login in a terminal. It asks for your username and password and\nnever shows the password. It asks for an authenticator or recovery code when the\naccount uses two-step sign-in, and for a new password when the account still has\na one-time password.\n\nWithout a terminal, pipe the username, the password and any code on separate\nlines. The session is saved for the server in REVERIE_API_URL under\nXDG_STATE_HOME, by default ~/.local/state/reverie/office-sessions, readable\nonly by you. An employee session never uses it. reverie logout ends it."
+    )]
+    Login,
+    /// End the session saved by login and delete it from this computer.
+    Logout,
     /// Show the authenticated human or current laptop session.
     Whoami,
     /// Look up the intended state of employees visible to this identity.
@@ -56,18 +79,24 @@ enum Action {
     /// Inspect the human roster and its eligible channels using an owner session.
     #[command(
         subcommand,
-        after_help = "Example  reverie office people list --session-stdin --json\nPipe your owner session to stdin. An employee token cannot list human accounts."
+        after_help = "Example  reverie office people list --session-stdin --json\nSign in with reverie login or pipe your owner session to stdin. An employee token cannot list human accounts."
     )]
     People(people::Action),
-    /// Read an employee journal using the current owner session.
+    /// Read your memory brief or inspect a journal as owner.
     #[command(
         subcommand,
-        after_help = "Example  reverie office journal show expert-casey --session-stdin --json\nUse the employee's full ID. A page with more entries gives the next --before cursor."
+        after_help = "Examples\n  reverie office journal brief --json\n  reverie office journal show expert-casey --session-stdin --json\nThe brief uses your installed laptop identity. Journal show requires the employee's full ID and an owner session."
     )]
     Journal(journal::Action),
     /// Read the Board and file or update cards through the Office API.
     #[command(subcommand)]
     Board(board::Action),
+    /// List terminals, inspect recovery, read scrollback, or follow live output.
+    #[command(
+        subcommand,
+        after_help = "Examples\n  reverie office terminal list --session-stdin\n  reverie office terminal status SESSION_ID --session-stdin\n  reverie office terminal reconcile SESSION_ID --observation running --session-stdin\n  reverie office terminal show SESSION_ID --lines 80 --session-stdin\n  reverie office terminal watch SESSION_ID --session-stdin\n\nSign in with reverie login or pipe your owner session to stdin. Use the session ID from list."
+    )]
+    Terminal(terminal::Action),
     /// Discover channels visible to this identity.
     Channels {
         #[command(subcommand)]
@@ -80,7 +109,7 @@ enum Action {
     Inbox,
     /// Read usage and resets for the subscription plans your Office identity can see.
     #[command(
-        after_help = "Examples\n  reverie office plans --json\n  reverie office plans show 'Codex Gmail'\n\nPass --session-stdin with a human session, or use your installed laptop\nidentity. Office grants determine which plans are visible. In JSON mode,\nlist returns an array and show returns the original account object.\nAn unsuccessful Plans read exits 1, with a JSON error when requested."
+        after_help = "Examples\n  reverie office plans --json\n  reverie office plans show 'Codex Gmail'\n  reverie office plans moves --session-stdin\n\nPlan quota reads can use your installed laptop identity or a human session.\nMove status requires an owner session. In JSON mode, lists return arrays and\nsingle-record reads return objects. An unsuccessful read exits 1."
     )]
     Plans {
         #[command(subcommand)]
@@ -92,9 +121,39 @@ enum Action {
 enum Plans {
     /// Read one visible plan by its exact label or ID, ignoring case.
     Show { name: String },
+    /// Show which sessions and employees are assigned to each plan as owner.
+    #[command(
+        after_help = "Sign in with reverie login, or pipe your owner session to\nreverie office plans allocations --session-stdin."
+    )]
+    Allocations,
+    /// List, register or rename subscription account profiles as owner.
+    #[command(
+        after_help = "Examples\n  reverie office plans profiles --session-stdin\n  reverie office plans profiles add 'Team Codex' --provider openai --session-stdin\n\nSign in with reverie login or pipe an owner session to stdin. Registration\nreturns the new profile ID."
+    )]
+    Profiles {
+        #[command(subcommand)]
+        command: Option<plan_profiles::Action>,
+    },
+    /// Start, inspect, complete or cancel sign-in to a subscription account.
+    #[command(
+        subcommand,
+        after_help = "Examples\n  reverie office plans login start ACCOUNT_ID --session-stdin\n  reverie office plans login status LOGIN_ID --session-stdin\n  reverie office plans login cancel LOGIN_ID --session-stdin\n\nGet the account ID from plans profiles. Open the URL printed by login status.\nFor Claude, pipe your owner session and returned code on separate lines to\nlogin code LOGIN_ID --session-stdin. After reverie login, pipe only the code to\nlogin code LOGIN_ID. For Codex, enter the device code on the\nprovider page and check login status again."
+    )]
+    Login(plan_logins::Action),
+    /// Preview, inspect or abandon plan moves as owner.
+    #[command(
+        after_help = "Examples\n  reverie office plans moves --session-stdin\n  reverie office plans moves preview --employee EMPLOYEE_ID --session SESSION_ID --session-stdin\n  reverie office plans moves status MOVE_ID --session-stdin --json\n  reverie office plans moves abandon MOVE_ID --employee EMPLOYEE_ID --session-stdin\n\nSign in with reverie login or pipe your owner session token to stdin. Find\nemployee and session IDs with\nreverie office employees show NAME --json. Find move IDs in the recent moves list."
+    )]
+    Moves {
+        #[command(subcommand)]
+        command: Option<plan_moves::Action>,
+    },
 }
 
 fn plans_path(action: &Option<Plans>) -> Result<String> {
+    if matches!(action, Some(Plans::Allocations)) {
+        return Ok(reverie_contracts::subscription_profiles_v1::ALLOCATIONS_PATH.into());
+    }
     let mut path = String::from("/api/v1/plans?view=terminal");
     if let Some(Plans::Show { name }) = action {
         if name.encode_utf16().count() > 200 {
@@ -124,6 +183,9 @@ fn plans_report(action: &Option<Plans>, data: &Value) -> Result<(Value, String)>
     let valid = match action {
         None => result.is_array(),
         Some(Plans::Show { .. }) => result.is_object(),
+        Some(
+            Plans::Moves { .. } | Plans::Profiles { .. } | Plans::Login(_) | Plans::Allocations,
+        ) => false,
     };
     let text = data["text"].as_str().filter(|_| valid).ok_or(INVALID)?;
     Ok((result.clone(), text.to_owned()))
@@ -137,6 +199,38 @@ enum Channels {
 
 #[derive(Subcommand)]
 enum Chat {
+    /// Inspect queued and held chat deliveries for the current employee.
+    #[command(
+        after_help = "Use your installed laptop identity. The report is read-only.\nUse reverie chat read --room ROOM --message ID to inspect a held message."
+    )]
+    DeliveryStatus,
+    /// Handle an exact employee notice, set it aside, or record its replacement.
+    #[command(
+        after_help = "Examples\n  reverie chat handle MESSAGE_ID --room 'Office'\n  reverie chat handle MESSAGE_ID --room 'Office' --stale\n  reverie chat handle MESSAGE_ID --room 'Office' --superseded-by REPLACEMENT_ID\n  reverie chat handle --room 'Office' --before 2026-12-01T00:00:00Z --dry-run\n\nUse your installed laptop identity. This records your disposition. Use chat\nread --acknowledge for delivery confirmation and the Board for task updates."
+    )]
+    Handle(chat::notice::HandleOptions),
+    /// Inspect one page of your owner notices or notices set aside as stale.
+    #[command(
+        after_help = "Examples\n  reverie chat pending --room 'Office'\n  reverie chat pending --room 'Office' --stale --json\n  reverie chat pending --room 'Office' --before-at EPOCH_MS --before-id MESSAGE_ID\n\nUse your installed laptop identity. This command only reads notice history."
+    )]
+    Pending(chat::notice::HistoryOptions),
+    /// Send a message in a channel or direct conversation through your Office identity.
+    Say(chat::Say),
+    /// Open or reuse a direct conversation with a session.
+    OpenDirect {
+        /// Session ID from `reverie terminal list --session-stdin`.
+        session: String,
+    },
+    /// Hide existing direct messages from your own view.
+    ClearHistory {
+        /// Direct conversation name or ID.
+        room: String,
+    },
+    /// Read the current pins in a channel. Reading pins leaves unread positions and delivery receipts untouched.
+    #[command(
+        after_help = "Examples\n  reverie chat pins --room rules\n  reverie chat pins 'Office' --json --session-stdin"
+    )]
+    Pins(chat::PinOptions),
     /// Read recent messages, your next unread page, or one exact message by ID.
     #[command(
         after_help = "Examples\n  reverie chat read 'Office' --unread\n  reverie chat read --room 'Office' --message ID --part 2\n  reverie chat read 'Office' --session-stdin --shared-office --json\n\nShared Office reads require a human session and include recent channel history.\nUnread and exact reads require a laptop identity. A history page can advance\nthe employee's room cursor. Use --acknowledge only to confirm an exact read."
@@ -207,17 +301,31 @@ type Result<T> = std::result::Result<T, Failure>;
 const INVALID: Failure = ("invalid_response", "Unexpected Office response");
 const AUTH: Failure = (
     "authentication_required",
-    "Use an installed laptop identity or pipe your current human session with --session-stdin",
+    "Run reverie login, use an installed laptop identity, or pipe your current human session with --session-stdin",
+);
+const HUMAN: Failure = (
+    "human_required",
+    "Sign in with reverie login or pipe your human session with --session-stdin",
 );
 
 /// The fixed worker installation inputs. The server still checks the bound identity and scope.
+#[derive(Clone, Copy)]
 pub enum Origin<'a> {
     Host,
+    /// The host with the human session cookie that `login` saved. The entry
+    /// selects it when no session is piped, so callers pass `Host`.
+    HostSession(&'a str),
     Worker {
         api_url: &'a str,
         session_id: Option<&'a str>,
         identity_file: Option<&'a Path>,
     },
+}
+
+impl Origin<'_> {
+    fn on_host(self) -> bool {
+        matches!(self, Self::Host | Self::HostSession(_))
+    }
 }
 
 /// One authenticated request issued by a supported Office command.
@@ -228,11 +336,91 @@ pub struct OfficeRequest<'a> {
     pub body: Option<&'a str>,
 }
 
+impl OfficeRequest<'_> {
+    pub fn extended_timeout_seconds(&self) -> Option<u64> {
+        use reverie_contracts::terminal_api::{
+            INPUT_SUFFIX, WAIT_HARD_MAX_MS, WAIT_MIN_MS, WAIT_OUTPUT_SUFFIX, WAIT_SIGNAL_SUFFIX,
+            WAIT_SUBMIT_GRACE_SECONDS,
+        };
+        let uri = self.url.parse::<http::Uri>().ok()?;
+        if let Some(seconds) = plan_logins::server_timeout(self.method, uri.path()) {
+            return Some(seconds + 5);
+        }
+        if self.method == RequestMethod::Post
+            && reverie_contracts::plan_move_status::abandon_id(uri.path()).is_some()
+        {
+            return Some(reverie_contracts::plan_move_status::ABANDON_RESPONSE_SECONDS + 5);
+        }
+        if self.method == RequestMethod::Post
+            && uri.path() == reverie_contracts::plan_move_status::PREVIEW
+        {
+            return Some(reverie_contracts::plan_move_status::PREVIEW_RESPONSE_SECONDS + 5);
+        }
+        if self.method == RequestMethod::Post
+            && uri.path() == reverie_contracts::board_state::import::PATH
+        {
+            return Some(60);
+        }
+        if self.method == RequestMethod::Post && session_route(uri.path(), &[INPUT_SUFFIX]) {
+            let millis = self
+                .body
+                .and_then(input_wait_timeout)?
+                .clamp(u64::from(WAIT_MIN_MS), u64::from(WAIT_HARD_MAX_MS));
+            return Some(millis.div_ceil(1000) + WAIT_SUBMIT_GRACE_SECONDS + 20);
+        }
+        let wait = self.method == RequestMethod::Get
+            && session_route(uri.path(), &[WAIT_OUTPUT_SUFFIX, WAIT_SIGNAL_SUFFIX]);
+        wait.then(|| {
+            let millis = uri
+                .query()
+                .into_iter()
+                .flat_map(|query| query.split('&'))
+                .find_map(|pair| {
+                    pair.strip_prefix("timeout=")
+                        .and_then(|value| value.parse::<u32>().ok())
+                })
+                .unwrap_or(WAIT_HARD_MAX_MS)
+                .clamp(WAIT_MIN_MS, WAIT_HARD_MAX_MS);
+            u64::from(millis).div_ceil(1000) + 30
+        })
+    }
+}
+
+fn session_route(path: &str, suffixes: &[&str]) -> bool {
+    use reverie_contracts::terminal_api::SESSION_PREFIX;
+
+    path.strip_prefix(SESSION_PREFIX)
+        .and_then(|path| suffixes.iter().find_map(|suffix| path.strip_suffix(suffix)))
+        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+}
+
+fn input_wait_timeout(body: &str) -> Option<u64> {
+    let payload: serde_json::Value = serde_json::from_str(body).ok()?;
+    let waits = payload["wait"].as_array()?;
+    (!waits.is_empty()).then(|| {
+        payload["waitTimeout"]
+            .as_u64()
+            .unwrap_or(u64::from(reverie_contracts::terminal_api::WAIT_HARD_MAX_MS))
+    })
+}
+
+/// A sign-in reply. The Office returns a session only as a response cookie.
+pub struct SessionReply {
+    pub body: String,
+    /// Every `Set-Cookie` value of the final response, unparsed.
+    pub cookies: Vec<String>,
+}
+
+/// Send one sign-in request and return its body with the cookies it set.
+pub type SessionRequest = fn(OfficeRequest<'_>) -> std::result::Result<SessionReply, ReadError>;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RequestMethod {
     Get,
     Post,
     Patch,
+    Put,
+    Delete,
 }
 
 impl RequestMethod {
@@ -241,6 +429,8 @@ impl RequestMethod {
             Self::Get => "GET",
             Self::Post => "POST",
             Self::Patch => "PATCH",
+            Self::Put => "PUT",
+            Self::Delete => "DELETE",
         }
     }
 }
@@ -250,6 +440,11 @@ pub enum ReadError {
     Api(u16, String),
     Unavailable,
 }
+
+/// Feed the decoded body of an authenticated Office event stream to its client.
+/// The consumer returns false when it has finished.
+pub type WatchRequest =
+    fn(OfficeRequest<'_>, &mut dyn FnMut(&[u8]) -> bool) -> std::result::Result<(), ReadError>;
 
 impl ReadError {
     pub fn from_response(status: u16, body: &str) -> Self {
@@ -338,12 +533,14 @@ fn credentials(human: bool, origin: Origin<'_>) -> Result<Credentials> {
         return worker_credentials(session_id, token);
     }
     if human {
-        if io::stdin().is_terminal() || env::var_os("REVERIE_WORKER_IDENTITY_FILE").is_some() {
-            return Err(AUTH);
-        }
+        let cookie = match origin {
+            Origin::HostSession(saved) => saved.to_owned(),
+            _ if io::stdin().is_terminal() || sign_in::laptop_selected() => return Err(AUTH),
+            _ => human_cookie(io::stdin().lock())?,
+        };
         return Ok(Credentials {
             session: None,
-            headers: vec![("Cookie", human_cookie(io::stdin().lock())?)],
+            headers: vec![("Cookie", cookie)],
         });
     }
     let id = env::var("REVERIE_SESSION_ID").map_err(|_| AUTH)?;
@@ -353,7 +550,7 @@ fn credentials(human: bool, origin: Origin<'_>) -> Result<Credentials> {
 
 fn base_url(url: &str, worker: bool) -> Result<&str> {
     let invalid = if worker {
-        ("invalid_server", "Use the installed HTTP Office address")
+        ("invalid_server", "Use the installed Office address")
     } else {
         (
             "invalid_server",
@@ -373,7 +570,7 @@ fn base_url(url: &str, worker: bool) -> Result<&str> {
     }
     let local = matches!(uri.host(), Some("localhost" | "127.0.0.1" | "[::1]"));
     match (worker, uri.scheme_str()) {
-        (true, Some("http"))
+        (true, Some("http" | "https"))
             if base.len() <= 2048
                 && (authority.as_str() == authority.host()
                     || authority.port_u16().is_some_and(|port| port != 0)) => {}
@@ -387,13 +584,21 @@ fn base_url(url: &str, worker: bool) -> Result<&str> {
 fn connection(human: bool, origin: Origin<'_>) -> Result<(String, Credentials)> {
     let configured;
     let base = match &origin {
-        Origin::Host => {
+        Origin::Host | Origin::HostSession(_) => {
             configured = env::var("REVERIE_API_URL").unwrap_or_default();
             base_url(&configured, false)?
         }
         Origin::Worker { api_url, .. } => base_url(api_url, true)?,
     };
     Ok((base.to_owned(), credentials(human, origin)?))
+}
+
+fn request_origin(base: &str) -> Result<String> {
+    let uri: http::Uri = base.parse().map_err(|_| INVALID)?;
+    let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
+        return Err(INVALID);
+    };
+    Ok(format!("{scheme}://{authority}"))
 }
 
 fn chat_command(
@@ -405,12 +610,7 @@ fn chat_command(
 ) -> ExitCode {
     options.json = json;
     if options.shared_office && !human {
-        return chat_failure(
-            json,
-            "human_session",
-            "Pipe a human session with --session-stdin",
-            3,
-        );
+        return chat_failure(json, "human_session", HUMAN.1, 3);
     }
     if human && (options.unread || options.message.is_some()) {
         return chat_failure(
@@ -487,16 +687,40 @@ fn chat_failure(as_json: bool, code: &str, message: &str, status: u8) -> ExitCod
 
 fn run(
     args: &Args,
+    human: bool,
     origin: Origin<'_>,
     mut request: impl FnMut(OfficeRequest<'_>) -> std::result::Result<String, ReadError>,
 ) -> Result<(String, String)> {
-    if matches!(args.command, Action::People(_) | Action::Journal(_)) && !args.session_stdin {
-        return Err((
-            "human_required",
-            "Pipe an owner session with --session-stdin",
-        ));
+    if let Action::Plans {
+        command: Some(command),
+    } = &args.command
+    {
+        match command {
+            Plans::Moves { command } => {
+                return plan_moves::run(command.as_ref(), human, origin, request);
+            }
+            Plans::Profiles { command } => {
+                return plan_profiles::run(command.as_ref(), human, origin, request);
+            }
+            Plans::Login(action) => {
+                return plan_logins::run(action, human, origin, request);
+            }
+            Plans::Show { .. } | Plans::Allocations => (),
+        }
     }
-    let (base, Credentials { session, headers }) = connection(args.session_stdin, origin)?;
+    if matches!(
+        args.command,
+        Action::People(_)
+            | Action::Journal(_)
+            | Action::Board(board::Action::Waiting)
+            | Action::Plans {
+                command: Some(Plans::Allocations)
+            }
+    ) && !human
+    {
+        return Err(HUMAN);
+    }
+    let (base, Credentials { session, headers }) = connection(human, origin)?;
     if let Action::Board(board::Action::Card(card)) = &args.command
         && !matches!(card, board::Card::Show { .. })
     {
@@ -511,11 +735,32 @@ fn run(
         body: None,
     })
     .map_err(ReadError::without_message);
+    if matches!(origin, Origin::HostSession(_)) && matches!(outcome, Err(ReadError::Status(401))) {
+        return Err(sign_in::EXPIRED);
+    }
+    read_report(args, session.as_deref(), outcome)
+}
+
+fn read_report(
+    args: &Args,
+    session: Option<&str>,
+    outcome: std::result::Result<String, ReadError>,
+) -> Result<(String, String)> {
     let value = match outcome {
         Ok(text) if matches!(args.command, Action::Whoami) && session.is_none() => {
             return human_profile(&text);
         }
         Ok(text) if matches!(args.command, Action::People(_)) => return people::report(&text),
+        Ok(text)
+            if matches!(
+                args.command,
+                Action::Plans {
+                    command: Some(Plans::Allocations)
+                }
+            ) =>
+        {
+            return plan_allocations::report(&text);
+        }
         Ok(text) if matches!(args.command, Action::Journal(_)) => return journal::report(&text),
         Ok(text) if let Action::Board(command) = &args.command => {
             return board::report(command, args.json, &text);
@@ -567,8 +812,7 @@ fn run(
             ));
         }
     };
-    project(&args.command, session.as_deref(), &value["data"])
-        .map(|(data, text)| (data.to_string(), text))
+    project(&args.command, session, &value["data"]).map(|(data, text)| (data.to_string(), text))
 }
 
 fn office_read_path(action: &Action, worker: bool, json: bool) -> Result<String> {
@@ -579,6 +823,13 @@ fn office_read_path(action: &Action, worker: bool, json: bool) -> Result<String>
         (Action::Employees(_), _) => "/api/company",
         (Action::People(people::Action::List), _) => "/api/office/accounts",
         (Action::Whoami, false) => "/api/office/me",
+        (Action::Chat(Chat::DeliveryStatus), true) => reverie_contracts::chat_delivery_status::PATH,
+        (Action::Chat(Chat::DeliveryStatus), false) => {
+            return Err((
+                "employee_required",
+                "Delivery status requires a laptop identity",
+            ));
+        }
         (Action::Inbox, true) => {
             return Err((
                 "human_required",
@@ -597,6 +848,9 @@ fn project(action: &Action, session: Option<&str>, data: &Value) -> Result<(Valu
     }
     if let Action::Employees(command) = action {
         return employee::report(command, data);
+    }
+    if let Action::Chat(Chat::DeliveryStatus) = action {
+        return chat::delivery_report(data);
     }
     let listing = Rooms::deserialize(data).map_err(|_| INVALID)?;
     if listing.session.as_deref() != session {
@@ -646,6 +900,8 @@ pub fn entry(
     raw: impl Iterator<Item = OsString>,
     origin: Origin<'_>,
     request: impl FnMut(OfficeRequest<'_>) -> std::result::Result<String, ReadError>,
+    watch: Option<WatchRequest>,
+    session: Option<SessionRequest>,
 ) -> ExitCode {
     let argv: Vec<_> = std::iter::once(OsString::from("reverie"))
         .chain(raw)
@@ -659,29 +915,92 @@ pub fn entry(
         }
         Err(error) => error.exit(),
     };
+    if let Some(action) = sign_in::Command::of(&args.command) {
+        let options = sign_in::Options {
+            json: args.json,
+            piped: args.session_stdin,
+        };
+        return sign_in::command(action, options, origin, session);
+    }
+    // A piped session wins. Otherwise a human on the host uses the saved one.
+    let saved = match sign_in::saved(args.session_stdin, origin) {
+        Ok(saved) => saved,
+        Err((code, message)) => return chat_failure(args.json, code, message, 3),
+    };
+    let human = args.session_stdin || saved.is_some();
+    let origin = saved.as_deref().map_or(origin, Origin::HostSession);
+    dispatch(args, human, origin, request, watch)
+}
+
+fn dispatch(
+    args: Args,
+    human: bool,
+    origin: Origin<'_>,
+    request: impl FnMut(OfficeRequest<'_>) -> std::result::Result<String, ReadError>,
+    watch: Option<WatchRequest>,
+) -> ExitCode {
     if let Action::Chat(Chat::Read(options)) = args.command {
-        return chat_command(options, args.json, args.session_stdin, origin, request);
+        return chat_command(options, args.json, human, origin, request);
+    }
+    if let Action::Chat(Chat::Pins(options)) = args.command {
+        return chat_command(options.read(human), args.json, human, origin, request);
+    }
+    if let Action::Chat(Chat::Handle(options)) = args.command {
+        return chat::notice::handle(options, args.json, human, origin, request);
+    }
+    if let Action::Chat(Chat::Pending(options)) = args.command {
+        return chat::notice::pending(options, args.json, human, origin, request);
+    }
+    if let Action::Chat(Chat::Say(options)) = args.command {
+        return chat::say(options, args.json, human, origin, request);
+    }
+    if let Action::Chat(Chat::OpenDirect { session }) = args.command {
+        return chat::open_direct(&session, args.json, human, origin, request);
+    }
+    if let Action::Chat(Chat::ClearHistory { room }) = args.command {
+        return chat::clear_history(&room, args.json, human, origin, request);
+    }
+    if let Action::Journal(journal::Action::Brief { hook_event }) = args.command {
+        return journal::brief::command(args.json, hook_event, human, origin, request);
+    }
+    if let Action::Terminal(action) = args.command {
+        return terminal::entry(action, args.json, human, origin, request, watch);
     }
     if let Action::Board(board::Action::Track(action)) = &args.command {
-        return board::write::entry(
-            args.json,
-            args.session_stdin,
-            origin,
-            |base, headers, worker| board::track::run(action, base, headers, worker, request),
-        );
+        return board::write::entry(args.json, human, origin, |base, headers, worker| {
+            board::track::run(action, base, headers, worker, request)
+        });
     }
     if let Action::Board(board::Action::Decision(action)) = &args.command {
-        return board::write::entry(
-            args.json,
-            args.session_stdin,
-            origin,
-            |base, headers, worker| board::decision::run(action, base, headers, worker, request),
-        );
+        return board::write::entry(args.json, human, origin, |base, headers, worker| {
+            board::decision::run(action, base, headers, worker, request)
+        });
+    }
+    if let Action::Board(board::Action::Entries(action)) = &args.command {
+        return board::write::entry(args.json, human, origin, |base, headers, worker| {
+            board::entries::run(action, base, headers, worker, request)
+        });
+    }
+    if let Action::Board(board::Action::Notes(action)) = &args.command {
+        return board::write::entry(args.json, human, origin, |base, headers, worker| {
+            board::notes::run(action, base, headers, worker, request)
+        });
+    }
+    if let Action::Board(action) = &args.command
+        && let Some(files) = board::import::files(action)
+    {
+        return board::write::entry(args.json, human, origin, |base, headers, worker| {
+            board::import::run(&files, base, headers, worker, request)
+        });
     }
     let raw_result = matches!(args.command, Action::Plans { .. } | Action::Board(_));
-    let (text, code) = match run(&args, origin, request) {
+    report(run(&args, human, origin, request), args.json, raw_result)
+}
+
+fn report(result: Result<(String, String)>, json: bool, raw_result: bool) -> ExitCode {
+    let (text, code) = match result {
         Ok((data, text)) => (
-            match (args.json, raw_result) {
+            match (json, raw_result) {
                 (false, _) => text,
                 (true, true) => data,
                 (true, false) => format!(r#"{{"data":{data},"success":true,"version":1}}"#),
@@ -695,6 +1014,7 @@ pub fn entry(
                 code,
                 "refused"
                     | "authentication_required"
+                    | "session_expired"
                     | "human_required"
                     | "employee_missing"
                     | "employee_ambiguous"
@@ -703,7 +1023,7 @@ pub fn entry(
             } else {
                 4
             };
-            if !args.json {
+            if !json {
                 eprintln!("reverie: {message}");
                 return ExitCode::from(status);
             }
@@ -758,7 +1078,8 @@ mod tests {
         assert!(base_url("http://user@reverie:3000", true).is_err());
         assert!(base_url("http://reverie:99999", true).is_err());
         assert!(base_url("http://reverie:0", true).is_err());
-        assert!(base_url("https://reverie:3000", true).is_err());
+        assert!(base_url("https://reverie:3000", true).is_ok());
+        assert!(base_url("https://reverie:0", true).is_err());
     }
 
     #[test]

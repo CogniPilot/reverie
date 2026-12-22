@@ -1,6 +1,17 @@
 use super::*;
 
 #[test]
+fn waiting_uses_the_board_attention_endpoint_and_renders_the_server_order() {
+    let action = Action::Waiting;
+    assert_eq!(path(&action, true).unwrap(), WAITING_PATH);
+    let data = r#"{"count":2,"decisions":1,"polls":1,"items":[{"kind":"poll","key":"r:p","text":"Coffee?"},{"kind":"decision","key":"d-1","text":"Review"}]}"#;
+    let wrapper = format!(r#"{{"success":true,"data":{data}}}"#);
+    let (json, text) = report(&action, false, &wrapper).unwrap();
+    assert_eq!(data, json);
+    assert_eq!(text, "poll \"r:p\"  Coffee?\ndecision \"d-1\"  Review");
+}
+
+#[test]
 fn list_without_filters_uses_only_the_issue_endpoint() {
     let action = Action::List(Filters::default());
     assert_eq!(path(&action, false).unwrap(), "/api/board/issues");

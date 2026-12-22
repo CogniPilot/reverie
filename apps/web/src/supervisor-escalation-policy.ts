@@ -20,7 +20,8 @@
  */
 import { STOCK_CLIS } from './config/cli-registry/stock.js';
 import type { SupervisorReport } from './employee-supervisor.js';
-import { REBUILD_EFFECT, SUPERVISOR_GPU_RETURNED, type SupervisorCondition } from './employee-supervisor-policy.js';
+import { OWNER_DECISION_SCREEN, REBUILD_EFFECT, SUPERVISOR_GPU_RETURNED, type SupervisorCondition } from './employee-supervisor-policy.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
@@ -690,14 +691,7 @@ export function noEffectNotice(escalation: SupervisorEscalation, did: string, ot
 
 /** Remove what could be a secret, then clip. Codes, sentences and short phrases pass unchanged. */
 export function redact(text: string, max = 400): string {
-  const cleaned = text
-    .replace(/\b(?:sk|pk|rk|ghp|gho|ghs|ghu|github_pat|xox[abprs])[-_][A-Za-z0-9_-]{6,}/g, '[redacted]')
-    .replace(/\bBearer\s+\S+/gi, 'Bearer [redacted]')
-    .replace(/\b(password|passwd|secret|token|cookie|api[_-]?key|authorization)(\s*[:=]\s*)\S+/gi, '$1$2[redacted]')
-    .replace(/\b[A-Fa-f0-9]{32,}\b/g, '[redacted]')
-    .replace(/[A-Za-z0-9+/_-]{40,}={0,2}/g, '[redacted]')
-    .replace(/(?:\/home|\/root|~)\/[^\s'"]*/g, '[path]');
-  return clean(cleaned, max);
+  return nativeOffice().officeRedactDiagnostic(text, max);
 }
 
 function clean(text: string, max: number): string {
@@ -779,6 +773,9 @@ function briefRules(e: SupervisorEscalation): string[] {
     `- Retry what the office retries: POST /api/company/employees/${id}/wake (reverie agent wake-employee ${id}), POST /api/company/employees/${id}/reconnect (reverie agent reconnect-viewer ${id}), POST /api/company/employees/${id}/docker-continuation and …/docker-continuation/repair.`,
     `- Model: PUT /api/company/employees/${id}/model {model} (reverie agent model ${id} <model>). The office types /model only at an idle, empty composer.`,
     `- Input: POST /api/company/escalations/${e.id}/input {key: "compact" | "escape"} (reverie agent escalation input ${e.id} compact). Escape closes a menu or a limit prompt; it is refused while a turn runs.`,
+    ...(e.code === OWNER_DECISION_SCREEN
+      ? [`- Cross-account decision. If the escalation shows a decisionId, use reverie agent escalation copy-decision ${e.id} <decision-id> or POST /api/company/escalations/${e.id}/decision {decisionId, choice: "copy"}. Read again after each step.`]
+      : []),
     `- Rebuild the laptop: POST /api/company/escalations/${e.id}/rebuild (reverie agent escalation rebuild ${e.id}). The office does it between turns only, under its own limits (two a day, one an hour across the office). ${REBUILD_EFFECT}`,
     `- Plan: decide which plan is best for the owner. Read the plans above; if you do not know which is best, or what a plan costs or offers now, look the latest plans up on the providers' own pricing pages with your own web tools. Record your choice first: POST /api/company/escalations/${e.id}/plan-choice {accountId, reason, better?: {label, url, reason}} (reverie agent escalation plan-choice ${e.id} <account-id> --reason "…"). Only a signed-in subscription plan can be chosen: never one billed per use or with extra usage seen. If the best plan is one the office does not have, name it as "better" with a link to the provider's own page (${pricingDomains().join(', ')} only): the owner is told once, as a message from you, and you choose the best signed-in plan meanwhile. Then move the employee: POST /api/company/escalations/${e.id}/plan-move {accountId, reason} (reverie agent escalation plan-move ${e.id} <account-id> --reason "…"), only to the plan you recorded. The office moves them through its plan fallback, between turns, one move at a time, to a plan with room (below 80% of the five-hour window and 90% of the week). While another move of the office is in flight yours is queued (the answer says "queued"): that move ends by itself, you are told privately when it has, and you ask again then.`,
     `- Each step names its route. If your reverie client has no command for one, call the route itself with your laptop's own credential: reverie agent api <METHOD> <route> [--data '<json>'], for example reverie agent api POST /api/company/escalations/${e.id}/rebuild.`,

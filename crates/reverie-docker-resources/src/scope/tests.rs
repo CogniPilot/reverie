@@ -270,6 +270,15 @@ fn task_is_a_departure_only_once_a_later_listing_drops_it() {
     assert_eq!(listings.get(), 3);
 }
 #[test]
+fn task_whose_exit_is_slow_under_load_is_still_a_departure() {
+    let mut tree = Tree::new();
+    let scope = tree.bind().unwrap();
+    // Listed but unreadable through the first eight listings, as on a heavily loaded host.
+    let listings = tree.end_task("proc/77", 9);
+    scope.assert_current(&mut tree.files).unwrap();
+    assert_eq!(listings.get(), 9);
+}
+#[test]
 fn task_that_stays_listed_but_unreadable_refuses_naming_its_path_and_owner() {
     let mut tree = Tree::new();
     let scope = tree.bind().unwrap();
@@ -283,7 +292,7 @@ fn task_that_stays_listed_but_unreadable_refuses_naming_its_path_and_owner() {
         )
     );
     // One listing after each bounded pause, then no more.
-    assert_eq!(listings.get(), 5);
+    assert_eq!(listings.get(), 10);
 }
 #[test]
 fn exited_record_that_stays_listed_refuses() {

@@ -11,6 +11,7 @@ import type { Duplex } from 'node:stream';
 import { FakeFront, type FakeConnection } from './fake-front.js';
 import { responseBody, sseBody } from './http-body.js';
 import { encode } from '../../src/rust-front/frames.js';
+import { frontBinary } from '../helpers/front.js';
 
 const web = resolve(import.meta.dirname, '../..');
 const sleep = (ms: number) => new Promise((done) => setTimeout(done, ms));
@@ -370,7 +371,10 @@ function startProduction(port: number): Running {
   const home = mkdtempSync(join(tmpdir(), 'front-production-'));
   const child = spawn(
     process.execPath,
-    ['--import', 'tsx', 'src/index.ts', 'web', '--host', '127.0.0.1', '--port', String(port)],
+    [
+      '--import', 'tsx', '--import', './test/rust-front/fake-terminal-bootstrap.ts',
+      'src/index.ts', 'web', '--host', '127.0.0.1', '--port', String(port),
+    ],
     {
       cwd: web,
       env: { ...process.env, HOME: home, REVERIE_DATA_DIR: join(home, 'data'), REVERIE_FRONT_CHILD: '1' },
@@ -411,7 +415,7 @@ describe.runIf(process.platform !== 'win32')('production reverie web behind the 
     await running.channelEnded;
   }, 90_000);
 
-  it('refuses with 78 and serves nothing when the front is selected but not provided', async () => {
+  it('refuses with 78 and serves nothing when there is no front binary', async () => {
     const home = mkdtempSync(join(tmpdir(), 'front-production-'));
     const child = spawn(
       process.execPath,
@@ -422,8 +426,9 @@ describe.runIf(process.platform !== 'win32')('production reverie web behind the 
           ...process.env,
           HOME: home,
           REVERIE_DATA_DIR: join(home, 'data'),
-          REVERIE_NATIVE_FRONT: '1',
           REVERIE_NATIVE_FRONT_BIN: '',
+          // A checkout would otherwise start its own Cargo build of the front. This directory holds none.
+          CARGO_TARGET_DIR: join(home, 'no-build'),
         },
         stdio: ['ignore', 'ignore', 'pipe'],
       }
@@ -432,7 +437,9 @@ describe.runIf(process.platform !== 'win32')('production reverie web behind the 
     let stderr = '';
     child.stderr?.on('data', (chunk: Buffer) => (stderr += chunk.toString()));
     expect(await new Promise<number | null>((done) => child.on('exit', (code) => done(code)))).toBe(78);
+    expect(stderr).toMatch(/serves only behind its native front/);
     expect(stderr).toMatch(/REVERIE_NATIVE_FRONT_BIN/);
+    await expect(fetch('http://127.0.0.1:41204/api/status')).rejects.toThrow();
   }, 90_000);
 
   it('becomes the front in the same process, with its Node, entry and web arguments and a marked child', async () => {
@@ -453,7 +460,6 @@ describe.runIf(process.platform !== 'win32')('production reverie web behind the 
           ...process.env,
           HOME: home,
           REVERIE_DATA_DIR: join(home, 'data'),
-          REVERIE_NATIVE_FRONT: '1',
           REVERIE_NATIVE_FRONT_BIN: front,
         },
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -476,6 +482,10 @@ describe.runIf(process.platform !== 'win32')('production reverie web behind the 
       resolve(web, 'src/index.ts'),
       '--data-dir',
       join(home, 'data'),
+      '--tls-cert',
+      join(home, 'data', 'certs', 'server.crt'),
+      '--tls-key',
+      join(home, 'data', 'certs', 'server.key'),
       '--',
       'web',
       '--host',
@@ -485,6 +495,39 @@ describe.runIf(process.platform !== 'win32')('production reverie web behind the 
     ]);
     expect(report.child).toBe('1');
   }, 90_000);
+
+  it('serves a source run through the real front, and stops with it', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'front-production-'));
+    const child = spawn(
+      process.execPath,
+      ['--import', 'tsx', 'src/index.ts', 'web', '--host', '127.0.0.1', '--port', '41206'],
+      {
+        cwd: web,
+        env: { ...process.env, HOME: home, REVERIE_DATA_DIR: join(home, 'data'), REVERIE_NATIVE_FRONT_BIN: await frontBinary() },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      }
+    );
+    children.push(child);
+    let output = '';
+    const exited = new Promise<number | null>((done) => child.on('exit', (code) => done(code)));
+    const address = new Promise<string>((found, failed) => {
+      const read = (chunk: Buffer) => {
+        output += chunk.toString();
+        const at = /running at (http:\/\/127\.0\.0\.1:\d+)/.exec(output);
+        if (at) found(at[1]);
+      };
+      child.stdout?.on('data', read);
+      child.stderr?.on('data', read);
+      void exited.then((code) => failed(new Error(`reverie web exited ${code} before it served: ${output}`)));
+    });
+    const origin = await address;
+    // The TypeScript loader reached the front's child, which is the server that answers here.
+    const status = await fetch(`${origin}/api/status`);
+    expect(status.status).toBe(200);
+    child.kill('SIGTERM');
+    expect(await exited).toBe(0);
+    await expect(fetch(`${origin}/api/status`)).rejects.toThrow();
+  }, 120_000);
 
   it('exits 70 without closing when the channel faults', async () => {
     const running = startProduction(41203);

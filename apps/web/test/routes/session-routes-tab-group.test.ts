@@ -156,6 +156,7 @@ describe('create routes: tabGroupId through the real layout service', () => {
         getTabLayout: (owner: string) => layouts[owner] ?? null,
         getTabLayouts: () => ({ ...layouts }),
         getSessions: () => ({}),
+        staleSessionCandidates: () => [],
         getSessionOrder: () => [...order],
         commitTabLayoutProjection: (
           updates: Readonly<Record<string, TabLayout>>,

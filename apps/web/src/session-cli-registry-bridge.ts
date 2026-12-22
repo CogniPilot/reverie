@@ -39,7 +39,7 @@ import type {
   PiConfig,
 } from './types/session.js';
 
-import {workerHookSettings} from './worker-client-callback.js';
+import { boxedClaudeHookSettings } from './owner-auth/native-module.js';
 export interface SpawnBridgeOptions {
   /** Internal fixed capsule settings; never part of persisted provider recipes. */
   boxedWorkerHooks?:boolean;
@@ -62,6 +62,7 @@ export interface SpawnBridgeOptions {
   ompConfig?: OmpConfig;
   resumeSessionId?: string;
   claudeResumeCandidates?: readonly string[];
+  freshClaudeConversation?: string;
   effort?: EffortLevel;
   /** Claude advisor model; rides the same `--settings` JSON as ultracode (see buildAdvisorSettings). */
   advisorModel?: string;
@@ -181,6 +182,9 @@ function resolveGatesPassed(entry: CliEntry, resolveVersion: () => string | null
  * back to the local login-shell resolution" — shell has no CLI to template.
  */
 export function buildSpawnCommandFromRegistry(entry: CliEntry, options: SpawnBridgeOptions): string | undefined {
+  if (options.freshClaudeConversation !== undefined &&
+      startupAccountProfileForEntry(entry)?.name !== 'anthropic-local-account-v1')
+    throw Error('Fresh Claude launch requires the shipped launch protocol');
   if (entry.kind === 'shell' || entry.launch.variants.length === 0) return undefined;
 
   const params = buildParamsFromLegacyConfig(entry, legacyConfigFor(entry, options));
@@ -188,6 +192,7 @@ export function buildSpawnCommandFromRegistry(entry: CliEntry, options: SpawnBri
   const engineValues: EngineValues = {
     sessionId: options.sessionId,
     claudeResumeCandidates: options.claudeResumeCandidates,
+    freshClaudeConversation: options.freshClaudeConversation,
     // Allowlist-sanitized (Unicode letters/digits + ` . _ : -`, 64 chars), matching
     // buildNameCliArgs exactly — sanitizeCliSessionName is the injection guard for this
     // value, NOT the `quote: 'double'` escaping on the --name arg (which only makes an
@@ -227,7 +232,7 @@ export function buildSpawnCommandFromRegistry(entry: CliEntry, options: SpawnBri
     if (options.statusLineCommand) {
       settingsObj.statusLine = { type: 'command', command: options.statusLineCommand };
     }
-    if(options.boxedWorkerHooks)Object.assign(settingsObj,workerHookSettings());
+    if (options.boxedWorkerHooks) Object.assign(settingsObj, boxedClaudeHookSettings());
     engineValues.effortSettingsJson = JSON.stringify(settingsObj);
   }
 

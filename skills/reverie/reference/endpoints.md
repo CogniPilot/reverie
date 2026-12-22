@@ -414,8 +414,7 @@ differences that break copied code:
 
 ⚠️ `POST .../interactive` accepts `{"clearBreaker":true}`, which resets the **PTY-exit
 circuit breaker**. That breaker exists to stop a session that keeps crashing on spawn
-from being restarted forever, so clearing it re-arms a crash loop. Treat it like the
-respawn mutations: **only when the user explicitly asks**. Auto-restart and reattach
+from being restarted forever, so clearing it re-arms a crash loop. Use it **only when the user explicitly asks**. Auto-restart and reattach
 callers send no body at all.
 
 ### Input
@@ -468,8 +467,8 @@ this way (`approval-routes.ts:43`).
   interrupted claude may need a second one, so
   **read `terminal?tail=2000` after** rather than assuming, and confirm the composer is
   clean before sending the next real prompt.
-- The interrupted turn is still billed for the work it already did. Interrupt is
-  cheaper than respawn, which runs `/clear` and destroys the conversation.
+- The interrupted turn is still billed for the work it already did. Interrupt keeps
+  the conversation; `/clear` destroys it.
 
 ### Is it stuck? structured signals
 
@@ -508,16 +507,9 @@ Quirks that will bite you:
   not `message`/`detail`: a gather doing `.[].message` gets `null` for every event and
   reads as an empty timeline. `.summary.stats` carries token totals, active/idle
   milliseconds and `errorCount`/`warningCount`.
-- **The server already computes stuck-ness.** After 10 minutes in one state with no
-  change it appends one event `type:"state_stuck"`, `severity:"warning"`,
-  `details:"In state for N+ minutes"` (`run-summary.ts:37`, `:394-405`). ⚠️ Two limits:
-  it is latched **per state**, not per session (`stateStuckWarned` is reset to `false` on
-  every state change, `run-summary.ts:152`), so it fires at most once per state but can
-  fire repeatedly across a session, and its presence is not proof of a *current* stall;
-  and the "state" it watches is the
-  **respawn state machine's**, fed only by `RespawnController` transitions
-  (`respawn-event-wiring.ts:58`), so a plain worker with no respawn attached records no
-  state and can never warn. Absence is never evidence of health.
+- **The run summary does not report stuck-ness.** The `state_stuck` event belonged to the
+  retired respawn state machine and is no longer produced. Absence of a warning is never
+  evidence of health: compare `lastWorkingAt` and the terminal tail yourself.
 
 ### Usage limits
 
@@ -535,9 +527,6 @@ and send Esc + `continue` about two minutes after reset, keeping the conversatio
   8 KB of the terminal buffer once and arms only if the parsed reset time is still in
   the future (`session.ts:1079-1091`). If the limit footer has already scrolled out of
   that window, nothing arms and the call reports `resumeAt` absent.
-- ⚠️ **Respawn and Ralph are NOT the workaround.** A respawn cycle runs `/clear`, which
-  wipes the conversation you were waiting on. The server blocks respawn cycles while a
-  session is limit-paused for exactly that reason; do not route around it.
 - Claude-mode only, and it is a mutating call on the session's behavior: only for
   sessions you created, or when the user asked.
 

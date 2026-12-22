@@ -10,6 +10,7 @@ import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { bootstrap, issueServiceToken } from '../src/owner-auth/admin.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { callerOf, OWNER_COOKIE, SERVICE_HEADER } from '../src/owner-auth/policy.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { PublicationCredentialVault, type PublicationCredentialAudit } from '../src/publication-credentials.js';
@@ -46,7 +47,8 @@ describe('owner-managed PAT metadata and self-scoped material', () => {
     audit = []; auditHook = undefined;
     vault = new PublicationCredentialVault(join(root, 'vault'), { audit: async row => { audit.push({ ...row }); await auditHook?.(); } });
     app = Fastify(); await app.register(fastifyCookie);
-    registerOwnerRoutes(app, service, false);
+    registerOwnerRoutes(app, service);
+    registerConsoleSignIn(app, service, false);
     registerPublicationRoutes(app, ctx, {
       vault, verifiedOwner: ownerVerifier({ service, ctx }),
       agentSession: request => { const caller = callerOf(request, { service, ctx }); return caller.kind === 'agent' ? caller.session : undefined; },

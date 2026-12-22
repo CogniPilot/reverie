@@ -1,25 +1,21 @@
 /** Real owner-authenticated status and SSE from an isolated empty office; no workers. */
 import { randomBytes } from 'node:crypto';
 import * as fs from 'node:fs';
-import * as asyncFs from 'node:fs/promises';
+import * as stateFile from '../src/state-file-publication.js';
+import { StateFileWriteError } from '../src/state-file-publication.js';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createIsolatedOffice } from './helpers/isolated-office.js';
 
 const subscriptions = vi.hoisted(() => ({ stops: [] as Array<ReturnType<typeof vi.fn>> }));
-vi.mock('node:fs', async (original) => {
-  const actual = await original<typeof import('node:fs')>();
-  return { ...actual, renameSync: vi.fn(actual.renameSync) };
+vi.mock('../src/state-file-publication.js', async (original) => {
+  const actual = await original<typeof import('../src/state-file-publication.js')>();
+  return { ...actual, publishStateFile: vi.fn(actual.publishStateFile), saveStateFile: vi.fn(actual.saveStateFile) };
 });
-vi.mock('node:fs/promises', async (original) => {
-  const actual = await original<typeof import('node:fs/promises')>();
-  return { ...actual, rename: vi.fn(actual.rename) };
-});
+const writer = await vi.importActual<typeof import('../src/state-file-publication.js')>('../src/state-file-publication.js');
 
-beforeEach(async () => {
-  const sync = await vi.importActual<typeof import('node:fs')>('node:fs');
-  const asynchronous = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
-  vi.mocked(fs.renameSync).mockReset().mockImplementation(sync.renameSync);
-  vi.mocked(asyncFs.rename).mockReset().mockImplementation(asynchronous.rename);
+beforeEach(() => {
+  vi.mocked(stateFile.publishStateFile).mockReset().mockImplementation(writer.publishStateFile);
+  vi.mocked(stateFile.saveStateFile).mockReset().mockImplementation(writer.saveStateFile);
 });
 
 it('projects an actual publication hold immediately through authenticated status, SSE, and reconnect init', async () => {
@@ -44,9 +40,8 @@ it('projects an actual publication hold immediately through authenticated status
     },
   });
   const controller = new AbortController();
-  const deadline = setTimeout(() => controller.abort(), 10_000);
+  const deadline = setTimeout(() => controller.abort(), 20_000);
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  const original = (await vi.importActual<typeof import('node:fs')>('node:fs')).renameSync;
   try {
     const origin = office.origin();
     expect((await fetch(origin + '/api/status')).status).toBe(401);
@@ -149,7 +144,9 @@ it('projects an actual publication hold immediately through authenticated status
     const delayed = subscribe(cookie, nonceKey, oldNonce);
     let newer: ReadableStreamDefaultReader<Uint8Array> | undefined;
     try {
-      await entered;
+      await Promise.race([entered, delayed.then((response) => {
+        throw new Error(`Subscription returned ${response.status} before its handler was paused`);
+      })]);
       const successor = await fetch(
         origin + '/api/events?clientId=' + nonceKey + '&streamNonce=' + newNonce + '&sessions=successor-session',
         { headers: { cookie }, signal: controller.signal }
@@ -202,9 +199,9 @@ it('projects an actual publication hold immediately through authenticated status
     const store = getStore();
     const privateMarker = 'PRIVATE_STATE_EVIDENCE_' + randomBytes(8).toString('hex');
     store.setConfig({ stateFilePath: privateMarker });
-    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-      original(from, to);
-      throw new Error(privateMarker);
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args);
+      throw new StateFileWriteError(true, new Error(privateMarker));
     });
     await expect(store.commitCronWatch(() => {})).rejects.toMatchObject({ code: 'STATE_PUBLICATION_UNCONFIRMED' });
     const held = { version: 1, kind: 'unconfirmed' };
@@ -242,7 +239,7 @@ it('projects an actual publication hold immediately through authenticated status
     expect((await subscribe(otherCookie, freshKey)).status).toBe(204);
     expect((await subscribe(cookie, freshKey)).status).toBe(401);
   } finally {
-    vi.mocked(fs.renameSync).mockImplementation(original);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
     await reader?.cancel().catch(() => {});
     controller.abort();
     clearTimeout(deadline);
@@ -250,7 +247,7 @@ it('projects an actual publication hold immediately through authenticated status
   }
   expect(subscriptions.stops.length).toBeGreaterThan(0);
   expect(subscriptions.stops.every((stop) => stop.mock.calls.length === 1)).toBe(true);
-}, 30_000);
+}, 60_000);
 
 /** Actual Config API: owner auth, canonical StateStore and physical filesystem; no workers. */
 async function configOffice(onConfigRequest?: () => void) {
@@ -287,15 +284,14 @@ async function configOffice(onConfigRequest?: () => void) {
 
 it('refuses Config before memory mutation when the original state writer is already held', async () => {
   const x = await configOffice();
-  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
   try {
     const before = structuredClone(x.store.getConfig());
-    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-      actual.renameSync(from, to);
-      throw Error('Synthetic actual main-state rename answer lost');
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args);
+      throw new StateFileWriteError(true, new Error('Synthetic actual main-state rename answer lost'));
     });
     await expect(x.store.commitCronWatch(() => {})).rejects.toMatchObject({ code: 'STATE_PUBLICATION_UNCONFIRMED' });
-    const renames = vi.mocked(fs.renameSync).mock.calls.length;
+    const renames = vi.mocked(stateFile.publishStateFile).mock.calls.length;
     const response = await x.put({ maxConcurrentSessions: before.maxConcurrentSessions + 1 });
     const body = await response.json();
     expect(response.status).toBe(503);
@@ -312,35 +308,33 @@ it('refuses Config before memory mutation when the original state writer is alre
     expect((await diagnostic.json()).data.statePublication).toEqual({ version: 1, kind: 'unconfirmed' });
     expect(x.store.getConfig()).toEqual(before);
     expect(x.disk()).toEqual(before);
-    expect(vi.mocked(fs.renameSync).mock.calls).toHaveLength(renames);
+    expect(vi.mocked(stateFile.publishStateFile).mock.calls).toHaveLength(renames);
     await x.office.assertNoRunningIntent();
   } finally {
-    vi.mocked(fs.renameSync).mockImplementation(actual.renameSync);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
     await x.office.close();
   }
 }, 20_000);
 
 it('returns an unconfirmed Config failure for the first actual committed write with a lost acknowledgement', async () => {
   const x = await configOffice();
-  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
-  const realAsync = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
   const marker = 'PRIVATE_CONFIG_IO_EVIDENCE_' + randomBytes(12).toString('hex');
   let lost = false;
   const lose = () => {
     if (!lost) {
       lost = true;
-      throw Error(marker);
+      throw new StateFileWriteError(true, new Error(marker));
     }
   };
   try {
     const before = structuredClone(x.store.getConfig()),
       requested = before.maxConcurrentSessions + 1;
-    vi.mocked(fs.renameSync).mockImplementationOnce((from, to) => {
-      actual.renameSync(from, to);
+    vi.mocked(stateFile.publishStateFile).mockImplementationOnce((...args) => {
+      writer.publishStateFile(...args);
       lose();
     });
-    vi.mocked(asyncFs.rename).mockImplementationOnce(async (from, to) => {
-      await realAsync.rename(from, to);
+    vi.mocked(stateFile.saveStateFile).mockImplementationOnce(async (...args) => {
+      await writer.saveStateFile(...args);
       lose();
     });
     const response = await x.put({ maxConcurrentSessions: requested });
@@ -355,13 +349,13 @@ it('returns an unconfirmed Config failure for the first actual committed write w
     expect(body.success).toBe(false);
     expect(JSON.stringify(body)).not.toContain(marker);
     expect((await x.get()).status).toBe(503);
-    const count = vi.mocked(fs.renameSync).mock.calls.length + vi.mocked(asyncFs.rename).mock.calls.length;
+    const count = vi.mocked(stateFile.publishStateFile).mock.calls.length + vi.mocked(stateFile.saveStateFile).mock.calls.length;
     expect((await x.put({ maxConcurrentSessions: requested + 1 })).status).toBe(503);
-    expect(vi.mocked(fs.renameSync).mock.calls.length + vi.mocked(asyncFs.rename).mock.calls.length).toBe(count);
+    expect(vi.mocked(stateFile.publishStateFile).mock.calls.length + vi.mocked(stateFile.saveStateFile).mock.calls.length).toBe(count);
     await x.office.assertNoRunningIntent();
   } finally {
-    vi.mocked(fs.renameSync).mockImplementation(actual.renameSync);
-    vi.mocked(asyncFs.rename).mockImplementation(realAsync.rename);
+    vi.mocked(stateFile.publishStateFile).mockImplementation(writer.publishStateFile);
+    vi.mocked(stateFile.saveStateFile).mockImplementation(writer.saveStateFile);
     await x.office.close();
   }
 }, 20_000);
@@ -377,11 +371,11 @@ it('acknowledges Config only with the actual durable file and preserves unrelate
     expect(saved).toEqual({ ...before, maxConcurrentSessions: before.maxConcurrentSessions + 1 });
     expect(fs.existsSync(x.store['filePath'])).toBe(true);
     expect(x.disk()).toEqual(saved);
-    const partial = await x.put({ respawn: { enabled: !before.respawn.enabled } });
+    const partial = await x.put({ pollIntervalMs: before.pollIntervalMs + 100 });
     expect(partial.status).toBe(200);
     const partialBody = await partial.json(),
       merged = partialBody.data?.config ?? partialBody.config;
-    expect(merged).toEqual({ ...saved, respawn: { ...before.respawn, enabled: !before.respawn.enabled } });
+    expect(merged).toEqual({ ...saved, pollIntervalMs: before.pollIntervalMs + 100 });
     expect(x.disk()).toEqual(merged);
     expect(x.store.statePublicationHeld).toBe(false);
     await x.office.assertNoRunningIntent();
@@ -396,7 +390,6 @@ it('refuses a queued Config mutation when its original preceding writer becomes 
     received = resolve;
   });
   const x = await configOffice(received);
-  const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
   let enter!: () => void, release!: () => void;
   const entered = new Promise<void>((resolve) => {
       enter = resolve;
@@ -406,11 +399,11 @@ it('refuses a queued Config mutation when its original preceding writer becomes 
     });
   const before = structuredClone(x.store.getConfig());
   x.store.setConfig({ pollIntervalMs: before.pollIntervalMs + 1 });
-  vi.mocked(asyncFs.rename).mockImplementationOnce(async (from, to) => {
+  vi.mocked(stateFile.saveStateFile).mockImplementationOnce(async (...args) => {
     enter();
     await gate;
-    await actual.rename(from, to);
-    throw Error('Synthetic preceding writer acknowledgement lost');
+    await writer.saveStateFile(...args);
+    throw new StateFileWriteError(true, new Error('Synthetic preceding writer acknowledgement lost'));
   });
   const preceding = x.store.saveNowAsync();
   try {
@@ -429,7 +422,7 @@ it('refuses a queued Config mutation when its original preceding writer becomes 
   } finally {
     release();
     await preceding.catch(() => {});
-    vi.mocked(asyncFs.rename).mockImplementation(actual.rename);
+    vi.mocked(stateFile.saveStateFile).mockImplementation(writer.saveStateFile);
     await x.office.close();
   }
 }, 20_000);

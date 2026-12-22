@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import ts from 'typescript';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SubscriptionUsageReader } from '../src/subscription-usage.js';
@@ -83,25 +84,33 @@ describe('plan usage subscription boundary', () => {
     ).toEqual([]);
   });
 
-  it('a signed-out Claude reader never opens credentials or fetches', async () => {
-    vi.spyOn(fs, 'stat').mockResolvedValue({ mtimeMs: 123 } as Awaited<ReturnType<typeof fs.stat>>);
-    vi.spyOn(fs, 'access').mockResolvedValue(undefined);
-    const read = vi.spyOn(fs, 'readFile').mockRejectedValue(new Error('credential reads prohibited'));
-    const open = vi.spyOn(fs, 'open').mockRejectedValue(new Error('credential opens prohibited'));
-    const fetcher = vi.fn(() => {
-      throw new Error('network prohibited');
-    });
-    vi.stubGlobal('fetch', fetcher);
-    const reading = await new SubscriptionUsageReader('guard', async () => 'signed-out').read({
-      id: 'guard-claude',
-      label: 'guard',
-      provider: 'anthropic',
-      configDir: '/nonexistent/guard-claude',
-      openCodeDataDir: '/nonexistent/guard-opencode',
-    });
-    expect(reading).toMatchObject({ status: 'signed-out', usage: null });
-    expect(read).not.toHaveBeenCalled();
-    expect(open).not.toHaveBeenCalled();
-    expect(fetcher).not.toHaveBeenCalled();
+  it('keeps credential and provider access out of the JavaScript usage client', async () => {
+    const configDir = await fs.mkdtemp(join(tmpdir(), 'quota-boundary-'));
+    try {
+      const read = vi.spyOn(fs, 'readFile');
+      const open = vi.spyOn(fs, 'open');
+      const fetcher = vi.fn(() => {
+        throw new Error('network prohibited in usage client');
+      });
+      vi.stubGlobal('fetch', fetcher);
+      const reader = new SubscriptionUsageReader('guard');
+      const profile = {
+        id: 'guard-claude',
+        label: 'guard\ud800',
+        provider: 'anthropic' as const,
+        configDir,
+        openCodeDataDir: join(configDir, 'opencode'),
+      };
+      const reading = await reader.read(profile);
+      expect(reading).toMatchObject({ label: 'guard\ud800', status: 'signed-out', usage: null });
+      await expect(reader.refresh([profile])).resolves.toEqual({
+        readings: [reading], failed: 0, timedOut: false,
+      });
+      expect(read).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+      expect(fetcher).not.toHaveBeenCalled();
+    } finally {
+      await fs.rm(configDir, { recursive: true });
+    }
   });
 });

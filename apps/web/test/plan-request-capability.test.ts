@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { promises as fs } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { PlanRequestCapabilities, planRequestCapabilityFile } from '../src/plan-request-capability.js';
+import { PlanRequestCapabilities } from '../src/plan-request-capability.js';
 import { PlanRequestStore } from '../src/plan-request-store.js';
 import { agentPlanRequest, agentRequestPlanMove, agentPendingPlanMoves } from '../src/cli-plan-request.js';
 import type { AgentDeps } from '../src/cli-agent.js';
@@ -13,7 +13,7 @@ async function fixture() {
   directories.push(root);
   const capabilities = new PlanRequestCapabilities(join(root, 'private'));
   const value = { requestId: 'request', sessionId: 'source', nonce: 'a'.repeat(64) };
-  return { root, capabilities, value, file: planRequestCapabilityFile('source', 'request', capabilities.root) };
+  return { root, capabilities, value, file: join(capabilities.root, 'source', 'request.json') };
 }
 afterEach(async () => {
   vi.unstubAllEnvs();

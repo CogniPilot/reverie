@@ -123,19 +123,14 @@ describe('discarding a session whose pane never started', () => {
     expect(retryRefs).not.toBe(firstRefs);
   });
 
-  it('stops the run-summary tracker, whose interval would otherwise keep firing', async () => {
+  it('forgets the run-summary tracker', async () => {
     const session = buildSession();
     await internals.registerSessionWithLayout(session);
     await internals.setupSessionListeners(session);
-    const tracker = internals.runSummaryTrackers.get(SESSION_ID) as { stop: () => void };
-    expect(tracker).toBeDefined();
-    // Dropping the map entry is not enough: the tracker arms a setInterval in its
-    // constructor, and only stop() clears it, so a discard that merely forgot the
-    // entry would leave the timer running for the life of the process.
-    const stopped = vi.spyOn(tracker, 'stop');
+    // The tracker holds no timer of its own, so dropping the map entry releases it.
+    expect(internals.runSummaryTrackers.get(SESSION_ID)).toBeDefined();
 
     await internals.discardPartiallyBuiltSession(SESSION_ID);
-    expect(stopped).toHaveBeenCalled();
     expect(internals.runSummaryTrackers.has(SESSION_ID)).toBe(false);
   });
 

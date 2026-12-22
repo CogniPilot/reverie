@@ -4,7 +4,7 @@ import { RouteChannel } from './channel.js';
 import { isAbsolute } from 'node:path';
 import { envValue } from '../config/reverie-env.js';
 import { ApiErrorCode, httpStatusForErrorCode } from '../types/api.js';
-import { isExecutableRegularFile } from '../utils/cli-executable-resolver.js';
+import { isExecutableRegularFile } from '../utils/executable-file.js';
 import { CHANNEL_DIRECTORY, OWNER_CHALLENGE, OWNER_SERVICE, SETTINGS, SUBSCRIPTION_PROFILES, type Media } from './frames.js';
 
 /** 200, 400, 500 and every status the error-code table maps to, ascending. */

@@ -1,5 +1,4 @@
-/** Client limits and fallback text for the Office memory brief. */
-export const MEMORY_BRIEF_MAX = 1800;
+/** Fallback text when the installed startup hook cannot reach the Office client. */
 export const MEMORY_BRIEF_UNREADABLE =
   'Your memory: your memory brief could not be read at session start, so do not act on what you think you remember of earlier work. Say that your memory is unavailable; your journal is still on the office server, so check it again with `reverie agent journal recall "<topic>"` before relying on an earlier decision.';
 /** The same, on a laptop whose reverie CLI predates the journal: it names the gap instead of a command that is not there. */

@@ -16,7 +16,7 @@ describe('owner stop journal', () => {
     recordOwnerStop('session-1', { fence: FENCE, notAfter: 1_793_400_000_000 });
     expect(statSync(dir).mode & 0o777).toBe(0o700);
     expect(statSync(join(dir, 'session-1.json')).mode & 0o777).toBe(0o600);
-    expect(readdirSync(dir)).toEqual(['session-1.json']); // no temporary file left behind
+    expect(readdirSync(dir).sort()).toEqual(['.owner-stops.lock', 'session-1.json']);
     useOwnerStopJournal(dir);
     expect(ownerStopPending('session-1')).toBe(true);
     expect(pendingOwnerStops()).toEqual([['session-1', { fence: FENCE, notAfter: 1_793_400_000_000 }]]);
@@ -29,7 +29,7 @@ describe('owner stop journal', () => {
     expect(clearOwnerStop('session-1', FENCE)).toBe(true);
     useOwnerStopJournal(dir);
     expect(ownerStopPending('session-1')).toBe(false);
-    expect(readdirSync(dir)).toEqual([]);
+    expect(readdirSync(dir)).toEqual(['.owner-stops.lock']);
   });
 
   it('still holds a session whose record cannot be read, with no fence to settle', () => {
@@ -37,6 +37,9 @@ describe('owner stop journal', () => {
     writeFileSync(join(dir, 'session-1.json'), '{not json');
     useOwnerStopJournal(dir);
     expect(pendingOwnerStops()).toEqual([['session-1', { fence: '', notAfter: 0 }]]);
+    expect(clearOwnerStop('session-1', '')).toBe(false);
+    expect(ownerStopPending('session-1')).toBe(true);
+    expect(() => recordOwnerStop('session-1', { fence: FENCE, notAfter: 2 })).toThrow();
   });
 
   it('refuses a record it could not settle or name safely', () => {

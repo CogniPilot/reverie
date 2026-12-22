@@ -30,7 +30,7 @@ export async function run(){
   const Fastify=require('fastify'),cookie=require('@fastify/cookie');
   const {isCapabilityRequest}=await load('web/middleware/auth.js');
   const {OwnerAuthStore}=await load('owner-auth/store.js'),{OwnerAuthService}=await load('owner-auth/service.js');
-  const {registerOwnerPolicy,OWNER_COOKIE}=await load('owner-auth/policy.js'),{registerOwnerRoutes}=await load('owner-auth/routes.js');
+  const {registerOwnerPolicy,OWNER_COOKIE}=await load('owner-auth/policy.js');
   const {ownerVerifier}=await load('owner-auth/marks.js');
   const {ChatroomService}=await load('chatroom-service.js'),{registerChatroomRoutes}=await load('web/routes/chatroom-routes.js');
   const {ChatFileStore}=await load('chatroom-files.js'),{agentMessage}=await load('chatroom-agent-message.js');
@@ -43,7 +43,7 @@ export async function run(){
   const app=Fastify();await app.register(cookie);
   const owner=new OwnerAuthService({store:new OwnerAuthStore(path.join(root,'owner-auth.json')),auditFile:path.join(root,'owner-audit.jsonl'),setupEnabled:true});
   const relations={known:id=>sessions.has(id),related:(a,b)=>a===b,coordinated:()=>false,upward:()=>false,keeper:()=>false,admin:()=>false};
-  registerOwnerPolicy(app,{service:owner,ctx,relations,isCapabilityRequest:req=>isCapabilityRequest(req,'')});registerOwnerRoutes(app,owner,false);
+  registerOwnerPolicy(app,{service:owner,ctx,relations,isCapabilityRequest:req=>isCapabilityRequest(req,'')});
   const verified=ownerVerifier({service:owner,ctx});
   const service=new ChatroomService({file:path.join(root,'instance','chatrooms.json'),getSession:id=>sessions.get(id),broadcast:()=>{}});
   await service.init();
@@ -52,8 +52,9 @@ export async function run(){
   await app.ready();
   const secret='Fixture-'+randomBytes(24).toString('hex');
   const browser={host:'localhost',origin:'http://localhost'};
-  const setup=await app.inject({method:'POST',url:'/api/owner/setup',headers:browser,payload:{username:'fixture-owner',password:secret,confirmation:secret}});
-  assert.equal(setup.statusCode,200);const cookieValue=setup.cookies.find(c=>c.name===OWNER_COOKIE)?.value;assert(cookieValue);
+  // The console serves no sign-in route: the Rust front does. This app has no front, so its fixture owner
+  // claims the account at the same account service the policy below reads.
+  const cookieValue=await owner.setup('fixture-owner',secret,secret,'127.0.0.1');assert(cookieValue);
   const headers={...browser,cookie:OWNER_COOKIE+'='+cookieValue};
   const create=async name=>{
     const response=await app.inject({method:'POST',url:'/api/chatrooms',headers,payload:{name,members:[{sessionId:sid}]}});

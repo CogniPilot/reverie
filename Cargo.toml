@@ -7,7 +7,7 @@ resolver = "3"
 
 [workspace.package]
 edition = "2024"
-license = "MIT"
+license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
@@ -40,6 +40,8 @@ http = "1.4"
 hyper = { version = "1.12", default-features = false, features = ["client", "server", "http1"] }
 hyper-util = { version = "0.1.21", default-features = false, features = ["tokio"] }
 http-body-util = "0.1.5"
+futures-util = { version = "0.3", default-features = false, features = ["sink"] }
+tokio-tungstenite = { version = "0.30", default-features = false }
 html5ever = "0.40.1"
 bytes = "1.11"
 tokio = { version = "1.50", default-features = false, features = ["rt", "rt-multi-thread", "time", "net", "io-util", "process", "signal", "sync", "macros"] }
@@ -54,6 +56,8 @@ unicode-width = "0.2"
 unicode-properties = { version = "=0.1.5", default-features = false, features = ["general-category"] }
 # Keep chat icon segmentation on Unicode 17, matching the packaged Node ICU.
 unicode-segmentation = "=1.13.2"
+icu_collator = "=2.4.0"
+icu_locale_core = "=2.4.0"
 idna = "=1.1.0"
 rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
 rustls-platform-verifier = "0.7.1"
@@ -62,15 +66,19 @@ getrandom = "=0.2.17"
 uuid = { version = "=1.18.1", default-features = false }
 reverie-core = { path = "crates/reverie-core" }
 reverie-contracts = { path = "crates/reverie-contracts" }
+reverie-routes = { path = "crates/reverie-routes" }
 reverie-store = { path = "crates/reverie-store" }
 reverie-time-zone = { path = "crates/reverie-time-zone" }
 reverie-host = { path = "crates/reverie-host" }
 reverie-worker-client = { path = "crates/reverie-worker-client" }
+reverie-worker-client-manifest = { path = "crates/reverie-worker-client-manifest" }
 reverie-application = { path = "crates/reverie-application" }
 reverie-deployment = { path = "crates/reverie-deployment" }
 reverie-diagnostics = { path = "crates/reverie-diagnostics" }
+reverie-agent-cli = { path = "crates/reverie-agent-cli" }
 reverie-office-cli = { path = "crates/reverie-office-cli" }
 reverie-owner-sessions = { path = "crates/reverie-owner-sessions" }
+reverie-pane-activity = { path = "crates/reverie-pane-activity" }
 reverie-elf-bundle = { path = "crates/reverie-elf-bundle" }
 
 # Derived from CogniPilot/rumoca 0bab7e08c42dced38488abd298a4b9bb77d2b0cc.
@@ -94,6 +102,10 @@ pub_use = "allow"
 pub_with_shorthand = "allow"
 pub_without_shorthand = "allow"
 missing_enforced_import_renames = "deny"
+
+# Exercise the installed password cost within the real Office auth deadline.
+[profile.test.package.scrypt]
+opt-level = 3
 
 [profile.release]
 panic = "abort"

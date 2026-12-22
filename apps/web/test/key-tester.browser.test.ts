@@ -3,6 +3,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 describe('Key tester in a real browser', () => {
   let server: WebServer;
   let browser: Browser;
@@ -10,7 +11,7 @@ describe('Key tester in a real browser', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     browser = await chromium.launch({ headless: true });
     page = await browser.newPage();
     await page.goto(`http://localhost:${server.boundPort}`, { waitUntil: 'domcontentloaded' });

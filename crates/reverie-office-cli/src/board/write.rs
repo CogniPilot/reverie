@@ -117,6 +117,34 @@ impl<'a, Send: FnMut(OfficeRequest<'_>) -> SendResult> Client<'a, Send> {
             send,
         }
     }
+
+    pub(in crate::board) fn json_call(
+        &mut self,
+        method: RequestMethod,
+        path: &str,
+        body: Option<&str>,
+    ) -> std::result::Result<Output, String> {
+        if body.is_some() {
+            self.add_origin().map_err(message)?;
+        }
+        let raw = self.request(method, path, body).map_err(refusal)?;
+        let Reply {
+            success: true,
+            data,
+        } = serde_json::from_str(&raw).map_err(|_| message(INVALID))?
+        else {
+            return Err(message(INVALID));
+        };
+        let text = serde_json::from_str::<Wire>(data.get())
+            .ok()
+            .and_then(|value| serde_json::to_string_pretty(&value).ok())
+            .unwrap_or_else(|| data.get().to_owned());
+        Ok(Output {
+            data: data.get().to_owned(),
+            text,
+            warning: None,
+        })
+    }
     fn execute(&mut self, card: &Card) -> Result<(String, String)> {
         let (id, body) = match card {
             Card::Add(add) => (None, Wire::Object(self.add_body(add)?).to_string()),
@@ -227,12 +255,8 @@ impl<'a, Send: FnMut(OfficeRequest<'_>) -> SendResult> Client<'a, Send> {
     }
 
     pub(in crate::board) fn add_origin(&mut self) -> Result<()> {
-        let uri: http::Uri = self.base.parse().map_err(|_| INVALID)?;
-        let (Some(scheme), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
-            return Err(INVALID);
-        };
         self.headers
-            .push(("Origin", format!("{scheme}://{authority}")));
+            .push(("Origin", crate::request_origin(self.base)?));
         Ok(())
     }
 

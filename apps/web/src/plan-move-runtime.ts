@@ -13,7 +13,7 @@ import {
   type PlanMoveRecord,
   type PlanMoveWaitingAt,
 } from './plan-move.js';
-import { describeStartupScreen, nameProviderScreen, startupScreenStatus } from './session-first-run-screens.js';
+import { describeStartupScreen, observeStartupScreen } from './session-first-run-screens.js';
 import { planMoveHarness, planMoveLaunch, runtimeRefreshDigest } from './plan-move-launch.js';
 import { composerReadyMark } from './cli-agent.js';
 import { claudeComposerIsReady } from './plan-move-composer.js';
@@ -42,10 +42,8 @@ export interface PlanMoveResourceRuntime {
     launch: Readonly<ReturnType<typeof planMoveLaunch>>
   ): Promise<{ sessionId: string; launchKey: object }>;
   prepare(launchKey: object, record: Readonly<PlanMoveRecord>): Promise<void>;
-  /** Concrete native providers must stop the exact claimed old incarnation.
-   * An omitted legacy adapter remains representable, but cannot stop a source
-   * through an ordinary Session cleanup fallback. */
-  stopSource?(launchKey: object, record: Readonly<PlanMoveRecord>): Promise<void>;
+  /** Stop the exact claimed source incarnation under the native operation. */
+  stopSource(launchKey: object, record: Readonly<PlanMoveRecord>): Promise<void>;
   start(launchKey: object, record: Readonly<PlanMoveRecord>): Promise<void>;
   verify(launchKey: object, record: Readonly<PlanMoveRecord>): Promise<() => unknown>;
   finalize?(launchKey: object, record: Readonly<PlanMoveRecord>): Promise<void>;
@@ -107,13 +105,13 @@ export function planMoveExecutor(runtime: PlanMoveRuntime, owner?: string): Plan
   const ownerAuthority = supplied?.ownerAuthority;
   const resources =
     supplied &&
-    ['reserve', 'prepare', 'start', 'verify'].every(
+    ['reserve', 'prepare', 'stopSource', 'start', 'verify'].every(
       (key) => typeof supplied[key as keyof PlanMoveResourceRuntime] === 'function'
     )
       ? Object.freeze({
           reserve: supplied.reserve.bind(supplied),
           prepare: supplied.prepare.bind(supplied),
-          stopSource: supplied.stopSource?.bind(supplied),
+          stopSource: supplied.stopSource.bind(supplied),
           start: supplied.start.bind(supplied),
           verify: supplied.verify.bind(supplied),
           finalize: supplied.finalize?.bind(supplied),
@@ -164,11 +162,11 @@ export function planMoveExecutor(runtime: PlanMoveRuntime, owner?: string): Plan
     employee: (row: { id: string; sessionId?: string }) => boolean
   ): PlanMoveWaitingAt | undefined => {
     if (typeof text !== 'string') return undefined;
-    const reading = nameProviderScreen(text, { composerMark: composerReadyMark(mode) });
-    if (!reading) return undefined;
+    const status = observeStartupScreen(text, { composerMark: composerReadyMark(mode) });
+    if (!status) return undefined;
     const name = runtime.company.view(owner).employees.find(employee)?.name;
     // This path reads the pane itself and does not ask the session whether its scan is still running.
-    return { who: name ? `${name}'s new session` : 'The new session', ...startupScreenStatus(reading, false) };
+    return { who: name ? `${name}'s new session` : 'The new session', ...status };
   };
   const policy = (current: ReturnType<typeof session>) => ({
     claudeMode: current.claudeMode,
@@ -645,7 +643,7 @@ export function planMoveExecutor(runtime: PlanMoveRuntime, owner?: string): Plan
       if (!createdCandidates.has(id)) assertAuthorized();
       const resource = [...resourceCandidates.values()].find((state) => state.input.sessionId === id);
       if (resource) {
-        if (!resources?.stopSource || !resource.prepared || resource.stopRequested)
+        if (!resources || !resource.prepared || resource.stopRequested)
           throw new PlanMoveError('The protected resource source-stop operation is unavailable or already attempted');
         resourceTarget(resource.prepared);
         resource.stopRequested = true;

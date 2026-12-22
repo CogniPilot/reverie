@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Fastify from 'fastify';
 import cookie from '@fastify/cookie';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { CompanyStore } from '../src/company-store.js';
 import { EmployeeSchema } from '../src/company-types.js';
 import { EmployeeRecoveryApproval } from '../src/employee-recovery-operation.js';
@@ -32,6 +32,8 @@ import { relations } from '../src/owner-auth/relations.js';
 import { registerAuthMiddleware, registerHostGuard } from '../src/web/middleware/auth.js';
 import * as storage from 'node:fs/promises';
 import { dataPath } from '../src/config/instance.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
+import { lostMuxPublicationReceipt } from './helpers/mux-metadata-faults.js';
 
 const hostRoot = vi.hoisted(() => ({ uid: 0, mode: undefined as number | undefined }));
 vi.mock('node:fs', async (original) => {
@@ -44,17 +46,7 @@ vi.mock('node:fs', async (original) => {
   };
 });
 
-vi.mock('node:fs/promises', async (original) => {
-  const actual = await original<typeof import('node:fs/promises')>();
-  return { ...actual, rename: vi.fn(actual.rename), open: vi.fn(actual.open) };
-});
-
 const cleanup: Array<() => unknown> = [];
-beforeEach(async () => {
-  const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
-  vi.mocked(storage.rename).mockReset().mockImplementation(actual.rename);
-  vi.mocked(storage.open).mockReset().mockImplementation(actual.open);
-});
 afterEach(async () => {
   vi.restoreAllMocks();
   for (const close of cleanup.splice(0).reverse()) await close();
@@ -305,22 +297,16 @@ async function fixture(
       attached: false,
       createdAt: 1,
     });
-    const originalStorage = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
-    let faulted = false;
-    vi.mocked(storage.rename).mockImplementation(async (...args) => {
-      await originalStorage.rename(...args);
-      if (args[1] === dataPath('mux-sessions.json')) {
-        faulted = true;
-        throw Error('Synthetic original metadata rename answer lost');
-      }
-    });
+    const native = nativeOffice();
+    const publish = native.officePublishMuxMetadata;
+    const publication = vi.spyOn(native, 'officePublishMuxMetadata')
+      .mockImplementationOnce(lostMuxPublicationReceipt(publish));
     try {
       await expect(manager.publishCurrentSessionMetadata()).rejects.toThrow('Mux metadata publication is unconfirmed');
     } finally {
-      vi.mocked(storage.rename).mockImplementation(originalStorage.rename);
+      publication.mockRestore();
     }
-    expect(faulted).toBe(true);
-    expect(JSON.parse(await originalStorage.readFile(dataPath('mux-sessions.json'), 'utf8'))[0].sessionId).toBe(
+    expect(JSON.parse(await storage.readFile(dataPath('mux-sessions.json'), 'utf8'))[0].sessionId).toBe(
       targetSid
     );
     const status = manager.getMuxMetadataPublicationStatus();
@@ -569,30 +555,20 @@ it.each(['basic', 'multiuser'] as const)(
   }
 );
 
-it('rechecks actual recovery permission after metadata file sync before publishing the repair', async () => {
+it('rechecks actual recovery permission inside the native metadata repair', async () => {
   const f = await fixture('metadata', 'basic');
   const before = await storage.readFile(dataPath('mux-sessions.json'), 'utf8');
   const original = f.manager?.getMuxMetadataPublicationStatus();
-  const actual = await vi.importActual<typeof import('node:fs/promises')>('node:fs/promises');
+  const native = nativeOffice();
+  const publish = native.officePublishMuxMetadata;
   let revoked = false;
-  vi.mocked(storage.open).mockImplementation(async (...args) => {
-    const file = await actual.open(...args);
-    if (
-      !revoked &&
-      typeof args[0] === 'string' &&
-      args[0].startsWith(dataPath('mux-sessions.json') + '.') &&
-      args[1] === 'wx'
-    ) {
-      const sync = file.sync.bind(file);
-      vi.spyOn(file, 'sync').mockImplementationOnce(async () => {
-        await sync();
-        await f.store.update((state) => {
-          state.employees.find((employee) => employee.id === sourceId)!.permissions.recoverEmployees = false;
-        });
-        revoked = true;
-      });
-    }
-    return file;
+  vi.spyOn(native, 'officePublishMuxMetadata').mockImplementationOnce(async (root, json, current) => {
+    expect(current?.()).toBe(true);
+    await f.store.update((state) => {
+      state.employees.find((employee) => employee.id === sourceId)!.permissions.recoverEmployees = false;
+    });
+    revoked = true;
+    return publish(root, json, current);
   });
   expect((await f.send()).statusCode).toBe(409);
   expect(revoked).toBe(true);

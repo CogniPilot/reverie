@@ -25,6 +25,7 @@ import {expertRuntimeRecipe} from '../src/expert-runtime-recipe.js';
 import {OwnerAuthStore} from '../src/owner-auth/store.js';
 import {OwnerAuthService} from '../src/owner-auth/service.js';
 import {registerOwnerRoutes} from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import {ResourceNativeClient} from '../src/resource-native-client.js';
 import {ResourceReplacementController, registerResourceReplacementRoutes} from '../src/resource-replacement-controller.js';
 import {buildSpawnCommand} from '../src/tmux-manager.js';
@@ -71,6 +72,11 @@ beforeEach(async () => {
   child = spawn(process.execPath, ['-e', 'setInterval(()=>{},1000)'], {stdio: 'ignore'});
   await once(child, 'spawn');
   const mux = new Proxy({backend: 'tmux',
+    // The controlled port supplies a rendered pane and an acknowledged launch.
+    // Leave optional local tmux facilities absent, as an adapter may do.
+    capturePaneTextAsync: undefined,
+    inputRegistration: undefined,
+    clearLocalProviderHooks: undefined,
     getSession: (id: string) => options.get(id),
     isPaneDead: (name: string) => ![...options.values()].some(row => row.muxName === name),
     readPaneLiveness: async (name: string): Promise<PaneLiveness> => {
@@ -122,7 +128,12 @@ beforeEach(async () => {
   sessions.set(source.id, source);
   options.set(source.id, {sessionId: source.id, muxName: 'source-pane', pid: child.pid!, createdAt: 1,
     workingDir: directory, mode: 'codex', attached: false});
-  chat = new ChatroomService({file: join(directory, 'chat.json'), getSession: id => sessions.get(id), broadcast: () => {}});
+  chat = new ChatroomService({
+    file: join(directory, 'chat.json'),
+    database: join(directory, 'chat.db'),
+    getSession: id => sessions.get(id),
+    broadcast: () => {},
+  });
   await chat.init(); chat.delivery.stop();
   companyStore = new CompanyStore(join(directory, 'company.json')); await companyStore.init();
   company = new CompanyService(companyStore, {getSession: id => sessions.get(id),
@@ -223,14 +234,14 @@ beforeEach(async () => {
   });
   await new Promise<void>(resolve => server.listen(path, resolve)); await chmod(path, 0o600);
   vi.stubEnv('REVERIE_WORKER_SOCKET', path);
-  app = Fastify(); await app.register(cookie); registerOwnerRoutes(app, auth, false);
+  app = Fastify(); await app.register(cookie); registerOwnerRoutes(app, auth); registerConsoleSignIn(app, auth, false);
   controller = new ResourceReplacementController(app, auth, company, plans, chat, moves, journal, port, mux, path);
   registerResourceReplacementRoutes(app, controller);
   restartController = async options => {
     controller.close(); await app.close();
     journal = new PlanMoveStore(join(directory, 'plan-moves.json'));
     moves = new PlanMoves({load: () => journal.load(), save: rows => journal.save(rows)} as PlanMovePort);
-    app = Fastify(); await app.register(cookie); registerOwnerRoutes(app, auth, false);
+    app = Fastify(); await app.register(cookie); registerOwnerRoutes(app, auth); registerConsoleSignIn(app, auth, false);
     controller = new ResourceReplacementController(app, auth, company, plans, chat, moves, journal, port, mux,
       options ? options.socket : path);
     registerResourceReplacementRoutes(app,controller);

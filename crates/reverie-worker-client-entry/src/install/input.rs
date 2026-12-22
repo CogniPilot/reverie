@@ -9,8 +9,12 @@ use std::{
 };
 pub(super) const LIMIT: usize = 2048;
 pub(super) fn read() -> Result<Vec<u8>> {
+    validate(read_bounded(LIMIT + 1, Duration::from_secs(3))?)
+}
+
+pub(crate) fn read_bounded(limit: usize, wait: Duration) -> Result<Vec<u8>> {
     let input = std::io::stdin();
-    let end = Instant::now() + Duration::from_secs(3);
+    let end = Instant::now() + wait;
     let mut bytes = Vec::new();
     loop {
         let remaining = end.saturating_duration_since(Instant::now());
@@ -32,11 +36,11 @@ pub(super) fn read() -> Result<Vec<u8>> {
             break;
         }
         bytes.extend_from_slice(&chunk[..count]);
-        if bytes.len() > LIMIT + 1 {
+        if bytes.len() > limit {
             return Err(Failure::refused("stdin-bound"));
         }
     }
-    validate(bytes)
+    Ok(bytes)
 }
 fn validate(mut bytes: Vec<u8>) -> Result<Vec<u8>> {
     if bytes.last() == Some(&b'\n') {

@@ -19,7 +19,7 @@ in pkgs.rustPlatform.buildRustPackage (engine // {
   meta = {
     description = "Local Kokoro speech service using native ONNX Runtime and eSpeak NG";
     mainProgram = "reverie-kokoro";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
   };
 })

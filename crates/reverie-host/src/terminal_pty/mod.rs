@@ -1,6 +1,10 @@
 //! An owned Linux PTY resource. Its descriptors provide no installing-broker,
 //! session, container, process-start or admission permission.
+mod attachment;
 mod native;
+mod window;
+pub use attachment::{AttachClient, AttachedTerminal, TerminalIo};
+pub use window::resize_console_client;
 #[cfg(test)]
 mod test_hooks;
 use nix::{
@@ -74,6 +78,10 @@ pub struct OwnedPty {
 }
 impl OwnedPty {
     pub fn open(size: TerminalSize) -> Result<Self, PtyError> {
+        Self::open_with_mode(size, true)
+    }
+
+    fn open_with_mode(size: TerminalSize, raw: bool) -> Result<Self, PtyError> {
         let flags = OFlag::O_RDWR | OFlag::O_NOCTTY | OFlag::O_CLOEXEC | OFlag::O_NONBLOCK;
         let master = pty::posix_openpt(flags).map_err(|error| PtyError::primary(error.into()))?;
         let mut owned = Self {
@@ -81,19 +89,21 @@ impl OwnedPty {
             slave: None,
             slave_close_uncertain: false,
         };
-        if let Err(primary) = owned.prepare(size) {
+        if let Err(primary) = owned.prepare(size, raw) {
             return Err(owned.finish(Some(primary)).expect_err("preparation failed"));
         }
         Ok(owned)
     }
-    fn prepare(&mut self, size: TerminalSize) -> io::Result<()> {
+    fn prepare(&mut self, size: TerminalSize, raw: bool) -> io::Result<()> {
         pty::grantpt(&self.master)?;
         pty::unlockpt(&self.master)?;
         self.slave = Some(native::peer(self.master.as_fd())?);
         let slave = self.slave.as_ref().expect("owned new peer");
-        let mut mode = termios::tcgetattr(slave)?;
-        python_raw(&mut mode);
-        termios::tcsetattr(slave, SetArg::TCSAFLUSH, &mode)?;
+        if raw {
+            let mut mode = termios::tcgetattr(slave)?;
+            python_raw(&mut mode);
+            termios::tcsetattr(slave, SetArg::TCSAFLUSH, &mode)?;
+        }
         native::resize(slave.as_fd(), size)?;
         #[cfg(test)]
         test_hooks::after_prepared()?;

@@ -90,7 +90,7 @@
     "automation"
   ],
   "author": "arkon",
-  "license": "MIT",
+  "license": "Apache-2.0",
   "dependencies": {
     "@fastify/compress": "^8.3.1",
     "@fastify/cookie": "^11.0.2",
@@ -184,6 +184,9 @@
     "scripts/fix-node-pty.mjs",
     "skills",
     "LICENSE",
+    "LICENSE-MIT",
+    "LICENSE-Codeman",
+    "NOTICE",
     "README.md"
   ],
   "private": true

@@ -2,43 +2,26 @@ import { agentCommandPaths } from '../../cli-command-list.js';
 import type { AgentCapabilities } from '../../agent-capabilities.js';
 import { NO_OWNER, type OwnerVerifier } from '../../owner-auth/marks.js';
 /**
- * @fileoverview The server's board (board-types.ts): GET /api/board and its audited writes.
+ * @fileoverview The two Board reads the console still answers: GET /api/board and GET /api/board/capabilities.
  *
- * Owner-selected employee grants separate basic Board work, planning and decision preparation.
- * Absent grants retain basic work and the existing owner-made coordinator fallback; explicit false revokes it.
- * Only the verified human owner chooses decision options or changes employee grants.
- * An agent is identified by its x-reverie-parent-session header, which must resolve to exactly itself (no prefix, and a
- * body field never stands in for it). Every write appends an audit line BEFORE the board is saved; if the audit
- * cannot be written the write is refused (500) and the board is unchanged.
+ * Both project what only this process holds: each employee's live terminal (working, last output, input holds),
+ * the plan rows, this build and the laptop CLI's command list. Every other Board route, and every Board write, is
+ * answered by the Rust Office from the same board.json (crates/reverie-front/src/office_http/board.rs), with the
+ * same callers and grants. The console follows its writes through BoardStore, which looks for another writer's
+ * revision before each read.
+ *
+ * An agent is identified by its x-reverie-parent-session header, which must resolve to exactly itself (no prefix).
  */
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { randomBytes } from 'node:crypto';
-import { z } from 'zod';
 import { BoardError, type BoardStore } from '../../board-store.js';
-import { importContent, importSchedule, upsertById, type ContentFile, type ScheduleFile } from '../../board-logic.js';
-import {
-  BlockerSchema,
-  DecisionOptionsSchema,
-  MarkSchema,
-  MilestoneSchema,
-  RecommendationSchema,
-  type BoardPin,
-  type BoardPoll,
-  type BoardRefresh,
-  type BoardState,
-  type BoardView,
-  type Issue,
-  type PlanBurn,
-  type RosterRow,
-} from '../../board-types.js';
-import { pollIsOpen, USER_RECIPIENT, type ChatRoom } from '../../chatroom-store.js';
-import { waitingForOwner } from '../../decision-alert.js';
+import type { PlanBurn } from '../../board-types.js';
+import type { ChatRoom } from '../../chatroom-store.js';
+import { boardRoomObservation } from '../../board-attention.js';
 import { effectiveBoardPermissions, isBoardCoordinator, type BoardPermissionFlags } from '../../board-permissions.js';
 import type { PlanRow } from '../../plan-accounts.js';
 import type { SessionPort } from '../ports/session-port.js';
-import type { EventPort } from '../ports/event-port.js';
 import { isAdmin, ownerFor, resolveParentSessionId } from '../route-helpers.js';
-import { nativeOffice, type NativeBoardCardCommand, type NativeBoardDecision, type NativeBoardRead } from '../../owner-auth/native-module.js';
+import { nativeOffice, type NativeBoardRead } from '../../owner-auth/native-module.js';
 
 interface Employee {
   onVacation?: boolean;
@@ -54,60 +37,26 @@ interface Employee {
 export interface BoardDeps {
   build?: AgentCapabilities['build'];
   verifiedOwner?: OwnerVerifier;
-  /** Schema-compatible fallback: only explicit true enables new choice writes. */
+  /** Schema-compatible fallback: only explicit true reports new choice writes as enabled. */
   structuredDecisionWrites?: boolean;
   store: BoardStore;
   /** Company employees and settings for the caller's owner (CompanyService.view). */
   company: (owner: string | undefined) => { employees: Employee[]; settings: { timeZone: string; ownerName: string } };
   /** Chat rooms through the chat service (never chatrooms.json). */
   rooms: () => readonly ChatRoom[];
-  audit: (entry: Record<string, unknown>) => Promise<void>;
   /** Plan rows and graph points (admin-only data, like GET /api/plans). */
   plans?: () => Promise<{ accounts: PlanRow[]; points: Record<string, PlanBurn['points']> }>;
   now?: () => number;
 }
 
-const newId = (prefix: string) => `${prefix}-${randomBytes(4).toString('hex')}`;
-const IfRev = z.object({ ifRev: z.number().int().nonnegative().optional() });
-
-const MilestoneInput = MilestoneSchema.pick({ title: true, due: true }).partial().merge(IfRev).strict();
-const WinInput = z.object({ text: z.string().trim().min(1).max(500), who: z.string().trim().max(100).optional() }).merge(IfRev).strict();
-const BlockerInput = BlockerSchema.pick({ who: true, owner: true, text: true })
-  .extend({ sev: BlockerSchema.shape.sev.default('med') })
-  .merge(IfRev)
-  .strict();
-/** Card text for a decision or poll; null clears a field. An agent's `by` is always itself; the owner may name the author. */
-const CardNote = z.object({
-  summary: z.string().trim().max(300).nullable().optional(),
-  recommendation: RecommendationSchema.extend({ by: RecommendationSchema.shape.by.optional() }).nullable().optional(),
-  tradeoff: z.string().trim().max(300).nullable().optional(),
-});
-const CardNoteInput = CardNote.merge(IfRev).strict();
-const AgentInput = z
-  .object({ focus: z.string().trim().max(500).optional(), receipts: z.array(z.string().trim().min(1).max(300)).max(20).optional() })
-  .merge(IfRev)
-  .strict();
-const MarksInput = z.object({ marks: z.array(MarkSchema).max(100) }).merge(IfRev).strict();
-const ImportInput = z.object({ content: z.unknown().optional(), schedule: z.unknown().optional(), dryRun: z.boolean().optional() }).merge(IfRev).strict();
-/** GET /api/board?known=: the state key the caller already holds, or empty to ask for one. */
-const BoardKnownQuerySchema = z.object({ known: z.string().max(80).optional() });
 type Caller =
   | { kind: 'owner'; by: string; owner: string | undefined }
-  | { kind: 'agent'; by: string; sessionId: string; memberId: string | undefined; coordinator: boolean; owner: string | undefined };
+  | { kind: 'agent'; by: string; sessionId: string; memberId: string | undefined; owner: string | undefined };
 
-export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Partial<EventPort>, deps: BoardDeps): void {
+export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort, deps: BoardDeps): void {
   const now = () => (deps.now ?? Date.now)();
-  // Capture once: request bodies, later env/dependency edits and stored data cannot enable writes.
+  // Captured once: later env/dependency edits and stored data cannot change what the Board reports.
   const structuredDecisionWrites = deps.structuredDecisionWrites === true;
-  const requireDecisionWrites = () => {
-    if (!structuredDecisionWrites)
-      throw new BoardError('Structured decision writes are disabled; saved answers are preserved', 503);
-  };
-  const isCoordinator = (sessionId: string) => isBoardCoordinator(deps.rooms(), sessionId);
-
-  // Apply current membership before reading any room messages, including counts and poll metadata.
-  const visibleRooms = (c: Caller) =>
-    deps.rooms().filter((r) => !r.archivedAt && (c.kind === 'owner' || r.members.some((m) => m.sessionId === c.sessionId)));
 
   const caller = (req: FastifyRequest): Caller => {
     const owner = ownerFor(req);
@@ -118,233 +67,71 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
     // The header must name exactly this session: no prefix, no body field standing in for it.
     if (!sessionId || header !== sessionId) throw new BoardError('Unknown caller session', 403);
     const memberId = deps.company(owner).employees.find((e) => e.sessionId === sessionId)?.id;
-    return { kind: 'agent', by: memberId ?? sessionId, sessionId, memberId, coordinator: isCoordinator(sessionId), owner };
+    return { kind: 'agent', by: memberId ?? sessionId, sessionId, memberId, owner };
   };
-  const currentEmployee = (c: Caller, company?: ReturnType<BoardDeps['company']>) => {
+  const currentEmployee = (c: Caller, company: ReturnType<BoardDeps['company']>) => {
     if (c.kind !== 'agent' || !c.memberId || !ctx.sessions.has(c.sessionId)) return undefined;
-    const rows = (company ?? deps.company(c.owner)).employees;
+    const rows = company.employees;
     const matches = rows.filter(e => e.id === c.memberId && e.sessionId === c.sessionId);
     return matches.length === 1 && rows.filter(e => e.id === c.memberId).length === 1 &&
       rows.filter(e => e.sessionId === c.sessionId).length === 1 ? matches[0] : undefined;
   };
   const permissions = (c: Caller, employee: ReturnType<typeof currentEmployee>) => c.kind === 'owner'
     ? { editBoardIssues: true, manageBoard: true, manageDecisions: true }
-    : effectiveBoardPermissions(employee, isCoordinator(c.sessionId));
-  const lead = (c: Caller) => permissions(c, currentEmployee(c)).manageBoard;
-  const requireDecisionManager = (c: Caller, what: string, access = permissions(c, currentEmployee(c))) => {
-    if (!access.manageDecisions) throw new BoardError(`Board decision permission required to ${what}`, 403);
-  };
-  /** The caller's display name, for "recommended by". */
-  const nameOf = (c: Caller, company = deps.company(c.owner)) =>
-    c.kind === 'owner' ? company.settings.ownerName || 'owner' : (company.employees.find((e) => e.id === c.memberId)?.name ?? c.by);
-  const identityOf = (c: Caller, company = deps.company(c.owner)) => ({
+    : effectiveBoardPermissions(employee, isBoardCoordinator(deps.rooms(), c.sessionId));
+  const callerObservation = (c: Caller, company: ReturnType<BoardDeps['company']>) => ({
     kind: c.kind,
-    name: nameOf(c, company),
+    name: c.kind === 'owner' ? company.settings.ownerName : company.employees.find((e) => e.id === c.memberId)?.name,
+    by: c.by,
     ...(c.kind === 'agent' ? { sessionId: c.sessionId, employeeId: c.memberId } : {}),
   });
-  const decisionActor = (c: Caller, id: string, at = now()) => JSON.stringify({
-    id, at, by: c.by, verifiedOwner: c.kind === 'owner', name: nameOf(c),
-  });
-  const boardCommandData = <T>({ status, body }: NativeBoardRead): T => {
-    if (status !== 200) throw new BoardError(body, status);
-    return JSON.parse(body) as T;
-  };
-  const prepareDecision = <T>(operation: 'add' | 'note' | 'choose' | 'clear', body: unknown) => {
-    const command = nativeOffice().officeBoardDecision(operation, JSON.stringify(body ?? null));
-    const fields = boardCommandData<T>(command.fields());
-    return { command, fields };
-  };
-  const applyDecision = (s: BoardState, c: Caller, id: string, command: NativeBoardDecision) => {
-    const { index, item } = boardCommandData<{ index: number | null; item: BoardState['decisions'][number] }>(
-      command.apply(JSON.stringify(s.decisions), decisionActor(c, id))
-    );
-    if (index === null) s.decisions.push(item);
-    else s.decisions[index] = item;
-    return item;
-  };
-  const requireLead = (c: Caller, what: string, access = permissions(c, currentEmployee(c))) => {
-    if (!access.manageBoard) throw new BoardError(`Board management permission required to ${what}`, 403);
-  };
-  const authorizeIssue = (command: NativeBoardCardCommand, c: Caller, id: string, state: Readonly<BoardState>) => {
-    const employee = currentEmployee(c);
-    const access = permissions(c, employee);
-    boardCommandData(command.authorize(JSON.stringify({
-      bound: c.kind === 'owner' || !!employee,
-      edit: access.editBoardIssues,
-      manage: access.manageBoard,
-      member: c.kind === 'agent' ? c.memberId : undefined,
-      assigned: state.issues.find(issue => issue.id === id)?.owner,
-    })));
-  };
-  const applyIssue = (command: NativeBoardCardCommand, c: Caller, id: string, at: number, state: BoardState) => {
-    const index = state.issues.findIndex(issue => issue.id === id);
-    const item = boardCommandData<Issue>(command.apply(JSON.stringify(state.issues[index] ?? null), JSON.stringify({
-      id, at, by: c.by, milestones: state.milestones.map(milestone => milestone.id),
-    })));
-    if (index < 0) state.issues.push(item);
-    else state.issues[index] = item;
-    return item;
-  };
-  const issueDetail = (command: NativeBoardCardCommand, id: string) =>
-    boardCommandData<Record<string, unknown>>(command.detail(id));
-  // Called inside the serialized mutation and around its asynchronous audit. An
-  // admission made before queuing must not outlive a changed employee binding/grant.
-  const authorizeWrite = (c: Caller, op: string, detail: Record<string, unknown>) => {
-    const employee = currentEmployee(c);
-    const access = permissions(c, employee);
-    if (c.kind === 'agent' && !employee) throw new BoardError('Current employee session required', 403);
-    if (op === 'decision-choose') {
-      if (c.kind !== 'owner') throw new BoardError('Only the verified owner may choose a decision option', 403);
-    } else if (op.startsWith('decision-') || op === 'poll-note') {
-      requireDecisionManager(c, 'update decision cards', access);
-    } else if (op === 'win-add' || op === 'agent-update') {
-      if (!access.editBoardIssues) throw new BoardError('Board issue editing permission required', 403);
-      if (op === 'agent-update' && !access.manageBoard && (c.kind !== 'agent' || detail.member !== c.memberId))
-        throw new BoardError('A member sets only its own focus', 403);
-      if (op === 'win-add' && !access.manageBoard && detail.who !== nameOf(c))
-        throw new BoardError('A member records only its own wins', 403);
-    } else {
-      requireLead(c, 'manage the board', access);
-      if (op === 'import' && Number(detail.decisions) > 0) requireDecisionManager(c, 'import decision cards', access);
-    }
-    if (op === 'poll-note' && !visibleRooms(c).some(room => room.id === detail.roomId))
-      throw new BoardError('Current poll room membership required', 403);
-  };
 
-  const refused = (reply: FastifyReply, error: unknown) => {
-    if (!(error instanceof BoardError)) throw error;
-    reply.code(error.status);
-    return { success: false, error: error.message };
-  };
-  const run = async <T>(reply: FastifyReply, work: () => Promise<T>) => {
+  const read = async (reply: FastifyReply, work: () => NativeBoardRead | Promise<NativeBoardRead>) => {
     try {
-      return { success: true, data: await work() };
-    } catch (error) {
-      return refused(reply, error);
-    }
-  };
-  const read = (reply: FastifyReply, work: () => NativeBoardRead) => {
-    try {
-      const { status, body } = work();
+      const { status, body } = await work();
       return reply.code(status).type('application/json').send(body);
     } catch (error) {
-      return refused(reply, error);
+      if (!(error instanceof BoardError)) throw error;
+      reply.code(error.status);
+      return { success: false, error: error.message };
     }
   };
-  const rosterWire = (employees: readonly Employee[]) => JSON.stringify(employees.map(({ id, name }) => ({ id, name })));
-  const parse = <T>(schema: z.ZodType<T>, body: unknown): T => {
-    const out = schema.safeParse(body ?? {});
-    if (!out.success) {
-      const issue = out.error.issues[0];
-      throw new BoardError(`${issue?.path.join('.') || 'body'}: ${issue?.message}`, 400);
-    }
-    return out.data;
-  };
 
-  /** One audited write: the audit line goes first; if it fails, nothing is saved. */
-  const write = async <T>(
-    c: Caller, op: string, ifRev: number | undefined, detail: Record<string, unknown>, mutate: (s: BoardState) => T,
-    authorize: (state: Readonly<BoardState>) => void = () => authorizeWrite(c, op, detail)
-  ) => {
-    let permissionState: Readonly<BoardState>;
-    const { rev, result } = await deps.store.update(
-      {
-        ifRev,
-        beforeSave: async () => {
-          authorize(permissionState);
-          try {
-            await deps.audit({ action: `board-${op}`, by: c.by, ...(c.kind === 'agent' ? { session: c.sessionId } : {}), ...detail });
-          } catch {
-            throw new BoardError('Could not write the audit line; nothing was changed', 500);
-          }
-          authorize(permissionState);
-        },
-      },
-      state => {
-        permissionState = deps.store.committed();
-        authorize(permissionState);
-        return mutate(state);
-      }
-    );
-    ctx.broadcast?.('board:changed', { rev });
-    return { rev, item: result };
-  };
-
-  const findIssue = (s: BoardState, id: string) => {
-    const issue = s.issues.find((i) => i.id === id);
-    if (!issue) throw new BoardError(`No issue ${id}`, 404);
-    return issue;
-  };
-
-  // The caller's capabilities, as the full Board view and the capability-only route both report them.
-  const capabilitiesOf = async (c: Caller, at: number, company = deps.company(c.owner)): Promise<AgentCapabilities> => {
+  const accessObservation = async (c: Caller, at: number, company = deps.company(c.owner)) => {
     const employee = currentEmployee(c, company);
-    const boardAccess = permissions(c, employee);
-    const grants = employee?.permissions;
     return {
-      officeUpdate: 'prepared-v1',
+      structuredDecisionWrites,
       build: deps.build,
       checkedAt: at,
-      // The agent commands of the CLI built from this server's source, so a seat CLI can name what it lacks.
+      caller: callerObservation(c, company),
+      boardAccess: permissions(c, employee),
+      grants: employee?.permissions,
       cli: { commands: await agentCommandPaths().catch(() => [] as string[]) },
-      identity: identityOf(c, company),
-      board: { read: true, fileIssue: boardAccess.editBoardIssues, editBoardIssues: boardAccess.editBoardIssues,
-        createDecision: structuredDecisionWrites && boardAccess.manageDecisions,
-        clearDecision: boardAccess.manageDecisions, manageBoard: boardAccess.manageBoard,
-        manageDecisions: boardAccess.manageDecisions,
-        reason: !structuredDecisionWrites ? 'Structured decision writes are disabled; saved answers are preserved. Current Board grants still apply.' : 'Current owner-selected Board permissions; absent grants retain owner-made membership compatibility. Titles and plan/recovery grants confer no Board authority.' },
-      company: {
-        manageOffice: c.kind === 'owner' || grants?.manageOffice === true,
-        recoverEmployees: c.kind === 'owner' || grants?.recoverEmployees === true,
-        moveOwnPlan: c.kind === 'owner' || grants?.moveOwnPlan === true || grants?.managePlans === true,
-        managePlans: c.kind === 'owner' || grants?.managePlans === true,
-        manageGoals: c.kind === 'owner' || grants?.manageGoals === true,
-        manageModels: c.kind === 'owner' || grants?.manageModels === true,
-        goalPreconditions: 'Canonical Goal permission only. Requires verified Goal identity, private company storage, current same-company bindings and exact CAS. It does not control provider-native goals or grant verification, terminal decisions, adoption, grants or unblocker attestations.',
-        planPreconditions: 'Grant admission only. Current owned live source/target bindings, non-vacation employees, supported single-company plan/account and handoff approval are checked again by the plan action. Self runtime refresh additionally requires the unchanged current account and runtime; it grants no installation or session-creation permission.',
-      },
     };
   };
 
-  // ---- read ----
-  // Identity-only consumers must not load Board contents or depend on their size.
-  app.get('/api/board/identity', async (req, reply) =>
-    run(reply, async () => ({ identity: identityOf(caller(req)) }))
-  );
-  // Capability-only consumers (`reverie agent capabilities`) likewise skip Board contents.
+  // Capability-only consumers (`reverie agent capabilities`) skip Board contents.
   app.get('/api/board/capabilities', async (req, reply) =>
-    run(reply, async () => ({ capabilities: await capabilitiesOf(caller(req), now()) }))
-  );
-  app.get('/api/board/issue-context', async (req, reply) =>
-    run(reply, async () => {
-      const { employees, settings } = deps.company(caller(req).owner);
-      return { timeZone: settings.timeZone, roster: employees.map(({ id, name }) => ({ id, name })) };
-    })
-  );
-  // What waits on the owner: open decisions and open polls without an owner vote. Backs the Board badge and the push.
-  app.get('/api/board/waiting', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      return waitingForOwner(deps.store.snapshot(), visibleRooms(c), now());
-    })
+    read(reply, async () => nativeOffice().officeBoardCapabilities(JSON.stringify(await accessObservation(caller(req), now()))))
   );
   // `?known=<stateKey>` is the Board page's refresh: the reply carries `stateKey`, and when the caller already holds that
   // key the stored cards, decisions and display owners (which only change with it) are left out (`unchanged: true`).
   // Without the parameter the reply is the whole view, as every other reader expects.
-  app.get('/api/board', async (req, reply) =>
-    run(reply, async () => {
+  app.get<{ Querystring: { known?: unknown } }>('/api/board', async (req, reply) =>
+    read(reply, async () => {
       const c = caller(req);
-      const { known } = parse(BoardKnownQuerySchema, req.query ?? {});
+      const { known } = req.query ?? {};
       const company = deps.company(c.owner);
       // Read-only: the reply only projects and serializes it, and a write replaces it rather than editing it.
       const state = deps.store.committed();
+      const issues = deps.store.committedIssues(state);
       const at = now();
-      const rooms = visibleRooms(c);
-      const { assignments, ownerIds, stateKey, pace } = deps.store.projection(state, rosterWire(company.employees), at);
-      const roster: RosterRow[] = company.employees.map((e) => {
+      const access = await accessObservation(c, at, company);
+      const maySeePlans = isAdmin(req);
+      const plans = maySeePlans && deps.plans ? { ...await deps.plans(), notes: state.plans } : undefined;
+      const rooms = boardRoomObservation(deps.rooms(), state.pollNotes);
+      const employees = company.employees.map((e) => {
         const s = e.sessionId ? ctx.sessions.get(e.sessionId) : undefined;
-        const alive = !!s && s.pid !== null;
-        const { activeCards, waiting, deferred, next } = assignments[e.id];
         return {
           id: e.id,
           name: e.name,
@@ -352,419 +139,20 @@ export function registerBoardRoutes(app: FastifyInstance, ctx: SessionPort & Par
           avatar: e.avatar,
           position: e.position,
           sessionId: e.sessionId,
-          state: !alive ? 'gone' : s?.isWorking ? 'running' : 'idle',
-          lastOutputAt: s?.lastOutputAt,
-          inputHeld: alive && !!(s?.terminalInputHeld || s?.viewerInputHeld || s?.providerInputHeld),
-          onVacation: !!e.onVacation,
-          activeCards,
-          assignmentSummary: { waiting, deferred, next },
-          coordinator: !!e.sessionId && isCoordinator(e.sessionId),
+          onVacation: e.onVacation,
+          terminal: s && { pid: s.pid, isWorking: s.isWorking, lastOutputAt: s.lastOutputAt,
+            terminalInputHeld: s.terminalInputHeld, viewerInputHeld: s.viewerInputHeld, providerInputHeld: s.providerInputHeld },
         };
       });
-      const polls: BoardPoll[] = [];
-      const pins: BoardPin[] = [];
-      const pollNotes: BoardState['pollNotes'] = c.kind === 'owner' ? state.pollNotes : {};
-      for (const room of rooms) {
-        for (const m of room.messages) {
-          if (c.kind === 'agent') {
-            const key = `${room.id}:${m.id}`;
-            if (state.pollNotes[key]) pollNotes[key] = state.pollNotes[key];
-          }
-          if (m.deleted) continue;
-          if (m.poll && pollIsOpen(m.poll, at)) {
-            const counts = new Map<string, number>();
-            for (const chosen of Object.values(m.poll.votes)) for (const o of chosen) counts.set(o, (counts.get(o) ?? 0) + 1);
-            const note = state.pollNotes[`${room.id}:${m.id}`];
-            polls.push({
-              roomId: room.id,
-              room: room.name,
-              messageId: m.id,
-              createdAt: m.at,
-              question: m.poll.question,
-              options: m.poll.options.map((o) => ({ id: o.id, label: o.label, votes: counts.get(o.id) ?? 0 })),
-              multi: !!m.poll.multi,
-              closesAt: m.poll.closesAt,
-              recommended: m.poll.recommended,
-              ...(note?.summary ? { summary: note.summary } : {}),
-              ...(note?.recommendation ? { recommendation: note.recommendation } : {}),
-              ...(note?.tradeoff ? { tradeoff: note.tradeoff } : {}),
-              ownerVote: c.kind === 'owner' ? [...(m.poll.votes[USER_RECIPIENT] ?? [])] : [],
-            });
-          }
-          if (m.pinned) {
-            pins.push({ roomId: room.id, room: room.name, messageId: m.id, text: m.text, by: m.pinned.by, at: m.pinned.at, kind: m.pinned.kind });
-          }
-        }
-      }
-      pins.sort((a, b) => b.at - a.at);
-      const live = {
-        structuredDecisionWrites,
-        pollNotes,
-        built: at,
+      return issues.view(JSON.stringify({
+        known,
+        access,
         timeZone: company.settings.timeZone,
         ownerName: company.settings.ownerName,
-        roster,
-        capabilities: await capabilitiesOf(c, at, company),
-        // Same gate as GET /api/plans.
-        planBurn: isAdmin(req) ? await planBurn(state) : null,
-        polls,
-        pins,
-        pace,
-      };
-      if (known === undefined) return { ...state, ...live, ownerIds } satisfies BoardView;
-      if (known === stateKey) return { rev: state.rev, ...live, stateKey, unchanged: true } satisfies BoardRefresh;
-      const decisionKeys = c.kind === 'owner'
-        ? boardCommandData<Record<string, string>>(nativeOffice().officeBoardDecisionKeys(JSON.stringify(state.decisions)))
-        : undefined;
-      return { ...state, ...live, ownerIds, stateKey, decisionKeys } satisfies BoardView & { stateKey: string };
-    })
-  );
-  app.get<{ Params: { id: string } }>('/api/board/decisions/:id', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      const state = deps.store.committed();
-      return boardCommandData(nativeOffice().officeBoardDecisionExact(
-        JSON.stringify(state.decisions), req.params.id, state.rev, c.kind === 'owner',
-      ));
-    })
-  );
-  app.get<{ Params: { id: string } }>('/api/board/issues/:id', async (req, reply) =>
-    read(reply, () => {
-      caller(req);
-      return deps.store.committedIssues().exact(req.params.id);
-    })
-  );
-  // The same issues GET /api/board shows this caller, narrowed and projected here so a client never filters the whole
-  // board itself. Filters only narrow; `mine` is the caller's own employee id, never a query value.
-  app.get('/api/board/issues', async (req, reply) =>
-    read(reply, () => {
-      const c = caller(req);
-      return deps.store.committedIssues().list(
-        JSON.stringify(req.query), rosterWire(deps.company(c.owner).employees), c.kind === 'agent' ? c.memberId : undefined
-      );
-    })
-  );
-
-  const planBurn = async (state: BoardState): Promise<PlanBurn[] | null> => {
-    if (!deps.plans) return null;
-    const { accounts, points } = await deps.plans();
-    return accounts.map((row) => {
-      // The plan name is the account label itself (renamed on the Board); only `who` still comes from the note.
-      const who = state.plans[row.label]?.who ?? '';
-      const weekStart = row.pace.weekStart;
-      const reset = row.pace.weekReset;
-      return {
-        id: row.id,
-        profileId: row.profileId,
-        provider: row.provider,
-        isDefault: row.isDefault,
-        signedIn: row.signedIn,
-        authState: row.authState,
-        usageError: row.usageError,
-        historyError: row.historyError ?? null,
-        historyStatus: row.historyStatus ?? null,
-        label: row.label,
-        name: row.label,
-        who,
-        used: row.pace.weekly,
-        fiveHour: { used: row.pace.fiveHour ?? null, reset: row.pace.fiveHourReset ?? null, asOf: row.usageAsOf ?? null, stale: row.usageStale === true },
-        rate: row.pace.burnPerHour,
-        proj: row.pace.projected,
-        weekStart,
-        reset,
-        runsOut: row.pace.runsOutAt,
-        burnBasis: row.pace.burnBasis,
-        remainingPct: row.pace.remainingPct,
-        hoursToReset: row.pace.hoursToReset,
-        sustainablePctPerHour: row.pace.sustainablePctPerHour,
-        at: row.updatedAt,
-        banked: row.bankedResets ? { count: row.bankedResets.availableCount, expiresAt: row.bankedResets.earliestExpiresAt } : null,
-        agentBurn: row.agentBurn ?? null,
-        points: points[row.id] ?? [],
-      };
-    });
-  };
-
-  // ---- issues ----
-  app.post('/api/board/issues', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      const command = nativeOffice().officeBoardIssue('create', JSON.stringify(req.body ?? null), lead(c));
-      const { ifRev } = boardCommandData<{ ifRev?: number }>(command.fields());
-      const at = now();
-      const id = newId('i');
-      return write(c, 'issue-add', ifRev, issueDetail(command, id),
-        (state) => applyIssue(command, c, id, at, state), (state) => authorizeIssue(command, c, id, state));
-    })
-  );
-
-  app.patch<{ Params: { id: string } }>('/api/board/issues/:id', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      const command = nativeOffice().officeBoardIssue('edit', JSON.stringify(req.body ?? null), false);
-      const { ifRev } = boardCommandData<{ ifRev?: number }>(command.fields());
-      const at = now();
-      const { id } = req.params;
-      return write(c, 'issue-update', ifRev, issueDetail(command, id),
-        (state) => applyIssue(command, c, id, at, state), (state) => authorizeIssue(command, c, id, state));
-    })
-  );
-
-  // Stamp one native track command with the authenticated display name and time.
-  app.post<{ Params: { id: string } }>('/api/board/issues/:id/track', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      const command = nativeOffice().officeBoardTrack(JSON.stringify(req.body ?? null));
-      const { ifRev } = boardCommandData<{ ifRev?: number }>(command.fields());
-      const at = now();
-      const { id } = req.params;
-      return write(c, 'issue-track', ifRev, issueDetail(command, id), (s) => {
-        const issue = findIssue(s, id);
-        issue.track = boardCommandData<NonNullable<Issue['track']>>(
-          command.apply(JSON.stringify(issue.track ?? null), JSON.stringify({ by: nameOf(c), at }))
-        );
-        issue.updatedAt = at;
-        return issue;
-      }, (state) => authorizeIssue(command, c, id, state));
-    })
-  );
-
-  // ---- milestones ----
-  app.post('/api/board/milestones', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      requireLead(c, 'add a milestone');
-      const body = parse(MilestoneInput.required({ title: true, due: true }), req.body);
-      const at = now();
-      const id = newId('m');
-      return write(c, 'milestone-add', body.ifRev, { id, title: body.title, due: body.due }, (s) => {
-        const m = { id, title: body.title, due: body.due, createdAt: at, updatedAt: at };
-        s.milestones.push(m);
-        return m;
-      });
-    })
-  );
-  app.patch<{ Params: { id: string } }>('/api/board/milestones/:id', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      requireLead(c, 'change a milestone');
-      const { ifRev, ...change } = parse(MilestoneInput, req.body);
-      return write(c, 'milestone-update', ifRev, { id: req.params.id, ...change }, (s) => {
-        const m = s.milestones.find((x) => x.id === req.params.id);
-        if (!m) throw new BoardError(`No milestone ${req.params.id}`, 404);
-        Object.assign(m, change, { updatedAt: now() });
-        return m;
-      });
-    })
-  );
-
-  // ---- wins, blockers, decisions ----
-  app.post('/api/board/wins', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      const body = parse(WinInput, req.body);
-      const id = newId('w');
-      const who = body.who && lead(c) ? body.who : c.kind === 'owner' ? (body.who ?? 'owner') : (deps.company(c.owner).employees.find((e) => e.id === c.memberId)?.name ?? c.by);
-      return write(c, 'win-add', body.ifRev, { id, who, text: body.text }, (s) => {
-        const win = { id, at: now(), who, text: body.text };
-        s.wins.push(win);
-        return win;
-      });
-    })
-  );
-  app.post('/api/board/blockers', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      requireLead(c, 'add a blocker');
-      const body = parse(BlockerInput, req.body);
-      const id = newId('b');
-      return write(c, 'blocker-add', body.ifRev, { id, owner: body.owner, sev: body.sev, text: body.text }, (s) => {
-        const blocker = { id, since: now(), who: body.who, owner: body.owner, sev: body.sev, text: body.text };
-        s.blockers.push(blocker);
-        return blocker;
-      });
-    })
-  );
-  app.post('/api/board/decisions', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      requireDecisionManager(c, 'add a decision');
-      requireDecisionWrites();
-      if (!req.body || typeof req.body !== 'object' || !('options' in req.body))
-        throw new BoardError('Decision options are required: --option "Approve" --option "Hold" (optional --recommend "Approve"). Prose does not create buttons. An older laptop CLI may lack these flags; use its existing scoped API client in /handbook/operations (Older laptop CLI), or update the CLI from the project flake.', 400);
-      const { command, fields } = prepareDecision<{ id?: string; ifRev?: number; text: string }>('add', req.body);
-      const id = fields.id ?? newId('d');
-      return write(c, 'decision-add', fields.ifRev, { id, text: fields.text }, (s) => applyDecision(s, c, id, command));
-    })
-  );
-  app.patch<{ Params: { id: string } }>('/api/board/decisions/:id', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      requireDecisionManager(c, 'annotate a decision');
-      const { command, fields: { ifRev, ...note } } = prepareDecision<z.infer<typeof CardNote> & {
-        ifRev?: number; options?: string[];
-      }>('note', req.body);
-      if (note.options !== undefined) requireDecisionWrites();
-      const { id } = req.params;
-      return write(c, 'decision-note', ifRev, { id, ...note }, (s) => applyDecision(s, c, id, command));
-    })
-  );
-  app.post<{ Params: { id: string } }>('/api/board/decisions/:id/choose', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      if (c.kind !== 'owner') throw new BoardError('Only the verified owner may choose a decision option', 403);
-      requireDecisionWrites();
-      const { command, fields } = prepareDecision<{ option: string; ifRev?: number }>('choose', req.body);
-      const { id } = req.params;
-      return write(c, 'decision-choose', fields.ifRev, { id, option: fields.option }, (s) => applyDecision(s, c, id, command));
-    })
-  );
-  app.put<{ Params: { roomId: string; messageId: string } }>('/api/board/polls/:roomId/:messageId/note', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      requireDecisionManager(c, 'annotate a poll');
-      const { ifRev, ...note } = parse(CardNoteInput, req.body);
-      const { roomId, messageId } = req.params;
-      const room = deps.rooms().find((r) => r.id === roomId && !r.archivedAt);
-      const message = room?.messages.find((m) => m.id === messageId && !m.deleted);
-      if (!message?.poll) throw new BoardError(`No poll ${messageId} in room ${roomId}`, 404);
-      const options = message.poll.options;
-      if (note.recommendation && !options.some((o) => o.id === note.recommendation!.option || o.label.toLowerCase() === note.recommendation!.option.toLowerCase())) {
-        throw new BoardError(`Not an option of this poll: ${note.recommendation.option.slice(0, 40)}`, 400);
-      }
-      return write(c, 'poll-note', ifRev, { roomId, messageId, ...note }, (s) => {
-        const key = `${roomId}:${messageId}`;
-        const prev = s.pollNotes[key];
-        const at = now();
-        const next = boardCommandData<BoardState['pollNotes'][string]>(nativeOffice().officeBoardCardNote(
-          JSON.stringify({ ...(prev ?? {}), updatedAt: at, updatedBy: c.by }), JSON.stringify(note), decisionActor(c, key, at)
-        ));
-        // Store the option as its id, whatever the caller typed.
-        if (next.recommendation) {
-          const hit = options.find((o) => o.id === next.recommendation!.option || o.label.toLowerCase() === next.recommendation!.option.toLowerCase());
-          if (hit) next.recommendation = { ...next.recommendation, option: hit.id };
-        }
-        s.pollNotes[key] = next;
-        return next;
-      });
-    })
-  );
-  app.post<{ Params: { id: string } }>('/api/board/decisions/:id/clear', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      requireDecisionManager(c, 'clear decisions');
-      const { command, fields } = prepareDecision<{ ifRev?: number }>('clear', req.body);
-      const { id } = req.params;
-      return write(c, 'decision-clear', fields.ifRev, { id }, (s) => applyDecision(s, c, id, command));
-    })
-  );
-  app.post<{ Params: { id: string } }>('/api/board/blockers/:id/clear', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      requireLead(c, 'clear blockers');
-      const { ifRev } = parse(IfRev.strict(), req.body);
-      const { id } = req.params;
-      return write(c, 'blocker-clear', ifRev, { id }, (s) => {
-        const item = s.blockers.find((x) => x.id === id);
-        if (!item) throw new BoardError(`No blocker ${id}`, 404);
-        if (item.clearedAt) throw new BoardError(`${id} is already cleared`, 409);
-        item.clearedAt = now();
-        item.clearedBy = c.by;
-        return item;
-      });
-    })
-  );
-
-  // ---- focus / receipts, marks ----
-  app.put<{ Params: { memberId: string } }>('/api/board/agents/:memberId', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      if (!lead(c) && !(c.kind === 'agent' && c.memberId === req.params.memberId)) {
-        throw new BoardError('A member sets only its own focus (coordinators set anyone’s)', 403);
-      }
-      if (!deps.company(c.owner).employees.some((e) => e.id === req.params.memberId)) throw new BoardError(`No member ${req.params.memberId}`, 404);
-      const { ifRev, ...change } = parse(AgentInput, req.body);
-      return write(c, 'agent-update', ifRev, { member: req.params.memberId, ...change }, (s) => {
-        const prev = s.agents[req.params.memberId] ?? { focus: '', receipts: [] };
-        const note = { focus: change.focus ?? prev.focus, receipts: change.receipts ?? prev.receipts, updatedAt: now(), updatedBy: c.by };
-        s.agents[req.params.memberId] = note;
-        return note;
-      });
-    })
-  );
-  app.put('/api/board/marks', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      requireLead(c, 'set timeline marks');
-      const { ifRev, marks } = parse(MarksInput, req.body);
-      return write(c, 'marks-set', ifRev, { count: marks.length }, (s) => {
-        s.marks = marks;
-        return marks;
-      });
-    })
-  );
-
-  // ---- import (migration from runtime/board files) ----
-  app.post('/api/board/import', async (req, reply) =>
-    run(reply, async () => {
-      const c = caller(req);
-      requireLead(c, 'import');
-      const body = parse(ImportInput, req.body);
-      if (body.content === undefined && body.schedule === undefined) throw new BoardError('Give content and/or schedule', 400);
-      const company = deps.company(c.owner);
-      const tz = company.settings.timeZone;
-      const byName = new Map(company.employees.map((e) => [e.name.toLowerCase(), e.id]));
-      const memberByName = (name: string) => byName.get(name.trim().toLowerCase());
-      const at = now();
-      let content: ReturnType<typeof importContent> | undefined;
-      let schedule: ReturnType<typeof importSchedule> | undefined;
-      try {
-        if (body.content !== undefined) content = importContent(body.content as ContentFile, memberByName, tz, at, c.by);
-        if (body.schedule !== undefined) schedule = importSchedule(body.schedule as ScheduleFile, memberByName, tz, at);
-      } catch (error) {
-        throw new BoardError(`Import failed: ${(error as Error).message}`, 400);
-      }
-      // Reject the whole import, including dry runs, rather than silently dropping choice writes.
-      if (content?.decisions.length) {
-        requireDecisionManager(c, 'import decision cards');
-        requireDecisionWrites();
-      }
-      for (const decision of content?.decisions ?? []) {
-        if (decision.options) decision.options = parse(DecisionOptionsSchema, decision.options);
-      }
-      const requireImportedChoices = (state: BoardState) => {
-        for (const decision of content?.decisions ?? [])
-          if (!decision.options && !state.decisions.some(existing => existing.id === decision.id))
-            throw new BoardError(`New imported decision ${decision.id} needs 2–10 options. Preserve legacy cards in place; add choices with decision update.`, 400);
-      };
-      requireImportedChoices(deps.store.snapshot());
-      const summary = {
-        issues: schedule?.issues.length ?? 0,
-        marks: schedule?.marks.length ?? 0,
-        wins: content?.wins.length ?? 0,
-        blockers: content?.blockers.length ?? 0,
-        decisions: content?.decisions.length ?? 0,
-        agents: Object.keys(content?.agents ?? {}).length,
-        plans: Object.keys(content?.plans ?? {}).length,
-        unmatched: [...new Set([...(content?.unmatched ?? []), ...(schedule?.unmatched ?? [])])],
-      };
-      if (body.dryRun) return { rev: deps.store.snapshot().rev, item: summary, dryRun: true };
-      return write(c, 'import', body.ifRev, summary, (s) => {
-        requireImportedChoices(s);
-        if (schedule) {
-          // A re-import updates an issue in place (the file is the truth for status) but keeps createdAt and the first doneAt.
-          s.issues = upsertById(s.issues, schedule.issues, (old, next) => ({ ...next, createdAt: old.createdAt, ...(next.status === 'done' ? { doneAt: old.doneAt ?? next.doneAt } : { doneAt: undefined }) }));
-          s.marks = schedule.marks;
-        }
-        if (content) {
-          s.wins = upsertById(s.wins, content.wins);
-          s.blockers = upsertById(s.blockers, content.blockers, (old, next) => ({ ...next, clearedAt: old.clearedAt, clearedBy: old.clearedBy }));
-          s.decisions = upsertById(s.decisions, content.decisions, (old, next) => ({ ...old, ...next, ...(old.chosen ? { options: old.options, chosen: old.chosen } : {}), at: old.at, clearedAt: old.clearedAt, clearedBy: old.clearedBy }));
-          s.agents = { ...s.agents, ...content.agents };
-          s.plans = { ...s.plans, ...content.plans };
-        }
-        return summary;
-      });
+        employees,
+        maySeePlans,
+        plans,
+      }), rooms.wire, () => JSON.stringify(state), rooms.messages);
     })
   );
 }

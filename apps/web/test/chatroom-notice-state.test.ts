@@ -27,6 +27,20 @@ const row = (): NoticeRecord => ({
 });
 
 describe('durable bounded own metadata', () => {
+  it('retains both publications when two handles started from the same empty journal', () => {
+    const file = join(directory, 'state.json');
+    const first = new ChatroomNoticeState(file);
+    const second = new ChatroomNoticeState(file);
+    first.commit(row(), () => {});
+    const later = { ...row(), source: { ...row().source, messageId: 'later\uD800' } };
+    second.commit(later, () => {});
+
+    const reopened = new ChatroomNoticeState(file);
+    expect(reopened.forSource(row().recipient, 'room', 'message')).toEqual([row()]);
+    expect(reopened.forSource(row().recipient, 'room', later.source.messageId)).toEqual([later]);
+    expect(reopened.forSource(row().recipient, 'room', 'later\uFFFD')).toEqual([]);
+  });
+
   it('commits atomically at0600, restarts and retries idempotently without copying message bodies/tokens', () => {
     const file = join(directory, 'state.json'),
       state = new ChatroomNoticeState(file);
@@ -40,7 +54,7 @@ describe('durable bounded own metadata', () => {
     const snapshot = state.forSource(row().recipient, 'room', 'message');
     snapshot[0]!.disposition = 'superseded';
     expect(state.forSource(row().recipient, 'room', 'message')[0]!.disposition).toBe('handled');
-    expect(readdirSync(directory)).toEqual(['state.json']);
+    expect(readdirSync(directory).sort()).toEqual(['.state.json.lock', 'state.json']);
     expect(bytes).not.toContain('readToken');
     expect(new ChatroomNoticeState(file).forSource({ ...row().recipient, owner: 'bob' }, 'room', 'message')).toEqual(
       []
@@ -58,7 +72,7 @@ describe('durable bounded own metadata', () => {
       })
     ).toThrow('Current binding changed');
     expect(readFileSync(file, 'utf8')).toBe(before);
-    expect(readdirSync(directory)).toEqual(['state.json']);
+    expect(readdirSync(directory).sort()).toEqual(['.state.json.lock', 'state.json']);
     expect(state.forSource(row().recipient, 'room', 'message')).toHaveLength(1);
   });
   it.each(['{broken', '{"version":2,"records":[]}', '{"version":1,"records":[{}]}'])(

@@ -8,7 +8,7 @@
  * @dependency app.js (ReverieApp class, this.notificationManager, this._tunnelUrl)
  * @dependency constants.js (escapeHtml)
  * @dependency keyboard-accessory.js (FocusTrap)
- * @loadorder 10 of 15 — loaded after ralph-panel.js, before panels-ui.js
+ * @loadorder loaded after cron-ui.js, before panels-ui.js
  */
 
 Object.assign(ReverieApp.prototype, {
@@ -384,8 +384,6 @@ Object.assign(ReverieApp.prototype, {
       'hook:elicitation_dialog': 'eventQuestionPush',
       'hook:idle_prompt': 'eventIdlePush',
       'hook:stop': 'eventStopPush',
-      'respawn:blocked': 'eventRespawnPush',
-      'session:ralphCompletionDetected': 'eventRalphPush',
     };
     for (const [event, checkboxId] of Object.entries(eventMap)) {
       const el = document.getElementById(checkboxId);
@@ -452,7 +450,6 @@ Object.assign(ReverieApp.prototype, {
     document.getElementById('appSettingsDefaultDir').value = settings.defaultWorkingDir || '';
     // Use device-aware defaults for display settings (mobile has different defaults)
     const defaults = this.getDefaultSettings();
-    document.getElementById('appSettingsRalphEnabled').checked = settings.ralphTrackerEnabled ?? defaults.ralphTrackerEnabled ?? false;
     // Header visibility settings
     document.getElementById('appSettingsShowFontControls').checked = settings.showFontControls ?? defaults.showFontControls ?? false;
     document.getElementById('appSettingsShowSystemStats').checked = settings.showSystemStats ?? defaults.showSystemStats ?? true;
@@ -626,7 +623,6 @@ Object.assign(ReverieApp.prototype, {
     document.getElementById('appSettingsWorkspaceHooks').checked = settings.workspaceHooksEnabled !== false;
     document.getElementById('appSettingsClaudeModel').value = settings.claudeModel ?? '';
     document.getElementById('appSettingsOpusContext1m').checked = settings.opusContext1mEnabled ?? false;
-    document.getElementById('appSettingsRemoteAutoReconnect').checked = settings.remoteAutoReconnect ?? true;
     document.getElementById('appSettingsThinkingEffort').value = settings.thinkingEffort ?? '';
     document.getElementById('appSettingsClaudeAdvisor').value = settings.claudeAdvisorModel ?? '';
     // CPU Priority settings
@@ -682,18 +678,12 @@ Object.assign(ReverieApp.prototype, {
     document.getElementById('eventStopBrowser').checked = stopPref.browser ?? false;
     document.getElementById('eventStopPush').checked = stopPref.push ?? false;
     document.getElementById('eventStopAudio').checked = stopPref.audio ?? false;
-    // Respawn cycles
-    const respawnPref = eventTypes.respawn_cycle || {};
-    document.getElementById('eventRespawnEnabled').checked = respawnPref.enabled ?? true;
-    document.getElementById('eventRespawnBrowser').checked = respawnPref.browser ?? false;
-    document.getElementById('eventRespawnPush').checked = respawnPref.push ?? false;
-    document.getElementById('eventRespawnAudio').checked = respawnPref.audio ?? false;
-    // Task complete (ralph_complete)
-    const ralphPref = eventTypes.ralph_complete || {};
-    document.getElementById('eventRalphEnabled').checked = ralphPref.enabled ?? true;
-    document.getElementById('eventRalphBrowser').checked = ralphPref.browser ?? true;
-    document.getElementById('eventRalphPush').checked = ralphPref.push ?? false;
-    document.getElementById('eventRalphAudio').checked = ralphPref.audio ?? true;
+    // Context auto-clear. Saved under `respawn_cycle`, the key it has always shared.
+    const autoClearPref = eventTypes.respawn_cycle || {};
+    document.getElementById('eventAutoClearEnabled').checked = autoClearPref.enabled ?? true;
+    document.getElementById('eventAutoClearBrowser').checked = autoClearPref.browser ?? false;
+    document.getElementById('eventAutoClearPush').checked = autoClearPref.push ?? false;
+    document.getElementById('eventAutoClearAudio').checked = autoClearPref.audio ?? false;
     // Subagent activity (subagent_spawn and subagent_complete)
     const subagentPref = eventTypes.subagent_spawn || {};
     document.getElementById('eventSubagentEnabled').checked = subagentPref.enabled ?? false;
@@ -2483,7 +2473,6 @@ Object.assign(ReverieApp.prototype, {
       ) || 'en',
       defaultClaudeMdPath: document.getElementById('appSettingsClaudeMdPath').value.trim(),
       defaultWorkingDir: document.getElementById('appSettingsDefaultDir').value.trim(),
-      ralphTrackerEnabled: document.getElementById('appSettingsRalphEnabled').checked,
       // Header visibility settings
       showFontControls: document.getElementById('appSettingsShowFontControls').checked,
       showSystemStats: document.getElementById('appSettingsShowSystemStats').checked,
@@ -2566,7 +2555,6 @@ Object.assign(ReverieApp.prototype, {
       workspaceHooksEnabled: document.getElementById('appSettingsWorkspaceHooks').checked,
       claudeModel: document.getElementById('appSettingsClaudeModel').value,
       opusContext1mEnabled: document.getElementById('appSettingsOpusContext1m').checked,
-      remoteAutoReconnect: document.getElementById('appSettingsRemoteAutoReconnect').checked,
       thinkingEffort: document.getElementById('appSettingsThinkingEffort').value,
       claudeAdvisorModel: document.getElementById('appSettingsClaudeAdvisor').value,
       // CPU Priority settings
@@ -2667,22 +2655,16 @@ Object.assign(ReverieApp.prototype, {
           audio: false,
         },
         respawn_cycle: {
-          enabled: document.getElementById('eventRespawnEnabled').checked,
-          browser: document.getElementById('eventRespawnBrowser').checked,
-          push: document.getElementById('eventRespawnPush').checked,
-          audio: document.getElementById('eventRespawnAudio').checked,
+          enabled: document.getElementById('eventAutoClearEnabled').checked,
+          browser: document.getElementById('eventAutoClearBrowser').checked,
+          push: document.getElementById('eventAutoClearPush').checked,
+          audio: document.getElementById('eventAutoClearAudio').checked,
         },
         token_milestone: {
           enabled: true,
           browser: false,
           push: false,
           audio: false,
-        },
-        ralph_complete: {
-          enabled: document.getElementById('eventRalphEnabled').checked,
-          browser: document.getElementById('eventRalphBrowser').checked,
-          push: document.getElementById('eventRalphPush').checked,
-          audio: document.getElementById('eventRalphAudio').checked,
         },
         subagent_spawn: {
           enabled: document.getElementById('eventSubagentEnabled').checked,
@@ -3452,12 +3434,6 @@ Object.assign(ReverieApp.prototype, {
   // Visibility Settings & Device-Specific Defaults
   // ═══════════════════════════════════════════════════════════════
 
-  // Get the global Ralph tracker enabled setting
-  isRalphTrackerEnabledByDefault() {
-    const settings = this.loadAppSettingsFromStorage();
-    return settings.ralphTrackerEnabled ?? false;
-  },
-
   // Keep the settings namespace stable across foldable posture changes. Layout
   // still follows viewport width, but an unfolded phone remains the same
   // handheld device and must not silently switch to desktop preferences.
@@ -3505,14 +3481,12 @@ Object.assign(ReverieApp.prototype, {
         // misbehaves on a device (the gate treats only an explicit false as off).
         mobileOverviewEnabled: true,
         // Remote auto-reconnect (COD-108) — on by default
-        remoteAutoReconnect: true,
         // Input
         gestureControlEnabled: false,
         // Feature toggles - keep tracking on even on mobile
         subagentTrackingEnabled: true,
         subagentActiveTabOnly: true, // Only show subagents for active tab
         imageWatcherEnabled: false,
-        ralphTrackerEnabled: false,
         tabTwoRows: false,
         showTabCliLogos: true,
         tabOrientation: 'horizontal',
@@ -4258,10 +4232,19 @@ Object.assign(ReverieApp.prototype, {
       const settings = settingsPromise ? await settingsPromise : await fetch('/api/settings').then(r => r.ok ? r.json() : null).then(env => env?.success === true ? env.data : env);
       if (settings) {
         // Extract notification prefs before merging app settings
-        const { notificationPreferences, voiceSettings, respawnPresets, runMode, ...appSettings } = settings;
+        // respawnPresets and ralphTrackerEnabled are saved values of retired features: kept
+        // out of the app settings so this device never stores or sends them again.
+        const {
+          notificationPreferences,
+          voiceSettings,
+          respawnPresets: _retiredRespawnPresets,
+          ralphTrackerEnabled: _retiredRalphTracker,
+          runMode,
+          ...appSettings
+        } = settings;
         // Filter out display settings — these are device-specific (mobile vs desktop)
         // and should not be synced from the server to avoid overriding mobile defaults.
-        // NOTE: Feature toggles (subagentTrackingEnabled, imageWatcherEnabled, ralphTrackerEnabled)
+        // NOTE: Feature toggles (subagentTrackingEnabled, imageWatcherEnabled)
         // are NOT display keys — they control server-side behavior and must sync from server.
         const displayKeys = new Set([
           'showFontControls', 'showSystemStats', 'headerStatsStyle', 'showTokenCount', 'showCost',
@@ -4323,23 +4306,6 @@ Object.assign(ReverieApp.prototype, {
           const localVoice = localStorage.getItem('reverie-voice-settings');
           if (!localVoice || !JSON.parse(localVoice).apiKey) {
             VoiceInput._saveDeepgramConfig(voiceSettings);
-          }
-        }
-
-        // Sync respawn presets from server (server is source of truth)
-        if (respawnPresets && Array.isArray(respawnPresets)) {
-          this._serverRespawnPresets = respawnPresets;
-          // Also update localStorage for offline access
-          localStorage.setItem('reverie-respawn-presets', JSON.stringify(respawnPresets));
-        } else {
-          // Migration: push existing localStorage presets to server
-          const localPresets = localStorage.getItem('reverie-respawn-presets');
-          if (localPresets) {
-            const parsed = JSON.parse(localPresets);
-            if (parsed.length > 0) {
-              this._serverRespawnPresets = parsed;
-              this._apiPut('/api/settings', { respawnPresets: parsed }).catch(() => {});
-            }
           }
         }
 

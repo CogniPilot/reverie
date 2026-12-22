@@ -58,6 +58,10 @@ impl Snapshot {
     pub fn revision(&self) -> String {
         self.revision.clone()
     }
+
+    pub(crate) fn mark(&self, session: &str, room: &str) -> Option<&Mark> {
+        self.marks.get(session)?.get(room)
+    }
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -126,5 +130,38 @@ impl CursorFile {
             need(revision(current) == expected, StoreFault::Changed)?;
             Ok(Edit::Replace(bytes.to_vec(), digest(bytes)))
         })
+    }
+
+    /// Publish only the returned identities while retaining advances in other rooms.
+    pub(crate) fn publish_page(
+        root: &Path,
+        session: &str,
+        room: &str,
+        expected: Option<&Mark>,
+        rows: &[SeenRow],
+        received: &[String],
+        current: impl FnOnce() -> bool,
+    ) -> Result<Option<Mark>> {
+        Self::Seen
+            .document()
+            .update(root, Duration::ZERO, |snapshot| {
+                let mut marks = snapshot
+                    .existing()
+                    .map(decode)
+                    .transpose()?
+                    .unwrap_or_default();
+                let get = |marks: &Marks| marks.get(session)?.get(room).cloned();
+                need(get(&marks).as_ref() == expected, StoreFault::Changed)?;
+                let advanced = positions::seen(&mut marks, session, room, rows, received);
+                need(current(), StoreFault::Changed)?;
+                let mark = get(&marks);
+                if advanced {
+                    let encoded = positions::encode(&marks);
+                    need(encoded.len() <= MAX_BYTES, StoreFault::StoreBound)?;
+                    Ok(Edit::Replace(encoded, mark))
+                } else {
+                    Ok(Edit::Keep(mark))
+                }
+            })
     }
 }

@@ -2,8 +2,8 @@
  * @fileoverview The "provider launch outcome is unconfirmed" input hold reconciles itself
  * from the session's own pane, and the verified owner settles what the office cannot read.
  *
- * Three layers: the pure rule (provider-hold-reconcile.ts), the real Session against a
- * fake multiplexer, and the owner route's authorization. The launch fence
+ * The native decision cases run in Rust. This suite covers the screen adapter, the real Session
+ * against a fake multiplexer, and the owner route's authorization. The launch fence
  * (`providerDispatchHeld`) is asserted unchanged throughout: only input is reconciled.
  */
 import Fastify from 'fastify';
@@ -17,12 +17,10 @@ import { TerminalInputService } from '../src/web/terminal-input-service.js';
 import { registerProviderHoldRoutes } from '../src/web/routes/provider-hold-routes.js';
 import { installRouteErrorHandler } from '../src/web/route-error-handler.js';
 import {
-  decideProviderHold,
   providerInputHeldBody,
   providerScreenEvidence,
   PROVIDER_INPUT_HELD_CODE,
   PROVIDER_NOT_RUNNING_CODE,
-  type ProviderHoldEvidence,
 } from '../src/provider-hold-reconcile.js';
 import type { TerminalMultiplexer, MuxSession } from '../src/mux-interface.js';
 import type { PaneLiveness } from '../src/signal-target.js';
@@ -31,74 +29,18 @@ const CLAUDE_COMPOSER = ['╭────────╮', '│ ❯      │', '
 const CLAUDE_WORKING = ['✻ Actualizing… (13m 23s · ↓ 4.1k tokens)', '❯ '].join('\n');
 const BARE_SHELL = 'worker@laptop:~/case$ ';
 
-const live = (pid = 41): PaneLiveness => ({ state: 'live', pid });
-const evidence = (over: Partial<ProviderHoldEvidence> = {}): ProviderHoldEvidence => ({
-  before: live(),
-  after: live(),
-  registeredPid: 41,
-  screen: 'composer',
-  paneIsProvider: true,
-  ...over,
-});
-
 describe('the reconciliation rule', () => {
   it('reads the working line and the composer mark off a capture, and nothing else', () => {
-    const claude = { composerReadyMark: 'shift+tab', workingLine: /…\s*\((?:\d+m\s+)?\d+s\b|esc to interrupt/ };
+    const claude = {
+      composerReadyMark: 'shift+tab',
+      workingLine: (text: string) => /…\s*\((?:\d+m\s+)?\d+s\b|esc to interrupt/.test(text),
+    };
     expect(providerScreenEvidence(CLAUDE_COMPOSER, claude)).toBe('composer');
     expect(providerScreenEvidence(CLAUDE_WORKING, claude)).toBe('working-line');
     expect(providerScreenEvidence(BARE_SHELL, claude)).toBe('none');
     expect(providerScreenEvidence('❯ ', claude)).toBe('none'); // The glyph alone is also a shell prompt.
     expect(providerScreenEvidence(null, claude)).toBe('none');
     expect(providerScreenEvidence(CLAUDE_COMPOSER, {})).toBe('none'); // A CLI declaring neither is unobservable.
-  });
-
-  it('confirms a live pane whose screen shows the composer or the working line', () => {
-    expect(decideProviderHold('auto', evidence())).toEqual({ outcome: 'confirmed', source: 'screen', evidence: 'composer' });
-    expect(decideProviderHold('auto', evidence({ screen: 'working-line' }))).toEqual({
-      outcome: 'confirmed',
-      source: 'screen',
-      evidence: 'working-line',
-    });
-  });
-
-  it('resolves an exited provider pane to not running, but never an exited viewer', () => {
-    expect(decideProviderHold('auto', evidence({ before: { state: 'dead' }, after: { state: 'dead' } }))).toEqual({
-      outcome: 'not-running',
-      evidence: 'pane-exited',
-    });
-    // The pane died between the two reads: the screen that was captured proves nothing.
-    expect(decideProviderHold('auto', evidence({ after: { state: 'dead' } })).outcome).toBe('not-running');
-    expect(
-      decideProviderHold('auto', evidence({ before: { state: 'dead' }, after: { state: 'dead' }, paneIsProvider: false }))
-    ).toEqual({ outcome: 'held', reason: 'viewer-pane-exited' });
-  });
-
-  it.each([
-    ['an unreadable pane', evidence({ before: { state: 'unreadable' } }), 'pane-unreadable'],
-    ['a missing pane', evidence({ after: { state: 'missing' } }), 'pane-unreadable'],
-    ['an ambiguous pane', evidence({ before: { state: 'ambiguous' } }), 'pane-unreadable'],
-    ['a pane that is not the registered one', evidence({ registeredPid: 7 }), 'pane-changed'],
-    ['a pane replaced during the read', evidence({ after: live(42) }), 'pane-changed'],
-    ['an unregistered pane', evidence({ registeredPid: undefined }), 'pane-changed'],
-    ['a live pane showing no agent', evidence({ screen: 'none' }), 'provider-not-visible'],
-  ] as const)('keeps the hold for %s', (_name, observed, reason) => {
-    expect(decideProviderHold('auto', observed)).toEqual({ outcome: 'held', reason });
-  });
-
-  it("takes the owner's word for the screen only, never for the pane", () => {
-    expect(decideProviderHold('running', evidence({ screen: 'none' }))).toEqual({
-      outcome: 'confirmed',
-      source: 'owner',
-      evidence: 'owner-attested',
-    });
-    expect(decideProviderHold('running', evidence({ before: { state: 'unreadable' } }))).toEqual({
-      outcome: 'held',
-      reason: 'pane-unreadable',
-    });
-    expect(decideProviderHold('running', evidence({ after: live(42) }))).toEqual({ outcome: 'held', reason: 'pane-changed' });
-    expect(decideProviderHold('running', evidence({ before: { state: 'dead' }, after: { state: 'dead' } })).outcome).toBe('not-running');
-    // Withdrawing input needs no corroboration.
-    expect(decideProviderHold('not-running', evidence())).toEqual({ outcome: 'not-running', evidence: 'owner-attested' });
   });
 
   it('names the supported action in the refusal instead of a dead end', () => {
@@ -173,6 +115,21 @@ async function heldSession(kind: 'intrinsic' | 'loaded-intent' = 'loaded-intent'
 }
 
 describe('a held session', () => {
+  it('does not let an earlier automatic check undo an owner withdrawal', async () => {
+    const f = await heldSession();
+    let finishRead!: (result: PaneLiveness) => void;
+    f.mux.readPaneLiveness.mockImplementationOnce(() => new Promise(resolve => { finishRead = resolve; }));
+    const automatic = f.session.reconcileProviderHold();
+    expect(f.mux.readPaneLiveness).toHaveBeenCalledTimes(1);
+    const withdrawal = { outcome: 'not-running', evidence: 'owner-attested' };
+    await expect(f.session.reconcileProviderHold('not-running')).resolves.toEqual(withdrawal);
+    finishRead({ state: 'live', pid: f.subject.pid });
+    await expect(automatic).resolves.toEqual({ outcome: 'held', reason: 'pane-changed' });
+    expect(f.session.providerHoldLastReconciliation).toEqual(withdrawal);
+    expect(f.session.providerInputHeld).toBe(true);
+    expect(f.session.providerDispatchHeld).toBe(true);
+  });
+
   it.each(['loaded-intent', 'intrinsic'] as const)('releases a %s input hold when its live pane shows the composer', async (kind) => {
     const f = await heldSession(kind);
     expect(f.session.providerDispatchHoldKind).toBe(kind);
@@ -313,7 +270,10 @@ describe('POST /api/sessions/:id/provider-hold', () => {
     expect(f.session.providerInputHeld).toBe(false);
     expect(f.ctx.broadcast).toHaveBeenCalledWith('session:updated', { session: expect.objectContaining({ providerInputHeld: false, providerPresence: 'owner' }) });
     const status = await f.app.inject({ method: 'GET', url: f.url, headers: { cookie: 'fixture-owner=yes' } });
-    expect(status.json().data).toMatchObject({ inputHeld: false, launchHeld: true, lastReconciliation: { outcome: 'confirmed', source: 'owner' } });
+    expect(status.json().data).toMatchObject({
+      statusSource: 'live', inputHeld: false, launchHeld: true, ownerStopPending: false, terminalInputHeld: false,
+      lastReconciliation: { outcome: 'confirmed', source: 'owner' },
+    });
     const withdrawn = await f.post({ observation: 'not-running' });
     expect(withdrawn.json().data).toMatchObject({ outcome: 'not-running', inputHeld: true, launchHeld: true });
     expect(f.session.providerInputHeld).toBe(true);

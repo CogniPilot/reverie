@@ -9,13 +9,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { ChatroomService } from '../src/chatroom-service.js';
-import { MAX_MESSAGES_PER_ROOM, loadChatrooms, type ChatMessage, type ChatRoom } from '../src/chatroom-store.js';
+import { chatWindowSize, loadChatrooms, type ChatMessage, type ChatRoom } from '../src/chatroom-store.js';
 import { ChatArchive, zoneWeek, type ArchiveEntry } from '../src/chat-archive.js';
 
 // Monday 2026-10-19 02:00 UTC is still Sunday Oct 18 in New York: week 42 there, week 43 in UTC.
 const NOW = Date.UTC(2026, 9, 19, 2, 0);
 const WEEK = '2026-W42';
 const ZONE = 'America/New_York';
+const MAX_MESSAGES_PER_ROOM = chatWindowSize();
 
 let dir: string;
 let file: string;

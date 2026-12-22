@@ -1,3 +1,13 @@
+import {
+  nativeOffice,
+  type NativeInputAttemptFault,
+  type NativeInputObject,
+  type NativeInputReceipts,
+  type NativeInputReceiptState,
+  type NativeInputReservation,
+  type NativeInputSubject,
+} from './owner-auth/native-module.js';
+
 /** A failed terminal RPC can follow an issued key. No caller may replay it as a refusal. */
 export class TerminalInputUnconfirmedError extends Error {
   constructor(cause?: unknown) {
@@ -5,97 +15,81 @@ export class TerminalInputUnconfirmedError extends Error {
     this.name = 'TerminalInputUnconfirmedError';
   }
 }
+
+/** Native input found the original pane had changed before any key was issued. */
+export class TerminalPaneRefusedError extends Error {
+  constructor() {
+    super('The registered terminal pane changed before input. Nothing was typed.');
+    this.name = 'TerminalPaneRefusedError';
+  }
+}
 /** One original sendInput owner, shared across its text/paste/Escape/Enter RPCs. */
 export class TerminalInputAttempt {
-  #state: {phase: 'unissued' | 'issued' | 'settled'} | {phase: 'unconfirmed'; error: TerminalInputUnconfirmedError} = {phase: 'unissued'};
-  continuing(): boolean {return this.#state.phase === 'unissued' || this.#state.phase === 'issued';}
+  readonly #attempt = new (nativeOffice().OfficeInputAttempt)();
+  #error?: TerminalInputUnconfirmedError;
+  continuing(): boolean {return this.#attempt.continuing();}
   beforeEffect(): void {
-    if (this.#state.phase === 'unconfirmed') throw this.#state.error;
-    if (this.#state.phase === 'settled') throw new Error('Terminal input attempt was already settled');
-    this.#state = {phase: 'issued'};
+    this.check(this.#attempt.beforeEffect());
   }
   fail(cause: unknown): TerminalInputUnconfirmedError | undefined {
-    if (this.#state.phase === 'unconfirmed') return this.#state.error;
-    if (this.#state.phase !== 'issued') return undefined;
-    const error = cause instanceof TerminalInputUnconfirmedError ? cause : new TerminalInputUnconfirmedError(cause);
-    this.#state = {phase: 'unconfirmed', error};
-    return error;
+    if (!this.#attempt.fail()) return undefined;
+    return this.#error ??= cause instanceof TerminalInputUnconfirmedError ? cause : new TerminalInputUnconfirmedError(cause);
   }
   finish(accepted: boolean, admitted: boolean): boolean {
-    if (this.#state.phase === 'unconfirmed') throw this.#state.error;
-    if (this.#state.phase === 'issued' && (!accepted || !admitted))
-      throw this.fail(new Error('Original terminal input authority or dispatch outcome changed'))!;
-    if (this.#state.phase === 'settled') throw new Error('Terminal input attempt was already settled');
-    this.#state = {phase: 'settled'};
+    this.check(this.#attempt.finish(accepted, admitted), 'Original terminal input authority or dispatch outcome changed');
     return accepted;
   }
   /** A successful original text RPC whose private composer gate withheld Enter. */
   finishTypedUnsent(admitted: boolean): false {
-    if (this.#state.phase === 'unconfirmed') throw this.#state.error;
-    if (this.#state.phase !== 'issued') throw new Error('No original issued text to leave unsent');
-    if (!admitted) throw this.fail(new Error('Original terminal input authority changed'))!;
-    this.#state = {phase: 'settled'};
+    this.check(this.#attempt.finishTypedUnsent(admitted), 'Original terminal input authority changed');
     return false;
+  }
+
+  private check(fault: NativeInputAttemptFault | null, cause?: string): void {
+    switch (fault) {
+      case 'unconfirmed': throw this.#error ??= new TerminalInputUnconfirmedError();
+      case 'authority-changed': throw this.#error ??= new TerminalInputUnconfirmedError(new Error(cause));
+      case 'repeated': throw new Error('Terminal input attempt was already settled');
+      case 'unissued': throw new Error('No original issued text to leave unsent');
+    }
   }
 }
 
 // Process-local capabilities: no SID, DTO, timestamp or restored JSON can mint a subject.
-const inputSubjects = new WeakMap<() => boolean, object>();
-export function issueInputAdmission(subject: object, current: () => boolean): () => boolean {
+const inputObjects = new WeakMap<object, NativeInputObject>();
+export function inputObjectIdentity(object: object): NativeInputObject {
+  let identity = inputObjects.get(object);
+  if (!identity) {
+    identity = new (nativeOffice().OfficeInputObject)();
+    inputObjects.set(object, identity);
+  }
+  return identity;
+}
+
+const inputSubjects = new WeakMap<() => boolean, NativeInputSubject>();
+export function issueInputAdmission(subject: NativeInputSubject, current: () => boolean): () => boolean {
   inputSubjects.set(current, subject);
   return current;
 }
-export function inputAdmissionSubject(admission: () => boolean): object {
+export function inputAdmissionSubject(admission: () => boolean): NativeInputSubject {
   const subject = inputSubjects.get(admission);
   if (!subject) throw new Error('Missing original input subject');
   return subject;
 }
-type InputReceiptState = 'pending' | 'buffered' | 'confirmed' | 'unconfirmed' | 'typed-unsent';
-type InputReceipt = {owner: string | undefined; sid: string; key: string; subject: object; fingerprint: string; state: InputReceiptState};
-/** Bounded, process-local replay barrier. Unknown attempts are never evicted or transferred. */
 export class TerminalInputReceipts {
-  #entries = new Set<InputReceipt>();
-  constructor(private readonly perOwner = 256, private readonly total = 4096) {
-    if (!Number.isSafeInteger(perOwner) || !Number.isSafeInteger(total) || perOwner < 1 || total < 1)
-      throw new Error('Invalid input receipt capacity');
+  readonly #receipts: NativeInputReceipts;
+  constructor(perOwner = 256, total = 4096) {
+    this.#receipts = new (nativeOffice().OfficeInputReceipts)(perOwner, total);
   }
-  lookup(owner: string | undefined, sid: string, key: string, subject: object, fingerprint: string): InputReceiptState | 'held' | undefined {
-    const matched = [...this.#entries].find(entry => entry.sid === sid && entry.key === key);
-    if (matched && matched.fingerprint !== fingerprint) return 'held';
-    if (matched?.state === 'confirmed' && matched.owner === owner && matched.subject === subject) return 'confirmed';
-    for (const entry of this.#entries) {
-      if (entry.sid !== sid) continue;
-      // Only a negative fact crosses an object/owner boundary. No predecessor delivery proof does.
-      if (entry.state === 'unconfirmed' || (entry.state === 'pending' && entry.subject !== subject)) return 'held';
-    }
-    for (const entry of this.#entries) {
-      if (entry.sid === sid && entry.key === key) {
-        if (entry.owner !== owner || entry.subject !== subject) return 'held';
-        return entry.state;
-      }
-    }
-    return undefined;
+  lookup(owner: string | undefined, session: string, key: string, subject: NativeInputSubject, fingerprint: string):
+    NativeInputReceiptState | 'held' | undefined {
+    return this.#receipts.lookup({owner, session, key, fingerprint}, subject) ?? undefined;
   }
-  reserve(owner: string | undefined, sid: string, key: string, subject: object, fingerprint: string): {
-    record: (state: InputReceiptState) => void; release: () => boolean;
-  } | undefined {
-    if (this.lookup(owner, sid, key, subject, fingerprint) !== undefined) return undefined;
-    const ownerCount = () => [...this.#entries].filter(entry => entry.owner === owner).length;
-    while (this.#entries.size >= this.total || ownerCount() >= this.perOwner) {
-      const fullOwner = ownerCount() >= this.perOwner;
-      const disposable = [...this.#entries].find(entry => entry.state === 'confirmed' && (!fullOwner || entry.owner === owner));
-      if (!disposable) return undefined;
-      this.#entries.delete(disposable);
-    }
-    const entry: InputReceipt = {owner, sid, key, subject, fingerprint, state: 'pending'};
-    this.#entries.add(entry);
-    return {
-      record: state => {
-        if (!this.#entries.has(entry) || state === 'pending' || entry.state === 'unconfirmed' || entry.state === 'typed-unsent') return;
-        if (entry.state === 'confirmed' && state !== 'unconfirmed') return;
-        entry.state = state;
-      },
-      release: () => entry.state === 'pending' && this.#entries.delete(entry),
-    };
+  replay(owner: string | undefined, session: string, key: string, subject: NativeInputSubject, fingerprint: string) {
+    return this.#receipts.replay({owner, session, key, fingerprint}, subject) ?? undefined;
+  }
+  reserve(owner: string | undefined, session: string, key: string, subject: NativeInputSubject, fingerprint: string):
+    NativeInputReservation | undefined {
+    return this.#receipts.reserve({owner, session, key, fingerprint}, subject) ?? undefined;
   }
 }

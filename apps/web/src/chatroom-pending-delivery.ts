@@ -13,8 +13,10 @@ export interface PendingDelivery {
 
 export type NativePendingDeliveries = Pick<
   PendingDeliveryStore,
-  'list' | 'add' | 'state' | 'remove' | 'acknowledge' | 'forget' | 'probe' | 'close'
+  'list' | 'add' | 'claim' | 'requeueUnissued' | 'remove' | 'acknowledge' | 'forget' | 'probe' | 'close'
 > & { quarantined?: string | null };
+
+type WakeClaim = { prompt: string; staleIds?: never } | { prompt?: never; staleIds: string[] };
 
 export class PendingDeliveryStore {
   private constructor(private readonly store: NativePendingDeliveries) {}
@@ -36,8 +38,12 @@ export class PendingDeliveryStore {
     this.store.add(entry);
   }
 
-  state(ids: string[], state: PendingDelivery['state']): void {
-    this.store.state(ids, state);
+  claim(sessionId: string, ids: string[]): WakeClaim | null | undefined {
+    return this.store.claim(sessionId, ids);
+  }
+
+  requeueUnissued(sessionId: string, ids: string[]): void {
+    this.store.requeueUnissued(sessionId, ids);
   }
 
   remove(ids: string[]): void {

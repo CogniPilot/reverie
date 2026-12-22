@@ -12,6 +12,7 @@ import { bootstrap, setPolicy } from '../src/owner-auth/admin.js';
 import { registerOwnerPolicy, OWNER_COOKIE } from '../src/owner-auth/policy.js';
 import { ownerVerifier } from '../src/owner-auth/marks.js';
 import { registerOwnerRoutes } from '../src/owner-auth/routes.js';
+import { registerConsoleSignIn } from './helpers/console-sign-in.js';
 import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
 import { createRouteTestHarness } from './routes/_route-test-utils.js';
 import { createMockSession } from './mocks/index.js';
@@ -141,7 +142,8 @@ describe('human search route', () => {
     const h = await createRouteTestHarness((app, ctx) => {
       registerOwnerPolicy(app, { service: auth, ctx, isCapabilityRequest: () => false,
         relations: { known: id => ctx.sessions.has(id), related: (a, b) => a === b, upward: () => false, keeper: () => false, admin: () => false } });
-      registerOwnerRoutes(app, auth, false);
+      registerOwnerRoutes(app, auth);
+    registerConsoleSignIn(app, auth, false);
       chat = new ChatroomService({ file: join(dir, 'chatrooms.json'), database: join(dir, 'chat.db'), getSession: id => ctx.sessions.get(id), broadcast: () => {} });
       registerChatroomRoutes(app, ctx, chat, new ChatFileStore(join(dir, 'files')), ownerVerifier({ service: auth, ctx }));
     }, { authUser: { username: 'alice', role: 'user' } });

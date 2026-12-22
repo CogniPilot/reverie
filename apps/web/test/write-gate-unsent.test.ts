@@ -57,7 +57,7 @@ it('control: a wake whose turn starts between text and Enter is preserved, repor
   await app.register(fastifyCookie);
   const ctx = createMockRouteContext();
   ctx.sessions.set(session.id, session as never);
-  registerSessionRoutes(app, ctx as never, { verifiedOwner: trustedFixtureOwner, remoteWake: { hasWakeTarget: vi.fn(async () => false) } as never });
+  registerSessionRoutes(app, ctx as never, { verifiedOwner: trustedFixtureOwner });
   installResponseEnvelope(app, '');
   installRouteErrorHandler(app);
   await app.ready();
@@ -87,10 +87,9 @@ it('control: a capacity "continue" fenced by a plan move keeps later writes off 
   const screen = { text: `› earlier request\n■ Selected model is at capacity. Please try a different model.\n›\n${FOOTER}` };
   let release: (() => void) | undefined;
   const { session, mux, keys } = codexSession(screen, { onSleep: (s) => { release ??= s.pauseCapacityRetry(); } });
-  const retry = (session as unknown as { _capacityRetry: { deps: { delaysMs: number[] }; check(): void } })._capacityRetry;
-  retry.deps.delaysMs = [1, 1, 1];
+  const retry = (session as unknown as { _capacityRetry: { check(): void } })._capacityRetry;
   retry.check();
-  await vi.advanceTimersByTimeAsync(1);
+  await vi.advanceTimersByTimeAsync(60_000);
   expect(keys).toEqual(['continue']); // fenced: no Enter while the plan move holds the composer
   expect(screen.text).toContain('› continue'); // preserved
 
@@ -98,7 +97,7 @@ it('control: a capacity "continue" fenced by a plan move keeps later writes off 
   expect(await session.writeViaMux('handoff text\r', { requireEmptyComposer: true })).toBe(false);
   // Releasing the hold looks again, but a composer holding text is no capacity stall: nothing is retried.
   release!();
-  await vi.advanceTimersByTimeAsync(10);
+  await vi.advanceTimersByTimeAsync(120_000);
   expect(keys).toEqual(['continue']);
   expect(mux.sendInput).toHaveBeenCalledOnce();
 });

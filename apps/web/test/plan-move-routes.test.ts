@@ -37,7 +37,6 @@ describe('owner browser plan move API', () => {
 
   it.each([
     '/api/plans/moves/force',
-    '/api/plans/moves',
     '/api/plans/moves/preview',
     '/api/plans/moves/recent',
     '/api/plans/moves/move/status',
@@ -64,14 +63,10 @@ describe('owner browser plan move API', () => {
     expect(moves.list).toHaveBeenCalledWith(undefined);
   });
 
-  it('refuses the legacy immediate move endpoint and directs owners to expert-approved requests', async () => {
-    moves.begin.mockResolvedValue({ id: 'move', phase: 'waiting' });
+  it('leaves the unsupported immediate move endpoint unregistered', async () => {
     const response = await app.inject({ method: 'POST', url: '/api/plans/moves', headers, payload: input });
-    expect(response.statusCode).toBe(409);
-    expect(response.headers['cache-control']).toBe('no-store');
+    expect(response.statusCode).toBe(404);
     expect(moves.begin).not.toHaveBeenCalled();
-    expect(response.json().error).toContain('expert');
-    expect(response.body).not.toContain(input.handoff);
   });
   it('allows only the owner to force a move through the normal replacement transaction', async () => {
     await app.close();
@@ -86,7 +81,8 @@ describe('owner browser plan move API', () => {
         working: true,
       })),
     } as never;
-    const target = vi.fn(async () => 'claude' as const);
+    const reservation = { require: vi.fn(), refresh: vi.fn(async () => {}) };
+    const target = vi.fn(async () => ({ mode: 'claude' as const, reservation }));
     registerPlanMoveRoutes(
       app,
       moves as unknown as PlanMoves,
@@ -110,13 +106,32 @@ describe('owner browser plan move API', () => {
     expect(moves.begin).toHaveBeenCalledWith(
       { ...payload, fromAccount: 'first', forceBusy: true, targetMode: 'claude' },
       undefined,
-      executor
+      executor,
+      undefined,
+      reservation
     );
     moves.begin.mockRejectedValueOnce(new DockerEmployeeContinuationError('DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED'));
     const held = await app.inject({ method: 'POST', url: '/api/plans/moves/force', headers,
       payload: { ...payload, id: 'held-move' } });
     expect(held.statusCode).toBe(409);
     expect(held.json()).toMatchObject({ success: false, reason: 'DOCKER_CONTINUATION_WORKER_IMAGE_CHANGED' });
+    moves.begin.mockClear();
+    const force = (overrides: Record<string, unknown>) => app.inject({
+      method: 'POST', url: '/api/plans/moves/force', headers, payload: { ...payload, ...overrides },
+    });
+    expect((await force({ fromAccount: 'forged' })).statusCode).toBe(400);
+    expect((await force({ returnToOffice: false })).statusCode).toBe(400);
+    expect((await force({ sessionId: 'stale' })).json().error).toContain('expert changed');
+    expect((await force({ handoff: 'Owner \u001b checkpoint.' })).json().error).toBe('Use plain handoff text');
+    expect(moves.begin).not.toHaveBeenCalled();
+    expect((await force({ handoff: ' \ufeffOwner\r\n\nwith \ud800.\u00a0' })).statusCode).toBe(202);
+    expect(moves.begin).toHaveBeenCalledWith(
+      { ...payload, handoff: 'Owner with \ud800.', fromAccount: 'first', forceBusy: true, targetMode: 'claude' },
+      undefined,
+      executor,
+      undefined,
+      reservation
+    );
     moves.begin.mockClear();
     for (const extra of [{ 'x-reverie-parent-session': 'source' }, { origin: 'https://other.test' }, { cookie: '' }]) {
       expect(
@@ -139,7 +154,7 @@ describe('owner browser plan move API', () => {
         (
           await app.inject({
             method: 'POST',
-            url: '/api/plans/moves',
+            url: '/api/plans/moves/force',
             headers: { ...headers, ...extra },
             payload: input,
           })
@@ -149,11 +164,7 @@ describe('owner browser plan move API', () => {
     expect(moves.begin).not.toHaveBeenCalled();
   });
 
-  it('returns conflict errors and limits status to the current owner', async () => {
-    moves.begin.mockRejectedValue(new PlanMoveError('Refresh stale allocation'));
-    expect((await app.inject({ method: 'POST', url: '/api/plans/moves', headers, payload: input })).statusCode).toBe(
-      409
-    );
+  it('limits status to the current owner', async () => {
     moves.get.mockResolvedValue(undefined);
     expect((await app.inject({ method: 'POST', url: '/api/plans/moves/unknown/status', headers })).statusCode).toBe(
       404
@@ -201,6 +212,10 @@ describe('owner browser plan move API', () => {
       authorized: () => true,
       request: vi.fn(),
     };
+    const destination = vi.fn(async (id: string) => {
+      if (id !== 'second') throw new PlanMoveError('Sign in to the destination plan before moving an expert');
+      return { mode: 'claude' as const, reservation: { require: vi.fn(), refresh: vi.fn(async () => {}) } };
+    });
     registerPlanMoveRoutes(
       app,
       moves as unknown as PlanMoves,
@@ -210,7 +225,8 @@ describe('owner browser plan move API', () => {
         ]) as unknown as AuthPort['authSessions'],
       },
       undefined,
-      () => planMoveExecutor(runtime)
+      () => planMoveExecutor(runtime),
+      destination
     );
     const response = await app.inject({
       method: 'POST',
@@ -220,6 +236,14 @@ describe('owner browser plan move API', () => {
     });
     expect(response.statusCode).toBe(200);
     expect(response.json().data).toMatchObject({ sessionId: 'old', account: 'first' });
+    expect(destination).not.toHaveBeenCalled();
+    const preview = (toAccount: string) => app.inject({
+      method: 'POST', url: '/api/plans/moves/preview', headers,
+      payload: { employeeId: 'casey', sessionId: 'old', toAccount },
+    });
+    expect((await preview('second')).json().data.destination).toEqual({ account: 'second', mode: 'claude' });
+    expect(destination).toHaveBeenCalledWith('second');
+    expect((await preview('signed-out')).statusCode).toBe(422);
     expect(runtime.chat.auditEntry).not.toHaveBeenCalled();
     expect(runtime.chat.post).not.toHaveBeenCalled();
     expect(runtime.request).not.toHaveBeenCalled();
@@ -248,7 +272,7 @@ describe('explicit owner recovery endpoint', () => {
       payload,
     });
     expect(result.statusCode).toBe(202);
-    expect(continueDocker).toHaveBeenCalledWith('move', payload, undefined, executor);
+    expect(continueDocker).toHaveBeenCalledWith('move', payload, undefined, executor, expect.any(Function));
     expect(resolve).not.toHaveBeenCalled();
     await app.close();
   });

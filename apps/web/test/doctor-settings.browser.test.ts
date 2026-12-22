@@ -3,6 +3,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { chromium, type Browser, type Page } from 'playwright';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 const REPORT = {
   platform: { environment: 'linux' },
   summary: { ok: 1, requiredMissing: 1, optionalMissing: 0, exitCode: 1 },
@@ -45,7 +46,7 @@ describe('Diagnostics panel in a real browser', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     browser = await chromium.launch({ headless: true });
     // A controlling service worker can swallow requests before page.route() sees them, letting the
     // real /api/doctor (a forked Node process) answer instead; block it so the stub is reliable.

@@ -16,6 +16,7 @@ import { join } from 'node:path';
 import { WebServer } from '../src/web/server.js';
 import { Session } from '../src/session.js';
 
+import { startBehindFront } from './helpers/front.js';
 type Ref = { kind: string; id: string; placement?: string };
 type Layout = {
   version: number;
@@ -50,7 +51,7 @@ describe('grouped session creation through the server', () => {
 
   beforeAll(async () => {
     server = new WebServer(0, false, true);
-    await server.start();
+    await startBehindFront(server);
     base = `http://localhost:${server.boundPort}`;
   });
 

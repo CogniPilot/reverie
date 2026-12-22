@@ -7,7 +7,9 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
+import type { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 type Variant = 'garbage' | 'empty' | 'shape' | 'dir';
 const BYTES: Record<Exclude<Variant, 'dir'>, string> = {
   garbage: '{not json',
@@ -33,7 +35,7 @@ const CASES: Array<{ file: string; variants: Variant[]; held?: string }> = [
 ];
 
 const previousHome = process.env.HOME;
-let server: { start(): Promise<void>; stop(): Promise<void>; boundPort?: number } | undefined;
+let server: WebServer | undefined;
 afterEach(async () => {
   try {
     await server?.stop();
@@ -67,9 +69,13 @@ it.each(rows)('starts with $file damaged ($variant)', { timeout: 60_000 }, async
   vi.resetModules();
   const { WebServer } = await import('../src/web/server.js');
   const { heldStores } = await import('../src/held-store.js');
-  const started = new WebServer(0, false, true);
-  server = started;
-  await expect(started.start()).resolves.toBeUndefined();
+  await startBehindFront({
+    start: async (front) => {
+      server = new WebServer(0, false, true);
+      await server.start(front);
+    },
+  });
+  const started = server!;
   // The damaged file is never written over.
   const target = join(data, file);
   if (before === undefined) expect(statSync(target).isDirectory()).toBe(true);

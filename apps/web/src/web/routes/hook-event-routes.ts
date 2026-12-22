@@ -2,41 +2,27 @@ import {sessionProviderLeaseCurrent} from '../../session-provider-lease.js';
 /**
  * @fileoverview Hook event route.
  * Receives Claude Code hook events and broadcasts to SSE clients.
- * This endpoint bypasses auth (Claude Code hooks curl from localhost).
+ * The server authenticates the callback before applying a provider observation.
  * Prompt events (permission_prompt / elicitation_dialog / idle_prompt) also
  * open Approvals Inbox items; stop and the elicitation-closed events clear
  * them (see web/approval-inbox.ts and docs/approvals-inbox-plan.md).
  */
 
-import { FastifyInstance } from 'fastify';
+import { FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
+import { usesManagedHookWake, type ChatroomDelivery } from '../../chatroom-delivery.js';
+import { dockerWorkerIdentityOf } from '../../docker-worker-identity.js';
+import type { Session } from '../../session.js';
 import { ApiErrorCode, createErrorResponse } from '../../types.js';
-import { HookEventSchema, isValidWorkingDir } from '../schemas.js';
-import { sanitizeHookData, parseBody, persistAndBroadcastSession } from '../route-helpers.js';
+import { isValidWorkingDir } from '../schemas.js';
+import { sanitizeHookData, invalidBody, persistAndBroadcastSession } from '../route-helpers.js';
+import { readProviderHookReport } from '../../provider-hook-report.js';
 import { persistDockerCaseClaudeSessionId } from '../../docker-hosts.js';
 import { getDataDir } from '../../config/instance.js';
 import { getCli } from '../../config/cli-registry/registry.js';
+import { nativeOffice } from '../../owner-auth/native-module.js';
 import { sessionWaits, hooksAvailableForMode, sessionHookOptions } from '../session-wait-registry.js';
-import { approvalInbox, type ApprovalKind } from '../approval-inbox.js';
-import type { SessionPort, EventPort, RespawnPort, ConfigPort, InfraPort } from '../ports/index.js';
-
-/** Hook events that open an Approvals Inbox item. */
-const APPROVAL_KIND_BY_EVENT: Record<string, ApprovalKind> = {
-  permission_prompt: 'permission',
-  elicitation_dialog: 'question',
-  idle_prompt: 'idle',
-};
-
-/**
- * Hook events that close a session's pending item without an inbox answer.
- *
- * `agent_working` is here because it is the DeepSeek status bridge's report that
- * a turn STARTED, and a harness turn cannot be running while one of its own
- * modal approvals is on screen — so the agent moving means the dialog was
- * answered, in the terminal, by the user. That is the same conclusion the claude
- * path reaches through pane capture, which cannot help here because its frame
- * parser is Claude-dialog-shaped.
- */
-const APPROVAL_RESOLVING_EVENTS = new Set(['stop', 'elicitation_complete', 'elicitation_response', 'agent_working']);
+import { approvalInbox } from '../approval-inbox.js';
+import type { SessionPort, EventPort, ConfigPort, InfraPort } from '../ports/index.js';
 
 /**
  * Last DeepSeek status-bridge sequence number seen per session.
@@ -51,94 +37,65 @@ const APPROVAL_RESOLVING_EVENTS = new Set(['stop', 'elicitation_complete', 'elic
  * restarted TUI's fresh numbering (same pane, new generation), not a stale
  * retry, and must be accepted. Insertion-order eviction bounds the map.
  */
-const dshSeqBySession = new Map<string, { seq: number; at: number }>();
-const DSH_SEQ_STALE_WINDOW_MS = 60_000;
-const DSH_SEQ_MAX_SESSIONS = 500;
+let supervisedReports: InstanceType<ReturnType<typeof nativeOffice>['OfficeSupervisedHookReports']> | undefined;
+
+const CALLBACK_OUTCOME = 'x-reverie-provider-callback';
+type HookWake = Awaited<ReturnType<ChatroomDelivery['waitForHookWake']>>;
+
+function acknowledge(req: FastifyRequest, reply: FastifyReply, wake?: HookWake) {
+  if (process.env.REVERIE_FRONT_CHILD === '1' && req.headers[CALLBACK_OUTCOME] === 'project')
+    return reply.code(204).header(CALLBACK_OUTCOME, wake ?? 'observed').send();
+  return wake === undefined ? {} : { success: true, data: wake };
+}
 
 export function registerHookEventRoutes(
   app: FastifyInstance,
-  ctx: SessionPort & EventPort & RespawnPort & ConfigPort & InfraPort
+  ctx: SessionPort & EventPort & ConfigPort & InfraPort,
+  delivery?: () => ChatroomDelivery | undefined
 ): void {
-  app.post('/api/hook-event', async (req) => {
-    const { event, sessionId, data } = parseBody(HookEventSchema, req.body);
+  app.post('/api/hook-event', async (req, reply) => {
+    const report = readProviderHookReport(req.body);
+    if (typeof report === 'string') invalidBody(report);
+    const { event, sessionId, data } = report;
     if (!ctx.sessions.has(sessionId)) {
       return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Session not found');
     }
 
     const waitSession = ctx.sessions.get(sessionId)!;
+    if (event === 'chat_wake')
+      return acknowledge(req, reply,
+        await chatWake(req, reply, waitSession, () => ctx.sessions.get(sessionId) === waitSession, delivery?.()));
     const admission = waitSession.admitHookReport(req.headers['x-reverie-hook-generation']);
     // Matching reports received before start settlement are deliberately dropped.
     // They cannot prove loaded configuration, readiness, or completion. In
     // particular, fenced/failed/stopped starts never fall back to legacy effects.
-    if (admission === 'refused' || admission === 'preparing') return {};
+    if (admission === 'refused' || admission === 'preparing') return acknowledge(req, reply);
     const originalProviderLease = waitSession.captureApprovalProviderLease(() => ctx.sessions.get(sessionId) === waitSession);
     const currentReport = () => sessionProviderLeaseCurrent(originalProviderLease, waitSession);
-    if (!currentReport()) return {};
+    if (!currentReport()) return acknowledge(req, reply);
     const reportHooksAvailable = admission === 'legacy-attachment'
       ? hooksAvailableForMode(waitSession.mode)
       : hooksAvailableForMode(waitSession.mode, sessionHookOptions(waitSession));
 
-    // DeepSeek status-bridge ordering: drop a stale retried report (see
-    // dshSeqBySession above). Success rather than an error, so the shim exits 0
+    // DeepSeek status-bridge ordering: drop a stale retried report. Success
+    // rather than an error, so the shim exits 0
     // and the TUI does not keep retrying a report that will stay stale.
     if (data && data.source === 'dsh-status-shim' && typeof data.seq === 'number') {
-      const last = dshSeqBySession.get(sessionId);
-      const now = Date.now();
-      if (last && data.seq <= last.seq && now - last.at < DSH_SEQ_STALE_WINDOW_MS) {
-        return {};
-      }
-      if (!dshSeqBySession.has(sessionId) && dshSeqBySession.size >= DSH_SEQ_MAX_SESSIONS) {
-        const oldest = dshSeqBySession.keys().next().value;
-        if (oldest !== undefined) dshSeqBySession.delete(oldest);
-      }
-      dshSeqBySession.set(sessionId, { seq: data.seq, at: now });
+      supervisedReports ??= new (nativeOffice().OfficeSupervisedHookReports)();
+      if (!supervisedReports.admit(sessionId, data.seq, Date.now())) return acknowledge(req, reply);
     }
 
-    // Wake anything blocked on `GET /api/sessions/:id/wait`. Hooks are the only
-    // DEFINITIVE signals Reverie gets (`idle` is inferred from output stabilization
-    // and can flap mid-turn), so these two are what an orchestrating agent should
-    // wait on.
-    //
-    // Gated on capability AND current-start evidence, matching resolveWaitSignals.
-    // The shared instance secret authenticates transport, not provider generation.
-    // Without it the guard is one-sided: a caller cannot ASK for `stop` on a shell or
-    // codex session, but this endpoint would happily deliver one for it. Hook events
-    // carry no identity beyond a per-instance secret shared by every case, so this is
-    // also the cheap half of the forgery surface — a `stop` claimed for a session that
-    // could never legitimately emit one is now dropped instead of steering another
-    // agent's control flow.
-    if (reportHooksAvailable) {
-      const qualified = admission === 'current' || admission === 'supervised';
-      if (qualified && event === 'stop') {
-        sessionWaits.notifySignal(sessionId, 'stop');
-      } else if (qualified && (event === 'permission_prompt' || event === 'elicitation_dialog')) {
-        sessionWaits.notifySignal(sessionId, 'blocked');
-      }
-      // Compacting is shown only on the harness's own report, and cleared by its end report or anything that proves the
-      // turn moved on, so it cannot stick.
-      if (event === 'compact_started' || event === 'compact_finished' || event === 'stop' || event === 'prompt_submitted') {
-        if (waitSession.noteCompaction(event === 'compact_started')) persistAndBroadcastSession(ctx, waitSession);
-      }
-      // The agent now works from a compacted context: it is told to reread the rules room (assignment-goal-service.ts).
-      if (event === 'compact_finished') waitSession.noteContextReset('compaction');
+    // Native effect selection and current-start evidence gate wait signals.
+    // The attachment lane also checks which terminal may publish the report.
+    const effects = nativeOffice().officeProviderHookEffects(admission, event, reportHooksAvailable);
+    const signal = effects.signal;
+    if ((signal === 'stop' || signal === 'blocked') && currentReport() && !waitSession.notifyAttachedHook(signal))
+      sessionWaits.notifySignal(sessionId, signal);
+    if (effects.compaction && waitSession.noteCompaction(effects.compaction)) {
+      persistAndBroadcastSession(ctx, waitSession);
     }
 
-    if (!currentReport()) return {};
-    // Signal the respawn controller based on hook event type
-    const controller = ctx.respawnControllers.get(sessionId);
-    if (controller) {
-      if (event === 'elicitation_dialog') {
-        // Block auto-accept for question prompts
-        controller.signalElicitation();
-      } else if (event === 'stop') {
-        // DEFINITIVE idle signal - Claude finished responding
-        controller.signalStopHook();
-      } else if (event === 'idle_prompt') {
-        // DEFINITIVE idle signal - Claude has been idle for 60+ seconds
-        controller.signalIdlePrompt();
-      }
-    }
-
+    if (!currentReport()) return acknowledge(req, reply);
     // Start transcript watching if transcript_path is provided and safe
     if (data && 'transcript_path' in data) {
       const transcriptPath = String(data.transcript_path);
@@ -147,55 +104,46 @@ export function registerHookEventRoutes(
       }
     }
 
-    if (!currentReport()) return {};
+    if (!currentReport()) return acknowledge(req, reply);
     // Sync Claude's current conversation id. Interactive PTY mode never emits
     // `session_id` on stdout, so hooks are the only reliable way to learn that
     // the user ran `/clear` (which spins up a new conversation jsonl).
     let conversationChanged = false;
     if (data && typeof data.session_id === 'string' && data.session_id) {
-      const session = ctx.sessions.get(sessionId);
-      const prevClaudeSessionId = session?.claudeSessionId;
-      const prevChainLength = session?.claudeSessionChain.length ?? 0;
-      const prevConversation = session?.claudeSessionChain.at(-1);
       // FIRST-HAND: this payload came from the CLI process itself and reached us
       // because the pane's own $REVERIE_SESSION_ID addressed it. No cwd, no
       // timestamp, nothing a sibling pane on the same folder could win — so the
       // response viewer can stop guessing entirely (see
       // resolveActiveClaudeSessionIdFromHistory).
-      session?.adoptClaudeSessionId(data.session_id, { firstHand: true });
+      const change = waitSession.adoptClaudeSessionId(data.session_id, { firstHand: true });
       if (event === 'prompt_submitted') {
         // Repairs `lastSubmitAt` for a pane driven straight from tmux: it was
         // bumped only by input that flowed through Reverie's own write path, so
         // it read 0 forever for those panes and every consumer of "when did this
         // pane last submit" silently degraded.
-        session?.markPromptSubmitted();
+        waitSession.markPromptSubmitted();
       }
       // The CLI itself reports a conversation that is not the one it was on: a fresh launch, `/clear`, or a switch to
       // another conversation. Its context is new, so it is told to reread the rules room (assignment-goal-service.ts).
-      if (session && session.claudeSessionChain.at(-1) !== prevConversation) session.noteContextReset('new-conversation');
+      if (change.tailChanged) waitSession.noteContextReset('new-conversation');
       // Persist when the conversation actually moved: `/clear` emits no
       // completion event, so without this the successor id is lost on restart
       // and recovery falls back to the launch conversation.
-      if (
-        session &&
-        (session.claudeSessionId !== prevClaudeSessionId || session.claudeSessionChain.length !== prevChainLength)
-      ) {
-        conversationChanged = true;
-        ctx.persistSessionState(session);
-      }
+      conversationChanged = change.recordChanged;
+      if (conversationChanged) ctx.persistSessionState(waitSession);
       // Docker sessions: keep the case's resume seed following the LIVE
       // conversation (post-/clear id switches), so a container stop/reboot
       // relaunch resumes the right transcript.
-      if (session?.docker && session.claudeSessionId && session.claudeSessionId !== prevClaudeSessionId) {
+      if (waitSession.docker && change.idChanged) {
         void persistDockerCaseClaudeSessionId(
           getDataDir(),
-          session.docker.containerName,
-          session.claudeSessionId
+          waitSession.docker.containerName,
+          data.session_id
         ).catch(() => {});
       }
     }
 
-    if (!currentReport()) return {};
+    if (!currentReport()) return acknowledge(req, reply);
     // Sanitize forwarded data: only include known safe fields, limit size
     const safeData = sanitizeHookData(data);
     const session = ctx.sessions.get(sessionId);
@@ -212,7 +160,7 @@ export function registerHookEventRoutes(
     // seeds from /api/approvals), and it suppresses the push: an alert nobody can answer
     // is worth even less on a phone than in a tab.
     let acknowledgedReason: string | undefined;
-    const approvalKind = APPROVAL_KIND_BY_EVENT[event];
+    const approvalKind = effects.prompt;
     if (session && reportHooksAvailable) {
       if (approvalKind) {
         const toolInput =
@@ -247,10 +195,10 @@ export function registerHookEventRoutes(
             return frame ?? session.terminalBuffer.slice(-8192) ?? null;
           },
         });
-        if (!item) return {};
+        if (!item) return acknowledge(req, reply);
         approvalId = item.id;
         acknowledgedReason = item.acknowledgedReason;
-      } else if (APPROVAL_RESOLVING_EVENTS.has(event)) {
+      } else if (effects.clearsPrompt) {
         approvalInbox.resolveForSession(sessionId, 'resolved_in_terminal');
       }
     }
@@ -296,6 +244,33 @@ export function registerHookEventRoutes(
       summaryTracker.recordHookEvent(event, safeData);
     }
 
-    return {};
+    return acknowledge(req, reply);
   });
+}
+
+async function chatWake(
+  req: FastifyRequest,
+  reply: FastifyReply,
+  session: Session,
+  sessionCurrent: () => boolean,
+  delivery?: ChatroomDelivery
+): Promise<HookWake> {
+  const worker = dockerWorkerIdentityOf(req);
+  const generation = req.headers['x-reverie-hook-generation'];
+  if (!delivery || !worker || worker.sessionId !== session.id || !usesManagedHookWake(session) ||
+      typeof generation !== 'string')
+    return 'closed';
+  const current = () => sessionCurrent() && session.admitHookReport(generation) === 'current';
+  if (!current()) {
+    return session.admitHookReport(generation) === 'preparing' ? 'wait' : 'closed';
+  }
+  const abort = new AbortController();
+  const close = () => abort.abort();
+  reply.raw.once('close', close);
+  if (reply.raw.destroyed) close();
+  try {
+    return await delivery.waitForHookWake(session, generation, current, () => dockerWorkerIdentityOf(req) === worker, abort.signal);
+  } finally {
+    reply.raw.removeListener('close', close);
+  }
 }

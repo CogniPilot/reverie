@@ -92,7 +92,7 @@ const STOCK_IDS = new Set(STOCK_CLIS.map((e) => e.id as string));
  * frontend-only guard is bypassable with curl). Keyed on KIND, never on an id, per the
  * registry's no-id-branching rule. Revised from Decision 4's original "shell/claude" scope
  * (2026-09-23): `claude` is now a normal toggleable entry like any other CLI. Internal
- * session creation (tmux-manager.ts, session.ts, Ralph, plan-orchestrator) resolves a CLI
+ * session creation (tmux-manager.ts, session.ts) resolves a CLI
  * via `getCli()`, which does NOT check `enabled` at all, so disabling `claude` only affects
  * the Run menu and the HTTP-facing `sessionModeSchema()` (new session requests via the
  * normal API) — identical in kind to disabling any other CLI, never a break to an internal
@@ -194,8 +194,6 @@ function buildCustomCliEntry(
       privilegedCommandGate: false,
       startMode: 'interactive',
       stripInkBloat: false,
-      ralph: false,
-      respawn: false,
       effort: false,
       agentSkillInjection: false,
       statusLineTelemetry: false,

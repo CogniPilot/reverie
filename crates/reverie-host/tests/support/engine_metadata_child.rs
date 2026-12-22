@@ -26,6 +26,26 @@ fn main() {
     let executable = env::current_exe().unwrap();
     let mode = executable.file_name().unwrap().to_str().unwrap();
     match mode {
+        "boxed-provider-engine" => {
+            assert_eq!(&args[..2], ["--host", "unix:///run/reverie-engine/docker.sock"]);
+            let (label, file) = match args[2].as_str() {
+                "container" => {
+                    assert_eq!(&args[2..5], ["container", "inspect", "--format"]);
+                    assert_eq!(args.len(), 7);
+                    ("inspect", "container.json")
+                }
+                "exec" => {
+                    assert_eq!(&args[args.len() - 7..args.len() - 3], [
+                        "/opt/reverie-worker-tools/reverie-docker-resources", "provider-view", "--runtime-namespace=session-v1", "observe"
+                    ]);
+                    ("pane", "pane.json")
+                }
+                _ => panic!("unsupported boxed provider observation"),
+            };
+            let mut trace = std::fs::OpenOptions::new().create(true).append(true).open("queries").unwrap();
+            writeln!(trace, "{label}").unwrap();
+            io::stdout().write_all(&std::fs::read(file).unwrap()).unwrap();
+        }
         "offline-store-engine" => offline_store(&args),
         "native-worker-service-bus" => {
             assert_eq!(args.len(), 7);

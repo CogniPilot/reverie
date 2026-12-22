@@ -165,6 +165,29 @@ describe('PUT /api/settings — partial body must not reset service toggles', ()
     expect(written).not.toContain('claudeVoiceEnabled');
   });
 
+  it('accepts and drops the retired Ralph tracker and respawn preset keys from a stale tab', async () => {
+    const fs = (await import('node:fs/promises')).default;
+    vi.mocked(fs.writeFile).mockClear();
+    const res = await harness.app.inject({
+      method: 'PUT',
+      url: '/api/settings',
+      payload: {
+        showPlanUsageLimits: true,
+        ralphTrackerEnabled: true,
+        respawnPresets: [{ id: 'saved', name: 'Saved', config: { idleTimeoutMs: 5000 } }],
+      },
+    });
+
+    expect(res.statusCode).toBe(200);
+    const written = vi
+      .mocked(fs.writeFile)
+      .mock.calls.map((c) => String(c[1]))
+      .join('\n');
+    expect(written).toContain('showPlanUsageLimits');
+    expect(written).not.toContain('ralphTrackerEnabled');
+    expect(written).not.toContain('respawnPresets');
+  });
+
   it('still rejects other unknown keys', async () => {
     const res = await harness.app.inject({
       method: 'PUT',

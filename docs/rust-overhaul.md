@@ -1,6 +1,7 @@
 # Rust overhaul
 
-See the [PR roadmap](typescript-migration.md) for the sequence from the current
+See the [Rust backend roadmap](rust-backend-roadmap.md) for the subsystem order and
+the [PR roadmap](typescript-migration.md) for the sequence from the current
 TypeScript console to a Rust API shared by the browser and native CLI.
 
 The target is a Rust core/backend and TypeScript frontend with no first-party

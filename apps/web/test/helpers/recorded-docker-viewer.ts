@@ -1,14 +1,31 @@
-/** Controlled raw readonly syscall observations. The real DockerViewerPane
- * factory always mints proofs; this helper never constructs or returns one. */
+/** A fake terminal owner for the Docker viewer proof, answering from recorded raw process observations.
+ *
+ * The Rust terminal owner reads every piece of evidence itself and holds the proof
+ * (`reverie_application::office_terminals::viewer`, `reverie_contracts::docker_viewer::Pane`). This helper stands in
+ * for it: it answers the manager's `server` and `viewer` effects from a recorded model that tests mutate (`/proc`
+ * facts of each process, the socket's stamp, the website clients tmux lists), and answers every other effect as the
+ * fake owner of `fake-tmux-effects.ts` does. It never constructs or returns a
+ * `DockerViewerPane`; the real handle asks this owner. The local client's own `/proc` and terminal checks still read
+ * the recorded facts through `fs` spies. */
 import path from 'node:path';
 import fs from 'node:fs';
-import cp from 'node:child_process';
+import { isDeepStrictEqual } from 'node:util';
 import { DockerPlanLocalClient } from '../../src/docker-plan-local-client.js';
 import type { IPty } from 'node-pty';
-import { vi } from 'vitest';
+import { onTestFinished, vi } from 'vitest';
 import { DockerViewerPane, type DockerViewerCommand } from '../../src/docker-viewer-pane.js';
-import * as native from '../../src/docker-viewer-process.js';
 import type { TerminalMultiplexer, MuxSession } from '../../src/mux-interface.js';
+import type { Effect, ViewerQuestion, ViewerRegistration } from '../../src/rust-front/tmux-effects.js';
+import { resolveTmuxSocketName } from '../../src/config/instance.js';
+import { useTerminalOwner } from '../../src/rust-front/terminal-owner.js';
+import { fakeTerminalOwner } from './fake-terminal-owner.js';
+import { fakeTmuxEffects } from './fake-tmux-effects.js';
+import type {
+  DockerViewerExecutableObservation,
+  DockerViewerFileStat,
+  DockerViewerProcessObservation,
+  DockerViewerSocketObservation,
+} from './plan-office-viewer-repair.js';
 
 type Mutable<T> = T extends Buffer
   ? Buffer
@@ -17,29 +34,42 @@ type Mutable<T> = T extends Buffer
     : T extends object
       ? { -readonly [K in keyof T]: Mutable<T[K]> }
       : T;
-export type RecordedDockerViewerProcess = Mutable<native.DockerViewerProcessObservation>;
-export type RecordedDockerViewerSocket = Mutable<native.DockerViewerSocketObservation>;
+export type RecordedDockerViewerProcess = Mutable<DockerViewerProcessObservation>;
+export type RecordedDockerViewerSocket = Mutable<DockerViewerSocketObservation>;
 export interface RecordedDockerViewerClient {
   pid: number;
   parent: number;
   birth: string;
   tty: string;
   fd0: string;
-  device: Mutable<native.DockerViewerFileStat>;
+  device: Mutable<DockerViewerFileStat>;
   alive: boolean;
   listed: boolean;
-  // Actual census peer is independent of the outer proof's retained server/socket.
+  // The server and socket the client is actually attached to. tmux lists it only on that server.
   connectedServerPid: number;
   connectedSocketPath: string;
   session: string;
 }
+/** One capture the console asked the owner for, as the `DockerViewerPane.capture` spy saw it. */
+export interface RecordedDockerViewerIssue {
+  mux: TerminalMultiplexer;
+  row: MuxSession;
+  registration: ViewerRegistration;
+  command: DockerViewerCommand;
+  /** The pane process the row named when it was captured. */
+  pane: number;
+  serverPid: number;
+  socketPath: string;
+}
+/** The server every recorded Office socket answers with. */
+export const RECORDED_DOCKER_VIEWER_SERVER = 500000;
 export function recordedDockerViewerSocketPath(socket: string): string {
   return '/fixture/tmux-' + (process.getuid?.() ?? 0) + '/' + socket;
 }
 export function recordedDockerViewerStat(pid: number, parent: number, birth: string, state = 'S'): string {
   return `${pid} (name with ) parentheses) ${state} ${parent} ${Array(17).fill('0').join(' ')} ${birth} 0\n`;
 }
-function executable(name: string, ino: number): Mutable<native.DockerViewerExecutableObservation> {
+function executable(name: string, ino: number): Mutable<DockerViewerExecutableObservation> {
   const actual = '/nix/store/' + 'a'.repeat(32) + '-synthetic-' + name + '/bin/' + name,
     parents: Array<{ path: string; uid: number; mode: number }> = [];
   for (let parent = path.dirname(actual); ; parent = path.dirname(parent)) {
@@ -62,10 +92,87 @@ function executable(name: string, ino: number): Mutable<native.DockerViewerExecu
     },
   };
 }
+
+/** The row fields a proof is bound to (`viewer.rs` `PLACEMENT`). */
+function placement(row: MuxSession): unknown {
+  return structuredClone({
+    sessionId: row.sessionId,
+    muxName: row.muxName,
+    owner: row.owner,
+    pid: row.pid,
+    docker: row.docker,
+    remote: row.remote,
+    mode: row.mode,
+    workingDir: row.workingDir,
+    createdAt: row.createdAt,
+  });
+}
+
+/** `parent` and `birth` of a `/proc/PID/stat` line, as `process.rs` `stat` reads it. */
+function procStat(text: string, pid: number): { parent: number; birth: string } | undefined {
+  const at = text.lastIndexOf(') ');
+  if (at < 0 || text.length > 8192 || text.slice(0, text.indexOf(' (')) !== String(pid)) return undefined;
+  const fields = text.slice(at + 2).split(/\s+/).filter(Boolean);
+  const state = fields[0],
+    parent = Number(fields[1]),
+    birth = fields[19];
+  if (!state || !/^[A-Za-z]$/.test(state) || 'ZXTtx'.includes(state)) return undefined;
+  if (!Number.isSafeInteger(parent) || parent < 0 || !birth || !/^[1-9][0-9]*$/.test(birth)) return undefined;
+  return { parent, birth };
+}
+function statusUid(text: string, uid: number): boolean {
+  const rows = text.split('\n').filter((line) => line.startsWith('Uid:'));
+  const columns = rows[0]?.slice(4).split(/[ \t]+/).filter(Boolean);
+  return rows.length >= 1 && !!columns && columns.length === 4 && columns.every((value) => value === String(uid));
+}
+const sameFile = (seen: { exe: string; exeStat: unknown }, file: { path: string; stat: unknown }) =>
+  seen.exe === file.path && isDeepStrictEqual(seen.exeStat, file.stat);
+
+/** One qualified process read (`reverie_contracts::docker_viewer::Observation`). */
+interface Observation {
+  identity: string;
+  birth: string;
+  parent: number;
+  pins: string;
+  raw: RecordedDockerViewerProcess;
+  argv: string[];
+}
+type ViewerKind = 'docker' | 'shell';
+function kind(seen: Observation, argv: readonly string[], shell: string): ViewerKind | undefined {
+  const raw = seen.raw,
+    docker = raw.executables['/bin/docker'];
+  if (sameFile(raw, docker) && seen.argv[0] === docker.argv0 && isDeepStrictEqual(seen.argv.slice(1), argv.slice(1)))
+    return 'docker';
+  // A packaging wrapper may establish the original birth; only the pinned leaf qualifies a ready viewer.
+  if (docker.entry.path !== docker.path && sameFile(raw, docker.entry) && isDeepStrictEqual(seen.argv, [...argv]))
+    return 'shell';
+  if (sameFile(raw, raw.executables['/bin/bash']) && isDeepStrictEqual(seen.argv, ['/bin/bash', '-c', shell]))
+    return 'shell';
+  return undefined;
+}
+const isServer = (seen: Observation) => seen.parent > 0 && sameFile(seen.raw, seen.raw.executables['/bin/tmux']);
+
+/** The proof the fake owner holds for one registration (`viewer.rs` `Proof`, `pane.rs` `Pane`). */
+interface Proof {
+  issue: RecordedDockerViewerIssue;
+  socketName: string;
+  placement: unknown;
+  argv: string[];
+  shell: string;
+  server: string;
+  serverBirth: string;
+  process: string;
+  pins: string;
+  socketStamp: string;
+  dockerObserved: boolean;
+  invalid: boolean;
+}
+
 export function installRecordedDockerViewer() {
   const rows = new Map<number, RecordedDockerViewerProcess>(),
     commands = new Map<number, DockerViewerCommand>(),
-    sockets = new Map<string, RecordedDockerViewerSocket>();
+    sockets = new Map<string, RecordedDockerViewerSocket>(),
+    proofs = new Map<string, Proof>();
   const uid = process.getuid?.() ?? 0;
   let birth = 300;
   const observation = (
@@ -127,16 +234,277 @@ export function installRecordedDockerViewer() {
       ),
     };
   };
-  const read = vi.spyOn(native, 'readDockerViewerProcess').mockImplementation((pid) => {
-    const selected = rows.get(pid);
-    if (!selected) throw Error('Recorded process is absent');
-    return { ...structuredClone(selected), cmdline: Buffer.from(selected.cmdline) };
+
+  // --- The owner's reads of the recorded machine (`viewer.rs` `Evidence`). ---
+  /** One qualified read of `pid`, or undefined when it is absent or not of this account and namespace. */
+  const read = (pid: number): Observation | undefined => {
+    const raw = rows.get(pid);
+    if (!raw) return undefined;
+    if (
+      raw.procfs !== 0x9fa0 ||
+      raw.directoryUid !== uid ||
+      !/^pid:\[[1-9][0-9]*\]$/.test(raw.namespace) ||
+      raw.namespace !== raw.selfNamespace ||
+      raw.namespace !== raw.namespaceAfter ||
+      !statusUid(raw.status, uid) ||
+      !statusUid(raw.statusAfter, uid)
+    )
+      return undefined;
+    const before = procStat(raw.stat, pid),
+      after = procStat(raw.statAfter, pid),
+      self = procStat(raw.selfStat, process.pid);
+    if (!before || !after || !self || !isDeepStrictEqual(before, after)) return undefined;
+    const bytes = Buffer.from(raw.cmdline);
+    if (bytes.length === 0 || bytes.at(-1) !== 0) return undefined;
+    return {
+      identity: JSON.stringify([before.parent, before.birth, self.birth, raw.namespace]),
+      birth: before.birth,
+      parent: before.parent,
+      pins: JSON.stringify([raw.manifest, raw.executables]),
+      raw,
+      argv: bytes.subarray(0, -1).toString('utf8').split('\0'),
+    };
+  };
+  /** The server the Office socket `name` answers with now. */
+  const serverOf = (name: string) => ({
+    pid: RECORDED_DOCKER_VIEWER_SERVER,
+    path: recordedDockerViewerSocketPath(name),
   });
-  const readSocket = vi.spyOn(native, 'readDockerViewerSocket').mockImplementation((name) => {
-    const selected = sockets.get(name);
-    if (!selected) throw Error('Recorded socket is absent');
-    return structuredClone(selected);
-  });
+  /** The stamp of the socket at `socketPath` named `name`, with the process that accepts on it. */
+  const socketStamp = (socketPath: string, name: string): { stamp: string; peer: number } | undefined => {
+    const selected = sockets.get(socketPath),
+      server = serverOf(name);
+    if (!selected || path.basename(socketPath) !== name || server.path !== socketPath) return undefined;
+    const s = selected.stat;
+    if ((s.mode & 0o170000) !== 0o140000 || s.uid !== uid) return undefined;
+    return { stamp: [s.dev, s.ino, s.rdev, s.uid, s.gid, s.mode & ~0o111].join(':'), peer: server.pid };
+  };
+  /** The clients the server of socket `name` lists now: those attached to it. */
+  const census = (name: string) => {
+    const server = serverOf(name);
+    return clients
+      .filter(
+        (value) =>
+          value.alive &&
+          value.listed &&
+          value.connectedServerPid === server.pid &&
+          value.connectedSocketPath === server.path
+      )
+      .map((value) => ({
+        pid: value.pid,
+        tty: value.tty,
+        name: value.tty,
+        session: value.session,
+        server: value.connectedServerPid,
+        socket: value.connectedSocketPath,
+        // The recorded session shows one window with one pane: the one last launched there.
+        pane: [...issued].reverse().find((row) => row.row.muxName === value.session)?.pane ?? 0,
+        windows: 1,
+        panes: 1,
+      }));
+  };
+  type Listed = ReturnType<typeof census>[number];
+  const only = (listed: Listed[], pid: number, tty: string) => {
+    const matches = listed.filter((value) => value.pid === pid || value.tty === tty || value.name === tty);
+    const [client] = matches;
+    return matches.length === 1 && client!.pid === pid && client!.tty === tty && client!.name === tty
+      ? client
+      : undefined;
+  };
+
+  // --- The proof (`pane.rs`). ---
+  /** The capture of exactly `registration` while its row is the one registered. */
+  const issueOf = (registration: ViewerRegistration) =>
+    [...issued]
+      .reverse()
+      .find((value) => isDeepStrictEqual(value.registration, registration) &&
+        value.mux.getSession(value.row.sessionId) === value.row);
+  const scope = (proof: Proof) => {
+    const { mux, row } = proof.issue;
+    return (
+      mux.getSession(row.sessionId) === row &&
+      mux.muxSocket === proof.socketName &&
+      isDeepStrictEqual(placement(row), proof.placement)
+    );
+  };
+  const proofSocket = (proof: Proof) => {
+    const found = socketStamp(proof.issue.socketPath, proof.socketName);
+    return found && found.peer === proof.issue.serverPid ? found.stamp : undefined;
+  };
+  const capture = (registration: ViewerRegistration, launched: unknown): boolean => {
+    const issue = issueOf(registration);
+    if (!issue || typeof launched !== 'object' || launched === null) return false;
+    const { argv, shell } = launched as { argv?: unknown; shell?: unknown };
+    if (!Array.isArray(argv) || !argv.every((value) => typeof value === 'string') || typeof shell !== 'string')
+      return false;
+    const socketName = issue.mux.muxSocket,
+      server = serverOf(socketName);
+    if (server.pid !== issue.serverPid || server.path !== issue.socketPath) return false;
+    if (issue.pane < 2 || issue.pane === issue.serverPid || !/^reverie-[A-Za-z0-9_-]{1,100}$/.test(issue.row.muxName))
+      return false;
+    const stamp = socketStamp(issue.socketPath, socketName);
+    if (!stamp || stamp.peer !== issue.serverPid) return false;
+    const a = read(issue.pane),
+      s = read(issue.serverPid),
+      b = read(issue.pane),
+      t = read(issue.serverPid);
+    if (!a || !s || !b || !t || !isServer(s) || !isServer(t)) return false;
+    const first = kind(a, argv as string[], shell),
+      last = kind(b, argv as string[], shell);
+    const self = (seen: Observation) => JSON.parse(seen.identity) as [number, string, string, string];
+    const stable =
+      first !== undefined &&
+      last !== undefined &&
+      a.parent === issue.serverPid &&
+      b.parent === issue.serverPid &&
+      a.identity === b.identity &&
+      s.identity === t.identity &&
+      self(a)[2] === self(s)[2] &&
+      self(a)[3] === self(s)[3] &&
+      [a, s, t].every((seen) => seen.pins === b.pins) &&
+      !(first === 'docker' && last !== 'docker');
+    const proof: Proof = {
+      issue,
+      socketName,
+      placement: placement(issue.row),
+      argv: argv as string[],
+      shell,
+      server: t.identity,
+      serverBirth: t.birth,
+      process: b.identity,
+      pins: b.pins,
+      socketStamp: stamp.stamp,
+      dockerObserved: last === 'docker',
+      invalid: false,
+    };
+    if (!stable || !scope(proof) || proofSocket(proof) !== stamp.stamp) return false;
+    proofs.set(registration.sessionId, proof);
+    return true;
+  };
+  /** The proof of exactly `registration`; a proof of an earlier registration is dropped. */
+  const proofOf = (registration: ViewerRegistration) => {
+    const proof = proofs.get(registration.sessionId);
+    if (proof && isDeepStrictEqual(proof.issue.registration, registration)) return proof;
+    proofs.delete(registration.sessionId);
+    return undefined;
+  };
+  /** One foreign or unreadable observation retires the proof for good. */
+  const retained = <T>(proof: Proof, check: () => T | undefined): T | undefined => {
+    if (proof.invalid) return undefined;
+    const seen = check();
+    proof.invalid = seen === undefined;
+    return seen;
+  };
+  const serverCurrent = (proof: Proof): true | undefined => {
+    if (!scope(proof) || proofSocket(proof) !== proof.socketStamp) return undefined;
+    const same = (seen: Observation | undefined) =>
+      !!seen && isServer(seen) && seen.identity === proof.server && seen.pins === proof.pins;
+    return same(read(proof.issue.serverPid)) &&
+      same(read(proof.issue.serverPid)) &&
+      scope(proof) &&
+      proofSocket(proof) === proof.socketStamp
+      ? true
+      : undefined;
+  };
+  const issuedNow = (proof: Proof) => retained(proof, () => serverCurrent(proof)) === true;
+  const viewerCurrent = (proof: Proof): boolean | undefined => {
+    if (!scope(proof)) return undefined;
+    const a = read(proof.issue.pane),
+      b = read(proof.issue.pane);
+    const same = (seen: Observation | undefined): seen is Observation =>
+      !!seen && seen.identity === proof.process && seen.pins === proof.pins;
+    if (!same(a) || !same(b)) return undefined;
+    const first = kind(a, proof.argv, proof.shell),
+      last = kind(b, proof.argv, proof.shell);
+    // The original shell caught in its exec of Docker reads as neither: not ready, and kept until Docker has run.
+    if (first === undefined || last === undefined) return !proof.dockerObserved && scope(proof) ? false : undefined;
+    const ready = first === 'docker' && last === 'docker';
+    if ((proof.dockerObserved || first === 'docker') && !ready) return undefined;
+    proof.dockerObserved ||= first === 'docker' || last === 'docker';
+    return scope(proof) ? ready : undefined;
+  };
+  /** The server and socket the console's client is attached to, when the census shows it alone on the pane. */
+  const clientServer = (proof: Proof, pid: number, tty: string) => {
+    const client = only(census(proof.socketName), pid, tty);
+    if (
+      !client ||
+      client.session !== proof.issue.row.muxName ||
+      client.windows !== 1 ||
+      client.panes !== 1 ||
+      client.pane !== proof.issue.pane ||
+      client.socket !== proof.issue.socketPath
+    )
+      return undefined;
+    const server = read(client.server),
+      socket = socketStamp(client.socket, proof.socketName);
+    if (!server || !socket || socket.peer !== client.server) return undefined;
+    return { server: client.server, birth: server.birth, socketPath: client.socket, socketStamp: socket.stamp };
+  };
+  const ask = (question: ViewerQuestion): boolean => {
+    if ('detach' in question) return false; // Nothing here detaches a client; a test that needs it says so.
+    if ('gone' in question) {
+      const { registration, pid, tty } = question.gone;
+      const issue = issueOf(registration);
+      return (
+        !!issue && !census(issue.mux.muxSocket).some((value) => value.pid === pid || value.tty === tty || value.name === tty)
+      );
+    }
+    const registration =
+      'issued' in question
+        ? question.issued.registration
+        : 'server' in question
+          ? question.server.registration
+          : 'attachable' in question
+            ? question.attachable.registration
+            : question.client.registration;
+    const proof = proofOf(registration);
+    if (!proof) return false;
+    if ('issued' in question) return issuedNow(proof);
+    if ('server' in question) return serverCurrent(proof) === true;
+    if ('attachable' in question) {
+      if (!issuedNow(proof)) return false;
+      const ready = retained(proof, () => viewerCurrent(proof));
+      return ready !== undefined && issuedNow(proof) && ready;
+    }
+    const { pid, tty } = question.client;
+    for (let census = 0; census < 2; census++) {
+      const scope = clientServer(proof, pid, tty);
+      if (!issuedNow(proof)) return false;
+      const paired =
+        !!scope &&
+        scope.server === proof.issue.serverPid &&
+        scope.birth === proof.serverBirth &&
+        scope.socketPath === proof.issue.socketPath &&
+        scope.socketStamp === proof.socketStamp;
+      if (!paired || !issuedNow(proof)) return false;
+    }
+    return true;
+  };
+  const answer = (socket: string, effect: Effect): unknown => {
+    if (effect === 'server') {
+      const server = serverOf(socket);
+      return { text: { part: server.pid + '|' + server.path, rest: null } };
+    }
+    if (typeof effect !== 'object' || !('viewer' in effect)) return undefined;
+    const question = effect.viewer;
+    if (!('capture' in question)) return { done: ask(question) };
+    const { registration, command } = question.capture;
+    if (typeof command !== 'string') return { done: false };
+    let launched: unknown;
+    try {
+      launched = JSON.parse(command);
+    } catch {
+      return { done: false };
+    }
+    return { done: capture(registration, launched) };
+  };
+  // Every manager built from here on asks this owner, which answers the viewer proof from the record and every
+  // other effect as the fake owner does.
+  const restore = useTerminalOwner(() =>
+    fakeTerminalOwner({ effects: fakeTmuxEffects((effect) => answer(resolveTmuxSocketName(), effect)).transport })
+  );
+  onTestFinished(restore);
+
   const socket = (name: string) => {
     const selected = sockets.get(name);
     if (!selected) throw Error('Recorded socket is absent');
@@ -178,20 +546,19 @@ export function installRecordedDockerViewer() {
     }
     return { pane, server, socket: socket(socketPath) };
   };
-  const issued: Array<{
-    mux: TerminalMultiplexer;
-    row: MuxSession;
-    command: DockerViewerCommand;
-    serverPid: number;
-    socketPath: string;
-  }> = [];
+  const issued: RecordedDockerViewerIssue[] = [];
+  /** Seed the pane the console has just launched, running Docker under the Office server, and remember what it
+   * asked the owner to capture. */
   const recordCapture = () => {
     const actual = DockerViewerPane.capture;
-    return vi.spyOn(DockerViewerPane, 'capture').mockImplementation((mux, row, command, serverPid, socketPath) => {
-      seed(row, command, serverPid, false, socketPath);
-      issued.push({ mux, row, command, serverPid, socketPath });
-      return actual(mux, row, command, serverPid, socketPath);
-    });
+    return vi
+      .spyOn(DockerViewerPane, 'capture')
+      .mockImplementation(async (effects, mux, row, registration, command) => {
+        const server = serverOf(mux.muxSocket);
+        seed(row, command, server.pid, false, server.path);
+        issued.push({ mux, row, registration, command, pane: row.pid, serverPid: server.pid, socketPath: server.path });
+        return actual(effects, mux, row, registration, command);
+      });
   };
   const data = (pid: number) => {
     const result = rows.get(pid);
@@ -214,6 +581,7 @@ export function installRecordedDockerViewer() {
     if (!selected) throw Error('Recorded website client is absent');
     return selected;
   };
+  /** The console's own checks of its PTY child and the server it captured read the recorded facts. */
   const recordLocalClients = (beforeCapture?: (client: RecordedDockerViewerClient) => void) => {
     const original = {
       readFile: fs.readFileSync,
@@ -224,11 +592,10 @@ export function installRecordedDockerViewer() {
       stat: fs.statSync,
       lstat: fs.lstatSync,
       readlink: fs.readlinkSync,
-      exec: cp.execFileSync,
     };
     const descriptors = new Map<number, RecordedDockerViewerClient>();
     let nextFd = 1073741824;
-    const big = (value: native.DockerViewerFileStat): fs.BigIntStats =>
+    const big = (value: DockerViewerFileStat): fs.BigIntStats =>
       ({
         dev: BigInt(value.dev),
         ino: BigInt(value.ino),
@@ -298,47 +665,6 @@ export function installRecordedDockerViewer() {
       const selected = match && clients.find((value) => value.pid === Number(match[1]));
       return selected ? (selected.alive ? selected.fd0 : missing()) : Reflect.apply(original.readlink, fs, args);
     }) as typeof fs.readlinkSync);
-    vi.spyOn(cp, 'execFileSync').mockImplementation(((...args: Parameters<typeof cp.execFileSync>) => {
-      if (args[0] !== 'tmux') return Reflect.apply(original.exec, cp, args);
-      const argv = args[1];
-      if (!Array.isArray(argv) || argv[0] !== '-N' || argv[1] !== '-f' || argv[2] !== '/dev/null' || argv[3] !== '-L')
-        throw Error('Unexpected recorded tmux observation');
-      const logical = argv[4],
-        issuedRow = [...issued].reverse().find((value) => value.mux.muxSocket === logical);
-      if (!issuedRow) throw Error('Unissued recorded tmux observation');
-      const rest = argv.slice(5);
-      if (JSON.stringify(rest) === JSON.stringify(['display-message', '-p', '#{pid}|#{socket_path}']))
-        return String(issuedRow.serverPid) + '|' + issuedRow.socketPath + '\n';
-      if (
-        JSON.stringify(rest) ===
-        JSON.stringify([
-          'list-clients',
-          '-F',
-          '#{client_pid}|#{client_tty}|#{client_name}|#{session_name}|#{pid}|#{socket_path}',
-        ])
-      )
-        return clients
-          .filter(
-            (value) =>
-              value.alive &&
-              value.listed &&
-              value.connectedServerPid === issuedRow.serverPid &&
-              value.connectedSocketPath === issuedRow.socketPath
-          )
-          .map(
-            (value) =>
-              [
-                value.pid,
-                value.tty,
-                value.tty,
-                value.session,
-                value.connectedServerPid,
-                value.connectedSocketPath,
-              ].join('|') + '\n'
-          )
-          .join('');
-      throw Error('Non-observation tmux operation refused by recorded viewer port');
-    }) as typeof cp.execFileSync);
     const capture = DockerPlanLocalClient.capture;
     return vi.spyOn(DockerPlanLocalClient, 'capture').mockImplementation((pty: IPty, mux, row) => {
       const own = [...issued].reverse().find((value) => value.mux === mux && value.row === row);
@@ -380,8 +706,7 @@ export function installRecordedDockerViewer() {
     });
   };
   return {
-    read,
-    readSocket,
+    restore,
     recordLocalClients,
     clients,
     client,

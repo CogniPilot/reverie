@@ -18,7 +18,8 @@ import { findSessionOrFail, parseBody, ownerFor, resolveParentSessionId } from '
 import { hireEffort } from './company-hire-routes.js';
 import { ModelIdSchema } from '../../experts.js';
 import type { SessionMode } from '../../types.js';
-import { restartEligibility } from '../../session-restart-policy.js';
+import { restartEligibility, runtimeSwitches } from '../../session-restart-policy.js';
+export { runtimeSwitches } from '../../session-restart-policy.js';
 
 const Recovery = z.object({
   forceRestart: z.boolean().optional(),
@@ -48,8 +49,6 @@ export function runtimeView(session: Session) {
     effort: effort.field ? config?.[effort.field] : state.effort,
   };
 }
-
-export const runtimeSwitches = new Set<string>();
 
 /**
  * An owner stop's timing. The laptop sends no signal after `dispatchMs` from the request. When the stop's answer is lost,
@@ -82,9 +81,10 @@ export async function settleOwnerStop(laptopStop: LaptopAgentStop, sessionId: st
 export function resumeOwnerStops(laptopStop: LaptopAgentStop, session?: (id: string) => Session | undefined,
   retryMs = STOP_BOUNDS.settleRetryMs): Promise<void>[] {
   return pendingOwnerStops().map(async ([id, stop]) => {
-    runtimeSwitches.add(id);
+    const release = runtimeSwitches.claim(id);
+    if (!release) return;
     console.log(`[owner-stop] holding ${session?.(id) ? 'restored' : 'unrestored'} session ${id.slice(0, 8)} until its stop is settled`);
-    void settleOwnerStop(laptopStop, id, stop.fence, retryMs).finally(() => { clearOwnerStop(id, stop.fence); runtimeSwitches.delete(id); });
+    void settleOwnerStop(laptopStop, id, stop.fence, retryMs).finally(() => { clearOwnerStop(id, stop.fence); release(); });
   });
 }
 
@@ -140,16 +140,20 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
       const releaseInput = session.holdInputForRecovery();
       if (!releaseInput)
         return reply.code(409).send({ success: false, error: 'Input is being typed to this expert; wait before recovering it' });
-      runtimeSwitches.add(session.id);
+      const release = runtimeSwitches.claim(session.id);
+      if (!release) {
+        releaseInput();
+        return reply.code(409).send({ success: false, error: 'An existing restart is holding this session' });
+      }
       const notAfter = Date.now() + stopBounds.dispatchMs, fence = randomBytes(16).toString('hex');
       // Written (fsync'd) before the request, so that a website restart keeps holding this agent's input until the stop is
       // settled: every Session for this id refuses input while the record exists, and startup resumes settling it.
       try { recordOwnerStop(session.id, { fence, notAfter }); }
       catch {
-        runtimeSwitches.delete(session.id); releaseInput();
+        release(); releaseInput();
         return reply.code(503).send({ success: false, error: 'The stop could not be recorded safely, so nothing was stopped. Try again.' });
       }
-      const settled = () => { clearOwnerStop(session.id, fence); runtimeSwitches.delete(session.id); releaseInput(); };
+      const settled = () => { clearOwnerStop(session.id, fence); release(); releaseInput(); };
       let outcome: unknown;
       if (!authorized()) { settled(); return reply.code(409).send({success:false,error:'Office permission or employee binding changed'}); }
       try {
@@ -187,7 +191,8 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
         return reply.code(409).send({ success: false, error: 'Confirm this current expert session before recovery' });
       if (runtimeSwitches.has(session.id) || ownerStopPending(session.id) || session.runningTaskCount > 0)
         return reply.code(409).send({ success: false, error: 'Wait for running tasks or an existing restart to finish' });
-      runtimeSwitches.add(session.id);
+      const release = runtimeSwitches.claim(session.id);
+      if (!release) return reply.code(409).send({ success: false, error: 'An existing restart is holding this session' });
       let intent: RuntimeRestartIntent | undefined;
       try {
         intent = company?.prepareRuntimeRestart(session.id, ownerFor(req), authorized);
@@ -211,7 +216,7 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
         if (error instanceof CompanyError) return reply.code(error.status).send({ success: false, error: error.message });
         // No automatic second launch, rollback restart, lease break or provider signal.
         return reply.code(409).send({ success: false, error: 'Recovery outcome is unconfirmed. Reconnect to inspect this expert before another action.' });
-      } finally { intent?.finish(); runtimeSwitches.delete(session.id); }
+      } finally { intent?.finish(); release(); }
     }
     // A live isolated laptop is never replaced in place: the runtime route refuses it before any work check, with
     // or without stalled-session recovery. Leaving and entering the office stops and starts that laptop under the same
@@ -257,7 +262,8 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
     if (!entry?.enabled || entry.kind !== 'agent') return fail(400, 'Choose an enabled agent harness');
     const effort = hireEffort(body.mode);
     if (body.effort && !effort.values.includes(body.effort)) return fail(400, 'Choose an effort supported by this harness');
-    switching.add(id);
+    const release = switching.claim(id);
+    if (!release) return fail(409, 'An existing restart is holding this session');
     let rollback: (() => void) | undefined;
     let configDir: string | undefined;
     let intent: RuntimeRestartIntent | undefined;
@@ -346,7 +352,7 @@ export function registerSessionRuntimeRoutes(app: FastifyInstance, ctx: SessionP
       return preserveRecipe
         ? fail(409, 'Runtime start outcome is unconfirmed. Inspect the expert before another explicit action.')
         : fail(400, 'Runtime change failed; previous settings were restored. Check the account and harness compatibility.');
-    } finally { intent?.finish(); switching.delete(id); }
+    } finally { intent?.finish(); release(); }
   };
   app.post('/api/sessions/:id/runtime', async (req, reply) => {
     if (!authorize(req)) return reply.code(403).send({success:false,error:'Only the verified owner may change runtime settings'});

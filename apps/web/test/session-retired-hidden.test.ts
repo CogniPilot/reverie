@@ -64,7 +64,7 @@ function makeApp(): TestApp {
   app.syncSessionOrder = vi.fn(function (this: TestApp) {
     for (const id of this.sessions.keys()) if (!this.sessionOrder.includes(id)) this.sessionOrder.push(id);
   });
-  for (const name of ['renderSessionTabs', 'renderRalphStatePanel', 'renderProjectInsightsPanel', 'updateCost', 'stopSystemStatsPolling', 'startSystemStatsPolling', 'showWelcome', 'showToast', '_disconnectWs', '_redock', 'updateRespawnTokens', 'markSessionTabEntering', 'markTerminalEntering', 'markConnectionLineEntering', 'updateSubagentParentNames', 'recheckOrphanSubagents', 'updateConnectionLines', 'syncTabGroupsAfterUpdate', '_maybeAlertIdle']) {
+  for (const name of ['renderSessionTabs', 'renderProjectInsightsPanel', 'updateCost', 'stopSystemStatsPolling', 'startSystemStatsPolling', 'showWelcome', 'showToast', '_disconnectWs', '_redock', 'updateRespawnTokens', 'markSessionTabEntering', 'markTerminalEntering', 'markConnectionLineEntering', 'updateSubagentParentNames', 'recheckOrphanSubagents', 'updateConnectionLines', 'syncTabGroupsAfterUpdate', '_maybeAlertIdle']) {
     app[name] = vi.fn();
   }
   return app;

@@ -10,15 +10,10 @@ use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
 use hyper::{body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use rustls_platform_verifier::BuilderVerifierExt;
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, atomic::Ordering},
-    time::Duration,
-};
+use reverie_http::{http1_builder, platform_tls};
+use std::{collections::BTreeMap, sync::atomic::Ordering, time::Duration};
 use tokio::net::TcpStream;
 type Response = hyper::Response<Incoming>;
-use reverie_http::http1_builder;
 async fn send_response(
     sender: &mut http1::SendRequest<Full<Bytes>>,
     request: Request<Full<Bytes>>,
@@ -33,21 +28,10 @@ async fn send_response(
 }
 async fn tls(stream: BoxStream, host: &str, timeout: Duration) -> Result<BoxStream> {
     let host = super::idna::host_to_ascii(host).map_err(|_| LlamaError::InvalidEndpoint)?;
-    let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(transport)?
-    .with_platform_verifier()
-    .map_err(transport)?
-    .with_no_client_auth();
-    let server_name = rustls::pki_types::ServerName::try_from(host).map_err(transport)?;
-    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let stream = tokio::time::timeout(timeout, connector.connect(server_name, stream))
+    tokio::time::timeout(timeout, platform_tls(&host, stream))
         .await
         .map_err(transport)?
-        .map_err(transport)?;
-    Ok(Box::new(stream))
+        .map_err(transport)
 }
 async fn socket(endpoint: &Endpoint, timeout: Duration) -> Result<BoxStream> {
     let stream = tcp(endpoint, timeout).await?;

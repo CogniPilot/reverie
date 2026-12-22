@@ -6,7 +6,7 @@ import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { z } from 'zod';
-import { BoxedPlanProviderFixture, requirePlanFixtureHooks } from '../helpers/boxed-plan-provider.js';
+import { BoxedPlanProviderFixture, requirePlanFixtureHooks, type PlanProviderFixtureContract } from '../helpers/boxed-plan-provider.js';
 import {
   planFixtureAccountStatus,
   PlanProviderFixtureFiles,
@@ -32,13 +32,43 @@ export function planProviderLaunch(args: readonly string[], env: NodeJS.ProcessE
   };
   const resumes = args.filter((a) => a === '--resume' || a === '--session-id');
   if (resumes.length !== 1) throw Error('Exactly one original provider thread required');
+  const resume = resumes[0] === '--resume';
   const providerThread = z.string().uuid().parse(one(resumes[0]!));
   const settings: unknown = JSON.parse(one('--settings'));
   requirePlanFixtureHooks(settings);
   const sessionId = z.string().uuid().parse(env.REVERIE_SESSION_ID);
   const hookGeneration = env.REVERIE_HOOK_GENERATION;
   if (!hookGeneration || !/^[A-Za-z0-9_.:-]{1,256}$/.test(hookGeneration)) throw Error('Managed generation required');
-  return { settings, sessionId, providerThread, hookGeneration };
+  return { settings, sessionId, providerThread, hookGeneration, resume };
+}
+
+/** Only a destination resuming the exact original thread exhibits this startup decision. */
+export function planProviderResumeDecision(
+  launch: ReturnType<typeof planProviderLaunch>,
+  scope: PlanProviderFixtureContract['resumeDecision']
+): string | undefined {
+  if (!scope || !launch.resume || launch.sessionId === scope.originalSession || launch.providerThread !== scope.conversation)
+    return undefined;
+  return [
+    'This session belongs to another account.',
+    '',
+    ' ❯ 1. Exit Claude Code',
+    '   2. Change login',
+    '   3. Copy to new account and continue',
+    '',
+  ].join('\n');
+}
+
+function waitAtResumeDecision(screen: string): void {
+  if (!process.stdin.isTTY) throw Error('Synthetic resume decision requires a real terminal');
+  process.stdin.setRawMode(true);
+  process.stdin.once('data', () => {
+    process.stderr.write('The Office sent unexpected input at the synthetic resume decision\n');
+    process.exitCode = 1;
+    process.stdin.destroy();
+  });
+  process.stdout.write(screen);
+  process.stdin.resume();
 }
 /** Fixed argv transport only: no shell, provider/backend emulation, caller token or command from stdin. */
 export async function planFixtureCli(
@@ -194,6 +224,11 @@ export async function planProviderMain(args = process.argv.slice(2)) {
   const files = new PlanProviderFixtureFiles('/home/agent', process.env.CLAUDE_CONFIG_DIR);
   const launch = await planFixtureStage(files, 'launch-parse', () => planProviderLaunch(args, process.env));
   const contract = await planFixtureStage(files, 'contract-read', () => files.contract());
+  const decision = planProviderResumeDecision(launch, contract.resumeDecision);
+  if (decision !== undefined) {
+    waitAtResumeDecision(decision);
+    return;
+  }
   // Simulate SDK startup refresh BEFORE the measured request captures source material.
   if (
     contract.refreshAccountId !== null &&
@@ -237,7 +272,9 @@ export async function planProviderMain(args = process.argv.slice(2)) {
     },
     launch.settings
   );
-  await planFixtureStage(files, 'startup-sequence', () => fake.start());
+  const freshMovedProvider = contract.resumeDecision !== undefined &&
+    launch.sessionId !== contract.resumeDecision.originalSession && !launch.resume;
+  await planFixtureStage(files, 'startup-sequence', () => fake.start(freshMovedProvider));
   let stopped = false;
   let buffer = '',
     serial = Promise.resolve();
@@ -298,7 +335,7 @@ export async function planProviderMain(args = process.argv.slice(2)) {
             );
             process.stdout.write('BCPLAN_PERMISSION_RETURNED_' + input.id + '\n');
             await fake.turn(); // real Stop/consuming-close barrier restores the final empty composer
-          } else await fake.turn();
+          } else await fake.turn(line);
         })
         .catch(() => {
           // No retry, fabricated idle or diagnostic secret output after an unknown physical callback.

@@ -1,0 +1,214 @@
+# Rust backend roadmap
+
+The goal is a complete Rust backend with two thin frontends:
+
+- **Browser:** TypeScript UI only. The Rust office serves its static assets and
+  answers every `/api` route, stream and WebSocket. No Node process runs in the
+  office or on a laptop; Node remains a build-time tool for bundling the UI.
+- **Command line:** one Rust `reverie` command for the owner, agents and scripts
+  (`reverie office …`, `reverie agent …`, login, service management and the
+  terminal UI), calling the same API the browser uses.
+
+[Rust overhaul](rust-overhaul.md) holds the cohort inventory and quality gate;
+[TypeScript migration](typescript-migration.md) holds the per-slice record and
+the table of routes Rust answers today.
+
+## How a subsystem moves
+
+Earlier slices moved single routes while Node kept its own in-memory copy of the
+state, which forced re-reads, sweeps and change notices to keep two writers
+coherent, and deleted little code. From here on a subsystem moves whole:
+
+1. Rust becomes the only owner of the subsystem's state, on disk and in memory.
+2. Every route, stream and background job of the subsystem is answered in Rust
+   (claimed `Every` in the front).
+3. TypeScript that still needs the state while it awaits its own move reads it
+   through one typed interface backed by the Rust owner. It never keeps a copy
+   and never writes behind the owner.
+4. The Node owner, its routes and its tests are deleted in the same change set;
+   Rust tests replace the coverage.
+5. The subsystem is rehearsed in an isolated office on copied data, then rolled
+   out under the live rules: live backup, standby handover with under 60 seconds
+   of downtime, one canary employee before the rest.
+
+A subsystem is done when Node holds none of its state, registers none of its
+routes or timers, and its TypeScript is gone.
+
+## Remaining TypeScript
+
+Measured at `35d57510b` (`apps/web/src`, tests excluded): 257,800 lines.
+Grouping is by file name and approximate.
+
+| Subsystem | Lines | Files |
+| --- | ---: | ---: |
+| Laptops, Docker engine and resources | 40,700 | 138 |
+| Sessions and terminals | 39,800 | 79 |
+| Plans, accounts and plan moves | 19,400 | 75 |
+| CLI and MCP server | 17,100 | 46 |
+| Chat | 16,800 | 51 |
+| Employee supervisor and respawn | 16,500 | 28 |
+| Sign-in and front glue | 12,900 | 57 |
+| Files, cases and publication | 12,700 | 41 |
+| Shared config, types and utilities | 10,700 | 77 |
+| Company, experts and hiring | 8,800 | 27 |
+| Terminal UI | 7,600 | 12 |
+| Board and goals | 6,400 | 30 |
+| Journal, memory and cron | 4,400 | 24 |
+| Server shell and system services | 43,900 | 163 |
+
+## Order
+
+Each phase ends with Node holding none of that subsystem's state, its TypeScript
+deleted and an office rollout.
+
+Phase 0 and Phase 1 through the Stage 3 terminal cutover are live.
+The later phases still have their own integration and rollout work, including
+the plans and CLI work that already has Rust components.
+
+### 0. Checkpoint the paired front
+
+Rehearse and roll out the current main line: Rust answers owner sign-in, the
+Board, experts, the journal page and plan allocations, the front is the only
+listener, and 11 `reverie agent` commands are native. This proves the paired
+router in production before subsystems stack on it.
+
+### 1. Sessions and terminals (first full move)
+
+Every other subsystem reads live session and terminal state: chat delivery
+submits to terminals, the Board overview and waiting view show busy and idle,
+the supervisor and plan moves stop and start sessions. It moves first.
+
+Scope: `session.ts`, `tmux-manager.ts`, `web/routes/session-routes.ts`,
+`state-store.ts`, `subagent-watcher.ts`, `task-tracker.ts`,
+`bash-tool-parser.ts`, `hooks-config.ts`, the terminal WebSocket and SSE
+streams and the session parts of `web/server.ts`. Rust base: `reverie-mux`,
+`reverie-application::office_sessions`, `reverie-store::terminal_receipts`, the
+front's terminal viewer and owner streams, `reverie-office-cli` terminal
+commands. The staged plan, with the state inventory and cross-subsystem readers,
+is kept with the migration notes and summarized in
+[TypeScript migration](typescript-migration.md) as stages land.
+
+| Stage | Status and completion criteria |
+| --- | --- |
+| 0. Terminal lane | Implemented. Rust samples pane process statistics and serves the console through the terminal lane. |
+| 1. Automation retirement | The four original items below are retired. The port branch retires SSH terminal launch, discovery, reconnect, wake and live remote scrollback while retaining the saved records and Office recordings. |
+| 2. Mux owner | Live. Rust owns the registry and saved mux metadata, reads pane exits, and serves the mux routes and effects. |
+| 3. Terminal output | Live. Rust owns the tmux attachment, display streaming, recordings, replay, and PTY geometry. The browser falls back to the paired Rust stream. |
+| 4. Activity and input | On the port branch, Rust owns pane observation, durable attached-input receipts, output and signal waits in the paired front, and the worker's provider and status callbacks. Both the worker and Office use Rust to validate status telemetry. Rust tracks compaction, context resets, the last submission, managed wake pacing, pending approvals, dialog evidence and answer attempts. The console still authenticates callbacks, checks queue eligibility and applies other hook effects, coordinates input dispatch and supplies live session status. Boxed Claude recovery is implemented on the port branch. Paired Office acceptance, the remaining hook effect services and rollout are open. |
+| 5a. Session records | The port branch keeps live session membership, saved session records, tab settings, layouts and the global tab order in Rust. The saved registry also owns record retirement and the stale sweep candidates used for tab layout changes. The console projects the live records and publishes remaining application metadata through the checked Rust writer. Paired list and detail responses still come from the console. |
+| 5b. Session lifecycle | The port branch uses Rust for reboot eligibility and restore claims, runtime change claims, rendering configured launch arguments, and publishing CLI override edits. Move the remaining launch, restart, restore and deletion effects. Remove the superseded Node session owner after compatibility and rollback rehearsals, then roll out through one Office-chosen canary. |
+
+The paired front reserves attached send-and-wait before dispatch and owns its
+deadline and cancellation. An admitted hook can settle a wait through the
+original Rust terminal attachment. Rust also tracks the active transcript,
+pending launch selection and conversation history in the existing session record.
+
+For an escalated cross-account prompt, the assigned agent can request Copy
+under the grant for that provider launch. The worker must independently prove
+the selected option on the original inner pane before an effect is issued.
+Under the owner's Ask policy, continuous observation of the same decision on
+the same provider for 15 minutes can reserve a single stop and fresh launch.
+This applies to an installed Claude provider and an eligible published plan
+target before handoff. The saved launch recipe uses a distinct provider UUID
+and omits resume candidates. The journal holds input until the replacement's
+conversation and hook generation are verified, the canonical saved session
+acknowledges adoption, and the worker removes its temporary pane settings.
+
+Retired rather than ported, by owner decision on Dec 18:
+
+- auto-respawn: the respawn controller, its helpers, event wiring and routes,
+  including interactive respawn;
+- Ralph loops and the Ralph tracker, the fix-plan and Ralph-wizard routes and
+  `/api/ralph-loop/*`, with the plan generation and task queue only they used;
+- the orchestrator loop and its routes;
+- the `reverie session start|stop` commands and `session-manager.ts`, which was
+  a second writer of `state.json`;
+- remote SSH sessions.
+
+The first four were deleted with their browser panels in the Stage 1 commits.
+SSH terminal retirement follows the terminal lane changes to `tmux-manager.ts`.
+Saved SSH records remain readable. The port branch retains compatibility code
+for remote file reads and older session record shapes.
+
+The port branch moves task tracking, Bash file observations, and subagent
+directory discovery, transcript registrations and read positions into Rust.
+The console still subscribes to file changes and consumes transcript entries.
+The tmux pane respawn and its PTY-exit breaker are kept.
+
+Saved data stays where it is (SPEC_0007). Readers accept, and writers carry
+through untouched, the `respawnConfig`, `respawnEnabled`, `ralphEnabled`,
+`ralphAutoEnableDisabled` and `ralphCompletionPhrase` session fields, the
+`ralphLoop` and `tasks` documents of `state.json`, the `respawnConfig` and
+`ralphEnabled` fields on `mux-sessions.json` rows and the
+`ralphTrackerEnabled` and `respawnPresets` settings. Nothing writes a new
+value. Orchestrator state was never written to disk. `state-inner.json` is
+left on disk as found and no longer opened. A test round-trips an old
+`state.json` and `mux-sessions.json` byte for byte. The Rust session owner must
+keep the same pass-through when it takes over these files.
+
+### 2. Employee supervisor, laptops and the Docker engine
+
+The supervisor, respawn and recovery, the Docker employee engine, absent
+reprovisioning, contained resource control, rebuilds and continuations, CPU and
+GPU pools. Rust base: `reverie-docker-resources`, `reverie-container-runtime`,
+`reverie-worker-*`, `reverie-worker-resource-controller`, `reverie-deployment`.
+Also closes the known defects: a supervisor that retries a move whose account
+changed, and a pool probe that lists an exited container.
+
+### 3. Plans, accounts and plan moves
+
+Subscription profiles, plan sign-ins, quotas and usage, plan fallback, and the
+plan move executor and its flight registry (`plan-move.ts`,
+`docker-plan-move-actor.ts`). Rust already owns move admission, source-stop
+verification, target provisioning, dispatch sequencing and the journal
+contracts; this phase moves the effect adapters, recovery and owner
+force/continue, then deletes the TypeScript executor.
+
+### 4. Chat
+
+Rooms, messages, uploads, emotes, polls, phone, notices and the delivery worker
+that submits turns to sessions. Rust base: the standalone Office chat reads and
+notices, `chat-hook-queue.json`.
+
+### 5. Company, experts, hiring, Board, goals, journal and cron
+
+Hiring transitions and the budget stop (expert templates already moved), the
+remaining Board overview and capabilities, assignment status, goals, the journal,
+memory and scheduled routines (`reverie-routines`, `reverie-memory-*`).
+
+### 6. Files, cases and publication
+
+File and case routes, Drive links, uploads and downloads, publication
+credentials and packet checks (`reverie-publish`).
+
+### 7. Server shell and system services
+
+System and self-update routes, tunnels, the webview proxy, voice turns,
+approvals, the SSE event bus, workflow and orchestrator watchers, MCP sync,
+custom models, reboot restore and disk watch. Items with no remaining user are
+retired rather than ported.
+
+### 8. Command line
+
+The rest of `reverie agent` (publish, seal, memory, board, chat, journal, jobs
+and the others listed in the CLI inventory), the Node `reverie` entry point
+(`cli.ts`), the MCP server and the terminal UI, all in Rust. Names, flags, JSON
+and exit codes stay stable because agents' memories and hooks rely on them.
+
+### 9. Cutover
+
+The front stops supervising a console child: the fd-3 channel, console relay,
+owner-auth native addon and Node runtime leave the office and laptop images.
+The front serves the UI's static assets. Remaining shared TypeScript that only
+the backend used is deleted; the browser bundle keeps only UI code and shared
+API types generated from the Rust contracts.
+
+## Constraints that apply to every phase
+
+- Instance data stays valid: existing plans, experts, identifiers and files are
+  read in place, never rewritten by a migration script (SPEC_0007).
+- No first-party Python or shell (SPEC_0008); workspace lints and strict Clippy;
+  no complexity-lint suppression; any `unsafe` needs a narrow, reviewed argument.
+- The GUI stays a thin API client; every owner operation also works headless.
+- Under 60 seconds of office downtime per rollout; never stop the whole office or
+  restart Docker; canary one employee first.

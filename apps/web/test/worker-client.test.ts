@@ -3,37 +3,21 @@ import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import { join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
-import { Readable } from 'node:stream';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { build } from 'esbuild';
-import Fastify, { type FastifyInstance } from 'fastify';
-import { workerCallback, workerHookSettings } from '../src/worker-client-callback.js';
+import { boxedClaudeHookSettings } from '../src/owner-auth/native-module.js';
 import {
   inspectWorkerClientFiles,
   parseWorkerClientReadback,
-  workerClientDigest,
-  workerCredentialDigest,
   parseWorkerCredentialReadback,
 } from '../src/worker-client-manifest.js';
-import {
-  DockerWorkerIdentityAuthentication,
-  registerDockerWorkerIdentity,
-  dockerWorkerIdentityOf,
-  type DockerWorkerIdentityBinding,
-} from '../src/docker-worker-identity.js';
+import { readDockerWorkerIdentity } from '../src/docker-worker-identity-client.js';
 
 const SID = '33333333-3333-4333-8333-333333333333',
   EID = '22222222-2222-4222-8222-222222222222';
-const binding: DockerWorkerIdentityBinding = {
-  employeeId: EID,
-  sessionId: SID,
-  sessionGeneration: 1,
-  owner: undefined,
-  containerId: 'a'.repeat(64),
-  credentialId: '44444444-4444-4444-8444-444444444444',
-};
-const directories: string[] = [],
-  apps: FastifyInstance[] = [];
+const directories: string[] = [];
+const workerClientDigest = (value: string) => createHash('sha256').update(value).digest('hex');
 function directory(prefix: string) {
   const root = fs.mkdtempSync(join(tmpdir(), prefix));
   fs.chmodSync(root, 0o700);
@@ -48,8 +32,7 @@ function writable(path: string) {
     for (const name of fs.readdirSync(path)) writable(join(path, name));
   } else fs.chmodSync(path, 0o600);
 }
-afterEach(async () => {
-  for (const app of apps.splice(0)) await app.close();
+afterEach(() => {
   for (const root of directories.splice(0)) {
     writable(root);
     fs.rmSync(root, { recursive: true, force: true });
@@ -147,7 +130,7 @@ describe('canonical read-only worker capsule data', () => {
     expect(parseWorkerClientReadback(JSON.stringify(data), 'a'.repeat(64))).toEqual(data);
     expect(() =>
       parseWorkerClientReadback(
-        JSON.stringify(data).replace('{\"version\":1', '{\"version\":0,\"version\":1'),
+        JSON.stringify(data).replace('{"version":1', '{"version":0,"version":1'),
         'a'.repeat(64)
       )
     ).toThrow('Canonical');
@@ -155,137 +138,43 @@ describe('canonical read-only worker capsule data', () => {
     expect(() => parseWorkerClientReadback(JSON.stringify({ ...data, ownerUid: 1000 }), 'a'.repeat(64))).toThrow();
   });
 });
-async function callbackFixture() {
-  const root = directory('callback-'),
-    file = join(root, 'identity');
-  const authentication = new DockerWorkerIdentityAuthentication(
-    '11111111-1111-4111-8111-111111111111',
-    Buffer.alloc(32, 0x41),
-    { binding: () => binding, keyCurrent: () => true }
-  );
-  const token = authentication.issue(binding, () => true);
-  fs.writeFileSync(file, token + '\n', { mode: 0o600 });
-  const app = Fastify();
-  apps.push(app);
-  registerDockerWorkerIdentity(app, authentication);
-  const calls: { target: string; body: unknown; generation: unknown; proof: boolean; human: boolean }[] = [];
-  let lost = false;
-  for (const target of ['/api/hook-event', '/api/status-telemetry'])
-    app.post(target, async (req, reply) => {
-      calls.push({
-        target,
-        body: req.body,
-        generation: req.headers['x-reverie-hook-generation'],
-        proof: !!dockerWorkerIdentityOf(req),
-        human: req.headers.authorization !== undefined,
-      });
-      if (lost) {
-        req.raw.socket.destroy();
-        return reply;
-      }
-      return { success: true, data: target === '/api/status-telemetry' ? 'Synthetic model | 7%' : {} };
-    });
-  await app.listen({ host: '127.0.0.1', port: 0 });
-  const address = app.server.address() as { port: number };
-  const env: NodeJS.ProcessEnv = {
-    REVERIE_MUX: '1',
-    REVERIE_SESSION_ID: SID,
-    REVERIE_API_URL: 'http://127.0.0.1:' + address.port,
-    REVERIE_WORKER_IDENTITY_FILE: file,
-    REVERIE_HOOK_GENERATION: 'actual-controlled-generation',
-    REVERIE_PASSWORD: 'forbidden-human-fallback',
-  };
-  return {
-    env,
-    calls,
-    file,
-    loseReply: () => {
-      lost = true;
-    },
-  };
-}
-describe('safe worker callback transport', () => {
-  it('reports only a private token digest and refuses absent or changed custody without HTTP', async () => {
-    const f = await callbackFixture(),
-      token = fs.readFileSync(f.file, 'utf8').trimEnd();
-    const value = workerCredentialDigest(f.env);
-    expect(value).toEqual({ sessionId: SID, tokenDigest: workerClientDigest(token) });
-    expect(JSON.stringify(value)).not.toContain(token);
+describe('worker credential and hook settings', () => {
+  it('checks the credential readback and refuses changed file custody', () => {
+    const file = join(directory('credential-'), 'identity');
+    const token = `fixture.${'a'.repeat(64)}`;
+    const env = { REVERIE_WORKER_IDENTITY_FILE: file };
+    fs.writeFileSync(file, token + '\n', { mode: 0o600 });
+    expect(readDockerWorkerIdentity(env, SID)).toBe(token);
     const frame = {
       version: 1,
       purpose: 'reverie-worker-credential-readback-v1',
       manifestDigest: 'a'.repeat(64),
-      ...value,
+      sessionId: SID,
+      tokenDigest: workerClientDigest(token),
     };
     expect(parseWorkerCredentialReadback(JSON.stringify(frame), 'a'.repeat(64), SID)).toEqual(frame);
+    expect(JSON.stringify(frame)).not.toContain(token);
     expect(() => parseWorkerCredentialReadback(JSON.stringify(frame), 'b'.repeat(64), SID)).toThrow('differs');
     expect(() => parseWorkerCredentialReadback(JSON.stringify(frame), 'a'.repeat(64), EID)).toThrow('differs');
-    fs.chmodSync(f.file, 0o644);
-    expect(() => workerCredentialDigest(f.env)).toThrow('credential unavailable');
-    expect(f.calls).toHaveLength(0);
-  });
-
-  it('uses actual signed caller proof, own full SID and generation without Basic or response leakage', async () => {
-    const f = await callbackFixture(),
-      input = { session_id: 'original-provider-thread', sessionId: 'untrusted-nested-hint' };
-    expect(await workerCallback('hook-event', 'stop', Readable.from(JSON.stringify(input)), f.env)).toBeUndefined();
-    expect(f.calls).toEqual([
-      {
-        target: '/api/hook-event',
-        body: { event: 'stop', sessionId: SID, data: input },
-        generation: 'actual-controlled-generation',
-        proof: true,
-        human: false,
-      },
-    ]);
-  });
-  it('shares the existing null-tolerant telemetry schema and returns only bounded status text', async () => {
-    const f = await callbackFixture();
-    expect(
-      await workerCallback(
-        'status-telemetry',
-        undefined,
-        Readable.from('{"cost":{"total_cost_usd":null},"unknown":"discard"}'),
-        f.env
-      )
-    ).toBe('Synthetic model | 7%');
-    expect(f.calls[0]!.body).toEqual({ sessionId: SID, data: { cost: { total_cost_usd: null } } });
-  });
-  it('refuses malformed/oversize/wrong-event input and missing generation before dispatch', async () => {
-    const f = await callbackFixture();
-    for (const input of ['{', '[]', 'x'.repeat(65537)]) {
-      await expect(workerCallback('hook-event', 'stop', Readable.from(input), f.env)).rejects.toThrow();
-    }
-    await expect(workerCallback('hook-event', 'arbitrary', Readable.from('{}'), f.env)).rejects.toThrow();
-    await expect(
-      workerCallback('hook-event', 'stop', Readable.from('{}'), { ...f.env, REVERIE_HOOK_GENERATION: undefined })
-    ).rejects.toThrow('generation required');
-    expect(f.calls).toHaveLength(0);
-  });
-  it('does not fall back or dispatch when selected credential custody fails', async () => {
-    const f = await callbackFixture();
-    fs.chmodSync(f.file, 0o644);
-    await expect(workerCallback('hook-event', 'stop', Readable.from('{}'), f.env)).rejects.toThrow(
-      'credential unavailable'
-    );
-    await expect(
-      workerCallback('hook-event', 'stop', Readable.from('{}'), { ...f.env, REVERIE_WORKER_IDENTITY_FILE: undefined })
-    ).rejects.toThrow('credential required');
-    expect(f.calls).toHaveLength(0);
-  });
-  it('never retries an actual callback after a lost reply', async () => {
-    const f = await callbackFixture();
-    f.loseReply();
-    await expect(workerCallback('hook-event', 'stop', Readable.from('{}'), f.env)).rejects.toThrow();
-    expect(f.calls).toHaveLength(1);
+    fs.chmodSync(file, 0o644);
+    expect(() => readDockerWorkerIdentity(env, SID)).toThrow('credential unavailable');
   });
   it('generates fixed explicit settings with no shell secret substitution or HOME overwrite', () => {
-    const settings = workerHookSettings(),
+    const settings = boxedClaudeHookSettings(),
       raw = JSON.stringify(settings);
     expect(raw).toContain('/opt/reverie-worker-client/bin/reverie worker-callback');
     expect(settings.attribution).toEqual({ commit: '', pr: '' });
     expect(raw).not.toMatch(/curl|Hook-Secret|\$\(|REVERIE_PASSWORD/);
-    expect(settings.hooks.Stop[0]!.hooks[0]!.command).toMatch(/--event stop$/);
+    expect(settings.hooks.Stop![0]!.hooks[0]!.command).toMatch(/--event stop$/);
+    const start = settings.hooks.SessionStart!;
+    expect(start.map((entry) => entry.matcher)).toEqual(['startup|resume|clear|fork', 'compact', undefined, undefined]);
+    expect(start.map((entry) => entry.hooks[0]!.command)).toEqual([
+      expect.stringMatching(/worker-callback session-brief$/),
+      expect.stringMatching(/worker-callback hook-event --event compact_finished$/),
+      expect.stringMatching(/worker-callback chat-context SessionStart$/),
+      expect.stringMatching(/worker-callback chat-wake$/),
+    ]);
+    expect(start[3]!.hooks[0]).toHaveProperty('asyncRewake', true);
     expect(settings.statusLine.command).toMatch(/worker-callback status-telemetry$/);
   });
 });
@@ -361,14 +250,17 @@ describe('actual standalone client bundle', () => {
     expect(read.stdout + read.stderr).toContain('Not inside a Reverie-managed session');
   });
 
-  it('prints new fixed roles without reading/quarantining private registry data', async () => {
+  it('leaves the fixed capsule roles to the native entry without reading the registry', async () => {
     const home = directory('bundle-home-');
     fs.mkdirSync(join(home, 'instance'));
     const registry = join(home, 'instance/clis.json');
     fs.writeFileSync(registry, 'malformed owner data', { mode: 0o600 });
-    const result = await child(bundle, ['worker-client', 'hook-settings'], home);
-    expect(result.status, result.stderr).toBe(0);
-    expect(JSON.parse(result.stdout)).toEqual(workerHookSettings());
+    const help = await child(bundle, ['--help'], home);
+    expect(help.status, help.stderr).toBe(0);
+    expect(help.stdout).not.toMatch(/^\s+worker-(client|callback)\b/m);
+    const result = await child(bundle, ['worker-client', 'status', '--expected-digest', 'a'.repeat(64)], home);
+    expect(result.status).not.toBe(0);
+    expect(() => parseWorkerClientReadback(result.stdout, 'a'.repeat(64))).toThrow();
     expect(fs.readFileSync(registry, 'utf8')).toBe('malformed owner data');
     expect(fs.readdirSync(join(home, 'instance'))).toEqual(['clis.json']);
   });

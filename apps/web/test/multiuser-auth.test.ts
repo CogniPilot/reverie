@@ -19,6 +19,7 @@ import { TunnelManager } from '../src/tunnel-manager.js';
 import { createUser, invalidateUsersCache } from '../src/user-store.js';
 import { AUTH_FAILURE_MAX } from '../src/config/auth-config.js';
 
+import { startBehindFront } from './helpers/front.js';
 vi.spyOn(TmuxManager, 'isTmuxAvailable').mockReturnValue(true);
 
 function basic(user: string, pass: string): string {
@@ -64,14 +65,9 @@ beforeAll(async () => {
   // Disable carol after creation.
   const { updateUser } = await import('../src/user-store.js');
   await updateUser('carol', { disabled: true });
-
-  server = new WebServer(0, false, true);
-  await server.start();
 });
 
 afterAll(async () => {
-  await server?.stop();
-  await rateServer?.stop().catch(() => {});
   for (const [k, v] of Object.entries(saved)) {
     if (v === undefined) delete process.env[k];
     else process.env[k] = v;
@@ -84,6 +80,15 @@ afterAll(async () => {
 const url = (p: string) => `http://localhost:${server.boundPort}${p}`;
 
 describe('multi-user auth', () => {
+  beforeAll(async () => {
+    server = new WebServer(0, false, true);
+    await startBehindFront(server);
+  });
+
+  afterAll(async () => {
+    await server?.stop();
+  });
+
   it('rejects unauthenticated requests', async () => {
     const res = await fetch(url('/api/status'));
     expect(res.status).toBe(401);
@@ -156,10 +161,21 @@ describe('multi-user auth', () => {
     const after = await fetch(url('/api/status'), { headers: { Cookie: cookie! } });
     expect(after.status).toBe(200);
   });
+});
+
+// A server of its own, so no earlier test's attempts count against it. It starts once the suite above has stopped
+// its server: one process has one server behind the front at a time.
+describe('multi-user auth failure throttle', () => {
+  beforeAll(async () => {
+    rateServer = new WebServer(0, false, true);
+    await startBehindFront(rateServer);
+  });
+
+  afterAll(async () => {
+    await rateServer?.stop();
+  });
 
   it('verify-first: a correct password is never rate-limited and self-heals failures (#17)', async () => {
-    rateServer = new WebServer(0, false, true);
-    await rateServer.start();
     const rurl = (p: string) => `http://localhost:${rateServer.boundPort}${p}`;
 
     // Nine wrong passwords (one below the cap) are each rejected 401 — not throttled yet.

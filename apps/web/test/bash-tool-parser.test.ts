@@ -441,6 +441,13 @@ describe('BashToolParser', () => {
       expect(handler).toHaveBeenCalledTimes(1);
     });
 
+    it('preserves original UTF-16 in a path after split ANSI output', () => {
+      const path = '/var/log/a\uD800.log';
+      parser.processTerminalData('\x1b[1');
+      parser.processTerminalData(`m● Bash(cat ${path})\x1b[0m\n`);
+      expect(parser.activeTools[0]?.filePaths).toEqual([path]);
+    });
+
     it('should handle multiple lines in one chunk', () => {
       const startHandler = vi.fn();
       const endHandler = vi.fn();

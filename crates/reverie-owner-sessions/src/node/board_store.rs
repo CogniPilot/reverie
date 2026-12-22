@@ -10,6 +10,18 @@ pub fn office_load_board(path: String) -> AsyncTask<BoardIo> {
     AsyncTask::new(BoardIo::Read(PathBuf::from(path)))
 }
 
+/// The same load on the calling thread, for a reader that found its revision replaced and
+/// has to answer from the Board now on disk before it returns.
+#[napi]
+pub fn office_load_board_now(path: String) -> napi::Result<OfficeBoardRevision> {
+    let opened = Revision::load(&PathBuf::from(path))
+        .map_err(|error| napi::Error::from_reason(error.code()))?;
+    Ok(OfficeBoardRevision {
+        version: Arc::new(opened.revision),
+        view: opened.view,
+    })
+}
+
 #[napi]
 pub struct OfficeBoardRevision {
     version: Arc<Revision>,
@@ -27,6 +39,13 @@ impl OfficeBoardRevision {
     #[napi]
     pub fn take_loaded_view(&mut self) -> Option<String> {
         self.view.take()
+    }
+
+    /// Whether the Board file is still the one this revision read or published. False when
+    /// another writer has replaced it, and when that cannot be told: the caller loads again.
+    #[napi]
+    pub fn current(&self) -> bool {
+        self.version.current().unwrap_or(false)
     }
 
     #[napi]

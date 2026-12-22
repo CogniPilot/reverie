@@ -6,7 +6,7 @@ import { trustedFixtureOwner } from '../helpers/trusted-owner-fixture.js';
  * preSerialization wrap so bodies appear as { success: true, data }). The
  * default mock ctx has testMode=true (handler short-circuits to empty); tests
  * that exercise the real merge path flip testMode off and stub the extra
- * read-only methods the handler calls (store.getState, mux.getSessionsWithStats).
+ * read-only methods the handler calls (store.getState, mux.getSessions, terminals.statsRead).
  */
 
 import { describe, it, expect, afterEach, beforeAll, afterAll, vi } from 'vitest';
@@ -83,8 +83,6 @@ function makeLiveCtx(): MockRouteContext {
   (ctx as { testMode: boolean }).testMode = false;
   // store.getState().sessions — the handler reads persisted sessions here.
   (ctx.store as { getState?: () => unknown }).getState = vi.fn(() => ({ sessions: {} }));
-  // mux.getSessionsWithStats — optional; provide an empty list so the merge runs.
-  (ctx.mux as { getSessionsWithStats?: () => Promise<unknown[]> }).getSessionsWithStats = vi.fn(async () => []);
   return ctx;
 }
 

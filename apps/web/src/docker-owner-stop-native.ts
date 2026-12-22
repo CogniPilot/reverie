@@ -1,14 +1,16 @@
 /** Fixed common-HOME legacy fence protocol. Returned DATA is not an owner grant.
  * The Docker adapter separately owns source/image/configuration/record currency.
  * No shell, signal, process scan, arbitrary path, or deadline-as-settlement. */
-import { DOCKER_PROVIDER_VIEW_ENV } from './docker-employee-provider-view-native.js';
+import { dockerProviderViewEnvironment } from './docker-employee-provider-view-native.js';
 export const DOCKER_OWNER_STOP_NODE = '/opt/reverie-worker-client/bin/node';
 export const DOCKER_OWNER_STOP_NATIVE_TIMEOUT_MS = 8000;
-export const DOCKER_OWNER_STOP_NATIVE_ENV: readonly string[] = Object.freeze([
-  ...DOCKER_PROVIDER_VIEW_ENV.filter((_value, index) => index % 2 === 1),
-  'HOME=/home/agent',
-  'PATH=/bin',
-]);
+export function dockerOwnerStopNativeEnvironment(): readonly string[] {
+  return [
+    ...dockerProviderViewEnvironment().filter((_value, index) => index % 2 === 1),
+    'HOME=/home/agent',
+    'PATH=/bin',
+  ];
+}
 export interface DockerOwnerStopHomeAck {
   version: 1;
   purpose: 'reverie-owner-stop-home-v1';

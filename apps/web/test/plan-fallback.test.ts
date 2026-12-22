@@ -127,6 +127,7 @@ function ports(w: World): PlanFallbackPorts {
     audit: (entry) => w.audits.push({ action: entry.action, target: entry.target }),
     log: () => {},
     load: () => structuredClone(w.saved),
+    storeReadable: () => true,
     save: async (state) => {
       w.saved = structuredClone(state);
     },
@@ -425,6 +426,20 @@ describe('plan fallback: back to the employee’s own plan', () => {
 });
 
 describe('plan fallback: requestPlanMove for an appointed caller', () => {
+  it('does not call the plan mover when its in-flight record cannot be saved', async () => {
+    const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
+    const fallback = new PlanFallback({
+      ...ports(w),
+      save: async () => { throw new Error('Store refused the write'); },
+    });
+
+    await expect(
+      fallback.requestPlanMove({ employeeId: 'ada', toAccount: 'max-b', reason: 'a better plan' })
+    ).rejects.toThrow('The office could not record the plan move');
+    expect(w.begun).toEqual([]);
+    expect(w.audits).toEqual([]);
+  });
+
   it('waits for the current account-limit assessment before accepting a destination', async () => {
     const w = world([employee('ada', 'max-a')], [reading('max-a'), reading('max-b')]);
     const controller = new PlanFallback(ports(w));
@@ -540,8 +555,8 @@ describe('plan fallback: the last read before a move it requested stops the old 
 });
 
 describe('plan fallback: what it keeps and reads', () => {
-  it('keeps its state in a private file, and reads a broken one as nothing remembered', async () => {
-    const { mkdtemp, rm, writeFile, stat } = await import('node:fs/promises');
+  it('keeps its state private and refuses to replace an unrecognized document', async () => {
+    const { mkdtemp, readFile, rm, writeFile, stat } = await import('node:fs/promises');
     const { tmpdir } = await import('node:os');
     const { join } = await import('node:path');
     const { PlanFallbackStore } = await import('../src/plan-fallback-store.js');
@@ -559,6 +574,9 @@ describe('plan fallback: what it keeps and reads', () => {
       expect((await stat(join(dir, 'plan-fallback.json'))).mode & 0o777).toBe(0o600);
       await writeFile(join(dir, 'plan-fallback.json'), '{"version":2}');
       expect(store.load()).toEqual(emptyPlanFallbackState());
+      expect(store.readable()).toBe(false);
+      await expect(store.save(state)).rejects.toThrow('STORE_CHANGED');
+      expect(await readFile(join(dir, 'plan-fallback.json'), 'utf8')).toBe('{"version":2}');
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -589,11 +607,39 @@ describe('plan fallback: what it keeps and reads', () => {
         post: () => {},
         audit: () => {},
         load: () => emptyPlanFallbackState(),
+        storeReadable: () => true,
         save: async () => {},
       });
       expect(office.ownerSignedInAt('max-a')).toBeUndefined();
       signIn.at = START;
       expect(office.ownerSignedInAt('max-a')).toBe(START);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reads the owner’s sign-ins from the record the Rust Office writes, again on every call', async () => {
+    const { chmod, mkdtemp, rm, writeFile } = await import('node:fs/promises');
+    const { tmpdir } = await import('node:os');
+    const { join } = await import('node:path');
+    const { recordedPlanSignIns } = await import('../src/plan-fallback-office.js');
+    const dir = await mkdtemp(join(tmpdir(), 'plan-sign-ins-'));
+    try {
+      await chmod(dir, 0o700);
+      const logins = recordedPlanSignIns(dir);
+      // No sign-in has finished yet: the Office has written nothing.
+      expect(logins.signedInAt('max-a')).toBeUndefined();
+      const record = (signedIn: Record<string, number>) =>
+        writeFile(join(dir, 'plan-sign-ins.json'), JSON.stringify({ version: 1, signedIn }), { mode: 0o600 });
+      await record({ 'max-a': START });
+      expect(logins.signedInAt('max-a')).toBe(START);
+      expect(logins.signedInAt('max-b')).toBeUndefined();
+      await record({ 'max-a': START + HOUR, 'max-b': START });
+      expect(logins.signedInAt('max-a')).toBe(START + HOUR);
+      expect(logins.signedInAt('max-b')).toBe(START);
+      // A record that cannot be read is no sign-in.
+      await writeFile(join(dir, 'plan-sign-ins.json'), 'not a record', { mode: 0o600 });
+      expect(logins.signedInAt('max-a')).toBeUndefined();
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
@@ -668,6 +714,22 @@ describe('the money facts other readers ask for', () => {
       extraUsageAt: w.now,
       limitAt: w.now,
     });
+    w.now += HOUR - 1;
+    fallback.noteMoneyScreen('max', 'extra-usage');
+    expect((await fallback.moneyFacts('max')).extraUsageAt).toBe(START);
+    w.now++;
+    fallback.noteMoneyScreen('max', 'extra-usage');
+    expect((await fallback.moneyFacts('max')).extraUsageAt).toBe(w.now);
+  });
+
+  it('treats paid usage history as unreadable when the native snapshot is held', async () => {
+    const w = world([employee('ada', 'max')], [reading('max'), reading('max-b')]);
+    const fallback = new PlanFallback({ ...ports(w), storeReadable: () => false });
+    expect(await fallback.moneyFacts('max')).toEqual({ readable: false, payPerUse: false });
+    await expect(
+      fallback.requestPlanMove({ employeeId: 'ada', toAccount: 'max-b', reason: 'a better plan' })
+    ).rejects.toThrow('The office cannot read its plan moves');
+    expect(w.begun).toEqual([]);
   });
 });
 
@@ -987,7 +1049,7 @@ describe('the standing grant and the record of a limit move', () => {
         notices: { 'limit:a': { since: START, at: START } },
       };
       await store.save(state);
-      expect(store.load()).toEqual(state);
+      expect(new PlanFallbackStore(join(dir, 'plan-fallback.json')).load()).toEqual(state);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

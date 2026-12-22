@@ -158,6 +158,17 @@ describe('POST /api/status-telemetry', () => {
     const res = await post({ data: REAL });
     expect(res.statusCode).toBe(400);
   });
+
+  it('rejects an overflowing number in a known telemetry field', async () => {
+    const res = await h.app.inject({
+      method: 'POST',
+      url: '/api/status-telemetry',
+      headers: { 'content-type': 'application/json' },
+      payload: `{"sessionId":"${SID}","data":{"cost":{"total_cost_usd":1e400}}}`,
+    });
+    expect(res.statusCode).toBe(400);
+    expect(h.ctx.broadcast).not.toHaveBeenCalled();
+  });
 });
 
 describe('POST /api/status-telemetry: the session model (displayModel)', () => {

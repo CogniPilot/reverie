@@ -7,7 +7,7 @@
  *
  * @mixin Extends ReverieApp.prototype via Object.assign
  * @dependency app.js (ReverieApp class must be defined)
- * @loadorder 14 of 15 — loaded after ralph-wizard.js
+ * @loadorder loaded after entrance-animations.js
  */
 
 // Reverie — Centralized API fetch helpers for ReverieApp

@@ -48,7 +48,7 @@ beforeEach(async () => {
     relations: { known: () => false, related: () => false, upward: () => false, keeper: () => false, admin: () => false },
   });
   const plans = { moveImpact: async (session: string) => (session === 'worker' ? IMPACT : null) } as unknown as PlanService;
-  registerPlansRoutes(app, plans, undefined, {
+  registerPlansRoutes(app, plans, {
     // As the server wires it: the real resolver, and plans.view_all for the coordinator only.
     callerSession: (req) => resolveParentSessionId(ctx, req, undefined, ownerFor(req)),
     canViewAll: (id) => id === 'coordinator-session' || id === 'other-owner-session',

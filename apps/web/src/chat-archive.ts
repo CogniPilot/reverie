@@ -1,8 +1,6 @@
 /** Coordinates the native weekly archive with the office's room and calendar views. */
-import { nativeOffice, type NativeChatArchive, type NativeChatDatabase, type NativeChatWindow } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeChatArchive, type NativeChatDatabase, type NativeChatWindow, type NativeRoomRetirement } from './owner-auth/native-module.js';
 import type { ChatMessage, ChatRoom } from './chatroom-store.js';
-
-const DAY_MS = 86_400_000;
 
 export interface ArchiveEntry {
   roomId: string;
@@ -11,25 +9,9 @@ export interface ArchiveEntry {
   message: ChatMessage;
 }
 
-/** `YYYY-MM-DD` of `at` in `timeZone` (UTC when unset or unknown). */
-export function zoneDate(at: number, timeZone?: string): string {
-  const format = (zone: string) =>
-    new Intl.DateTimeFormat('en-CA', { timeZone: zone, year: 'numeric', month: '2-digit', day: '2-digit' }).format(at);
-  try {
-    return format(timeZone || 'UTC');
-  } catch {
-    return format('UTC');
-  }
-}
-
 /** ISO week `YYYY-Www` of `at` in `timeZone` (weeks start Monday; week 1 holds the year's first Thursday). */
 export function zoneWeek(at: number, timeZone?: string): string {
-  const [y, m, d] = zoneDate(at, timeZone).split('-').map(Number);
-  const day = Date.UTC(y, m - 1, d);
-  const thursday = day + (3 - ((new Date(day).getUTCDay() + 6) % 7)) * DAY_MS;
-  const year = new Date(thursday).getUTCFullYear();
-  const week = 1 + Math.floor((thursday - Date.UTC(year, 0, 1)) / (7 * DAY_MS));
-  return `${year}-W${String(week).padStart(2, '0')}`;
+  return nativeOffice().officeChatCalendar(at, timeZone).week;
 }
 
 interface SweepReport {
@@ -39,7 +21,7 @@ interface SweepReport {
 }
 
 export type ChatSyncResult =
-  | { status: 'committed'; trimmed: Array<{ id: string; count: number }> }
+  | { status: 'committed'; trimmed: Array<{ id: string; count: number }>; retirementPending?: boolean }
   | { status: 'rejected' | 'held'; reason: string };
 
 const issueText: Record<SweepReport['issues'][number]['kind'], (file: string) => string> = {
@@ -82,8 +64,12 @@ export class ChatArchive {
     if (lines.length) this.native().append(week, lines);
   }
 
-  commit(database: NativeChatDatabase, window: NativeChatWindow, at: number, defaultWeek: string): ChatSyncResult {
-    return JSON.parse(database.commitJournaled(this.native(), window, at, defaultWeek)) as ChatSyncResult;
+  commit(database: NativeChatDatabase, window: NativeChatWindow, at: number, defaultWeek: string, retirement?: NativeRoomRetirement): ChatSyncResult {
+    return JSON.parse(database.commitJournaled(this.native(), window, at, defaultWeek, retirement)) as ChatSyncResult;
+  }
+
+  recoverRetirement(database: NativeChatDatabase, file: string, week: string, at: number): string | undefined {
+    return database.recoverRoomRetirement(this.native(), file, at, week) ?? undefined;
   }
 
   recover(database: NativeChatDatabase, week: string, at: number): Promise<string[]> {
@@ -93,11 +79,10 @@ export class ChatArchive {
   }
 
   sweep(now: number, timeZone?: string): Promise<string[]> {
-    const day = zoneDate(now, timeZone);
+    const { day, week } = nativeOffice().officeChatCalendar(now, timeZone);
     if (this.latestSweep?.day === day) {
       return this.latestSweep.done.then(() => [], () => this.sweep(now, timeZone));
     }
-    const week = zoneWeek(now, timeZone);
     const run = (this.latestSweep?.done.catch(() => undefined) ?? Promise.resolve()).then(async () => {
       const result = JSON.parse(await this.native().sweep(day, week)) as SweepReport;
       for (const issue of result.issues) console.warn(`[chat-archive] ${issueText[issue.kind](issue.file)}`);

@@ -44,7 +44,7 @@ import type {
 
 const execFileAsync = promisify(execFile);
 
-/** Under vitest, all real `docker` invocations no-op (mirror of tmux-manager's IS_TEST_MODE). */
+/** Under vitest, all real `docker` invocations in this module no-op. */
 const IS_TEST_MODE = !!process.env.VITEST;
 
 const DOCKER_HOSTS_FILE = 'docker-hosts.json';

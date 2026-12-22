@@ -5,7 +5,7 @@ import { ChatDb } from '../src/chat-db.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ChatroomService } from '../src/chatroom-service.js';
-import { ChatroomStore, MAX_MESSAGES_PER_ROOM, type ChatMessage } from '../src/chatroom-store.js';
+import { ChatroomStore, chatWindowSize, type ChatMessage } from '../src/chatroom-store.js';
 import { ChatFileStore } from '../src/chatroom-files.js';
 import { registerChatroomRoutes } from '../src/web/routes/chatroom-routes.js';
 import { trustedFixtureOwner } from './helpers/trusted-owner-fixture.js';
@@ -16,6 +16,7 @@ const A = '0000002d-0035-4000-8000-000000000047';
 const B = '00000038-0043-4000-8000-000000000060';
 const C = '00000049-0052-4000-8000-000000000071';
 const UNKNOWN = '00000000-0000-4000-8000-000000000099';
+const MAX_MESSAGES_PER_ROOM = chatWindowSize();
 
 describe('replies beyond the recent-message window', () => {
   let service: ChatroomService;

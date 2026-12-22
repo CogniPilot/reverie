@@ -20,6 +20,9 @@ struct Arguments {
     legal: PathBuf,
     #[arg(long)]
     hooks: PathBuf,
+    /// The office's native module, which the bundled client loads for the code it shares with the office.
+    #[arg(long)]
+    office_module: PathBuf,
     #[arg(long)]
     notices: PathBuf,
     #[arg(long)]

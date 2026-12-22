@@ -2,15 +2,14 @@
  * @fileoverview Case management routes.
  * Handles CRUD for cases (directories under ~/reverie-cases and linked folders),
  * cloning a repository into a new case (`/api/cases/clone` + `/clone-preflight`,
- * issue #236 — the URL-safety rules live in `src/git-clone.ts`), fix-plan reading,
- * and ralph-wizard file serving.
+ * issue #236 — the URL-safety rules live in `src/git-clone.ts`).
  */
 
 import { FastifyInstance } from 'fastify';
-import { existsSync, lstatSync, mkdirSync, writeFileSync, readdirSync, readFileSync, createReadStream } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, writeFileSync, readFileSync, createReadStream } from 'node:fs';
 import { exec } from 'node:child_process';
 import fs from 'node:fs/promises';
-import { join, resolve, basename } from 'node:path';
+import { join, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import type {
@@ -18,7 +17,6 @@ import type {
   ApiResponse,
   CaseInfo,
   DockerHost,
-  RemoteSessionInfo,
   SessionDocker,
   SessionMode,
 } from '../../types.js';
@@ -29,8 +27,6 @@ import {
   ClonePreflightSchema,
   LinkCaseSchema,
   CaseOrderSchema,
-  RemoteCaseLinkSchema,
-  RemoteHostSchema,
   DockerCaseLinkSchema,
   DockerCaseAdoptSchema,
   DockerAdoptPreflightSchema,
@@ -98,13 +94,10 @@ import {
 import type { AdoptedContainerProbe, DockerBrowseResult, DockerContainerInfo } from '../../docker-hosts.js';
 import { buildDockerRemoveCommand } from '../../tmux-manager.js';
 import {
-  checkRemoteTmuxAvailable,
-  listRemoteReverieSessions,
   readRemoteCases,
   readRemoteHosts,
   remoteDisplayPath,
   writeRemoteCases,
-  writeRemoteHosts,
 } from '../../remote-hosts.js';
 
 const LINKED_CASES_FILE = dataPath('linked-cases.json');
@@ -254,7 +247,7 @@ export function registerCaseRoutes(
   deps: { employees?: () => Iterable<{ name: string }> } = {}
 ): void {
   // ═══════════════════════════════════════════════════════════════
-  // Case CRUD (list, create, link, detail, fix-plan)
+  // Case CRUD (list, create, link, detail)
   // ═══════════════════════════════════════════════════════════════
 
   // ========== List Cases ==========
@@ -769,108 +762,11 @@ export function registerCaseRoutes(
     }
   );
 
-  // Hosts are machine-level infra config (ssh users/identity paths): non-admins get an
-  // empty list in multi-user mode, matching the admin-only write side. No-op otherwise.
-  app.get('/api/remote-hosts', async (req) =>
-    isMultiUserMode() && !isAdmin(req) ? [] : readRemoteHosts(REVERIE_CONFIG_DIR)
-  );
-
   // Hosts are machine-level resources: only admins may define them in multi-user mode.
   const adminOnly = (req: FastifyRequest, reply: { code: (n: number) => unknown }): ApiResponse<never> | null =>
     isAdmin(req)
       ? null
       : (reply.code(403), createErrorResponse(ApiErrorCode.FORBIDDEN, 'Admin only in multi-user mode'));
-
-  // COD-105 — discover `reverie-*` tmux sessions already running on a remote
-  // host (created by the remote's own Reverie, another instance, or this one)
-  // so the operator can attach to one this Reverie didn't launch. Explicit
-  // trigger only (Decision A): the frontend calls this on a "Discover" click,
-  // never automatically on host select. listRemoteReverieSessions never throws
-  // (returns [] on unreachable/no-tmux/no-sessions) and is ssh-guarded under test.
-  // Hosts are admin-only infra in multi-user mode, so discovery is too.
-  app.get(
-    '/api/remote-hosts/:hostId/sessions',
-    async (req, reply): Promise<ApiResponse<{ sessions: RemoteSessionInfo[] }>> => {
-      const denied = adminOnly(req, reply);
-      if (denied) return denied;
-      const { hostId } = req.params as { hostId: string };
-      const host = (await readRemoteHosts(REVERIE_CONFIG_DIR)).find((item) => item.id === hostId);
-      if (!host) return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Remote host not found');
-      const sessions = await listRemoteReverieSessions(host);
-      return { success: true, data: { sessions } };
-    }
-  );
-
-  app.post('/api/remote-hosts', async (req, reply): Promise<ApiResponse<{ host: unknown }>> => {
-    const denied = adminOnly(req, reply);
-    if (denied) return denied;
-    const host = parseBody(RemoteHostSchema, req.body);
-    const hosts = await readRemoteHosts(REVERIE_CONFIG_DIR);
-    if (hosts.some((item) => item.id === host.id)) {
-      return createErrorResponse(ApiErrorCode.ALREADY_EXISTS, 'Remote host already exists');
-    }
-    await writeRemoteHosts(REVERIE_CONFIG_DIR, [...hosts, host]);
-    return { success: true, data: { host } };
-  });
-
-  app.put('/api/remote-hosts/:id', async (req, reply): Promise<ApiResponse<{ host: unknown }>> => {
-    const denied = adminOnly(req, reply);
-    if (denied) return denied;
-    const { id } = req.params as { id: string };
-    const host = parseBody(RemoteHostSchema, { ...(req.body as object), id });
-    const hosts = await readRemoteHosts(REVERIE_CONFIG_DIR);
-    const index = hosts.findIndex((item) => item.id === id);
-    if (index === -1) return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Remote host not found');
-    const next = [...hosts];
-    next[index] = host;
-    await writeRemoteHosts(REVERIE_CONFIG_DIR, next);
-    return { success: true, data: { host } };
-  });
-
-  app.delete('/api/remote-hosts/:id', async (req, reply): Promise<ApiResponse<{ id: string }>> => {
-    const denied = adminOnly(req, reply);
-    if (denied) return denied;
-    const { id } = req.params as { id: string };
-    const cases = await readRemoteCases(REVERIE_CONFIG_DIR);
-    if (cases.some((item) => item.hostId === id)) {
-      return createErrorResponse(ApiErrorCode.OPERATION_FAILED, 'Remote host is still used by remote cases');
-    }
-    const hosts = await readRemoteHosts(REVERIE_CONFIG_DIR);
-    await writeRemoteHosts(
-      REVERIE_CONFIG_DIR,
-      hosts.filter((item) => item.id !== id)
-    );
-    return { success: true, data: { id } };
-  });
-
-  app.post('/api/cases/remote-link', async (req): Promise<ApiResponse<{ case: unknown }>> => {
-    const remoteCase = { ...parseBody(RemoteCaseLinkSchema, req.body), type: 'remote' as const, owner: ownerFor(req) };
-    const hosts = await readRemoteHosts(REVERIE_CONFIG_DIR);
-    const host = hosts.find((item) => item.id === remoteCase.hostId);
-    if (!host) return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Remote host not found');
-
-    const linkedCases = await readLinkedCases();
-    const remoteCases = await readRemoteCases(REVERIE_CONFIG_DIR);
-    if (
-      remoteCases.some((item) => item.name === remoteCase.name) ||
-      linkedCases[remoteCase.name] ||
-      existsSync(join(resolveCasesDir(getAuthUser(req)), remoteCase.name))
-    ) {
-      return createErrorResponse(ApiErrorCode.ALREADY_EXISTS, 'Case already exists');
-    }
-
-    // Courtesy validation: tmux is a hard prerequisite for durable remote sessions.
-    // Verify it up-front so linking surfaces a clear error now instead of a dead pane
-    // at first launch (also confirms the SSH connection actually works).
-    const tmuxCheck = await checkRemoteTmuxAvailable(host);
-    if (!tmuxCheck.ok) {
-      return createErrorResponse(ApiErrorCode.OPERATION_FAILED, tmuxCheck.error || 'remote host is missing tmux');
-    }
-
-    await writeRemoteCases(REVERIE_CONFIG_DIR, [...remoteCases, remoteCase]);
-    ctx.broadcast(SseEvent.CaseLinked, { name: remoteCase.name, path: remoteCase.remotePath, type: 'remote' });
-    return { success: true, data: { case: remoteCase } };
-  });
 
   // ========== Docker hosts + docker cases (COD-Docker) ==========
 
@@ -1771,238 +1667,6 @@ export function registerCaseRoutes(
       // Probed like the folder above, or a healthy case reads as having no CLAUDE.md under the cap.
       hasClaudeMd: (await probePath(join(casePath, 'CLAUDE.md'), { pastCap: true })) === 'present',
       ...(linked && { linked: true }),
-    };
-  });
-
-  // Read @fix_plan.md from a case directory (for wizard to detect existing plans)
-  app.get('/api/cases/:name/fix-plan', async (req) => {
-    const { name } = req.params as { name: string };
-
-    if (!validatePathWithinBase(name, resolveCasesDir(getAuthUser(req)))) {
-      return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid case name');
-    }
-
-    // Get case path (check linked cases first, then CASES_DIR)
-    const casePath = await resolveCasePath(name, getAuthUser(req));
-
-    const fixPlanPath = join(casePath, '@fix_plan.md');
-
-    const fixPlanState = await probePath(fixPlanPath, { pastCap: true });
-    if (fixPlanState === 'unknown') {
-      return createErrorResponse(ApiErrorCode.OPERATION_FAILED, 'Case folder is not responding or not readable');
-    }
-    if (fixPlanState === 'absent') {
-      return { exists: false, content: null, todos: [] };
-    }
-
-    try {
-      const content = await fs.readFile(fixPlanPath, 'utf-8');
-
-      // Parse todos from the content (similar to ralph-tracker's importFixPlanMarkdown)
-      const todos: Array<{
-        content: string;
-        status: 'pending' | 'in_progress' | 'completed';
-        priority: string | null;
-      }> = [];
-      const todoPattern = /^-\s*\[([ xX-])\]\s*(.+)$/;
-      const p0HeaderPattern = /^##\s*(High Priority|Critical|P0|Critical Path)/i;
-      const p1HeaderPattern = /^##\s*(Standard|P1|Medium Priority)/i;
-      const p2HeaderPattern = /^##\s*(Nice to Have|P2|Low Priority)/i;
-      const completedHeaderPattern = /^##\s*Completed/i;
-
-      let currentPriority: string | null = null;
-      let inCompletedSection = false;
-
-      for (const line of content.split('\n')) {
-        const trimmed = line.trim();
-
-        if (p0HeaderPattern.test(trimmed)) {
-          currentPriority = 'P0';
-          inCompletedSection = false;
-          continue;
-        }
-        if (p1HeaderPattern.test(trimmed)) {
-          currentPriority = 'P1';
-          inCompletedSection = false;
-          continue;
-        }
-        if (p2HeaderPattern.test(trimmed)) {
-          currentPriority = 'P2';
-          inCompletedSection = false;
-          continue;
-        }
-        if (completedHeaderPattern.test(trimmed)) {
-          inCompletedSection = true;
-          continue;
-        }
-
-        const match = trimmed.match(todoPattern);
-        if (match) {
-          const [, checkboxState, taskContent] = match;
-          let status: 'pending' | 'in_progress' | 'completed';
-
-          if (inCompletedSection || checkboxState === 'x' || checkboxState === 'X') {
-            status = 'completed';
-          } else if (checkboxState === '-') {
-            status = 'in_progress';
-          } else {
-            status = 'pending';
-          }
-
-          todos.push({
-            content: taskContent.trim(),
-            status,
-            priority: inCompletedSection ? null : currentPriority,
-          });
-        }
-      }
-
-      // Calculate stats in a single pass for better performance
-      let pending = 0,
-        inProgress = 0,
-        completed = 0;
-      for (const t of todos) {
-        if (t.status === 'pending') pending++;
-        else if (t.status === 'in_progress') inProgress++;
-        else if (t.status === 'completed') completed++;
-      }
-      const stats = { total: todos.length, pending, inProgress, completed };
-
-      return {
-        exists: true,
-        content,
-        todos,
-        stats,
-      };
-    } catch (err) {
-      return createErrorResponse(ApiErrorCode.OPERATION_FAILED, `Failed to read @fix_plan.md: ${err}`);
-    }
-  });
-
-  // ═══════════════════════════════════════════════════════════════
-  // Ralph Wizard Files (per-case prompt/result serving)
-  // ═══════════════════════════════════════════════════════════════
-
-  // ========== List Wizard Files ==========
-
-  app.get('/api/cases/:caseName/ralph-wizard/files', async (req) => {
-    const { caseName } = req.params as { caseName: string };
-    if (!validatePathWithinBase(caseName, resolveCasesDir(getAuthUser(req)))) {
-      return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid case name');
-    }
-
-    const casePath = await resolveCasePath(caseName, getAuthUser(req));
-
-    const wizardDir = join(casePath, 'ralph-wizard');
-
-    if (!existsSync(wizardDir)) {
-      return createErrorResponse(ApiErrorCode.NOT_FOUND, 'Ralph wizard directory not found');
-    }
-
-    // List all subdirectories and their files
-    const files: Array<{ agentType: string; promptFile?: string; resultFile?: string }> = [];
-    const entries = readdirSync(wizardDir, { withFileTypes: true });
-
-    for (const entry of entries) {
-      if (entry.isDirectory()) {
-        const agentDir = join(wizardDir, entry.name);
-        const agentFiles: { agentType: string; promptFile?: string; resultFile?: string } = {
-          agentType: entry.name,
-        };
-
-        if (existsSync(join(agentDir, 'prompt.md'))) {
-          agentFiles.promptFile = `${entry.name}/prompt.md`;
-        }
-        if (existsSync(join(agentDir, 'result.json'))) {
-          agentFiles.resultFile = `${entry.name}/result.json`;
-        }
-
-        if (agentFiles.promptFile || agentFiles.resultFile) {
-          files.push(agentFiles);
-        }
-      }
-    }
-
-    return { success: true, data: { files, caseName } };
-  });
-
-  // Read a specific ralph-wizard file
-  // Cache disabled to ensure fresh prompts when starting new plan generations
-  app.get('/api/cases/:caseName/ralph-wizard/file/:filePath', async (req, reply) => {
-    const { caseName, filePath } = req.params as { caseName: string; filePath: string };
-    if (!validatePathWithinBase(caseName, resolveCasesDir(getAuthUser(req)))) {
-      return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid case name');
-    }
-
-    // Prevent browser caching - prompts change between plan generations
-    reply.header('Cache-Control', 'no-store, no-cache, must-revalidate');
-    reply.header('Pragma', 'no-cache');
-    reply.header('Expires', '0');
-
-    const casePath = await resolveCasePath(caseName, getAuthUser(req));
-
-    const wizardDir = join(casePath, 'ralph-wizard');
-
-    // Decode the file path (it may be URL encoded)
-    const decodedPath = decodeURIComponent(filePath);
-    const fullPath = join(wizardDir, decodedPath);
-
-    // Security: ensure path is within wizard directory
-    const resolvedPath = resolve(fullPath);
-    const resolvedWizard = resolve(wizardDir);
-    if (!resolvedPath.startsWith(resolvedWizard)) {
-      return createErrorResponse(ApiErrorCode.INVALID_INPUT, 'Invalid file path');
-    }
-
-    let content: string;
-    try {
-      content = await fs.readFile(fullPath, 'utf-8');
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
-        return createErrorResponse(ApiErrorCode.NOT_FOUND, 'File not found');
-      }
-      throw err;
-    }
-    const isJson = filePath.endsWith('.json');
-
-    // Parse JSON content safely (may contain invalid JSON or unescaped control characters)
-    let parsed: unknown = null;
-    if (isJson) {
-      try {
-        parsed = JSON.parse(content);
-      } catch {
-        // Try repairing common JSON issues (unescaped control characters, trailing commas)
-        try {
-          let repaired = content;
-          // Fix trailing commas before closing brackets
-          repaired = repaired.replace(/,(\s*[\]}])/g, '$1');
-          // Fix unescaped control characters within JSON strings
-          repaired = repaired.replace(/"([^"\\]|\\.)*"/g, (match) => {
-            return match
-              .replace(/\n/g, '\\n')
-              .replace(/\r/g, '\\r')
-              .replace(/\t/g, '\\t')
-              .replace(
-                // eslint-disable-next-line no-control-regex
-                /[\x00-\x1f]/g,
-                (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, '0')}`
-              );
-          });
-          parsed = JSON.parse(repaired);
-        } catch {
-          // Still invalid - return null for parsed, content available as raw string
-        }
-      }
-    }
-
-    return {
-      success: true,
-      data: {
-        content,
-        filePath: decodedPath,
-        isJson,
-        parsed,
-      },
     };
   });
 }

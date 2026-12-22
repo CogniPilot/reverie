@@ -6,7 +6,9 @@
 # an image without this label (org.reverie.worker-tools.manifest): such an image has no tmux.
 , workerToolsManifestDigest ? builtins.hashFile "sha256" "${workerTools}/opt/reverie-worker-tools/manifest.json"
 , resourceHelper ? import ./docker-resource-helper.nix { inherit pkgs src; }
-, backendCli ? import ./backend-cli.nix { inherit pkgs src; }
+, backendCli ? dependencyConsole.backendNativeCli
+, rustFront ? dependencyConsole.rustFront
+, rustRouteHandler ? dependencyConsole.rustRouteHandler
 }:
 let
   validNamespace = builtins.isString imageNamespace && builtins.match "reverie-ci-plan-office-[a-f0-9]{32}" imageNamespace != null;
@@ -15,6 +17,7 @@ let
   imageId = value: builtins.isString value && builtins.match "sha256:[a-f0-9]{64}" value != null;
   names = builtins.mapAttrs (_: role: imageNamespace + "-" + role) { source = "source"; worker = "worker"; helper = "helper"; control = "control"; };
   node = pkgs.nodejs_22;
+  ownerStore = "${backendCli}/bin/reverie-backend";
   dockerViewerExecutables = pkgs.writeText "docker-viewer-executables.json"
     (builtins.toJSON (import ./docker-viewer-executables.nix { inherit pkgs; }));
   runtime = pkgs.runCommand "reverie-ci-plan-office-runtime" {
@@ -23,9 +26,10 @@ let
     ${node}/bin/node --experimental-strip-types ${src}/apps/web/scripts/build-plan-office.mts \
       --source ${src} --modules ${dependencyConsole}/lib/reverie/node_modules \
       --esbuild ${pkgs.esbuild}/bin/esbuild --node ${node}/bin/node --docker ${pkgs.docker-client}/bin/docker \
-      --viewer-executables ${dockerViewerExecutables} --output "$out"
+      --viewer-executables ${dockerViewerExecutables} --backend ${ownerStore} --output "$out"
     # Import/CLI sanity only: --help never starts the server or admits Docker operations.
-    HOME="$TMPDIR/ci-help-home" ${node}/bin/node "$out/lib/reverie/dist/index.js" --help > "$TMPDIR/help.txt"
+    HOME="$TMPDIR/ci-help-home" REVERIE_OWNER_STORE_BIN=${ownerStore} \
+      ${node}/bin/node "$out/lib/reverie/dist/index.js" --help > "$TMPDIR/help.txt"
     grep -q 'web' "$TMPDIR/help.txt"
     ${node}/bin/node "$out/opt/reverie-ci-plan-provider/bin/claude" --version | grep -q 'synthetic plan fixture'
     ln -s "$out/opt/reverie-ci-plan-provider/bin/claude" "$TMPDIR/claude-alias"
@@ -48,13 +52,15 @@ let
     created = "1970-01-01T00:00:01Z";
     contents = [ platform ];
     fakeRootCommands = ''
-      mkdir -p opt/reverie etc home/agent reverie_workspace scratch tmp
+      mkdir -p bin opt/reverie etc home/agent reverie_workspace scratch tmp
       cp -r ${initCapsule}/opt/reverie/perf opt/reverie/perf
       cp -r ${clientCapsule}/opt/reverie-worker-client opt/reverie-worker-client
       cp -r ${workerTools}/opt/reverie-worker-tools opt/reverie-worker-tools
       chmod u+w opt/reverie-worker-tools
       cp ${resourceHelper}/bin/reverie-docker-resources opt/reverie-worker-tools/reverie-docker-resources
       cp -r ${runtime}/opt/reverie-ci-plan-provider opt/reverie-ci-plan-provider
+      # The recovery helper launches Claude through the same fixed path as on a shipped worker.
+      ln -s /opt/reverie-ci-plan-provider/bin/claude bin/claude
       test "$(sha256sum opt/reverie-worker-client/manifest.json | cut -d' ' -f1)" = '${clientManifestDigest}'
       test "$(sha256sum opt/reverie-worker-tools/manifest.json | cut -d' ' -f1)" = '${workerToolsManifestDigest}'
       test -f opt/reverie-worker-tools/bin/tmux && test -x opt/reverie-worker-tools/bin/tmux
@@ -66,7 +72,7 @@ let
       Cmd = [];
       WorkingDir = "/tmp";
       Env = [ "HOME=/home/agent" "PATH=/opt/reverie-ci-plan-provider/bin:/opt/reverie-worker-client/bin:/opt/reverie-worker-tools/bin:/bin" "TERMINFO=/opt/reverie-worker-tools/share/terminfo" "TERMINFO_DIRS=/opt/reverie-worker-tools/share/terminfo" "LOCALE_ARCHIVE=/opt/reverie-worker-tools/share/locale/locale-archive" "LC_ALL=C.UTF-8" ];
-      Labels = { "org.reverie.worker-client.manifest" = clientManifestDigest; "org.reverie.worker-tools.manifest" = workerToolsManifestDigest; "org.reverie.fixture" = "ci-plan-office-v1"; "org.reverie.fixture.namespace" = imageNamespace; };
+      Labels = { "org.reverie.worker-client.manifest" = clientManifestDigest; "org.reverie.worker-tools.manifest" = workerToolsManifestDigest; "org.reverie.worker-provider-probe" = "v1"; "org.reverie.worker-plan-init-probe" = "v1"; "org.reverie.worker-plan-source-read" = "v1"; "org.reverie.fixture" = "ci-plan-office-v1"; "org.reverie.fixture.namespace" = imageNamespace; };
     };
   };
   helperImage = import ./docker-resource-helper-image.nix { inherit pkgs; helper = resourceHelper; name = names.helper; };
@@ -83,13 +89,16 @@ let
       Entrypoint = [ "${node}/bin/node" "${runtime}/lib/reverie/dist/index.js" ];
       Cmd = [ "web" "--host" "0.0.0.0" "--port" "3000" ];
       WorkingDir = "/fixture";
-      Env = [ "HOME=/fixture/home" "REVERIE_DATA_DIR=/fixture/data" "REVERIE_RUNTIME_BACKEND=boxed-docker-v1" "REVERIE_OWNER_SETUP=1" "REVERIE_API_URL=http://reverie:3000" "REVERIE_ALLOWED_HOSTS=reverie" "PATH=/opt/reverie-ci-plan-provider/bin:/bin" ];
+      Env = [ "HOME=/fixture/home" "REVERIE_DATA_DIR=/fixture/data" "REVERIE_RUNTIME_BACKEND=boxed-docker-v1" "REVERIE_OWNER_SETUP=1" "REVERIE_API_URL=http://reverie:3000" "REVERIE_ALLOWED_HOSTS=reverie" "PATH=/opt/reverie-ci-plan-provider/bin:/bin"
+        "REVERIE_NATIVE_FRONT_BIN=${rustFront}/bin/reverie-front"
+        "REVERIE_OWNER_STORE_BIN=${ownerStore}"
+        "REVERIE_RUST_ROUTE_HANDLER=${rustRouteHandler}/bin/reverie-route-handler" ];
       Labels = { "org.reverie.fixture" = "ci-plan-office-v1"; "org.reverie.fixture.namespace" = imageNamespace; };
       ExposedPorts = { "3000/tcp" = {}; };
     };
     controlBase = pkgs.dockerTools.buildLayeredImage {
       name = names.control + "-base"; tag = "latest"; created = "1970-01-01T00:00:01Z";
-      contents = [ runtime node pkgs.docker-client pkgs.bashInteractive pkgs.coreutils pkgs.util-linux
+      contents = [ runtime node backendCli rustFront rustRouteHandler pkgs.docker-client pkgs.bashInteractive pkgs.coreutils pkgs.util-linux
         pkgs.tmux pkgs.which pkgs.gnugrep pkgs.gnused pkgs.gawk pkgs.findutils pkgs.procps ];
       fakeRootCommands = ''
         mkdir -p opt/reverie/apps bin fixture scratch tmp

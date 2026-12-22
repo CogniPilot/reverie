@@ -558,7 +558,7 @@ describe('a PTY exit releases waiters that did not ask for exit', () => {
       removeRunSummaryTracker: vi.fn(),
       removeSessionListenerRefs: vi.fn(),
       cleanupRespawnOnExit: vi.fn(),
-      getStore: vi.fn(() => ({ updateRalphState: vi.fn() })),
+      getStore: vi.fn(() => ({})),
       registerAttachment: vi.fn(async () => {}),
       ...overrides,
     };

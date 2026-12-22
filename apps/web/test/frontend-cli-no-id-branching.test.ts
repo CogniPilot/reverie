@@ -72,8 +72,8 @@ const ALLOWED_BRANCHES: Record<string, { count: number; reason: string }> = {
       'three claude-specific call sites, not one branch: run() dispatch (claude has its own ' +
       'remote/docker branching and parallel-create path, unlike every RUN_MODE_LAUNCH entry), ' +
       'runCustomModelEntry() (restart-vs-one-shot launch mechanism, not a preference — see ' +
-      "CLAUDE.md's Custom Model Endpoint Profiles section), the Respawn/Ralph section (claude-only " +
-      "by design, mirroring the backend capabilities.ralph gate), and the runMode setter's " +
+      "CLAUDE.md's Custom Model Endpoint Profiles section), the Session Options prompt-cache section (claude-only " +
+      "by design: only a Claude session reports prompt-cache activity), and the runMode setter's " +
       'validity check',
   },
 

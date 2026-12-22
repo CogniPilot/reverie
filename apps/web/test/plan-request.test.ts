@@ -413,6 +413,24 @@ describe('why delivery of a plan request ended', () => {
 
 
 describe('request follows its verified existing move adoption', () => {
+  it('persists the terminal request phase when saved progress already matches the move', async () => {
+    const seed: PlanRequestRecord = {
+      id: 'executing', employeeId: 'alex', sessionId: 'source', newSession: 'destination',
+      name: 'Alex', fromAccount: 'first', toAccount: 'second', mode: 'codex', phase: 'executing',
+      movePhase: 'completed', createdAt: 1, expiresAt: 99, notified: true,
+    };
+    const h = requestHarness([seed]);
+    h.move({
+      id: seed.id, employeeId: seed.employeeId, oldSession: seed.sessionId, newSession: seed.newSession,
+      name: seed.name, fromAccount: seed.fromAccount, toAccount: seed.toAccount, phase: 'completed', at: 1,
+    });
+    vi.mocked(h.port.save).mockRejectedValueOnce(Error('The journal is temporarily unavailable'));
+    await expect(h.service.get(seed.id)).rejects.toThrow('The journal is temporarily unavailable');
+    expect(h.records()[0]?.phase).toBe('executing');
+    expect((await h.service.get(seed.id)).phase).toBe('completed');
+    expect(h.records()[0]?.phase).toBe('completed');
+  });
+
   it('releases a cached recovery request only after its exact move was durably adopted', async () => {
     const seed: PlanRequestRecord = { id: 'held', employeeId: 'alex', sessionId: 'source', newSession: 'destination',
       name: 'Alex', fromAccount: 'first', toAccount: 'second', mode: 'codex', phase: 'recovery-required',

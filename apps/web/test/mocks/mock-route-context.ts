@@ -1,9 +1,10 @@
 import type { StateStore } from '../../src/state-store.js';
+import type { Effected } from '../../src/rust-front/tmux-effects.js';
 import {TerminalInputService} from '../../src/web/terminal-input-service.js';
 /**
  * Mock context for route handler testing.
  *
- * Satisfies ALL port interfaces (SessionPort, EventPort, RespawnPort,
+ * Satisfies ALL port interfaces (SessionPort, EventPort,
  * ConfigPort, InfraPort, AuthPort) so any route module can be tested.
  * Override specific methods in individual tests as needed.
  *
@@ -81,17 +82,9 @@ export function createMockRouteContext(options?: {
     batchTaskUpdate: vi.fn(),
     getSseClientCount: vi.fn(() => 0),
 
-    // -- RespawnPort --
-    respawnControllers: new Map(),
-    respawnTimers: new Map(),
-    setupRespawnListeners: vi.fn(),
-    setupTimedRespawn: vi.fn(),
-    restoreRespawnController: vi.fn(),
-    saveRespawnConfig: vi.fn(),
-
     // -- ConfigPort --
     store: {
-      getConfig: vi.fn(() => ({ ralphEnabled: false, maxConcurrentSessions: 5 })),
+      getConfig: vi.fn(() => ({ maxConcurrentSessions: 5 })),
       getSessions: vi.fn(() => ({})),
       getSession: vi.fn(),
       setSession: vi.fn(),
@@ -99,16 +92,13 @@ export function createMockRouteContext(options?: {
       demoteOrRemoveSession: vi.fn(() => 'removed' as const),
       getSettings: vi.fn(() => ({})),
       setSettings: vi.fn(),
-      getRalphLoopState: vi.fn(() => ({})),
-      setRalphLoopState: vi.fn(),
-      getTasks: vi.fn(() => ({})),
       save: vi.fn(),
       load: vi.fn(),
       incrementSessionsCreated: vi.fn(),
       setConfig: vi.fn(),
       // Route-port wiring only; actual disk acknowledgement has isolated API controls.
       commitConfig: vi.fn(async (config: Parameters<StateStore['commitConfig']>[0]) => ({
-        ralphEnabled: false, maxConcurrentSessions: 5, ...config,
+        maxConcurrentSessions: 5, ...config,
       })),
       getSessionOrder: vi.fn(() => sessionOrder),
       setSessionOrder: vi.fn((order: string[]) => {
@@ -159,10 +149,17 @@ export function createMockRouteContext(options?: {
       updateSessionName: vi.fn(() => true),
       updateSessionMode: vi.fn(() => true),
       getSession: vi.fn(() => null),
-      clearRespawnConfig: vi.fn(),
-      updateRespawnConfig: vi.fn(),
+      sendNewline: vi.fn(async (_session: string, _chord: string, admitted: () => boolean): Promise<Effected> =>
+        admitted() ? 'applied' : 'refused'),
+      paneTree: vi.fn(async () => []),
+      survivors: vi.fn(async () => []),
       setHistoryLimit: vi.fn(async () => {}),
-      startStatsCollection: vi.fn(),
+      getSessions: vi.fn(() => []),
+    },
+    terminals: {
+      statsStart: vi.fn(async () => {}),
+      statsStop: vi.fn(async () => {}),
+      statsRead: vi.fn(async () => []),
     },
     runSummaryTrackers: new Map(),
     activePlanOrchestrators: new Map(),
@@ -177,10 +174,6 @@ export function createMockRouteContext(options?: {
     authSessions: null,
     qrAuthFailures: null,
     // https already declared above in ConfigPort (shared property)
-
-    // -- OrchestratorPort --
-    orchestratorLoop: null,
-    initOrchestratorLoop: vi.fn(),
 
     // Convenience accessors (not part of any port interface)
     _session: session,

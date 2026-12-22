@@ -1,8 +1,15 @@
 //! Single writer for the console's named subscription profile catalogue.
-use crate::StoreError;
 use crate::private_document::{Document, Edit};
 use crate::private_fs::owned_stamp;
-use reverie_contracts::subscription_profiles_v1::{self as v1, Profile};
+use crate::{
+    StoreError, audit_line,
+    error::{Result, StoreFault, finalized},
+    private_fs::Directory,
+};
+use reverie_contracts::{
+    js_json::quote,
+    subscription_profiles_v1::{self as v1, JsString, Profile},
+};
 use std::{path::Path, time::Duration};
 
 const DOCUMENT: Document<'static> = Document {
@@ -12,6 +19,31 @@ const DOCUMENT: Document<'static> = Document {
     bound: v1::MAX_FILE_BYTES,
     stamp: owned_stamp,
 };
+
+/// Record a confirmed label change in the shared owner audit log.
+pub fn audit_rename(
+    root: &Path,
+    now: u64,
+    administrator: &str,
+    profile: &Profile,
+    from: &JsString,
+) -> Result<()> {
+    let mut line = format!(r#"{{"ts":{now},"admin":"#);
+    quote(&mut line, &administrator.encode_utf16().collect::<Vec<_>>());
+    line.push_str(r#","action":"profile_rename","target":"#);
+    quote(&mut line, profile.id.units());
+    line.push_str(r#","detail":{"from":"#);
+    quote(&mut line, from.units());
+    line.push_str(r#","to":"#);
+    quote(&mut line, profile.label.units());
+    line.push_str("}}\n");
+    if line.len() > 4096 {
+        return Err(StoreError::Refused(StoreFault::StoreBound));
+    }
+    let directory = Directory::open_owner_writable(root)?;
+    let written = audit_line::append(&directory, "admin-audit.jsonl", line.as_bytes());
+    finalized(finalized(written, directory.check()), directory.close())
+}
 
 pub enum Update<T> {
     Keep(T),

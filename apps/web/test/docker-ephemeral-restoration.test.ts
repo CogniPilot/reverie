@@ -999,7 +999,7 @@ describe.runIf(process.platform === 'linux' && process.getuid!() > 0)('canonical
       expect(fs.readdirSync(f.root)).toEqual([]);
     }
   );
-  it('append-only bounded cursor refuses history rewrite, phase replay and foreign record correlation', () => {
+  it('validates the persisted attempt bound and session correlation', () => {
     const f = fixture();
     const attempt: EphemeralAttempt = {
       ordinal: 1,
@@ -1015,9 +1015,6 @@ describe.runIf(process.platform === 'linux' && process.getuid!() > 0)('canonical
       purpose: 'reverie-ephemeral-restoration-v1',
       attempts: [attempt],
     });
-    expect(
-      allowedEphemeralTransition(before, { ...before, attempts: [{ ...attempt, configurationDigest: '3'.repeat(64) }] })
-    ).toBe(false);
     expect(() => EphemeralRestoration.parse({ ...before, attempts: Array(33).fill(attempt) })).toThrow();
     expect(() =>
       DockerEmployeeContinuationRecord.parse({
@@ -1131,7 +1128,11 @@ describe('canonical store and paid-phase separation', () => {
         createDestination: vi.fn(async () => {
           throw Error('CREATE replay');
         }),
-        observeDestination: vi.fn(async () => null),
+        observeDestination: vi.fn(async () => {
+          // A missing destination permits a confirmed create retry. An unavailable observation cannot.
+          if (phase === 'destination-issued') throw Error('Destination observation unavailable');
+          return null;
+        }),
         start: vi.fn(async () => {
           throw Error('START replay');
         }),
@@ -1164,6 +1165,7 @@ describe('canonical store and paid-phase separation', () => {
       expect(held.allowedActions).toContain('continue');
       await service.begin(eid, actual.request, authority);
       expect(engine.prepareStorage).toHaveBeenCalledTimes(1);
+      expect(engine.observeDestination).toHaveBeenCalledTimes(1);
       for (const effect of [
         engine.createDestination,
         engine.start,

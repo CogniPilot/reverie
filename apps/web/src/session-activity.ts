@@ -22,6 +22,7 @@
  */
 
 import { stripAnsi } from './utils/regex-patterns.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 
 /**
  * A gap longer than this ends a run of continuous output. Claude repaints at
@@ -217,27 +218,10 @@ export function isAwaitingWorkers(paneText: string | null | undefined, pattern: 
 
 // ─── Open dialogs ─────────────────────────────────────────────────────────────
 
-/** How many non-empty rows at the bottom of the screen may hold a dialog's key hints. */
-export const PANE_DIALOG_TAIL_LINES = 8;
-/** Longest footer text kept (it is shown in a tooltip). */
-export const MAX_PANE_DIALOG_CHARS = 160;
 /** How often an idle session's screen is re-read for a dialog that opened while it sat idle. */
 export const PANE_DIALOG_SCAN_MS = 30_000;
 /** After input reaches a pane showing a dialog, re-read it this soon (the answer has painted by then). */
 export const PANE_DIALOG_RECHECK_MS = 1_000;
-
-/**
- * Key hints that only a modal panel draws: "Enter to continue / confirm / select",
- * "Esc to cancel / exit / go back". A running turn's footer says "esc to interrupt",
- * which is deliberately not here, and the composer's own hint is "shift+tab to cycle".
- */
-/** A row of box-drawing rule characters (a title may follow it, as on a panel's bottom border). */
-const HORIZONTAL_RULE = /^[─━═]{8,}/;
-/** Extra rows looked at for the rules that frame the bottom of the screen. */
-const PANE_DIALOG_RULE_SLACK = 6;
-
-const DIALOG_HINT =
-  /\b(?:enter|return|⏎)\s+(?:to\s+)?(?:continue|confirm|select|proceed|submit|accept)\b|\besc(?:ape)?\s+to\s+(?:cancel|exit|go\s+back|close|dismiss|skip)\b/i;
 
 /**
  * The key-hint footer of a dialog or full-screen panel the CLI is showing (its trust
@@ -252,24 +236,7 @@ const DIALOG_HINT =
  */
 export function paneDialogFooter(
   paneText: string | null | undefined,
-  tailLines: number = PANE_DIALOG_TAIL_LINES
+  tailLines?: number
 ): string | null {
-  if (!paneText) return null;
-  const lines = stripAnsi(paneText)
-    .split('\n')
-    .map((line) => line.trim())
-    .filter((line) => line !== '');
-  // Where the bottom of the screen is framed by horizontal rules, only what lies below
-  // the second-to-last rule can be the CLI's own chrome. On an idle Claude Code screen
-  // that is the composer (rule, prompt, rule, footer), so the agent's last message above
-  // it never counts, even when it tells the user to "press Enter to continue"; a
-  // full-screen panel draws its own top rule above its key hints.
-  const window = lines.slice(-(tailLines + PANE_DIALOG_RULE_SLACK));
-  const rules = window.map((line, i) => (HORIZONTAL_RULE.test(line) ? i : -1)).filter((i) => i >= 0);
-  const candidates =
-    rules.length >= 2 ? window.slice(rules[rules.length - 2] + 1) : lines.slice(-Math.max(1, tailLines));
-  for (const line of [...candidates].reverse()) {
-    if (DIALOG_HINT.test(line)) return line.replace(/\s+/g, ' ').slice(0, MAX_PANE_DIALOG_CHARS);
-  }
-  return null;
+  return paneText ? (nativeOffice().officeComposerDialogFooter(paneText, tailLines) ?? null) : null;
 }

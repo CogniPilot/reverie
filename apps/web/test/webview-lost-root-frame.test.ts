@@ -17,6 +17,7 @@
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { WebServer } from '../src/web/server.js';
 
+import { startBehindFront } from './helpers/front.js';
 const lostFrame = { 'sec-fetch-dest': 'iframe', 'sec-fetch-mode': 'navigate', accept: 'text/html,*/*;q=0.8' };
 
 describe('landing-page reload of a proxied dashboard, passwordless install', () => {
@@ -25,7 +26,7 @@ describe('landing-page reload of a proxied dashboard, passwordless install', () 
   let app: any;
   beforeAll(async () => {
     server = new WebServer(0);
-    await server.start();
+    await startBehindFront(server);
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     app = (server as any).app;
   });

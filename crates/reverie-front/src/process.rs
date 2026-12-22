@@ -1,6 +1,10 @@
 //! Installing-service child ownership. The service supplies its packaged Node
 //! entrypoint and original argument vector; no wire request selects a command.
 use command_fds::{CommandFdExt, FdMapping};
+use reverie_contracts::terminal_lane_v1::{
+    ASYNC_ENVIRONMENT as TERMINAL_COMMANDS, STATE_ENVIRONMENT as TERMINAL_STATE,
+    SYNC_ENVIRONMENT as TERMINAL_READS,
+};
 use std::{
     ffi::OsString,
     io,
@@ -23,6 +27,12 @@ pub struct FrontChild {
     owner_sessions: Option<UnixStream>,
     #[cfg(target_os = "linux")]
     owner_mutations: Option<UnixStream>,
+    #[cfg(target_os = "linux")]
+    terminal_commands: Option<UnixStream>,
+    #[cfg(target_os = "linux")]
+    terminal_reads: Option<UnixStream>,
+    #[cfg(target_os = "linux")]
+    terminal_state: Option<std::fs::File>,
 }
 impl FrontChild {
     pub fn spawn(spec: InstalledChild, data: Option<&Path>) -> io::Result<Self> {
@@ -36,6 +46,9 @@ impl FrontChild {
             .env("REVERIE_FRONT_CHILD", "1")
             .env("REVERIE_FRONT_OWNER_SESSIONS", "1")
             .env_remove("REVERIE_FRONT_OWNER_MUTATIONS")
+            .env_remove(TERMINAL_COMMANDS)
+            .env_remove(TERMINAL_READS)
+            .env_remove(TERMINAL_STATE)
             .env_remove("REVERIE_FRONT_OWNER_IDENTITY");
         if let Some(root) = data {
             command.env("REVERIE_DATA_DIR", root);
@@ -58,18 +71,50 @@ impl FrontChild {
             },
         ];
         #[cfg(target_os = "linux")]
-        let (mappings, owner_mutations) = if data.is_some() {
-            let (owner, peer) = UnixStream::pair()?;
-            let mut mappings = mappings;
-            mappings.push(FdMapping {
-                parent_fd: peer.into(),
-                child_fd: 5,
-            });
-            command.env("REVERIE_FRONT_OWNER_MUTATIONS", "1");
-            (mappings, Some(owner))
-        } else {
-            (mappings, None)
-        };
+        let (mappings, owner_mutations, terminal_commands, terminal_reads, terminal_state) =
+            if data.is_some() {
+                let (owner, peer) = UnixStream::pair()?;
+                let (terminals, terminal_peer) = UnixStream::pair()?;
+                // The console blocks on this lane. Its end carries the deadline, as the session
+                // lane's does, so a read the owner has not answered returns to the console.
+                let (reads, read_peer) = UnixStream::pair()?;
+                read_peer.set_read_timeout(Some(Duration::from_secs(2)))?;
+                read_peer.set_write_timeout(Some(Duration::from_secs(2)))?;
+                // The state the owner publishes for the console to read in place. The console
+                // inherits a read-only description of it.
+                let (state, published) =
+                    reverie_host::published_file::create(c"reverie-terminal-state")?;
+                let mut mappings = mappings;
+                mappings.push(FdMapping {
+                    parent_fd: peer.into(),
+                    child_fd: 5,
+                });
+                mappings.push(FdMapping {
+                    parent_fd: terminal_peer.into(),
+                    child_fd: reverie_contracts::terminal_lane_v1::ASYNC_FD,
+                });
+                mappings.push(FdMapping {
+                    parent_fd: read_peer.into(),
+                    child_fd: reverie_contracts::terminal_lane_v1::SYNC_FD,
+                });
+                mappings.push(FdMapping {
+                    parent_fd: published,
+                    child_fd: reverie_contracts::terminal_lane_v1::STATE_FD,
+                });
+                command.env("REVERIE_FRONT_OWNER_MUTATIONS", "1");
+                command.env(TERMINAL_COMMANDS, "1");
+                command.env(TERMINAL_READS, "1");
+                command.env(TERMINAL_STATE, "1");
+                (
+                    mappings,
+                    Some(owner),
+                    Some(terminals),
+                    Some(reads),
+                    Some(state),
+                )
+            } else {
+                (mappings, None, None, None, None)
+            };
         command
             .as_std_mut()
             .fd_mappings(mappings)
@@ -84,6 +129,12 @@ impl FrontChild {
             owner_sessions: Some(owner_sessions),
             #[cfg(target_os = "linux")]
             owner_mutations,
+            #[cfg(target_os = "linux")]
+            terminal_commands,
+            #[cfg(target_os = "linux")]
+            terminal_reads,
+            #[cfg(target_os = "linux")]
+            terminal_state,
         })
     }
     pub fn id(&self) -> Option<u32> {
@@ -102,6 +153,23 @@ impl FrontChild {
     #[cfg(target_os = "linux")]
     pub(crate) fn take_owner_mutations(&mut self) -> io::Result<Option<tokio::net::UnixStream>> {
         self.owner_mutations.take().map(async_socket).transpose()
+    }
+    /// The asynchronous terminal lane, given to a child that has a data directory.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_terminal_commands(&mut self) -> io::Result<Option<tokio::net::UnixStream>> {
+        self.terminal_commands.take().map(async_socket).transpose()
+    }
+    /// The synchronous terminal lane, given to a child that has a data directory. It stays a
+    /// blocking socket: the lane is served on a thread of its own.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_terminal_reads(&mut self) -> Option<UnixStream> {
+        self.terminal_reads.take()
+    }
+    /// The file the terminal owner publishes its state into, for a child that has a data
+    /// directory. The child holds a read-only description of the same file.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn take_terminal_state(&mut self) -> Option<std::fs::File> {
+        self.terminal_state.take()
     }
     pub fn close_channel(&self) -> io::Result<()> {
         self.channel.shutdown(Shutdown::Both)
@@ -156,16 +224,25 @@ mod tests {
         }
     }
     #[test]
-    #[ignore = "requires explicit REVERIE_TEST_NODE; real fd3/grandchild qualification"]
+    #[ignore = "requires explicit REVERIE_TEST_NODE; real fd3 and lane grandchild qualification"]
     fn dedicated_channel_is_directly_bound_and_absent_from_ordinary_grandchildren() {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap();
-        runtime.block_on(qualify_descriptor());
+        // Without a data directory the child has the stream channel and the session lane. With
+        // one it also has the account lane (fd 5), the terminal lanes (fd 6 and fd 7) and the
+        // terminal owner's published state (fd 8). The fixture
+        // checks every lane it was given, and that it was given no other.
+        runtime.block_on(qualify_descriptor(None));
+        let data = std::env::temp_dir().join("reverie-front-lane-qualification");
+        runtime.block_on(qualify_descriptor(Some(&data)));
     }
-    async fn qualify_descriptor() {
-        let mut child = FrontChild::spawn(spec("fd-child.mjs"), None).unwrap();
+    async fn qualify_descriptor(data: Option<&Path>) {
+        let mut child = FrontChild::spawn(spec("fd-child.mjs"), data).unwrap();
+        assert_eq!(child.terminal_commands.is_some(), data.is_some());
+        assert_eq!(child.terminal_reads.is_some(), data.is_some());
+        assert_eq!(child.terminal_state.is_some(), data.is_some());
         let mut channel = child.channel().unwrap();
         channel
             .set_read_timeout(Some(Duration::from_secs(5)))

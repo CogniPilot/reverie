@@ -107,7 +107,7 @@ impl Custody {
     pub(super) fn retain(&self, raw: &[u8]) -> Result<()> {
         let retained = self
             .state()
-            .image_names()?
+            .names()?
             .iter()
             .filter(|name| name.starts_with(RETAINED))
             .count();

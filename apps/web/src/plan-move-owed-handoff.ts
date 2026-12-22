@@ -17,7 +17,7 @@
  */
 import { recoveryComposerReady, submitRecoveryPrompt, type RecoveryPromptSession } from './company-recovery-prompt.js';
 import { getCli } from './config/cli-registry/registry.js';
-import type { PlanMoveOwedHandoff, PlanMoves } from './plan-move.js';
+import type { PlanMoves } from './plan-move.js';
 import type { PlanMoveHandoffStore } from './plan-move-handoff-store.js';
 import { planMoveComposerReadable, planMoveComposerReady } from './plan-move-composer.js';
 
@@ -36,7 +36,7 @@ export interface OwedHandoffEmployee {
 
 export interface OwedHandoffDeps {
   readonly moves: Pick<PlanMoves, 'owedHandoffs'>;
-  readonly store: Pick<PlanMoveHandoffStore, 'read' | 'record'>;
+  readonly store: Pick<PlanMoveHandoffStore, 'initialize' | 'owed' | 'deliver'>;
   session(sessionId: string): OwedHandoffSession | undefined;
   /** The pane as it is shown, for the one CLI whose empty composer is read from the screen. */
   capturePane?(muxName: string): string | null | undefined;
@@ -58,30 +58,13 @@ export interface OwedHandoffState {
 export class PlanMoveOwedHandoffs {
   constructor(private readonly deps: OwedHandoffDeps) {
     // The record begins when the office does, so that a move closed from now on is covered.
-    deps.store.read();
-  }
-
-  /** The newest closed move that switched this employee to the session they are on and never typed its handoff. */
-  async #open(
-    employee: OwedHandoffEmployee
-  ): Promise<{ move: PlanMoveOwedHandoff; state: OwedHandoffState['state'] } | undefined> {
-    const move = (await this.deps.moves.owedHandoffs(employee.owner))
-      .filter((row) => row.employeeId === employee.id && row.sessionId === employee.sessionId)
-      .at(-1);
-    if (!move) return undefined;
-    const record = this.deps.store.read();
-    // Without the record nothing is known about what was typed, so nothing may be typed.
-    if (!record) return { move, state: 'unconfirmed' };
-    if (move.closedAt < record.since) return undefined;
-    const entry = record.moves.get(move.moveId);
-    if (entry?.phase === 'delivered' && entry.digest === move.digest) return undefined;
-    return { move, state: move.typed || entry ? 'unconfirmed' : 'owed' };
+    deps.store.initialize();
   }
 
   /** What is owed to this employee, if anything. */
   async owed(employee: OwedHandoffEmployee): Promise<OwedHandoffState | undefined> {
-    const open = await this.#open(employee);
-    return open ? { moveId: open.move.moveId, state: open.state } : undefined;
+    const candidates = await this.deps.moves.owedHandoffs(employee.owner);
+    return this.deps.store.owed(candidates, employee.id, employee.sessionId);
   }
 
   /** The agent is at its composer, the composer is empty and nothing is being worked on. */
@@ -104,29 +87,21 @@ export class PlanMoveOwedHandoffs {
    * - `failed`: `issued` is on record and the terminal did not confirm. The handoff is never typed again.
    */
   async deliver(employee: OwedHandoffEmployee, moveId: string, current: () => boolean): Promise<OwedHandoffResult> {
-    const open = await this.#open(employee);
-    if (!open || open.move.moveId !== moveId) return { outcome: 'refused', detail: 'no handoff is owed for this move' };
-    if (open.state !== 'owed')
-      return { outcome: 'refused', detail: 'the handoff was typed before and not confirmed; it is never typed twice' };
-    const session = this.deps.session(employee.sessionId);
-    if (!session) return { outcome: 'busy', detail: 'the office has no terminal for the session' };
-    const admitted = session.captureInputAdmission(current);
-    if (!admitted() || !this.#ready(session))
-      return { outcome: 'busy', detail: 'the agent is not idle at an empty composer' };
-    const { move } = open,
-      entry = { employeeId: employee.id, sessionId: employee.sessionId, digest: move.digest };
+    const candidates = await this.deps.moves.owedHandoffs(employee.owner);
+    let terminal: { session: OwedHandoffSession; admitted: () => boolean } | undefined;
     const at = this.deps.now ?? Date.now;
-    try {
-      this.deps.store.record(move.moveId, { ...entry, phase: 'issued', at: at() });
-    } catch {
-      return { outcome: 'refused', detail: 'the handoff could not be put on record, so it was not typed' };
-    }
-    try {
-      await (this.deps.submit ?? submitRecoveryPrompt)(session, move.text, admitted, undefined, { fromUser: true });
-      this.deps.store.record(move.moveId, { ...entry, phase: 'delivered', at: at() });
-    } catch {
-      return { outcome: 'failed', detail: 'the handoff was typed and not confirmed; it is not typed again' };
-    }
-    return { outcome: 'done', detail: 'handoff delivered ' + move.moveId };
+    return this.deps.store.deliver(candidates, { moveId, employeeId: employee.id, sessionId: employee.sessionId }, async (step) => {
+      if (step.kind === 'prepare') {
+        const session = this.deps.session(employee.sessionId);
+        if (!session) return { kind: 'missing' };
+        const admitted = session.captureInputAdmission(() => current() && this.deps.session(employee.sessionId) === session);
+        if (!admitted() || !this.#ready(session)) return { kind: 'busy' };
+        terminal = { session, admitted };
+        return { kind: 'ready', at: at() };
+      }
+      if (!terminal) return { kind: 'unconfirmed' };
+      await (this.deps.submit ?? submitRecoveryPrompt)(terminal.session, step.text, terminal.admitted, undefined, { fromUser: true });
+      return { kind: 'submitted', at: at() };
+    });
   }
 }

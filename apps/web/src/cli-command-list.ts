@@ -26,9 +26,3 @@ export function agentCommandPaths(): Promise<string[]> {
   return cached;
 }
 
-/** What the server's CLI has and this one lacks, given both lists; an unknown server list reports nothing missing. */
-export function missingCommands(server: unknown, local: readonly string[]): string[] {
-  if (!Array.isArray(server)) return [];
-  const have = new Set(local);
-  return server.filter((p): p is string => typeof p === 'string' && p.length <= 200 && !have.has(p)).slice(0, 100);
-}

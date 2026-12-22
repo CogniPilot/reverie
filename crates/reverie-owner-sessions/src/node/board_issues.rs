@@ -1,9 +1,46 @@
 //! Node transport for authorized reads of the installed Board's committed cards.
+use napi::bindgen_prelude::Function;
 use napi_derive::napi;
 use reverie_contracts::{
+    board_attention,
     board_issues::{BoardError, Snapshot},
     board_state::cards::{Command, Kind},
+    board_view,
 };
+
+#[napi]
+pub fn office_board_identity(caller: String) -> OfficeBoardRead {
+    response(board_view::identity(&caller))
+}
+
+#[napi]
+pub fn office_board_capabilities(observation: String) -> OfficeBoardRead {
+    response(board_view::capabilities(&observation))
+}
+
+#[napi]
+pub fn office_board_waiting(
+    rooms: String,
+    decisions: String,
+    session: Option<String>,
+    now: f64,
+    messages: Function<'_, u32, String>,
+) -> napi::Result<String> {
+    board_attention::waiting(&rooms, &decisions, session.as_deref(), now, |index| {
+        observed_messages(&messages, index)
+    })
+    .map_err(unavailable)
+}
+
+fn observed_messages(
+    messages: &Function<'_, u32, String>,
+    index: usize,
+) -> Result<String, BoardError> {
+    u32::try_from(index)
+        .ok()
+        .and_then(|index| messages.call(index).ok())
+        .ok_or_else(|| BoardError::new(503, "The committed Board is unavailable"))
+}
 
 fn unavailable(error: BoardError) -> napi::Error {
     napi::Error::from_reason(error.message)
@@ -65,6 +102,27 @@ impl OfficeBoardIssues {
     #[napi]
     pub fn projection(&self, roster: String, now: f64) -> napi::Result<String> {
         self.snapshot.projection(&roster, now).map_err(unavailable)
+    }
+
+    #[napi]
+    pub fn view(
+        &self,
+        observation: String,
+        rooms: String,
+        stored: Function<'_, (), String>,
+        messages: Function<'_, u32, String>,
+    ) -> OfficeBoardRead {
+        response(board_view::view(
+            &self.snapshot,
+            &observation,
+            &rooms,
+            || {
+                stored
+                    .call(())
+                    .map_err(|_| BoardError::new(503, "The committed Board is unavailable"))
+            },
+            |index| observed_messages(&messages, index),
+        ))
     }
 
     #[napi]

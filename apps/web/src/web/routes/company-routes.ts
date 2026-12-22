@@ -235,7 +235,11 @@ export function registerCompanyRoutes(
     const supervised = new Map((authority.employeeSupervisor?.(ownerFor(req)) ?? []).map((row) => [row.employeeId, row]));
     // What the plan fallback found of the employee's plan and did about it (plan-fallback.ts).
     const fallback = new Map((authority.planFallback?.(ownerFor(req)) ?? []).map((row) => [row.employeeId, row]));
-    const withSupervisor = <T extends { id: string; sessionId: string; sessionGeneration: number }>(employee: T) => {
+    const withSupervisor = (row: (typeof view.employees)[number]) => {
+      let employee: ReturnType<typeof presentEmployee> & {
+        assignmentGoal?: AssignmentGoalView;
+        planFallback?: Omit<PlanFallbackReport, 'employeeId'>;
+      } = presentEmployee(row, verifiedOwner(req) || caller(req) === row.sessionId);
       const assignmentGoal = authority.assignmentGoal?.(employee.id);
       if (assignmentGoal && (assignmentGoal.state !== 'none' || assignmentGoal.waiting)) employee = { ...employee, assignmentGoal };
       const plan = fallback.get(employee.id);
@@ -248,15 +252,18 @@ export function registerCompanyRoutes(
         return employee;
       const { employeeId: _id, sessionId: _session, sessionGeneration: _generation, ...supervisor } = report;
       const escalation = authority.employeeEscalation?.(employee.id);
-      return { ...employee, supervisor: escalation ? { ...supervisor, escalation } : supervisor };
+      const health = row.providerHealth;
+      const providerHealth = supervisor.condition === 'needs-sign-in' && health?.state === 'healthy'
+        ? { ...health, state: 'unknown' as const, reason: 'SIGN_IN_REQUIRED' }
+        : health;
+      return { ...employee, providerHealth, supervisor: escalation ? { ...supervisor, escalation } : supervisor };
     };
     return {
       success: true,
       data: { ...view, boxedRuntime:authority.boxedRuntime===true,
         boxedViewRestorations: (authority.boxedViewRestorations?.() ?? []).filter(result =>
           view.employees.some(employee => employee.id === result.employeeId && employee.sessionId === result.sessionId && employee.sessionGeneration === result.sessionGeneration)),
-        employees: view.employees.map(employee =>
-        withSupervisor(presentEmployee(employee, verifiedOwner(req) || caller(req) === employee.sessionId))), canManage: verifiedOwner(req),
+        employees: view.employees.map(withSupervisor), canManage: verifiedOwner(req),
         canManageAttendance: verifiedOwner(req) || view.employees.some(e=>e.sessionId===caller(req) && e.permissions.manageOffice===true),
         // Only the verified owner learns that laptop memory can be changed here; the routes recheck the owner themselves.
         ...(verifiedOwner(req) && authority.resourceReplacement === true ? { resourceReplacement: true } : {}) },

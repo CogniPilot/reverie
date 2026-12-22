@@ -711,6 +711,29 @@ describe('canonical resource inventory remains independent of launch permission'
     });
     return f;
   }
+  it('refreshes worker selection after publication and observes a new hold without a company write', async () => {
+    const f = await boundFixture();
+    expect(f.store.selectedWorker(target)).toBeUndefined();
+    await f.companyStore.update((state) => {
+      const employee = state.employees.find((entry) => entry.id === target)!;
+      employee.desiredRunning = true;
+      employee.onVacation = false;
+    });
+    const selected = f.store.selectedWorker(target);
+    expect(selected?.worker.binding().containerId).toBe('8'.repeat(64));
+    expect(selected?.row).toEqual(f.store.record(target));
+
+    f.saved.terminalInputHeld = true;
+    expect(f.store.selectedWorker(target)).toBeUndefined();
+    delete f.saved.terminalInputHeld;
+    expect(f.store.selectedWorker(target)?.worker.binding()).toEqual(selected?.worker.binding());
+
+    await f.companyStore.update((state) => {
+      state.employees.find((entry) => entry.id === target)!.desiredRunning = false;
+    });
+    expect(f.store.selectedWorker(target)).toBeUndefined();
+    expect(f.store.resourceInventory()).toContainEqual(selected?.row);
+  });
   it('signed API callers cannot overwrite private retained ownership or receive it as permission', async () => {
     const f = await boundFixture();
     const imageId = destinationImage;

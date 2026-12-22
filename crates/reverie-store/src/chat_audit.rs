@@ -57,11 +57,20 @@ fn append_line(file: &Path, record: &str) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let mut file = options.open(file)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Expected a regular chat audit file",
+        ));
+    }
     let mut line = String::with_capacity(record.len() + 2);
-    if file.metadata()?.len() != 0 {
+    if metadata.len() != 0 {
         let mut end = [0];
         file.seek(SeekFrom::End(-1))?;
         file.read_exact(&mut end)?;

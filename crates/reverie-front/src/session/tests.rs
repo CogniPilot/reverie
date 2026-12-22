@@ -5,6 +5,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 mod accept_errors;
 #[cfg(target_os = "linux")]
 mod listener_release;
+#[cfg(target_os = "linux")]
+mod paired;
 mod receipts;
 #[cfg(target_os = "linux")]
 mod stderr;

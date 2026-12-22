@@ -76,7 +76,9 @@ mod office_listener;
 pub(crate) use office_listener::OfficeListenerReady;
 mod resolve;
 mod worker_config;
-pub(crate) use office::office_plan_capability;
+pub(crate) use office::{
+    office_plan_capability, read_capability, remove_capability, write_capability,
+};
 pub(crate) use passwd::home_directory;
 pub(crate) use passwd::username;
 pub(crate) use resolve::{resolve_future_text, resolve_optional_text, resolve_strict_text};

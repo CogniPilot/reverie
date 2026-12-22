@@ -17,7 +17,7 @@ rec {
     doCheck = true;
     meta = {
       description = "Native client for the existing private Reverie worker broker";
-      license = pkgs.lib.licenses.mit;
+      license = pkgs.lib.licenses.asl20;
       platforms = pkgs.lib.platforms.linux;
     };
   };

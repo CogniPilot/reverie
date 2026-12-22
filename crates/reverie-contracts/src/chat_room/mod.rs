@@ -1,5 +1,6 @@
 //! JSON boundary for room directory commands and room state transitions.
 mod directory;
+mod handoff;
 mod mutation;
 mod roster;
 #[cfg(test)]
@@ -59,6 +60,7 @@ fn run(value: Value) -> Result<Value> {
         "join" | "depart" | "replace" | "initialMembers" | "appoint" | "notify" | "status" => {
             roster::execute(&action, command)
         }
+        "replaceSession" => handoff::execute(command),
         _ => mutation::settings(&action, command),
     }
 }
@@ -141,6 +143,7 @@ fn fixed_refusal(refusal: Refusal) -> Option<(&'static str, &'static str)> {
         ),
         MissingMember => ("NOT_FOUND", "No such member"),
         StatusMembership => ("NOT_FOUND", "Not a member of this room"),
+        SameSession => ("INVALID_INPUT", "That is the same session"),
         CoordinatorMembership => (
             "INVALID_INPUT",
             "The coordinator must be a member of the room",

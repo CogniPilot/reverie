@@ -9,7 +9,7 @@
  * composer, is capped, and is cancelled by a newer write or teardown.
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { composerIsEmpty, SubmitVerifier, promptStillInComposer, SUBMIT_VERIFY_DELAYS_MS } from '../src/session-submit-verifier.js';
+import { composerIsEmpty, SubmitVerifier, promptStillInComposer, submitVerificationDelays } from '../src/session-submit-verifier.js';
 
 const PROMPT =
   'Read /home/arkon/.reverie/pr-bot/jobs/pr-439/brief.md and carry out the review it describes. Do not ask questions.';
@@ -242,12 +242,13 @@ describe('SubmitVerifier', () => {
     const v = make();
     v.arm(PROMPT);
     await vi.advanceTimersByTimeAsync(10 * 60_000);
-    expect(sends).toBe(SUBMIT_VERIFY_DELAYS_MS.length);
+    expect(sends).toBe(submitVerificationDelays().length);
   });
 
   it('production schedule reaches past the measured window', () => {
-    const total = SUBMIT_VERIFY_DELAYS_MS.reduce((a, b) => a + b, 0);
-    expect(SUBMIT_VERIFY_DELAYS_MS[0]).toBeLessThanOrEqual(2_000);
+    const delays = submitVerificationDelays();
+    const total = delays.reduce((a, b) => a + b, 0);
+    expect(delays[0]).toBeLessThanOrEqual(2_000);
     expect(total).toBeGreaterThanOrEqual(60_000);
   });
 
@@ -271,6 +272,37 @@ describe('SubmitVerifier', () => {
     v.cancel();
     await vi.advanceTimersByTimeAsync(10_000);
     expect(sends).toBe(0);
+  });
+
+  it.each(['capture', 'log'])('revokes Enter when the %s callback cancels the check', async (cancelIn) => {
+    const outcome = vi.fn();
+    const v = new SubmitVerifier({
+      capture: () => {
+        if (cancelIn === 'capture') v.cancel();
+        return STRANDED;
+      },
+      sendEnter: () => { sends++; },
+      glyph: () => '❯',
+      log: () => { if (cancelIn === 'log') v.cancel(); },
+      delaysMs: [1_000],
+    });
+    v.arm(PROMPT, outcome);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(sends).toBe(0);
+    expect(outcome.mock.calls).toEqual([['unverified']]);
+    expect(v.armed).toBe(false);
+  });
+
+  it('keeps the newest write when a cancellation callback arms it', async () => {
+    const newest = 'newest prompt';
+    const middle = vi.fn();
+    const v = make([1_000]);
+    v.arm(PROMPT, () => v.arm(newest));
+    v.arm('middle prompt', middle);
+    screen = `❯ ${newest}`;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sends).toBe(1);
+    expect(middle.mock.calls).toEqual([['unverified']]);
   });
 
   it('keeps checking when sendEnter throws', async () => {

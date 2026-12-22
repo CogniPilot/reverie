@@ -7,7 +7,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { toolHelpIndex } from '../src/cli-tool-index.js';
 import { browseCommandHelp, printToolIndex, registerHelpCommands } from '../src/cli-help.js';
+import { NATIVE_AGENT_COMMANDS } from '../src/cli-agent-native.js';
 import { program } from '../src/cli.js';
+import { ownerNativeBinary } from '../src/owner-auth/native-store.js';
 const temporary: string[] = [];
 afterEach(() => { vi.restoreAllMocks(); for (const directory of temporary.splice(0)) rmSync(directory, { recursive: true, force: true }); });
 
@@ -28,7 +30,11 @@ describe('small shared tool index', () => {
       words.pop(); let command = program;
       for (const word of words) command = command.commands.find(child => child.name() === word)!;
       expect(command).toBeDefined(); expect(command.summary()).toBe(entry.description);
-      expect(command.helpInformation()).toContain('--help');
+      const native = words[0] === 'agent' && NATIVE_AGENT_COMMANDS.some(([path]) => path === words.slice(1).join(' '));
+      const help = native
+        ? execFileSync(ownerNativeBinary(), ['--agent', ...words.slice(1), '--help'], { encoding: 'utf8', timeout: 10_000 })
+        : command.helpInformation();
+      expect(help).toContain('--help');
     }
   });
   it('prints deterministic JSON without terminal formatting or permission claims', () => {

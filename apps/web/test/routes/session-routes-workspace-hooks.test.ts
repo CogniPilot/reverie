@@ -493,36 +493,15 @@ describe('POST /api/sessions workspace hooks', () => {
     expect(after).toBe(before);
   });
 
-  it('never writes hooks for a remote attach (workingDir is a user@host pseudo-path)', async () => {
-    // A claude-mode attachRemoteSession create overwrites workingDir with
-    // `user@host:session` — locally a RELATIVE path, so a mkdir would create it
-    // as a junk directory under the server cwd. The statusLine exporter rides
-    // along: applyStatusLineConfig mkdirs the same way and used to run for
-    // remote attaches.
-    // SAFETY (2026-08-29): write straight to `getDataDir()` — `test/setup.ts`
-    // already sandboxes the data dir for the whole file (temp HOME, inherited
-    // REVERIE_DATA_DIR stripped; same convention as the docker-hosts fixtures
-    // below). A prior version of this test stubbed
-    // REVERIE_DATA_DIR to a SEPARATE throwaway dir for just this write, but
-    // `session-routes.ts`'s `REVERIE_CONFIG_DIR` is a module-load-time constant
-    // (frozen at the sandboxed dir before this test ever runs), so that fixture
-    // landed somewhere the route handler could never read it — the remote host
-    // lookup silently failed and the test passed for the wrong reason (Fastify
-    // defaults an unset reply code to 200, so the NOT_FOUND branch and the
-    // intended success branch were indistinguishable by status code alone).
-    await mkdir(getDataDir(), { recursive: true });
-    await writeFile(
-      join(getDataDir(), 'remote-hosts.json'),
-      JSON.stringify([{ id: 'h1', label: 'box', host: '10.0.0.5', username: 'dev' }])
-    );
-
+  it('refuses a retired SSH attach before writing workspace hooks', async () => {
     const res = await createSession({
       name: 'hooks-remote',
       mode: 'claude',
+      workingDir,
       attachRemoteSession: { hostId: 'h1', remoteSessionName: 'reverie-ssh-abc123' },
     });
-    expect(res.statusCode).toBe(200);
-    expect(existsSync(join(process.cwd(), 'dev@10.0.0.5:reverie-ssh-abc123'))).toBe(false);
+    expect(res.statusCode).toBe(410);
+    expect(existsSync(settingsPath())).toBe(false);
   });
 
   it('leaves a malformed settings file untouched rather than replacing it', async () => {

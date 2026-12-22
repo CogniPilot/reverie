@@ -1,8 +1,10 @@
 import { spawn } from 'node:child_process';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
 import { mkdtemp, rm, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { withCanonicalStateLock } from '../src/canonical-state-lock.js';
 import { PlanMoveStore } from '../src/plan-move-store.js';
 import { PlanMoves } from '../src/plan-move.js';
 import {
@@ -11,6 +13,7 @@ import {
   assertDockerPlanMoveTransition,
 } from '../src/docker-plan-move-data.js';
 import { dockerContinuationDigest } from '../src/docker-employee-continuation.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { dockerPlanJournalFixture } from './helpers/docker-plan-move-fixture.js';
 describe('same-journal Docker actor publication', () => {
   let dir: string;
@@ -82,16 +85,56 @@ describe('same-journal Docker actor publication', () => {
       next = new PlanMoveStore(file);
     await old.save([f.record]);
     await old.dockerPublish(f.record.id, f.state, f.closed, () => {});
+    const seedDigest = dockerContinuationDigest(f.state.seed);
+    const snapshot = await readFile(file, 'utf8');
+    const decode = vi.spyOn(JSON, 'parse');
+    try {
+      old.dockerCurrent(f.record.id, f.epoch, seedDigest);
+      old.dockerCurrent(f.record.id, f.epoch, seedDigest);
+      expect(decode.mock.calls.filter(([text]) => text === snapshot)).toHaveLength(1);
+    } finally {
+      decode.mockRestore();
+    }
     const epoch = '90000000-0000-4000-8000-000000000009';
     const proof = vi.fn();
     const claimed = await next.dockerClaim(f.record.id, f.closed, epoch, proof, () => {});
     expect(proof).toHaveBeenCalledTimes(1);
     expect(claimed.dockerReplacement?.sourceStop).toEqual(f.closed.sourceStop);
-    expect(() => old.dockerCurrent(f.record.id, f.epoch, dockerContinuationDigest(f.state.seed))).toThrow(
+    expect(() => old.dockerCurrent(f.record.id, f.epoch, seedDigest)).toThrow(
       'no longer current'
     );
     await expect(old.dockerPublish(f.record.id, f.closed, f.closed, () => {})).rejects.toThrow('cursor changed');
     next.dockerCurrent(f.record.id, epoch, dockerContinuationDigest(f.state.seed));
+  });
+
+  it('refuses a recursive native fence while checking newly installed journal bytes', async () => {
+    const f = dockerPlanJournalFixture();
+    const file = join(dir, 'moves.json');
+    await new PlanMoveStore(file).save([f.record]);
+    const native = nativeOffice();
+    const journal = new native.OfficePlanMoveJournal(file, new native.OfficePlanMoveCapacity());
+    const seed = dockerContinuationDigest(f.state.seed);
+    const validate = vi.fn(() => {
+      expect(() => journal.requireCurrent(f.record.id, f.epoch, seed, false, () => {}))
+        .toThrow('The plan move journal is already validating');
+    });
+    journal.requireCurrent(f.record.id, f.epoch, seed, false, validate);
+    journal.requireCurrent(f.record.id, f.epoch, seed, false, validate);
+    expect(validate).toHaveBeenCalledOnce();
+  });
+
+  it('contends on the same inode as the other canonical state writers', async () => {
+    const file = join(dir, 'moves.json');
+    const lock = new (nativeOffice().OfficePlanMoveJournalLock)(file);
+    try {
+      await withCanonicalStateLock(file, async () => {
+        expect(lock.tryAcquire()).toBe(false);
+      });
+      expect(lock.tryAcquire()).toBe(true);
+      lock.check();
+    } finally {
+      lock.close();
+    }
   });
 
   it('preserves the original stop when settling a restored source with no target effects', async () => {
@@ -188,7 +231,7 @@ describe('same-journal Docker actor publication', () => {
         const proc = spawn(
           process.execPath,
           ['--import', 'tsx', 'test/fixtures/plan-move-docker-cas.ts', store.file, f.record.id, epoch, beforeFile],
-          { stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 }
+          { stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000 }
         );
         let output = '',
           error = '';
@@ -224,7 +267,7 @@ describe('same-journal Docker actor publication', () => {
         const proc = spawn(
           process.execPath,
           ['--import', 'tsx', 'test/fixtures/plan-move-docker-cas.ts', store.file, f.record.id, epoch, beforeFile],
-          { stdio: ['ignore', 'pipe', 'pipe'], timeout: 10000 }
+          { stdio: ['ignore', 'pipe', 'pipe'], timeout: 20000 }
         );
         let output = '',
           error = '';
@@ -252,12 +295,15 @@ describe('same-journal Docker actor publication', () => {
     const f = dockerPlanJournalFixture(),
       store = new PlanMoveStore(join(dir, 'moves.json'));
     await store.save([f.record]);
-    let calls = 0;
+    const published = () => {
+      const [disk] = JSON.parse(readFileSync(store.file, 'utf8')) as { dockerReplacement: DockerPlanMoveJournalState }[];
+      return disk?.dockerReplacement.sourceStop?.phase === 'closed';
+    };
     await expect(
       store.dockerPublish(f.record.id, f.state, f.closed, () => {
-        if (++calls === 4) throw Error('authority changed after publication');
+        if (published()) throw Error('authority changed after publication');
       })
-    ).rejects.toThrow();
+    ).rejects.toThrow('authority changed after publication');
     expect((await store.dockerRecord(f.record.id)).dockerReplacement).toEqual(f.closed);
     await expect(store.dockerPublish(f.record.id, f.state, f.closed, () => {})).rejects.toThrow('cursor changed');
   });

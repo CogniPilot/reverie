@@ -1,6 +1,6 @@
-use super::{Error, SCHEMA, Store};
+use super::{Error, LIMIT, NATIVE_POST, Receipt, SCHEMA, Store};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, FileControl, OpenFlags, TransactionBehavior, params};
 use std::{
     ffi::OsString,
     fs::{self, DirBuilder, OpenOptions},
@@ -21,7 +21,95 @@ const COLUMNS: [&str; 7] = [
     "state",
 ];
 
+struct ReadQueue {
+    db: Connection,
+    original: (u64, u64),
+}
+
 impl Store {
+    pub fn scheduled_sessions(file: &Path, after: &str) -> Result<Vec<String>, Error> {
+        let Some(ReadQueue { db, original }) = readable(file)? else {
+            return Ok(Vec::new());
+        };
+        let mut query = db.prepare(
+            "SELECT DISTINCT sessionId FROM pending
+             WHERE state = 'queued' AND id GLOB ?1 AND sessionId > ?2
+             ORDER BY sessionId LIMIT 8",
+        )?;
+        let sessions = query
+            .query_map(params![format!("{NATIVE_POST}*"), after], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        same_file(file, original)?;
+        Ok(sessions)
+    }
+
+    /// A startup observation cannot open, recover or create the delivery writer.
+    pub(crate) fn pending_for(file: &Path, session: &str) -> Result<Vec<Receipt>, Error> {
+        let Some(ReadQueue { db, original }) = readable(file)? else {
+            return Ok(Vec::new());
+        };
+        let mut statement = db.prepare(
+            "SELECT id, sessionId, roomId, messageId, passive, at, state
+             FROM pending WHERE sessionId = ?1 ORDER BY rowid LIMIT ?2",
+        )?;
+        let mut rows = statement
+            .query_map(rusqlite::params![session, LIMIT + 1], Receipt::read)?
+            .collect::<Result<Vec<_>, _>>()?;
+        if rows.len() as i64 > LIMIT {
+            return Err(Error::Refused(
+                "Pending delivery observation exceeds its limit",
+            ));
+        }
+        same_file(file, original)?;
+        super::native::filter_committed(file, &mut rows)?;
+        same_file(file, original)?;
+        Ok(rows)
+    }
+
+    /// Settle an exact pull read without creating, importing or recovering a ledger.
+    pub(crate) fn acknowledge_existing(
+        file: &Path,
+        session: &str,
+        room: &str,
+        message: &str,
+        current: impl FnOnce() -> bool,
+    ) -> Result<bool, Error> {
+        let original = match identity(file) {
+            Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(current()),
+            result => result?,
+        };
+        let mut db = connect(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        db.busy_timeout(Duration::from_millis(250))?;
+        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: i64 =
+            transaction.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        if version != 1 {
+            return Err(Error::Format("Unsupported pending delivery schema"));
+        }
+        let objects = strings(
+            &transaction,
+            "SELECT type || ':' || name FROM sqlite_schema
+             WHERE type IN ('table', 'view', 'trigger')",
+            0,
+        )?;
+        if objects != ["table:pending"] {
+            return Err(Error::Format("Unrecognized pending delivery schema"));
+        }
+        validate_columns(&transaction)?;
+        check_open_file(file, original, &transaction)?;
+        transaction.execute(
+            "DELETE FROM pending WHERE sessionId = ?1 AND roomId = ?2 AND messageId = ?3
+             AND state IN ('queued', 'uncertain')",
+            params![session, room, message],
+        )?;
+        if !current() {
+            return Ok(false);
+        }
+        check_open_file(file, original, &transaction)?;
+        transaction.commit()?;
+        Ok(true)
+    }
+
     pub fn open(file: &Path, recover: bool) -> Result<(Self, Option<PathBuf>), Error> {
         create_private(file)?;
         let identity = identity(file)?;
@@ -30,15 +118,47 @@ impl Store {
                 same_file(file, identity)?;
                 let quarantined = quarantine(file)?;
                 create_private(file)?;
-                Ok((open_writable(file)?, Some(quarantined)))
+                Ok((
+                    open_writable(file, self::identity(file)?)?,
+                    Some(quarantined),
+                ))
             }
             result => {
                 result?;
                 same_file(file, identity)?;
-                Ok((open_writable(file)?, None))
+                Ok((open_writable(file, identity)?, None))
             }
         }
     }
+}
+
+fn readable(file: &Path) -> Result<Option<ReadQueue>, Error> {
+    let original = match identity(file) {
+        Err(Error::Io(error)) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        result => result?,
+    };
+    let db = connect(file, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    db.busy_timeout(Duration::from_millis(250))?;
+    let version: i64 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if version != 1 {
+        return Err(Error::Format("Unsupported pending delivery schema"));
+    }
+    validate_columns(&db)?;
+    Ok(Some(ReadQueue { db, original }))
+}
+
+pub(super) fn check_open_file(
+    file: &Path,
+    expected: (u64, u64),
+    db: &Connection,
+) -> Result<(), Error> {
+    same_file(file, expected)?;
+    let mut moved = 1;
+    db.file_control(Some("main"), FileControl::HasMoved(&mut moved))?;
+    if moved != 0 {
+        return Err(Error::Refused("Pending delivery database was replaced"));
+    }
+    Ok(())
 }
 
 fn create_private(file: &Path) -> Result<(), Error> {
@@ -83,13 +203,18 @@ fn connect(file: &Path, access: OpenFlags) -> Result<Connection, rusqlite::Error
     Ok(connection)
 }
 
-fn open_writable(file: &Path) -> Result<Store, Error> {
+fn open_writable(file: &Path, original: (u64, u64)) -> Result<Store, Error> {
     let mut db = connect(file, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     db.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;")?;
     let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     transaction.execute_batch(SCHEMA)?;
+    check_open_file(file, original, &transaction)?;
     transaction.commit()?;
-    Ok(Store(db))
+    Ok(Store {
+        db,
+        path: file.to_owned(),
+        identity: original,
+    })
 }
 
 // A foreign schema and its WAL are observed read-only before allowing any write.

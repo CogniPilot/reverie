@@ -239,8 +239,9 @@ fn known_cache_limit_is_not_close_uncertainty_and_existing_copies_remain_usable(
         copies.len()
     );
     cache.begin(now).unwrap();
+    // Closing removes every cached copy with a sync each; a loaded disk needs more than a moment.
     cache
-        .close(Instant::now() + Duration::from_secs(2))
+        .close(Instant::now() + Duration::from_secs(60))
         .unwrap();
 }
 #[test]

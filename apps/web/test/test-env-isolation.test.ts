@@ -79,6 +79,7 @@ describe('test environment isolation', () => {
     const fixtures = {
       REVERIE_RUST_ROUTE_HANDLER: process.env.NIX_REVERIE_TEST_RUST_ROUTE_HANDLER,
       REVERIE_OWNER_STORE_BIN: process.env.NIX_REVERIE_TEST_OWNER_STORE,
+      REVERIE_NATIVE_FRONT_BIN: process.env.NIX_REVERIE_TEST_FRONT,
     };
     const actual = Object.fromEntries(Object.entries(process.env).filter(([key]) => key.startsWith('REVERIE_')));
     expect(actual).toEqual(Object.fromEntries(Object.entries(fixtures).filter(([, path]) => path)));

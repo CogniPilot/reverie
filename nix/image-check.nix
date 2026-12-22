@@ -14,6 +14,6 @@ in pkgs.rustPlatform.buildRustPackage {
   meta = {
     description = "Scan saved Docker images before publication";
     mainProgram = "reverie-image-check";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
   };
 }

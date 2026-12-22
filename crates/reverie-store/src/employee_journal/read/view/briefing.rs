@@ -7,8 +7,9 @@ use super::{
     Brief, BriefEntry, Error, HighlightMetadata, OpenPromise, PAGE, PromiseMetadata, Read,
     timestamp,
 };
+use crate::chat_database::office_rooms::ChatProof;
 use crate::employee_journal::{
-    AgentReply, AgentRequest, Journal, Refused, payload, read::ReadScope,
+    AgentReply, AgentRequest, Journal, Refused, ScopedAgentRead, payload, read::ReadScope,
 };
 use regex::Regex;
 use resume::Resume;
@@ -16,7 +17,7 @@ use reverie_contracts::js_json::{self, Value};
 use reverie_core::{chat_message::trim, office_access::employee::Caller};
 use serde::Serialize;
 use serde_json::value::RawValue;
-use std::{collections::HashSet, sync::LazyLock};
+use std::{collections::HashSet, path::Path, sync::LazyLock};
 
 const BUDGET: usize = 1740;
 const CONTEXT_BUDGET: usize = 460;
@@ -50,6 +51,34 @@ struct EntryMetadata<'a> {
 }
 
 impl Journal {
+    /// Assemble a startup brief from the authenticated seat's own durable stores.
+    pub fn agent_startup_brief(
+        root: &Path,
+        actor: &Caller,
+        now: i64,
+    ) -> Result<Option<ScopedAgentRead>, Error> {
+        use crate::owner_account::office_identity::primary_agent_name;
+        if actor.owner().is_some() {
+            return Ok(None);
+        }
+        let Some(name) = primary_agent_name(root, actor.employee(), actor.session())
+            .map_err(|_| Error::InvalidObservation)?
+        else {
+            return Ok(None);
+        };
+        let journal = Self::for_employee_read(&root.join("employee-journal.db"))?;
+        let (brief, checkpoint) = journal.startup_snapshot(actor, now)?;
+        let (resume, proof) = checkpoint.map_or_else(
+            || (None, ChatProof::default()),
+            |checkpoint| {
+                let (resume, unread) = Resume::durable(root, actor, &name, now, checkpoint);
+                (Some(resume), unread)
+            },
+        );
+        let reply = brief.session(&name, now, resume)?;
+        Ok(Some(ScopedAgentRead { reply, proof }))
+    }
+
     /// Assemble a session brief for the current authenticated employee. The transport supplies
     /// this caller's already-scoped live Board and message observations.
     pub fn agent_brief(
@@ -65,7 +94,17 @@ impl Journal {
             return Refused::invalid("invalid journal request").agent_reply();
         }
         let (brief, checkpoint) = self.startup_snapshot(actor, now)?;
-        let resume = checkpoint.and_then(|id| Resume::from_observation(observe()?, id));
+        let mut resume = checkpoint.and_then(|id| Resume::from_observation(observe()?, id));
+        if let (Some(resume), Some(root)) = (
+            &mut resume,
+            self.db.path().and_then(|path| Path::new(path).parent()),
+        ) {
+            let mut proof = ChatProof::default();
+            resume.include_rules(root, actor, &mut proof);
+            if !proof.current(root) {
+                resume.drop_rules();
+            }
+        }
         brief.session(name, rendered_at, resume)
     }
 

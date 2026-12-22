@@ -1,3 +1,4 @@
+import { WAKE_LINE } from './helpers/wake-payload.js';
 /**
  * A Claude delivery the pane could not confirm is confirmed only by a new turn in the session's own transcript that carries
  * the whole delivered line. Nothing is ever typed again, and without that turn the line stays held.
@@ -6,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { ChatroomDelivery, WAKE_LINE, type DeliverySession } from '../src/chatroom-delivery.js';
+import { ChatroomDelivery, type DeliverySession } from '../src/chatroom-delivery.js';
 
 type Options = Parameters<DeliverySession['writeViaMux']>[1];
 type Outcome = 'submitted' | 'stranded' | 'unverified';

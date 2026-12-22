@@ -2,6 +2,7 @@ import type { DockerWakeOutcome } from './company-wake.js';
 import type { LaptopOperationsInFlight } from './office-self-restart.js';
 import { employeeStartupOrder, heldFirstNotice } from './employee-startup-order.js';
 import { renewExistingDockerProviderView } from './docker-existing-view-renewal.js';
+import { boxedRecoveryOffer, type BoxedRecoveryOffer } from './boxed-recovery-adoption.js';
 import {dockerPlanWorkerContainerIds}from'./docker-plan-worker-inventory.js';
 import {DockerPlanMoveActor}from'./docker-plan-move-actor.js';
 import type{PlanService}from'./plan-accounts.js';
@@ -38,17 +39,15 @@ import { PlanMoveError, type PlanMoveRecord } from './plan-move.js';
 import { isMultiUserMode } from './config/multiuser.js';
 /** Explicit Docker-only application composition. Config and journal are DATA;
  * only actual Engine/helper observations and current Company actions permit effects. */
-import fs from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { DockerResourceRevisionStore, dockerRevisedPolicy } from './docker-resource-revisions.js';
 import { DockerResourceRevisionService } from './docker-resource-revision-service.js';
 import { registerDockerResourceRevisionRoutes } from './web/routes/docker-resource-revision-routes.js';
-import { z } from 'zod';
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { CompanyService } from './company-service.js';
 import type { CompanyEmployee } from './company-types.js';
 import type { SessionPort, ConfigPort, InfraPort } from './web/ports/index.js';
-import { nativeOffice, type NativeWorkerKey } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeBoxedRuntimeValue, type NativeWorkerKey } from './owner-auth/native-module.js';
 import {
   DockerWorkerIdentityAuthentication,
   dockerWorkerIdentityOf,
@@ -62,12 +61,8 @@ import {
 } from './docker-employee-continuation.js';
 import { Session } from './session.js';
 import { CompanyDockerContinuationStore, dockerEmployeeProviderSourceDigest } from './docker-employee-store.js';
-import { DockerEmployeeEngine } from './docker-employee-engine.js';
-import { DockerWorkerGpu } from './docker-worker-gpu.js';
-import {
-  DOCKER_PREVIOUS_LEAF_WRITER_IMAGES,
-  DockerContainedResources,
-} from './docker-contained-resource-controller.js';
+import { DockerEmployeeEngine, type DockerEmployeeProviderView } from './docker-employee-engine.js';
+import { DockerContainedResources } from './docker-contained-resource-controller.js';
 import { DockerResourceRepairJournal } from './docker-resource-repair-journal.js';
 import { PackagedDockerEngineCommand } from './docker-engine-command.js';
 import { boxedGoalCustody } from './goal-boxed-custody.js';
@@ -81,56 +76,25 @@ import { DockerEmployeeSessionProvider } from './docker-employee-session-provide
 import { DockerFirstLaptop } from './docker-first-laptop.js';
 import { DockerFirstLaptopJournal } from './docker-first-laptop-journal.js';
 import { DockerLaptopImageRecord, DockerLaptopImageSelection } from './docker-laptop-image-selection.js';
-import { readLegacyDockerPolicyProposal, parseBoxedConfigurationJson } from './docker-employee-policy-import.js';
-import { describeUnknownKey, parseKeepingUnknownKeys } from './unknown-keys.js';
+import { readLegacyDockerPolicyProposal } from './docker-employee-policy-import.js';
 import { OfficeWorkerClient, registerWorkerClientRoutes } from './worker-client-office.js';
 import { WorkerClientFollowers } from './worker-client-followers.js';
 import {
   registerDockerEmployeeContinuationRoutes,
   type DockerContinuationRouteAuthentication,
 } from './web/routes/docker-employee-continuation-routes.js';
-const sha = z.string().regex(/^sha256:[a-f0-9]{64}$/),
-  digest = z.string().regex(/^[a-f0-9]{64}$/);
-export const DockerRuntimeConfiguration = z
-  .object({
-    version: z.literal(1),
-    purpose: z.literal('reverie-boxed-runtime-v1'),
-    deployment: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$/),
-    workerImageId: sha,
-    clientManifestDigest: digest,
-    sourceImageIds: z.array(sha).min(1).max(32),
-    helperImageId: sha,
-    goalMountHelperImageId: sha.optional(),
-    memoryHighHelperImageId: sha.optional(),
-    poolRestoreHelperImageId: sha.optional(),
-    /** The writer of the pool's cpu.max only: the owner's group CPU ceiling. */
-    poolCpuHelperImageId: sha.optional(),
-    /** New `configure-high` leaf writers only. Never the anchor, storage or pool pin. */
-    leafWriterHelperImageId: sha.optional(),
-    /** The leaf writer pins of earlier releases: their writers are still read, never issued again. */
-    previousLeafWriterHelperImageIds: z
-      .array(sha)
-      .max(DOCKER_PREVIOUS_LEAF_WRITER_IMAGES)
-      .refine((images) => new Set(images).size === images.length, 'Each previous leaf writer image once')
-      .optional(),
-    recoveryHelperImageId: sha.optional(),
-    apiUrl: z.string().url().max(2048),
-    workerGpu: DockerWorkerGpu.optional(),
-  })
-  .strict();
-/** Where the image keeps its runtime configuration. */
+export type DockerRuntimeConfiguration = NativeBoxedRuntimeValue;
 export const BOXED_RUNTIME_CONFIGURATION = '/etc/reverie/boxed-runtime.json';
-/**
- * The image's runtime configuration. A key this build does not know (one a newer image builder added) is logged and
- * left out instead of stopping the office: the configuration is the image's own and is never written here.
- */
-export function parseRuntimeConfiguration(text: string): z.infer<typeof DockerRuntimeConfiguration> {
-  const { value, unknown } = parseKeepingUnknownKeys(DockerRuntimeConfiguration, parseBoxedConfigurationJson(text));
-  if (unknown.length > 0)
-    console.warn(
-      `[docker] the boxed runtime configuration has settings this version does not know (${unknown.map(describeUnknownKey).join(', ')}); they are ignored`
-    );
+
+function configuredRuntime(wire: string): DockerRuntimeConfiguration {
+  const { value, ignored } = JSON.parse(wire) as { value: DockerRuntimeConfiguration; ignored: string[] };
+  if (ignored.length > 0)
+    console.warn(`[docker] the boxed runtime configuration has settings this version does not know (${ignored.join(', ')}); they are ignored`);
   return value;
+}
+
+export function parseRuntimeConfiguration(text: string): DockerRuntimeConfiguration {
+  return configuredRuntime(nativeOffice().officeParseBoxedConfiguration(text));
 }
 type Context = SessionPort & ConfigPort & Pick<InfraPort, 'mux'>;
 interface Attached {
@@ -153,89 +117,20 @@ interface Attached {
   command: PackagedDockerEngineCommand;
   laptopImages: DockerLaptopImageSelection;
 }
-function config(): {
-  value: z.infer<typeof DockerRuntimeConfiguration>;
-  current: () => boolean;
-  /** Changes whenever the configuration file changes on disk. A name for a state, never an authority. */
-  stamp: () => string;
-  close: () => void;
-} {
-  const path = BOXED_RUNTIME_CONFIGURATION,
-    fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
-  let closed = false;
-  let closeState: { kind: 'open' | 'closing' | 'closed' } | { kind: 'failed'; cause: unknown } = { kind: 'open' };
-  const stamp = (s: fs.Stats) => [s.dev, s.ino, s.uid, s.gid, s.mode, s.size, s.nlink, s.mtimeMs, s.ctimeMs].join(':');
+function config() {
+  const configuration = nativeOffice().OfficeBoxedConfiguration.open(BOXED_RUNTIME_CONFIGURATION, process.env.REVERIE_API_URL);
   try {
-    const before = fs.fstatSync(fd),
-      identity = stamp(before);
-    if (
-      !before.isFile() ||
-      before.size > 16384 ||
-      before.nlink !== 1 ||
-      (before.mode & 0o022) !== 0 ||
-      ![0, process.getuid?.()].includes(before.uid) ||
-      identity !== stamp(fs.lstatSync(path))
-    )
-      throw Error('Boxed runtime configuration custody refused');
-    const bytes = fs.readFileSync(fd),
-      text = bytes.toString('utf8'),
-      value = parseRuntimeConfiguration(text);
-    const selectedApiUrl = process.env.REVERIE_API_URL;
-    const apiUrl = z
-      .string()
-      .url()
-      .max(2048)
-      .parse(selectedApiUrl ?? value.apiUrl);
-    const url = new URL(apiUrl);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash)
-      throw Error('Fixed boxed API URL required');
-    if (!Buffer.from(text).equals(bytes)) throw Error('Boxed runtime configuration encoding refused');
-    const current = () => {
-      if (closed) return false;
-      if (process.env.REVERIE_API_URL !== selectedApiUrl) {
-        closed = true;
-        return false;
-      }
-      try {
-        if (identity === stamp(fs.fstatSync(fd)) && identity === stamp(fs.lstatSync(path))) return true;
-      } catch {
-        closed = true;
-        return false;
-      }
-      closed = true;
-      return false;
-    };
-    if (!current()) throw Error('Boxed runtime configuration changed');
     return {
-      value: { ...value, apiUrl },
-      current,
-      stamp() {
-        try {
-          return stamp(fs.lstatSync(path));
-        } catch {
-          return 'unreadable';
-        }
-      },
-      close() {
-        if (closeState.kind === 'closed') return;
-        if (closeState.kind === 'failed') throw closeState.cause;
-        if (closeState.kind === 'closing') throw Error('Original boxed configuration close is in progress');
-        closeState = { kind: 'closing' };
-        closed = true;
-        try {
-          fs.closeSync(fd);
-          closeState = { kind: 'closed' };
-        } catch (cause) {
-          closeState = { kind: 'failed', cause };
-          throw cause;
-        }
-      },
+      value: configuredRuntime(configuration.projection()),
+      current: () => configuration.current(process.env.REVERIE_API_URL),
+      stamp: () => configuration.stamp(),
+      close: () => configuration.close(),
     };
   } catch (error) {
     try {
-      fs.closeSync(fd);
+      configuration.close();
     } catch (close) {
-      throw new AggregateError([error, close], 'Boxed configuration close failed');
+      throw new AggregateError([error, close], 'Boxed runtime acquisition failed');
     }
     throw error;
   }
@@ -551,7 +446,7 @@ export class DockerEmployeeRuntime {
     const laptopImages = new DockerLaptopImageSelection({
       command,
       configured: { imageId: configuration.workerImageId, clientManifestDigest: configuration.clientManifestDigest },
-      record: new DockerLaptopImageRecord(join(dirname(company.store.file), 'docker-laptop-images.json')),
+      record: new DockerLaptopImageRecord(dirname(company.store.file)),
       used: () =>
         store
           .resourceInventory()
@@ -1335,8 +1230,19 @@ export class DockerEmployeeRuntime {
     catch { current(); } // A pending desired revision never replaces fresh original/view admission.
     current();
     const actual = a.ctx.sessions.get(employee.sessionId);
-    if (this.#currentViewer(actual, binding)) { publication = 'published'; return 'attached'; }
-    if (actual instanceof Session && actual.pid !== null && !actual.dockerContinuationViewCurrent) {
+    const offer = boxedRecoveryOffer(dirname(a.company.store.file), employee.sessionId);
+    const adopt = (session: Session, view: DockerEmployeeProviderView, admitted: () => void) => {
+      if (!offer) throw Error('Original boxed recovery offer is unavailable');
+      return a.ctx.store.commitBoxedRecoveryAdoption(session, offer,
+        () => Session.prototype.adoptBoxedRecoveryView.call(session, view, JSON.parse(offer) as BoxedRecoveryOffer),
+        () => {
+          admitted();
+          if (a.ctx.sessions.get(employee.sessionId) !== session || a.company.store.publicationUnconfirmed)
+            throw Error('Original boxed recovery Session changed');
+        });
+    };
+    if (!offer && this.#currentViewer(actual, binding)) { publication = 'published'; return 'attached'; }
+    if (actual instanceof Session && actual.pid !== null && (offer || !actual.dockerContinuationViewCurrent)) {
       await renewExistingDockerProviderView({
         company: a.company, store: a.store, engine: a.engine, sessions: a.ctx.sessions,
         saved: id => a.ctx.store.getSession(id),
@@ -1345,7 +1251,8 @@ export class DockerEmployeeRuntime {
         },
         observeRunningView: (observedRow, observedBinding, admitted) =>
           this.#observeRunningProviderView(a, observedRow, observedBinding, admitted),
-      }, row, actual, () => {current(); return true;}, () => {publication = 'published';});
+      }, row, actual, () => {current(); return true;}, () => {publication = 'published';},
+        offer ? (view, admitted) => adopt(actual, view, admitted) : undefined);
       publication = 'published';
       return 'attached';
     }
@@ -1354,6 +1261,8 @@ export class DockerEmployeeRuntime {
     if (!view || view === 'stopped') { publication = 'failed'; return view ?? 'unconfirmed'; }
     await a.provider.attach(row, binding, current, view);
     current();
+    const restored = a.ctx.sessions.get(employee.sessionId);
+    if (offer && restored instanceof Session) await adopt(restored, view, current);
     publication = 'published';
     return 'attached';
     } catch (cause) {
@@ -1409,6 +1318,7 @@ export class DockerEmployeeRuntime {
     for (const employee of a.company.store.view().employees) {
       const report = reports.get(employee.id);
       if (!employee.dockerBinding || !report || changed.has(employee.id)) continue;
+      if (boxedRecoveryOffer(dirname(a.company.store.file), employee.sessionId)) continue;
       if (report.state === 'attached') {
         if (this.#currentViewer(a.ctx.sessions.get(employee.sessionId), employee.dockerBinding))
           keep.set(employee.id, report);

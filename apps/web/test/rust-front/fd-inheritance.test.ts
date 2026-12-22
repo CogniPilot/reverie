@@ -1,5 +1,5 @@
 /**
- * The front hands the HTTP and account-mutation channels to the website on fds 3 and 5.
+ * The front hands the HTTP, account-mutation and terminal channels to the website on fds 3, 5 and 6.
  * Their authority must stay with that process when it launches a child.
  */
 import { describe, expect, it } from 'vitest';
@@ -39,7 +39,7 @@ for (const [mode, options] of Object.entries(modes)) {
 `;
 
 describe.runIf(process.platform === 'linux')('the inherited front channels', () => {
-  it.each([3, 5])('keeps fd %i away from grandchildren by default', async (fd) => {
+  it.each([3, 5, 6])('keeps fd %i away from grandchildren by default', async (fd) => {
     const result = await new Promise<{ channel: string; held: Record<string, string[]> }>((resolve, reject) => {
       const filler = Array<'ignore'>(fd - 3).fill('ignore');
       const proc = spawn(process.execPath, ['-e', child, String(fd)], { stdio: ['ignore', 'pipe', 'inherit', ...filler, 'pipe'] });

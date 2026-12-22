@@ -1,12 +1,13 @@
 //! Read a committed Board revision using the caller's scoped roster observations.
 mod assignments;
 mod owners;
-mod projection;
+pub(crate) mod projection;
 mod query;
 #[cfg(test)]
 mod tests;
 
 use crate::js_json::{self, Object, Value};
+pub use assignments::Doing;
 use owners::{Roster, raw_owner};
 use query::Query;
 use std::{
@@ -32,7 +33,7 @@ impl BoardError {
         }
     }
 
-    pub(crate) fn unavailable() -> Self {
+    pub fn unavailable() -> Self {
         Self::new(503, "The committed Board is unavailable")
     }
 }
@@ -98,6 +99,10 @@ impl Snapshot {
 
     pub fn issue(&self, id: &str) -> Option<String> {
         self.card(id).map(stringify)
+    }
+
+    pub(crate) fn into_cards(self) -> Vec<Value> {
+        self.cards
     }
 
     pub fn exact(&self, id: &str) -> Result<String, BoardError> {

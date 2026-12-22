@@ -447,9 +447,9 @@ describe('original Docker target work', () => {
     expect(f.state.paidDispatch).toBeUndefined();
   });
 
-  it('rejects phase regression and rejects missing original work', async () => {
+  // Phase order is enforced by the Rust transition (plan_move_transition/identity.rs).
+  it('rejects missing original work', async () => {
     const f = await fixture('resources-ready');
-    await expect(f.work.phase('pool-issued')).rejects.toThrow('phase regressed');
     const read = vi.spyOn(f.journal, 'read').mockReturnValue(f.closed);
     expect(() => f.work.row()).toThrow('work is unavailable');
     read.mockRestore();

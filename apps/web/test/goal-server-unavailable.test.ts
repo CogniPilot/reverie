@@ -3,12 +3,17 @@ import fs from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { FastifyInstance } from 'fastify';
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { WebServer } from '../src/web/server.js';
 import type { CompanyService } from '../src/company-service.js';
 import { OwnerAuthStore } from '../src/owner-auth/store.js';
 import { OwnerAuthService } from '../src/owner-auth/service.js';
 import { Session } from '../src/session.js';
+
+// This server is called through inject and never started, so no front signs its owner in.
+vi.mock('../src/owner-auth/routes.js', async (original) =>
+  (await import('./helpers/console-sign-in.js')).withConsoleSignIn(await original())
+);
 
 it('registers all exact Goal endpoints but refuses even a genuine owner with default unavailable auth/custody', async () => {
   const directory = await fs.mkdtemp(join(tmpdir(), 'goal-server-unavailable-'));

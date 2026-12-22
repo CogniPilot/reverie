@@ -38,7 +38,7 @@ reverie web    # then open http://localhost:3000
 - [Agent CLIs](Agent-CLIs) - the ten run modes, their setup, and which features are Claude-only.
 - [Mobile Guide](Mobile-Guide) - phone and tablet use, QR login, the touch keyboard bar.
 - [Remote Access](Remote-Access) - Tailscale, Cloudflare tunnel, LAN plus password, QR login.
-- [Keeping Agents Running](Keeping-Agents-Running) - idle detection, respawn cycling, auto-resume on usage limits.
+- [Keeping Agents Running](Keeping-Agents-Running) - idle detection and auto-resume on usage limits.
 - [Troubleshooting](Troubleshooting) - symptom-first index of things that actually break.
 
 **Driving it from code**
@@ -81,7 +81,6 @@ reverie web    # then open http://localhost:3000
 | [Keeping Agents Running](Keeping-Agents-Running)              | How does it run unattended overnight?               |
 | [Notifications And Approvals](Notifications-And-Approvals)    | How do I know an agent needs me, and answer from my phone? |
 | [Cron Jobs](Cron-Jobs)                                        | How do I run an agent on a schedule?                |
-| [Autonomous Loops](Autonomous-Loops)                          | What are the Ralph and Orchestrator loops for?      |
 | [Watching Agents Work](Watching-Agents-Work)                  | How do I see what the subagents are doing?          |
 
 ### Where it runs

@@ -37,11 +37,12 @@ describe('a plan switch: the old session\'s place moves to its successor', () =>
     clock = 1_000_000;
     file = join(mkdtempSync(join(tmpdir(), 'chatroom-')), 'chatrooms.json');
     const harness = await createRouteTestHarness((fastify, c) => {
-      service = new ChatroomService({ file, getSession: (id) => c.sessions.get(id), broadcast: () => {}, now: () => clock, retiredChanged: (ids) => retiredChanged.push(ids) });
+      service = new ChatroomService({ file, database: `${file}.db`, getSession: (id) => c.sessions.get(id), broadcast: () => {}, now: () => clock, retiredChanged: (ids) => retiredChanged.push(ids) });
       registerChatroomRoutes(fastify, c, service, new ChatFileStore(mkdtempSync(join(tmpdir(), 'chatfiles-'))), trustedFixtureOwner);
     });
     app = harness.app;
     ctx = harness.ctx;
+    await service.init();
     for (const [id, name] of names) {
       const s = createMockSession(id);
       s.name = name;
@@ -231,7 +232,7 @@ describe('a plan switch: the old session\'s place moves to its successor', () =>
     await make('Ops', [A, C], A);
     await replace(A, B);
     await service.stop();
-    const again = new ChatroomService({ file, getSession: (id) => ctx.sessions.get(id), broadcast: () => undefined });
+    const again = new ChatroomService({ file, database: `${file}.db`, getSession: (id) => ctx.sessions.get(id), broadcast: () => undefined });
     await again.init();
     expect(again.retiredSessions().map((r) => [r.sessionId, r.successorId])).toEqual([[A, B]]);
     expect(again.isRetired(A)).toBe(true);

@@ -7,7 +7,7 @@ use reverie_core::{
     resources::{BudgetMode, CpuQuota, ResourcePolicy},
     worker_schema::{WorkerBase, WorkerIds},
 };
-use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf};
+use std::{collections::BTreeMap, fs, os::unix::fs::PermissionsExt, path::PathBuf, time::Duration};
 
 pub(super) struct Fixture {
     pub root: PathBuf,

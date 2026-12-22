@@ -33,7 +33,7 @@ for (const name of ['home', 'data', 'runtime', 'bin', 'control', 'work']) {
 symlinkSync(workerExecutable, join(workspace, 'bin/reverie-worker-exec'));
 
 const inherited = Object.fromEntries(
-  ['PATH', 'LANG', 'LC_ALL', 'LD_LIBRARY_PATH', 'NIX_LD_LIBRARY_PATH', 'NIX_LD'].map((name) => [
+  ['PATH', 'LANG', 'LC_ALL', 'LD_LIBRARY_PATH', 'NIX_LD_LIBRARY_PATH', 'NIX_LD', 'NIX_REVERIE_TEST_FRONT'].map((name) => [
     name,
     process.env[name],
   ])

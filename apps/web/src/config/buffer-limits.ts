@@ -73,21 +73,6 @@ export const MAX_MESSAGES = parseInt(process.env.REVERIE_MAX_MESSAGES || '') || 
 export const MAX_LINE_BUFFER_SIZE = 64 * 1024; // 64KB
 
 // ============================================================================
-// Respawn Controller Buffer Limits
-// ============================================================================
-
-/**
- * Maximum respawn controller buffer size.
- * Smaller than session buffer since it's only used for idle detection.
- */
-export const MAX_RESPAWN_BUFFER_SIZE = 1 * 1024 * 1024; // 1MB
-
-/**
- * Size to trim respawn buffer to when max is exceeded.
- */
-export const TRIM_RESPAWN_BUFFER_TO = 512 * 1024; // 512KB
-
-// ============================================================================
 // File Peek Limits
 // ============================================================================
 

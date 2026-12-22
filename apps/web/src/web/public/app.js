@@ -5,13 +5,11 @@
  * navigation). Domain-specific methods are mixed in from separate modules via Object.assign:
  *
  *   terminal-ui.js   — Terminal setup, rendering pipeline, controls
- *   respawn-ui.js    — Respawn banner, countdown timers, presets, run summary
- *   ralph-panel.js   — Ralph state panel, fix_plan, plan versioning
+ *   run-summary-ui.js — Session options close, colour picker, run summary, CLI info bar
  *   settings-ui.js   — App settings, visibility, web push, lifecycle log, tunnel/QR, help
  *   panels-ui.js     — Subagent panel, agent teams, project insights, file browser, log viewer,
  *                       image popups, monitor, token stats, toast, system stats
  *   session-ui.js    — Quick start, session options modal, case settings, mobile case picker
- *   ralph-wizard.js  — Ralph Loop wizard modal
  *   api-client.js    — API helper methods (fetch wrappers)
  *   subagent-windows.js — Floating subagent terminal windows
  *
@@ -167,9 +165,6 @@ HTMLCanvasElement.prototype.getContext = function(type, ...args) {
 // SSE Handler Map — event-to-method routing table
 // ═══════════════════════════════════════════════════════════════
 // connectSSE() iterates this array to register all listeners in a single loop.
-// Omitted no-op events (registered by server but unused in UI):
-//   respawn:stepSent, respawn:aiCheckStarted, respawn:aiCheckCompleted,
-//   respawn:aiCheckFailed, respawn:aiCheckCooldown
 // How long an SSE stream must stay open before the reconnect backoff starts over
 // (connectSSE). Longer than a stream that is cut right after its init frame or
 // after its first few events (a browser short of memory drops its own
@@ -285,20 +280,6 @@ const _SSE_HANDLER_MAP = [
   [SSE_EVENTS.CRON_RUN_CREATED, '_onCronRunChanged'],
   [SSE_EVENTS.CRON_RUN_UPDATED, '_onCronRunChanged'],
 
-  // Respawn
-  [SSE_EVENTS.RESPAWN_STARTED, '_onRespawnStarted'],
-  [SSE_EVENTS.RESPAWN_STOPPED, '_onRespawnStopped'],
-  [SSE_EVENTS.RESPAWN_STATE_CHANGED, '_onRespawnStateChanged'],
-  [SSE_EVENTS.RESPAWN_CYCLE_STARTED, '_onRespawnCycleStarted'],
-  [SSE_EVENTS.RESPAWN_BLOCKED, '_onRespawnBlocked'],
-  [SSE_EVENTS.RESPAWN_AUTO_ACCEPT_SENT, '_onRespawnAutoAcceptSent'],
-  [SSE_EVENTS.RESPAWN_DETECTION_UPDATE, '_onRespawnDetectionUpdate'],
-  [SSE_EVENTS.RESPAWN_TIMER_STARTED, '_onRespawnTimerStarted'],
-  [SSE_EVENTS.RESPAWN_TIMER_CANCELLED, '_onRespawnTimerCancelled'],
-  [SSE_EVENTS.RESPAWN_TIMER_COMPLETED, '_onRespawnTimerCompleted'],
-  [SSE_EVENTS.RESPAWN_ERROR, '_onRespawnError'],
-  [SSE_EVENTS.RESPAWN_ACTION_LOG, '_onRespawnActionLog'],
-
   // Tasks
   [SSE_EVENTS.TASK_CREATED, '_onTaskCreated'],
   [SSE_EVENTS.TASK_COMPLETED, '_onTaskCompleted'],
@@ -310,19 +291,6 @@ const _SSE_HANDLER_MAP = [
   [SSE_EVENTS.MUX_KILLED, '_onMuxKilled'],
   [SSE_EVENTS.MUX_DIED, '_onMuxDied'],
   [SSE_EVENTS.MUX_STATS_UPDATED, '_onMuxStatsUpdated'],
-
-  // Remote auto-reconnect (COD-108)
-  [SSE_EVENTS.REMOTE_SESSION_RECONNECTED, '_onRemoteSessionReconnected'],
-  [SSE_EVENTS.REMOTE_RECONNECT_EXHAUSTED, '_onRemoteReconnectExhausted'],
-  [SSE_EVENTS.REMOTE_HOST_WAKING, '_onRemoteHostWaking'],
-  [SSE_EVENTS.REMOTE_HOST_WAKE_FAILED, '_onRemoteHostWakeFailed'],
-  // Ralph
-  [SSE_EVENTS.SESSION_RALPH_LOOP_UPDATE, '_onRalphLoopUpdate'],
-  [SSE_EVENTS.SESSION_RALPH_TODO_UPDATE, '_onRalphTodoUpdate'],
-  [SSE_EVENTS.SESSION_RALPH_COMPLETION_DETECTED, '_onRalphCompletionDetected'],
-  [SSE_EVENTS.SESSION_RALPH_STATUS_UPDATE, '_onRalphStatusUpdate'],
-  [SSE_EVENTS.SESSION_CIRCUIT_BREAKER_UPDATE, '_onCircuitBreakerUpdate'],
-  [SSE_EVENTS.SESSION_EXIT_GATE_MET, '_onExitGateMet'],
 
   // Bash tools
   [SSE_EVENTS.SESSION_BASH_TOOL_START, '_onBashToolStart'],
@@ -376,27 +344,6 @@ const _SSE_HANDLER_MAP = [
   [SSE_EVENTS.TUNNEL_QR_ROTATED, '_onTunnelQrRotated'],
   [SSE_EVENTS.TUNNEL_QR_REGENERATED, '_onTunnelQrRegenerated'],
   [SSE_EVENTS.TUNNEL_QR_AUTH_USED, '_onTunnelQrAuthUsed'],
-
-  // Plan orchestration
-  [SSE_EVENTS.PLAN_SUBAGENT, '_onPlanSubagent'],
-  [SSE_EVENTS.PLAN_PROGRESS, '_onPlanProgress'],
-  [SSE_EVENTS.PLAN_STARTED, '_onPlanStarted'],
-  [SSE_EVENTS.PLAN_CANCELLED, '_onPlanCancelled'],
-  [SSE_EVENTS.PLAN_COMPLETED, '_onPlanCompleted'],
-
-  // Orchestrator loop
-  [SSE_EVENTS.ORCHESTRATOR_STATE_CHANGED, '_onOrchestratorStateChanged'],
-  [SSE_EVENTS.ORCHESTRATOR_PLAN_PROGRESS, '_onOrchestratorPlanProgress'],
-  [SSE_EVENTS.ORCHESTRATOR_PLAN_READY, '_onOrchestratorPlanReady'],
-  [SSE_EVENTS.ORCHESTRATOR_PHASE_STARTED, '_onOrchestratorPhaseStarted'],
-  [SSE_EVENTS.ORCHESTRATOR_PHASE_COMPLETED, '_onOrchestratorPhaseCompleted'],
-  [SSE_EVENTS.ORCHESTRATOR_PHASE_FAILED, '_onOrchestratorPhaseFailed'],
-  [SSE_EVENTS.ORCHESTRATOR_VERIFICATION, '_onOrchestratorVerification'],
-  [SSE_EVENTS.ORCHESTRATOR_TASK_ASSIGNED, '_onOrchestratorTaskAssigned'],
-  [SSE_EVENTS.ORCHESTRATOR_TASK_COMPLETED, '_onOrchestratorTaskCompleted'],
-  [SSE_EVENTS.ORCHESTRATOR_TASK_FAILED, '_onOrchestratorTaskFailed'],
-  [SSE_EVENTS.ORCHESTRATOR_COMPLETED, '_onOrchestratorCompleted'],
-  [SSE_EVENTS.ORCHESTRATOR_ERROR, '_onOrchestratorError'],
 
   // Clipboard
   [SSE_EVENTS.CLIPBOARD_WRITE, '_onClipboardWrite'],
@@ -889,18 +836,10 @@ class ReverieApp {
     // the geometry gate in selectSession.
     this._geometryRetryUseless = new Set();
     this.terminalLoadStates = new Map(); // Map<sessionId, { generation, phase }>
-    this.respawnStatus = {};
-    this.respawnTimers = {}; // Track timed respawn timers
-    this.respawnCountdownTimers = {}; // { sessionId: { timerName: { endsAt, totalMs, reason } } }
-    this.respawnActionLogs = {};      // { sessionId: [action, action, ...] } (max 20)
-    this.timerCountdownInterval = null; // Interval for updating countdown display
     this.terminalBuffers = new Map(); // Store terminal content per session
     this.editingSessionId = null; // Session being edited in options modal
     this.pendingCloseSessionId = null; // Session pending close confirmation
     this.muxSessions = []; // Screen sessions for process monitor
-
-    // Ralph loop/todo state per session
-    this.ralphStates = new Map(); // Map<sessionId, { loop, todos }>
 
     // Subagent (Claude Code background agent) tracking
     this.subagents = new Map(); // Map<agentId, SubagentInfo>
@@ -940,29 +879,12 @@ class ReverieApp {
 
     this.terminalBufferCache = new Map(); // Map<sessionId, string> — client-side cache for instant tab re-visits (max 20)
 
-    this.ralphStatePanelCollapsed = true; // Default to collapsed
-    this.ralphClosedSessions = new Set(); // Sessions where user explicitly closed Ralph panel
-
-    // Plan subagent windows (visible agents during plan generation)
-    this.planSubagents = new Map(); // Map<agentId, { type, model, status, startTime, element, relativePos }>
-    this.planSubagentWindowZIndex = ZINDEX_PLAN_SUBAGENT_BASE;
-    this.planGenerationStopped = false; // Flag to ignore SSE events after Stop
-    this.planAgentsMinimized = false; // Whether agent windows are minimized to tab
-
-    // Wizard dragging state
-    this.wizardDragState = null; // { startX, startY, startLeft, startTop, isDragging }
-    this.wizardDragListeners = null; // { move, up } for cleanup
-    this.wizardPosition = null; // { left, top } - null means centered
-
     // Project Insights tracking (active Bash tools with clickable file paths)
     this.projectInsights = new Map(); // Map<sessionId, ActiveBashTool[]>
     this.logViewerWindows = new Map(); // Map<windowId, { element, eventSource, filePath }>
     this.logViewerWindowZIndex = ZINDEX_LOG_VIEWER_BASE;
     this.projectInsightsPanelVisible = false;
 
-    // Orchestrator loop state
-    this.orchestratorState = null; // { state, plan, currentPhaseIndex, stats }
-    this.orchestratorPanelVisible = false;
     this.currentSessionWorkingDir = null; // Track current session's working dir for path normalization
 
     // Image popup windows (auto-open for detected screenshots/images)
@@ -1674,6 +1596,7 @@ class ReverieApp {
    */
   _sseFilterSessionId(sessionId) {
     if (this._tilesOwnTerminal?.()) return window.ReverieTileGrid?.TILE_GRID_SSE_FILTER || sessionId;
+    if (this._terminalViewEnabled) return window.ReverieTileGrid?.TILE_GRID_SSE_FILTER || sessionId;
     if (this._terminalHidden && sessionId) return window.ReverieTileGrid?.TERMINAL_HIDDEN_SSE_FILTER || sessionId;
     return sessionId;
   }
@@ -2605,12 +2528,17 @@ class ReverieApp {
 
   _onInit(data) {
     _crashDiag.log(`INIT: ${data.sessions?.length || 0} sessions`);
+    const viewChanged = (this._terminalViewEnabled === true) !== (data.terminalView === true);
+    this._terminalViewEnabled = data.terminalView === true;
     this.handleInit(data);
+    if (viewChanged) {
+      this._updateSseSubscription?.(this.activeSessionId);
+      if (!this._terminalViewEnabled) this._closeTerminalView();
+      else if (this.activeSessionId && this._wsOutputGapSession === this.activeSessionId)
+        this._connectTerminalView(this.activeSessionId);
+    }
     // Teams are not in the init payload; later changes arrive as team events.
     void this.loadTeams?.();
-    // Start the remote-host reachability poller even if no session switch follows
-    // (a page loaded with the remote tab already active) — see host-wake-ui.js.
-    this._ensureHostWakePoller?.();
   }
 
   _onTeamChanged(team) {
@@ -2694,7 +2622,7 @@ class ReverieApp {
     this.updateCost();
     // Update tokens display if this is the active session
     if (session.id === this.activeSessionId && session.tokens) {
-      this.updateRespawnTokens(session.tokens);
+      this.updateCliInfoDisplay();
     }
     // Update parentSessionName for any subagents belonging to this session
     // (fixes stale name display after session rename)
@@ -2711,7 +2639,7 @@ class ReverieApp {
   }
 
   _onSessionDeleted(data) {
-    if (this._wsSessionId === data.id) this._disconnectWs();
+    if (this._wsSessionId === data.id || this._terminalView?.sessionId === data.id) this._disconnectWs();
     // Solo window whose session just ended → show the "unavailable" state.
     if (this.isSoloWindow && data.id === this.soloSessionId) {
       this._showSoloSessionGone();
@@ -2732,7 +2660,6 @@ class ReverieApp {
       this.showWelcome();
     }
     this.renderSessionTabs();
-    this.renderRalphStatePanel();  // Update ralph panel after session deleted
     this.renderProjectInsightsPanel();  // Update project insights panel after session deleted
     // Stop stats polling when no sessions remain
     if (this.sessions.size === 0) this.stopSystemStatsPolling();
@@ -2742,7 +2669,7 @@ class ReverieApp {
   // SSE wrappers — skip terminal events while WebSocket owns active terminal I/O.
   // WS handler calls the underlying _onSession* methods directly.
   _onSSETerminal(data) {
-    if (this._wsReady) return;
+    if (this._wsReady || this._terminalViewEnabled) return;
     this._onSessionTerminal(data);
   }
   _onSSENeedsRefresh(data) {
@@ -3752,15 +3679,13 @@ class ReverieApp {
       this.sendPendingCtrlL(data.id);
       if (data.id === this.activeSessionId) this._updateLocalEchoState();
     }
-    // Start stuck detection timer (only if no respawn running)
-    if (!this.respawnStatus[data.id]?.enabled) {
-      const threshold = this.notificationManager?.preferences?.stuckThresholdMs || 600000;
-      clearTimeout(this.idleTimers.get(data.id));
-      this.idleTimers.set(data.id, setTimeout(() => {
-        this._notifySession(data.id, 'warning', 'session-stuck', 'Session Idle', `Idle for ${Math.round(threshold / 60000)}+ minutes`);
-        this.idleTimers.delete(data.id);
-      }, threshold));
-    }
+    // Start stuck detection timer
+    const threshold = this.notificationManager?.preferences?.stuckThresholdMs || 600000;
+    clearTimeout(this.idleTimers.get(data.id));
+    this.idleTimers.set(data.id, setTimeout(() => {
+      this._notifySession(data.id, 'warning', 'session-stuck', 'Session Idle', `Idle for ${Math.round(threshold / 60000)}+ minutes`);
+      this.idleTimers.delete(data.id);
+    }, threshold));
   }
 
   _onSessionWorking(data) {
@@ -3786,7 +3711,7 @@ class ReverieApp {
   _onSessionAutoClear(data) {
     if (data.sessionId === this.activeSessionId) {
       this.showToast(`Auto-cleared at ${data.tokens.toLocaleString()} tokens`, 'info');
-      this.updateRespawnTokens(0);
+      this.updateCliInfoDisplay();
     }
     this._notifySession(data.sessionId, 'info', 'auto-clear', 'Auto-Cleared', `Context reset at ${(data.tokens || 0).toLocaleString()} tokens`);
   }
@@ -3989,7 +3914,7 @@ class ReverieApp {
    * bidirectional connection. Falls back to SSE+POST if WS fails.
    */
   _connectWs(sessionId) {
-    this._disconnectWs();
+    this._disconnectWs(sessionId);
     // Not while the terminal is off screen (setTerminalHidden): it opens when the terminal is shown, and reads the buffer then.
     if (this._terminalHidden) {
       this._wsOutputGapSession = sessionId;
@@ -4017,6 +3942,7 @@ class ReverieApp {
     ws.onopen = () => {
       // Only mark ready if this is still the intended session
       if (this._ws === ws) {
+        this._closeTerminalView();
         this._wsReady = true;
         this._wsState = 'connected';
         // The backoff starts over only once this socket has STAYED open: one
@@ -4136,6 +4062,7 @@ class ReverieApp {
       this._wsOutputGapSession = sessionId;
 
       const stillActive = this.activeSessionId === sessionId;
+      if (stillActive && plan.action !== 'give-up') this._connectTerminalView(sessionId);
       if (plan.action === 'refused') {
         // 4003: the server refused this connection (Host, Origin or owner). A
         // retry gets the same answer, so this socket is not retried; the HTTP
@@ -4188,8 +4115,43 @@ class ReverieApp {
     };
   }
 
-  /** Close the active WebSocket connection (if any). */
-  _disconnectWs() {
+  /** Read terminal display output while the active terminal has no WebSocket. */
+  _connectTerminalView(sessionId) {
+    if (!this._terminalViewEnabled || this._wsReady || this._terminalHidden || this._tilesOwnTerminal?.()) return;
+    if (this._terminalView?.sessionId === sessionId && this._terminalView.source.readyState !== EventSource.CLOSED) return;
+    this._closeTerminalView();
+    const source = new EventSource(`${ReverieBase.base}/api/sessions/${encodeURIComponent(sessionId)}/terminal/stream?view=browser`);
+    this._terminalView = { sessionId, source };
+    const current = () => this._terminalView?.source === source && !this._wsReady && this.activeSessionId === sessionId;
+    const refresh = () => {
+      if (!current()) return;
+      this._wsOutputGapSession = sessionId;
+      void this._onSessionNeedsRefresh({ id: sessionId }).then((result) => {
+        if (result === false && current() && this._wsOutputGapSession === sessionId)
+          this._scheduleDroppedOutputRecovery(sessionId);
+      });
+    };
+    source.addEventListener('ready', refresh);
+    source.addEventListener('refresh', refresh);
+    source.addEventListener('output', (event) => {
+      if (!current()) return;
+      try {
+        const { data } = JSON.parse(event.data);
+        if (typeof data === 'string') this._onSessionTerminal({ id: sessionId, data });
+      } catch {
+        refresh();
+      }
+    });
+  }
+
+  _closeTerminalView() {
+    this._terminalView?.source.close();
+    this._terminalView = null;
+  }
+
+  /** Close the active terminal connection. A retry keeps its fallback open. */
+  _disconnectWs(retryingSessionId) {
+    if (this._terminalView?.sessionId !== retryingSessionId) this._closeTerminalView();
     this._clearTimer('_wsReconnectTimer');
     // Deliberately do NOT reset _wsReconnectAttempts here: _connectWs() calls
     // this first, so a reset would restart the exponential backoff ladder at
@@ -4580,7 +4542,7 @@ class ReverieApp {
   /**
    * The tile's value word as shown: i18n.js's scoped 'Connection tile: <word>'
    * entry in Chinese, the English word otherwise. Never a bare-word key: those
-   * would also translate other text ("retry" is the orchestrator's Retry button),
+   * would also translate other text ("retry" is a button label elsewhere),
    * which is why the value span carries data-i18n-skip.
    * @param {string} value
    * @returns {string}
@@ -4801,7 +4763,6 @@ class ReverieApp {
    */
   _resetAllAppState(preserveTerminal = false) {
     this.sessions.clear();
-    this.ralphStates.clear();
     if (!preserveTerminal) {
       this.terminalBuffers.clear();
       this.terminalBufferCache.clear();
@@ -4893,14 +4854,6 @@ class ReverieApp {
     // wrapping) clipped xterm's bottom rows behind the toolbar until a tab
     // switch or a window resize.
     // Clear any other orphaned timers
-    if (this.planLoadingTimer) {
-      clearInterval(this.planLoadingTimer);
-      this.planLoadingTimer = null;
-    }
-    if (this.timerCountdownInterval) {
-      clearInterval(this.timerCountdownInterval);
-      this.timerCountdownInterval = null;
-    }
     if (this.runSummaryAutoRefreshTimer) {
       clearInterval(this.runSummaryAutoRefreshTimer);
       this.runSummaryAutoRefreshTimer = null;
@@ -5101,13 +5054,6 @@ class ReverieApp {
     data.sessions = data.sessions.filter((s) => !s.retired);
     data.sessions.forEach(s => {
       this.sessions.set(s.id, s);
-      // Load ralph state from session data (only if not explicitly closed by user)
-      if ((s.ralphLoop || s.ralphTodos) && !this.ralphClosedSessions.has(s.id)) {
-        this.ralphStates.set(s.id, {
-          loop: s.ralphLoop || null,
-          todos: s.ralphTodos || []
-        });
-      }
     });
     this._renderInputRecoveryBanner();
 
@@ -5129,17 +5075,6 @@ class ReverieApp {
     // (Re)read the owner tab layout on every init, including SSE reconnects: a
     // tab:layoutChanged sent while this client was disconnected is never replayed.
     void wave.run(() => this._loadTabLayout());
-
-    if (data.respawnStatus) {
-      this.respawnStatus = data.respawnStatus;
-    } else {
-      // Clear respawn status on init if not provided (prevents stale data)
-      this.respawnStatus = {};
-    }
-    // Clean up respawn state for sessions that no longer exist
-    this.respawnTimers = {};
-    this.respawnCountdownTimers = {};
-    this.respawnActionLogs = {};
 
     // Store global stats for aggregate tracking
     if (data.globalStats) {
@@ -9832,7 +9767,6 @@ class ReverieApp {
     this.syncMessageAgentBar?.();
     // Remote-host reachability banner: only meaningful for a remote session, so this
     // also clears it when the newly active tab is local.
-    this.refreshHostWakeBanner?.(sessionId);
 
     // Restore flushed offset AND text IMMEDIATELY so backspace/typing work during
     // the async buffer load.  Without this, the offset is 0 during the
@@ -10261,7 +10195,7 @@ class ReverieApp {
       // Only a visible-frame capture positions its rows absolutely, and only
       // that frame can be damaged by a terminal of the wrong size. A `full=1`
       // body is linear scrollback closed by a RELATIVE cursor move
-      // (`formatCursorRestore`), which is relative precisely so the browser's
+      // so the browser's
       // row count need not match the pane's, and a `history` body is the byte
       // stream, which carries no row alignment to protect. Replaying either at
       // a different size repairs nothing, and the full-history replay costs a
@@ -10286,7 +10220,7 @@ class ReverieApp {
       // A capture positions every row absolutely, so a pane taller than this
       // terminal writes its overflow rows onto the last line and loses the rows
       // it overwrote. A pane WIDER than this terminal damages the same frame a
-      // second way: `formatPaneSnapshot` paints each row out to the pane's own
+      // second way: the capture paints each row out to the pane's own
       // width, so a narrower browser wraps every painted row, and the wrap on
       // the last one scrolls the whole frame up by a row. Both happen when the
       // capture wins a race against the resize meant to precede it, which is
@@ -10472,9 +10406,8 @@ class ReverieApp {
   }
 
   /**
-   * The panels that follow the active session (respawn banner and countdown,
-   * action log, task panel, Ralph state, CLI info, project insights, subagent
-   * window visibility, file browser). Run deferred, after the terminal content
+   * The panels that follow the active session (task panel, CLI info,
+   * project insights, subagent window visibility, file browser). Run deferred, after the terminal content
    * is on screen, by selectSession and by the tile grid's focus change
    * (tile-grid.js _selectTiledSession), so both share one copy.
    *
@@ -10486,36 +10419,11 @@ class ReverieApp {
     // A newer selection won: the user switched tabs again.
     if (selectGen !== this._selectGeneration) return;
 
-    // Update respawn banner
-    if (this.respawnStatus[sessionId]) {
-      this.showRespawnBanner();
-      this.updateRespawnBanner(this.respawnStatus[sessionId].state);
-      document.getElementById('respawnCycleCount').textContent = this.respawnStatus[sessionId].cycleCount || 0;
-      this.updateCountdownTimerDisplay();
-      this.updateActionLogDisplay();
-      if (Object.keys(this.respawnCountdownTimers[sessionId] || {}).length > 0) {
-        this.startCountdownInterval();
-      }
-    } else {
-      this.hideRespawnBanner();
-      this.stopCountdownInterval();
-    }
-
     // Update task panel if open
     const taskPanel = document.getElementById('taskPanel');
     if (taskPanel && taskPanel.classList.contains('open')) {
       this.renderTaskPanel();
     }
-
-    // Update ralph state panel for this session
-    const curSession = this.sessions.get(sessionId);
-    if (curSession && (curSession.ralphLoop || curSession.ralphTodos)) {
-      this.updateRalphState(sessionId, {
-        loop: curSession.ralphLoop,
-        todos: curSession.ralphTodos
-      });
-    }
-    this.renderRalphStatePanel();
 
     // Update CLI info bar (mobile - shows Claude version/model)
     this.updateCliInfoDisplay();
@@ -10590,8 +10498,6 @@ class ReverieApp {
     this._seqCounters?.delete(sessionId);
     this._postDraining?.delete(sessionId);
     this._persistReliableState();
-    this.ralphStates.delete(sessionId);
-    this.ralphClosedSessions.delete(sessionId);
     this.projectInsights.delete(sessionId);
     this.pendingHooks.delete(sessionId);
     this.tabAlerts.delete(sessionId);
@@ -10600,7 +10506,6 @@ class ReverieApp {
       this.closeAttachmentHistory?.();
     }
     this.terminalLoadStates.delete(sessionId);
-    this.clearCountdownTimers(sessionId);
     this.closeSessionLogViewerWindows(sessionId);
     this.closeSessionImagePopups(sessionId);
     this.closeSessionAttachmentCards(sessionId);
@@ -10612,11 +10517,6 @@ class ReverieApp {
       clearTimeout(idleTimer);
       this.idleTimers.delete(sessionId);
     }
-    // Clean up respawn state
-    delete this.respawnStatus[sessionId];
-    delete this.respawnTimers[sessionId];
-    delete this.respawnCountdownTimers[sessionId];
-    delete this.respawnActionLogs[sessionId];
   }
 
   async closeSession(sessionId, killMux = true) {
@@ -10666,7 +10566,6 @@ class ReverieApp {
         } else {
           this.terminal.clear();
           this.showWelcome();
-          this.renderRalphStatePanel();  // Clear ralph panel when no sessions
         }
       }
 
@@ -10802,30 +10701,7 @@ class ReverieApp {
     this.terminal.clear();
     this.showWelcome();
     this.renderSessionTabs();
-    this.renderRalphStatePanel();
   }
-
-  // ═══════════════════════════════════════════════════════════════
-  // Ralph Loop Wizard (methods in ralph-wizard.js)
-  // ═══════════════════════════════════════════════════════════════
-
-  // Wizard state (initialized here, methods loaded from ralph-wizard.js)
-  ralphWizardStep = 1;
-  ralphWizardConfig = {
-    taskDescription: '',
-    completionPhrase: 'COMPLETE',
-    maxIterations: 10,
-    caseName: 'testcase',
-    enableRespawn: false,
-    generatedPlan: null,
-    planGenerated: false,
-    skipPlanGeneration: false,
-    planDetailLevel: 'detailed',
-    existingPlan: null,
-    useExistingPlan: false,
-  };
-  planLoadingTimer = null;
-  planLoadingStartTime = null;
 
   // ═══════════════════════════════════════════════════════════════
   // Kill Sessions
@@ -10862,11 +10738,6 @@ class ReverieApp {
       } catch {}
       this.activeSessionId = null;
       try { localStorage.removeItem('reverie-active-session'); } catch {}
-      this.respawnStatus = {};
-      this.respawnCountdownTimers = {};
-      this.respawnActionLogs = {};
-      this.stopCountdownInterval();
-      this.hideRespawnBanner();
       this.renderSessionTabs();
       this.terminal.clear();
       this.showWelcome();
@@ -10916,6 +10787,21 @@ class ReverieApp {
     } catch (err) {
       this.showToast('Failed to stop run', 'error');
     }
+  }
+
+  // Format relative time (e.g., "2m ago", "1h ago")
+  formatRelativeTime(timestamp) {
+    if (!timestamp) return '';
+
+    const diff = Date.now() - timestamp;
+    const mins = Math.floor(diff / 60000);
+    const hours = Math.floor(diff / 3600000);
+    const days = Math.floor(diff / 86400000);
+
+    if (mins < 1) return 'just now';
+    if (mins < 60) return `${mins}m ago`;
+    if (hours < 24) return `${hours}h ago`;
+    return `${days}d ago`;
   }
 
   formatTime(ms) {

@@ -16,6 +16,7 @@ import type { PlanFallbackState } from './plan-fallback-store.js';
 import type { PlanMoveExecutor, PlanMoves } from './plan-move.js';
 import { planMoveHarness } from './plan-move-launch.js';
 import type { PlanSignInReport } from './plan-signin-reconciler.js';
+import { nativeOffice } from './owner-auth/native-module.js';
 import { accountReplacementForProvider } from './utils/account-replacement-profile.js';
 
 /** How old the reconciler's last read of a plan may be and still say what it found. It reads once a minute. */
@@ -39,7 +40,7 @@ export interface OfficePlanFallbackDeps {
     account(id: string): Promise<PlanAccount | undefined>;
   };
   readonly moves: Pick<PlanMoves, 'list' | 'get' | 'begin'>;
-  /** The Plans page's sign-ins (account-login.ts): when the owner last signed each plan in there. */
+  /** The Plans page's sign-ins: when the owner last signed each plan in there (`recordedPlanSignIns`). */
   readonly logins?: { signedInAt(accountId: string): number | undefined };
   /** The supervisor's executor for a new move under the plan fallback grant, while `current` holds. */
   supervisorExecutor(owner: string | undefined, current: () => boolean): PlanMoveExecutor;
@@ -51,9 +52,19 @@ export interface OfficePlanFallbackDeps {
   coordinates?(sessionId: string): boolean;
   audit: PlanFallbackPorts['audit'];
   load(): PlanFallbackState;
+  storeReadable(): boolean;
   save(state: PlanFallbackState): Promise<void>;
   log?(line: string): void;
   now?(): number;
+}
+
+/**
+ * When the owner last signed each plan in on the Plans page. The Rust Office runs those sign-ins and records each
+ * one that ended signed in under the data directory `root`; this console holds no sign-in registry. Read again on
+ * every call, so a sign-in made a moment ago counts. Undefined when none is recorded or the record cannot be read.
+ */
+export function recordedPlanSignIns(root: string): { signedInAt(accountId: string): number | undefined } {
+  return { signedInAt: (accountId) => nativeOffice().officePlanSignedInAt(root, accountId) ?? undefined };
 }
 
 /** The owner's standing grant, with the supervisor's two switches. All three are on when absent. */
@@ -189,6 +200,7 @@ export function officePlanFallbackPorts(deps: OfficePlanFallbackDeps): PlanFallb
     audit: deps.audit,
     log: deps.log ?? ((line) => console.log(line)),
     load: deps.load,
+    storeReadable: deps.storeReadable,
     save: deps.save,
   };
 }

@@ -4,7 +4,7 @@
  * Core domain type — SessionState is the primary entity in the system.
  *
  * Key exports:
- * - SessionState — full session state (status, tokens, respawn, ralph, CLI metadata)
+ * - SessionState — full session state (status, tokens, CLI metadata)
  * - SessionConfig — creation-time config (id, workingDir, createdAt)
  * - SessionOutput — captured stdout/stderr/exitCode
  * - SessionStatus — 'idle' | 'busy' | 'stopped' | 'error'
@@ -20,17 +20,18 @@
  * - DeepSeekConfig — DeepSeek Harness (`dsh`) settings (profile, permissionMode, resume, status bridge)
  *
  * Cross-domain relationships:
- * - SessionState.respawnConfig embeds RespawnConfig (respawn domain)
- * - SessionState.id is referenced by: RalphSessionState.sessionId (ralph),
- *   RunSummary.sessionId (run-summary), ActiveBashTool.sessionId (tools),
- *   TeamConfig.leadSessionId (teams), RespawnCycleMetrics.sessionId (respawn),
- *   TaskState.assignedSessionId (task)
+ * - SessionState.id is referenced by: RunSummary.sessionId (run-summary),
+ *   ActiveBashTool.sessionId (tools), TeamConfig.leadSessionId (teams)
+ *
+ * A saved record may still carry `respawnEnabled`, `respawnConfig`, `ralphEnabled`,
+ * `ralphAutoEnableDisabled` and `ralphCompletionPhrase` from the retired auto-respawn
+ * and Ralph features. They are not part of this type: nothing reads or produces them,
+ * and StateStore keeps the saved values where they are.
  *
  * Persisted to `~/.reverie/state.json`. Served at `GET /api/sessions` and
  * `GET /api/sessions/:id`.
  */
 
-import type { RespawnConfig } from './respawn.js';
 import type { AttachmentDetectedType } from './tools.js';
 
 /** Status of a Claude session */
@@ -73,7 +74,7 @@ export interface SessionWriteOptions {
   /**
    * The bytes were typed by a person, or sent by an agent on their behalf
    * (browser keystrokes, `POST /api/sessions/:id/input`). Only such input can
-   * name a tab; Ralph, respawn, cron and approval writes leave this unset.
+   * name a tab; cron and approval writes leave this unset.
    */
   fromUser?: boolean;
   /**
@@ -99,8 +100,11 @@ export interface SessionWriteOptions {
   capacityRetry?: boolean;
   /** Told when a gated write's text went in but its Enter was withheld: the text is left unsent in the composer. */
   onTypedUnsent?: () => void;
-  /** Known idle-only refusal before any text/Enter; a failed transport alone is not this proof. */
-  onIdleRefused?: () => void;
+  /**
+   * Known idle-only refusal before any text/Enter; a failed transport alone is not this proof. `composer_text`: the pane is
+   * between turns but its composer holds text (or a line the office typed has not shown yet); `busy`: anything else.
+   */
+  onIdleRefused?: (reason?: 'busy' | 'composer_text') => void;
   /**
    * An agent's input (the input route names its calling session). While a plan move owns the composer
    * (Session.pauseCapacityRetry) it gets nothing typed: decided at the write, again before the text and before Enter, and at the
@@ -110,6 +114,8 @@ export interface SessionWriteOptions {
   agentInput?: boolean;
   /** Told when an `agentInput` write was refused before any byte because a plan move owns the composer. */
   onMoveHeld?: () => void;
+  /** Automated input is held by a provider decision. */
+  onDecisionHeld?: () => void;
   /**
    * Told once how a write that carried Enter ended (session-submit-verifier.ts): `submitted` when the composer was seen empty,
    * `stranded` when it was still there after the whole schedule, `unverified` for unreadable/different content or a newer write.
@@ -772,9 +778,8 @@ export interface CustomModelBookkeeping extends CustomModelSelection {
  * from crashed agents: an agent SIGKILLed by the OOM killer would otherwise
  * read as a user typing `/exit` and be closed. Nothing here fails when
  * somebody adds that `??` — the types allow it and the label still renders.
- * The rule is enforced in `derivePaneExits()` (`tmux-manager.ts`), which omits
- * the key rather than defaulting it, and again in `isCleanPaneExit()`, which
- * accepts only an explicit 0.
+ * Rust's `terminal_pane` observation and clean-exit policy preserve an absent
+ * status and require an explicit 0 for a clean exit.
  */
 export interface PaneExit {
   /**
@@ -920,16 +925,6 @@ export interface SessionState {
   inputTokens?: number;
   /** Output tokens used */
   outputTokens?: number;
-  /** Whether respawn controller is currently enabled/running */
-  respawnEnabled?: boolean;
-  /** Respawn controller config (if enabled) */
-  respawnConfig?: RespawnConfig & { durationMinutes?: number };
-  /** Ralph / Todo tracker enabled */
-  ralphEnabled?: boolean;
-  /** Ralph auto-enable disabled (user explicitly turned off Ralph) */
-  ralphAutoEnableDisabled?: boolean;
-  /** Ralph completion phrase (if set) */
-  ralphCompletionPhrase?: string;
   /** Parent agent ID if this session is a spawned agent */
   parentAgentId?: string;
   /** Child agent IDs spawned by this session */

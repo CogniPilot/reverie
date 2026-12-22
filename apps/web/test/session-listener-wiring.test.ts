@@ -8,6 +8,29 @@ import {
 import { SseEvent } from '../src/web/sse-events.js';
 
 describe('session listener wiring', () => {
+  it('broadcasts each mouse state in order when one terminal chunk enables and disables it', () => {
+    const session = new Session({ workingDir: '/tmp', mode: 'claude' });
+    const broadcast = vi.fn();
+    const deps = {
+      broadcast,
+      getSessionStateWithRespawn: () => session.toState(),
+    } as unknown as Parameters<typeof createSessionListeners>[1];
+    const refs = createSessionListeners(session, deps);
+    session.on('mouseTrackingChanged', refs.mouseTrackingChanged);
+    try {
+      (session as unknown as { _handleTerminalOutput(text: string): void })
+        ._handleTerminalOutput('\x1b[?1002h\x1b[?1002l');
+      expect(broadcast).toHaveBeenCalledTimes(2);
+      expect(broadcast).toHaveBeenNthCalledWith(1, SseEvent.SessionUpdated, {
+        session: expect.objectContaining({ cliMouseTracking: true }),
+      });
+      expect(broadcast.mock.calls[1][1].session.cliMouseTracking).toBeUndefined();
+      expect(session.toState().cliMouseTracking).toBeUndefined();
+    } finally {
+      session.off('mouseTrackingChanged', refs.mouseTrackingChanged);
+    }
+  });
+
   it('forwards the attachment request source through registerAttachment', async () => {
     const session = new Session({ id: 'wiring-attach-source-test', workingDir: '/tmp', mode: 'codex' });
     const registerAttachment = vi.fn(async () => undefined);

@@ -21,7 +21,7 @@ pkgs.rustPlatform.buildRustPackage {
   '';
   meta = {
     description = "Host routines tick: status reports, wake-up and wind-down calls";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.linux;
     mainProgram = "reverie-routines";
   };

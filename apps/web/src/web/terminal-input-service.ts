@@ -1,14 +1,16 @@
 /** Shared process-local HTTP/WS input admission. Durable effect reconciliation remains separate. */
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import type { Session } from '../session.js';
 import type { SessionWriteOptions } from '../types.js';
 import {
   inputAdmissionSubject,
   TerminalInputReceipts,
-  TerminalInputUnconfirmedError,
+  TerminalInputUnconfirmedError, TerminalPaneRefusedError,
 } from '../terminal-input-outcome.js';
 import { SseEvent } from './sse-events.js';
 import { isPlainPromptInput } from './route-helpers.js';
+import { nativeOffice } from '../owner-auth/native-module.js';
+import type { MuxInputTicket, RawInputOutcome } from '../rust-front/terminal-attachments.js';
 
 export interface TerminalInputIntent {
   input: string;
@@ -30,14 +32,13 @@ export type TerminalInputDisposition = 'confirmed' | 'refused' | 'held' | 'uncon
 export interface TerminalInputOperation {
   readonly admitted: () => boolean;
   readonly useMux: boolean;
+  readonly rawHasNativeOutcome: boolean;
   readonly held: boolean;
   readonly pending: boolean;
   readonly notIssued: boolean;
   dispatch(report: InputReportPort): TerminalInputDisposition | Promise<TerminalInputDisposition>;
-  writeRaw(options?: SessionWriteOptions): boolean;
+  writeRaw(options?: SessionWriteOptions): boolean | Promise<boolean>;
   writeMux(options?: SessionWriteOptions): Promise<boolean>;
-  /** Existing RemoteWake byte-buffer acceptance; not native provider-delivery evidence. */
-  acceptBuffered(report: InputReportPort): boolean;
   refuse(): void;
   unconfirmed(
     cause: unknown,
@@ -47,32 +48,11 @@ export interface TerminalInputOperation {
 export type TerminalInputAdmission =
   | { state: 'held' | 'capacity' | 'typed-unsent' | 'duplicate' | 'pending' }
   | { state: 'admitted'; operation: TerminalInputOperation };
-type Phase =
-  | 'reserved'
-  | 'mux-in-flight'
-  | 'mux-refused'
-  | 'raw-in-flight'
-  | 'raw-refused'
-  | 'confirmed'
-  | 'typed-unsent'
-  | 'unconfirmed'
-  | 'released'
-  | 'buffered'
-  | 'held';
-
 /** Exact original intent encoding shared by dispatch and non-effecting receipt inspection. */
 export function terminalInputFingerprint(intent: TerminalInputIntent): string {
-  return createHash('sha256')
-    .update(
-      JSON.stringify({
-        input: intent.input,
-        rawInput: intent.rawInput ?? intent.input,
-        useMux: intent.useMux === undefined ? 'default' : intent.useMux ? 'mux' : 'raw',
-        ifIdle: intent.ifIdle === true,
-        agentInput: intent.agentInput === true,
-      })
-    )
-    .digest('hex');
+  return nativeOffice().officeTerminalInputFingerprint(
+    intent.input, intent.rawInput, intent.useMux, intent.ifIdle === true, intent.agentInput === true
+  );
 }
 export type TerminalInputReceiptState = 'pending' | 'confirmed' | 'typed-unsent' | 'held' | 'unknown';
 
@@ -86,7 +66,7 @@ export class TerminalInputService {
     session: Session,
     tag: { clientId: string; seq: number; fingerprint: string },
     current: () => boolean
-  ): TerminalInputReceiptState {
+  ): TerminalInputReceiptState | Promise<TerminalInputReceiptState> {
     if (!current() || session.terminalInputHeld || session.providerInputHeld !== false) return 'held';
     const admission = session.captureInputAdmission(current);
     if (!admission()) return 'held';
@@ -97,7 +77,9 @@ export class TerminalInputService {
       inputAdmissionSubject(admission),
       tag.fingerprint
     );
-    return state === undefined ? 'unknown' : state === 'unconfirmed' || state === 'buffered' ? 'held' : state;
+    if (state !== undefined) return state === 'unconfirmed' ? 'held' : state;
+    if (!session.rawInputHasNativeOutcome) return 'unknown';
+    return session.attachedInputHeld(tag).then((held) => held || !admission() ? 'held' : 'unknown');
   }
   begin(
     session: Session,
@@ -118,22 +100,20 @@ export class TerminalInputService {
     const tagged = typeof clientId === 'string' && typeof seq === 'number';
     const key = tagged ? JSON.stringify([clientId, seq]) : randomUUID();
     const fingerprint = terminalInputFingerprint(intent);
-    const known = this.#receipts.lookup(owner, sid, key, subject, fingerprint);
-    if (known === 'confirmed') return { state: 'duplicate' };
-    if (known === 'typed-unsent') return { state: 'typed-unsent' };
-    if (known === 'pending' || known === 'buffered') return { state: 'pending' };
-    if (known !== undefined || (tagged && session.inputSeqSpent(clientId!, seq!))) return { state: 'held' };
+    const durableTag = tagged ? { clientId, seq, fingerprint } : undefined;
+    const known = this.#receipts.replay(owner, sid, key, subject, fingerprint);
+    if (known) return { state: known };
+    if (tagged && session.inputSeqSpent(clientId!, seq!)) return { state: 'held' };
     if (!capacityAvailable()) return { state: 'capacity' };
     const receipt = this.#receipts.reserve(owner, sid, key, subject, fingerprint);
     if (!receipt) return { state: 'capacity' };
 
-    let phase: Phase = 'reserved',
-      claimed = false,
+    let claimed = false,
+      durableHeld = false,
       uncertainty: TerminalInputUnconfirmedError | undefined;
     const eligible = () => session.id === sid && original();
     const stable = () => session.id === sid && identity();
-    const admitted = () =>
-      (phase === 'mux-in-flight' || phase === 'raw-in-flight' || phase === 'confirmed') && stable();
+    const admitted = () => receipt.admitted() && stable();
     const claim = () => {
       if (!claimed && tagged) {
         // The private reservation was fresh before queuing. Another distinct tag
@@ -142,15 +122,13 @@ export class TerminalInputService {
         claimed = true;
       }
     };
-    const start = (kind: 'mux' | 'raw') => {
-      if (!(phase === 'reserved' || (kind === 'raw' && phase === 'mux-refused')) || !eligible()) return false;
+    const start = (viaMux: boolean) => {
+      if (durableHeld || !receipt.canStart(viaMux) || !eligible()) return false;
       claim();
-      phase = kind === 'mux' ? 'mux-in-flight' : 'raw-in-flight';
-      return true;
+      return receipt.start(viaMux);
     };
     const uncertain = (cause: unknown) => {
-      phase = 'unconfirmed';
-      receipt.record('unconfirmed');
+      receipt.unconfirmed();
       if (!uncertainty) {
         try {
           uncertainty = session.holdUnconfirmedInput(cause);
@@ -163,74 +141,114 @@ export class TerminalInputService {
       }
       return uncertainty;
     };
-    const settle = (kind: 'mux' | 'raw', delivered: boolean, typedUnsent = false) => {
-      if (phase === 'unconfirmed') throw uncertainty!;
-      if (phase !== `${kind}-in-flight`) throw uncertain(new Error('Original input dispatch ownership changed'));
-      if (typedUnsent) {
-        phase = 'typed-unsent';
-        receipt.record('typed-unsent');
+    const settle = (viaMux: boolean, delivered: boolean, typedUnsent = false) => {
+      const authorized = receipt.needsConfirmation(viaMux, delivered, typedUnsent) && stable();
+      switch (receipt.settle(viaMux, delivered, typedUnsent, authorized)) {
+        case 'confirmed': return true;
+        case 'refused': return false;
+        case 'unconfirmed': throw uncertainty!;
+        case 'dispatch-changed': throw uncertain(new Error('Original input dispatch ownership changed'));
+        case 'authority-changed': throw uncertain(new Error('Original input subject changed after dispatch'));
+      }
+    };
+    const writeMux = async (options: SessionWriteOptions, native?: MuxInputTicket) => {
+      if (!start(true)) {
+        if (native && await native.finish('refused') !== 'refused') durableHeld = true;
         return false;
       }
-      if (!delivered) {
-        phase = kind === 'mux' ? 'mux-refused' : 'raw-refused';
+      const authorized = {
+        ...options,
+        admitted: () => admitted() && (!options.admitted || options.admitted()),
+      };
+      if (native) {
+        const { outcome, paneRefused } = await session.writeViaMuxWithReceipt(input, authorized, native, stable);
+        // Native recovery owns this hold, including when the reply is lost.
+        if (outcome === 'unconfirmed' || (!stable() && outcome !== 'refused')) {
+          durableHeld = true;
+          return settle(true, false);
+        }
+        const delivered = settle(true, outcome === 'written', outcome === 'typedUnsent');
+        if (paneRefused) operation.refuse();
+        if (outcome === 'typedUnsent') {
+          try { options.onTypedUnsent?.(); } catch { /* the original effect is already settled */ }
+        }
+        return delivered;
+      }
+      let typedUnsent = false;
+      try {
+        const delivered = await session.writeViaMux(input, {
+          ...authorized,
+          onTypedUnsent: () => {
+            typedUnsent = true;
+            options.onTypedUnsent?.();
+          },
+        });
+        return settle(true, delivered, typedUnsent);
+      } catch (cause) {
+        if (!(cause instanceof TerminalPaneRefusedError)) throw uncertain(cause);
+        settle(true, false);
+        operation.refuse();
         return false;
       }
-      if (!stable()) throw uncertain(new Error('Original input subject changed after dispatch'));
-      phase = 'confirmed';
-      receipt.record('confirmed');
-      return true;
     };
     const operation: TerminalInputOperation = {
       admitted,
       useMux: selectedMux,
+      get rawHasNativeOutcome() {
+        return session.rawInputHasNativeOutcome;
+      },
       get held() {
-        return phase === 'held';
+        return durableHeld || receipt.deliveryState() === 'held';
       },
       get pending() {
-        return phase === 'reserved' || phase === 'mux-in-flight' || phase === 'raw-in-flight';
+        return receipt.pending();
       },
       get notIssued() {
-        return phase === 'released';
+        return receipt.deliveryState() === 'released';
       },
       writeRaw: (options = {}) => {
-        if (!start('raw')) return false;
+        if (!start(false)) return false;
         try {
-          return settle(
-            'raw',
-            session.write(rawInput, {
-              ...options,
-              admitted: () => admitted() && (!options.admitted || options.admitted()),
-            })
-          );
+          const guarded = {
+            ...options,
+            admitted: () => admitted() && (!options.admitted || options.admitted()),
+          };
+          const written = session.rawInputHasNativeOutcome
+            ? session.writeWithOutcome(rawInput, guarded, durableTag)
+            : session.write(rawInput, guarded);
+          const complete = (accepted: RawInputOutcome) => {
+            // The front owns the pending ledger and the fence for the tag.
+            // A second session-wide hold here would outlive native recovery.
+            if (accepted === 'held' || accepted === 'unconfirmed') durableHeld = true;
+            return settle(false, accepted === true);
+          };
+          return typeof written === 'boolean' ? complete(written) : written.then(complete).catch((cause) => {
+            throw uncertain(cause);
+          });
         } catch (cause) {
           throw uncertain(cause);
         }
       },
       writeMux: async (options = {}) => {
-        if (!start('mux')) return false;
-        let typedUnsent = false;
-        try {
-          const delivered = await session.writeViaMux(input, {
-            ...options,
-            admitted: () => admitted() && (!options.admitted || options.admitted()),
-            onTypedUnsent: () => {
-              typedUnsent = true;
-              options.onTypedUnsent?.();
-            },
-          });
-          return settle('mux', delivered, typedUnsent);
-        } catch (cause) {
-          throw uncertain(cause);
+        if (!receipt.canStart(true) || !eligible()) return false;
+        if (session.rawInputHasNativeOutcome) {
+          const native = await session.beginPairedMuxInput(input, durableTag);
+          if (typeof native !== 'string') return writeMux(options, native);
+          durableHeld = native === 'held';
+          operation.refuse();
+          return false;
         }
+        return writeMux(options);
       },
       dispatch: (report) => {
-        if (phase === 'confirmed' && stable()) return 'confirmed';
-        if (phase !== 'reserved') return 'held';
+        const state = receipt.deliveryState();
+        if (state === 'confirmed' && stable()) return 'confirmed';
+        if (state !== 'reserved') return 'held';
         const complete = (delivered: boolean): TerminalInputDisposition => {
           if (delivered) return 'confirmed';
-          if (phase === 'typed-unsent') return 'typed-unsent';
+          if (receipt.deliveryState() === 'typed-unsent') return 'typed-unsent';
           operation.refuse();
-          return phase === 'held' ? 'held' : 'refused';
+          return operation.held ? 'held' : 'refused';
         };
         const failed = (cause: unknown): TerminalInputDisposition => {
           operation.unconfirmed(cause, report);
@@ -238,30 +256,15 @@ export class TerminalInputService {
         };
         try {
           if (selectedMux) return operation.writeMux({ fromUser: true }).then(complete).catch(failed);
-          return complete(operation.writeRaw({ fromUser: true }));
+          const written = operation.writeRaw({ fromUser: true });
+          return typeof written === 'boolean' ? complete(written) : written.then(complete).catch(failed);
         } catch (cause) {
           return failed(cause);
         }
       },
-      acceptBuffered: (report) => {
-        if (phase !== 'reserved') return false;
-        if (!stable()) {
-          operation.unconfirmed(new Error('Original buffered input subject changed'), report);
-          return false;
-        }
-        claim();
-        phase = 'buffered';
-        receipt.record('buffered');
-        return true;
-      },
       refuse: () => {
-        if (phase !== 'reserved' && phase !== 'mux-refused' && phase !== 'raw-refused') return;
-        if (session.id !== sid || !identity()) {
-          phase = 'held';
-          return;
-        }
-        phase = 'released';
-        if (receipt.release() && claimed && tagged) session.forgetInputSeq(clientId!, seq!);
+        if (!receipt.canRefuse()) return;
+        if (receipt.refuse(session.id === sid && identity()) && claimed && tagged) session.forgetInputSeq(clientId!, seq!);
       },
       unconfirmed: (cause, report) => {
         const error = uncertain(cause);

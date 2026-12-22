@@ -184,6 +184,13 @@ describe('actual runtime selection remains unknown until its existing authentica
     await s.startInteractive(); expect(s.claudeSessionId).toBe(TAIL); expect(s.claudeSessionIdIsFirstHand).toBe(true);
     expect(s.claudeSessionIdPending).toBe(false);
   });
+  it('uses the saved conversation tail after attaching a live pane to a new Office session object', async () => {
+    const s = await session(false);
+    await s.startInteractive();
+    expect(s.claudeSessionId).toBe(TAIL);
+    expect(s.claudeSessionIdIsFirstHand).toBe(false);
+    expect(s.toState().claudeSessionChain).toEqual([TAIL]);
+  });
   it('carries unknown selection through persistence and an ordinary live attachment', async () => {
     const s = await session(); await s.startInteractive(); const saved = s.toState(); await s.stop();
     const restored = await session(false, { ...saved, mux: mux(false) });

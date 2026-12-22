@@ -48,12 +48,9 @@ pub enum Observation {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Request {
-    pub root: String,
+pub struct Refresh {
     pub at: Number,
     pub observations: Vec<Observation>,
-    #[serde(default)]
-    pub pending: History,
     #[serde(default)]
     pub forecasts: Vec<plan_forecast_v1::Request>,
     pub move_impact: Option<plan_forecast_v1::MoveRequest>,
@@ -67,14 +64,4 @@ pub struct Report {
     pub saved: bool,
     pub error_code: Option<&'static str>,
     pub stale_before: f64,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Reply {
-    #[serde(flatten)]
-    pub history_report: Report,
-    pub forecasts: BTreeMap<String, plan_forecast_v1::Receipt>,
-    pub move_impact: Option<plan_forecast_v1::MoveReceipt>,
-    pub suggestions: BTreeMap<&'static str, String>,
 }

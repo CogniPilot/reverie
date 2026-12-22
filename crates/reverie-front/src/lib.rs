@@ -21,6 +21,8 @@ pub mod process;
 pub mod session;
 #[cfg(unix)]
 pub mod supervisor;
+#[cfg(target_os = "linux")]
+mod terminal_lane;
 #[cfg(unix)]
 pub mod tls;
 

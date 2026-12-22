@@ -30,11 +30,6 @@ export interface DockerExecFailure {
   /** How much the client printed on stderr; its text is never kept. */
   readonly stderrBytes: number;
 }
-/** Read-only reads may be repeated after these; the others are definitive or
- * would only repeat a wait that already ran to its deadline. */
-export function dockerExecFailureRetryable(failure: DockerExecFailure): boolean {
-  return ['killed', 'out-of-memory', 'task-limit', 'exec-refused', 'failed'].includes(failure.kind);
-}
 export function classifyDockerExecFailure(error: unknown): DockerExecFailure {
   const value = (error && typeof error === 'object' ? error : {}) as {
     code?: unknown;

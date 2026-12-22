@@ -8,6 +8,7 @@ import {
   runPlanOfficeTeamSequence,
   type PlanOfficeMovePorts,
 } from './helpers/plan-office-move-driver.js';
+import { planOfficeRecoveryJournal, verifyRecoveredProvider } from './helpers/plan-office-provider-recovery.js';
 const sid = '11111111-1111-4111-8111-111111111111',
   eid = '22222222-2222-4222-8222-222222222222',
   id = '33333333-3333-4333-8333-333333333333',
@@ -36,6 +37,49 @@ const requestRecord = (phase = 'pending') => ({
   expiresAt: 2,
   notified: true,
   ...(phase === 'completed' ? { newSession } : {}),
+});
+it('observes the held provider move through the same status route without issuing another request', async () => {
+  const f = fixture();
+  f.ports.ownerPost
+    .mockResolvedValueOnce(response(requestRecord('recovery-required')))
+    .mockResolvedValueOnce(response(requestRecord('completed')));
+  const observeRecovery = vi.fn(async () => {});
+  const move = vi.fn(async () => ({
+    scenario: f.scenario,
+    record: await runPlanOfficeMoveScenario(f.scenario, { ...f.ports, observeRecovery }),
+  }));
+  const result = await runPlanOfficeSelfSequence('self-provider-recovery', move);
+  expect(result.returned).toBeUndefined();
+  expect(move).toHaveBeenCalledOnce();
+  expect(f.ports.capsule).toHaveBeenCalledOnce();
+  expect(observeRecovery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id, phase: 'recovery-required' }));
+  expect(f.ports.ownerPost.mock.calls).toEqual([
+    ['/api/plans/requests/' + id + '/status', {}],
+    ['/api/plans/requests/' + id + '/status', {}],
+  ]);
+  expect(f.ports.verifyCompleted).toHaveBeenCalledOnce();
+});
+it('requires the interrupted attempt and same pane with a new PID and hook generation', () => {
+  const scope = { session: newSession, continuation: id, conversation: sid };
+  const original = {
+    paneId: '%1', panePid: 15, paneStartTicks: '14', hooks: { kind: 'generation', generation: 'prior' },
+  };
+  const stopped = planOfficeRecoveryJournal({
+    version: 1, session: newSession, continuation: id, originalConversation: sid, freshConversation: eid,
+    originalDecision: { selection: 'exit', pane: JSON.stringify(original) }, phase: 'stopped',
+  }, scope);
+  const replacement = { paneId: '%1', panePid: 26, paneStartTicks: '25' };
+  const generation = '55555555-5555-4555-8555-555555555555';
+  const finished = planOfficeRecoveryJournal({ ...stopped, phase: 'finished', start: { replacement, generation } }, scope);
+  expect(verifyRecoveredProvider(stopped, finished)).toEqual({
+    conversation: eid, provider: { ...replacement, hooks: { kind: 'generation', generation } },
+  });
+  expect(() => planOfficeRecoveryJournal(finished, { ...scope, continuation: sid })).toThrow();
+  expect(() => verifyRecoveredProvider(finished, finished)).toThrow();
+  expect(() => verifyRecoveredProvider(stopped, { ...finished, freshConversation: sid })).toThrow();
+  expect(() => verifyRecoveredProvider(stopped, {
+    ...finished, start: { generation, replacement: { ...replacement, paneId: '%2' } },
+  })).toThrow();
 });
 function teamPorts() {
   const events: string[] = [];

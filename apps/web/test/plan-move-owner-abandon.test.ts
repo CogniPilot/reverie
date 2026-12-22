@@ -15,7 +15,7 @@ import {
   type PlanMoveRecord,
 } from '../src/plan-move.js';
 import { DockerPlanMoveJournalState } from '../src/docker-plan-move-data.js';
-import { dockerPlanMaximumStates } from '../src/docker-plan-move-capacity.js';
+import { dockerPlanMaximumStates } from './helpers/docker-plan-capacity.js';
 import { dockerContinuationDigest } from '../src/docker-employee-continuation.js';
 import { registerPlanMoveRoutes } from '../src/web/routes/plan-move-routes.js';
 import { RECOVERY_HEADER } from '../src/worker-recovery-auth.js';
@@ -349,7 +349,9 @@ describe('owner abandonment of a held move', () => {
     const owner = fx.record.owner,
       employee = fx.record.employeeId;
     let outcome: 'fail' | 'lost' = 'fail';
+    const release = vi.fn(async () => 'stopped' as const);
     const flaky = new PlanMoves({
+      dockerReplacement: { releaseAbandonedCandidate: release },
       ...port,
       dockerJournal: {
         ...port.dockerJournal!,
@@ -372,6 +374,7 @@ describe('owner abandonment of a held move', () => {
       phase: 'failed',
       dockerAbandonment: { reason: 'owner-abandoned' },
     });
+    expect(release).toHaveBeenCalledTimes(2);
     await expect(flaky.assertAvailable(employee, owner)).resolves.toBeUndefined();
   });
 });

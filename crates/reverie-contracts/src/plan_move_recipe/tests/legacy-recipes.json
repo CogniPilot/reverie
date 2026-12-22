@@ -1,0 +1,1365 @@
+[
+  {
+    "request": {
+      "operation": "boxed",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "claude",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "resumeSessionId": "claude-session",
+        "subscriptionProfile": {
+          "id": "old-profile",
+          "label": "Old",
+          "provider": "anthropic"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "provider": "anthropic",
+        "profileId": "new-account",
+        "configDir": "/synthetic/account",
+        "realDir": "/synthetic/real",
+        "profile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "anthropic"
+        },
+        "isDefault": false
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "old-account",
+        "toAccount": "new-account",
+        "forceBusy": false,
+        "handoff": "Continue the original work."
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "anthropic-account-v1",
+        "targetProfile": "anthropic-account-v1",
+        "sourceThread": "conversation-chain-v1",
+        "targetThread": "conversation-chain-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      },
+      "boxed": {
+        "sessionId": "new-session",
+        "owner": "casey",
+        "at": 1892189448811,
+        "context": {
+          "kind": "template",
+          "sourceState": "running"
+        }
+      }
+    },
+    "expected": {
+      "saved": {
+        "id": "new-session",
+        "pid": null,
+        "status": "stopped",
+        "currentTaskId": null,
+        "createdAt": 1892189448811,
+        "lastActivityAt": 1892189448811,
+        "workingDir": "/scratch/Émilie",
+        "owner": "casey",
+        "name": "Synthetic café \ud800",
+        "mode": "claude",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "anthropic"
+        },
+        "resumeSessionId": "claude-session",
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit"
+      },
+      "recipe": {
+        "mode": "claude",
+        "workingDir": "/scratch/Émilie",
+        "model": "sonnet",
+        "effort": "high",
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "anthropic"
+        },
+        "configs": {}
+      },
+      "templateDigest": "be92b9bdf6212959f2e447211212d0d272fc693fbeeb62e25544ef3b49a62e40"
+    }
+  },
+  {
+    "request": {
+      "operation": "boxed",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "claude",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "resumeSessionId": "claude-session",
+        "subscriptionProfile": {
+          "id": "old-profile",
+          "label": "Old",
+          "provider": "anthropic"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "provider": "anthropic",
+        "profileId": "new-account",
+        "configDir": "/synthetic/account",
+        "realDir": "/synthetic/real",
+        "profile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "anthropic"
+        },
+        "isDefault": false
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "old-account",
+        "toAccount": "new-account",
+        "forceBusy": false,
+        "handoff": "Continue the original work."
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "anthropic-account-v1",
+        "targetProfile": "anthropic-account-v1",
+        "sourceThread": "conversation-chain-v1",
+        "targetThread": "conversation-chain-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      },
+      "boxed": {
+        "sessionId": "new-session",
+        "owner": "casey",
+        "at": 1892189448811,
+        "context": {
+          "kind": "resolved",
+          "nativeId": "replacement-thread"
+        }
+      }
+    },
+    "expected": {
+      "saved": {
+        "id": "new-session",
+        "pid": null,
+        "status": "stopped",
+        "currentTaskId": null,
+        "createdAt": 1892189448811,
+        "lastActivityAt": 1892189448811,
+        "workingDir": "/scratch/Émilie",
+        "owner": "casey",
+        "name": "Synthetic café \ud800",
+        "mode": "claude",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "anthropic"
+        },
+        "resumeSessionId": "replacement-thread",
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit"
+      },
+      "recipe": {
+        "mode": "claude",
+        "workingDir": "/scratch/Émilie",
+        "model": "sonnet",
+        "effort": "high",
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "anthropic"
+        },
+        "configs": {}
+      },
+      "templateDigest": "be92b9bdf6212959f2e447211212d0d272fc693fbeeb62e25544ef3b49a62e40"
+    }
+  },
+  {
+    "request": {
+      "operation": "boxed",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "codex",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "resumeSessionId": "claude-session",
+        "subscriptionProfile": {
+          "id": "old-profile",
+          "label": "Old",
+          "provider": "anthropic"
+        },
+        "codexConfig": {
+          "model": "old-model",
+          "reasoningEffort": "xhigh",
+          "resumeSessionId": "account-thread",
+          "dangerouslyBypassApprovals": false,
+          "renderMode": "scrollback",
+          "animations": true,
+          "ignoredKey": "old-value"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "provider": "openai",
+        "profileId": "new-account",
+        "configDir": "/synthetic/account",
+        "realDir": "/synthetic/real",
+        "profile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        },
+        "isDefault": false
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "old-account",
+        "toAccount": "new-account",
+        "forceBusy": false,
+        "handoff": "Continue the original work."
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "openai-account-v1",
+        "targetProfile": "openai-account-v1",
+        "sourceThread": "nested-resume-v1",
+        "targetThread": "nested-resume-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      },
+      "boxed": {
+        "sessionId": "new-session",
+        "owner": "casey",
+        "at": 1892189448811,
+        "context": {
+          "kind": "template",
+          "sourceState": "stopped"
+        }
+      }
+    },
+    "expected": {
+      "saved": {
+        "id": "new-session",
+        "pid": null,
+        "status": "stopped",
+        "currentTaskId": null,
+        "createdAt": 1892189448811,
+        "lastActivityAt": 1892189448811,
+        "workingDir": "/scratch/Émilie",
+        "owner": "casey",
+        "name": "Synthetic café \ud800",
+        "mode": "codex",
+        "codexConfig": {
+          "model": "old-model",
+          "reasoningEffort": "xhigh",
+          "dangerouslyBypassApprovals": false,
+          "animations": true,
+          "renderMode": "hybrid",
+          "resumeSessionId": "account-thread"
+        },
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        }
+      },
+      "recipe": {
+        "mode": "codex",
+        "workingDir": "/scratch/Émilie",
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        },
+        "configs": {
+          "codexConfig": {
+            "model": "old-model",
+            "resumeSessionId": "account-thread",
+            "reasoningEffort": "xhigh",
+            "dangerouslyBypassApprovals": false
+          }
+        }
+      },
+      "templateDigest": "92be0f08882fd80491c9af8ef5cb77ebd0fe3e135a7ea7b5b8ce0c83167eed00"
+    }
+  },
+  {
+    "request": {
+      "operation": "boxed",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "codex",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "resumeSessionId": "claude-session",
+        "subscriptionProfile": {
+          "id": "old-profile",
+          "label": "Old",
+          "provider": "anthropic"
+        },
+        "codexConfig": {
+          "model": "old-model",
+          "reasoningEffort": "xhigh",
+          "resumeSessionId": "account-thread",
+          "dangerouslyBypassApprovals": false,
+          "renderMode": "scrollback",
+          "animations": true,
+          "ignoredKey": "old-value"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "provider": "openai",
+        "profileId": "new-account",
+        "configDir": "/synthetic/account",
+        "realDir": "/synthetic/real",
+        "profile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        },
+        "isDefault": false
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "old-account",
+        "toAccount": "new-account",
+        "forceBusy": false,
+        "handoff": "Continue the original work."
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "openai-account-v1",
+        "targetProfile": "openai-account-v1",
+        "sourceThread": "nested-resume-v1",
+        "targetThread": "nested-resume-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      },
+      "boxed": {
+        "sessionId": "new-session",
+        "owner": "casey",
+        "at": 1892189448811,
+        "context": {
+          "kind": "resolved",
+          "nativeId": "account-thread"
+        }
+      }
+    },
+    "expected": {
+      "saved": {
+        "id": "new-session",
+        "pid": null,
+        "status": "stopped",
+        "currentTaskId": null,
+        "createdAt": 1892189448811,
+        "lastActivityAt": 1892189448811,
+        "workingDir": "/scratch/Émilie",
+        "owner": "casey",
+        "name": "Synthetic café \ud800",
+        "mode": "codex",
+        "codexConfig": {
+          "model": "old-model",
+          "reasoningEffort": "xhigh",
+          "dangerouslyBypassApprovals": false,
+          "animations": true,
+          "renderMode": "hybrid",
+          "resumeSessionId": "account-thread"
+        },
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        }
+      },
+      "recipe": {
+        "mode": "codex",
+        "workingDir": "/scratch/Émilie",
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        },
+        "configs": {
+          "codexConfig": {
+            "model": "old-model",
+            "resumeSessionId": "account-thread",
+            "reasoningEffort": "xhigh",
+            "dangerouslyBypassApprovals": false
+          }
+        }
+      },
+      "templateDigest": "92be0f08882fd80491c9af8ef5cb77ebd0fe3e135a7ea7b5b8ce0c83167eed00"
+    }
+  },
+  {
+    "request": {
+      "operation": "boxed",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "claude",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "resumeSessionId": "claude-session",
+        "subscriptionProfile": {
+          "id": "old-profile",
+          "label": "Old",
+          "provider": "anthropic"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "provider": "openai",
+        "profileId": "new-account",
+        "configDir": "/synthetic/account",
+        "realDir": "/synthetic/real",
+        "profile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        },
+        "isDefault": false
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "old-account",
+        "toAccount": "new-account",
+        "forceBusy": false,
+        "handoff": "Continue the original work."
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "anthropic-account-v1",
+        "targetProfile": "openai-account-v1",
+        "sourceThread": "conversation-chain-v1",
+        "targetThread": "nested-resume-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      },
+      "boxed": {
+        "sessionId": "new-session",
+        "owner": "casey",
+        "at": 1892189448811,
+        "context": {
+          "kind": "resolved",
+          "nativeId": null
+        }
+      }
+    },
+    "expected": {
+      "saved": {
+        "id": "new-session",
+        "pid": null,
+        "status": "stopped",
+        "currentTaskId": null,
+        "createdAt": 1892189448811,
+        "lastActivityAt": 1892189448811,
+        "workingDir": "/scratch/Émilie",
+        "owner": "casey",
+        "name": "Synthetic café \ud800",
+        "mode": "codex",
+        "codexConfig": {
+          "renderMode": "hybrid",
+          "dangerouslyBypassApprovals": true
+        },
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        }
+      },
+      "recipe": {
+        "mode": "codex",
+        "workingDir": "/scratch/Émilie",
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        },
+        "configs": {
+          "codexConfig": {
+            "dangerouslyBypassApprovals": true
+          }
+        }
+      },
+      "templateDigest": "67e724607bb8273475448bd8d0dad65f144643f53f4def34af4a5e2f8f675b89"
+    }
+  },
+  {
+    "request": {
+      "operation": "boxed",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "codex",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "resumeSessionId": "claude-session",
+        "subscriptionProfile": {
+          "id": "old-profile",
+          "label": "Old",
+          "provider": "anthropic"
+        },
+        "codexConfig": {
+          "model": "old-model",
+          "reasoningEffort": "xhigh",
+          "resumeSessionId": "account-thread",
+          "dangerouslyBypassApprovals": false,
+          "renderMode": "scrollback",
+          "animations": true,
+          "ignoredKey": "old-value"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "provider": "anthropic",
+        "profileId": "new-account",
+        "configDir": "/synthetic/account",
+        "realDir": "/synthetic/real",
+        "profile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "anthropic"
+        },
+        "isDefault": false
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "old-account",
+        "toAccount": "new-account",
+        "forceBusy": false,
+        "handoff": "Continue the original work."
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "openai-account-v1",
+        "targetProfile": "anthropic-account-v1",
+        "sourceThread": "nested-resume-v1",
+        "targetThread": "conversation-chain-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      },
+      "boxed": {
+        "sessionId": "new-session",
+        "owner": "casey",
+        "at": 1892189448811,
+        "context": {
+          "kind": "resolved",
+          "nativeId": null
+        }
+      }
+    },
+    "expected": {
+      "saved": {
+        "id": "new-session",
+        "pid": null,
+        "status": "stopped",
+        "currentTaskId": null,
+        "createdAt": 1892189448811,
+        "lastActivityAt": 1892189448811,
+        "workingDir": "/scratch/Émilie",
+        "owner": "casey",
+        "name": "Synthetic café \ud800",
+        "mode": "claude",
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "anthropic"
+        },
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit"
+      },
+      "recipe": {
+        "mode": "claude",
+        "workingDir": "/scratch/Émilie",
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "anthropic"
+        },
+        "configs": {}
+      },
+      "templateDigest": "07bd7ccfda612749df19e85188ac9be8c59ec21afc0d413dc18f76e86ba4793c"
+    }
+  },
+  {
+    "request": {
+      "operation": "boxed",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "codex",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "resumeSessionId": "claude-session",
+        "subscriptionProfile": {
+          "id": "old-profile",
+          "label": "Old",
+          "provider": "anthropic"
+        },
+        "codexConfig": {
+          "model": "old-model",
+          "reasoningEffort": "xhigh",
+          "resumeSessionId": "account-thread",
+          "dangerouslyBypassApprovals": false,
+          "renderMode": "scrollback",
+          "animations": true,
+          "ignoredKey": "old-value"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "provider": "openai",
+        "profileId": "new-account",
+        "configDir": "/synthetic/account",
+        "realDir": "/synthetic/real",
+        "profile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        },
+        "isDefault": false
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "old-account",
+        "toAccount": "new-account",
+        "forceBusy": true,
+        "handoff": "Continue the original work."
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "openai-account-v1",
+        "targetProfile": "openai-account-v1",
+        "sourceThread": "nested-resume-v1",
+        "targetThread": "nested-resume-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      },
+      "boxed": {
+        "sessionId": "new-session",
+        "owner": "casey",
+        "at": 1892189448811,
+        "context": {
+          "kind": "resolved",
+          "nativeId": null
+        }
+      }
+    },
+    "expected": {
+      "saved": {
+        "id": "new-session",
+        "pid": null,
+        "status": "stopped",
+        "currentTaskId": null,
+        "createdAt": 1892189448811,
+        "lastActivityAt": 1892189448811,
+        "workingDir": "/scratch/Émilie",
+        "owner": "casey",
+        "name": "Synthetic café \ud800",
+        "mode": "codex",
+        "codexConfig": {
+          "model": "old-model",
+          "reasoningEffort": "xhigh",
+          "dangerouslyBypassApprovals": false,
+          "animations": true,
+          "renderMode": "hybrid"
+        },
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        }
+      },
+      "recipe": {
+        "mode": "codex",
+        "workingDir": "/scratch/Émilie",
+        "subscriptionProfile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        },
+        "configs": {
+          "codexConfig": {
+            "model": "old-model",
+            "reasoningEffort": "xhigh",
+            "dangerouslyBypassApprovals": false
+          }
+        }
+      },
+      "templateDigest": "92be0f08882fd80491c9af8ef5cb77ebd0fe3e135a7ea7b5b8ce0c83167eed00"
+    }
+  },
+  {
+    "request": {
+      "operation": "launch",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "codex",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "resumeSessionId": "claude-session",
+        "subscriptionProfile": {
+          "id": "old-profile",
+          "label": "Old",
+          "provider": "anthropic"
+        },
+        "codexConfig": {
+          "model": "old-model",
+          "reasoningEffort": "xhigh",
+          "resumeSessionId": "account-thread",
+          "dangerouslyBypassApprovals": false,
+          "renderMode": "scrollback",
+          "animations": true,
+          "ignoredKey": "old-value"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "provider": "openai",
+        "configDir": "/synthetic/account",
+        "realDir": "/synthetic/real",
+        "profile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        },
+        "isDefault": false
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "old-account",
+        "toAccount": "new-account",
+        "forceBusy": false,
+        "handoff": "Continue the original work."
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "openai-account-v1",
+        "targetProfile": "openai-account-v1",
+        "sourceThread": "nested-resume-v1",
+        "targetThread": "nested-resume-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      }
+    },
+    "expected": {
+      "workingDir": "/scratch/Émilie",
+      "mode": "codex",
+      "name": "Synthetic café \ud800",
+      "employeeId": "casey",
+      "envOverrides": {
+        "CODEX_HOME": "/synthetic/account"
+      },
+      "codexConfig": {
+        "model": "old-model",
+        "reasoningEffort": "xhigh",
+        "dangerouslyBypassApprovals": false,
+        "animations": true,
+        "renderMode": "hybrid"
+      }
+    }
+  },
+  {
+    "request": {
+      "operation": "launch",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "claude",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "subscriptionProfile": {
+          "id": "old-profile",
+          "label": "Old",
+          "provider": "anthropic"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "provider": "anthropic",
+        "profileId": "new-account",
+        "configDir": "/synthetic/account",
+        "realDir": "/synthetic/real",
+        "profile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "anthropic"
+        },
+        "isDefault": false
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "old-account",
+        "toAccount": "new-account",
+        "forceBusy": false,
+        "handoff": "Continue the original work.",
+        "model": ""
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "anthropic-account-v1",
+        "targetProfile": "anthropic-account-v1",
+        "sourceThread": "conversation-chain-v1",
+        "targetThread": "conversation-chain-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      }
+    },
+    "expected": {
+      "subscriptionProfileId": "new-account",
+      "workingDir": "/scratch/Émilie",
+      "mode": "claude",
+      "name": "Synthetic café \ud800",
+      "employeeId": "casey",
+      "effort": "high",
+      "advisorModel": "claude-opus-5-5",
+      "model": ""
+    }
+  },
+  {
+    "request": {
+      "operation": "refresh-digest",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "claude",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "resumeSessionId": "claude-session",
+        "subscriptionProfile": {
+          "id": "old-profile",
+          "label": "Old",
+          "provider": "anthropic"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "provider": "anthropic",
+        "profileId": "new-account",
+        "configDir": "/synthetic/account",
+        "realDir": "/synthetic/real",
+        "profile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "anthropic"
+        },
+        "isDefault": false
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "old-account",
+        "toAccount": "new-account",
+        "forceBusy": false,
+        "handoff": "Continue the original work."
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "anthropic-account-v1",
+        "targetProfile": "anthropic-account-v1",
+        "sourceThread": "conversation-chain-v1",
+        "targetThread": "conversation-chain-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      }
+    },
+    "expected": "428a24fec57b05b8bbea00bb6ebfb033c6ece38ea8f2b00a3679eaf98fbc958b"
+  },
+  {
+    "request": {
+      "operation": "refresh-digest",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "codex",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "resumeSessionId": "claude-session",
+        "subscriptionProfile": {
+          "id": "old-profile",
+          "label": "Old",
+          "provider": "anthropic"
+        },
+        "codexConfig": {
+          "model": "old-model",
+          "reasoningEffort": "xhigh",
+          "resumeSessionId": "account-thread",
+          "dangerouslyBypassApprovals": false,
+          "renderMode": "scrollback",
+          "animations": true,
+          "ignoredKey": "old-value"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "provider": "openai",
+        "profileId": "new-account",
+        "configDir": "/synthetic/account",
+        "realDir": "/synthetic/real",
+        "profile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        },
+        "isDefault": false
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "old-account",
+        "toAccount": "new-account",
+        "forceBusy": false,
+        "handoff": "Continue the original work."
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "openai-account-v1",
+        "targetProfile": "openai-account-v1",
+        "sourceThread": "nested-resume-v1",
+        "targetThread": "nested-resume-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      }
+    },
+    "expected": "3c8ee2630f021d6772f995436e78bf8637ecc48f6b6c9799b9c8f3927649cd3a"
+  },
+  {
+    "request": {
+      "operation": "launch",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "codex",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "resumeSessionId": "claude-session",
+        "subscriptionProfile": {
+          "id": "old-profile",
+          "label": "Old",
+          "provider": "anthropic"
+        },
+        "codexConfig": {
+          "model": "old-model",
+          "reasoningEffort": "xhigh",
+          "resumeSessionId": "account-thread",
+          "dangerouslyBypassApprovals": false,
+          "renderMode": "scrollback",
+          "animations": true,
+          "ignoredKey": "old-value"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "provider": "openai",
+        "profileId": "new-account",
+        "configDir": "/synthetic/account",
+        "realDir": "/synthetic/real",
+        "profile": {
+          "id": "new-account",
+          "label": "Selected plan",
+          "provider": "openai"
+        },
+        "isDefault": false
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "new-account",
+        "toAccount": "new-account",
+        "forceBusy": false,
+        "handoff": "Continue the original work.",
+        "purpose": "runtime-refresh",
+        "runtimeDigest": "3c8ee2630f021d6772f995436e78bf8637ecc48f6b6c9799b9c8f3927649cd3a"
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "openai-account-v1",
+        "targetProfile": "openai-account-v1",
+        "sourceThread": "nested-resume-v1",
+        "targetThread": "nested-resume-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      }
+    },
+    "expected": {
+      "subscriptionProfileId": "old-profile",
+      "workingDir": "/scratch/Émilie",
+      "mode": "codex",
+      "name": "Synthetic café \ud800",
+      "employeeId": "casey",
+      "envOverrides": {
+        "CODEX_SELECT": "value"
+      },
+      "codexConfig": {
+        "model": "old-model",
+        "reasoningEffort": "xhigh",
+        "dangerouslyBypassApprovals": false,
+        "animations": true,
+        "renderMode": "hybrid"
+      }
+    }
+  },
+  {
+    "request": {
+      "operation": "launch",
+      "source": {
+        "id": "old-session",
+        "name": "Synthetic café \ud800",
+        "workingDir": "/scratch/Émilie",
+        "mode": "codex",
+        "model": "sonnet",
+        "effort": "high",
+        "advisorModel": "claude-opus-5-5",
+        "resumeSessionId": "claude-session",
+        "codexConfig": {
+          "model": "old-model",
+          "reasoningEffort": "xhigh",
+          "resumeSessionId": "account-thread",
+          "dangerouslyBypassApprovals": false,
+          "renderMode": "scrollback",
+          "animations": true,
+          "ignoredKey": "old-value"
+        }
+      },
+      "account": {
+        "id": "new-account",
+        "profileId": "new-account",
+        "provider": "openai"
+      },
+      "input": {
+        "id": "move",
+        "employeeId": "casey",
+        "sessionId": "old-session",
+        "fromAccount": "new-account",
+        "toAccount": "new-account",
+        "forceBusy": false,
+        "handoff": "Continue the original work.",
+        "purpose": "runtime-refresh",
+        "runtimeDigest": "79b5427768309b9b7ecde33089820b3cf7a704647d37b30d625a2af4e2eff95e"
+      },
+      "policy": {
+        "claudeMode": "dangerously-skip-permissions",
+        "allowedTools": "Read,Edit",
+        "envOverrides": {
+          "CODEX_HOME": "/synthetic/other-account",
+          "CODEX_SELECT": "value"
+        },
+        "niceConfig": {
+          "nice": 5
+        }
+      },
+      "registry": {
+        "sourceProfile": "openai-account-v1",
+        "targetProfile": "openai-account-v1",
+        "sourceThread": "nested-resume-v1",
+        "targetThread": "nested-resume-v1",
+        "envKeys": [
+          "CLAUDE_CONFIG_DIR"
+        ],
+        "envPrefixes": [
+          "CODEX_"
+        ],
+        "enabledModes": [
+          "claude",
+          "codex"
+        ]
+      }
+    },
+    "expected": {
+      "subscriptionProfileId": "new-account",
+      "workingDir": "/scratch/Émilie",
+      "mode": "codex",
+      "name": "Synthetic café \ud800",
+      "employeeId": "casey",
+      "envOverrides": {
+        "CODEX_SELECT": "value"
+      },
+      "codexConfig": {
+        "model": "old-model",
+        "reasoningEffort": "xhigh",
+        "dangerouslyBypassApprovals": false,
+        "animations": true,
+        "renderMode": "hybrid"
+      }
+    }
+  }
+]

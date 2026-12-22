@@ -5,23 +5,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DockerEmployeeContinuationError } from '../src/docker-employee-continuation.js';
 import {
+  DOCKER_NATIVE_PROVIDER_PROBE,
   DOCKER_PROVIDER_VIEW_NO_TOOLS,
   DOCKER_PROVIDER_VIEW_PROGRAM,
   DOCKER_PROVIDER_VIEW_TMUX,
 } from '../src/docker-employee-provider-view-native.js';
 import {
-  DOCKER_WORKER_TOOLS_LABEL,
   DOCKER_WORKER_TOOLS_PROBE_PROGRAM,
-  DOCKER_WORKER_TOOLS_PROBE_PURPOSE,
   probeWorkerTools,
   readWorkerToolsProbe,
   workerToolsProbeConfiguration,
   workerToolsProbeName,
 } from '../src/docker-worker-tools-probe.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 
 const image = 'sha256:' + 'e'.repeat(64),
   cid = 'c'.repeat(64),
-  name = 'reverie-boxed-tools-probe-' + 'e'.repeat(32);
+  name = 'reverie-boxed-tools-probe-' + 'e'.repeat(32),
+  purpose = 'boxed-worker-tools-probe-v1';
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => {
   for (const cleanup of cleanups.splice(0)) await cleanup();
@@ -38,8 +39,29 @@ function report(presence: Record<string, unknown>, tmux: Record<string, unknown>
 }
 
 describe('reading the probe of a laptop image', () => {
-  it('names the label the image builder writes', () => {
-    expect(DOCKER_WORKER_TOOLS_LABEL).toBe('org.reverie.worker-tools.manifest');
+  it('uses the native image qualification command for the v1 provider probe', () => {
+    expect(workerToolsProbeConfiguration(image, true)).toMatchObject({
+      Entrypoint: [DOCKER_NATIVE_PROVIDER_PROBE],
+      Cmd: ['probe-provider-tools'],
+      NetworkDisabled: true,
+      HostConfig: { ReadonlyRootfs: true, CapDrop: ['ALL'], SecurityOpt: ['no-new-privileges'] },
+    });
+  });
+
+  it('recognizes the image builder label through native image observation', async () => {
+    const client = 'b'.repeat(64);
+    const tools = 'a'.repeat(64);
+    const observed = await nativeOffice().officeObserveLaptopImage(
+      JSON.stringify({ imageId: image, clientManifestDigest: client }),
+      async (args) => args[1] === 'ls' ? image + '\n' : JSON.stringify([{
+        Id: image,
+        Config: { Labels: {
+          'org.reverie.worker-client.manifest': client,
+          'org.reverie.worker-tools.manifest': tools,
+        } },
+      }])
+    );
+    expect(JSON.parse(observed)).toEqual({ kind: 'labelled', toolsManifestDigest: tools, nativeProbe: false, planSource: false });
   });
 
   it('takes the presence read that answers and a tmux that gives its version for an image an agent can run in', () => {
@@ -159,7 +181,7 @@ describe('running the probe in a throwaway container', () => {
           Name: '/' + name,
           Image: image,
           State: state,
-          Config: { Labels: { 'org.reverie.purpose': DOCKER_WORKER_TOOLS_PROBE_PURPOSE } },
+          Config: { Labels: { 'org.reverie.purpose': purpose } },
         },
       ]);
     return {
@@ -205,7 +227,7 @@ describe('running the probe in a throwaway container', () => {
       Image: image,
       Entrypoint: ['/opt/reverie-worker-client/bin/node'],
       NetworkDisabled: true,
-      Labels: { 'org.reverie.purpose': DOCKER_WORKER_TOOLS_PROBE_PURPOSE },
+      Labels: { 'org.reverie.purpose': purpose },
     });
     const cmd = created!.Cmd as string[];
     expect(cmd.slice(0, 4)).toEqual(['--input-type=commonjs', '-e', DOCKER_WORKER_TOOLS_PROBE_PROGRAM, '--']);

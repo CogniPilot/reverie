@@ -1,15 +1,27 @@
+import { nativeOffice, type NativeTerminalCommand } from './owner-auth/native-module.js';
+import { MANAGED_CLAUDE_BRIEF } from './worker-client-paths.js';
 import { guardedCallback } from './utils/guarded-callback.js';
 import { DOCKER_CODEX_WORKSPACE_PROGRAM } from './docker-employee-codex-workspace.js';
 import { dockerPlanDestinationEnvironment, dockerPlanGeneration } from './docker-plan-install-data.js';
 import { DockerEmployeeProviderView } from './docker-employee-engine.js';
-import { DOCKER_PROVIDER_VIEW_ENV, DOCKER_PROVIDER_VIEW_PROGRAM, DOCKER_PROVIDER_VIEW_TMUX, dockerProviderSocketLabel, dockerProviderRuntimeArguments } from './docker-employee-provider-view-native.js';
+import { dockerProviderViewEnvironment, DOCKER_PROVIDER_VIEW_TMUX, dockerProviderProbeArguments, dockerProviderSocketLabel } from './docker-employee-provider-view-native.js';
 import { tmuxSourceCommands } from './tmux-source-command.js';
 import { BOXED_MODEL_SOCKET, takesBoxedModelEndpoint } from './docker-employee-local-model.js';
 import {DockerEmployeeProviderLaunch} from './docker-employee-provider-launch.js';
 import { DockerViewerPane, type DockerViewerCommand } from './docker-viewer-pane.js';
 import { ProviderLaunchPublication } from './provider-launch-publication.js';
-import { MuxSessionMetadataStore, type MuxMetadataPublicationStatus, type MuxMetadataReconciliation, type MuxMetadataIncidentSelector } from './mux-session-metadata-store.js';
-import {TerminalInputAttempt} from './terminal-input-outcome.js';
+import type { MuxMetadataPublicationStatus, MuxMetadataReconciliation, MuxMetadataIncidentSelector, MuxPublication } from './rust-front/mux-publication.js';
+import type { MuxRegistry } from './rust-front/mux-registry.js';
+import { terminalOwner, type TerminalOwner } from './rust-front/terminal-owner.js';
+import type { MuxReconciliation } from './rust-front/terminals.js';
+import type { MuxInputTicket } from './rust-front/terminal-attachments.js';
+import {
+  TmuxEffects,
+  type Effected,
+  type TreeProcess,
+  type ViewerClient,
+} from './rust-front/tmux-effects.js';
+import {TerminalInputAttempt, TerminalPaneRefusedError} from './terminal-input-outcome.js';
 import { cliConfigContent } from './cli-config-content.js';
 /**
  * @fileoverview tmux session manager for persistent Claude sessions.
@@ -36,20 +48,14 @@ import { cliConfigContent } from './cli-config-content.js';
 
 import { randomBytes } from 'node:crypto';
 import { pasteDeliveryEnabled, typeIntoOpencode } from './opencode-input.js';
-import { pastesInsteadOfKeys, typeAndSubmit, writeGateActive, writeGateOpen, writeGateTypedUnsent, type SubmitSettleIo, type TurnSignals } from './submit-settle.js';
+import { pastesInsteadOfKeys, typeAndSubmit, writeGateActive, writeGateOpen, writeGateTypedUnsent, type TurnSignals } from './submit-settle.js';
 import { EventEmitter } from 'node:events';
-import { collectDescendants } from './proc-tree.js';
-import { isSameProcess, parseLivePane, PANE_LIVENESS_FORMAT, readProcStat, resolveLivePaneTarget, signalDescendants } from './signal-target.js';
-import { execSync, exec, execFile, execFileSync } from 'node:child_process';
-import { promisify } from 'node:util';
+import { parseLivePane } from './signal-target.js';
 import { workerLaunchCommand, WorkerViewerEndpoint, WorkerViewerEndpointCustodyError } from './worker-execution.js';
-import { MuxMutationRefusedError, SAFE_MUX_NAME_PATTERN } from './mux-interface.js';
+import { MuxMutationRefusedError } from './mux-interface.js';
 
-const execAsync = promisify(exec);
-const execFileAsync = promisify(execFile);
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, resolve } from 'node:path';
 import {
   dataPath,
   DEFAULT_TMUX_SOCKET,
@@ -58,8 +64,6 @@ import {
   resolveTmuxSocketName,
 } from './config/instance.js';
 import {
-  ProcessStats,
-  PersistedRespawnConfig,
   getErrorMessage,
   DEFAULT_NICE_CONFIG,
   type PaneInfo,
@@ -82,13 +86,13 @@ import {
 } from './types.js';
 import { getCli } from './config/cli-registry/registry.js';
 import { renderClaudeLaunch } from './utils/claude-launch.js';
-import { missingCliMessage, resolveCliBinDir } from './utils/cli-resolver.js';
+import { missingCliMessage } from './utils/cli-resolver.js';
 import {
   buildSpawnCommandFromRegistry,
   configSetenvValues,
   legacyConfigForMode,
 } from './session-cli-registry-bridge.js';
-import type { CliEntry } from './config/cli-registry/types.js';
+import type { CliEntry, NewlineSequence } from './config/cli-registry/types.js';
 import {
   resolveStatusLineCliCommand,
   readPlanUsageTelemetryEnabled,
@@ -99,7 +103,6 @@ import {
   defaultRemoteCommandForMode,
   remoteLoginShellCommand,
   remoteSshTarget,
-  remoteTmuxSessionAlive,
 } from './remote-hosts.js';
 import {
   buildDockerBaseArgs,
@@ -121,52 +124,23 @@ import {
   SAFE_PATH_PATTERN,
   resolveLocalShell,
   loginShellArgs,
-  waitForProcessesExit,
 } from './utils/index.js';
 import type {
   TerminalMultiplexer,
   MuxInputOptions,
   MuxSession,
-  MuxSessionWithStats,
   CreateSessionOptions,
   RespawnPaneOptions,
   PaneCaptureOptions,
 } from './mux-interface.js';
-import {
-  decideReconnect,
-  advanceBackoff,
-  freshReconnectState,
-  resetReconnectState,
-  type RemoteReconnectState,
-} from './remote-reconnect.js';
 
 // ============================================================================
 // Timing Constants
 // ============================================================================
 
-import { EXEC_TIMEOUT_MS } from './config/exec-timeout.js';
-import { MAX_TEAMMATE_INPUT_ENTERS } from './config/terminal-limits.js';
 import { ensureDeepSeekStatusShim } from './deepseek-status-shim.js';
 
-/** How long a cached process snapshot stays usable. */
-const PROC_SNAPSHOT_TTL_MS = 2000;
-
-/**
- * How long the kill path waits for a fresh snapshot before giving up on it.
- * Shorter than EXEC_TIMEOUT_MS on purpose: killSession has two further strategies
- * (process group, tmux kill-session) and must reach them even when `ps` is wedged.
- */
-const PROC_SNAPSHOT_WAIT_MS = 1500;
 import { DEFAULT_TMUX_HISTORY_LIMIT, DEFAULT_TERMINAL_BUFFER_MAX_BYTES } from './config/terminal-history.js';
-
-/**
- * Extra stdout headroom for the full-history `capture-pane` child process on
- * top of the consumer's byte cap: raw scrollback carries per-line SGR/ANSI
- * overhead that the route pipeline strips before applying its cap, so the
- * capture must be allowed to exceed the final payload size.
- */
-const FULL_HISTORY_CAPTURE_SLACK_BYTES = 8 * 1024 * 1024;
-const MAX_CONCURRENT_PANE_CAPTURES = 4;
 
 /** Delay after tmux session creation — enough for detached tmux to be queryable */
 const TMUX_CREATION_WAIT_MS = 100;
@@ -176,57 +150,17 @@ const GET_PID_MAX_RETRIES = 5;
 const GET_PID_RETRY_MS = 200;
 
 /**
- * How long killSession gives a pane's children to exit on SIGTERM before it
- * re-scans and SIGKILLs. A deadline, not a sleep (see utils/process-exit-wait.ts).
- */
-const TMUX_KILL_WAIT_MS = 200;
-
-/** How long the pane's process group gets to exit on SIGTERM before SIGKILL. Also a deadline. */
-const GRACEFUL_SHUTDOWN_WAIT_MS = 100;
-
-/** How long killSession waits for every process it signalled to be gone before it warns. */
-const KILL_VERIFY_TIMEOUT_MS = 2000;
-
-/** Default stats collection interval (2 seconds) */
-const DEFAULT_STATS_INTERVAL_MS = 2000;
-
-/**
  * How often the pane-exit watcher re-reads every pane on the socket. The
- * watcher owns this cadence: it does NOT ride `startStatsCollection()`, whose
+ * watcher owns this cadence: it does NOT ride the process-statistics sampler, whose
  * lifetime a browser panel controls (see {@link TmuxManager.startPaneExitWatcher}).
- * Matched to the stats cadence above because both cost one batched tmux read.
+ * Matched to the statistics cadence because both cost one batched tmux read.
  * ⚠ It does NOT bound a read: EXEC_TIMEOUT_MS is 5000 ms, so a slow read can
- * outlive two ticks, which is exactly why `paneExitReadInFlight` exists.
+ * outlive two ticks, so the native tracker admits just one outstanding read.
  */
 const DEFAULT_PANE_EXIT_INTERVAL_MS = 2000;
 
-/** Default remote-reconnect watcher poll interval (5 seconds) — COD-108 */
-const DEFAULT_REMOTE_RECONNECT_INTERVAL_MS = 5000;
-
-/** Stable cwd for tmux server/pane launch; actual session cwd is reached inside the pane. */
-const TMUX_LAUNCH_CWD = '/tmp';
-
 /** Claude Code native macOS recommendation for avoiding low nofile startup failures. */
 export const CLAUDE_CODE_NOFILE_LIMIT = 2147483646;
-
-/**
- * SAFETY: Test mode detection.
- * When running under vitest (VITEST env var is set automatically),
- * ALL tmux shell commands are disabled. TmuxManager becomes a pure
- * in-memory mock that cannot interact with real tmux sessions.
- *
- * This makes it PHYSICALLY IMPOSSIBLE for any test to:
- * - Kill a tmux session
- * - Create a tmux session
- * - Send input to a tmux session
- * - Discover/reconcile real tmux sessions
- * - Read/write ~/.reverie/mux-sessions.json
- */
-const IS_TEST_MODE = !!process.env.VITEST;
-let boxedRecordingPid = 100_000;
-
-/** Path to persisted mux session metadata */
-const MUX_SESSIONS_FILE = dataPath('mux-sessions.json');
 
 /** Copy launch DATA before awaits while retaining the actual private owners/callbacks. */
 function captureLaunchOptions<T extends CreateSessionOptions | RespawnPaneOptions>(options: T): T {
@@ -269,52 +203,9 @@ interface PaneMutation {
   release(): void;
 }
 
-/**
- * COD-108 kill-switch: `remoteAutoReconnect` app setting (default ON). Read at
- * call time (like headroom routing) so a settings change takes effect without a
- * restart. Absent/non-boolean ⇒ true (feature on).
- */
-function isRemoteAutoReconnectEnabled(): boolean {
-  try {
-    const s = JSON.parse(readFileSync(dataPath('settings.json'), 'utf8')) as Record<string, unknown>;
-    return typeof s.remoteAutoReconnect === 'boolean' ? s.remoteAutoReconnect : true;
-  } catch {
-    return true;
-  }
-}
-
-/** Regex to validate tmux pane targets (e.g., "%0", "%1", "0", "1") */
-const SAFE_PANE_TARGET_PATTERN = /^(%\d+|\d+)$/;
-
 /** Dedicated tmux socket for new Reverie-owned sessions (instance-scoped:
  *  `reverie` for prod, `reverie-beta` on the beta branch). */
 const DEFAULT_REVERIE_TMUX_SOCKET = DEFAULT_TMUX_SOCKET;
-
-/**
- * Separator used in `tmux list-panes -F` output between session name and pid.
- *
- * Must NOT be a backslash-escape (e.g. `\t`, `\n`): under non-tty execution
- * contexts (launchd on macOS, systemd without TTYPath) tmux can emit such
- * escapes as the literal two characters `\` + letter rather than the control
- * byte, breaking the parser and causing every tracked session to be classified
- * as dead — which wipes state.json on restart. '|' is passed through verbatim
- * in every environment and is rejected by tmux's own session-name validation,
- * so it cannot appear inside `#{session_name}` and cause a false split.
- */
-const PANE_LIST_SEP = '|';
-
-/**
- * Format string for `tmux list-panes -F`. Keep in sync with {@link parsePaneRows}.
- *
- * The three `pane_dead*` fields carry the agent-exit signal of Ark0N/Codeman#446.
- * Appending them is backward compatible in both directions. A tmux that does not
- * know a variable substitutes the empty string rather than failing, which is how
- * tmux 3.2a answers `#{pane_dead_signal}` (added in 3.4), and the parser reads a
- * short row as "pid known, deadness unknown" rather than discarding it.
- */
-const PANE_LIST_FORMAT =
-  `#{session_name}${PANE_LIST_SEP}#{pane_pid}` +
-  `${PANE_LIST_SEP}#{pane_dead}${PANE_LIST_SEP}#{pane_dead_status}${PANE_LIST_SEP}#{pane_dead_signal}`;
 
 /**
  * 构建 pane 启动前的 nofile 修复命令。
@@ -327,193 +218,6 @@ const PANE_LIST_FORMAT =
 export function buildNofileLimitCommand(targetLimit = CLAUDE_CODE_NOFILE_LIMIT): string {
   const safeLimit = Number.isSafeInteger(targetLimit) && targetLimit > 0 ? targetLimit : CLAUDE_CODE_NOFILE_LIMIT;
   return `ulimit -Sn ${safeLimit} 2>/dev/null || ulimit -n ${safeLimit} 2>/dev/null || true`;
-}
-
-/** One pane of one tmux session, as {@link parsePaneRows} reads it off the wire. */
-export interface PaneRow {
-  /** tmux session this pane belongs to. Repeats once per pane of a split session. */
-  sessionName: string;
-  /** `#{pane_pid}` — the process tmux started in the pane. */
-  pid: number;
-  /** `#{pane_dead}` — true for 1, false for 0, undefined when tmux said nothing. */
-  dead?: boolean;
-  /** `#{pane_dead_status}` — the exit code, absent when tmux reported none. */
-  exitStatus?: number;
-  /** `#{pane_dead_signal}` — the killing signal, absent before tmux 3.4 and when unsignalled. */
-  exitSignal?: number;
-}
-
-/**
- * One pane-exit reading, with the pane pid that produced it.
- *
- * The pid never leaves this module. It is what distinguishes "the same dead
- * pane, seen again" from "a second command in the same pane that also exited
- * with the same status", so the `at` stamp can hold across the first and must
- * not across the second. {@link PaneExit} itself stays free of it: the pid on
- * the session record is the attach client's, and a second pid there would
- * invite exactly the confusion Ark0N/Codeman#446 is about.
- */
-export interface PaneExitObservation {
-  /** `#{pane_pid}` of the pane this reading came from. */
-  panePid: number;
-  /** What to publish on the session record. */
-  exit: PaneExit;
-}
-
-/**
- * A {@link PaneExitObservation} as the manager stores it, with a count of the
- * authoritative reads that have seen this same exit. The count is what lets
- * the exited-agent sweep act only on a death that more than one read agreed on
- * (`CLEAN_EXIT_CONFIRMING_READS` in `pane-exit-sweep.ts`). A failed or skipped
- * read never reaches {@link TmuxManager.applyPaneExits}, so it neither raises
- * the count nor resets it.
- */
-interface TrackedPaneExit extends PaneExitObservation {
-  /** Authoritative reads that saw this exit, counting the first. */
-  reads: number;
-}
-
-/** Read one optional numeric field; a blank or non-numeric value is "not reported". */
-function paneField(fields: string[], index: number): number | undefined {
-  const raw = fields[index];
-  if (raw === undefined || raw === '') return undefined;
-  const value = parseInt(raw, 10);
-  return Number.isNaN(value) ? undefined : value;
-}
-
-/**
- * Parse the output of `tmux list-panes -a -F` under {@link PANE_LIST_FORMAT}
- * into one row per pane, in tmux's own order. Exported for unit testing.
- *
- * - Skips empty lines and lines without the separator.
- * - Skips entries with a non-numeric pid or empty name.
- * - Leaves every field after the pid undefined when it is blank or absent, so a
- *   row from an older tmux still yields its pid.
- */
-export function parsePaneRows(output: string): PaneRow[] {
-  const rows: PaneRow[] = [];
-  for (const line of output.split('\n')) {
-    if (!line) continue;
-    if (!line.includes(PANE_LIST_SEP)) continue;
-    const fields = line.split(PANE_LIST_SEP);
-    const sessionName = fields[0];
-    const pid = parseInt(fields[1] ?? '', 10);
-    if (!sessionName || Number.isNaN(pid)) continue;
-    const deadFlag = fields[2];
-    rows.push({
-      sessionName,
-      pid,
-      dead: deadFlag === '1' ? true : deadFlag === '0' ? false : undefined,
-      exitStatus: paneField(fields, 3),
-      exitSignal: paneField(fields, 4),
-    });
-  }
-  return rows;
-}
-
-/**
- * Decide, from every pane tmux listed, which tmux sessions have an exited agent.
- * Exported for unit testing. Returns one entry per session with a known answer;
- * a session absent from the map is UNKNOWN, which must never render as alive.
- *
- * Two rules make a positive answer trustworthy:
- *
- * A session answers only when tmux listed EXACTLY ONE pane for it. Reverie
- * creates one pane per session and `isPaneDead()` reads one pane, so a session
- * the user has split by hand has no single "the agent" to report on, and
- * guessing which of its panes speaks for the session could report a live
- * session as exited.
- *
- * A pane answers only when `#{pane_dead}` said 1 or 0. An empty field is a tmux
- * that did not answer, not a live pane.
- *
- * `status` and `signal` stay absent when tmux did not report them. Measured on
- * tmux 3.2a, a SIGKILLed pane reports neither, so folding an absent status into
- * 0 would turn an unexplained death into a clean exit.
- */
-export function derivePaneExits(rows: PaneRow[], now: number): Map<string, PaneExitObservation> {
-  const panesPerSession = new Map<string, number>();
-  for (const row of rows) {
-    panesPerSession.set(row.sessionName, (panesPerSession.get(row.sessionName) ?? 0) + 1);
-  }
-  const exits = new Map<string, PaneExitObservation>();
-  for (const row of rows) {
-    if (panesPerSession.get(row.sessionName) !== 1) continue;
-    if (row.dead !== true) continue;
-    exits.set(row.sessionName, {
-      panePid: row.pid,
-      exit: {
-        ...(row.exitStatus !== undefined ? { status: row.exitStatus } : {}),
-        ...(row.exitSignal !== undefined ? { signal: row.exitSignal } : {}),
-        at: now,
-      },
-    });
-  }
-  return exits;
-}
-
-/**
- * Could any of these tmux sessions ever produce a pane-exit answer? Exported
- * for unit testing.
- *
- * Mirrors `Session.paneExitApplies`, which is where the rule is enforced. A
- * remote session's local pane holds the ssh client, a docker case's holds a
- * `docker exec` into the container's own tmux, and a record rebuilt from the
- * socket carries no provenance at all, so the session end forces all three to
- * UNKNOWN whatever tmux reports. A tick that sees only those has nothing to
- * learn, and `refreshPaneExits()` skips its tmux read rather than paying for
- * the answer.
- *
- * ⚠ This gates the READ, never the watcher. The watcher is always-on by
- * design (see {@link TmuxManager.startPaneExitWatcher}), so it keeps ticking
- * with nothing to observe and picks the read straight back up as soon as one
- * local session exists.
- */
-export function hasObservablePaneSession(sessions: Iterable<MuxSession>): boolean {
-  for (const session of sessions) {
-    if (session.remote) continue;
-    if (session.docker) continue;
-    if (session.discovered === true) continue;
-    return true;
-  }
-  return false;
-}
-
-/**
- * Resolve a target pane id from `tmux list-panes -F '#{pane_id}:#{pane_active}'`.
- * Prefers the active pane and falls back to the first valid pane.
- */
-export function resolveTmuxPaneTarget(muxName: string, paneTarget?: string): string | null {
-  if (!isValidMuxName(muxName)) {
-    return null;
-  }
-  if (paneTarget === undefined || paneTarget === 'active') {
-    return muxName;
-  }
-  if (!SAFE_PANE_TARGET_PATTERN.test(paneTarget)) {
-    return null;
-  }
-  return `${muxName}.${paneTarget}`;
-}
-
-/**
- * The `send-keys` arguments that type `input` into a pane. Keystrokes arrive a chunk at a time from
- * a terminal: each piece of text goes in literally, spaces included, and each carriage return is its
- * own Enter, in order. Line feeds are dropped. Undefined when the input has more than
- * MAX_TEAMMATE_INPUT_ENTERS carriage returns: each command is a synchronous tmux call, so such an input
- * is refused whole, before anything is sent.
- */
-export function paneSendKeysArgs(input: string): string[] | undefined {
-  if ((input.match(/\r/g)?.length ?? 0) > MAX_TEAMMATE_INPUT_ENTERS) return undefined;
-  const args: string[] = [];
-  input
-    .replace(/\n/g, '')
-    .split('\r')
-    .forEach((text, index) => {
-      if (index > 0) args.push('Enter');
-      if (text) args.push(`-l ${shellescape(text)}`);
-    });
-  return args;
 }
 
 /**
@@ -531,452 +235,6 @@ export function resolveActivePaneTarget(output: string): string | null {
   return null;
 }
 
-type GraphemeSegmenter = {
-  segment(input: string): Iterable<{ segment: string }>;
-};
-
-const GRAPHEME_SEGMENTER: GraphemeSegmenter | null = (() => {
-  try {
-    const Segmenter = (
-      Intl as typeof Intl & {
-        Segmenter?: new (locale?: string, options?: { granularity: 'grapheme' }) => GraphemeSegmenter;
-      }
-    ).Segmenter;
-    return Segmenter ? new Segmenter(undefined, { granularity: 'grapheme' }) : null;
-  } catch {
-    return null;
-  }
-})();
-
-function findEscapeEnd(text: string, start: number): number {
-  const type = text[start + 1];
-  if (type === '[') {
-    for (let i = start + 2; i < text.length; i++) {
-      const code = text.charCodeAt(i);
-      if (code >= 0x40 && code <= 0x7e) return i;
-    }
-    return text.length - 1;
-  }
-
-  if (type === ']') {
-    for (let i = start + 2; i < text.length; i++) {
-      if (text.charCodeAt(i) === 0x07) return i;
-      if (text[i] === '\x1b' && text[i + 1] === '\\') return i + 1;
-    }
-    return text.length - 1;
-  }
-
-  if (type === 'P' || type === '^' || type === '_' || type === 'X') {
-    for (let i = start + 2; i < text.length; i++) {
-      if (text.charCodeAt(i) === 0x07) return i;
-      if (text[i] === '\x1b' && text[i + 1] === '\\') return i + 1;
-    }
-    return text.length - 1;
-  }
-
-  return Math.min(start + 1, text.length - 1);
-}
-
-function sanitizePaneLineStyles(line: string): string {
-  let result = '';
-  for (let i = 0; i < line.length; i++) {
-    if (line[i] !== '\x1b') {
-      result += line[i];
-      continue;
-    }
-
-    const end = findEscapeEnd(line, i);
-    const sequence = line.slice(i, end + 1);
-    if (isSgrSequence(sequence)) {
-      result += sequence;
-    }
-    i = end;
-  }
-  return result;
-}
-
-function isSgrSequence(sequence: string): boolean {
-  return (
-    sequence.length >= 3 &&
-    sequence.charCodeAt(0) === 27 &&
-    sequence[1] === '[' &&
-    sequence.endsWith('m') &&
-    /^[0-9;:]*$/.test(sequence.slice(2, -1))
-  );
-}
-
-function isZeroWidthCodePoint(codePoint: number): boolean {
-  return (
-    codePoint === 0x00ad ||
-    codePoint === 0x034f ||
-    codePoint === 0x061c ||
-    codePoint === 0x115f ||
-    codePoint === 0x1160 ||
-    codePoint === 0x17b4 ||
-    codePoint === 0x17b5 ||
-    codePoint === 0x180e ||
-    codePoint === 0x200b ||
-    codePoint === 0x200c ||
-    codePoint === 0x200d ||
-    codePoint === 0x2060 ||
-    codePoint === 0xfeff ||
-    (codePoint >= 0x0300 && codePoint <= 0x036f) ||
-    (codePoint >= 0x0483 && codePoint <= 0x0489) ||
-    (codePoint >= 0x0591 && codePoint <= 0x05bd) ||
-    codePoint === 0x05bf ||
-    (codePoint >= 0x05c1 && codePoint <= 0x05c2) ||
-    (codePoint >= 0x05c4 && codePoint <= 0x05c5) ||
-    codePoint === 0x05c7 ||
-    (codePoint >= 0x0610 && codePoint <= 0x061a) ||
-    (codePoint >= 0x064b && codePoint <= 0x065f) ||
-    codePoint === 0x0670 ||
-    (codePoint >= 0x06d6 && codePoint <= 0x06dc) ||
-    (codePoint >= 0x06df && codePoint <= 0x06e4) ||
-    (codePoint >= 0x06e7 && codePoint <= 0x06e8) ||
-    (codePoint >= 0x06ea && codePoint <= 0x06ed) ||
-    codePoint === 0x0711 ||
-    (codePoint >= 0x0730 && codePoint <= 0x074a) ||
-    (codePoint >= 0x07a6 && codePoint <= 0x07b0) ||
-    (codePoint >= 0x07eb && codePoint <= 0x07f3) ||
-    (codePoint >= 0x0816 && codePoint <= 0x0819) ||
-    (codePoint >= 0x081b && codePoint <= 0x0823) ||
-    (codePoint >= 0x0825 && codePoint <= 0x0827) ||
-    (codePoint >= 0x0829 && codePoint <= 0x082d) ||
-    (codePoint >= 0x0859 && codePoint <= 0x085b) ||
-    (codePoint >= 0x08d3 && codePoint <= 0x08e1) ||
-    (codePoint >= 0x08e3 && codePoint <= 0x0902) ||
-    (codePoint >= 0x093a && codePoint <= 0x093c) ||
-    codePoint === 0x094d ||
-    (codePoint >= 0x0951 && codePoint <= 0x0957) ||
-    (codePoint >= 0x0962 && codePoint <= 0x0963) ||
-    (codePoint >= 0x1ab0 && codePoint <= 0x1aff) ||
-    (codePoint >= 0x1dc0 && codePoint <= 0x1dff) ||
-    (codePoint >= 0x20d0 && codePoint <= 0x20ff) ||
-    (codePoint >= 0xfe00 && codePoint <= 0xfe0f) ||
-    (codePoint >= 0xfe20 && codePoint <= 0xfe2f) ||
-    (codePoint >= 0xe0100 && codePoint <= 0xe01ef)
-  );
-}
-
-function isWideCodePoint(codePoint: number): boolean {
-  return (
-    codePoint >= 0x1100 &&
-    (codePoint <= 0x115f ||
-      codePoint === 0x2329 ||
-      codePoint === 0x232a ||
-      (codePoint >= 0x2e80 && codePoint <= 0xa4cf && codePoint !== 0x303f) ||
-      (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
-      (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
-      (codePoint >= 0xfe10 && codePoint <= 0xfe19) ||
-      (codePoint >= 0xfe30 && codePoint <= 0xfe6f) ||
-      (codePoint >= 0xff00 && codePoint <= 0xff60) ||
-      (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
-      (codePoint >= 0x1f300 && codePoint <= 0x1faff) ||
-      (codePoint >= 0x20000 && codePoint <= 0x3fffd))
-  );
-}
-
-function nextGrapheme(text: string, start: number): { value: string; nextIndex: number } {
-  if (GRAPHEME_SEGMENTER) {
-    const iterator = GRAPHEME_SEGMENTER.segment(text.slice(start))[Symbol.iterator]();
-    const next = iterator.next();
-    if (!next.done && next.value.segment) {
-      return { value: next.value.segment, nextIndex: start + next.value.segment.length };
-    }
-  }
-
-  const first = text.codePointAt(start);
-  if (first === undefined) return { value: '', nextIndex: start + 1 };
-  let value = String.fromCodePoint(first);
-  let nextIndex = start + value.length;
-  while (nextIndex < text.length) {
-    const codePoint = text.codePointAt(nextIndex);
-    if (codePoint === undefined || !isZeroWidthCodePoint(codePoint)) break;
-    const mark = String.fromCodePoint(codePoint);
-    value += mark;
-    nextIndex += mark.length;
-  }
-  return { value, nextIndex };
-}
-
-function terminalCellWidth(grapheme: string): number {
-  let hasVisible = false;
-  let hasWide = false;
-  for (let i = 0; i < grapheme.length; i++) {
-    const codePoint = grapheme.codePointAt(i);
-    if (codePoint === undefined) continue;
-    if (codePoint > 0xffff) i++;
-    if (isZeroWidthCodePoint(codePoint) || codePoint < 0x20 || (codePoint >= 0x7f && codePoint < 0xa0)) {
-      continue;
-    }
-    hasVisible = true;
-    if (isWideCodePoint(codePoint)) hasWide = true;
-  }
-  if (!hasVisible) return 0;
-  return hasWide ? 2 : 1;
-}
-
-function truncatePaneLineByVisibleColumns(line: string, maxColumns: number): string {
-  let result = '';
-  let visibleColumns = 0;
-  let sawSgr = false;
-
-  for (let i = 0; i < line.length; i++) {
-    if (line[i] === '\x1b') {
-      const end = findEscapeEnd(line, i);
-      const sequence = line.slice(i, end + 1);
-      if (isSgrSequence(sequence)) {
-        result += sequence;
-        sawSgr = true;
-      }
-      i = end;
-      continue;
-    }
-
-    const grapheme = nextGrapheme(line, i);
-    const width = terminalCellWidth(grapheme.value);
-    if (width === 0) {
-      result += grapheme.value;
-    } else if (visibleColumns + width <= maxColumns) {
-      result += grapheme.value;
-      visibleColumns += width;
-    } else {
-      break;
-    }
-    i = grapheme.nextIndex - 1;
-    if (visibleColumns >= maxColumns) {
-      continue;
-    }
-  }
-
-  if (sawSgr) {
-    result += '\x1b[0m';
-  }
-  return result;
-}
-
-/**
- * Normalize scrollback line endings to `\r\n` so a fresh xterm replays each line
- * at column 0 (COD-138).
- *
- * `capture-pane -p -e -S -` (full-history capture) joins scrollback rows with a
- * BARE `\n`. The browser xterm is created with the default `convertEol: false`
- * (correct for the live PTY stream, which already carries real `\r\n`), so a bare
- * `\n` drops a row without returning the cursor to column 0. Replaying that raw
- * buffer on a full page reload makes every line start one column further right —
- * the diagonal "staircase". The visible/tab-switch path avoids this by repainting
- * each row with an absolute cursor CSI (`formatPaneSnapshot`); the full-history
- * path returns raw scrollback, so it must be CRLF-normalized here.
- *
- * `\r?\n → \r\n` is idempotent on already-CRLF input and leaves a lone `\r` (an
- * intentional in-line column reset / overwrite) untouched.
- */
-export function normalizeScrollbackEol(buffer: string): string {
-  return buffer.replace(/\r?\n/g, '\r\n');
-}
-
-/** `capture-pane -p` text as rows: tmux ends it with one `\n`, and '' has none. */
-function captureRows(text: string): string[] {
-  return text === '' ? [] : text.replace(/\n$/, '').split('\n');
-}
-
-/**
- * Least overlap that places a frame in a screen: rows compared, and how many
- * of them hold text. A placement too LOW repeats the rows between the true one
- * and it, so a short overlap (one `$` or `❯` row, a rule line) is not trusted:
- * past this, the plain join, which can only lose rows, is the safer answer.
- */
-const FRAME_MATCH_MIN_ROWS = 3;
-const FRAME_MATCH_MIN_CONTENT_ROWS = 2;
-
-/**
- * A captured row as plain text: escape sequences (SGR, OSC 8 links) and
- * trailing blanks dropped. Two tmuxes render the same cell content, but need
- * not encode its attributes the same way.
- */
-function capturedRowText(row: string): string {
-  // eslint-disable-next-line no-control-regex
-  return row.replace(/\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g, '').trimEnd();
-}
-
-/**
- * Where a later frame of the same pane begins among the rows of an earlier
- * screen capture, or -1 when that cannot be told.
- *
- * The frame's top rows must equal the screen's rows from that index on, as
- * text. Two rows are left out of the comparison: the screen's trailing blank
- * rows (output after the screen read fills them in the frame) and its last
- * content row (output in flight may have finished it since). Every compared
- * row must match, the overlap must reach FRAME_MATCH_MIN_ROWS rows with
- * FRAME_MATCH_MIN_CONTENT_ROWS of them non-blank, and the SMALLEST index wins,
- * so a block that merely repeats further down is only chosen when nothing
- * above it matches. A row that changed between the two reads (a spinner, a
- * clock) fails the true placement; the minimum keeps a lower one from being
- * taken on a row or two that happen to be equal.
- *
- * An agent TUI mid-turn (Claude Code, codex, opencode) is not placed: it keeps
- * a live region (spinner, composer, footer) pinned to the bottom and inserts new
- * rows above it, so the frame is not a shifted copy of the screen and the
- * comparison down to the screen's last content row fails. The caller then falls
- * back to the plain join. A plain shell places, unless the frame starts on the
- * second half of a wrapped line: -J holds that line as one screen row, so it
- * matches nothing and the plain join applies too.
- */
-export function findFrameInScreen(screenRows: string[], frameRows: string[]): number {
-  const screen = screenRows.map(capturedRowText);
-  const frame = frameRows.map(capturedRowText);
-  let lastContent = screen.length - 1;
-  while (lastContent >= 0 && screen[lastContent] === '') lastContent--;
-  for (let start = 0; start < lastContent; start++) {
-    const overlap = Math.min(lastContent - start, frame.length);
-    if (overlap < FRAME_MATCH_MIN_ROWS) break; // only shrinks from here on
-    let matches = true;
-    let contentRows = 0;
-    for (let k = 0; k < overlap && matches; k++) {
-      if (screen[start + k] !== frame[k]) matches = false;
-      else if (frame[k] !== '') contentRows++;
-    }
-    if (matches && contentRows >= FRAME_MATCH_MIN_CONTENT_ROWS) return start;
-  }
-  return -1;
-}
-
-/**
- * Put scrollback rows read elsewhere (`PaneCaptureOptions.scrollbackOverride`)
- * above a visible-frame capture, as one capture in tmux's own shape: rows joined
- * by a bare `\n`. Undefined or empty scrollback leaves the frame as it is.
- *
- * `screen` is that other pane's screen, read right after its scrollback. The
- * frame is captured later, so rows can have scrolled out of it in between, and
- * a frame showing part of a taller screen starts below that screen's top.
- * Either way the screen rows above the frame's first row are in neither the
- * scrollback nor the frame, so they go between the two. When the frame cannot
- * be placed in the screen ({@link findFrameInScreen}), the join is the plain
- * scrollback-over-frame one.
- */
-export function joinScrollbackAndFrame(scrollback: string | undefined, frame: string, screen?: string): string {
-  let above = scrollback ? captureRows(scrollback) : [];
-  if (screen) {
-    const screenRows = captureRows(screen);
-    const frameStart = findFrameInScreen(screenRows, captureRows(frame));
-    if (frameStart > 0) {
-      // The remote screen is a capture of its own too, encoded from the default
-      // state: the history's last row must not leave its attributes active.
-      if (above.length > 0) above[above.length - 1] += '\x1b[0m';
-      above = above.concat(screenRows.slice(0, frameStart));
-    }
-  }
-  // Separate captures: tmux encodes the frame relative to the DEFAULT state, so
-  // the rows above it must not leave their attributes active.
-  return above.length > 0 ? `${above.join('\n')}\x1b[0m\n${frame}` : frame;
-}
-
-/** Pane geometry and caret position, as `display-message` reports them. */
-interface PaneCursorGeometry {
-  cols: number;
-  rows: number;
-  cursorX: number;
-  cursorY: number;
-  /**
-   * `#{history_size}`: rows tmux holds ABOVE the visible frame, i.e. what a
-   * full-history capture can add. Absent when the query did not return it.
-   * Optional and validated on its own, so a bad value never voids the caret.
-   */
-  historyLines?: number;
-  /** Whether the pane is in the alternate screen (`#{alternate_on}`), when tmux reported it. */
-  alternateOn?: boolean;
-}
-
-/**
- * Read the pane's cursor and size, or null when tmux cannot say.
- *
- * The four geometry fields are validated together: a caller that gets a value
- * back can place a caret with it, and one that gets null must not try. The
- * optional fifth and sixth fields, the history depth and the alternate-screen
- * flag, are only informational, so a bad one is dropped rather than
- * discarding a good caret.
- */
-export function queryPaneCursor(run: () => string): PaneCursorGeometry | null {
-  let raw: string;
-  try {
-    raw = run().trim();
-  } catch (cursorErr) {
-    console.error('[TmuxManager] Failed to query pane cursor after capture:', cursorErr);
-    return null;
-  }
-  const [cursorX, cursorY, cols, rows, historyLines, alternateOn] = raw
-    .split(/\s+/)
-    .map((value) => parseInt(value, 10));
-  if (
-    !Number.isFinite(cursorX) ||
-    !Number.isFinite(cursorY) ||
-    !Number.isFinite(cols) ||
-    !Number.isFinite(rows) ||
-    cursorX < 0 ||
-    cursorY < 0 ||
-    cols <= 0 ||
-    rows <= 0
-  ) {
-    return null;
-  }
-  const geometry: PaneCursorGeometry = { cols, rows, cursorX, cursorY };
-  if (Number.isFinite(historyLines) && historyLines >= 0) geometry.historyLines = historyLines;
-  if (alternateOn === 0 || alternateOn === 1) geometry.alternateOn = alternateOn === 1;
-  return geometry;
-}
-
-/** SGR attributes, which is all `capture-pane -e` emits. */
-// eslint-disable-next-line no-control-regex
-const CAPTURE_STYLE_SEQUENCE = /\x1b\[[0-9;:]*m/g;
-
-/** Whether a capture holds anything a reader would see, styles discounted. */
-export function hasVisibleContent(capture: string): boolean {
-  return /\S/.test(capture.replace(CAPTURE_STYLE_SEQUENCE, ''));
-}
-
-/**
- * Put the caret back where the pane has it, counting UP from the bottom of what
- * was just replayed.
- *
- * Relative rather than absolute (`CUP`) on purpose. `\x1b[<row>;<col>H` numbers
- * rows from the top of the browser's screen, so it only lands correctly while
- * the browser's row count equals the pane's — and it need not, because
- * `resizeWindow` fires its tmux resize without waiting, so a capture can be
- * taken before a requested resize has been applied. Counting up from the last
- * replayed row is anchored to the content instead, which is the thing both ends
- * genuinely share.
- */
-export function formatCursorRestore(geometry: PaneCursorGeometry): string {
-  const up = Math.max(0, geometry.rows - 1 - geometry.cursorY);
-  const right = Math.max(0, geometry.cursorX);
-  // `\r` first so the column is known: the replay leaves the caret wherever the
-  // last row's text ended.
-  return `${up > 0 ? `\x1b[${up}A` : ''}\r${right > 0 ? `\x1b[${right}C` : ''}`;
-}
-
-export function formatPaneSnapshot(
-  lines: string[],
-  geometry: { cols: number; rows: number; cursorX: number; cursorY: number }
-): string {
-  const cols = Math.max(1, geometry.cols);
-  // Paint the full pane width. Earlier this dropped the rightmost column
-  // (cols - 1) out of caution about last-column autowrap, but every painted
-  // row is immediately followed by an absolute cursor-position CSI (the next
-  // row's `\x1b[r;1H`, or the final cursor move), which cancels xterm's
-  // pending-wrap state before any further glyph — so the last column is safe.
-  const paintCols = cols;
-  const rows = Math.max(1, geometry.rows);
-  const parts: string[] = [];
-  for (let row = 0; row < Math.min(lines.length, rows); row++) {
-    const safeLine = truncatePaneLineByVisibleColumns(sanitizePaneLineStyles(lines[row]), paintCols);
-    parts.push(`\x1b[${row + 1};1H${safeLine}`);
-  }
-  const cursorX = Math.max(0, Math.min(cols - 1, geometry.cursorX));
-  const cursorY = Math.max(0, Math.min(rows - 1, geometry.cursorY));
-  parts.push(`\x1b[${cursorY + 1};${cursorX + 1}H`);
-  return parts.join('');
-}
-
 /** Characters unsafe in paths — shell metacharacters, quotes, and control chars */
 const UNSAFE_PATH_CHARS = /[;&|$`(){}<>'"\n\r]/;
 
@@ -985,11 +243,7 @@ const UNSAFE_PATH_CHARS = /[;&|$`(){}<>'"\n\r]/;
  * Prevents command injection via malformed session IDs.
  */
 function isValidMuxName(name: string): boolean {
-  return SAFE_MUX_NAME_PATTERN.test(name);
-}
-
-function isValidTerminalDimension(value: number): boolean {
-  return Number.isSafeInteger(value) && value > 0 && value <= 1000;
+  return typeof name === 'string' && nativeOffice().officeValidLocalMuxName(name);
 }
 
 /**
@@ -1023,22 +277,6 @@ function resolveConfiguredTmuxSocket(): string {
     console.warn(`[TmuxManager] Ignoring invalid REVERIE_TMUX_SOCKET: ${JSON.stringify(raw)}`);
   }
   return resolveTmuxSocketName();
-}
-
-/** Build the `tmux -L <socket>` command prefix. Socket name is shell-escaped. */
-function tmuxCommand(socket: string): string {
-  return `tmux -L ${shellescape(socket)}`;
-}
-
-/** Keep the complete pane program opaque to the outer command shell. */
-export function buildTmuxPaneLaunchCommand(
-  tmux: string,
-  muxName: string,
-  launchCommand: string,
-  onlyIfDead = false,
-  shell: 'bash' | '/bin/bash' = 'bash'
-): string {
-  return `${tmux} respawn-pane${onlyIfDead ? '' : ' -k'} -c ${TMUX_LAUNCH_CWD} -t ${shellescape(muxName)} ${shellescape(shell)} -c ${shellescape(launchCommand)}`;
 }
 
 /**
@@ -1101,6 +339,7 @@ export function buildSpawnCommand(options: {
   ompConfig?: OmpConfig;
   resumeSessionId?: string;
   claudeResumeCandidates?: readonly string[];
+  freshClaudeConversation?: string;
   effort?: EffortLevel;
   /** Claude advisor model, merged into the launch's one `--settings` JSON (see buildAdvisorSettings). */
   advisorModel?: string;
@@ -1125,12 +364,8 @@ export function buildSpawnCommand(options: {
     const rendered = buildSpawnCommandFromRegistry(entry, options);
     if (rendered !== undefined) return rendered;
   }
-  // #208: NOT the literal '$SHELL'. This string is embedded in the `bash -c "…"`
-  // argument of the respawn-pane line, which execSync runs through `/bin/sh -c`,
-  // so a `$SHELL` here is expanded by the SERVER process's shell against the
-  // SERVER process's env — empty in containers and system systemd units, leaving
-  // the pane command ending in a dangling `&&` ("syntax error: unexpected end of
-  // file", pane dead on arrival). Resolve it in Node and quote the result.
+  // #208: Resolve the login shell explicitly because $SHELL may be unset
+  // in a container or service.
   // #209: launch it as a LOGIN shell, which is what tmux itself does for a pane
   // with no `default-command`, so a Reverie shell tab matches a hand-started tmux
   // one. That is what picks up /etc/profile and /etc/profile.d/* — a systemd
@@ -1338,22 +573,6 @@ export function buildRemoteLaunchCommand(options: {
   return sshParts.join(' ');
 }
 
-/**
- * Build the SSH command that kills the durable remote tmux session created by
- * `buildRemoteLaunchCommand`. Because that session lives on a private socket
- * (`-L reverie-remote`) under a stable name, killing the LOCAL ssh wrapper alone
- * would orphan the remote agent forever (invisible to Reverie, still burning plan
- * quota). This is fired best-effort on session kill; the shared connection args
- * carry the default `-o ConnectTimeout=10` so an unreachable host fails fast.
- */
-export function buildRemoteKillCommand(options: { remote: SessionRemote; sessionId: string }): string {
-  const { remote, sessionId } = options;
-  const remoteName = remoteTmuxSessionName(sessionId);
-  const killCmd = `tmux -L ${REMOTE_TMUX_SOCKET} kill-session -t ${shellescape(remoteName)}`;
-  const [ssh, ...connectionArgs] = buildSshConnectionArgs(remote);
-  return [ssh, ...connectionArgs, remoteSshTarget(remote), shellescape(killCmd)].join(' ');
-}
-
 // ========== Docker cases (COD-Docker) ==========
 //
 // The docker analog of the remote-SSH launch above. Instead of a local tmux pane
@@ -1448,8 +667,12 @@ function boxedMuxCommand(options: CreateSessionOptions | RespawnPaneOptions,
   captureExecution: (command: DockerViewerCommand) => void, statusLineCommand?: string): string {
   const docker = options.docker;
   if (!docker?.continuation) throw Error('Original boxed placement required');
+  const launch = options.dockerContinuationLaunch;
+  const freshClaudeConversation = launch && DockerEmployeeProviderLaunch.prototype.freshConversationForCommand.call(
+    launch, options.sessionId, docker,
+  );
   const command = wrapWithNice(buildSpawnCommand({ ...options, boxedWorkerHooks: true,
-    sessionName: options.cliName, statusLineCommand }), options.niceConfig ?? DEFAULT_NICE_CONFIG);
+    sessionName: options.cliName, statusLineCommand, freshClaudeConversation }), options.niceConfig ?? DEFAULT_NICE_CONFIG);
   return buildDockerLaunchCommand({
     ...resolveDockerLaunchOptions(options.mode, docker, options.sessionId, options.resumeSessionId, options.claudeResumeCandidates),
     canonicalCommand: buildNofileLimitCommand() + ' && ' + command,
@@ -1640,6 +863,7 @@ function buildDockerEmployeeContinuationCommand(opts:DockerLaunchOptions):string
  const env={...selectedEnvironment.env,LD_PRELOAD:'',LD_AUDIT:'',LD_LIBRARY_PATH:'',GCONV_PATH:'',LOCPATH:'',GLIBC_TUNABLES:'',OPENSSL_CONF:'',OPENSSL_MODULES:'',OPENSSL_ENGINES:'',LOCALE_ARCHIVE:'/opt/reverie-worker-tools/share/locale/locale-archive',LC_ALL:'C.UTF-8',TMUX:'',TMUX_TMPDIR:'/tmp',TERMINFO:'/opt/reverie-worker-tools/share/terminfo',TERMINFO_DIRS:'/opt/reverie-worker-tools/share/terminfo',REVERIE_SESSION_ID:sessionId,REVERIE_MUX:'1',REVERIE_DOCKER_OPERATION_ID:placement.operationId,
    REVERIE_WORKER_IDENTITY_FILE:selectedEnvironment.identityFile,REVERIE_CLI:'/opt/reverie-worker-client/bin/reverie',REVERIE_API_URL:placement.apiUrl};
  const flags=Object.entries(env).flatMap(([key,value])=>['--env',key+'='+value]);
+ if (opts.continuationLaunch && getCli(opts.mode)?.capabilities.continuationBrief === 'managed-claude-brief') flags.push('--env', MANAGED_CLAUDE_BRIEF + '=1');
  // Office REVERIE_* state never enters a laptop, except the names this CLI's
  // own registry entry declares as its provider inputs.
  const declared=getCli(opts.mode)?.env.dockerExecEnvNames??[];
@@ -1649,7 +873,7 @@ function buildDockerEmployeeContinuationCommand(opts:DockerLaunchOptions):string
  if(opts.continuationLaunch){
    if(!opts.canonicalCommand)throw Error('Canonical saved provider command required');
    const workspace = DockerEmployeeProviderLaunch.prototype.workspaceForCommand.call(opts.continuationLaunch, sessionId, docker);
-   const nativeEnv = DOCKER_PROVIDER_VIEW_ENV.filter((_, i) => i % 2 === 1).map(value => { const n=value.indexOf('='); return value.slice(0,n)+'='+shellescape(value.slice(n+1)); }).join(' ');
+   const nativeEnv = dockerProviderViewEnvironment().filter((_, i) => i % 2 === 1).map(value => { const n=value.indexOf('='); return value.slice(0,n)+'='+shellescape(value.slice(n+1)); }).join(' ');
    const cwdCheck = workspace ? nativeEnv + ' ' + ['/opt/reverie-worker-client/bin/node', '--input-type=commonjs', '-e', DOCKER_CODEX_WORKSPACE_PROGRAM, '--', 'verify', workspace.realPath, workspace.dev, workspace.ino].map(shellescape).join(' ') + ' && ' : '';
    // The legacy worker runtime served the mounted model socket on loopback;
    // a boxed laptop starts the same fixed image relay for a CLI whose registry
@@ -1668,8 +892,11 @@ function buildDockerEmployeeContinuationCommand(opts:DockerLaunchOptions):string
    innerArgs=['sh','-lc','export PATH=/opt/reverie-worker-client/bin:"$PATH"; '+inner];
  }else {
    const descriptor=opts.continuationView!.descriptor;
-   flags.push(...DOCKER_PROVIDER_VIEW_ENV, '--env', 'ENV=', '--env', 'BASH_ENV=');
-   innerArgs=['/opt/reverie-worker-client/bin/node','--input-type=commonjs','--no-warnings','-e',DOCKER_PROVIDER_VIEW_PROGRAM,'--',...dockerProviderRuntimeArguments(runtimeNamespace),'attach',sessionId,placement.operationId,descriptor.hooks.kind,descriptor.paneId,String(descriptor.panePid),descriptor.paneStartTicks,descriptor.hooks.kind==='generation'?descriptor.hooks.generation:''];
+   flags.push(...dockerProviderViewEnvironment(), '--env', 'ENV=', '--env', 'BASH_ENV=');
+   innerArgs=[
+     ...dockerProviderProbeArguments('attach',sessionId,placement.operationId,descriptor.hooks.kind,runtimeNamespace,descriptor.nativeProbe),
+     descriptor.paneId,String(descriptor.panePid),descriptor.paneStartTicks,descriptor.hooks.kind==='generation'?descriptor.hooks.generation:'',
+   ];
  }
  const expected=shellescape(docker.image+' true '+docker.containerName);
  const checked=base+' inspect -f '+shellescape('{{.Image}} {{.State.Running}} {{.Id}}')+' '+name+' | grep -Fx '+expected;
@@ -1724,8 +951,7 @@ export function buildDockerRemoveCommand(docker: SessionDocker): string {
 /**
  * Resolve the environment-dependent bits of a docker launch (host uid, existing
  * credential mounts, derived api url, hook-secret mount, Desktop detection) into
- * the pure buildDockerLaunchCommand inputs. IO; only ever called from the real
- * launch path (createSession/respawnPane no-op under VITEST).
+ * the pure buildDockerLaunchCommand inputs while preparing a launch.
  */
 export function resolveDockerLaunchOptions(
   mode: SessionMode,
@@ -1889,18 +1115,8 @@ function buildRemoteSessionCommand(options: {
  * A failure is deliberately swallowed — a key the CLI does not need is not an error, and a
  * CLI that does need it will say so far more usefully than a spawn failure here would.
  */
-function setTmuxEnvVar(tmuxCmd: string, muxName: string, key: string, value: string): void {
-  // Shell-escape: wrap in single quotes, escape any inner single quotes.
-  const escaped = value.replace(/'/g, "'\\''");
-  try {
-    execSync(`${tmuxCmd} setenv -t '${muxName}' ${key} '${escaped}'`, {
-      encoding: 'utf8',
-      timeout: EXEC_TIMEOUT_MS,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    });
-  } catch {
-    /* Non-critical — key may not be needed */
-  }
+function setTmuxEnvVar(effects: TmuxEffects, muxName: string, key: string, value: string): void {
+  effects.setEnvironment(muxName, key, value);
 }
 
 /**
@@ -1909,10 +1125,10 @@ function setTmuxEnvVar(tmuxCmd: string, muxName: string, key: string, value: str
  *
  * Was three near-identical per-CLI functions whose only difference was the key list.
  */
-function setCliSensitiveEnvVars(tmuxCmd: string, muxName: string, keys: readonly string[], environment: Readonly<NodeJS.ProcessEnv>): void {
+function setCliSensitiveEnvVars(effects: TmuxEffects, muxName: string, keys: readonly string[], environment: Readonly<NodeJS.ProcessEnv>): void {
   for (const key of keys) {
     const val = environment[key];
-    if (val) setTmuxEnvVar(tmuxCmd, muxName, key, val);
+    if (val) setTmuxEnvVar(effects, muxName, key, val);
   }
 }
 
@@ -1961,7 +1177,7 @@ const SETENV_PROFILES: Record<
  * an opencode special case — but opencode is its only user today. `setenv` (rather than the
  * command line) is what keeps user-supplied JSON away from shell metacharacter parsing.
  */
-function setCliConfigContent(tmuxCmd: string, muxName: string, varName: string, config?: OpenCodeConfig): void {
+function setCliConfigContent(effects: TmuxEffects, muxName: string, varName: string, config?: OpenCodeConfig): void {
   if (!config) return;
 
   let jsonContent: string | undefined;
@@ -1989,7 +1205,7 @@ function setCliConfigContent(tmuxCmd: string, muxName: string, varName: string, 
     }
   }
 
-  if (jsonContent) setTmuxEnvVar(tmuxCmd, muxName, varName, jsonContent);
+  if (jsonContent) setTmuxEnvVar(effects, muxName, varName, jsonContent);
 }
 
 /**
@@ -2013,87 +1229,45 @@ function setCliConfigContent(tmuxCmd: string, muxName: string, varName: string, 
  */
 export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
   readonly backend = 'tmux' as const;
-  private sessions: Map<string, MuxSession> = new Map();
-  /** Exclusion and metadata ownership only; never execution or provider-readiness authority. */
-  readonly #paneMutations = new Map<string, object>();
+  /** The Rust terminal owner behind the front (`terminal-owner.ts`). */
+  readonly #owner: TerminalOwner;
+  /**
+   * The registry. The Rust owner holds it, restores it from `mux-sessions.json` at boot and is the file's only
+   * writer; this is the console's view of it.
+   */
+  private readonly sessions: MuxRegistry;
   readonly #dockerViewerPanes = new WeakMap<MuxSession, DockerViewerPane>();
-  readonly #metadata = new MuxSessionMetadataStore(MUX_SESSIONS_FILE);
+  readonly #metadata: MuxPublication;
   // Routing continuation belongs to this exact product-created record. A saved
   // path, restored DTO or manually registered pane cannot recreate its custody.
   readonly #workerViewerEndpoints = new WeakMap<MuxSession, Readonly<{
     endpoint: WorkerViewerEndpoint; sessionId: string; owner?: string; muxName: string; workingDir: string;
   }>>();
   private readonly tmuxSocket = resolveConfiguredTmuxSocket();
-  private statsInterval: NodeJS.Timeout | null = null;
+  /** Every effect on the socket, carried out by the owner. */
+  readonly #effects: TmuxEffects;
   private mouseSyncInterval: NodeJS.Timeout | null = null;
   /** Track last-known pane count per session to avoid unnecessary tmux set-option calls */
   private lastPaneCount: Map<string, number> = new Map();
-  /**
-   * muxName → the exited agent the pane-exit watcher last observed
-   * (Ark0N/Codeman#446). Absence is the UNKNOWN arm of the tri-state, so an
-   * entry goes the moment tmux stops reporting the pane dead, and the map is
-   * empty until the first read runs. The manager reports what tmux says and
-   * nothing more: the scoping that hides this for remote and docker sessions
-   * lives on `Session`, because the remote-reconnect watcher above needs the
-   * raw pane reading.
-   */
-  private paneExits: Map<string, TrackedPaneExit> = new Map();
-  /** The pane-exit watcher's own interval. Runs whether or not stats are on. */
-  private paneExitInterval: NodeJS.Timeout | null = null;
-  /**
-   * True while a pane read is in flight. `EXEC_TIMEOUT_MS` is 5000 ms against a
-   * poll interval of 2000 ms, so without this a slow read overlaps the next two
-   * and the older one can resolve last and win.
-   */
-  private paneExitReadInFlight = false;
-  /**
-   * Bumped by every deliberate {@link clearPaneExit}. A read that started before
-   * a clear carries the older generation and is discarded rather than writing
-   * the death back over the pane that has just replaced it.
-   */
-  private paneExitGeneration = 0;
-
-  // ── COD-108 remote-reconnect watcher state ────────────────────────────────
-  /** Periodic watcher that re-establishes dropped remote sessions. */
-  private remoteReconnectInterval: NodeJS.Timeout | null = null;
-  /** Per-session backoff/attempt bookkeeping (sessionId → state). */
-  private reconnectState: Map<string, RemoteReconnectState> = new Map();
-  /**
-   * Sessions excluded from auto-reconnect because they are being intentionally
-   * torn down (killed/detached/stopping). A guarded session is NEVER revived.
-   */
-  private reconnectGuard: Set<string> = new Set();
-  /**
-   * Cached result of the remote tmux `has-session` probe (sessionId → alive).
-   * `true` = the durable remote tmux session exists (transport drop → reconnect
-   * is safe); `false` = remote session gone (agent exited cleanly → do NOT
-   * reconnect); `undefined` = not yet probed / probe failed. Only sessions
-   * whose pane is otherwise dead+eligible get probed, so a clean exit tears
-   * down the remote tmux and the probe reports false — killing the auto-revive
-   * (found live 2026-08-29: remote omp/opencode ctrl-c/ctrl-d auto-respawned
-   * fresh agents because the watcher couldn't tell a clean exit from a
-   * transport drop).
-   */
-  private remoteAliveCache: Map<string, boolean | undefined> = new Map();
-  /**
-   * Sessions with a `has-session` probe currently in flight. The probe is a
-   * fire-and-forget ssh round-trip with a 15s timeout against a 5s tick, so
-   * without this an unreachable host would accumulate three overlapping ssh
-   * processes per dead session.
-   */
-  private remoteAliveInFlight: Set<string> = new Set();
 
   private trueColorConfigured = false;
-  /** tmux 3.7+ can resize pane history after creation; older releases cannot. */
-  private liveHistoryResizeSupported: boolean | null = null;
-  private paneCapturesInFlight = 0;
 
-  constructor() {
+  /** `owner` is the Rust terminal owner behind the front (`terminalOwner(lane)`), or a test's fake. */
+  constructor(owner: TerminalOwner = terminalOwner()) {
     super();
     this.setMaxListeners(50);
-    if (!IS_TEST_MODE) {
-      this.loadSessions();
-    }
+    this.#owner = owner;
+    this.#effects = new TmuxEffects(owner.effects);
+    this.sessions = owner.registry;
+    this.#metadata = owner.publication;
+    owner.listen({
+      paneExits: () => this.emit('paneExitsUpdated'),
+      // The owner removes a row only when tmux showed its session gone. The answer that said so may have been lost.
+      vanished: (sessionId) => {
+        this.emit('sessionDied', { sessionId });
+      },
+      ended: (sessionId, row) => this.sessionEnded(sessionId, row),
+    });
   }
 
   /** The dedicated tmux socket all Reverie sessions live on (see {@link TerminalMultiplexer.muxSocket}). */
@@ -2101,89 +1275,32 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     return this.tmuxSocket;
   }
 
-  private tmux(): string {
-    return tmuxCommand(this.tmuxSocket);
-  }
-
-  private supportsLiveHistoryResize(): boolean {
-    if (this.liveHistoryResizeSupported !== null) return this.liveHistoryResizeSupported;
-
-    try {
-      const output = execSync(`${this.tmux()} -V`, {
-        encoding: 'utf8',
-        timeout: EXEC_TIMEOUT_MS,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      const match = output.match(/(?:^|\D)(\d+)\.(\d+)/);
-      const major = match ? Number(match[1]) : 0;
-      const minor = match ? Number(match[2]) : 0;
-      this.liveHistoryResizeSupported = major > 3 || (major === 3 && minor >= 7);
-    } catch {
-      // Unknown versions take the legacy path required by tmux <3.7.
-      this.liveHistoryResizeSupported = false;
-    }
-    return this.liveHistoryResizeSupported;
-  }
-
-  // Load saved sessions from disk (NEVER called in test mode)
-  private loadSessions(): void {
-    if (IS_TEST_MODE) return;
-
-    try {
-      if (existsSync(MUX_SESSIONS_FILE)) {
-        const content = readFileSync(MUX_SESSIONS_FILE, 'utf-8');
-        const data = JSON.parse(content);
-        if (Array.isArray(data)) {
-          // Dedup by muxName: one live tmux session must map to exactly one
-          // tracked entry. A per-session socket-tag mismatch could historically
-          // let the same session be tracked twice — once under its real UUID and
-          // once under a "restored-<id>" placeholder — surfacing as duplicate tabs.
-          // Single-socket unification removed that failure mode; this pass stays
-          // to clean any stale duplicates already on disk. Keep the real (UUID)
-          // entry and drop placeholder twins.
-          let dropped = 0;
-          const keptByMuxName = new Map<string, string>(); // muxName -> kept sessionId
-          for (const session of data) {
-            // Strip the obsolete per-session tmuxSocket tag (now a process-wide
-            // constant). Left in place it would be written back by saveSessions()
-            // and linger on disk as a zombie field forever.
-            delete (session as { tmuxSocket?: unknown }).tmuxSocket;
-            const muxName: string | undefined = session.muxName;
-            const priorId = muxName ? keptByMuxName.get(muxName) : undefined;
-            if (priorId) {
-              const incomingIsPlaceholder = String(session.sessionId).startsWith('restored-');
-              const priorIsPlaceholder = priorId.startsWith('restored-');
-              // Drop the incoming unless it's the real twin of a placeholder we kept.
-              if (incomingIsPlaceholder || !priorIsPlaceholder) {
-                dropped++;
-                continue;
-              }
-              this.sessions.delete(priorId);
-              dropped++;
-            }
-            this.sessions.set(session.sessionId, session);
-            if (muxName) keptByMuxName.set(muxName, session.sessionId);
-          }
-          // Persist the cleaned list so the stale duplicates don't reload.
-          if (dropped > 0) {
-            console.log(`[TmuxManager] Dropped ${dropped} duplicate mux session record(s) on load`);
-            this.saveSessions();
-          }
-        }
-      }
-    } catch (err) {
-      console.error('[TmuxManager] Failed to load sessions:', err);
-    }
-  }
-
   /** Queue current observations only; no loaded metadata can grant live custody. */
   private saveSessions(): void {
-    if (IS_TEST_MODE) return;
     this.queueCurrentSessionMetadata();
   }
 
   private queueCurrentSessionMetadata(): void {
-    this.#metadata.request(Array.from(this.sessions.values()));
+    this.#metadata.request(this.sessions.values());
+  }
+
+  async publishLocalProviderHooks(pane: MuxSession, generation: string, current: () => boolean): Promise<void> {
+    const id = pane.sessionId;
+    const name = pane.muxName;
+    const pid = pane.pid;
+    if (pane.remote || pane.docker || pane.discovered || this.sessions.get(id) !== pane) return;
+    const publication = await this.#effects.providerHooks(name, pid, generation);
+    if (publication && current() && this.sessions.get(id) === pane && pane.muxName === name && pane.pid === pid) {
+      pane.localProviderHooks = publication;
+      await this.publishCurrentSessionMetadata();
+    }
+  }
+
+  clearLocalProviderHooks(pane: MuxSession): void {
+    if (this.sessions.get(pane.sessionId) === pane && pane.localProviderHooks) {
+      delete pane.localProviderHooks;
+      this.saveSessions();
+    }
   }
 
   /** Observation-only explicit publication; never accepts bytes, paths or custody DATA. */
@@ -2210,7 +1327,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
   }
 
   reconcileSessionMetadata(selector: MuxMetadataIncidentSelector, admitted: () => boolean): Promise<MuxMetadataReconciliation> {
-    return this.#metadata.reconcile(selector, () => Array.from(this.sessions.values()), admitted);
+    return this.#metadata.reconcile(selector, () => this.sessions.values(), admitted);
   }
 
   /**
@@ -2302,14 +1419,8 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         console.warn(`[TmuxManager] Skipping invalid env unset key: ${JSON.stringify(key)}`);
         continue;
       }
-      try {
-        execSync(`${this.tmux()} setenv -t ${shellescape(muxName)} -u ${key}`, {
-          timeout: EXEC_TIMEOUT_MS,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
-      } catch {
-        /* Non-critical — var may not exist */
-      }
+      // Non-critical: the variable may not exist.
+      this.#effects.setEnvironment(muxName, key, undefined);
     }
     if (!envOverrides) return;
     for (const [key, value] of Object.entries(envOverrides)) {
@@ -2318,13 +1429,8 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         console.warn(`[TmuxManager] Skipping invalid env override key: ${JSON.stringify(key)}`);
         continue;
       }
-      try {
-        execSync(`${this.tmux()} setenv -t ${shellescape(muxName)} ${key} ${shellescape(value)}`, {
-          timeout: EXEC_TIMEOUT_MS,
-          stdio: ['pipe', 'pipe', 'pipe'],
-        });
-      } catch {
-        // Never log the command: it may contain private environment values.
+      if (!this.#effects.setEnvironment(muxName, key, value)) {
+        // Never log the value: it may be private.
         if (key === 'REVERIE_HOOK_GENERATION') throw new Error('Hook generation environment could not be installed');
         console.warn(`[TmuxManager] Failed to set env override ${key}`);
       }
@@ -2341,7 +1447,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     // own PATH does not cover (nvm, Homebrew, ~/.local/bin under a systemd unit) reachable
     // from inside the pane. `shell` and any unregistered mode resolve to null and get
     // nothing prepended.
-    const dir = resolveCliBinDir(mode);
+    const dir = this.#owner.resolveCliBinDir(mode);
     // The worker image selects its own CLI and packaged tool PATH. A website
     // binary directory can shadow those tools even when the command is quoted.
     return { pathExport: dir && !process.env.REVERIE_WORKER_SOCKET ? `export PATH=${shellescape(dir)}:"$PATH" && ` : '', dir };
@@ -2377,16 +1483,16 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
   ): void {
     const entry = getCli(mode);
     if (!entry) return;
-    const tmuxCmd = this.tmux();
+    const effects = this.#effects;
 
-    setCliSensitiveEnvVars(tmuxCmd, muxName, entry.env.tmuxSetenvKeys, environment);
+    setCliSensitiveEnvVars(effects, muxName, entry.env.tmuxSetenvKeys, environment);
 
     for (const [key, value] of Object.entries(configSetenvValues(entry, rawConfig))) {
-      setTmuxEnvVar(tmuxCmd, muxName, key, value);
+      setTmuxEnvVar(effects, muxName, key, value);
     }
 
     if (entry.env.configContentVar) {
-      setCliConfigContent(tmuxCmd, muxName, entry.env.configContentVar, rawConfig as OpenCodeConfig | undefined);
+      setCliConfigContent(effects, muxName, entry.env.configContentVar, rawConfig as OpenCodeConfig | undefined);
     }
 
     const profileName = entry.env.setenvProfile;
@@ -2397,7 +1503,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       // the session outright.
       if (profile) {
         for (const [key, value] of Object.entries(profile(sessionId, entry, rawConfig))) {
-          setTmuxEnvVar(tmuxCmd, muxName, key, value);
+          setTmuxEnvVar(effects, muxName, key, value);
         }
       }
     }
@@ -2443,23 +1549,13 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
    * the CLAUDE_CODE_EFFORT_LEVEL cleanup in applyEnvOverrides.
    */
   private _configureStatusLineUserCommand(muxName: string, command: string | undefined): void {
-    const setOrUnset = command
-      ? `REVERIE_USER_STATUSLINE_CMD ${shellescape(command)}`
-      : '-u REVERIE_USER_STATUSLINE_CMD';
-    try {
-      execSync(`${this.tmux()} setenv -t ${shellescape(muxName)} ${setOrUnset}`, {
-        timeout: EXEC_TIMEOUT_MS,
-        stdio: 'ignore',
-      });
-    } catch {
-      // Non-critical: the exporter prints its own footer, or nothing.
-    }
+    // Non-critical: the exporter prints its own footer, or nothing.
+    this.#effects.setEnvironment(muxName, 'REVERIE_USER_STATUSLINE_CMD', command || undefined);
   }
 
   /** One private owner excludes competing creation/respawn and publishes its own metadata only once. */
   private _beginPaneMutation(sessionId: string): PaneMutation | undefined {
-    if (this.#paneMutations.has(sessionId)) return undefined;
-    const token = Object.freeze({});
+    if (this.sessions.mutating(sessionId)) return undefined;
     const registration = this.sessions.get(sessionId);
     if (registration) this.#dockerViewerPanes.delete(registration);
     const fingerprint = (subject: MuxSession | undefined) => subject && JSON.stringify([
@@ -2469,28 +1565,29 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       | {state: 'created'; subject: MuxSession; snapshot: string} = {
         state: 'original', subject: registration, snapshot: fingerprint(registration),
       };
-    this.#paneMutations.set(sessionId, token);
-    const current = () => this.#paneMutations.get(sessionId) === token
+    const token = this.sessions.beginMutation(sessionId);
+    if (!token) return undefined;
+    const current = () => this.sessions.ownsMutation(token)
       && this.sessions.get(sessionId) === selection.subject && fingerprint(selection.subject) === selection.snapshot;
     return Object.freeze({
       registration, current,
       publishCreated: (subject: MuxSession) => {
-        if (selection.state !== 'original' || !current() || subject.sessionId !== sessionId)
+        if (selection.state !== 'original' || !current() || subject.sessionId !== sessionId
+          || !this.sessions.publishCreated(token, subject))
           throw new MuxMutationRefusedError('changed');
-        this.sessions.set(sessionId, subject);
         selection = {state: 'created', subject, snapshot: fingerprint(subject)!};
       },
       publishRespawned: (subject: MuxSession, pid: number) => {
         if (selection.state !== 'original' || selection.subject !== subject || !current() ||
-          !Number.isSafeInteger(pid) || pid <= 1) throw new MuxMutationRefusedError('changed');
-        subject.pid = pid;
+          !Number.isSafeInteger(pid) || pid <= 1 || !this.sessions.publishRespawned(token, pid))
+          throw new MuxMutationRefusedError('changed');
         selection = {state: 'created', subject, snapshot: fingerprint(subject)!};
       },
-      release: () => {if (this.#paneMutations.get(sessionId) === token) this.#paneMutations.delete(sessionId);},
+      release: () => this.sessions.releaseMutation(token),
     });
   }
 
-  /** Creates a new tmux session; test mode substitutes only the physical transport. */
+  /** Creates a new tmux session through the terminal owner. */
   async createSession(options: CreateSessionOptions): Promise<MuxSession> {
     options = captureLaunchOptions(options);
     const mutation = this._beginPaneMutation(options.sessionId);
@@ -2561,38 +1658,6 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     }
     if (attachOnly && options.workerResourceLaunch)
       throw new Error('Resource replacement cannot use an attach-only viewer');
-
-    // TEST MODE: Create in-memory session only — no real tmux session
-    if (IS_TEST_MODE) {
-      requireCurrent();
-      let boxedCommand: DockerViewerCommand | undefined;
-      const rendered = docker?.continuation ? boxedMuxCommand(options, command => { boxedCommand = command; }) : 'test-mode';
-      const execution = Object.freeze({kind:'mux' as const,sessionId,owner:owner ?? null,mode,command:rendered,cwd:workingDir,environment:envOverrides ?? {}});
-      if (publication) await publication.prepare(options.providerSubject, execution);
-      requireCurrent();
-      notifyMuxDispatch(options, requiresPublication);
-      if (requiresPublication) publication!.assertClaimed(options.providerSubject, execution);
-      requireCurrent();
-      const session: MuxSession = {
-        sessionId,
-        muxName,
-        pid: docker?.continuation ? ++boxedRecordingPid : 99999,
-        createdAt: Date.now(),
-        workingDir,
-        remote,
-        docker,
-        owner,
-        mode,
-        attached: false,
-        name,
-      };
-      mutation.publishCreated(session);
-      await this.captureDockerViewerPane(session, boxedCommand, mutation.current);
-      if (viewerEndpoint) this.#workerViewerEndpoints.set(session, Object.freeze({endpoint: viewerEndpoint, sessionId, owner, muxName, workingDir}));
-      this.emit('sessionCreated', session);
-      if (!mutation.current()) throw new MuxMutationRefusedError('changed');
-      return session;
-    }
 
     // Resolve CLI binary directory based on mode. The not-found messages come
     // from the resolvers (formatCliNotFoundMessage) so the error names WHERE it
@@ -2672,9 +1737,6 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
           : attachOnly && viewerEndpoint ? viewerEndpoint.command(localFullCmd, workingDir, sessionId)
             : workerLaunchCommand(localFullCmd, workingDir, sessionId, attachOnly, options.workerResourceLaunch, publication);
 
-      const sourceLaunch = docker?.continuation
-        ? tmuxSourceCommands([['respawn-pane', '-k', '-c', TMUX_LAUNCH_CWD, '-t', muxName, '/bin/bash', '-c', fullCmd]])
-        : undefined;
       const cleanEnv = { ...process.env };
       delete cleanEnv.TMUX;
       const mergedEnvironment = this.mergedCliEnv(mode, options, envOverrides);
@@ -2685,44 +1747,8 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       }
       requireCurrent();
 
-      // Create tmux session in three steps to handle cold-start (no server running)
-      // and avoid the race where the command exits before remain-on-exit is set:
-      // 2. Set remain-on-exit (server now exists, session won't vanish on exit)
-      // 3. Replace shell with actual command via respawn-pane (no terminal echo)
-      // Unset $TMUX so nested sessions work when the dev server itself runs inside tmux.
-      // (Production uses systemd which has a clean env, but dev/test may be nested.)
-      // Create the session on the dedicated socket (${this.tmux()} = `tmux -L <socket>`),
-      // launched in TMUX_LAUNCH_CWD (/tmp) rather than the real workingDir: a FUSE/rclone
-      // mount that isn't ready yet makes `getcwd` fail and breaks the spawn (see #110). The
-      // pane cd's into workingDir below via respawn-pane.
-      // tmux <3.7 allocates history only at pane creation, so its global default
-      // must be set immediately BEFORE new-session. tmux 3.7+ can resize a pane
-      // after creation; target only the new session there because changing the
-      // global option can resize (and when lowered, trim) unrelated live panes.
-      const safeHistoryLimit =
-        Number.isSafeInteger(historyLimit) && historyLimit > 0 ? Math.trunc(historyLimit) : DEFAULT_TMUX_HISTORY_LIMIT;
-      const createSessionCommand = this.supportsLiveHistoryResize()
-        ? `${this.tmux()} new-session -ds "${muxName}" -c ${TMUX_LAUNCH_CWD} \\; set-option -t "${muxName}" history-limit ${safeHistoryLimit}`
-        : `${this.tmux()} set-option -g history-limit ${safeHistoryLimit} \\; new-session -ds "${muxName}" -c ${TMUX_LAUNCH_CWD} \\; set-option -t "${muxName}" history-limit ${safeHistoryLimit}`;
-      // Final admission: from here to the pane launch below nothing awaits, so this is the last moment to refuse.
-      requireCurrent();
-      execSync(createSessionCommand, {
-        cwd: TMUX_LAUNCH_CWD,
-        timeout: EXEC_TIMEOUT_MS,
-        stdio: 'ignore',
-        env: cleanEnv,
-      });
-      this.resizeWindow(muxName, 120, 40);
-
-      // Set remain-on-exit now that the server is running — must be before respawn-pane
-      try {
-        execSync(`${this.tmux()} set-option -t "${muxName}" remain-on-exit on`, {
-          timeout: EXEC_TIMEOUT_MS,
-          stdio: 'ignore',
-        });
-      } catch {
-        /* Non-critical */
-      }
+      if (!this.#effects.create(muxName, historyLimitOr(historyLimit, DEFAULT_TMUX_HISTORY_LIMIT), cleanEnv))
+        throw new Error('Tmux session setup unconfirmed');
 
       // Per-CLI env: API keys, config blobs, config-sourced vars, status bridges. All of
       // it is registry data, so this is one unconditional call rather than a per-mode ladder.
@@ -2746,23 +1772,10 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       notifyMuxDispatch(options, requiresPublication);
       if (requiresPublication) publication!.assertClaimed(options.providerSubject, execution);
       requireCurrent();
-      if (docker?.continuation) {
-        execFileSync('tmux', ['-L', this.tmuxSocket, 'source-file', '-'], {
-          input: sourceLaunch,
-          timeout: EXEC_TIMEOUT_MS,
-          stdio: ['pipe', 'ignore', 'ignore'],
-          env: cleanEnv,
-        });
-      } else {
-        execSync(
-          buildTmuxPaneLaunchCommand(this.tmux(), muxName, launchCmd),
-          {
-            timeout: EXEC_TIMEOUT_MS,
-            stdio: 'ignore',
-            env: cleanEnv,
-          }
-        );
-      }
+      const effect = this.#effects.launch(muxName, {
+        program: launchCmd, onlyIfDead: false, boxed: Boolean(docker?.continuation), environment: cleanEnv,
+      });
+      if (await effect !== 'applied') throw new Error('Tmux pane launch unconfirmed');
 
       // Wait for tmux session to be queryable
       await new Promise((resolve) => setTimeout(resolve, TMUX_CREATION_WAIT_MS));
@@ -2774,29 +1787,17 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       // It gets enabled dynamically when panes are split (agent teams).
       const configPromises: Promise<void>[] = [
         // Disable tmux status bar — Reverie's web UI provides session info
-        execAsync(`${this.tmux()} set-option -t "${muxName}" status off`, { timeout: EXEC_TIMEOUT_MS })
-          .then(() => {})
-          .catch(() => {
-            /* Non-critical — session still works with status bar */
-          }),
-        // Override global remain-on-exit with session-level setting
-        execAsync(`${this.tmux()} set-option -t "${muxName}" remain-on-exit on`, { timeout: EXEC_TIMEOUT_MS })
-          .then(() => {})
-          .catch(() => {
-            /* Already set globally as fallback */
-          }),
+        // Non-critical: the session still works with a status bar.
+        this.#effects.hideStatus(muxName).then(() => {}),
       ];
 
       // Enable 24-bit true color passthrough — server-wide, set once per lifetime
       if (!this.trueColorConfigured) {
         configPromises.push(
-          execAsync(`${this.tmux()} set-option -sa terminal-overrides ",*:Tc"`, { timeout: EXEC_TIMEOUT_MS })
-            .then(() => {
-              this.trueColorConfigured = true;
-            })
-            .catch(() => {
-              /* Non-critical — colors limited to 256 */
-            })
+          // Non-critical: without it colours are limited to 256.
+          this.#effects.trueColor().then((done) => {
+            if (done) this.trueColorConfigured = true;
+          })
         );
       }
 
@@ -2805,12 +1806,13 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       void Promise.all(configPromises);
 
       // Get the PID of the pane process (retry for tmux server cold-start)
-      let pid = this.getPanePid(muxName);
+      let pid = await this.getPanePid(muxName);
       for (let i = 0; !pid && i < GET_PID_MAX_RETRIES; i++) {
         await new Promise((resolve) => setTimeout(resolve, GET_PID_RETRY_MS));
         requireCurrent();
-        pid = this.getPanePid(muxName);
+        pid = await this.getPanePid(muxName);
       }
+      requireCurrent();
       if (!pid) {
         throw new Error('Failed to get tmux pane PID');
       }
@@ -2847,63 +1849,33 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
   /**
    * Get the PID of the process running in the tmux pane.
    */
-  private getPanePid(muxName: string): number | null {
-    if (IS_TEST_MODE) return 99999;
-
-    if (!isValidMuxName(muxName)) {
-      console.error('[TmuxManager] Invalid session name in getPanePid:', muxName);
-      return null;
-    }
-
-    try {
-      const output = execSync(`${this.tmux()} display-message -t "${muxName}" -p '#{pane_pid}'`, {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      }).trim();
-      const pid = parseInt(output, 10);
-      return Number.isNaN(pid) ? null : pid;
-    } catch {
-      return null;
-    }
+  private async getPanePid(muxName: string): Promise<number | null> {
+    return this.#effects.panePid(muxName);
   }
 
   /**
-   * Every pane on our server as `pane_dead pane_pid session_name` (PANE_LIVENESS_FORMAT),
-   * for the kill path; null when tmux does not answer. Listing all panes and matching
+   * Every pane on our server as `pane_dead pane_pid session_name`;
+   * null when tmux does not answer. Listing all panes and matching
    * the name in code avoids tmux's prefix match on `-t NAME`. Async: a close must not
    * stall every other session's I/O while tmux answers.
    */
   private async listPanesAsync(): Promise<string | null> {
-    try {
-      const { stdout } = await execFileAsync('tmux', ['-L', this.tmuxSocket, 'list-panes', '-a', '-F', PANE_LIVENESS_FORMAT], {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      });
-      return stdout;
-    } catch {
-      return null;
-    }
+    return this.#effects.liveness();
   }
 
-  /** Pid of the tmux server on our socket, or null when it does not answer. */
-  private async getServerPidAsync(): Promise<number | null> {
-    try {
-      const { stdout } = await execFileAsync('tmux', ['-L', this.tmuxSocket, 'display-message', '-p', '#{pid}'], {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      });
-      const pid = parseInt(stdout.trim(), 10);
-      return Number.isNaN(pid) ? null : pid;
-    } catch {
-      return null;
-    }
+  async paneTree(pid: number | null | undefined): Promise<TreeProcess[]> {
+    return typeof pid === 'number' && Number.isInteger(pid) && pid > 1 ? this.#effects.tree(pid) : [];
+  }
+
+  async survivors(tree: readonly TreeProcess[]): Promise<TreeProcess[]> {
+    return tree.length > 0 ? this.#effects.survivors(tree) : [];
   }
 
   /**
    * Check if a tmux session exists.
    */
   muxSessionExists(muxName: string): boolean {
-    return this.sessionExists(muxName);
+    return this.#effects.exists(muxName);
   }
 
   /**
@@ -2916,17 +1888,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
   }
 
   isPaneDead(muxName: string): boolean {
-    if (IS_TEST_MODE) return false;
-    if (!isValidMuxName(muxName)) return false;
-    try {
-      const output = execSync(`${this.tmux()} display-message -t "${muxName}" -p '#{pane_dead}'`, {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      }).trim();
-      return output === '1';
-    } catch {
-      return false;
-    }
+    return this.#effects.paneDead(muxName);
   }
 
   /**
@@ -3002,24 +1964,6 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
       requireViewer();
 
       if (!isValidMuxName(muxName) || !isValidPath(workingDir)) return null;
-      if (IS_TEST_MODE) {
-        if (!dispatchCurrent()) return null;
-        let boxedCommand: DockerViewerCommand | undefined;
-        const rendered = docker?.continuation ? boxedMuxCommand(options, command => { boxedCommand = command; }) : 'test-mode';
-        const execution = Object.freeze({kind:'mux' as const,sessionId,owner:options.owner ?? null,mode,command:rendered,cwd:workingDir,environment:envOverrides ?? {}});
-        if (publication) await publication.prepare(options.providerSubject, execution);
-        if (!dispatchCurrent()) return null;
-        notifyMuxDispatch(options, requiresPublication);
-        if (requiresPublication) publication!.assertClaimed(options.providerSubject, execution);
-        if (!dispatchCurrent()) return null;
-        mutation.publishRespawned(session, docker?.continuation ? ++boxedRecordingPid : session.pid || 99999);
-        session.mode = mode;
-        session.remote = remote;
-        session.docker = docker;
-        await this.captureDockerViewerPane(session, boxedCommand, dispatchCurrent);
-        return session.pid || 99999;
-      }
-
       // Resolve CLI binary directory based on mode
       const { pathExport } = this.buildPathExport(mode);
 
@@ -3102,24 +2046,23 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         notifyMuxDispatch(options, requiresPublication);
         if (requiresPublication) publication!.assertClaimed(options.providerSubject, execution);
         if (!dispatchCurrent()) return null;
-        await execAsync(
-          buildTmuxPaneLaunchCommand(this.tmux(), muxName, launchCmd, options.onlyIfDead, docker?.continuation ? '/bin/bash' : 'bash'),
-          {
-            timeout: EXEC_TIMEOUT_MS,
-            env: launchEnvironment,
-          }
-        );
+        const effect = this.#effects.launch(muxName, {
+          program: launchCmd, onlyIfDead: options.onlyIfDead === true,
+          boxed: Boolean(docker?.continuation), environment: launchEnvironment,
+        });
+        if (await effect !== 'applied') return null;
         // Wait for the respawned process to start
         await new Promise((resolve) => setTimeout(resolve, TMUX_CREATION_WAIT_MS));
         // The original command may have completed while its owner was replaced.
         // Keep that result unconfirmed instead of clearing or rewriting a successor.
+        if (!originalClientCurrent() || remoteAttachOnly && !dispatchCurrent()) return null;
+        const pid = await this.getPanePid(muxName);
         if (!originalClientCurrent() || remoteAttachOnly && !dispatchCurrent()) return null;
         // The pane now runs a fresh command, so whatever the last read observed of
         // the old one is history. Clearing it here rather than waiting for the next
         // poll also invalidates any read already in flight, which would otherwise
         // write the old death back over the pane that just replaced it.
         this.clearPaneExit(muxName);
-        const pid = this.getPanePid(muxName);
         if (pid) mutation.publishRespawned(session, pid);
         if (session.statusLine !== statusLine) {
           session.statusLine = statusLine;
@@ -3136,132 +2079,9 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     }
   }
 
-  private sessionExists(muxName: string): boolean {
-    if (IS_TEST_MODE) return false;
-    if (!isValidMuxName(muxName)) return false;
-
-    try {
-      execSync(`${this.tmux()} has-session -t "${muxName}" 2>/dev/null`, {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      });
-      return true;
-    } catch {
-      return false;
-    }
-  }
-
-  /** One `ps` snapshot of the whole process table, cached briefly. */
-  private static procSnapshot: { at: number; byParent: Map<number, number[]> } | null = null;
-  /** Single-flight guard so a hung `ps` cannot pile up parallel refreshes. */
-  private static procRefresh: { started: number; promise: Promise<Map<number, number[]>> } | null = null;
-
   /**
-   * Fork ONE `ps` asynchronously and cache the parent -> children map.
-   *
-   * Async on purpose: a synchronous fork here would block the event loop on every
-   * stats tick, and under the procfs pathology this module exists to survive,
-   * `execSync`'s timeout cannot return at all (spawnSync waits for the unkillable
-   * child) — freezing the whole server where a hung async poll only costs staleness.
-   */
-  private static refreshProcSnapshot(): Promise<Map<number, number[]>> {
-    const inFlight = TmuxManager.procRefresh;
-    // Reuse an in-flight refresh — unless it is old enough to be presumed stuck.
-    if (inFlight && Date.now() - inFlight.started < EXEC_TIMEOUT_MS * 2) return inFlight.promise;
-
-    const started = Date.now();
-    const promise = new Promise<Map<number, number[]>>((resolve) => {
-      execFile('ps', ['-eo', 'pid=,ppid='], { timeout: EXEC_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
-        if (TmuxManager.procRefresh?.started === started) TmuxManager.procRefresh = null;
-        if (err) {
-          // ANY error, not just an empty one: a timed-out or truncated `ps` yields
-          // partial output, and caching that as fresh would make whole subtrees
-          // invisible — including to the kill path. Stale beats wrong.
-          console.error('[TmuxManager] process snapshot failed:', err);
-          resolve(TmuxManager.procSnapshot?.byParent ?? new Map());
-          return;
-        }
-        const byParent = new Map<number, number[]>();
-        for (const line of String(out).split('\n')) {
-          const parts = line.trim().split(/\s+/);
-          if (parts.length < 2) continue;
-          const pid = parseInt(parts[0], 10);
-          const ppid = parseInt(parts[1], 10);
-          if (Number.isNaN(pid) || Number.isNaN(ppid)) continue;
-          const list = byParent.get(ppid);
-          if (list) list.push(pid);
-          else byParent.set(ppid, [pid]);
-        }
-        TmuxManager.procSnapshot = { at: Date.now(), byParent };
-        resolve(byParent);
-      });
-    });
-    TmuxManager.procRefresh = { started, promise };
-    return promise;
-  }
-
-  /**
-   * Best snapshot WITHOUT forking: returns the cache, kicking off a background
-   * refresh when it has gone stale, and never blocks. Stats and window-title
-   * consumers tolerate data one interval old; nothing that KILLS may use this.
-   */
-  private childrenByParent(): Map<number, number[]> {
-    const cached = TmuxManager.procSnapshot;
-    if (!cached || Date.now() - cached.at >= PROC_SNAPSHOT_TTL_MS) {
-      void TmuxManager.refreshProcSnapshot();
-    }
-    return cached?.byParent ?? new Map();
-  }
-
-  /**
-   * Descendants from a snapshot that is not the cached one — the kill path's variant.
-   *
-   * killSession re-scans for survivors between SIGTERM and SIGKILL, and the wait in
-   * between (200ms) sits far inside the cache TTL (2000ms): reading the cache there
-   * returns the pre-SIGTERM state verbatim, so children spawned since are invisible
-   * and SIGKILL aims at stale PIDs, guarded only by kill(pid, 0) — which cannot
-   * detect PID reuse.
-   *
-   * It forces a refresh rather than guaranteeing recency: an already-running refresh
-   * is reused, so the snapshot can predate this call by up to one `ps` runtime. A
-   * strict postdate guarantee would mean chaining a second `ps` behind every
-   * in-flight one, which is the fork storm this code exists to avoid.
-   *
-   * Bounded by design: waiting forever would freeze killSession before it reaches
-   * its process-group and tmux fallbacks.
-   */
-  private async getChildPidsFresh(pid: number): Promise<number[]> {
-    let byParent: ReadonlyMap<number, readonly number[]>;
-    try {
-      byParent = await Promise.race([
-        TmuxManager.refreshProcSnapshot(),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('proc snapshot timeout')), PROC_SNAPSHOT_WAIT_MS)
-        ),
-      ]);
-    } catch {
-      console.warn('[TmuxManager] process snapshot did not return in time; using the cached one');
-      byParent = TmuxManager.procSnapshot?.byParent ?? new Map<number, number[]>();
-    }
-    return collectDescendants(pid, byParent, {
-      onTruncated: (root, cap, reason) =>
-        console.warn(`[TmuxManager] descendant walk for ${root} hit the ${cap}-${reason} cap; truncating`),
-    });
-  }
-
-  // Verify all PIDs are dead, returning as soon as they are
-  private async verifyProcessesDead(pids: number[], maxWaitMs: number = 1000): Promise<boolean> {
-    const stillAlive = await waitForProcessesExit(pids, { timeoutMs: maxWaitMs });
-    if (stillAlive.length > 0) {
-      console.warn(`[TmuxManager] ${stillAlive.length} processes still alive after kill: ${stillAlive.join(', ')}`);
-    }
-    return stillAlive.length === 0;
-  }
-
-  /**
-   * Kill a tmux session and all its child processes.
-   * Uses a 4-strategy approach (children → process group → tmux kill → SIGKILL).
-   * In test mode: removes from memory only (no real kill).
+   * Kill a tmux session and all its child processes. The terminal owner ends them (`Effect::End`): the verified
+   * descendants of the live pane, the pane's own process group, the session by name and the pane process.
    */
   async killSessionIfCurrent(sessionId: string, original: MuxSession, admitted: () => boolean): Promise<boolean> {
     const fields = {sessionId: original.sessionId, muxName: original.muxName, pid: original.pid,
@@ -3286,212 +2106,93 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     if (admitted && (session.remote || session.docker || session.discovered))
       throw new Error('Candidate cleanup required: original local mux authority is unavailable');
 
-    // COD-108: an intentional kill/detach must NEVER be auto-revived by the
-    // remote-reconnect watcher. Guard BEFORE any teardown so a tick that fires
-    // mid-kill (especially the non-owned DETACH early-return below, where the
-    // dead local pane would otherwise look reconnectable) sees the guard.
-    this.guardRemoteReconnect(sessionId);
-
-    // TEST MODE: Remove from memory only — NEVER touch real tmux sessions
-    if (IS_TEST_MODE) {
-      this.sessions.delete(sessionId);
-      this.clearRemoteReconnectState(sessionId);
-      this.emit('sessionKilled', { sessionId });
-      return true;
-    }
-
-    // SAFETY: Never kill the tmux session we're running inside of
+    // SAFETY: Never kill the tmux session this console runs inside of. The owner refuses its own as well.
     const currentMuxName = process.env.REVERIE_MUX_NAME;
     if (currentMuxName && session.muxName === currentMuxName) {
       console.error(`[TmuxManager] BLOCKED: Refusing to kill own tmux session: ${session.muxName}`);
       return false;
     }
 
-    // COD-105 — DETACH-NOT-KILL for NON-owned remote sessions.
-    //
-    // When this session was created by ATTACHING a remote tmux session another
-    // Reverie owns (`remote.owned === false`), closing the tab must NOT propagate
-    // a remote `tmux kill-session` — that would nuke work the remote's own
-    // Reverie (or another instance) still relies on. We tear down ONLY the LOCAL
-    // pane that holds the ssh client: killing the local ssh sends SIGHUP to its
-    // remote `tmux attach`, which DETACHES (the durable remote session survives).
-    //
-    // This early return is the structural guarantee: no code below this point
-    // (now or in future for owned sessions) can ever issue a remote kill-session
-    // for a non-owned session. The only `kill-session` we run is on OUR LOCAL
-    // socket (`this.tmux()` = `tmux -L reverie` on THIS host), which kills the
-    // local pane — it does NOT reach the REMOTE socket.
-    if (session.remote && session.remote.owned === false) {
-      console.log(`[TmuxManager] DETACH (non-owned remote): tearing down local pane only for ${session.muxName}`);
-      if (isValidMuxName(session.muxName)) {
-        try {
-          // Local socket only — detaches the remote session by killing the local ssh pane.
-          await execAsync(`${this.tmux()} kill-session -t "=${session.muxName}" 2>/dev/null`, {
-            timeout: EXEC_TIMEOUT_MS,
-          });
-        } catch {
-          // Local pane may already be gone.
-        }
-      }
-      this.lastPaneCount.delete(session.muxName);
-      this.clearPaneExit(session.muxName);
-      this.sessions.delete(sessionId);
-      this.clearRemoteReconnectState(sessionId);
-      this.saveSessions();
-      this.emit('sessionKilled', { sessionId });
+    const name = isValidMuxName(session.muxName) ? session.muxName : null;
+    // A retired SSH record can only detach its Office-local client.
+    if (session.remote) {
+      console.log(`[TmuxManager] DETACH (retired SSH): tearing down local pane only for ${session.muxName}`);
+      // Local socket only. The pane may already be gone.
+      if (name) await this.#effects.kill(name);
+      this.forgetKilled(session, sessionId);
       return true;
     }
 
-    // Signal only a pid verified as this session's LIVE pane (see signal-target.ts).
-    // A dead pane keeps its old pane_pid under remain-on-exit, and that pid may now be
-    // a live sibling pane of the same server; a missing or unreadable pane is no
-    // better. No fallback to the stored session.pid either: a stale, reused or zero
-    // value there reaches every pane and the shared server. Without a live verified
-    // pane, the exact-name kill-session below is the only teardown.
-    const selfPgid = readProcStat(process.pid)?.pgid ?? null;
-    const { target, pane } = isValidMuxName(session.muxName)
-      ? await resolveLivePaneTarget(() => this.listPanesAsync(), session.muxName, {
-          serverPid: await this.getServerPidAsync(),
-          selfPid: process.pid,
-          selfPgid,
-          stat: readProcStat,
-        })
-      : { target: null, pane: { state: 'unreadable' as const } };
+    // A guarded end signals nothing unless the pane is still the original process, and never kills by name.
+    const ended = name ? await this.#effects.end(name, admitted ? session.pid : null) : 'unverified';
     assertCurrent();
-    if (admitted && (!target || target.pid !== session.pid))
+    if (ended === 'refused') {
+      console.error(`[TmuxManager] BLOCKED: Refusing to kill own tmux session: ${session.muxName}`);
+      return false;
+    }
+    if (admitted && ended === 'unverified')
       throw new Error('Candidate cleanup required: original live pane identity was not verified');
-    const currentPid = target?.pid ?? null;
-
-    console.log(
-      `[TmuxManager] Killing session ${session.muxName} (PID ${currentPid ?? `none verified: pane ${pane.state === 'live' ? pane.pid : pane.state}, stored ${session.pid}`})`
-    );
-
-    const allPids: number[] = currentPid !== null ? [currentPid] : [];
-
-    // Strategy 1: Kill all child processes recursively. Each snapshot pid is bound to
-    // its identity under the verified pane, and that identity and its whole parent
-    // chain are re-checked right before every signal (see signalDescendants): a pid
-    // that has since exited, been reparented or reused is skipped, never signalled.
-    const deps = { stat: readProcStat, kill: (p: number, sig: NodeJS.Signals) => { assertCurrent(); return process.kill(p, sig); }, selfPid: process.pid, selfPgid };
-    let childPids = target ? await this.getChildPidsFresh(target.pid) : [];
-    assertCurrent();
-    if (target && childPids.length > 0) {
-      const term = signalDescendants(target, childPids, 'SIGTERM', deps);
-      console.log(`[TmuxManager] Found ${childPids.length} child processes, ${term.bound.length} verified, to kill`);
-      allPids.push(...term.bound);
-
-      // Most children are gone within a few ms; the re-scan below still runs, to
-      // catch anything spawned since the first one.
-      await waitForProcessesExit(term.bound, { timeoutMs: TMUX_KILL_WAIT_MS });
-
-      childPids = isSameProcess(target, readProcStat) ? await this.getChildPidsFresh(target.pid) : [];
-      assertCurrent();
-      const kill = signalDescendants(target, childPids, 'SIGKILL', deps);
-      const skipped = term.skipped + kill.skipped;
-      if (skipped > 0) {
-        console.log(`[TmuxManager] Skipped ${skipped} descendant pid(s) whose identity did not verify`);
-      }
-    }
-
-    assertCurrent();
-    // Strategy 2: Kill the entire process group — only one the pane itself leads
-    if (target?.ownGroup && isSameProcess(target, readProcStat)) {
-      try {
-        process.kill(-target.pid, 'SIGTERM');
-        await waitForProcessesExit([target.pid], { timeoutMs: GRACEFUL_SHUTDOWN_WAIT_MS });
-        assertCurrent();
-        if (isSameProcess(target, readProcStat)) {
-          process.kill(-target.pid, 'SIGKILL');
-        }
-      } catch {
-        // Process group may not exist or already terminated
-      }
-    }
-
-    assertCurrent();
-    // Strategy 3: Kill tmux session by name (guard the name before it reaches the shell).
-    // Async: tmux takes tens of ms to tear a session down, and execSync held the
-    // whole server for that long on every close.
-    if (!admitted && isValidMuxName(session.muxName)) {
-      try {
-        await execAsync(`${this.tmux()} kill-session -t "=${session.muxName}" 2>/dev/null`, {
-          timeout: EXEC_TIMEOUT_MS,
-        });
-      } catch {
-        // Session may already be dead
-      }
-    }
-
-    assertCurrent();
-    // Strategy 3b: Remote sessions run a DURABLE tmux server on the remote host
-    // (survives ssh drops), so killing only the local ssh wrapper above would
-    // orphan the remote agent forever. Fire a best-effort `ssh … tmux kill-session`
-    // — fire-and-forget so it NEVER blocks or throws the local kill (bounded by the
-    // shared ConnectTimeout on an unreachable host).
-    if (!admitted && session.remote) {
-      try {
-        const remoteKillCmd = buildRemoteKillCommand({ remote: session.remote, sessionId });
-        exec(remoteKillCmd, { timeout: EXEC_TIMEOUT_MS }, () => {});
-      } catch {
-        // Best-effort — a failure here must not affect the local kill result.
-      }
-    }
-
-    // Strategy 3c: Docker sessions run a DURABLE in-container tmux session. Kill
-    // ONLY this session's in-container tmux session (best-effort). The container is
-    // PER-CASE and shared by the case's other sessions, so we deliberately do NOT
-    // `docker stop` it here — stopping/removing is an explicit teardown/case-delete.
-    if (!admitted && session.docker && !IS_TEST_MODE) {
-      try {
-        exec(buildDockerKillCommand({ docker: session.docker, sessionId }), { timeout: EXEC_TIMEOUT_MS }, () => {});
-      } catch {
-        // Best-effort — never affects the local kill result.
-      }
-    }
-
-    assertCurrent();
-    // Strategy 4: Direct kill by PID as final fallback (same verified process only)
-    if (target && isSameProcess(target, readProcStat)) {
-      try {
-        process.kill(target.pid, 'SIGKILL');
-      } catch {
-        // Already dead
-      }
-    }
-
-    // Verify all processes are dead
-    const allDead = await this.verifyProcessesDead(allPids, KILL_VERIFY_TIMEOUT_MS);
-    assertCurrent();
-    if (admitted && !allDead) throw new Error('Candidate cleanup required: original process exit was not confirmed');
-    if (!allDead) {
+    if (admitted && ended !== 'ended')
+      throw new Error('Candidate cleanup required: original process exit was not confirmed');
+    if (ended === 'unconfirmed') {
       console.error(`[TmuxManager] Warning: Some processes may still be alive for session ${session.muxName}`);
     }
-
-    if (admitted) {
-      // Signals above remain bound to the original process/startTime. Never
-      // follow them with a name-based kill that could destroy a respawned pane.
-      const observed = parseLivePane(await this.listPanesAsync(), session.muxName);
-      assertCurrent();
-      if (observed.state !== 'dead' && observed.state !== 'missing')
-        throw new Error('Candidate cleanup required: no authoritative pane death or absence was observed');
-    }
-
-    this.lastPaneCount.delete(session.muxName);
-    this.clearPaneExit(session.muxName);
-    this.sessions.delete(sessionId);
-    this.clearRemoteReconnectState(sessionId);
-    this.saveSessions();
-    this.emit('sessionKilled', { sessionId });
-
+    if (!admitted) this.endElsewhere(session, sessionId);
+    this.forgetKilled(session, sessionId);
     return true;
   }
 
+  /**
+   * End the Docker session's in-container tmux pane, best effort. Other sessions can share the container.
+   */
+  private endElsewhere(session: MuxSession, sessionId: string): void {
+    try {
+      if (session.docker) this.#owner.endExternalPane(buildDockerKillCommand({ docker: session.docker, sessionId }));
+    } catch {
+      // Best-effort — never affects the local kill result.
+    }
+  }
+
+  /** Drop what this console keeps for a killed session, remove its row and announce it. */
+  private forgetKilled(session: MuxSession, sessionId: string): void {
+    this.lastPaneCount.delete(session.muxName);
+    this.clearPaneExit(session.muxName);
+    this.sessions.delete(sessionId);
+    this.saveSessions();
+    this.emit('sessionKilled', { sessionId });
+  }
+
+  /**
+   * A session the owner ended on its own account (`DELETE /api/mux-sessions/:id`, answered by the front): the owner
+   * has removed its row and cleared its exit. This console ends what it alone runs elsewhere and announces it.
+   */
+  private sessionEnded(sessionId: string, session: MuxSession): void {
+    this.#dockerViewerPanes.delete(session);
+    this.lastPaneCount.delete(session.muxName);
+    this.endElsewhere(session, sessionId);
+    this.emit('sessionKilled', { sessionId });
+  }
+
   getSessions(): MuxSession[] {
-    return Array.from(this.sessions.values());
+    return this.sessions.values();
   }
 
   getSession(sessionId: string): MuxSession | undefined {
     return this.sessions.get(sessionId);
+  }
+
+  inputRegistration(sessionId: string, pane: MuxSession) {
+    if (this.sessions.get(sessionId) !== pane) return undefined;
+    return this.sessions.observe(sessionId, pane.muxName, pane.pid) ?? undefined;
+  }
+
+  async attachClient(pane: MuxSession, cols: number, rows: number, truecolor: boolean, display?: import('./rust-front/terminal-attachments.js').AttachmentOptions) {
+    const attachments = this.#owner.attachments;
+    if (!attachments) return undefined;
+    const registration = this.sessions.registration(pane.sessionId, pane);
+    if (!registration || this.sessions.get(pane.sessionId) !== pane)
+      throw new Error('The terminal registration changed before attach');
+    return attachments.open(registration, cols, rows, truecolor, display);
   }
 
   /** Existing private issuance only. Never reconstruct it from saved metadata. */
@@ -3503,28 +2204,29 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     if (!command || !original.docker?.continuation) return;
     const pid = original.pid;
     try {
-      if (!admitted() || this.sessions.get(original.sessionId) !== original) return;
-      const server = await this.getDockerViewerServerAsync();
-      if (!server || !admitted() || original.pid !== pid || this.sessions.get(original.sessionId) !== original) return;
-      const proof = DockerViewerPane.capture(this, original, command, server.pid, server.socketPath);
+      const registration = this.sessions.registration(original.sessionId, original);
+      if (!registration || !admitted() || this.sessions.get(original.sessionId) !== original) return;
+      const proof = await DockerViewerPane.capture(this.#effects, this, original, registration, command);
       if (proof && admitted() && original.pid === pid && this.sessions.get(original.sessionId) === original)
         this.#dockerViewerPanes.set(original, proof);
     } catch { /* Unobservable issuance grants no later viewer repair. */ }
   }
-  private getDockerViewerServerAsync(): Promise<{ pid: number; socketPath: string } | undefined> {
-    return new Promise(resolveRead => {
-      execFile('/bin/tmux', ['-N', '-f', '/dev/null', '-L', this.muxSocket, 'display-message', '-p', '#{pid}|#{socket_path}'],
-        {encoding: 'utf8', timeout: 1000, maxBuffer: 8192}, (error, stdout) => {
-          if (error) { resolveRead(undefined); return; }
-          const body = stdout.endsWith('\n') ? stdout.slice(0, -1) : stdout;
-          const fields = body.split('|'), selected = fields[0], socketPath = fields[1];
-          if (fields.length !== 2 || !selected || !/^[1-9][0-9]*$/.test(selected) ||
-            !Number.isSafeInteger(Number(selected)) || Number(selected) <= 1 || Number(selected) > 2147483647 ||
-            !socketPath || !isAbsolute(socketPath) || resolve(socketPath) !== socketPath ||
-            socketPath.length > 4096 || /[\0\r\n]/.test(socketPath)) { resolveRead(undefined); return; }
-          resolveRead({pid: Number(selected), socketPath});
-        });
-    });
+
+  /** The tmux server's process id and socket path as `PID|PATH`, as the owner reads them now. */
+  viewerServer(): string | null {
+    return this.#effects.server();
+  }
+
+  /** Have the owner detach the console's client `client` of `row`, when it is that terminal's only client. */
+  async detachViewerClient(row: MuxSession, client: ViewerClient): Promise<boolean> {
+    const registration = this.sessions.registration(row.sessionId, row);
+    return !!registration && this.#effects.viewerAsync({ detach: { registration, ...client } });
+  }
+
+  /** Whether the owner read tmux and found no client with `client`'s process or terminal. */
+  async viewerClientGone(row: MuxSession, client: ViewerClient): Promise<boolean> {
+    const registration = this.sessions.registration(row.sessionId, row);
+    return !!registration && this.#effects.viewerAsync({ gone: { registration, ...client } });
   }
 
   updateSessionName(sessionId: string, name: string): boolean {
@@ -3548,260 +2250,21 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
   }
 
   /**
-   * Reconcile tracked sessions with actual running tmux sessions.
+   * Reconcile tracked sessions with actual running tmux sessions. Behind the front the Rust owner reads tmux and changes the
+   * registry: it notes each tracked session's pane, drops the sessions whose tmux session is gone and registers each
+   * unknown Office session as `restored-NAME`. Nothing is typed, started or respawned.
    */
-  async reconcileSessions(): Promise<{ alive: string[]; dead: string[]; discovered: string[] }> {
-    // TEST MODE: Return all registered sessions as alive, never discover real ones
-    if (IS_TEST_MODE) {
-      return {
-        alive: Array.from(this.sessions.keys()),
-        dead: [],
-        discovered: [],
-      };
+  async reconcileSessions(): Promise<MuxReconciliation> {
+    const panes = new Map(this.sessions.values().map((session) => [session, session.pid]));
+    const result = await this.#owner.reconcile();
+    // Reading the registry brings every row up to what the owner found.
+    const registered = new Set(this.sessions.values());
+    for (const [session, pid] of panes) {
+      // A pane tmux replaced, or a row that is gone, keeps no viewer proof.
+      if (!registered.has(session) || session.pid !== pid) this.#dockerViewerPanes.delete(session);
     }
-
-    const alive: string[] = [];
-    const dead: string[] = [];
-    const discovered: string[] = [];
-
-    // Single batched query against the one socket Reverie owns. With a single
-    // socket a session's location is a constant, so there is no per-session
-    // socket tag to reconcile and no cross-socket ambiguity that could mark a
-    // live session dead (the root cause of vanished/duplicate tabs).
-    let active: Map<string, number>;
-    try {
-      const output = execSync(`${this.tmux()} list-panes -a -F '${PANE_LIST_FORMAT}' 2>/dev/null || true`, {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      }).trim();
-      const rows = parsePaneRows(output);
-      active = new Map(rows.map((row) => [row.sessionName, row.pid]));
-      // The same read answers both questions, so recovery starts with a pane-exit
-      // reading rather than waiting for the first stats tick — which may never
-      // come, since the collector only starts when boot found a live session.
-      if (rows.length > 0) {
-        this.applyPaneExits(derivePaneExits(rows, Date.now()));
-      }
-    } catch (err) {
-      console.error('[TmuxManager] Failed to list tmux panes:', err);
-      active = new Map();
-    }
-
-    // Check tracked sessions against the live pane list.
-    for (const [sessionId, session] of this.sessions) {
-      const pid = active.get(session.muxName);
-      if (pid !== undefined) {
-        alive.push(sessionId);
-        if (pid !== session.pid && !this.#paneMutations.has(sessionId)) {
-          this.#dockerViewerPanes.delete(session);
-          session.pid = pid;
-        }
-      } else {
-        dead.push(sessionId);
-        this.sessions.delete(sessionId);
-        this.clearPaneExit(session.muxName);
-        this.clearRemoteReconnectState(sessionId);
-        this.emit('sessionDied', { sessionId });
-      }
-    }
-
-    // Discover untracked Reverie sessions on our socket. Dedup by
-    // muxName (globally unique) so a name we already track never spawns a
-    // second "Restored:" entry.
-    const knownMuxNames = new Set<string>();
-    for (const session of this.sessions.values()) {
-      knownMuxNames.add(session.muxName);
-    }
-
-    for (const [sessionName, pid] of active) {
-      if (!sessionName.startsWith('reverie-')) continue;
-      // Only admit names that pass the safe-name pattern. A foreign process on the
-      // shared `tmux -L reverie` socket could create a `reverie-…` session whose name
-      // contains shell metacharacters; rejecting it here keeps it out of this.sessions
-      // and away from the name-interpolating tmux call sites (M1).
-      const match = SAFE_MUX_NAME_PATTERN.exec(sessionName);
-      if (!match) {
-        console.warn(`[TmuxManager] Skipping discovered tmux session with unsafe name: ${sessionName}`);
-        continue;
-      }
-      if (knownMuxNames.has(sessionName)) continue;
-
-      const fragment = match[1];
-      const sessionId = `restored-${fragment}`;
-      const session: MuxSession = {
-        sessionId,
-        muxName: sessionName,
-        pid,
-        createdAt: Date.now(),
-        workingDir: process.cwd(),
-        mode: 'claude',
-        attached: false,
-        name: `Restored: ${sessionName}`,
-        // Every field above except the name and the pid is a guess: this record
-        // was rebuilt from the socket because Reverie's own bookkeeping did not
-        // have it. The synthetic id also cannot find the session's state.json
-        // entry, so a remote or docker session rediscovered this way arrives
-        // looking local. Consumers that would be wrong about such a session
-        // read this flag and fail closed — see `Session.paneExitApplies`.
-        discovered: true,
-      };
-      this.sessions.set(sessionId, session);
-      knownMuxNames.add(sessionName);
-      discovered.push(sessionId);
-      console.log(`[TmuxManager] Discovered unknown tmux session: ${sessionName} (PID ${pid})`);
-    }
-
-    if (dead.length > 0 || discovered.length > 0) {
-      this.saveSessions();
-    }
-
-    return { alive, dead, discovered };
-  }
-
-  async getProcessStats(sessionId: string): Promise<ProcessStats | null> {
-    if (IS_TEST_MODE) return { memoryMB: 0, cpuPercent: 0, childCount: 0, updatedAt: Date.now() };
-
-    const session = this.sessions.get(sessionId);
-    if (!session) {
-      return null;
-    }
-
-    try {
-      const psOutput = (
-        await execAsync(`ps -o rss=,pcpu= -p ${session.pid} 2>/dev/null || echo "0 0"`, {
-          encoding: 'utf-8',
-          timeout: EXEC_TIMEOUT_MS,
-        })
-      ).stdout.trim();
-
-      const [rss, cpu] = psOutput.split(/\s+/).map((x) => parseFloat(x) || 0);
-
-      // From the shared snapshot: this runs per session on every stats tick, and a
-      // pgrep per session was a fork per session per interval.
-      let childCount = 0;
-      try {
-        childCount = (this.childrenByParent().get(session.pid) ?? []).length;
-      } catch {
-        // No children or snapshot unavailable
-      }
-
-      return {
-        memoryMB: Math.round((rss / 1024) * 10) / 10,
-        cpuPercent: Math.round(cpu * 10) / 10,
-        childCount,
-        updatedAt: Date.now(),
-      };
-    } catch {
-      return null;
-    }
-  }
-
-  async getSessionsWithStats(): Promise<MuxSessionWithStats[]> {
-    if (IS_TEST_MODE) {
-      return Array.from(this.sessions.values()).map((s) => ({
-        ...s,
-        stats: { memoryMB: 0, cpuPercent: 0, childCount: 0, updatedAt: Date.now() },
-      }));
-    }
-
-    const sessions = Array.from(this.sessions.values());
-    if (sessions.length === 0) {
-      return [];
-    }
-
-    const sessionPids = sessions.map((s) => s.pid);
-    const statsMap = new Map<number, ProcessStats>();
-
-    try {
-      // Step 1: Get descendant PIDs
-      const descendantMap = new Map<number, number[]>();
-
-      // Derived from the ONE snapshot instead of a shell loop that forks a pgrep
-      // per session — the shape that turned into a fork storm under load.
-      const byParent = this.childrenByParent();
-      const childLines = sessionPids.map((p) => `${p}:${(byParent.get(p) ?? []).join(',')}`).join('\n');
-
-      for (const line of childLines.split('\n')) {
-        const [pidStr, childrenStr] = line.split(':');
-        const sessionPid = parseInt(pidStr, 10);
-        if (!Number.isNaN(sessionPid)) {
-          const children = (childrenStr || '')
-            .split(',')
-            .map((s) => parseInt(s.trim(), 10))
-            .filter((n) => !Number.isNaN(n) && n > 0);
-          descendantMap.set(sessionPid, children);
-        }
-      }
-
-      // Step 2: Collect all PIDs
-      const allPids = new Set<number>(sessionPids);
-      for (const children of descendantMap.values()) {
-        for (const child of children) {
-          allPids.add(child);
-        }
-      }
-
-      // Step 3: Single ps call
-      const pidArray = Array.from(allPids);
-      if (pidArray.length > 0) {
-        const psOutput = (
-          await execAsync(`ps -o pid=,rss=,pcpu= -p ${pidArray.join(',')} 2>/dev/null || true`, {
-            encoding: 'utf-8',
-            timeout: EXEC_TIMEOUT_MS,
-          })
-        ).stdout.trim();
-
-        const processStats = new Map<number, { rss: number; cpu: number }>();
-        for (const line of psOutput.split('\n')) {
-          const parts = line.trim().split(/\s+/);
-          if (parts.length >= 3) {
-            const pid = parseInt(parts[0], 10);
-            const rss = parseFloat(parts[1]) || 0;
-            const cpu = parseFloat(parts[2]) || 0;
-            if (!Number.isNaN(pid)) {
-              processStats.set(pid, { rss, cpu });
-            }
-          }
-        }
-
-        // Step 4: Aggregate stats
-        for (const sessionPid of sessionPids) {
-          const children = descendantMap.get(sessionPid) || [];
-          const sessionStats = processStats.get(sessionPid) || { rss: 0, cpu: 0 };
-
-          let totalRss = sessionStats.rss;
-          let totalCpu = sessionStats.cpu;
-
-          for (const childPid of children) {
-            const childStats = processStats.get(childPid);
-            if (childStats) {
-              totalRss += childStats.rss;
-              totalCpu += childStats.cpu;
-            }
-          }
-
-          statsMap.set(sessionPid, {
-            memoryMB: Math.round((totalRss / 1024) * 10) / 10,
-            cpuPercent: Math.round(totalCpu * 10) / 10,
-            childCount: children.length,
-            updatedAt: Date.now(),
-          });
-        }
-      }
-    } catch {
-      // Fall back to individual queries
-      const statsPromises = sessions.map((session) => this.getProcessStats(session.sessionId));
-      const results = await Promise.allSettled(statsPromises);
-      return sessions.map((session, i) => ({
-        ...session,
-        stats: results[i].status === 'fulfilled' ? (results[i].value ?? undefined) : undefined,
-      }));
-    }
-
-    return sessions.map((session) => ({
-      ...session,
-      stats: statsMap.get(session.pid) || undefined,
-    }));
+    // Each dead row vanished from the registry read above, which announces it as died (see the constructor).
+    return result;
   }
 
   /**
@@ -3811,7 +2274,8 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
    * and every poll that has not run yet. See {@link PaneExit}.
    */
   getPaneExit(muxName: string): PaneExit | undefined {
-    return this.paneExits.get(muxName)?.exit;
+    const seen = this.#owner.paneExit(muxName);
+    return seen && { status: seen.status ?? undefined, signal: seen.signal ?? undefined, at: seen.at };
   }
 
   /**
@@ -3821,188 +2285,44 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
    * status and signal adds one.
    */
   getPaneExitReadCount(muxName: string): number {
-    return this.paneExits.get(muxName)?.reads ?? 0;
+    return this.#owner.paneExit(muxName)?.reads ?? 0;
   }
 
-  /**
-   * Re-read every pane on the socket and refresh {@link paneExits}. ONE batched
-   * `tmux list-panes -a` answers for every session at once, which is why this
-   * polls rather than probing per session.
-   *
-   * A failed or empty probe leaves the previous answers ALONE rather than
-   * clearing them, because the two cannot be told apart: the command ends in
-   * `|| true`, so a tmux that errored and a socket with genuinely no panes both
-   * arrive as empty output. Treating that as "tmux did not answer" is the
-   * conservative reading — clearing on it would turn a transient failure into a
-   * silent retraction of a death Reverie had already observed, and the cost of
-   * being wrong the other way is one stale entry for a socket that no longer
-   * has the pane. A NON-empty read is different: `list-panes -a` lists
-   * every pane on the socket, so it is authoritative and {@link applyPaneExits}
-   * prunes against it.
-   *
-   * Two guards keep a slow read from undoing a fast one. A read already in
-   * flight suppresses the next poll, and a read that started before a
-   * {@link clearPaneExit} is discarded when it lands.
-   *
-   * A third guard skips the read entirely while no session on this manager
-   * could produce an answer ({@link hasObservablePaneSession}). Skipping
-   * retracts nothing, for the same reason a failed read does not: the map
-   * still holds what the last real read saw, and every path that puts a new
-   * command in a pane calls {@link clearPaneExit} itself.
-   */
-  async refreshPaneExits(now: number = Date.now()): Promise<void> {
-    // Nothing on this socket could answer, so do not read tmux to find that
-    // out. See `hasObservablePaneSession`: the watcher above still ticks.
-    if (!hasObservablePaneSession(this.sessions.values())) return;
-    if (this.paneExitReadInFlight) return;
-
-    const generation = this.paneExitGeneration;
-    this.paneExitReadInFlight = true;
-    let rows: PaneRow[];
-    try {
-      rows = await this.readPaneRows();
-    } finally {
-      this.paneExitReadInFlight = false;
-    }
-    if (rows.length === 0) return;
-    // A pane was respawned or killed while this read was out, so what it saw is
-    // already history. Dropping it is what stops a freshly respawned pane from
-    // being republished as exited.
-    if (generation !== this.paneExitGeneration) return;
-
-    this.applyPaneExits(derivePaneExits(rows, now));
+  /** Read pane exits now. The owner reads tmux and publishes what it found before it answers. */
+  async refreshPaneExits(): Promise<void> {
+    return this.#owner.paneExitsRefresh();
   }
 
-  /**
-   * Read every pane on the socket. The ONLY part of the pane-exit watcher that
-   * touches tmux, which is what lets a test subclass drive the guards in
-   * {@link refreshPaneExits} — the in-flight suppression, the generation
-   * check, the empty-read retraction rule and the read gate — against rows it
-   * chooses. Split out for the reason `runRemoteReconnectTick` is: a guard no
-   * test can reach is a guard that can be deleted without anything failing.
-   *
-   * A failed read answers with NO rows, which the caller treats as "tmux did
-   * not answer" and which therefore retracts nothing.
-   */
-  protected async readPaneRows(): Promise<PaneRow[]> {
-    // The test-mode gate lives HERE rather than at the top of the tick, so that
-    // what tests cannot do is spawn a process, not exercise the bookkeeping.
-    if (IS_TEST_MODE) return [];
-    try {
-      // execAsync, not execSync: this runs on a 2000 ms timer, and a synchronous
-      // exec freezes the port while the process stays alive (see the
-      // event-loop-monitor note in CLAUDE.md). The three `isPaneDead()` callers
-      // stay synchronous because each is answering one request right then.
-      const { stdout } = await execAsync(`${this.tmux()} list-panes -a -F '${PANE_LIST_FORMAT}' 2>/dev/null || true`, {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      });
-      return parsePaneRows(stdout.trim());
-    } catch (err) {
-      console.error('[TmuxManager] Failed to read pane exit state:', err);
-      return [];
-    }
-  }
-
-  /**
-   * Fold one authoritative observation into {@link paneExits}. Split out from
-   * the tmux call so the merge rules are unit-testable.
-   *
-   * `observed` comes from a read of EVERY pane on the socket, so a session
-   * missing from it has no exit to report and its entry goes. That is what
-   * keeps the map from growing without bound as tmux sessions come and go
-   * outside `killSession()`. Only the caller may decide a read is authoritative:
-   * a failed or empty one never reaches here.
-   *
-   * An entry keeps the `at` of the FIRST read that saw that exit, so the stamp
-   * says when the agent was found gone rather than when the last poll ran. A
-   * changed status, a changed signal, or a different pane pid all start a new
-   * observation — the pid is what catches a second command in the same pane
-   * that happened to exit the same way.
-   *
-   * The same rule decides the read count: a repeat of the stored exit adds one,
-   * and anything that starts a new observation starts the count again at 1.
-   */
-  applyPaneExits(observed: Map<string, PaneExitObservation>): void {
-    for (const muxName of [...this.paneExits.keys()]) {
-      if (!observed.has(muxName)) this.paneExits.delete(muxName);
-    }
-    for (const [muxName, next] of observed) {
-      const prev = this.paneExits.get(muxName);
-      const sameExit =
-        prev !== undefined &&
-        prev.panePid === next.panePid &&
-        prev.exit.status === next.exit.status &&
-        prev.exit.signal === next.exit.signal;
-      this.paneExits.set(muxName, sameExit ? { ...prev, reads: prev.reads + 1 } : { ...next, reads: 1 });
-    }
-  }
-
-  /**
-   * Forget a session's exit observation, e.g. once its pane has been respawned.
-   * Also invalidates any read already in flight, so the answer this retracts
-   * cannot be written back a moment later.
-   */
+  /** Forget an exit and invalidate any in-flight read before replacing the pane. */
   clearPaneExit(muxName: string): void {
-    this.paneExits.delete(muxName);
-    this.paneExitGeneration++;
+    try {
+      this.#owner.clearPaneExit(muxName);
+    } catch (err) {
+      console.error('[TmuxManager] Pane exit was not cleared:', err);
+    }
   }
 
   /**
    * Poll for exited agents, on the manager's own interval.
    *
-   * Deliberately NOT part of `startStatsCollection()`. That collector is armed
+   * Deliberately NOT part of the process-statistics sampler. That sampler (the
+   * Rust terminal owner's, started over the terminal lane) is armed
    * when the browser opens the Monitor panel and DISARMED when it closes it
    * (`panels-ui.js`), and it is skipped at boot entirely when no session was
    * recovered — so riding it would leave a session created on a freshly booted
    * server reporting nothing at all, and would let one browser turn exit
-   * detection off for every other. Started unconditionally, like the mouse-mode
-   * sync and the remote-reconnect watcher below.
+   * detection off for every other. Started unconditionally, like mouse-mode sync.
    *
    * The `paneExitsUpdated` event is internal to the server; nothing here adds an
    * SSE event, and the field reaches the browser on `session:updated`.
    */
   startPaneExitWatcher(intervalMs: number = DEFAULT_PANE_EXIT_INTERVAL_MS): void {
-    if (this.paneExitInterval) {
-      clearInterval(this.paneExitInterval);
-    }
-    this.paneExitInterval = setInterval(() => {
-      // No IS_TEST_MODE guard: `readPaneRows()` is the only thing that would
-      // spawn a process and it refuses under test, so a test can drive this
-      // whole loop with fake timers instead of being locked out of it.
-      void this.refreshPaneExits()
-        .then(() => this.emit('paneExitsUpdated'))
-        .catch((err) => console.error('[TmuxManager] Pane exit watcher error:', err));
-    }, intervalMs);
+    // The owner reads at this interval and announces each read; the constructor relays the announcement.
+    this.#owner.paneExitsWatch(intervalMs).catch((err) => console.error('[TmuxManager] Pane exit watcher error:', err));
   }
 
   stopPaneExitWatcher(): void {
-    if (this.paneExitInterval) {
-      clearInterval(this.paneExitInterval);
-      this.paneExitInterval = null;
-    }
-  }
-
-  startStatsCollection(intervalMs: number = DEFAULT_STATS_INTERVAL_MS): void {
-    if (this.statsInterval) {
-      clearInterval(this.statsInterval);
-    }
-
-    this.statsInterval = setInterval(async () => {
-      try {
-        const sessionsWithStats = await this.getSessionsWithStats();
-        this.emit('statsUpdated', sessionsWithStats);
-      } catch (err) {
-        console.error('[TmuxManager] Stats collection error:', err);
-      }
-    }, intervalMs);
-  }
-
-  stopStatsCollection(): void {
-    if (this.statsInterval) {
-      clearInterval(this.statsInterval);
-      this.statsInterval = null;
-    }
+    this.#owner.paneExitsWatch(null).catch(() => undefined);
   }
 
   /**
@@ -4017,8 +2337,6 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     }
 
     this.mouseSyncInterval = setInterval(guardedCallback('mouse mode sync', async () => {
-      if (IS_TEST_MODE) return;
-
       for (const session of this.sessions.values()) {
         const panes = await this.listPanes(session.muxName);
         const count = panes.length;
@@ -4050,166 +2368,9 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     this.lastPaneCount.clear();
   }
 
-  // ── COD-108 remote-session auto-reconnect watcher ─────────────────────────
-
-  /**
-   * Start the remote-reconnect watcher (COD-108). Each tick, for every tracked
-   * session with `session.remote` whose local pane is DEAD, not intentionally
-   * guarded, and within its backoff budget, emit `remoteSessionDropped` so the
-   * session owner reattaches (re-running the idempotent remote command rejoins
-   * the durable remote tmux session). After the attempt cap, emit
-   * `remoteReconnectExhausted` once and go quiet.
-   *
-   * No-op tick body under `IS_TEST_MODE` (mirrors `startMouseModeSync`): tests
-   * drive the logic deterministically via {@link runRemoteReconnectTick}.
-   */
-  startRemoteReconnectWatcher(intervalMs: number = DEFAULT_REMOTE_RECONNECT_INTERVAL_MS): void {
-    if (this.remoteReconnectInterval) {
-      clearInterval(this.remoteReconnectInterval);
-    }
-    this.remoteReconnectInterval = setInterval(() => {
-      if (IS_TEST_MODE) return;
-      try {
-        this.runRemoteReconnectTick(Date.now(), isRemoteAutoReconnectEnabled());
-      } catch (err) {
-        console.error('[TmuxManager] Remote reconnect watcher error:', err);
-      }
-    }, intervalMs);
-  }
-
-  stopRemoteReconnectWatcher(): void {
-    if (this.remoteReconnectInterval) {
-      clearInterval(this.remoteReconnectInterval);
-      this.remoteReconnectInterval = null;
-    }
-  }
-
-  /**
-   * Run ONE watcher tick. Extracted (and given an injected `now`/`enabled`) so
-   * the reconnect logic is deterministically testable even though the live
-   * `setInterval` body no-ops under test mode. For each remote session it
-   * applies the pure {@link decideReconnect} decision and translates the result
-   * into events + backoff/state transitions. Public for tests + the watcher.
-   */
-  /**
-   * Refresh the cached remote-tmux liveness for a session whose pane is dead.
-   * Fire-and-forget (async, not awaited by the sync tick): the probe is a slow
-   * ssh round-trip, so it must not block the 5s watcher interval. On success it
-   * writes the cached result; the NEXT tick then makes the revive decision with
-   * fresh data. A clean exit makes the remote tmux session vanish, so the probe
-   * resolves false and the watcher stops reviving it (2026-08-29).
-   */
-  private async refreshRemoteAlive(session: MuxSession): Promise<void> {
-    if (!session.remote) return;
-    if (this.remoteAliveInFlight.has(session.sessionId)) return;
-    this.remoteAliveInFlight.add(session.sessionId);
-    const remoteName = session.remote.remoteSessionName || remoteTmuxSessionName(session.sessionId);
-    try {
-      const alive = await remoteTmuxSessionAlive(session.remote, remoteName);
-      this.remoteAliveCache.set(session.sessionId, alive);
-    } catch {
-      this.remoteAliveCache.set(session.sessionId, undefined);
-    } finally {
-      this.remoteAliveInFlight.delete(session.sessionId);
-    }
-  }
-
-  runRemoteReconnectTick(now: number, enabled: boolean): void {
-    for (const session of this.sessions.values()) {
-      if (!session.remote) continue;
-      const sessionId = session.sessionId;
-      const state = this.reconnectState.get(sessionId);
-      // Only probe when the pane is actually dead — otherwise the ssh round-trip
-      // would run every 5s for every healthy remote session. The cache is
-      // refreshed lazily so a clean exit (remote tmux gone) flips it to false
-      // on the next tick and stops the auto-revive.
-      const paneDead = this.isPaneDead(session.muxName);
-      if (!paneDead) {
-        // A live pane makes whatever the probe last said STALE, so forget it:
-        // after a successful reattach (or a manual restart) the next dead pane
-        // must be probed afresh. A cached `true` from the transport drop would
-        // otherwise revive a later CLEAN exit, the exact bug this cache exists
-        // to prevent, and a cached `false` from a clean exit would leave a
-        // manually restarted session with auto-reconnect permanently off.
-        this.remoteAliveCache.delete(sessionId);
-      } else if (this.remoteAliveCache.get(sessionId) === undefined) {
-        void this.refreshRemoteAlive(session);
-      }
-      const action = decideReconnect({
-        session: {
-          sessionId,
-          isRemote: true,
-          paneDead,
-          remoteAlive: this.remoteAliveCache.get(sessionId),
-        },
-        state,
-        guarded: this.reconnectGuard.has(sessionId),
-        enabled,
-        now,
-      });
-
-      if (action.kind === 'emit') {
-        const base = state ?? freshReconnectState();
-        // Mark in-flight + advance backoff BEFORE emitting so a re-entrant tick
-        // (or a synchronous listener) can never stack a second reconnect.
-        this.reconnectState.set(sessionId, { ...advanceBackoff(base, now), inFlight: true });
-        this.emit('remoteSessionDropped', { sessionId, attempt: action.attempt });
-      } else if (action.kind === 'exhaust') {
-        const base = state ?? freshReconnectState();
-        if (!base.exhaustedEmitted) {
-          this.reconnectState.set(sessionId, { ...base, exhausted: true, exhaustedEmitted: true });
-          this.emit('remoteReconnectExhausted', { sessionId });
-        }
-      }
-      // 'skip' → nothing to do.
-    }
-  }
-
-  /**
-   * Tell the watcher a reattach attempt for `sessionId` finished. On success,
-   * reset the backoff so the session is healthy again; on failure, just clear
-   * the in-flight flag so the next due tick can retry under the existing
-   * backoff schedule. Called by the session owner after `respawnPane`.
-   */
-  noteRemoteReconnect(sessionId: string, success: boolean): void {
-    if (success) {
-      this.reconnectState.set(sessionId, resetReconnectState());
-      return;
-    }
-    const state = this.reconnectState.get(sessionId);
-    if (state) this.reconnectState.set(sessionId, { ...state, inFlight: false });
-  }
-
-  /**
-   * Exclude a session from auto-reconnect (intentional teardown). Adds it to the
-   * guard set and drops any backoff state so a closed/killed tab — especially a
-   * non-owned remote DETACH — is never auto-revived. Idempotent.
-   */
-  guardRemoteReconnect(sessionId: string): void {
-    this.reconnectGuard.add(sessionId);
-    this.reconnectState.delete(sessionId);
-    this.remoteAliveCache.delete(sessionId);
-    this.remoteAliveInFlight.delete(sessionId);
-  }
-
-  /** Clear all per-session reconnect + guard state (e.g. when a session is removed). */
-  clearRemoteReconnectState(sessionId: string): void {
-    this.reconnectState.delete(sessionId);
-    this.reconnectGuard.delete(sessionId);
-    this.remoteAliveCache.delete(sessionId);
-    this.remoteAliveInFlight.delete(sessionId);
-  }
-
   destroy(): void {
-    this.stopStatsCollection();
     this.stopPaneExitWatcher();
-    this.paneExits.clear();
     this.stopMouseModeSync();
-    this.stopRemoteReconnectWatcher();
-    this.reconnectState.clear();
-    this.reconnectGuard.clear();
-    this.remoteAliveCache.clear();
-    this.remoteAliveInFlight.clear();
   }
 
   registerSession(session: MuxSession): void {
@@ -4228,58 +2389,14 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     }
   }
 
-  updateRespawnConfig(sessionId: string, config: PersistedRespawnConfig | undefined): void {
-    const session = this.sessions.get(sessionId);
-    if (session) {
-      session.respawnConfig = config;
-      this.saveSessions();
-    }
-  }
-
-  clearRespawnConfig(sessionId: string): void {
-    const session = this.sessions.get(sessionId);
-    if (session && session.respawnConfig) {
-      delete session.respawnConfig;
-      this.saveSessions();
-    }
-  }
-
-  updateRalphEnabled(sessionId: string, enabled: boolean): void {
-    const session = this.sessions.get(sessionId);
-    if (session) {
-      session.ralphEnabled = enabled;
-      this.saveSessions();
-    }
-  }
-
   /**
    * Apply a tmux history limit. tmux 3.7+ safely targets tracked live sessions;
    * older releases can only change the global default for future panes. Invalid
    * limits fall back to the default.
    */
   async setHistoryLimit(limit: number): Promise<void> {
-    const safeLimit = Number.isSafeInteger(limit) && limit > 0 ? Math.trunc(limit) : DEFAULT_TMUX_HISTORY_LIMIT;
-
-    if (IS_TEST_MODE) {
-      return;
-    }
-
-    if (this.supportsLiveHistoryResize()) {
-      const updates = Array.from(this.sessions.values()).map((session) =>
-        execAsync(`${this.tmux()} set-option -t ${shellescape(session.muxName)} history-limit ${safeLimit}`, {
-          timeout: EXEC_TIMEOUT_MS,
-        })
-      );
-      await Promise.allSettled(updates);
-      return;
-    }
-
-    await execAsync(`${this.tmux()} set-option -g history-limit ${safeLimit}`, {
-      timeout: EXEC_TIMEOUT_MS,
-    }).catch(() => {
-      // No tmux server yet is fine: legacy createSession sets the same default
-      // immediately before it creates the first pane.
-    });
+    const names = this.sessions.values().map(({ muxName }) => muxName);
+    await this.#effects.setHistory(names, historyLimitOr(limit, DEFAULT_TMUX_HISTORY_LIMIT));
   }
 
   /**
@@ -4293,44 +2410,39 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
   async sendInput(sessionId: string, input: string, options: MuxInputOptions = {}): Promise<boolean> {
     const attempt = new TerminalInputAttempt();
     const session = this.sessions.get(sessionId);
-    const originalName = session?.muxName, originalPid = session?.pid;
-    const sameSubject = () => attempt.continuing() && this.sessions.get(sessionId) === session
-      && session?.muxName === originalName && session?.pid === originalPid;
-    const admitted = () => sameSubject() && (!options.admitted || options.admitted());
-    // Read once the keys are out. A write may name what still has to hold then (MuxInputOptions.settled).
-    const settled = () => options.settled ? sameSubject() && options.settled() : admitted();
-    if (!admitted()) return false;
-    const dispatch = async (command: string, execOptions: {timeout: number}, terminalEffect = true) => {
-      if (!admitted()) throw attempt.fail(new Error('Input provider authority changed')) ?? new Error('Input provider authority changed');
-      if (terminalEffect) attempt.beforeEffect();
-      try {return await execAsync(command, execOptions);}
-      catch (cause) {throw attempt.fail(cause) ?? cause;}
-    };
     if (!session) {
       console.error(
-        `[TmuxManager] sendInput failed: no session found for ${sessionId}. Known: ${Array.from(this.sessions.keys()).join(', ')}`
+        `[TmuxManager] sendInput failed: no session found for ${sessionId}. Known: ${this.sessions.keys().join(', ')}`
       );
       return false;
     }
+    const { muxName, pid } = session;
+    const registration = this.sessions.observe(sessionId, muxName, pid);
+    if (!registration) return false;
+    const sameSubject = () => attempt.continuing() && this.sessions.current(registration, session.muxName, session.pid);
+    const admitted = () => sameSubject() && (!options.admitted || (options.admitted() && sameSubject()));
+    // Recheck the registration after either authority callback, including settlement.
+    const settled = () => options.settled ? sameSubject() && options.settled() && sameSubject() : admitted();
+    if (!admitted()) return false;
+    const dispatch = async (command: NativeTerminalCommand) => {
+      if (!admitted()) throw attempt.fail(new Error('Input provider authority changed')) ?? new Error('Input provider authority changed');
+      const visible = command.kind !== 'stage' && command.kind !== 'discard';
+      try {
+        await this.terminalCommand(muxName, pid, command, options.muxReceipt);
+        if (visible) attempt.beforeEffect();
+      } catch (cause) {
+        if (visible && !(cause instanceof TerminalPaneRefusedError)) attempt.beforeEffect();
+        throw attempt.fail(cause) ?? cause;
+      }
+    };
 
-    // A gated write (idle-only wake, capacity retry, an agent's input under a plan move's hold) is only ever a gated text +
-    // Enter (typeAndSubmit, or typeIntoOpencode, re-checks before each key); any other shape would go out ungated, so it is
-    // refused before any transport, test mode included. OpenCode's typer follows the write's gate but has no idle check, so an
-    // idle-only write (stillIdle) is still refused there.
-    // OpenCode's bare Enter (a submit verifier's later Enter) goes through the same gated typer, so it may be gated too.
-    const gatedOpencodeEnter = !!options.opencode && !options.stillIdle && input.includes('\r');
-    if ((options.stillIdle || writeGateActive()) &&
-      ((options.opencode && options.stillIdle) || (!gatedOpencodeEnter && (!input.replace(/[\r\n]/g, '').trimEnd() || !input.includes('\r'))))) {
-      return false;
-    }
-
-    // TEST MODE: No-op — don't send input to real tmux sessions
-    if (IS_TEST_MODE) {
-      return true;
-    }
+    const intent = nativeOffice().officeMuxInputIntent(input, !!options.opencode, !!options.stillIdle, writeGateActive());
+    if (!intent) return false;
+    const { text: textPart, enter: hasCarriageReturn } = intent;
+    if (options.muxReceipt && !textPart && !hasCarriageReturn) return false;
 
     console.log(
-      `[TmuxManager] sendInput to ${session.muxName}, input length: ${input.length}, hasCarriageReturn: ${input.includes('\r')}`
+      `[TmuxManager] sendInput to ${session.muxName}, input length: ${input.length}, hasCarriageReturn: ${hasCarriageReturn}`
     );
 
     if (!isValidMuxName(session.muxName)) {
@@ -4339,26 +2451,17 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     }
 
     try {
-      const hasCarriageReturn = input.includes('\r');
-      const textPart = input.replace(/\r/g, '').replace(/\n/g, '').trimEnd();
       if (options.opencode) {
         // OpenCode's "!" key flips its composer into shell mode mid-burst: see src/opencode-input.ts.
-        const tmux = this.tmux();
         const outcome = await typeIntoOpencode(
           {
-            tmux: (args, stdin) =>
-              stdin === undefined
-                ? dispatch(`${tmux} ${args.map(shellescape).join(' ')}`, { timeout: EXEC_TIMEOUT_MS }, args[0] !== 'load-buffer' && args[0] !== 'delete-buffer').then(() => undefined)
-                : dispatch(`printf %s ${shellescape(stdin)} | ${tmux} ${args.map(shellescape).join(' ')}`, {
-                    timeout: EXEC_TIMEOUT_MS,
-                  }, args[0] !== 'load-buffer' && args[0] !== 'delete-buffer').then(() => undefined),
+            write: dispatch,
             capture: () => this.capturePaneText(session.muxName),
             captureAsync: () => this.capturePaneTextAsync(session.muxName),
             sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
             log: (m) => console.log(m),
           },
           {
-            target: session.muxName,
             text: textPart,
             enter: hasCarriageReturn,
             paste: pasteDeliveryEnabled(),
@@ -4369,6 +2472,11 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         );
         if (outcome === 'blocked') {
           console.warn(`[TmuxManager] ${session.muxName} stayed in OpenCode shell mode after Escape: text left unsent, Enter withheld`);
+          if (options.muxReceipt && textPart) {
+            attempt.finishTypedUnsent(admitted());
+            options.onTypedUnsent?.();
+            return false;
+          }
         }
         return attempt.finish(outcome !== 'not-written', outcome === 'not-written' ? admitted() : settled());
       }
@@ -4381,18 +2489,23 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         // A long burst is read as a paste: Enter must wait for it to settle or it lands inside it (src/submit-settle.ts).
         // Codex holds part of a long key burst back, so long text goes to it as a real bracketed paste (pastesInsteadOfKeys).
         const io = {
-          ...this.submitIo(session.muxName),
-          sendEnter: () => dispatch(`${this.tmux()} send-keys -t "${session.muxName}" Enter`, {timeout: EXEC_TIMEOUT_MS}),
+          sendEnter: () => dispatch({ kind: 'enter' }),
+          // The composer check reads dim placeholders as styling rather than text.
+          capture: () => this.capturePaneText(muxName, undefined, { escapes: true }),
+          captureAsync: () => this.capturePaneTextAsync(muxName, undefined, { escapes: true }),
+          sleep: (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)),
+          log: (message: string) => console.log(message),
           typeText: (text: string) => {
             if (!pastesInsteadOfKeys(session.mode, text)) {
-              return dispatch(`${this.tmux()} send-keys -t "${session.muxName}" -l ${shellescape(text)}`, { timeout: EXEC_TIMEOUT_MS });
+              return dispatch({ kind: 'literal', text });
             }
             const buffer = `reverie-${randomBytes(6).toString('hex')}`;
             // A gated write's gate is checked again once the buffer is staged: closed, nothing is pasted (false: not typed).
-            return dispatch(`printf %s ${shellescape(text)} | ${this.tmux()} load-buffer -b ${buffer} -`, { timeout: EXEC_TIMEOUT_MS }, false)
+            return dispatch({ kind: 'stage', text, buffer })
               .then<unknown>(() => writeGateOpen() && admitted()
-                ? dispatch(`${this.tmux()} paste-buffer -p -d -b ${buffer} -t "${session.muxName}"`, { timeout: EXEC_TIMEOUT_MS })
-                : execAsync(`${this.tmux()} delete-buffer -b ${buffer}`, { timeout: EXEC_TIMEOUT_MS }).catch(() => undefined).then(() => false as const));
+                ? dispatch({ kind: 'paste', buffer })
+                : this.terminalCommand(muxName, pid, { kind: 'discard', buffer }, options.muxReceipt)
+                  .catch(() => undefined).then(() => false as const));
           },
         };
         const outcome = await typeAndSubmit(io, textPart, this.turnSignals(session.mode), `[TmuxManager] ${session.muxName}`, options.requireEmptyComposer,
@@ -4403,35 +2516,38 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
         }
       } else if (textPart) {
         // Text only, no Enter
-        await dispatch(`${this.tmux()} send-keys -t "${session.muxName}" -l ${shellescape(textPart)}`, {
-          timeout: EXEC_TIMEOUT_MS,
-        });
+        await dispatch({ kind: 'literal', text: textPart });
       } else if (hasCarriageReturn) {
         // Enter only
-        await dispatch(`${this.tmux()} send-keys -t "${session.muxName}" Enter`, {
-          timeout: EXEC_TIMEOUT_MS,
-        });
+        await dispatch({ kind: 'enter' });
       }
 
       return attempt.finish(true, settled());
     } catch (err) {
       const unconfirmed = attempt.fail(err);
       if (unconfirmed) throw unconfirmed;
+      if (err instanceof TerminalPaneRefusedError) throw err;
       console.error('[TmuxManager] Failed to send input:', err);
       return false;
     }
   }
 
-  /** Enter, pane reads and sleeps for submitAndConfirm/waitForPasteSettle; Enter is always its own send-keys call. */
-  private submitIo(muxName: string): SubmitSettleIo {
-    return {
-      sendEnter: () => execAsync(`${this.tmux()} send-keys -t "${muxName}" Enter`, { timeout: EXEC_TIMEOUT_MS }),
-      // With escapes: the composer checks must see Codex's dim placeholder as styling, not text (session-submit-verifier.ts).
-      capture: () => this.capturePaneText(muxName, undefined, { escapes: true }),
-      captureAsync: () => this.capturePaneTextAsync(muxName, undefined, { escapes: true }),
-      sleep: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-      log: (m) => console.log(m),
-    };
+  async sendNewline(sessionId: string, chord: NewlineSequence, admitted: () => boolean): Promise<Effected> {
+    const pane = this.sessions.get(sessionId);
+    const registration = pane && this.sessions.registration(sessionId, pane);
+    const input = pane && this.inputRegistration(sessionId, pane);
+    if (!pane || !registration || !input || !admitted() || !this.sessions.current(input, pane.muxName, pane.pid)) {
+      return 'refused';
+    }
+    const outcome = await this.#effects.newline(pane.muxName, registration, chord);
+    if (outcome === 'applied' && !this.sessions.current(input, pane.muxName, pane.pid)) return 'unconfirmed';
+    return outcome;
+  }
+
+  private async terminalCommand(muxName: string, pid: number, command: NativeTerminalCommand, receipt?: MuxInputTicket): Promise<void> {
+    const outcome = await this.#effects.input(muxName, pid, command, receipt);
+    if (outcome === 'refused') throw new TerminalPaneRefusedError();
+    if (outcome !== 'applied') throw new Error('Terminal command did not confirm completion');
   }
 
   /** What on a pane of this CLI says a turn started: its composer glyph and busy line, when the registry declares them. */
@@ -4448,23 +2564,17 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
    * When mouse mode is on, tmux intercepts mouse events (slow selection, no browser copy).
    */
   async enableMouseMode(muxName: string): Promise<boolean> {
-    if (IS_TEST_MODE) return true;
     if (!isValidMuxName(muxName)) {
       console.error('[TmuxManager] Invalid session name in enableMouseMode:', muxName);
       return false;
     }
 
-    try {
-      await execAsync(`${this.tmux()} set-option -t "${muxName}" mouse on`, {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      });
-      console.log(`[TmuxManager] Mouse mode ON for ${muxName}`);
-      return true;
-    } catch (err) {
-      console.error(`[TmuxManager] Failed to enable mouse mode for ${muxName}:`, err);
+    if (!(await this.#effects.mouse(muxName, true))) {
+      console.error(`[TmuxManager] Failed to enable mouse mode for ${muxName}`);
       return false;
     }
+    console.log(`[TmuxManager] Mouse mode ON for ${muxName}`);
+    return true;
   }
 
   /**
@@ -4472,23 +2582,17 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
    * Restores native xterm.js text selection and browser clipboard copy.
    */
   async disableMouseMode(muxName: string): Promise<boolean> {
-    if (IS_TEST_MODE) return true;
     if (!isValidMuxName(muxName)) {
       console.error('[TmuxManager] Invalid session name in disableMouseMode:', muxName);
       return false;
     }
 
-    try {
-      await execAsync(`${this.tmux()} set-option -t "${muxName}" mouse off`, {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      });
-      console.log(`[TmuxManager] Mouse mode OFF for ${muxName}`);
-      return true;
-    } catch (err) {
-      console.error(`[TmuxManager] Failed to disable mouse mode for ${muxName}:`, err);
+    if (!(await this.#effects.mouse(muxName, false))) {
+      console.error(`[TmuxManager] Failed to disable mouse mode for ${muxName}`);
       return false;
     }
+    console.log(`[TmuxManager] Mouse mode OFF for ${muxName}`);
+    return true;
   }
 
   /**
@@ -4497,7 +2601,6 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
    * Uses `tmux list-panes` for bulletproof detection — counts actual panes, not config.
    */
   async syncMouseMode(muxName: string): Promise<boolean> {
-    if (IS_TEST_MODE) return true;
     const panes = await this.listPanes(muxName);
     if (panes.length > 1) {
       return this.enableMouseMode(muxName);
@@ -4511,21 +2614,15 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
    * Returns structured info for each pane.
    */
   async listPanes(muxName: string): Promise<PaneInfo[]> {
-    if (IS_TEST_MODE) return [];
     if (!isValidMuxName(muxName)) {
       console.error('[TmuxManager] Invalid session name in listPanes:', muxName);
       return [];
     }
 
-    try {
-      const output = (
-        await execAsync(
-          `${this.tmux()} list-panes -t "${muxName}" -F '#{pane_id}:#{pane_index}:#{pane_pid}:#{pane_width}:#{pane_height}'`,
-          { encoding: 'utf-8', timeout: EXEC_TIMEOUT_MS }
-        )
-      ).stdout.trim();
-
-      return output
+    const output = (await this.#effects.panes(muxName))?.trim();
+    if (!output) return [];
+    return (
+      output
         .split('\n')
         .map((line) => {
           const [paneId, indexStr, pidStr, widthStr, heightStr] = line.split(':');
@@ -4537,10 +2634,8 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
             height: parseInt(heightStr, 10),
           };
         })
-        .filter((p) => !Number.isNaN(p.paneIndex));
-    } catch {
-      return [];
-    }
+        .filter((p) => !Number.isNaN(p.paneIndex))
+    );
   }
 
   /**
@@ -4548,213 +2643,66 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
    * Uses the same literal text approach as sendInput() but targets a specific pane.
    */
   sendInputToPane(muxName: string, paneTarget: string, input: string): boolean {
-    if (IS_TEST_MODE) return true;
-    if (!isValidMuxName(muxName)) {
-      console.error('[TmuxManager] Invalid session name in sendInputToPane:', muxName);
-      return false;
-    }
-    if (!SAFE_PANE_TARGET_PATTERN.test(paneTarget)) {
-      console.error('[TmuxManager] Invalid pane target:', paneTarget);
-      return false;
-    }
-
-    // Build target: sessionName.paneId (e.g., "reverie-abc12345.%1")
-    const target = paneTarget.startsWith('%') ? `${muxName}.${paneTarget}` : `${muxName}.%${paneTarget}`;
-    const tmux = this.tmux();
-
-    const plan = paneSendKeysArgs(input);
-    if (!plan) {
-      console.error('[TmuxManager] Too many line breaks in one pane input; nothing sent');
-      return false;
-    }
-    try {
-      for (const args of plan) {
-        execSync(`${tmux} send-keys -t ${shellescape(target)} ${args}`, {
-          encoding: 'utf-8',
-          timeout: EXEC_TIMEOUT_MS,
-        });
-      }
-
-      return true;
-    } catch (err) {
-      console.error('[TmuxManager] Failed to send input to pane:', err);
-      return false;
-    }
+    return this.#effects.teammateInput(muxName, paneTarget, input);
   }
 
-  /**
-   * Capture a pane's text and SGR styles.
-   *
-   * Two modes:
-   * - Visible (default): `capture-pane -p -e` grabs only the on-screen frame,
-   *   then `formatPaneSnapshot` repaints each row at its absolute position so
-   *   the browser xterm reproduces the live frame. Used for fast tab switches.
-   * - Full history (`opts.fullHistory`): `capture-pane -p -e -J -S -<N>` grabs
-   *   the tmux scrollback (COD-47, bounded to the configured history limit),
-   *   returned as linear scrollback text with SGR codes preserved. Rows are not
-   *   repainted at absolute positions — a multi-screen history can't be painted
-   *   into a single visible frame — but the capture DOES end with a cursor move
-   *   putting the caret back where the pane has it, counted up from the last
-   *   replayed row. `-J` re-joins lines hard-wrapped at the pane width so they
-   *   reflow in the browser xterm. Used for full page reloads so the user gets
-   *   back their scroll history. Returns '' for a pane holding nothing visible,
-   *   so the caller keeps whatever history it already had.
-   *   Caveat: lines tmux has already evicted past its history-limit are gone.
-   */
   /**
    * Plain visible-frame text for the working/idle probe (see `session.ts`).
    *
    * One `capture-pane` and nothing else: no `-e` styles, no `display-message`
    * cursor query, no repaint reconstruction: this feeds a regex, not a
-   * terminal. Returns null in tests (no tmux) so callers fall back to their
-   * stream heuristics rather than reading an empty screen as "not working".
+   * terminal. An unanswered capture lets callers use stream heuristics.
    */
   capturePaneText(muxName: string, paneTarget?: string, options: { escapes?: boolean } = {}): string | null {
-    if (IS_TEST_MODE) return null;
-    const target = resolveTmuxPaneTarget(muxName, paneTarget);
-    if (!target) return null;
-    try {
-      return execSync(`${this.tmux()} capture-pane -p${options.escapes ? ' -e' : ''} -t ${shellescape(target)}`, {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      });
-    } catch {
-      // A dead/renamed pane is an ordinary outcome here, not an error worth logging
-      // on a timer; the caller treats null as "no evidence either way".
-      return null;
-    }
+    return this.#effects.capture(muxName, paneTarget, options.escapes === true);
   }
 
   /** `capturePaneText`, the same capture with the same result, without holding the event loop while tmux answers. */
   async capturePaneTextAsync(muxName: string, paneTarget?: string, options: { escapes?: boolean } = {}): Promise<string | null> {
-    if (IS_TEST_MODE) return null;
-    const target = resolveTmuxPaneTarget(muxName, paneTarget);
-    if (!target) return null;
-    const args = ['-L', this.tmuxSocket, 'capture-pane', '-p', ...(options.escapes ? ['-e'] : []), '-t', target];
-    try {
-      const { stdout } = await execFileAsync('tmux', args, {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      });
-      return stdout;
-    } catch {
-      return null;
-    }
+    return this.#effects.captureAsync(muxName, paneTarget, options.escapes === true);
   }
 
-  async capturePaneBuffer(muxName: string, paneTarget?: string, opts?: PaneCaptureOptions): Promise<string | null> {
-    if (IS_TEST_MODE) return '';
-    const target = resolveTmuxPaneTarget(muxName, paneTarget);
-    if (!target) {
-      console.error('[TmuxManager] Invalid pane target in capturePaneBuffer:', { muxName, paneTarget });
-      return null;
-    }
+  async observeSignedOut(pane: MuxSession): Promise<boolean | null> {
+    const registration = this.sessions.registration(pane.sessionId, pane);
+    return registration ? this.#effects.signedOut(pane.muxName, registration) : null;
+  }
 
-    if (this.paneCapturesInFlight >= MAX_CONCURRENT_PANE_CAPTURES) return null;
-    this.paneCapturesInFlight++;
-    const fullHistory = opts?.fullHistory === true;
+  async captureActivityScreen(pane: MuxSession, escapes = false): Promise<string | null | undefined> {
+    const name = pane.muxName;
+    const original = this.sessions.registration(pane.sessionId, pane);
+    if (!original) return undefined;
+    const text = await this.#effects.activityScreen(name, original, escapes);
+    const current = this.sessions.registration(pane.sessionId, pane);
+    return current?.generation === original.generation && name === pane.muxName ? text : undefined;
+  }
 
+  async capturePaneBuffer(muxName: string, paneTarget?: string, opts?: PaneCaptureOptions, original?: MuxSession): Promise<string | null> {
     try {
-      // `-S -<N>` starts the capture N lines above the visible frame (tmux
-      // clamps to the top of history), so tmux never serializes more scrollback
-      // than the configured history limit retains.
+      const registration = original && this.sessions.registration(original.sessionId, original);
+      if (original && (!registration || original.muxName !== muxName)) return null;
       const requestedLines = opts?.historyLimitLines;
-      const historyLines =
-        typeof requestedLines === 'number' && Number.isFinite(requestedLines) && requestedLines > 0
-          ? Math.trunc(requestedLines)
-          : DEFAULT_TMUX_HISTORY_LIMIT;
-      // With a scrollback override this pane's own history is not read at all:
-      // `-S 0` starts at the top of the visible frame.
-      const scrollbackOverride = fullHistory ? opts?.scrollbackOverride : undefined;
-      const historyArgs = fullHistory ? ['-J', '-S', scrollbackOverride !== undefined ? '0' : `-${historyLines}`] : [];
-      // The default maxBuffer (1MB) kills multi-MB scrollback dumps
-      // (ENOBUFS) and would silently degrade full-history capture to the byte
-      // buffer for exactly the long sessions it exists for — size it from the
-      // consumer's byte cap plus ANSI-overhead slack instead.
-      const execOpts: { encoding: 'utf-8'; timeout: number; maxBuffer?: number } = {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      };
-      if (fullHistory) {
-        execOpts.maxBuffer =
-          (opts?.maxCaptureBytes ?? DEFAULT_TERMINAL_BUFFER_MAX_BYTES) + FULL_HISTORY_CAPTURE_SLACK_BYTES;
+      const lines = typeof requestedLines === 'number' && Number.isFinite(requestedLines) && requestedLines > 0
+        ? Math.trunc(requestedLines)
+        : DEFAULT_TMUX_HISTORY_LIMIT;
+      const history = opts?.fullHistory === true
+        ? {
+            lines: Math.min(lines, MAX_U32),
+            maxBytes: Math.min(opts.maxCaptureBytes ?? DEFAULT_TERMINAL_BUFFER_MAX_BYTES, MAX_U32),
+            scrollback: opts.scrollbackOverride,
+            screen: opts.scrollbackOverrideScreen,
+          }
+        : undefined;
+      const result = await this.#effects.replay(muxName, paneTarget, history, registration);
+      if (!result) return null;
+      const { geometry, text } = result;
+      if (opts && geometry) {
+        opts.capturedGeometry = { cols: geometry.cols, rows: geometry.rows };
+        if (geometry.historyLines !== null) opts.capturedHistoryLines = geometry.historyLines;
+        if (geometry.alternateOn !== null) opts.capturedAlternateOn = geometry.alternateOn;
       }
-      // tmux executes both commands as one list. The fixed geometry header
-      // precedes the arbitrary pane contents and the console can continue
-      // serving live I/O while tmux builds the snapshot.
-      const { stdout } = await execFileAsync(
-        'tmux',
-        [
-          '-L', this.tmuxSocket,
-          'display-message', '-p', '-t', target,
-          '#{cursor_x} #{cursor_y} #{pane_width} #{pane_height} #{history_size} #{alternate_on}',
-          ';',
-          'capture-pane', '-p', '-e', '-t', target, ...historyArgs,
-        ],
-        execOpts
-      );
-      const headerEnd = stdout.indexOf('\n');
-      if (headerEnd < 0) return null;
-      const geometry = queryPaneCursor(() => stdout.slice(0, headerEnd));
-      const rawCapture = joinScrollbackAndFrame(
-        scrollbackOverride,
-        stdout.slice(headerEnd + 1),
-        scrollbackOverride !== undefined ? opts?.scrollbackOverrideScreen : undefined
-      );
-      // Report the size the pane was really drawing at. The visible-frame path
-      // below addresses every row absolutely, so a consumer whose terminal is
-      // shorter than this piles the overflow rows onto its last line and loses
-      // the rows it overwrote. The full-history path instead ends in a RELATIVE
-      // cursor move, which costs it nothing when the two sizes disagree, so the
-      // geometry is reported there for diagnosis rather than for repair. Only
-      // the caller can see both sizes, so hand it this one.
-      if (opts && geometry) opts.capturedGeometry = { cols: geometry.cols, rows: geometry.rows };
-      // Same query, no extra tmux call: how much scrollback a full-history pull
-      // could return. A pane in the alternate screen (fullscreen claude) holds
-      // none, and the partial-history notice must not promise it. A caller that
-      // bounded the capture with `historyLimitLines` also reads it to tell
-      // whether the bound cut anything.
-      if (opts && geometry?.historyLines !== undefined) opts.capturedHistoryLines = geometry.historyLines;
-      // A pane in the alternate screen keeps no history (a nested tmux client
-      // holds it there), so its capture is one screen however deep it reads.
-      if (opts && geometry?.alternateOn !== undefined) opts.capturedAlternateOn = geometry.alternateOn;
-
-      if (fullHistory) {
-        // Without geometry there is no cursor move, so fall back to the old trim.
-        // Keeping the blank rows here would park the caret at the bottom of the
-        // pane with nothing to correct it — worse than not trying at all.
-        if (!geometry) return normalizeScrollbackEol(rawCapture.replace(/\n+$/g, ''));
-        // Take the line terminator off and nothing else. The trailing blank rows
-        // that remain are the real bottom of the screen, and the cursor move
-        // below counts up from it. tmux joins rows with a bare `\n`; normalize to
-        // `\r\n` so a fresh xterm (convertEol:false) starts each replayed line at
-        // column 0 instead of staircasing diagonally (COD-138).
-        const trimmed = rawCapture.replace(/\n$/, '');
-        // An all-blank pane has to keep reading as "nothing to replay". The caller
-        // treats an empty string as "capture unavailable" and keeps the byte
-        // history; blank rows plus a cursor move are not empty, so without this a
-        // blank pane REPLACES that history with a blank screen — the downgrade
-        // `_replayWouldShrinkBuffer` exists to refuse, arriving from the server
-        // side where that guard cannot see it.
-        if (!hasVisibleContent(trimmed)) return '';
-        return `${normalizeScrollbackEol(trimmed)}${formatCursorRestore(geometry)}`;
-      }
-
-      const buffer = rawCapture.replace(/\n+$/g, '');
-      if (geometry) return formatPaneSnapshot(buffer.split('\n'), geometry);
-      // Cursor query failed or geometry was invalid, so we skip the absolute-
-      // positioned snapshot repaint and fall back to the raw capture. Normalize
-      // its bare `\n` line endings to `\r\n` so the replay doesn't staircase
-      // diagonally in a fresh xterm (COD-138, same reason as the fullHistory path).
-      return normalizeScrollbackEol(buffer);
-    } catch (err) {
-      // ENOBUFS carries the truncated multi-MB stdout on the error object —
-      // log a concise line instead of dumping it into the journal.
-      if ((err as NodeJS.ErrnoException)?.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
-        console.error('[TmuxManager] Pane capture exceeded maxBuffer; falling back to byte history');
+      return text;
+    } catch {
       return null;
-    } finally {
-      this.paneCapturesInFlight--;
     }
   }
 
@@ -4764,69 +2712,8 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
    * Pane ids are not stable across respawns or restores, so callers should not
    * assume the first pane remains `%0`.
    */
-  captureActivePaneBuffer(muxName: string, opts?: PaneCaptureOptions): Promise<string | null> {
-    return this.capturePaneBuffer(muxName, undefined, opts);
-  }
-
-  /**
-   * Start piping pane output to a file using tmux pipe-pane.
-   * Only pipes output direction (-O) to avoid echoing input.
-   */
-  startPipePane(muxName: string, paneTarget: string, outputFile: string): boolean {
-    if (IS_TEST_MODE) return true;
-    if (!isValidMuxName(muxName)) {
-      console.error('[TmuxManager] Invalid session name in startPipePane:', muxName);
-      return false;
-    }
-    if (!SAFE_PANE_TARGET_PATTERN.test(paneTarget)) {
-      console.error('[TmuxManager] Invalid pane target:', paneTarget);
-      return false;
-    }
-    if (!isValidPath(outputFile)) {
-      console.error('[TmuxManager] Invalid output file path:', outputFile);
-      return false;
-    }
-
-    const target = paneTarget.startsWith('%') ? `${muxName}.${paneTarget}` : `${muxName}.%${paneTarget}`;
-
-    try {
-      execSync(`${this.tmux()} pipe-pane -O -t ${shellescape(target)} ${shellescape('cat >> ' + outputFile)}`, {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      });
-      return true;
-    } catch (err) {
-      console.error('[TmuxManager] Failed to start pipe-pane:', err);
-      return false;
-    }
-  }
-
-  /**
-   * Stop piping pane output (calling pipe-pane with no command stops piping).
-   */
-  stopPipePane(muxName: string, paneTarget: string): boolean {
-    if (IS_TEST_MODE) return true;
-    if (!isValidMuxName(muxName)) {
-      console.error('[TmuxManager] Invalid session name in stopPipePane:', muxName);
-      return false;
-    }
-    if (!SAFE_PANE_TARGET_PATTERN.test(paneTarget)) {
-      console.error('[TmuxManager] Invalid pane target:', paneTarget);
-      return false;
-    }
-
-    const target = paneTarget.startsWith('%') ? `${muxName}.${paneTarget}` : `${muxName}.%${paneTarget}`;
-
-    try {
-      execSync(`${this.tmux()} pipe-pane -t ${shellescape(target)}`, {
-        encoding: 'utf-8',
-        timeout: EXEC_TIMEOUT_MS,
-      });
-      return true;
-    } catch (err) {
-      console.error('[TmuxManager] Failed to stop pipe-pane:', err);
-      return false;
-    }
+  captureActivePaneBuffer(muxName: string, opts?: PaneCaptureOptions, original?: MuxSession): Promise<string | null> {
+    return this.capturePaneBuffer(muxName, undefined, opts, original);
   }
 
   getAttachCommand(): string {
@@ -4837,49 +2724,6 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
     return ['-L', this.tmuxSocket, 'attach-session', '-t', muxName];
   }
 
-  setManualWindowSize(muxName: string): boolean {
-    if (!isValidMuxName(muxName)) {
-      console.error('[TmuxManager] Invalid session name in setManualWindowSize:', muxName);
-      return false;
-    }
-
-    try {
-      execSync(`${this.tmux()} set-window-option -t ${shellescape(muxName)} window-size manual`, {
-        timeout: EXEC_TIMEOUT_MS,
-        stdio: 'ignore',
-      });
-      return true;
-    } catch (err) {
-      console.error('[TmuxManager] Failed to set manual window size:', err);
-      return false;
-    }
-  }
-
-  resizeWindow(muxName: string, cols: number, rows: number): boolean {
-    if (!isValidMuxName(muxName)) {
-      console.error('[TmuxManager] Invalid session name in resizeWindow:', muxName);
-      return false;
-    }
-    if (!isValidTerminalDimension(cols) || !isValidTerminalDimension(rows)) {
-      console.error('[TmuxManager] Invalid resize dimensions:', { cols, rows });
-      return false;
-    }
-
-    // Fire-and-forget: this runs on the interactive resize path (WS {t:'z'} and
-    // HTTP /resize), so use a non-blocking exec — a slow/hung tmux must not stall
-    // the Fastify event loop while other sessions' input/SSE are served. The sole
-    // caller (Session.resize) ignores the result, and under `window-size manual`
-    // the subsequent ptyProcess.resize is subordinate to this authoritative size.
-    exec(
-      `${this.tmux()} resize-window -t ${shellescape(muxName)} -x ${cols} -y ${rows}`,
-      { timeout: EXEC_TIMEOUT_MS },
-      (err) => {
-        if (err) console.error('[TmuxManager] Failed to resize tmux window:', err);
-      }
-    );
-    return true;
-  }
-
   isAvailable(): boolean {
     return TmuxManager.isTmuxAvailable();
   }
@@ -4888,12 +2732,7 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
    * Check if tmux is available on the system.
    */
   static isTmuxAvailable(): boolean {
-    try {
-      execSync('which tmux', { encoding: 'utf-8', timeout: EXEC_TIMEOUT_MS });
-      return true;
-    } catch {
-      return false;
-    }
+    return nativeOffice().officeTmuxAvailable();
   }
 }
 
@@ -4901,6 +2740,14 @@ export class TmuxManager extends EventEmitter implements TerminalMultiplexer {
  * Shell-escape a string for use as a single argument.
  * Wraps in single quotes, escaping any embedded single quotes.
  */
+/** The largest count an effect carries. */
+const MAX_U32 = 2 ** 32 - 1;
+
+/** A tmux history limit: `requested` when it is a positive whole number, otherwise `fallback`. */
+function historyLimitOr(requested: number, fallback: number): number {
+  return Number.isSafeInteger(requested) && requested >= 1 ? requested : fallback;
+}
+
 function shellescape(str: string): string {
   // Replace single quotes with '\'' (end quote, escaped quote, restart quote)
   return "'" + str.replace(/'/g, "'\\''") + "'";

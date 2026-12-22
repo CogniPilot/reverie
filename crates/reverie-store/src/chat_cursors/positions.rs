@@ -1,6 +1,6 @@
 use super::{CAPACITY, Marks};
 use reverie_contracts::js_json::{self, Object, Value};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
@@ -26,7 +26,7 @@ pub(super) fn board(mark: Mark) -> BoardPosition {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct Mark {
     pub message_id: String,

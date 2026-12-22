@@ -60,7 +60,7 @@ export interface SessionPort {
    * Undo a session that was registered but never got a working pane: the map
    * entry, its tab-layout slot, and any pane the launch created before throwing.
    * Unlike {@link cleanupSession} it leaves the persisted record, the lifetime
-   * token totals, the Ralph state and the workspace's own files untouched.
+   * token totals and the workspace's own files untouched.
    */
   discardPartiallyBuiltSession(sessionId: string): Promise<void>;
   /**

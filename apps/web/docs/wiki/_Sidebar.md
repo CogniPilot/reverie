@@ -26,7 +26,6 @@
 - [Unattended Runs](Keeping-Agents-Running)
 - [Notifications & Approvals](Notifications-And-Approvals)
 - [Cron Jobs](Cron-Jobs)
-- [Autonomous Loops](Autonomous-Loops)
 - [Watching Agents Work](Watching-Agents-Work)
 
 **Where it runs**

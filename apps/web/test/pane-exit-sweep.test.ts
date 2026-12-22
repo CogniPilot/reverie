@@ -20,6 +20,8 @@
  *
  * Port: ephemeral
  */
+import { sessionTerminal } from './helpers/session-terminal.js';
+import { nativeOffice } from '../src/owner-auth/native-module.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Session } from '../src/session.js';
 import { WebServer } from '../src/web/server.js';
@@ -27,10 +29,7 @@ import type { PaneExit, SessionRemote } from '../src/types.js';
 import type { MuxSession, TerminalMultiplexer } from '../src/mux-interface.js';
 import {
   CLEAN_EXIT_CLOSE_REASON,
-  CLEAN_EXIT_CONFIRMING_READS,
-  CLEAN_EXIT_MIN_PANE_LIFETIME_MS,
   isCleanPaneExit,
-  shouldCloseCleanlyExitedSession,
 } from '../src/pane-exit-sweep.js';
 
 const AT = 1_700_000_000_000;
@@ -59,29 +58,46 @@ describe('isCleanPaneExit', () => {
   });
 });
 
-describe('shouldCloseCleanlyExitedSession', () => {
+describe('native session close admission', () => {
   const clean = {
     paneExit: { status: 0, at: AT } as PaneExit,
-    confirmingReads: CLEAN_EXIT_CONFIRMING_READS,
+    confirmingReads: 2,
     paneLifecycleInFlight: false,
     closing: false,
     paneStartedAt: 0,
   };
 
+  function shouldCloseCleanlyExitedSession(candidate: typeof clean): boolean {
+    const terminal = new (nativeOffice().OfficeSessionTerminal)({
+      docker: false,
+      remote: false,
+      workerSocket: false,
+      discovered: false,
+      dockerContinuation: false,
+      restoredHold: false,
+    });
+    if (candidate.paneStartedAt) {
+      terminal.beginLifecycle();
+      terminal.finishLifecycle(candidate.paneStartedAt);
+    }
+    if (candidate.paneLifecycleInFlight) terminal.beginLifecycle();
+    terminal.recordExit(true, candidate.paneExit);
+    return terminal.takeCleanClose(candidate.confirmingReads, candidate.closing);
+  }
+
   it('keeps a clean exit that lands within the startup window, as a startup failure', () => {
-    const justStarted = AT - CLEAN_EXIT_MIN_PANE_LIFETIME_MS + 1;
+    const justStarted = AT - 10_000 + 1;
     expect(shouldCloseCleanlyExitedSession({ ...clean, paneStartedAt: justStarted, confirmingReads: 9 })).toBe(false);
     // An exit read during the start itself is earlier than the stamp.
     expect(shouldCloseCleanlyExitedSession({ ...clean, paneStartedAt: AT + 500, confirmingReads: 9 })).toBe(false);
   });
 
   it('closes a clean exit once the pane has outlived the startup window', () => {
-    const settled = AT - CLEAN_EXIT_MIN_PANE_LIFETIME_MS;
+    const settled = AT - 10_000;
     expect(shouldCloseCleanlyExitedSession({ ...clean, paneStartedAt: settled })).toBe(true);
   });
 
   it('closes a clean exit that enough reads agreed on', () => {
-    expect(CLEAN_EXIT_CONFIRMING_READS).toBe(2);
     expect(shouldCloseCleanlyExitedSession(clean)).toBe(true);
     expect(shouldCloseCleanlyExitedSession({ ...clean, confirmingReads: 5 })).toBe(true);
   });
@@ -174,7 +190,8 @@ describe('the sweep on a real server', () => {
   it('keeps a session whose pane started moments before the clean exit', () => {
     const { web, tick, cleanup } = build({ status: 0, at: AT }, 2);
     const { session } = addSession(web);
-    (session as unknown as { _paneStartedAt: number })._paneStartedAt = AT - 2_000;
+    sessionTerminal(session).beginLifecycle();
+    sessionTerminal(session).finishLifecycle(AT - 2_000);
 
     tick();
     expect(cleanup).not.toHaveBeenCalled();
@@ -228,9 +245,10 @@ describe('the sweep on a real server', () => {
   it('leaves a session alone while its pane is being revived', () => {
     const { web, tick, cleanup } = build({ status: 0, at: AT }, 5);
     const { session } = addSession(web);
-    vi.spyOn(session, 'paneLifecycleInFlight', 'get').mockReturnValue(true);
+    sessionTerminal(session).beginLifecycle();
     tick();
     expect(cleanup).not.toHaveBeenCalled();
+    sessionTerminal(session).finishLifecycle(Date.now());
   });
 
   it('closes nothing when the mux cannot count its reads', () => {
@@ -290,13 +308,13 @@ describe('a session the server is closing', () => {
       };
       let closingDuring = false;
       vi.spyOn(internals, '_doCleanupSession').mockImplementation(async () => {
-        closingDuring = (s as unknown as { _closing: boolean })._closing;
+        closingDuring = sessionTerminal(s).closing;
         throw new Error('layout prune unavailable');
       });
 
       await expect(internals.cleanupSession(s.id, true, 'test')).rejects.toThrow('layout prune unavailable');
       expect(closingDuring).toBe(true);
-      expect((s as unknown as { _closing: boolean })._closing).toBe(false);
+      expect(sessionTerminal(s).closing).toBe(false);
     } finally {
       vi.restoreAllMocks();
       await web.stop();

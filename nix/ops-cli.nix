@@ -16,7 +16,7 @@ pkgs.rustPlatform.buildRustPackage {
   doCheck = true;
   meta = {
     description = "Native structured OPS client for the installed Office API";
-    license = pkgs.lib.licenses.mit;
+    license = pkgs.lib.licenses.asl20;
     platforms = pkgs.lib.platforms.unix;
     mainProgram = "reverie-ops";
   };
