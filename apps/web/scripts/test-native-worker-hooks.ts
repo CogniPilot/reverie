@@ -137,6 +137,8 @@ async function launch() {
       client,
       '--owner-store',
       ownerStore,
+      '--front',
+      front,
       '--host-tests',
       hostTests,
       '--docker',

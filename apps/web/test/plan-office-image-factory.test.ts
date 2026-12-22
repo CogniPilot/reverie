@@ -249,7 +249,8 @@ it('imports the actual unbundled canary graph without Driver and closes startup 
     fs.renameSync(entry.replace(/\.mjs$/, '.js'), entry);
     const backend = process.env.REVERIE_OWNER_STORE_BIN;
     if (!backend || !path.isAbsolute(backend)) throw Error('The canary import check requires the packaged Rust backend');
-    const executablePath = [path.dirname(process.execPath), path.dirname(backend)].join(path.delimiter);
+    fs.mkdirSync(path.join(root, 'bin'));
+    fs.symlinkSync(backend, path.join(root, 'bin/reverie-backend'));
     let serial = 0;
     const run = (text: string, extra: string[] = [], correlation = instance, mode = '--check-import') => {
       const parent = path.join(root, 'case-' + serial++);
@@ -264,7 +265,8 @@ it('imports the actual unbundled canary graph without Driver and closes startup 
           env: {
             HOME: parent,
             TMPDIR: parent,
-            PATH: executablePath,
+            PATH: path.dirname(process.execPath),
+            REVERIE_OWNER_STORE_BIN: path.join(parent, 'missing-foreign-backend'),
             LANG: 'C.UTF-8',
           },
           encoding: 'utf8',

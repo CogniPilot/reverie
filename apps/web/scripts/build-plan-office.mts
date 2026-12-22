@@ -157,6 +157,8 @@ function buildPlanOfficeAtStage(args: readonly string[], entered: (stage: PlanOf
   const runtime = path.join(output, 'lib/reverie'),
     dist = path.join(runtime, 'dist');
   fs.mkdirSync(dist, { recursive: true });
+  fs.mkdirSync(path.join(output, 'bin'));
+  fs.symlinkSync(backend, path.join(output, 'bin/reverie-backend'));
   fs.writeFileSync(path.join(dist, 'docker-viewer-executables.json'), viewerExecutableBytes, {
     mode: 0o444,
     flag: 'wx',
@@ -276,7 +278,7 @@ function buildPlanOfficeAtStage(args: readonly string[], entered: (stage: PlanOf
     {
       HOME: smoke,
       TMPDIR: smoke,
-      PATH: [path.dirname(node), path.dirname(backend)].join(path.delimiter),
+      PATH: path.dirname(node),
       LANG: 'C.UTF-8',
     }
   );

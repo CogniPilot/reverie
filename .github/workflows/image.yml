@@ -77,7 +77,8 @@ jobs:
   memory-high-native:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    # The cold native image build has a one-hour budget before the physical canary.
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
