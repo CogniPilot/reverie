@@ -120,8 +120,9 @@ jobs:
   image:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
-    # Cold flake and package checks can take more than three hours.
-    timeout-minutes: 240
+    # A cold checked flake, worker perf, and isolated Codex took nearly four
+    # hours before archive scanning, bundling, and boot/recreation could finish.
+    timeout-minutes: 300
     permissions:
       contents: read
     steps:
