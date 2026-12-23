@@ -35,9 +35,11 @@ impl Fixture {
     }
 
     fn publish_adoption(&self, attempt: &Attempt) {
+        let previous = attempt.original.conversation.as_ref().unwrap().as_str();
         let row = serde_json::json!({
             "id": self.session.as_str(), "mode": "claude", "status": "idle",
             "docker": {"continuation": {"operationId": attempt.original.continuation.as_str()}},
+            "resumeSessionId": previous,
             "claudeSessionChain": ["earlier"], "extra": {"legacy": true}
         })
         .to_string();
@@ -48,7 +50,7 @@ impl Fixture {
         assert_eq!(value["extra"]["legacy"], true);
         assert_eq!(
             value["claudeSessionChain"],
-            serde_json::json!(["earlier", attempt.fresh_conversation().as_str()])
+            serde_json::json!(["earlier", previous, attempt.fresh_conversation().as_str()])
         );
         let file = self.root.join("state.json");
         let mut without_receipt = value;

@@ -1989,7 +1989,8 @@ export class Session extends EventEmitter {
       this._invalidateWorkspaceHooks();
       this.#hooks.attachVerifiedWorker(offer.receipt.generation);
     }
-    this.adoptClaudeSessionId(offer.receipt.conversation, { firstHand: true });
+    const change = this.#conversation.observeRecovery(offer.receipt.conversation, offer.originalConversation ?? undefined);
+    if (change.idChanged) this._promptCache = null;
     if (this.terminalInputHeld) throw Error('The boxed recovery input fence is unconfirmed');
   }
   get dockerContinuationViewCurrent(): boolean {

@@ -15,6 +15,7 @@ pub(crate) const RECEIPT_KEY: &str = "__boxedRecoveryAdoptionV1";
 #[serde(rename_all = "camelCase")]
 struct Offer<'a> {
     continuation: &'a str,
+    original_conversation: Option<&'a str>,
     original: OriginalPane,
     replacement: &'a Replacement,
     receipt: Receipt<'a>,
@@ -60,6 +61,11 @@ impl Attempt {
         };
         Some(Offer {
             continuation: self.original.continuation.as_str(),
+            original_conversation: self
+                .original
+                .conversation
+                .as_ref()
+                .map(ProfileSessionId::as_str),
             original: OriginalPane {
                 pane_id: pane.id,
                 pane_pid: pane.pid,
@@ -131,14 +137,24 @@ pub fn project_adoption(
     need(matches_session(&row, &attempt), StoreFault::Changed)?;
     let receipt = serde_json::to_string(&offer.receipt).map_err(|_| CHANGED)?;
     let receipt = js_json::parse_unique(&receipt, 4).map_err(|_| CHANGED)?;
-    if row.get(RECEIPT_KEY) == Some(&receipt) && matches_conversation(&row, &offer.receipt) {
-        return Ok(original.to_owned());
-    }
-    need(attempt.phase == Phase::FreshObserved, StoreFault::Changed)?;
+    let applied =
+        row.get(RECEIPT_KEY) == Some(&receipt) && matches_conversation(&row, &offer.receipt);
+    need(
+        applied || attempt.phase == Phase::FreshObserved,
+        StoreFault::Changed,
+    )?;
     let chain = chain(&row)?;
     let mut conversation =
         Conversation::restore(session.as_str().encode_utf16().collect(), chain, false);
-    conversation.observe(offer.receipt.conversation.encode_utf16().collect(), true);
+    let change = conversation.observe_recovery(
+        offer.receipt.conversation.encode_utf16().collect(),
+        offer
+            .original_conversation
+            .map(|id| id.encode_utf16().collect()),
+    );
+    if applied && !change.record_changed {
+        return Ok(original.to_owned());
+    }
     row.set(
         "claudeSessionChain",
         Value::Array(

@@ -1,7 +1,7 @@
 //! Node transport for an Office session's native provider transcript identity.
 use napi::bindgen_prelude::Utf16String;
 use napi_derive::napi;
-use reverie_core::session_terminal::conversation::Conversation;
+use reverie_core::session_terminal::conversation::{Change, Conversation};
 
 #[napi]
 pub struct OfficeSessionConversation {
@@ -13,6 +13,16 @@ pub struct OfficeConversationChange {
     pub id_changed: bool,
     pub tail_changed: bool,
     pub record_changed: bool,
+}
+
+impl From<Change> for OfficeConversationChange {
+    fn from(change: Change) -> Self {
+        Self {
+            id_changed: change.id_changed,
+            tail_changed: change.tail_changed,
+            record_changed: change.record_changed,
+        }
+    }
 }
 
 #[napi]
@@ -70,12 +80,18 @@ impl OfficeSessionConversation {
 
     #[napi]
     pub fn observe(&mut self, id: Utf16String, first_hand: bool) -> OfficeConversationChange {
-        let change = self.conversation.observe(id.to_vec(), first_hand);
-        OfficeConversationChange {
-            id_changed: change.id_changed,
-            tail_changed: change.tail_changed,
-            record_changed: change.record_changed,
-        }
+        self.conversation.observe(id.to_vec(), first_hand).into()
+    }
+
+    #[napi]
+    pub fn observe_recovery(
+        &mut self,
+        id: Utf16String,
+        previous: Option<Utf16String>,
+    ) -> OfficeConversationChange {
+        self.conversation
+            .observe_recovery(id.to_vec(), previous.map(|id| id.to_vec()))
+            .into()
     }
 
     #[napi]

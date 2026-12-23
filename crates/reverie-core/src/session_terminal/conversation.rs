@@ -105,6 +105,25 @@ impl Conversation {
         }
     }
 
+    /// A native recovery knows which conversation was running before the
+    /// decision screen, even when that screen never produced a provider hook.
+    pub fn observe_recovery(&mut self, id: Vec<u16>, previous: Option<Vec<u16>>) -> Change {
+        let Some(previous) = previous.filter(|previous| {
+            !id.is_empty()
+                && !previous.is_empty()
+                && previous != &id
+                && !self.chain.contains(previous)
+        }) else {
+            return self.observe(id, true);
+        };
+        let tail_changed = self.chain.last() != Some(&id);
+        self.append(previous);
+        let mut change = self.observe(id, true);
+        change.tail_changed = tail_changed;
+        change.record_changed = true;
+        change
+    }
+
     fn append(&mut self, id: Vec<u16>) {
         if let Some(previous) = self.chain.iter().position(|value| *value == id) {
             self.chain.remove(previous);
@@ -145,6 +164,20 @@ mod tests {
         assert!(!change.tail_changed);
         assert!(!conversation.is_first_hand());
         assert_eq!(conversation.chain(), [vec![3], vec![2]]);
+    }
+
+    #[test]
+    fn native_recovery_records_a_predecessor_missing_from_saved_history_once() {
+        let mut conversation = Conversation::restore(vec![1], vec![vec![2], vec![4]], false);
+        let change = conversation.observe_recovery(vec![4], Some(vec![3]));
+        assert!(!change.id_changed && !change.tail_changed && change.record_changed);
+        assert_eq!(conversation.chain(), [vec![2], vec![3], vec![4]]);
+        assert!(conversation.is_first_hand());
+        assert!(
+            !conversation
+                .observe_recovery(vec![4], Some(vec![3]))
+                .record_changed
+        );
     }
 
     #[test]

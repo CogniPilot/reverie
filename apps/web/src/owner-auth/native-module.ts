@@ -479,6 +479,7 @@ export interface NativeSessionConversation {
   cancelSelection(): void;
   useLaunchAlias(id: string): void;
   observe(id: string, firstHand: boolean): ConversationChange;
+  observeRecovery(id: string, previous?: string): ConversationChange;
   capture(): NativeSessionConversation;
 }
 
