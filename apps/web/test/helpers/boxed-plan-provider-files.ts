@@ -99,6 +99,20 @@ function json(bytes: Buffer): unknown {
   if (!Buffer.from(text).equals(bytes)) throw Error('Fixture UTF8 refused');
   return JSON.parse(text);
 }
+function syntheticAccountStatus(directory: number) {
+  const value = json(read(directory, '.credentials.json')) as { claudeAiOauth?: { accessToken?: unknown } };
+  if (
+    typeof value?.claudeAiOauth?.accessToken !== 'string' ||
+    !value.claudeAiOauth.accessToken.startsWith('synthetic-')
+  )
+    throw Error('Synthetic account required');
+  return {
+    loggedIn: true as const,
+    authMethod: 'claude.ai',
+    apiProvider: 'firstParty',
+    email: 'ci-plan-fixture@example.invalid',
+  };
+}
 function write(fd: number, leaf: string, bytes: Buffer): void {
   const file = at(fd, leaf),
     child = fs.openSync(file, C.O_WRONLY | C.O_CREAT | C.O_EXCL | C.O_NOFOLLOW, 0o600);
@@ -360,8 +374,14 @@ export class PlanProviderFixtureFiles {
       )
     );
   }
-  authStatus() {
+  authStatus(workingDirectory = process.cwd()) {
     const selected = this.claudeConfigDir ?? this.home + '/.claude';
+    // The native worker probes a private copy of its selected account in this
+    // scratch directory, using it as both cwd and CLAUDE_CONFIG_DIR.
+    if (/^\/tmp\/reverie-account-probe-[a-zA-Z0-9]{6}$/.test(selected)) {
+      if (selected !== workingDirectory) throw Error('Synthetic account probe directory is not current');
+      return owned(directory(selected), syntheticAccountStatus);
+    }
     const relative = selected.slice(this.home.length + 1);
     if (
       selected !== this.home + '/.claude' &&
@@ -372,23 +392,9 @@ export class PlanProviderFixtureFiles {
     )
       throw Error('Synthetic auth selection refused');
     return this.#scope((home) => {
-      const walk = (
-        parent: number,
-        parts: string[]
-      ): { loggedIn: true; authMethod: string; apiProvider: string; email: string } => {
+      const walk = (parent: number, parts: string[]): ReturnType<typeof syntheticAccountStatus> => {
         if (parts.length) return owned(directory(at(parent, parts[0]!)), (fd) => walk(fd, parts.slice(1)));
-        const value = json(read(parent, '.credentials.json')) as { claudeAiOauth?: { accessToken?: unknown } };
-        if (
-          typeof value?.claudeAiOauth?.accessToken !== 'string' ||
-          !value.claudeAiOauth.accessToken.startsWith('synthetic-')
-        )
-          throw Error('Synthetic account required');
-        return {
-          loggedIn: true,
-          authMethod: 'claude.ai',
-          apiProvider: 'firstParty',
-          email: 'ci-plan-fixture@example.invalid',
-        };
+        return syntheticAccountStatus(parent);
       };
       return walk(home, relative.split('/'));
     });
@@ -478,20 +484,7 @@ export function planFixtureAccountStatus(configDir: string | undefined) {
     throw Error('Fixed synthetic control account required');
   return owned(directory('/fixture'), (root) =>
     owned(directory(at(root, 'accounts')), (accounts) =>
-      owned(directory(at(accounts, configDir.endsWith('/plan-a') ? 'plan-a' : 'plan-b')), (account) => {
-        const value = json(read(account, '.credentials.json')) as { claudeAiOauth?: { accessToken?: unknown } };
-        if (
-          typeof value?.claudeAiOauth?.accessToken !== 'string' ||
-          !value.claudeAiOauth.accessToken.startsWith('synthetic-')
-        )
-          throw Error('Synthetic account required');
-        return {
-          loggedIn: true,
-          authMethod: 'claude.ai',
-          apiProvider: 'firstParty',
-          email: 'ci-plan-fixture@example.invalid',
-        };
-      })
+      owned(directory(at(accounts, configDir.endsWith('/plan-a') ? 'plan-a' : 'plan-b')), syntheticAccountStatus)
     )
   );
 }
