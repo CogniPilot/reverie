@@ -3,8 +3,8 @@ mod completion;
 mod recovery;
 
 pub use completion::{Handoff, HandoffSubmission, IssuedHandoff, TargetCompletion};
-pub(crate) use recovery::held_target_scope;
 pub use recovery::lock_provider_recovery;
+pub(crate) use recovery::{HeldTargetScope, held_target_scope};
 
 use super::{
     actor::dispatch_issued,

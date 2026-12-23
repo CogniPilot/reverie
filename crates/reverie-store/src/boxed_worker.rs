@@ -408,7 +408,7 @@ fn scheduled(root: &Path, session_id: &str, purpose: Scheduled<'_>) -> Result<Op
         None
     };
     let fresh_launch = if fresh {
-        let Some(launch) = FreshLaunch::read(&saved, session_id) else {
+        let Some(launch) = FreshLaunch::read(&saved, session_id, plan.as_ref()) else {
             return Ok(None);
         };
         Some(launch)
@@ -419,7 +419,7 @@ fn scheduled(root: &Path, session_id: &str, purpose: Scheduled<'_>) -> Result<Op
         select(&directory, employee, session_id, saved, &session, provider).map(|mut candidate| {
             candidate.fresh_launch = fresh_launch;
             if let Some(plan) = plan {
-                candidate.bind_recovery_plan(&plan);
+                candidate.bind_recovery_plan(plan.digest());
             }
             if goal {
                 candidate.subscription = directory.goal_subscription(employee);

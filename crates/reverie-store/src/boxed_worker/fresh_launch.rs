@@ -1,4 +1,5 @@
 //! Render the retained boxed Claude recipe before the recovery stop can dispatch.
+use crate::plan_move_journal::company::HeldTargetScope;
 use reverie_contracts::{
     cli_launch::{FreshClaudeLaunch, STOCK_CLAUDE_LAUNCH, render_fresh_claude_argv, token_matches},
     office_hook::boxed_claude_settings,
@@ -37,9 +38,9 @@ struct Saved<'a> {
 }
 
 impl FreshLaunch {
-    pub(super) fn read(wire: &str, session: &str) -> Option<Self> {
+    pub(crate) fn read(wire: &str, session: &str, plan: Option<&HeldTargetScope>) -> Option<Self> {
         let saved: Saved<'_> = serde_json::from_str(wire).ok()?;
-        if !saved.eligible() {
+        if !saved.status_admitted(session, plan) || !saved.eligible() {
             return None;
         }
         let original = saved
@@ -84,9 +85,16 @@ impl FreshLaunch {
 }
 
 impl Saved<'_> {
-    fn eligible(&self) -> bool {
+    fn status_admitted(&self, session: &str, plan: Option<&HeldTargetScope>) -> bool {
+        // The console may save a plan target as busy while its provider is
+        // parked before its composer. Only the exact held move may inspect
+        // that target; the native pane proof decides whether to stop it.
         self.status == "idle"
-            && self.owner.is_none()
+            || (self.status == "busy" && plan.is_some_and(|scope| scope.matches_session(session)))
+    }
+
+    fn eligible(&self) -> bool {
+        self.owner.is_none()
             && self.terminal_input_held != Some(true)
             && self.provider_dispatch_held != Some(true)
             && self.custom_model.is_none()

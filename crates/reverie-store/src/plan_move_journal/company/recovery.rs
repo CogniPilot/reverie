@@ -19,6 +19,23 @@ use std::{collections::HashSet, path::Path};
 
 const INVALID: StoreError = StoreError::Refused(StoreFault::PrivateFile);
 
+/// Proof that the original paid target is published and still owns its move.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct HeldTargetScope {
+    session: String,
+    digest: String,
+}
+
+impl HeldTargetScope {
+    pub(crate) fn matches_session(&self, session: &str) -> bool {
+        self.session == session
+    }
+
+    pub(crate) fn digest(&self) -> &str {
+        &self.digest
+    }
+}
+
 /// Serialize a provider recovery effect with any change to the owning move,
 /// including a move that would take an installed worker out of its scope.
 pub fn lock_provider_recovery(root: &Path) -> Result<Option<PlanMoveJournalLock>> {
@@ -36,7 +53,7 @@ pub(crate) fn held_target_scope(
     session: &str,
     company: &str,
     saved: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<HeldTargetScope>> {
     let file = root.join(FILE);
     let Some(bytes) = read_installed(&file)? else {
         return Ok(None);
@@ -61,7 +78,10 @@ pub(crate) fn held_target_scope(
     for field in ["seed", "epoch", "paidDispatch", "companyPublication"] {
         scope.set(field, cursor.get(field).ok_or(INVALID)?.clone());
     }
-    Ok(Some(digest_value(&Value::Object(scope))))
+    Ok(Some(HeldTargetScope {
+        session: session.to_owned(),
+        digest: digest_value(&Value::Object(scope)),
+    }))
 }
 
 fn active_row<'a>(file: &Path, rows: &'a [Value], employee: &str) -> Result<Option<&'a Object>> {

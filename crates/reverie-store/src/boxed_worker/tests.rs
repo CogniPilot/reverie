@@ -243,6 +243,19 @@ fn initiating_recovery_requires_the_effective_primary_owner_ask_policy() {
                 .is_some()
         );
     }
+    fixture.company["settings"] = json!([{ "crossAccountResume": "ask" }]);
+    fixture.state["sessions"][SESSION]["status"] = json!("busy");
+    fixture.write();
+    assert!(
+        fresh_recovery_candidate(&fixture.root, &session)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        recovery_candidate(&fixture.root, &session)
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[test]

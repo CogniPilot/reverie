@@ -1,5 +1,5 @@
 use super::*;
-use crate::plan_move_journal::capacity::maximum_states;
+use crate::{boxed_worker::FreshLaunch, plan_move_journal::capacity::maximum_states};
 use std::{
     fs::{self, DirBuilder, OpenOptions},
     io::Write,
@@ -363,7 +363,9 @@ fn recovery_scope_survives_the_wait_transition_and_refuses_another_active_move()
     let (index, employee) = patch.employee.unwrap();
     rows(&mut company, "employees")[index] = Value::Object(employee);
     rows(&mut company, "dockerEmployeeContinuations")[patch.continuation.0] = patch.continuation.1;
-    let saved = wire(&target_session(&cursor));
+    let mut target = target_session(&cursor);
+    target.set("status", string("busy"));
+    let saved = wire(&target);
     edit(&mut cursor, "companyPublication").set("phase", string("published"));
     let Value::Object(mut row) = decode(ROW, 8192).unwrap() else {
         unreachable!();
@@ -385,6 +387,21 @@ fn recovery_scope_survives_the_wait_transition_and_refuses_another_active_move()
     let session = "40000000-0000-4000-8000-000000000004";
     journal.write(vec![Value::Object(row.clone())]);
     let initial = observe(session, &wire(&company)).unwrap().unwrap();
+    assert!(FreshLaunch::read(&saved, session, None).is_none());
+    assert!(FreshLaunch::read(&saved, session, Some(&initial)).is_some());
+    assert!(
+        FreshLaunch::read(
+            &saved,
+            "20000000-0000-4000-8000-000000000002",
+            Some(&initial)
+        )
+        .is_none()
+    );
+    target.set("terminalInputHeld", Value::Bool(true));
+    assert!(FreshLaunch::read(&wire(&target), session, Some(&initial)).is_none());
+    target.remove_named("terminalInputHeld");
+    target.set("status", string("stopped"));
+    assert!(FreshLaunch::read(&wire(&target), session, Some(&initial)).is_none());
     assert!(
         observe("20000000-0000-4000-8000-000000000002", &wire(&company))
             .unwrap()
