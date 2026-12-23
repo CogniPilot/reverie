@@ -39,6 +39,7 @@
 import type { CompanyService } from './company-service.js';
 import type { CompanyEmployee } from './company-types.js';
 import type { CompanyWakeReport } from './company-wake.js';
+import { crossAccountResumeOf } from './cross-account-resume-policy.js';
 import type { DockerSupervisorLaptops } from './docker-employee-supervisor-laptops.js';
 import { employeeStartupOrder } from './employee-startup-order.js';
 import { laptopSignInHolderId, type PlanSignInReport } from './plan-signin-reconciler.js';
@@ -91,6 +92,7 @@ export interface OfficeSupervisorDeps {
    * object for that session, as after an office restart: the hold is saved and outlives the object.
    */
   inputHeldOnRecord?(sessionId: string): boolean;
+  boxedRecoveryPending?(sessionId: string): boolean;
   /** The office has restored its sessions; false while it is starting or shutting down. */
   ready(): boolean;
   /** What the office is doing about not being ready, when that takes a while; see `EmployeeSupervisorPorts`. */
@@ -355,17 +357,26 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
     row: PlanMoveRecord,
     allowedActions: readonly string[],
     employee?: SupervisedEmployee
-  ): SupervisorMove => ({
-    id: row.id,
-    docker: row.backend === 'docker',
-    phase: row.phase,
-    busy: false,
-    ...(row.error ? { error: row.error } : {}),
-    allowedActions,
-    toAccount: row.toAccount,
-    // The move published its new laptop: the employee's terminal, read for the policy, is the one in it.
-    ...(employee && row.newSession ? { targetBound: row.newSession === employee.sessionId } : {}),
-  });
+  ): SupervisorMove => {
+    const targetBound = employee && row.newSession ? row.newSession === employee.sessionId : undefined;
+    const targetDecisionRecovery = employee && row.backend === 'docker' && targetBound && employee.owner === undefined &&
+      crossAccountResumeOf(deps.company.view(employee.owner).settings, employee.id) === 'ask';
+    const targetRecoveryPending = row.backend === 'docker' && targetBound && row.newSession !== undefined &&
+      deps.boxedRecoveryPending?.(row.newSession);
+    return {
+      id: row.id,
+      docker: row.backend === 'docker',
+      phase: row.phase,
+      busy: false,
+      ...(row.error ? { error: row.error } : {}),
+      allowedActions,
+      toAccount: row.toAccount,
+      // The move published its new laptop: the employee's terminal, read for the policy, is the one in it.
+      ...(targetBound === undefined ? {} : { targetBound }),
+      ...(targetDecisionRecovery ? { targetDecisionRecovery } : {}),
+      ...(targetRecoveryPending ? { targetRecoveryPending } : {}),
+    };
+  };
   /** The last reason the plan move journal could not be read, so that it is logged once and not on every pass. */
   let journalUnread: string | undefined;
   /**
@@ -641,6 +652,8 @@ export function officeSupervisorPorts(deps: OfficeSupervisorDeps): EmployeeSuper
             () => {
               if (!holds(guard)())
                 throw new PlanMoveError('The office supervisor may no longer abandon this move', 403);
+              if (record?.newSession === employee.sessionId && deps.boxedRecoveryPending?.(employee.sessionId))
+                throw new PlanMoveError('The published laptop is still waiting for native provider recovery', 409);
             },
             closingNote(move)
           );

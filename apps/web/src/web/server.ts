@@ -115,7 +115,7 @@ import { registerOwnerTerminalRoutes } from './routes/owner-terminal-routes.js';
 import fastifyMultipart from '@fastify/multipart';
 import { pasteImageDirInUseByOtherSession, startPasteImageGc, uploadDirs } from './paste-image-gc.js';
 import { CLEAN_EXIT_CLOSE_REASON } from '../pane-exit-sweep.js';
-import { join, dirname } from 'node:path';
+import { join, dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { existsSync, mkdirSync, readFileSync, chmodSync } from 'node:fs';
@@ -2890,6 +2890,7 @@ export class WebServer extends EventEmitter {
           company: this.companyService,
           session: (id) => this.sessions.get(id),
           inputHeldOnRecord: (id) => this.store.getSession(id)?.terminalInputHeld === true,
+          boxedRecoveryPending: (id) => nativeOffice().officeBoxedRecoveryPending(resolve(getDataDir()), id),
           ready: () => this.companyWakeReady && dockerRuntime.current(),
           notReady: () => officeSelfRestart.status(),
           officeRestart: {

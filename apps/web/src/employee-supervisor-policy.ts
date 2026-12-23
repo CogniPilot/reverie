@@ -558,6 +558,10 @@ export interface SupervisorObservation {
      * read for `session` is the one in that laptop. Absent when the office does not know.
      */
     readonly targetBound?: boolean;
+    /** The published target is covered by the owner's native cross-account recovery policy. */
+    readonly targetDecisionRecovery?: boolean;
+    /** The published target's native recovery journal still holds its input. */
+    readonly targetRecoveryPending?: boolean;
   };
   /** Another owner of this employee is working; no action may start beside it. */
   readonly busy?: SupervisorBusy;
@@ -1299,6 +1303,17 @@ function moveCauseOutside(observed: SupervisorObservation): string | undefined {
 /** What a move that is held for its own reasons waits for before it is closed. */
 const MOVE_WATCH_WAIT = "the time a held move is given, under this office's eyes, before it is closed";
 
+// Native recovery must observe the same decision for fifteen minutes. Its
+// first pane read and its follow-up stop proof happen on a separate schedule.
+const TARGET_DECISION_RECOVERY_MS = 20 * MINUTE;
+const TARGET_RECOVERY_WAIT = 'the native recovery of the published laptop to finish';
+
+function targetDecisionRecoveryAt(move: NonNullable<SupervisorObservation['move']>, history: SupervisorHistory) {
+  return move.targetBound && move.targetDecisionRecovery && classifyMoveError(move.error) === 'owner-decision'
+    ? watchedSince(history) + TARGET_DECISION_RECOVERY_MS
+    : undefined;
+}
+
 /**
  * When the next continue of a move held by a cause outside itself may run: the first at once, the last of the
  * round not before the wait for that cause is over, any other not before `outsideProbeMs`. Each is a probe, and
@@ -1331,12 +1346,17 @@ function continueMoveGate(
   // spent against that, and the wait has no end of its own (see `abandonMoveGate`).
   const pool = poolWait(observed, now, policy);
   if (pool) return pool;
+  if (move.targetRecoveryPending) return { kind: 'wait', waitingFor: TARGET_RECOVERY_WAIT };
   // No continue signs the new session in; the move is closed instead (`targetSignedOut`).
   if (targetSignedOut(observed)) return { kind: 'skip' };
   // A move whose new laptop is up is finished between its agent's turns: see `moveTargetUp`.
   const up = moveTargetUp(observed);
   if (up === 'idle') return { kind: 'ok' };
   if (up) return { kind: 'wait', waitingFor: up === 'working' ? TARGET_TURN_WAIT : TARGET_UNREAD_WAIT };
+  const decisionAt = targetDecisionRecoveryAt(move, history);
+  if (decisionAt !== undefined && now < decisionAt &&
+      (history.attempts['continue-move']?.count ?? 0) >= policy.ladder['continue-move'].maxAttempts - 1)
+    return { kind: 'wait', waitingFor: TARGET_RECOVERY_WAIT, at: decisionAt };
   const outside = moveCauseOutside(observed);
   if (!outside) return { kind: 'ok' };
   const at = outsideProbeAt(history, policy);
@@ -1413,8 +1433,7 @@ function continuedHere(history: SupervisorHistory, after: number): boolean {
  *
  * Three things must hold, and each is about what THIS office process has seen and done:
  *
- * - It has watched the move held, without a break, for the rung's fifteen minutes, or for
- *   `SUPERVISOR_MOVE_POLICY.outsideCauseMs` when the cause is outside the move (`watchedSince`). Time before the
+ * - It has watched the move held, without a break, for the reason's wait (`watchedSince`). Time before the
  *   office started and time in which it saw the pool down do not count.
  * - It has continued the move itself and that continue came back (`continuedHere`). The continues an earlier
  *   process made say nothing about what a restart may have put right. For a cause outside the move the continue
@@ -1439,12 +1458,13 @@ function abandonMoveGate(
   // times start again once the pool is back.
   const pool = move.docker ? poolWait(observed, now, policy) : undefined;
   if (pool) return pool;
+  if (move.targetRecoveryPending) return { kind: 'wait', waitingFor: TARGET_RECOVERY_WAIT };
   if (targetSignedOut(observed)) return { kind: 'ok' };
   // A move whose new laptop is up is never closed: it is continued between its agent's turns (`moveTargetUp`).
   if (moveTargetUp(observed)) return { kind: 'skip' };
   const outside = move.docker ? moveCauseOutside(observed) : undefined,
     wait = outside ? SUPERVISOR_MOVE_POLICY.outsideCauseMs : policy.ladder['abandon-move'].dwellMs,
-    over = watchedSince(history) + wait;
+    over = Math.max(watchedSince(history) + wait, targetDecisionRecoveryAt(move, history) ?? 0);
   if (now < over) return { kind: 'wait', waitingFor: outside ?? MOVE_WATCH_WAIT, at: over };
   if (!move.docker || !move.allowedActions.includes('continue-original')) return { kind: 'ok' };
   if (continuedHere(history, outside ? over : 0)) return { kind: 'ok' };

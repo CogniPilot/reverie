@@ -1756,6 +1756,25 @@ describe('employee supervisor: a plan move that stopped part-way never waits for
     expect(timeline(decision, 45, 'done').actions).toEqual([...continues, [15, 'abandon-move']]);
   });
 
+  it('gives native recovery time to observe a published target before closing its move', () => {
+    const target = { targetBound: true, targetDecisionRecovery: true };
+    const seen = move(decisionScreen, target);
+    const decision = { ...seen, session: { ...seen.session, providerHealth: 'unknown' as const } };
+    expect(timeline(decision, 18, 'done').actions).toEqual(continues.slice(0, 2));
+    expect(timeline(decision, 30, 'done').actions).toEqual([...continues.slice(0, 2), [20, 'continue-move'], [23, 'abandon-move']]);
+    const signIn = { ...move(signInScreen, target), session: decision.session };
+    expect(timeline(signIn, 30, 'done').actions).toEqual([...continues, [15, 'abandon-move']]);
+  });
+
+  it('preserves the native recovery journal and continues after the target returns to its idle composer', () => {
+    const pending = move(decisionScreen, { targetBound: true, targetDecisionRecovery: true, targetRecoveryPending: true });
+    const history = timeline(move(decisionScreen), 3).history;
+    expect(assessEmployee(pending, history, ON, START + 25 * MINUTE).next).toMatchObject({ action: null });
+    const settled = { ...pending, move: { ...pending.move!, targetRecoveryPending: false },
+      session: { ...pending.session, available: true, turn: 'idle' as const } };
+    expect(assessEmployee(settled, history, ON, START + 17 * MINUTE).next).toMatchObject({ action: 'continue-move' });
+  });
+
   it('closes a move that offers no continue step without trying one', () => {
     for (const allowedActions of [[], ['abandon']])
       expect(timeline(move('x', { allowedActions }), 45, 'done').actions).toEqual([[15, 'abandon-move']]);

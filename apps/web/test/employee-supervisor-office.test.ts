@@ -58,6 +58,7 @@ function office() {
     /** Sessions whose saved record says their terminal input is held, and each time that record was asked. */
     heldOnRecord: [] as string[],
     recordReads: [] as string[],
+    recoveringSessions: [] as string[],
     screenReads: 0,
     calls: [] as Array<[string, ...unknown[]]>,
     /** Limits checks the laptops service was asked for, by employee. */
@@ -85,6 +86,7 @@ function office() {
       state.recordReads.push(id);
       return state.heldOnRecord.includes(id);
     },
+    boxedRecoveryPending: (id: string) => state.recoveringSessions.includes(id),
     ready: () => state.ready,
     laptops: {
       glance: () => ({ record: { phase: 'ready', version: 2, operationId: 'op' }, bound: state.bound, policyApproved: true, templateOnRecord: true }),
@@ -435,6 +437,21 @@ describe('office supervisor ports', () => {
       detail: 'The office supervisor may no longer abandon this move',
     });
     expect(o.state.calls).toHaveLength(1);
+  });
+
+  it('reads target recovery for the published session and rechecks it before abandoning', async () => {
+    const o = office();
+    o.state.settings = { crossAccountResume: 'copy', crossAccountResumeByEmployee: { a: 'ask' } };
+    o.state.moves = [move({ newSession: 'session-a' })];
+    o.state.recoveringSessions = ['session-new'];
+    const held = (await o.ports.openMove(o.employee()))!;
+    expect(held).toMatchObject({ targetBound: true, targetDecisionRecovery: true });
+    expect(held).not.toHaveProperty('targetRecoveryPending');
+    o.state.recoveringSessions = ['session-a'];
+    expect(await o.ports.openMove(o.employee())).toMatchObject({ targetRecoveryPending: true });
+    expect((await o.ports.actions['abandon-move']!(o.employee(), pass, held)).outcome).toBe('busy');
+    expect(o.state.calls).toEqual([]);
+    expect(o.state.moves[0]?.phase).toBe('recovery-required');
   });
 
   it('takes an abandonment whose candidate laptop could not be stopped for a step that was not taken', async () => {

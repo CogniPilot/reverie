@@ -741,6 +741,7 @@ const providerRecoveryPhases = new Set([
   'reserved', 'stopIssued', 'stopped', 'startIssued', 'freshObserved', 'adopted', 'finished', 'abandoned',
 ]);
 const providerRecoveryLaunches = new Set(['resume-decision', 'other-resume', 'fresh-session', 'fresh-recovery']);
+const providerRecoverySavedStates = new Set(['unavailable', 'changed', 'idle', 'busy', 'stopped', 'held', 'unknown']);
 const diagnosticKinds = new Set([
   'recovery-status',
   'request-status',
@@ -807,6 +808,7 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
       'moveMilestone',
       'providerRecovery',
       'providerLaunches',
+      'providerRecoverySavedState',
     ]);
     if (typeof v.kind !== 'string' || !diagnosticKinds.has(v.kind)) return [];
     const result: Json = { kind: v.kind };
@@ -833,6 +835,8 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
         result.moveMilestone = v.moveMilestone;
       if (typeof v.providerRecovery === 'string' && providerRecoveryPhases.has(v.providerRecovery))
         result.providerRecovery = v.providerRecovery;
+      if (typeof v.providerRecoverySavedState === 'string' && providerRecoverySavedStates.has(v.providerRecoverySavedState))
+        result.providerRecoverySavedState = v.providerRecoverySavedState;
       if (Array.isArray(v.providerLaunches)) {
         const launches = [...providerRecoveryLaunches].filter((launch) => (v.providerLaunches as unknown[]).includes(launch));
         if (launches.length) result.providerLaunches = launches;
@@ -894,6 +898,18 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
       }
     }
   };
+  const observeRecoverySavedState = (session: string, operation: string): string => {
+    const state = diagnosticSnapshot(read('data/state.json'), ['sessions']);
+    const value = diagnosticSnapshot(state.sessions, [session])[session];
+    if (!value) return 'unavailable';
+    const saved = diagnosticSnapshot(value, ['id', 'status', 'docker', 'terminalInputHeld', 'providerDispatchHeld']);
+    const docker = diagnosticSnapshot(saved.docker, ['continuation']);
+    const continuation = diagnosticSnapshot(docker.continuation, ['employeeId', 'operationId']);
+    if (saved.id !== session || continuation.employeeId !== employeeId || continuation.operationId !== operation)
+      return 'changed';
+    if (saved.terminalInputHeld === true || saved.providerDispatchHeld === true) return 'held';
+    return saved.status === 'idle' || saved.status === 'busy' || saved.status === 'stopped' ? saved.status : 'unknown';
+  };
   const result: unknown[] = [];
   const observeMove = (move: Json) => {
     const cursor = diagnosticSnapshot(move.dockerReplacement, [
@@ -924,7 +940,14 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
     } catch {
       /* The SDK fixture may not have started in the target. */
     }
-    return { moveMilestone, providerRecovery, providerLaunches };
+    return {
+      moveMilestone,
+      providerRecovery,
+      providerLaunches,
+      ...(providerLaunches.includes('resume-decision')
+        ? { providerRecoverySavedState: observeRecoverySavedState(session, paid.operationId) }
+        : {}),
+    };
   };
   const add = (raw: unknown, kind: string) => {
     if (!raw || typeof raw !== 'object') return;

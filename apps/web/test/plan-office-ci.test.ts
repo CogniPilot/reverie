@@ -1109,6 +1109,11 @@ it('reports exact target launch and recovery phases without publishing fixture f
     fs.mkdirSync(path.join(root, 'data'), { mode: 0o700 });
     fs.mkdirSync(path.join(root, fixture), { mode: 0o700, recursive: true });
     write('data/plan-moves.json', [move]);
+    write('data/state.json', { sessions: { [sessionId]: {
+      id: sessionId, status: 'idle',
+      docker: { continuation: { employeeId, operationId } },
+      private: token,
+    } } });
     const journal = 'data/boxed-provider-recovery-' + sessionId + '.json';
     write(journal, { version: 1, session: sessionId, continuation: operationId, phase: 'startIssued', private: token });
     const marker = fixture + '/plan-recovery-launch-' + sessionId + '-';
@@ -1119,7 +1124,7 @@ it('reports exact target launch and recovery phases without publishing fixture f
     expect(project().operations).toEqual([{
       kind: 'canonical-move', id, employeeId, newSession: sessionId, phase: 'recovery-required',
       errorCode: 'uncoded', failureReason: 'target-owner-decision', moveMilestone: 'handoff-issued',
-      providerLaunches: ['resume-decision'], providerRecovery: 'startIssued',
+      providerLaunches: ['resume-decision'], providerRecovery: 'startIssued', providerRecoverySavedState: 'idle',
     }]);
     expect(JSON.stringify(project())).not.toContain(token);
     write(journal, { version: 1, session: sessionId, continuation: markerId, phase: 'finished' });
