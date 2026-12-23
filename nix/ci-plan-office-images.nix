@@ -31,6 +31,8 @@ let
     HOME="$TMPDIR/ci-help-home" REVERIE_OWNER_STORE_BIN=${ownerStore} \
       ${node}/bin/node "$out/lib/reverie/dist/index.js" --help > "$TMPDIR/help.txt"
     grep -q 'web' "$TMPDIR/help.txt"
+    test "$(head -n 1 "$out/opt/reverie-ci-plan-provider/bin/claude")" = '#!/opt/reverie-ci-plan-provider/interpreter/claude'
+    test "$(readlink "$out/opt/reverie-ci-plan-provider/interpreter/claude")" = '/opt/reverie-worker-client/bin/node'
     ${node}/bin/node "$out/opt/reverie-ci-plan-provider/bin/claude" --version | grep -q 'synthetic plan fixture'
     ln -s "$out/opt/reverie-ci-plan-provider/bin/claude" "$TMPDIR/claude-alias"
     ${node}/bin/node "$TMPDIR/claude-alias" --version | grep -q 'synthetic plan fixture'

@@ -1,4 +1,4 @@
-#!/opt/reverie-worker-client/bin/node
+#!/opt/reverie-ci-plan-provider/interpreter/claude
 /** Build-only external SDK fake. The image, not a production override, selects this executable. */
 import process from 'node:process';
 import { realpathSync } from 'node:fs';

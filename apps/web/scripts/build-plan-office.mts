@@ -229,6 +229,11 @@ function buildPlanOfficeAtStage(args: readonly string[], entered: (stage: PlanOf
   entered('build-provider-fixtures');
   const fake = path.join(output, 'opt/reverie-ci-plan-provider/bin/claude');
   fs.mkdirSync(path.dirname(fake), { recursive: true });
+  // tmux uses the shebang interpreter's name for the pane command. Keep the
+  // fixture's Claude name and the original argv that native recovery inspects.
+  const interpreter = path.join(output, 'opt/reverie-ci-plan-provider/interpreter');
+  fs.mkdirSync(interpreter, { recursive: true });
+  fs.symlinkSync('/opt/reverie-worker-client/bin/node', path.join(interpreter, 'claude'));
   bundle('test/fixtures/boxed-plan-provider.mts', fake);
   fs.chmodSync(fake, 0o555);
   const workerPrep = path.join(output, 'opt/reverie-ci-plan-provider/lib/prepare-home.mjs');
