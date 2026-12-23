@@ -75,10 +75,12 @@ export async function planFixtureCli(
   args: readonly string[],
   input?: string,
   context?: 'sdk-without-mux',
-  observed?: (child: PlanOfficeForceChild) => void
+  observed?: (child: PlanOfficeForceChild) => void,
+  signal?: AbortSignal
 ) {
   if (context !== undefined && context !== 'sdk-without-mux') throw Error('Fixed SDK child context refused');
   if (observed && context !== 'sdk-without-mux') throw Error('Actual SDK child observation context refused');
+  if (signal && args.join(' ') !== 'worker-callback chat-wake') throw Error('Only the background wake is cancellable');
   return new Promise<{
     exitCode: number | null;
     signal: string | null;
@@ -90,6 +92,7 @@ export async function planFixtureCli(
     const child = spawn(WORKER_CLIENT_ENTRY, [...args], {
       stdio: ['pipe', 'pipe', 'pipe'],
       shell: false,
+      signal,
       ...(context === 'sdk-without-mux' ? { env: planOfficeForceEnvironment(process.env) } : {}),
     });
     const chunks: Buffer[][] = [[], []];
@@ -103,7 +106,9 @@ export async function planFixtureCli(
       if (kill) child.kill('SIGKILL');
       reject(error);
     };
-    const timer = setTimeout(() => fail(Error('Fixed fixture CLI deadline')), 20000);
+    // The managed wake callback has its own bounded polling window. Its
+    // generation closes on a newer turn, or the fixture aborts it on input.
+    const timer = signal ? undefined : setTimeout(() => fail(Error('Fixed fixture CLI deadline')), 20000);
     for (const [index, stream] of [child.stdout, child.stderr].entries())
       stream.on('data', (chunk: Buffer) => {
         length += chunk.length;
@@ -166,6 +171,8 @@ function probeStage(args: readonly string[]): PlanFixtureDiagnosticStage {
   if (command === 'agent capabilities --json') return 'capabilities';
   if (command === 'worker-callback hook-event --event stop') return 'hook-stop';
   if (command === 'worker-callback hook-event --event prompt_submitted') return 'hook-prompt';
+  if (command === 'worker-callback chat-wake') return 'hook-wake';
+  if (command === 'worker-callback chat-context UserPromptSubmit') return 'hook-context';
   if (command === 'plans --json') return 'plans';
   if (command === 'agent plan-move list --json') return 'move-list';
   if (args[0] === 'agent' && args[1] === 'plan-move' && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,99}$/.test(args[3] ?? '')) {
@@ -185,17 +192,18 @@ export function observedPlanFixtureCli(
   files: Pick<PlanProviderFixtureFiles, 'diagnostic'>,
   run = planFixtureCli
 ): typeof planFixtureCli {
-  return async (args, input) => {
+  return async (args, input, context, observed, signal) => {
     const stage = probeStage(args);
     files.diagnostic(stage, 'issued');
     let reply: Awaited<ReturnType<typeof planFixtureCli>>;
     try {
-      reply = await run(args, input);
+      reply = await run(args, input, context, observed, signal);
     } catch (error) {
       files.diagnostic(stage, 'failed');
       throw error;
     }
-    files.diagnostic(stage, reply.exitCode === 0 && reply.signal === null ? 'returned' : 'failed', {
+    const returned = reply.signal === null && (reply.exitCode === 0 || (stage === 'hook-wake' && reply.exitCode === 2));
+    files.diagnostic(stage, returned ? 'returned' : 'failed', {
       exitCode: reply.exitCode,
       signal: reply.signal,
       stdoutSha256: reply.stdoutSha256,
@@ -237,11 +245,12 @@ export async function planProviderMain(args = process.argv.slice(2)) {
   )
     await planFixtureStage(files, 'startup-refresh', () => files.refreshAuthOnce(contract.refreshAccountId!));
   let release: { id: string; resolve: () => void } | undefined;
+  const cli = observedPlanFixtureCli(files);
   const fake = new BoxedPlanProviderFixture(
     contract,
     { ...launch, namespacePid: process.pid },
     {
-      cli: observedPlanFixtureCli(files),
+      cli: (args, input, signal) => cli(args, input, undefined, undefined, signal),
       prepareApproval: async (id, handoff) => files.prepareApproval(id, handoff),
       allowApproval: async (id) => files.allowApproval(id),
       refreshAuthOnce: async (id) => {
@@ -278,14 +287,45 @@ export async function planProviderMain(args = process.argv.slice(2)) {
   let stopped = false;
   let buffer = '',
     serial = Promise.resolve();
+  let turn = 0;
+  let wake: AbortController | undefined;
+  const refuse = (message: string) => {
+    if (stopped) return;
+    stopped = true;
+    wake?.abort();
+    process.stderr.write(message + '\n');
+    process.exitCode = 1;
+    process.stdin.destroy();
+  };
+  const armWake = () => {
+    const pending = new AbortController();
+    wake = pending;
+    void fake.waitForChatWake(pending.signal).then((offered) => {
+      if (wake !== pending || pending.signal.aborted || stopped) return;
+      wake = undefined;
+      if (offered) enqueue(async () => !!(await fake.turn(undefined, true)));
+    }).catch(() => {
+      if (!pending.signal.aborted) refuse('Synthetic plan wake unconfirmed');
+    });
+  };
+  const enqueue = (work: () => Promise<boolean>) => {
+    wake?.abort();
+    wake = undefined;
+    const sequence = ++turn;
+    serial = serial.then(async () => {
+      if (stopped) return;
+      const idle = await work();
+      if (idle && !stopped && sequence === turn) armWake();
+    }).catch(() => {
+      // No retry or fabricated idle after an unknown physical callback.
+      refuse('Synthetic plan turn unconfirmed');
+    });
+  };
   process.stdin.setEncoding('utf8');
   process.stdin.on('data', (chunk: string) => {
     buffer += chunk;
     if (Buffer.byteLength(buffer) > 65536) {
-      stopped = true;
-      process.stderr.write('Synthetic input bound refused\n');
-      process.exitCode = 1;
-      process.stdin.destroy();
+      refuse('Synthetic input bound refused');
       return;
     }
     const lines = buffer.split(/[\r\n]/);
@@ -296,57 +336,52 @@ export async function planProviderMain(args = process.argv.slice(2)) {
         release.resolve();
         continue;
       }
-      serial = serial
-        .then(async () => {
-          if (stopped) return;
-          const viewer = /^BOXED_VIEWER_COMMAND_([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(line);
-          if (viewer) {
-            const input = files.viewerCommand(viewer[1]!);
-            await runPlanOfficeViewerCommand(input, contract.employeeId, files, planFixtureCli);
-            process.stdout.write('BCVIEW_RETURNED_' + input.id + '\n');
-            await fake.turn(); // real Stop and consuming-close barrier; never caller-supplied CLI arguments
-            return;
+      enqueue(async () => {
+        const viewer = /^BOXED_VIEWER_COMMAND_([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(line);
+        if (viewer) {
+          const input = files.viewerCommand(viewer[1]!);
+          await runPlanOfficeViewerCommand(input, contract.employeeId, files, planFixtureCli);
+          process.stdout.write('BCVIEW_RETURNED_' + input.id + '\n');
+          return !!(await fake.turn()); // real Stop and consuming-close barrier; never caller-supplied CLI arguments
+        }
+        const force = /^BOXED_PLAN_FORCE_(PREPARE|EXECUTE)_([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(line);
+        if (force) {
+          if (contract.sdkForceEnabled !== true) throw Error('SDK force cooperation was not selected');
+          const input = files.forceInput(force[2]!);
+          if (force[1] === 'PREPARE') {
+            await preparePlanOfficeAgentForce(input, contract.employeeId, files, planFixtureCli);
+            process.stdout.write('BCPLAN_FORCE_PREPARED_' + input.id + '\n');
+            return !!(await fake.turn());
           }
-          const force = /^BOXED_PLAN_FORCE_(PREPARE|EXECUTE)_([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(line);
-          if (force) {
-            if (contract.sdkForceEnabled !== true) throw Error('SDK force cooperation was not selected');
-            const input = files.forceInput(force[2]!);
-            if (force[1] === 'PREPARE') {
-              await preparePlanOfficeAgentForce(input, contract.employeeId, files, planFixtureCli);
-              process.stdout.write('BCPLAN_FORCE_PREPARED_' + input.id + '\n');
-              await fake.turn();
-            } else {
-              // Real prompt callback marks the SDK active; force skips idle/approval.
-              const prompt = await planFixtureCli(
-                ['worker-callback', 'hook-event', '--event', 'prompt_submitted'],
-                JSON.stringify({ session_id: launch.providerThread, source: 'synthetic-plan-provider' })
-              );
-              if (prompt.exitCode !== 0 || prompt.signal !== null || prompt.stdout !== '')
-                throw Error('Actual force prompt callback unconfirmed');
-              await executePlanOfficeAgentForce(input, contract.employeeId, files, planFixtureCli);
-            }
-            return;
-          }
-          const probe = /^BOXED_PLAN_PERMISSION_PROBE_([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(line);
-          if (probe) {
-            const input = files.permissionProbe(probe[1]!);
-            await runPlanOfficePermissionProbe(input, contract.employeeId, (kind, value) =>
-              files.permissionProbeRecord(kind, value)
-            );
-            process.stdout.write('BCPLAN_PERMISSION_RETURNED_' + input.id + '\n');
-            await fake.turn(); // real Stop/consuming-close barrier restores the final empty composer
-          } else await fake.turn(line);
-        })
-        .catch(() => {
-          // No retry, fabricated idle or diagnostic secret output after an unknown physical callback.
-          stopped = true;
-          process.stderr.write('Synthetic plan turn unconfirmed\n');
-          process.exitCode = 1;
-          process.stdin.destroy();
-        });
+          // Real prompt callback marks the SDK active; force skips idle/approval.
+          const prompt = await planFixtureCli(
+            ['worker-callback', 'hook-event', '--event', 'prompt_submitted'],
+            JSON.stringify({ session_id: launch.providerThread, source: 'synthetic-plan-provider' })
+          );
+          if (prompt.exitCode !== 0 || prompt.signal !== null || prompt.stdout !== '')
+            throw Error('Actual force prompt callback unconfirmed');
+          await executePlanOfficeAgentForce(input, contract.employeeId, files, planFixtureCli);
+          return false;
+        }
+        const probe = /^BOXED_PLAN_PERMISSION_PROBE_([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.exec(line);
+        if (probe) {
+          const input = files.permissionProbe(probe[1]!);
+          await runPlanOfficePermissionProbe(input, contract.employeeId, (kind, value) =>
+            files.permissionProbeRecord(kind, value)
+          );
+          process.stdout.write('BCPLAN_PERMISSION_RETURNED_' + input.id + '\n');
+          return !!(await fake.turn()); // real Stop/consuming-close barrier restores the final empty composer
+        }
+        return !!(await fake.turn(line));
+      });
     }
   });
+  process.stdin.once('end', () => {
+    stopped = true;
+    wake?.abort();
+  });
   process.stdin.resume();
+  armWake();
 }
 export function planProviderIsMain(file: string | undefined) {
   if (!file) return false;

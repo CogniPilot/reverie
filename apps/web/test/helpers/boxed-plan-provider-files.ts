@@ -133,6 +133,8 @@ export const PlanFixtureDiagnostic = z
       'capabilities',
       'hook-stop',
       'hook-prompt',
+      'hook-wake',
+      'hook-context',
       'plans',
       'move-list',
       'move-status',

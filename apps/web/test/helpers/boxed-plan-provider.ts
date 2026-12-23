@@ -54,7 +54,7 @@ export interface PlanProviderFixtureReport {
 }
 export interface PlanProviderFixturePorts {
   /** CI image adapter executes ONLY the fixed capsule entry, never a shell. */
-  cli(args: readonly string[], input?: string): Promise<FixtureCliReply>;
+  cli(args: readonly string[], input?: string, signal?: AbortSignal): Promise<FixtureCliReply>;
   /** Exclusive, private, checked durable intent+handoff BEFORE the CLI approval. Existing means no replay. */
   prepareApproval(requestId: string, handoff: string): Promise<'prepared' | 'existing'>;
   /** Fixed private generation only. Canonical account data must never be modified. */
@@ -68,6 +68,12 @@ export interface PlanProviderFixturePorts {
 const uuid = z.string().uuid(),
   json = (value: string): unknown => JSON.parse(value);
 const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+const PromptContext = z.object({
+  hookSpecificOutput: z.object({
+    hookEventName: z.literal('UserPromptSubmit'),
+    additionalContext: z.string().min(1),
+  }).strict(),
+}).strict();
 const Pending = z
   .object({
     success: z.literal(true),
@@ -207,7 +213,7 @@ export class BoxedPlanProviderFixture {
     const barrier = digest(this.identity.sessionId + '\0' + (report.requestId ?? '') + '\0' + report.state);
     const turnBarrier = planFixtureTurnBarrier(report);
     // External Claude screen contract; keep the bundled fake free of server/registry imports.
-    this.ports.output(`BCPLAN_${barrier}\n${turnBarrier}\nshift+tab to cycle permissions\n❯ `);
+    this.ports.output(`BCPLAN_${barrier}\n${turnBarrier}\n⏵⏵ shift+tab to cycle permissions\n❯ `);
     return report;
   }
   async start(waitForAdmission = false) {
@@ -228,17 +234,35 @@ export class BoxedPlanProviderFixture {
     if (this.contract.exhausted) this.ports.output("You've hit your limit. Please try again later.\n");
     return this.#idle(report);
   }
-  async turn(input?: string) {
+
+  /** The shipped Claude Stop hook requests an asynchronous wake. Only its
+   * actual exit-2 notice can start a turn without terminal input. */
+  async waitForChatWake(signal: AbortSignal): Promise<boolean> {
+    const reply = await this.ports.cli(
+      ['worker-callback', 'chat-wake'],
+      JSON.stringify({ session_id: this.identity.providerThread, hook_event_name: 'Stop' }),
+      signal
+    );
+    if (reply.signal !== null || reply.stdout !== '') throw Error('Fixture chat wake unconfirmed');
+    if (reply.exitCode === 0) return false;
+    if (
+      reply.exitCode === 2 &&
+      reply.stderr.trim() === 'Reverie: new chat messages are waiting. Read them with reverie agent chat read.'
+    ) return true;
+    throw Error('Fixture chat wake unconfirmed');
+  }
+
+  async turn(input?: string, fromChatWake = false) {
     if (this.#busy) return undefined;
     this.#busy = true;
     const report = this.#report();
     if (this.contract.resumeDecision && input !== undefined) report.inputSha256 = digest(input);
     try {
-      await this.#probe(
-        report,
-        ['worker-callback', 'hook-event', '--event', 'prompt_submitted'],
-        JSON.stringify({ session_id: this.identity.providerThread, source: 'synthetic-plan-provider' })
-      );
+      const payload = JSON.stringify({ session_id: this.identity.providerThread, source: 'synthetic-plan-provider' });
+      await this.#probe(report, ['worker-callback', 'hook-event', '--event', 'prompt_submitted'], payload);
+      const context = await this.#probe(report, ['worker-callback', 'chat-context', 'UserPromptSubmit'], payload);
+      if (context !== '') PromptContext.parse(json(context));
+      if (fromChatWake && context === '') return await this.#idle(report);
       const account = await this.#identity(report);
       if (this.contract.refreshAccountId === account) await this.ports.refreshAuthOnce(account);
       if (!this.contract.autoApprove || this.contract.exhausted) {
