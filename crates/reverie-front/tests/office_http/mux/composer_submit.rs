@@ -4,9 +4,11 @@ use super::{
 };
 use reverie_contracts::terminal_api::input_fingerprint;
 use reverie_store::terminal_receipts::{
-    Admission, InputOwner, SettledEffect, Tag, reserve, settle_effect,
+    Admission, InputOwner, Reservation, SettledEffect, Tag, reserve, settle_effect,
 };
+use reverie_store::{StoreError, StoreFault};
 use serde_json::{Value, json};
+use std::io::ErrorKind;
 use std::time::Duration;
 use tokio::time::{sleep, timeout};
 
@@ -125,6 +127,26 @@ async fn wait_for_state(running: &Running, cookie: &str, path: &str, state: &str
     .unwrap_or_else(|_| panic!("did not observe {state} for {path}"))
 }
 
+async fn seed_typed_unsent(data: &Fixture, original: &Reservation) {
+    // A parallel fixture's fork can briefly retain the reservation writer
+    // lock until exec. Retry only a refusal before the receipt was edited.
+    timeout(Duration::from_secs(3), async {
+        loop {
+            let result =
+                settle_effect(&data.0, "fixture-tab", original, SettledEffect::TypedUnsent);
+            if !matches!(&result, Err(StoreError::Io { fault: StoreFault::LockBusy, source })
+                if source.kind() == ErrorKind::WouldBlock)
+            {
+                return result;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the fixture receipt writer lock remained busy")
+    .unwrap();
+}
+
 #[tokio::test]
 async fn native_submit_confirms_a_single_enter_and_recovers_the_receipt_after_restart() {
     let data = Fixture::new();
@@ -241,13 +263,7 @@ async fn native_typed_unsent_receipt_preserves_the_original_draft_after_restart(
         else {
             panic!("the original composer request did not reserve");
         };
-        settle_effect(
-            &data.0,
-            "fixture-tab",
-            &original,
-            SettledEffect::TypedUnsent,
-        )
-        .unwrap();
+        seed_typed_unsent(&data, &original).await;
     }
 
     let restarted = terminal_office(&data).await;
