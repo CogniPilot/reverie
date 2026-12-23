@@ -19,7 +19,7 @@ impl Fixture {
         let path = std::env::temp_dir().join(name);
         DirBuilder::new().mode(0o700).create(&path).unwrap();
         let fixture = Self(path);
-        fs::copy(
+        symlink(
             env!("CARGO_BIN_EXE_reverie-container-fixture"),
             fixture.provider(),
         )
@@ -112,7 +112,7 @@ fn display_contract_discovers_the_provider_and_publishes_multiple_devices() {
     let reading = Fixture::read(&output);
     assert!(u128::from(reading["updatedAt"].as_u64().unwrap()) >= start);
     let gpus = reading["gpus"].as_array().unwrap();
-    assert_eq!(gpus.len(), 2);
+    assert_eq!(gpus.len(), 2, "{}", reading["unavailable"]);
     assert_eq!(gpus[0]["name"], "RTX 3090");
     assert_eq!(gpus[0]["utilization"].as_f64(), Some(27.0));
     assert_eq!(gpus[0]["memoryUsedMb"].as_f64(), Some(754.0));

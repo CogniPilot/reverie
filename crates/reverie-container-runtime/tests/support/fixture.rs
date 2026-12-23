@@ -109,7 +109,9 @@ fn gpu_provider(args: &[String]) -> ExitCode {
             "--format=csv,noheader,nounits",
         ]
     );
-    let program = std::env::current_exe().unwrap();
+    // The publisher keeps the discovered alias in argv[0]. Each alias owns its
+    // inputs while all tests execute the same already-built fixture binary.
+    let program = PathBuf::from(std::env::args_os().next().unwrap());
     if program.with_extension("hang").exists() {
         std::thread::sleep(Duration::from_secs(30));
     }
