@@ -1028,9 +1028,21 @@ export async function runPlanOfficeCi(args: readonly string[], env = process.env
     assert.equal(lockedValue.path, archived.path);
     assert.match(String(lockedValue.narHash), /^sha256-[A-Za-z0-9+/]+=*$/);
     assert.ok(String(locked.url).startsWith('path:' + archived.path + '?'));
-    const expression = `let source = builtins.getFlake ${JSON.stringify(locked.url)}; pkgs = import source.inputs.nixpkgs { system = "x86_64-linux"; }; src = import (source.outPath + "/nix/source-filter.nix") { lib = pkgs.lib; src = source.outPath; }; in import (source.outPath + "/nix/ci-plan-office-inputs.nix") { inherit pkgs src; dependencyConsole = source.packages.x86_64-linux.console; imageNamespace = ${JSON.stringify(namespace)}; }`;
+    // The image job runs the checked package build. This fixture needs the
+    // same compilation and installation, followed by its own Docker checks.
+    const expression = `let source = builtins.getFlake ${JSON.stringify(locked.url)};
+      pkgs = import (source.outPath + "/nix/build-policy.nix") {
+        pkgs = import source.inputs.nixpkgs { system = "x86_64-linux"; };
+        runChecks = false;
+      };
+      src = import (source.outPath + "/nix/source-filter.nix") { inherit (pkgs) lib; src = source.outPath; };
+      in import (source.outPath + "/nix/ci-plan-office-inputs.nix") {
+        inherit pkgs src;
+        dependencyConsole = source.legacyPackages.x86_64-linux.unchecked.console;
+        imageNamespace = ${JSON.stringify(namespace)};
+      }`;
     const stage = path.join(evidence, 'inputs');
-    build('build-fixture-inputs', '(' + expression + ').stage', stage, 125 * 60_000);
+    build('build-fixture-inputs', '(' + expression + ').stage', stage, 165 * 60_000);
     const metadata = object(JSON.parse(fs.readFileSync(path.join(stage, 'metadata.json'), 'utf8')));
     const ids: Record<string, string> = {};
     const load = (role: string, archive: string) => {
