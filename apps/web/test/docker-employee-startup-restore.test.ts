@@ -947,15 +947,16 @@ async function startup(scenario: string) {
         'ram-offline',
         'ram-unsupported',
       ].includes(scenario) || scenario.startsWith('codex-');
-    if (shouldAttach || scenario === 'ram-attach-failed' || scenario === 'ram-absent') {
+    const shouldHold = !shouldAttach && scenario !== 'desired-off' && !missingInstallerScenario(scenario);
+    if (shouldAttach || shouldHold) {
       const deadline = performance.now() + 15_000;
       const ready = () => {
         const session = internal.sessions.get(sid);
-        if (scenario === 'ram-attach-failed' || scenario === 'ram-absent') {
+        if (shouldHold) {
           const held = internal.dockerEmployeeRuntime.restorationReports.some(
             (report) => report.sessionId === sid && report.state === 'held'
           );
-          return held && (scenario === 'ram-absent' || !!session);
+          return held && (scenario !== 'ram-attach-failed' || !!session);
         }
         return !!session && session.pid !== null && session.dockerContinuationViewCurrent && ptys === 1 &&
           (scenario === 'ram-offline' || scenario === 'retained-ready-missing-installer' ||
@@ -1084,8 +1085,7 @@ async function startup(scenario: string) {
     } else {
       assert.equal(session, undefined);
       assert.equal(ptys, 0);
-      if (!['desired-off', 'ram-offline'].includes(scenario) && !missingInstallerScenario(scenario))
-        assert(reports.some((r) => r.sessionId === sid && r.state === 'held'));
+      if (shouldHold) assert(reports.some((r) => r.sessionId === sid && r.state === 'held'));
     }
     assert.equal(writes.length, 0, 'Restoring an existing viewer must not type or replay a draft');
     if (scenario.startsWith('codex-')) {

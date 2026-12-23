@@ -18,6 +18,7 @@ import { TerminalInputService } from '../../src/web/terminal-input-service.js';
 import { terminalOwner } from '../../src/rust-front/terminal-owner.js';
 import { FrontTerminalRecording } from '../../src/rust-front/terminal-recording.js';
 import { FrontSessionWaits } from '../../src/rust-front/terminal-waits.js';
+import { MuxMetadataPublicationDeferredError } from '../../src/rust-front/mux-publication.js';
 import { startBehindFront } from '../helpers/front.js';
 import { FIXTURES, changed, created } from '../helpers/mux-rows.js';
 
@@ -454,13 +455,22 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
   }, 60_000);
 
   it('saves the bytes the console saved for the same rows and the same changes', async () => {
+    const expectSaved = async (name: string) => {
+      const expected = fixture(name);
+      try {
+        await mux.flushSessionMetadata();
+      } catch (error) {
+        if (!(error instanceof MuxMetadataPublicationDeferredError)) throw error;
+        // A pre-rename refusal leaves the current snapshot queued for automatic retry.
+        await expect.poll(() => readFileSync(file, 'utf8')).toBe(expected);
+      }
+      expect(readFileSync(file, 'utf8')).toBe(expected);
+    };
     for (const session of mux.getSessions()) await mux.killSession(session.sessionId);
-    await mux.flushSessionMetadata();
-    expect(readFileSync(file, 'utf8')).toBe(fixture('empty.json'));
+    await expectSaved('empty.json');
     const rows = created();
     for (const session of rows) mux.registerSession(session);
-    await mux.flushSessionMetadata();
-    expect(readFileSync(file, 'utf8')).toBe(fixture('created.json'));
+    await expectSaved('created.json');
     // The manager's own objects are the rows it was given.
     expect(mux.getSessions()).toEqual(rows);
     for (const [index, session] of rows.entries()) expect(mux.getSessions()[index]).toBe(session);
@@ -470,8 +480,7 @@ describe.skipIf(process.platform !== 'linux' || !hasTmux())('the mux registry of
     mux.registerSession(replaced);
     await mux.killSession(discovered.sessionId);
     mux.registerSession(again);
-    await mux.flushSessionMetadata();
-    expect(readFileSync(file, 'utf8')).toBe(fixture('changed.json'));
+    await expectSaved('changed.json');
     expect(existsSync(`${file}.tmp`)).toBe(false);
   });
 });

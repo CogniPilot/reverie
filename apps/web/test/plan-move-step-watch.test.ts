@@ -45,7 +45,7 @@ function stuck() {
   return { wait, release };
 }
 
-async function fixture(limits: PlanMoveStepLimits = QUICK, forceBusy = true) {
+async function fixture(limits: PlanMoveStepLimits = PATIENT, forceBusy = true) {
   const root = await fs.mkdtemp(join(tmpdir(), 'plan-move-step-watch-'));
   roots.push(root);
   await fs.chmod(root, 0o700);
@@ -186,7 +186,10 @@ describe('the step watch of a laptop plan move', () => {
   it('holds a move whose step never returns, as an office restart would, and says that its outcome is not known', async () => {
     const t = await fixture();
     const hang = stuck();
-    t.actor.stopSource = vi.fn(async () => hang.wait);
+    t.actor.stopSource = vi.fn(async () => {
+      t.setStallLimit(QUICK.stallMs);
+      await hang.wait;
+    });
     await t.moves.begin(t.input, t.owner);
     const held = await t.settled();
     expect(held).toMatchObject({ phase: 'recovery-required', allowedActions: ['continue-original', 'abandon'] });
@@ -212,6 +215,7 @@ describe('the step watch of a laptop plan move', () => {
     const after: string[] = [];
     t.actor.stopSource = vi.fn(async (_record, journal) => {
       late = journal;
+      t.setStallLimit(QUICK.stallMs);
       await hang.wait;
       // What a real step does next: pass its checkpoint, then record its effect.
       try {
@@ -401,6 +405,7 @@ describe('the step watch of a laptop plan move', () => {
     await t.moves.begin(t.input, t.owner);
     await vi.waitFor(() => expect(t.actor.stopSource).toHaveBeenCalled());
     silent = true;
+    t.setStallLimit(QUICK.stallMs);
     const held = await t.settled();
     expect(held).toMatchObject({ phase: 'recovery-required', allowedActions: ['continue-original', 'abandon'] });
     expect(held.error).toMatch(/^The office stopped waiting for this move/);
