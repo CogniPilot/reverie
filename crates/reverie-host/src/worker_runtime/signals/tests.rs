@@ -166,7 +166,12 @@ fn an_already_stopping_runtime_cannot_install_and_manual_stop_cannot_be_extended
     let mut signals = original.install_broker_signals().unwrap();
     let first = original.request_stop();
     child_signals::raise_for_owned_broker_test(OwnedBrokerSignal::Terminate);
-    assert_eq!(original.stop_deadline(), Some(first));
+    assert_eq!(signals.termination_signal(), Some(libc::SIGTERM));
+    // The native and Rust monotonic clocks can differ by the anchor capture
+    // interval. The effective deadline must be the earlier observation.
+    let observed = original.stop_deadline().unwrap();
+    assert!(observed <= first);
+    assert_eq!(observed, child_signals::clamp(first));
     original.close(end()).unwrap();
     signals.finish_after_runtime_close().unwrap();
 }
