@@ -131,6 +131,14 @@ fn publishes_only_the_original_employee_and_finishes_ready_after_a_lost_acknowle
     assert_eq!(ready.continuation.0, continuation_index);
     assert_eq!(&ready.continuation.1, cursor.get("work").unwrap());
     assert!(!resumed.needs_ready(&encode(&ready.continuation.1)).unwrap());
+
+    rows(&mut company, "dockerEmployeeContinuations")[continuation_index] = ready.continuation.1;
+    let already_observed = resumed.ready(&wire(&company)).unwrap();
+    assert!(already_observed.employee.is_none());
+    assert_eq!(
+        &already_observed.continuation.1,
+        cursor.get("work").unwrap()
+    );
 }
 
 #[test]
@@ -290,6 +298,28 @@ fn recovery_requires_the_same_acknowledged_claude_target_before_handoff() {
         );
     }
 
+    let continuation = &mut rows(&mut company, "dockerEmployeeContinuations")[0];
+    let Value::Object(continuation) = continuation else {
+        unreachable!();
+    };
+    continuation.set("phase", string("ready"));
+    assert!(
+        published
+            .require_held_claude(&wire(&company), &saved)
+            .is_ok()
+    );
+    let mut changed = company.clone();
+    let Value::Object(continuation) = &mut rows(&mut changed, "dockerEmployeeContinuations")[0]
+    else {
+        unreachable!();
+    };
+    continuation.set("credentialId", string("different-credential"));
+    assert!(
+        published
+            .require_held_claude(&wire(&changed), &saved)
+            .is_err()
+    );
+
     edit(&mut cursor, "work").set("phase", string("ready"));
     let ready = TargetCompletion::open(&wire(&cursor)).unwrap();
     assert!(ready.require_held_claude(&wire(&company), &saved).is_err());
@@ -343,30 +373,39 @@ fn recovery_scope_survives_the_wait_transition_and_refuses_another_active_move()
     row.set("phase", string("checking"));
 
     let journal = RecoveryJournal::new();
-    let company = wire(&company);
-    let observe = |session| {
+    let observe = |session, company: &str| {
         held_target_scope(
             &journal.0,
             "10000000-0000-4000-8000-000000000001",
             session,
-            &company,
+            company,
             &saved,
         )
     };
     let session = "40000000-0000-4000-8000-000000000004";
     journal.write(vec![Value::Object(row.clone())]);
-    let initial = observe(session).unwrap().unwrap();
+    let initial = observe(session, &wire(&company)).unwrap().unwrap();
     assert!(
-        observe("20000000-0000-4000-8000-000000000002")
+        observe("20000000-0000-4000-8000-000000000002", &wire(&company))
             .unwrap()
             .is_none()
     );
+    let Value::Object(continuation) = &mut rows(&mut company, "dockerEmployeeContinuations")[0]
+    else {
+        unreachable!();
+    };
+    continuation.set("phase", string("ready"));
+    let observed_company = wire(&company);
+    assert_eq!(
+        observe(session, &observed_company).unwrap(),
+        Some(initial.clone())
+    );
     row.set("phase", string("recovery-required"));
     journal.write(vec![Value::Object(row.clone())]);
-    assert_eq!(observe(session).unwrap(), Some(initial));
+    assert_eq!(observe(session, &observed_company).unwrap(), Some(initial));
 
     let mut peer = row.clone();
     peer.set("id", string("another-move"));
     journal.write(vec![Value::Object(row), Value::Object(peer)]);
-    assert!(observe(session).is_err());
+    assert!(observe(session, &observed_company).is_err());
 }

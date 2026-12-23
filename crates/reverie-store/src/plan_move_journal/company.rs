@@ -219,7 +219,7 @@ impl PlanCompanyPublication {
             .select(value(work, "employeeId")?)
             .map_err(|_| READY_CHANGED)?;
         let binding = object(Some(&self.target_binding)).ok_or(INVALID)?;
-        if !matches_phase(&self.target, selected.continuation, "provider-issued")
+        if !continuation_current(selected.continuation, &self.target)
             || !equivalent(
                 &self.target_binding,
                 value(selected.employee, "dockerBinding")?,
@@ -251,7 +251,10 @@ impl PlanCompanyPublication {
         let selected = company.select(value(work, "employeeId")?)?;
         let binding = object(Some(&self.target_binding)).ok_or(INVALID)?;
         let employee = selected.employee;
-        if !equivalent(&self.target, selected.continuation)
+        // The continuation observer can record that the exact laptop runs
+        // before the move proves its composer. The move's own work phase
+        // above remains the readiness boundary for provider recovery.
+        if !continuation_current(&self.target, selected.continuation)
             || !equivalent(&self.target_binding, value(employee, "dockerBinding")?)
             || employee.get("owner").is_some()
             || employee.get("sessionId") != binding.get("sessionId")
@@ -281,7 +284,7 @@ impl PlanCompanyPublication {
             || (self.return_to_office
                 && !(employee.get("onVacation") == Some(&Value::Bool(true))
                     && employee.get("desiredRunning") == Some(&Value::Bool(false))))
-            || !source_current(&self.source, selected.continuation)
+            || !continuation_current(&self.source, selected.continuation)
             || company
                 .employees
                 .iter()
@@ -375,18 +378,17 @@ fn sequence(parent: &mut Object, key: &str) -> Result<Vec<Value>> {
     }
 }
 
-fn source_current(before: &Value, actual: &Value) -> bool {
+fn continuation_current(before: &Value, actual: &Value) -> bool {
     equivalent(before, actual)
         || (object(Some(before)).is_some_and(|before| is_text(before, "phase", "provider-issued"))
-            && matches_phase(actual, before, "provider-issued")
-            && object(Some(actual)).is_some_and(|actual| is_text(actual, "phase", "ready")))
+            && matches_phase(before, actual, "ready"))
 }
 
 /// The only tolerated drift is the original provider's acknowledgement of readiness.
 pub fn source_current_wire(before: &str, actual: &str) -> bool {
     let before = decode(before, MAX_JOURNAL_BYTES as usize);
     let actual = decode(actual, MAX_JOURNAL_BYTES as usize);
-    matches!((before, actual), (Ok(before), Ok(actual)) if source_current(&before, &actual))
+    matches!((before, actual), (Ok(before), Ok(actual)) if continuation_current(&before, &actual))
 }
 
 fn matches_phase(expected: &Value, actual: &Value, phase: &str) -> bool {
