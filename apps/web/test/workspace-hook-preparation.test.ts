@@ -29,6 +29,7 @@ import type {SseStreamManager} from '../src/web/sse-stream-manager.js';
 import type {CleanupManager} from '../src/utils/index.js';
 import type {MuxSession, CreateSessionOptions, RespawnPaneOptions} from '../src/mux-interface.js';
 import {acknowledgeMuxFixture} from './helpers/acknowledged-mux-fixture.js';
+import {TerminalLaneFault} from '../src/rust-front/terminal-lane-fault.js';
 
 // Only process transport is fake: actual start owner, filesystem executor,
 // single-use receipt, HTTP routes and wait registry remain real.
@@ -49,6 +50,27 @@ afterEach(async () => {
   for (const session of sessions.splice(0)) {sessionWaits.cancelAll(session.id); approvalInbox.resolveForSession(session.id, 'session_ended'); await session.stop(false);}
   await rm(workspace, {recursive: true, force: true}); vi.restoreAllMocks(); vi.unstubAllEnvs();
 });
+
+it.each([0, 1])('settles a prompt when the recording closes before PTY exit %s', async exitCode => {
+  const session = new Session({workingDir: workspace, mode: 'claude'});
+  sessions.push(session);
+  const recording = (session as unknown as {_textOutput: {readonly value: string}})._textOutput;
+  const closed = new TerminalLaneFault(503, 'Terminal recording is unavailable');
+  vi.spyOn(recording, 'value', 'get').mockImplementation(() => { throw closed; });
+  const exited = vi.fn();
+  session.on('exit', exited);
+  vi.mocked(spawnPty).mockClear();
+  const pending = session.runPrompt('read the terminal result');
+  const rejected = expect(pending).rejects.toBe(closed);
+  await vi.waitFor(() => expect(spawnPty).toHaveBeenCalledOnce());
+  const client = vi.mocked(spawnPty).mock.results[0]!.value;
+  const onExit = vi.mocked(client.onExit).mock.calls[0]![0];
+  expect(() => onExit({exitCode})).not.toThrow();
+  await rejected;
+  expect(exited).toHaveBeenCalledExactlyOnceWith(exitCode);
+  expect(session.pid).toBeNull();
+});
+
 async function start(extra: Partial<ConstructorParameters<typeof Session>[0]> = {}) {
   const proof = await prepareWorkspaceHooks(workspace, 'install', {scaffold: false, enabled: async () => true});
   const session = new Session({workingDir: workspace, workspaceHookPreparation: proof,

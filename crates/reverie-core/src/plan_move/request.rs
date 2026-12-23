@@ -20,6 +20,8 @@ pub struct MoveObservation<'a> {
     pub identity: MoveIdentity<'a>,
     pub phase: Phase,
     pub adopted_existing: bool,
+    /// The owner-scoped view of the original Docker journal records delivery.
+    pub original_handoff_submitted: bool,
     pub source_cleanup_verified: bool,
     pub progress_changed: bool,
 }
@@ -45,7 +47,8 @@ pub fn reconcile(
     match phase {
         RequestPhase::Held
             if observed.phase == Phase::Completed
-                && observed.adopted_existing
+                && (observed.adopted_existing
+                    || observed.original_handoff_submitted && request.target_session.is_some())
                 && observed.source_cleanup_verified
                 && &observed.identity == request =>
         {
@@ -88,6 +91,7 @@ mod tests {
             identity: identity(),
             phase,
             adopted_existing: false,
+            original_handoff_submitted: false,
             source_cleanup_verified: false,
             progress_changed: false,
         }
@@ -131,6 +135,20 @@ mod tests {
                 phase: Some(Phase::Completed),
                 persist: true
             }
+        );
+    }
+
+    #[test]
+    fn a_held_request_requires_a_recorded_target_for_original_handoff_completion() {
+        let mut request = identity();
+        request.target_session = None;
+        let mut completion = observed(Phase::Completed);
+        completion.identity.target_session = None;
+        completion.original_handoff_submitted = true;
+        completion.source_cleanup_verified = true;
+        assert_eq!(
+            reconcile(RequestPhase::Held, &request, Some(completion)),
+            Reconciliation::Keep
         );
     }
 

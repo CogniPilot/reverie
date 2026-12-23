@@ -129,6 +129,7 @@ export class PlanMoveRequests {
       },
       phase: move.phase,
       adoptedExisting: move.recoveryAction === 'adopt-existing',
+      originalHandoffSubmitted: move.backend === 'docker' && move.handoffState === 'delivered',
       sourceCleanupVerified: move.sourceCleanupVerified === true,
       progressChanged:
         record.movePhase !== move.phase || record.newSession !== move.newSession || record.error !== move.error,

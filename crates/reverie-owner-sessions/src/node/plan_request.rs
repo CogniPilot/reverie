@@ -33,6 +33,7 @@ pub struct OfficePlanRequestMoveObservation {
     pub identity: OfficePlanRequestMoveIdentity,
     pub phase: String,
     pub adopted_existing: bool,
+    pub original_handoff_submitted: bool,
     pub source_cleanup_verified: bool,
     pub progress_changed: bool,
 }
@@ -45,6 +46,7 @@ impl<'a> TryFrom<&'a OfficePlanRequestMoveObservation> for MoveObservation<'a> {
             identity: (&observed.identity).into(),
             phase: observed.phase.parse().map_err(Error::from_reason)?,
             adopted_existing: observed.adopted_existing,
+            original_handoff_submitted: observed.original_handoff_submitted,
             source_cleanup_verified: observed.source_cleanup_verified,
             progress_changed: observed.progress_changed,
         })

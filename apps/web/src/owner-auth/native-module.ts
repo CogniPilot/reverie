@@ -1807,6 +1807,7 @@ interface OfficeModule {
       identity: NativePlanRequestMoveIdentity;
       phase: PlanMovePhase;
       adoptedExisting: boolean;
+      originalHandoffSubmitted: boolean;
       sourceCleanupVerified: boolean;
       progressChanged: boolean;
     }

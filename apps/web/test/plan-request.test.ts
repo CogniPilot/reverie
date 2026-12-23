@@ -412,7 +412,7 @@ describe('why delivery of a plan request ended', () => {
 });
 
 
-describe('request follows its verified existing move adoption', () => {
+describe('request follows its verified move completion', () => {
   it('persists the terminal request phase when saved progress already matches the move', async () => {
     const seed: PlanRequestRecord = {
       id: 'executing', employeeId: 'alex', sessionId: 'source', newSession: 'destination',
@@ -446,6 +446,39 @@ describe('request follows its verified existing move adoption', () => {
     h.move(completed);
     expect((await h.service.get('held')).phase).toBe('completed');
     await expect(h.service.create(h.input, undefined, h.execution)).resolves.toMatchObject({ phase: 'pending' });
+    expect(h.port.moves.begin).not.toHaveBeenCalled();
+  });
+
+  it('releases a held request when its original Docker move submits the handoff and completes', async () => {
+    const seed: PlanRequestRecord = {
+      id: 'held', owner: 'owner', employeeId: 'alex', sessionId: 'source', newSession: 'destination',
+      name: 'Alex', fromAccount: 'first', toAccount: 'second', mode: 'claude', phase: 'recovery-required',
+      movePhase: 'recovery-required', error: 'The target needs an owner decision',
+      createdAt: 1, expiresAt: 99, notified: true,
+    };
+    const h = requestHarness([seed]);
+    const completed: PlanMoveRecord = {
+      id: seed.id, owner: seed.owner, employeeId: seed.employeeId, oldSession: seed.sessionId,
+      newSession: seed.newSession, name: seed.name, fromAccount: seed.fromAccount, toAccount: seed.toAccount,
+      phase: 'completed', at: 1, sourceStopRequested: true, sourceCleanupVerified: true,
+      backend: 'docker', handoffState: 'delivered',
+    };
+    for (const move of [
+      { ...completed, backend: undefined },
+      { ...completed, handoffState: 'unconfirmed' as const },
+      { ...completed, phase: 'checking' as const },
+      { ...completed, newSession: 'another-target' },
+      { ...completed, sourceCleanupVerified: false },
+    ]) {
+      h.move(move);
+      expect((await h.service.get(seed.id, seed.owner)).phase).toBe('recovery-required');
+    }
+    h.move(completed);
+    const status = await h.service.get(seed.id, seed.owner);
+    expect(status).toMatchObject({ phase: 'completed', movePhase: 'completed', newSession: 'destination' });
+    expect(status.error).toBeUndefined();
+    expect(h.records()).toEqual([status]);
+    expect(h.port.moves.get).toHaveBeenLastCalledWith(seed.id, seed.owner);
     expect(h.port.moves.begin).not.toHaveBeenCalled();
   });
 });

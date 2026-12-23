@@ -5804,11 +5804,13 @@ export class Session extends EventEmitter {
           throw spawnErr;
         }
 
-        this._pid = this.ptyProcess.pid;
+        const client = this.ptyProcess;
+        this._pid = client.pid;
         console.log('[Session] PTY spawned with PID:', this._pid);
 
         // Handle terminal data
-        this.ptyProcess.onData((rawData: string) => {
+        client.onData((rawData: string) => {
+          if (this.ptyProcess !== client) return;
           // Filter out focus escape sequences
           const data = rawData.replace(FOCUS_ESCAPE_FILTER, '');
           if (!data) return; // Skip if only focus sequences
@@ -5820,52 +5822,12 @@ export class Session extends EventEmitter {
         });
 
         // Handle exit
-        this.ptyProcess.onExit(({ exitCode }) => {
+        client.onExit(({ exitCode }) => {
+          if (this.ptyProcess !== client) return;
           console.log('[Session] PTY exited with code:', exitCode);
           this.ptyProcess = null;
           this._pid = null;
-
-          // Guard against race conditions: only process once per runPrompt call
-          if (this._promptResolved) {
-            this.emit('exit', exitCode);
-            return;
-          }
-          this._promptResolved = true;
-
-          // Capture callbacks atomically before processing
-          const resolve = this.resolvePromise;
-          const reject = this.rejectPromise;
-          this.resolvePromise = null;
-          this.rejectPromise = null;
-
-          // Find result from parsed messages or use text output
-          const resultMsg = this._messages.find((m) => m.type === 'result');
-
-          if (resultMsg && !resultMsg.is_error) {
-            this._status = 'idle';
-            const cost = resultMsg.total_cost_usd || 0;
-            this._totalCost += cost;
-            // Claude CLI stream-json may return empty result field — fall back to accumulated text output
-            const result = resultMsg.result || this._textOutput.value || '';
-            this.emit('completion', result, cost);
-            if (resolve) {
-              resolve({ result, cost });
-            }
-          } else if (exitCode !== 0 || (resultMsg && resultMsg.is_error)) {
-            this._status = 'error';
-            if (reject) {
-              reject(new Error(this._errorBuffer || this._textOutput.value || 'Process exited with error'));
-            }
-          } else {
-            this._status = 'idle';
-            if (resolve) {
-              resolve({
-                result: this._textOutput.value || this._terminalBuffer.value,
-                cost: this._totalCost,
-              });
-            }
-          }
-
+          this._settlePrompt(exitCode);
           this.emit('exit', exitCode);
         });
       } catch (err) {
@@ -5876,6 +5838,37 @@ export class Session extends EventEmitter {
         this.rejectPromise = null;
       }
     });
+  }
+
+  private _settlePrompt(exitCode: number): void {
+    if (this._promptResolved) return;
+    this._promptResolved = true;
+    const resolve = this.resolvePromise;
+    const reject = this.rejectPromise;
+    this.resolvePromise = null;
+    this.rejectPromise = null;
+
+    const resultMsg = this._messages.find((message) => message.type === 'result');
+    try {
+      if (resultMsg && !resultMsg.is_error) {
+        const result = resultMsg.result || this._textOutput.value || '';
+        const cost = resultMsg.total_cost_usd || 0;
+        this._status = 'idle';
+        this._totalCost += cost;
+        this.emit('completion', result, cost);
+        resolve?.({ result, cost });
+      } else if (exitCode !== 0 || resultMsg?.is_error) {
+        this._status = 'error';
+        reject?.(new Error(this._errorBuffer || this._textOutput.value || 'Process exited with error'));
+      } else {
+        this._status = 'idle';
+        resolve?.({ result: this._textOutput.value || this._terminalBuffer.value, cost: this._totalCost });
+      }
+    } catch (error) {
+      // The front can close its recording before the PTY exit arrives.
+      this._status = 'error';
+      reject?.(error instanceof Error ? error : new Error(String(error)));
+    }
   }
 
   private _resetBuffers(): void {
