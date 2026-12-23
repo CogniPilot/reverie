@@ -11,6 +11,7 @@ import {
   planFixtureAccountStatus,
   PlanProviderFixtureFiles,
   type PlanFixtureDiagnosticStage,
+  type PlanFixtureRecoveryLaunch,
 } from '../helpers/boxed-plan-provider-files.js';
 import { WORKER_CLIENT_ENTRY } from '../../src/worker-client-manifest.js';
 import { observePlanOfficeForceChild, type PlanOfficeForceChild } from '../helpers/plan-office-force-child.js';
@@ -43,12 +44,21 @@ export function planProviderLaunch(args: readonly string[], env: NodeJS.ProcessE
 }
 
 /** Only a destination resuming the exact original thread exhibits this startup decision. */
+export function planProviderRecoveryLaunch(
+  launch: ReturnType<typeof planProviderLaunch>,
+  scope: PlanProviderFixtureContract['resumeDecision']
+): PlanFixtureRecoveryLaunch | undefined {
+  if (!scope || launch.sessionId === scope.originalSession) return undefined;
+  if (launch.resume) return launch.providerThread === scope.conversation ? 'resume-decision' : 'other-resume';
+  return launch.providerThread === launch.sessionId || launch.providerThread === scope.conversation
+    ? 'fresh-session' : 'fresh-recovery';
+}
+
 export function planProviderResumeDecision(
   launch: ReturnType<typeof planProviderLaunch>,
   scope: PlanProviderFixtureContract['resumeDecision']
 ): string | undefined {
-  if (!scope || !launch.resume || launch.sessionId === scope.originalSession || launch.providerThread !== scope.conversation)
-    return undefined;
+  if (planProviderRecoveryLaunch(launch, scope) !== 'resume-decision') return undefined;
   return [
     'This session belongs to another account.',
     '',
@@ -232,6 +242,10 @@ export async function planProviderMain(args = process.argv.slice(2)) {
   const files = new PlanProviderFixtureFiles('/home/agent', process.env.CLAUDE_CONFIG_DIR);
   const launch = await planFixtureStage(files, 'launch-parse', () => planProviderLaunch(args, process.env));
   const contract = await planFixtureStage(files, 'contract-read', () => files.contract());
+  const recoveryLaunch = planProviderRecoveryLaunch(launch, contract.resumeDecision);
+  if (recoveryLaunch) files.recoveryLaunch(launch.sessionId, recoveryLaunch);
+  if (recoveryLaunch === 'fresh-session' || recoveryLaunch === 'other-resume')
+    throw Error('The synthetic recovery scenario launched the wrong conversation');
   const decision = planProviderResumeDecision(launch, contract.resumeDecision);
   if (decision !== undefined) {
     waitAtResumeDecision(decision);
@@ -281,9 +295,7 @@ export async function planProviderMain(args = process.argv.slice(2)) {
     },
     launch.settings
   );
-  const freshMovedProvider = contract.resumeDecision !== undefined &&
-    launch.sessionId !== contract.resumeDecision.originalSession && !launch.resume;
-  await planFixtureStage(files, 'startup-sequence', () => fake.start(freshMovedProvider));
+  await planFixtureStage(files, 'startup-sequence', () => fake.start(recoveryLaunch === 'fresh-recovery'));
   let stopped = false;
   let buffer = '',
     serial = Promise.resolve();

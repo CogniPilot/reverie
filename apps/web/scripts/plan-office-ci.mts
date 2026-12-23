@@ -701,18 +701,33 @@ const moveFailureReasons = new Map([
   ['The original source STOP reply is unconfirmed', 'source-stop-unconfirmed'],
   ['The original target binding or recipe changed', 'target-recipe-changed'],
   ['The target account status is unconfirmed', 'target-account-unconfirmed'],
+  ['The selected account is not authenticated', 'target-account-unauthenticated'],
   ['The existing candidate is not at its verified composer', 'target-composer-unconfirmed'],
+  ['The original handoff outcome is unconfirmed; it will not be typed again', 'handoff-unconfirmed'],
+  ['A fresh target view is required before handoff', 'handoff-view-unavailable'],
+  ['The verified target viewer changed', 'target-view-changed'],
+  ['The original published target reader cannot be renewed', 'target-view-renewal-unavailable'],
 ]);
+function closedMoveFailure(reason: string): string | undefined {
+  if (reason.slice(0, 600).includes("That choice is the owner's, so the office has not answered it."))
+    return 'target-owner-decision';
+  if (reason.slice(0, 600).includes('The office never answers a sign-in prompt:'))
+    return 'target-sign-in';
+  return moveFailureReasons.get(reason);
+}
 const supervisorClosePrefix =
   "Closed by the office on the owner's standing rule (company setting supervisorAutoRepair), because it could " +
   'not be finished. It had stopped with: ';
 const moveMilestones = new Set([
   'reserved', 'material-staged', 'source-stop-issued', 'source-stopped',
-  'target-work', 'provider-issued', 'company-published', 'handoff-submitted',
+  'target-work', 'provider-issued', 'company-published', 'target-ready', 'handoff-issued', 'handoff-submitted',
 ]);
 function closedMoveMilestone(cursor: Json): string | undefined {
   if (!Object.hasOwn(cursor, 'seed') || cursor.purpose !== 'docker-plan-replacement-v1') return undefined;
-  if (diagnosticSnapshot(cursor.handoff, ['phase']).phase === 'submitted') return 'handoff-submitted';
+  const handoff = diagnosticSnapshot(cursor.handoff, ['phase']).phase;
+  if (handoff === 'submitted') return 'handoff-submitted';
+  if (handoff === 'issued') return 'handoff-issued';
+  if (diagnosticSnapshot(cursor.work, ['phase']).phase === 'ready') return 'target-ready';
   if (diagnosticSnapshot(cursor.companyPublication, ['phase']).phase === 'published') return 'company-published';
   if (diagnosticSnapshot(cursor.paidDispatch, ['phase']).phase === 'issued') return 'provider-issued';
   if (cursor.work && typeof cursor.work === 'object' && !Array.isArray(cursor.work)) return 'target-work';
@@ -722,6 +737,10 @@ function closedMoveMilestone(cursor: Json): string | undefined {
   if (cursor.material && typeof cursor.material === 'object' && !Array.isArray(cursor.material)) return 'material-staged';
   return 'reserved';
 }
+const providerRecoveryPhases = new Set([
+  'reserved', 'stopIssued', 'stopped', 'startIssued', 'freshObserved', 'adopted', 'finished', 'abandoned',
+]);
+const providerRecoveryLaunches = new Set(['resume-decision', 'other-resume', 'fresh-session', 'fresh-recovery']);
 const diagnosticKinds = new Set([
   'recovery-status',
   'request-status',
@@ -786,6 +805,8 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
       'errorCode',
       'error',
       'moveMilestone',
+      'providerRecovery',
+      'providerLaunches',
     ]);
     if (typeof v.kind !== 'string' || !diagnosticKinds.has(v.kind)) return [];
     const result: Json = { kind: v.kind };
@@ -803,12 +824,20 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
       result.errorCode = UNCODED;
     if (moveFailureKinds.has(v.kind) && typeof v.error === 'string') {
       const closed = v.error.startsWith(supervisorClosePrefix);
-      const reason = moveFailureReasons.get(closed ? v.error.slice(supervisorClosePrefix.length) : v.error);
+      const reason = closedMoveFailure(closed ? v.error.slice(supervisorClosePrefix.length) : v.error);
       if (reason) result.failureReason = reason;
       if (closed) result.supervisorClosed = true;
     }
-    if (v.kind === 'canonical-move' && typeof v.moveMilestone === 'string' && moveMilestones.has(v.moveMilestone))
-      result.moveMilestone = v.moveMilestone;
+    if (v.kind === 'canonical-move') {
+      if (typeof v.moveMilestone === 'string' && moveMilestones.has(v.moveMilestone))
+        result.moveMilestone = v.moveMilestone;
+      if (typeof v.providerRecovery === 'string' && providerRecoveryPhases.has(v.providerRecovery))
+        result.providerRecovery = v.providerRecovery;
+      if (Array.isArray(v.providerLaunches)) {
+        const launches = [...providerRecoveryLaunches].filter((launch) => (v.providerLaunches as unknown[]).includes(launch));
+        if (launches.length) result.providerLaunches = launches;
+      }
+    }
     return Object.keys(result).length > 1 ? [result] : [];
   });
   const startup = instance ? projectPlanOfficeStartupDiagnostic(c.startup, instance) : undefined;
@@ -866,6 +895,37 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
     }
   };
   const result: unknown[] = [];
+  const observeMove = (move: Json) => {
+    const cursor = diagnosticSnapshot(move.dockerReplacement, [
+      'purpose', 'seed', 'material', 'sourceStop', 'work', 'paidDispatch', 'companyPublication', 'handoff',
+    ]);
+    const moveMilestone = closedMoveMilestone(cursor);
+    const paid = diagnosticSnapshot(cursor.paidDispatch, ['sessionId', 'operationId']);
+    if (!moveMilestone || typeof paid.sessionId !== 'string' || !uuid.test(paid.sessionId) ||
+        typeof paid.operationId !== 'string' || !uuid.test(paid.operationId) || paid.sessionId !== move.newSession)
+      return { moveMilestone };
+    const session = paid.sessionId;
+    const journal = diagnosticSnapshot(read('data/boxed-provider-recovery-' + session + '.json'), [
+      'version', 'session', 'continuation', 'phase',
+    ]);
+    const providerRecovery = journal.version === 1 && journal.session === session && journal.continuation === paid.operationId
+      ? journal.phase : undefined;
+    const fixture = 'workers/' + employeeId + '/home/.fixture';
+    const prefix = 'plan-recovery-launch-' + session + '-';
+    const providerLaunches: unknown[] = [];
+    try {
+      const directory = path.join(root, fixture);
+      assert.equal(fs.realpathSync(directory), directory);
+      for (const name of fs.readdirSync(directory).filter((name) => name.startsWith(prefix)).slice(-16)) {
+        if (!name.endsWith('.json') || !uuid.test(name.slice(prefix.length, -5))) continue;
+        const row = diagnosticSnapshot(read(fixture + '/' + name), ['version', 'session', 'launch']);
+        if (row.version === 1 && row.session === session) providerLaunches.push(row.launch);
+      }
+    } catch {
+      /* The SDK fixture may not have started in the target. */
+    }
+    return { moveMilestone, providerRecovery, providerLaunches };
+  };
   const add = (raw: unknown, kind: string) => {
     if (!raw || typeof raw !== 'object') return;
     const v = raw as Json,
@@ -887,11 +947,7 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
       state: operation?.state ?? v.state,
       httpStatus: v.httpStatus,
       error: v.error,
-      ...(kind === 'canonical-move' ? {
-        moveMilestone: closedMoveMilestone(diagnosticSnapshot(v.dockerReplacement, [
-          'purpose', 'seed', 'material', 'sourceStop', 'work', 'paidDispatch', 'companyPublication', 'handoff',
-        ])),
-      } : {}),
+      ...(kind === 'canonical-move' ? observeMove(v) : {}),
       errorCode:
         operation?.code ?? operation?.errorCode ?? v.errorCode ?? v.code ?? (v.startRefusal as Json | undefined)?.code,
     });

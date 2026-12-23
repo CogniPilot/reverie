@@ -19,6 +19,7 @@ vi.mock('node:fs', async (original) => {
 import {
   planProviderIsMain,
   planProviderLaunch,
+  planProviderRecoveryLaunch,
   planProviderResumeDecision,
   observedPlanFixtureCli,
   planFixtureStage,
@@ -259,6 +260,17 @@ it('holds only a moved session that attempts to resume the original conversation
   expect(planProviderResumeDecision(
     planProviderLaunch([...args.slice(0, -1), destination.REVERIE_SESSION_ID], destination), scope
   )).toBeUndefined();
+  expect(planProviderRecoveryLaunch(planProviderLaunch(args, env), scope)).toBeUndefined();
+  expect(planProviderRecoveryLaunch(planProviderLaunch(args, destination), scope)).toBe('resume-decision');
+  expect(planProviderRecoveryLaunch(
+    planProviderLaunch([...args.slice(0, -1), destination.REVERIE_SESSION_ID], destination), scope
+  )).toBe('other-resume');
+  expect(planProviderRecoveryLaunch(
+    planProviderLaunch([...args.slice(0, -2), '--session-id', destination.REVERIE_SESSION_ID], destination), scope
+  )).toBe('fresh-session');
+  expect(planProviderRecoveryLaunch(
+    planProviderLaunch([...args.slice(0, -2), '--session-id', env.REVERIE_HOOK_GENERATION], destination), scope
+  )).toBe('fresh-recovery');
 });
 it('rejects duplicate or missing threads/settings and non-managed callback commands', () => {
   for (const invalid of [

@@ -169,6 +169,7 @@ export type PlanFixtureDiagnosticResult = Pick<
   z.infer<typeof PlanFixtureDiagnostic>,
   'exitCode' | 'signal' | 'stdoutSha256' | 'stderrSha256'
 >;
+export type PlanFixtureRecoveryLaunch = 'resume-decision' | 'other-resume' | 'fresh-session' | 'fresh-recovery';
 /** Diagnostics never establish readiness, idleness, authority or callback completion. */
 export class PlanProviderFixtureFiles {
   #serial = 0;
@@ -235,6 +236,16 @@ export class PlanProviderFixtureFiles {
   contract() {
     return this.#scope((_home, fixture) =>
       PlanProviderFixtureContract.parse(json(read(fixture, 'plan-provider.json')))
+    );
+  }
+  recoveryLaunch(session: string, launch: PlanFixtureRecoveryLaunch) {
+    z.string().uuid().parse(session);
+    return this.#scope((_home, fixture) =>
+      write(
+        fixture,
+        `plan-recovery-launch-${session}-${this.#publicationId}.json`,
+        Buffer.from(JSON.stringify({ version: 1, session, launch }) + '\n')
+      )
     );
   }
   permissionProbe(id: string) {

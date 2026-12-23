@@ -1087,6 +1087,47 @@ it('keeps the original fixed refusal and the last move milestone after automatic
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+it('reports exact target launch and recovery phases without publishing fixture files or rendered errors', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-provider-recovery-'));
+  const id = '11111111-1111-4111-8111-111111111111';
+  const sessionId = '22222222-2222-4222-8222-222222222222';
+  const operationId = '33333333-3333-4333-8333-333333333333';
+  const markerId = '44444444-4444-4444-8444-444444444444';
+  const fixture = 'workers/' + employeeId + '/home/.fixture';
+  const token = 'PRIVATE_PROVIDER_TEXT';
+  const move = {
+    id, employeeId, newSession: sessionId, phase: 'recovery-required',
+    error: `${token} is waiting at its account menu. That choice is the owner's, so the office has not answered it.`,
+    dockerReplacement: {
+      purpose: 'docker-plan-replacement-v1', seed: {}, work: { phase: 'ready' },
+      paidDispatch: { phase: 'issued', sessionId, operationId }, handoff: { phase: 'issued' },
+    },
+  };
+  const write = (file: string, value: unknown) =>
+    fs.writeFileSync(path.join(root, file), JSON.stringify(value), { mode: 0o600 });
+  try {
+    fs.mkdirSync(path.join(root, 'data'), { mode: 0o700 });
+    fs.mkdirSync(path.join(root, fixture), { mode: 0o700, recursive: true });
+    write('data/plan-moves.json', [move]);
+    const journal = 'data/boxed-provider-recovery-' + sessionId + '.json';
+    write(journal, { version: 1, session: sessionId, continuation: operationId, phase: 'startIssued', private: token });
+    const marker = fixture + '/plan-recovery-launch-' + sessionId + '-';
+    write(marker + markerId + '.json', { version: 1, session: sessionId, launch: 'resume-decision', private: token });
+    write(marker + operationId + '.json', { version: 1, session: operationId, launch: 'other-resume' });
+    write(marker + sessionId + '.json', { version: 1, session: sessionId, launch: token });
+    const project = () => planOfficeCiFailureDiagnostic({ status: 1 }, readPlanOfficeCiFailureState(root, employeeId));
+    expect(project().operations).toEqual([{
+      kind: 'canonical-move', id, employeeId, newSession: sessionId, phase: 'recovery-required',
+      errorCode: 'uncoded', failureReason: 'target-owner-decision', moveMilestone: 'handoff-issued',
+      providerLaunches: ['resume-decision'], providerRecovery: 'startIssued',
+    }]);
+    expect(JSON.stringify(project())).not.toContain(token);
+    write(journal, { version: 1, session: sessionId, continuation: markerId, phase: 'finished' });
+    expect(project().operations[0]).not.toHaveProperty('providerRecovery');
+  } finally {
+    fs.rmSync(root, { recursive: true });
+  }
+});
 it('publishes the status and product code of a refused original begin and nothing else of its reply', () => {
   const token = 'PRIVATE_FAKE_PASSWORD_AND_HMAC_DO_NOT_PUBLISH';
   const operationId = '22222222-2222-4222-8222-222222222222';
