@@ -14,6 +14,8 @@ import {
 } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { frontArguments, frontEnvironment } from '../../src/rust-front/launch.js';
+import { frontBinary } from '../helpers/front.js';
 
 const dir = import.meta.dirname;
 const workspace = realpathSync(process.argv[2]!);
@@ -23,7 +25,7 @@ const brokerExecutable = realpathSync(process.env.NIX_TEST_VIEWER_FIXTURE!);
 const workerExecutable = realpathSync(process.env.NIX_TEST_GOAL_WORKER_EXEC!);
 const provider = join(dir, 'native-worker-viewer-provider.ts');
 const acceptance = join(dir, 'native-worker-viewer-program.ts');
-const tsx = resolve(dir, '../../node_modules/tsx/dist/cli.mjs');
+const tsx = resolve(dir, '../../node_modules/tsx/dist/loader.mjs');
 const socket = join(workspace, 'inner.sock');
 const outer = 'v' + process.pid;
 
@@ -61,10 +63,10 @@ function runTmux(args: string[]): string {
   return execFileSync(tmux, args, { env, encoding: 'utf8', timeout: 5000 }).trim();
 }
 
-function start(program: string, args: string[], log: string): ChildProcess {
+function start(program: string, args: string[], log: string, childEnv: NodeJS.ProcessEnv = env): ChildProcess {
   const output = openSync(join(evidence, log), 'w', 0o600);
   try {
-    return spawn(program, args, { cwd: workspace, env, stdio: ['pipe', output, output] });
+    return spawn(program, args, { cwd: workspace, env: childEnv, stdio: ['pipe', output, output] });
   } finally {
     closeSync(output);
   }
@@ -187,7 +189,14 @@ try {
     }),
     until(() => existsSync(join(workspace, 'broker-ready')), 'Owned broker readiness timed out'),
   ]);
-  web = start(process.execPath, [tsx, acceptance], 'node.log');
+  // The fixture controls its own Office process, so it can use the real
+  // front's inherited terminal descriptors directly.
+  web = start(
+    await frontBinary(),
+    ['--node', process.execPath, '--entrypoint', acceptance, ...frontArguments(env.REVERIE_DATA_DIR), '--'],
+    'node.log',
+    frontEnvironment(env, ['--import', tsx])
+  );
   webExit = exited(web);
   assert.equal(await bounded(webExit, 70_000, 'Owned web driver timed out'), 0);
 } finally {

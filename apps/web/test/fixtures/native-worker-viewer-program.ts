@@ -14,11 +14,10 @@ import { ChatroomDelivery } from '../../src/chatroom-delivery.js';
 import { PendingDeliveryStore } from '../../src/chatroom-pending-delivery.js';
 import { expertRuntimeRecipe } from '../../src/expert-runtime-recipe.js';
 import { recordOwnerStop, ownerStopPending, useOwnerStopJournal } from '../../src/owner-stop-journal.js';
-import type { FrontChannel } from '../../src/rust-front/front.js';
+import { FrontChannel } from '../../src/rust-front/front.js';
 import { terminalOwner } from '../../src/rust-front/terminal-owner.js';
 import { TerminalLane } from '../../src/rust-front/terminals.js';
 import { FrontAttachment } from '../../src/rust-front/terminal-attachments.js';
-import { startBehindFront } from '../helpers/front.js';
 const root = process.env.FIXTURE_ROOT!,
   out = process.env.FIXTURE_RESULT!,
   sid = process.env.FIXTURE_SID!;
@@ -77,11 +76,8 @@ let finished = false;
 const lane = new TerminalLane();
 let front: FrontChannel | undefined;
 try {
-  await startBehindFront({
-    start: async (channel) => {
-      front = channel;
-    },
-  });
+  assert.equal(process.env.REVERIE_FRONT_CHILD, '1');
+  front = FrontChannel.fromInheritedFd();
   // Admit the original viewer through the actual product constructor. A
   // manually registered record cannot recreate private attachment custody.
   mux = new TmuxManager(terminalOwner(lane));
