@@ -23,6 +23,7 @@ import {
 import { planFixtureTurnBarrier, type PlanProviderFixtureReport } from './boxed-plan-provider.js';
 import { PlanOfficeMoveScenario } from './plan-office-move-driver.js';
 import { planOfficeSession } from './plan-office-driver.js';
+import type { PlanOfficeStartupCheckpoint } from './plan-office-startup-diagnostic.js';
 import { EmployeeSchema } from '../../src/company-types.js';
 import { providerHealthBinding, PROVIDER_HEALTH_MAX_AGE_MS } from '../../src/worker-provider-health.js';
 import { encodeDockerProviderPlacement } from '../../src/docker-provider-health-placement.js';
@@ -39,6 +40,7 @@ export interface PlanOfficePhysicalPorts {
   snapshot(): { employee: Json; row: unknown };
   ownerGet(path: string): Promise<Response>;
   record(name: string, value: unknown): void;
+  entered?: PlanOfficeStartupCheckpoint;
 }
 export interface PlanOfficeBeforeMove {
   readonly scenario: PlanOfficeMoveScenario;
@@ -304,6 +306,7 @@ export async function verifyPlanOfficeMovedProvider(
   ports: PlanOfficePhysicalPorts,
   recovery?: PlanOfficeRecoveredProvider & { handoffInputSha256: string }
 ) {
+  ports.entered?.('recovery-verify-worker-binding');
   const scenario = PlanOfficeMoveScenario.parse(before.scenario),
     old = DockerEmployeeContinuationRecord.parse(before.sourceRow),
     source = DockerEmployeeInspect.parse(before.sourceInspect);
@@ -428,6 +431,7 @@ export async function verifyPlanOfficeMovedProvider(
     assert.deepEqual(target.HostConfig.CapDrop, ['ALL']);
     assert.equal(target.HostConfig.PidMode, '');
     restart.parse(target.HostConfig.RestartPolicy);
+    ports.entered?.('recovery-verify-installer');
     const installer = new DockerPlanInstaller(
       {
         run: metadata,
@@ -455,6 +459,7 @@ export async function verifyPlanOfficeMovedProvider(
       before.canonicalAuthDigest,
       'Changed canonical authentication is held; no principal inference'
     );
+    ports.entered?.('recovery-verify-provider-pane');
     const nativeBefore = pane.parse(JSON.parse(await metadata(nodeRead(row))));
     if (recovery) assert.deepEqual(nativeBefore, recovery.provider);
     const capture = [
@@ -479,14 +484,17 @@ export async function verifyPlanOfficeMovedProvider(
       nativeBefore.paneId,
     ];
     reads.push(capture);
+    ports.entered?.('recovery-verify-empty-composer');
     const output = await metadata(capture);
     assert.ok(output.trimEnd().endsWith('❯'), 'Target empty composer unconfirmed');
+    ports.entered?.('recovery-verify-session');
     const session = await planOfficeSession(await ports.ownerGet('/api/sessions/' + newSession), newSession);
     current();
     assert.equal(session.providerInputHeld, false);
     assert.equal(session.isWorking, false);
     assert.equal(session.status, 'idle');
     assert.equal(session.claudeSessionId, currentThread);
+    ports.entered?.('recovery-verify-resources');
     const resourcesResponse = await ports.ownerGet(
       '/api/company/employees/' + scenario.employeeId + '/docker-resources'
     );
@@ -511,6 +519,7 @@ export async function verifyPlanOfficeMovedProvider(
       .passthrough()
       .parse(await resourcesResponse.json());
     current();
+    ports.entered?.('recovery-verify-startup-turn');
     const names = fs
       .readdirSync(path.join(before.home.source, '.fixture'))
       .filter((name) => name.startsWith('plan-turn-' + newSession + '-'));
@@ -543,6 +552,7 @@ export async function verifyPlanOfficeMovedProvider(
       ),
       'Target startup consuming-close/capsule proof unconfirmed'
     );
+    ports.entered?.('recovery-verify-handoff-turn');
     const handoffs = reports.filter(
       (report) =>
         (!recovery || report.inputSha256 === recovery.handoffInputSha256) &&
@@ -556,11 +566,13 @@ export async function verifyPlanOfficeMovedProvider(
     if (recovery) assert.equal(handoffs.length, 1, 'Recovery must submit the original handoff once');
     const handoff = handoffs[0];
     assert.ok(handoff, 'Target handoff turn consuming-close/real callback proof unconfirmed');
+    ports.entered?.('recovery-verify-public-health');
     const publicHealth = await verifyPlanOfficePublicHealth(currentSnapshot.employee, {
       current,
       ownerGet: ports.ownerGet,
     });
     current();
+    ports.entered?.('recovery-verify-final-worker');
     const nativeAfter = pane.parse(JSON.parse(await metadata(nodeRead(row))));
     assert.deepEqual(nativeAfter, nativeBefore);
     const final = await inspect(row.destination!.containerId);

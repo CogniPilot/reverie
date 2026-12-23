@@ -1696,7 +1696,7 @@ export async function runPlanOfficeBaseline(contractFile: string, entered: PlanO
         sameControl();
         return { previous, restarted: restarted.StartedAt, owner };
       };
-      const recovery = acceptance === 'self-provider-recovery' ? restartControl : undefined;
+      const recovery = acceptance === 'self-provider-recovery' ? { restart: restartControl, entered } : undefined;
       if (recovery) {
         const settings = await data(await owner.request('/api/company/settings', 'PUT', {
           crossAccountResume: 'ask', supervisorEnabled: true, supervisorAutoRepair: true,
@@ -2336,11 +2336,14 @@ async function runPlanOfficeMoveLeg(
   previous?: PlanOfficeSelfCompletion,
   kind: 'self' | 'owner-force' | 'agent-force' | 'team' = 'self',
   actors?: { employeeId: string; callerEmployeeId: string; forbiddenIds: readonly string[] },
-  restartRecovery?: (checkStopped: () => void) => Promise<{
-    previous: unknown;
-    restarted: unknown;
-    owner: Pick<Awaited<ReturnType<typeof enrollIsolatedPlanOfficeOwner>>, 'request'>;
-  }>
+  recovery?: {
+    restart(checkStopped: () => void): Promise<{
+      previous: unknown;
+      restarted: unknown;
+      owner: Pick<Awaited<ReturnType<typeof enrollIsolatedPlanOfficeOwner>>, 'request'>;
+    }>;
+    entered: PlanOfficeStartupCheckpoint;
+  }
 ) {
   const direction = planOfficeSelfDirection(leg);
   if (kind === 'agent-force') assert.equal(leg, 'return');
@@ -2626,7 +2629,7 @@ async function runPlanOfficeMoveLeg(
     assert.equal(row.State.Running, true);
     return [row.Id, z.number().int().positive().parse(row.State.Pid), z.string().min(1).parse(row.State.StartedAt)] as const;
   };
-  const observeRecovery = restartRecovery && (async (status: Json) => {
+  const observeRecovery = recovery && (async (status: Json) => {
     if (interruptedRecovery || (status.phase !== 'recovery-required' && status.movePhase !== 'checking')) return;
     const journal = (await moveStore.dockerRecord(scenario.id)).dockerReplacement;
     const paid = journal?.paidDispatch;
@@ -2636,18 +2639,21 @@ async function runPlanOfficeMoveLeg(
     if (journal.sourceReader) assert.equal(journal.sourceReader.phase, 'closed');
     const attempt = readRecovery(paid.sessionId, paid.operationId);
     if (!attempt || attempt.phase === 'reserved') return;
+    recovery.entered('recovery-interrupt-office');
     assert.ok(recoveryInFlight(attempt), 'The Office must be interrupted during the issued recovery');
     const observedForMs = Math.floor(performance.now() - requestStarted);
     assert.ok(observedForMs >= 15 * 60_000, 'Recovery ran before the production observation interval');
     assert.equal(journal.handoff, undefined);
     current();
     const worker = workerIncarnation(paid.containerId);
-    const restarted = await restartRecovery(() => {
+    const restarted = await recovery.restart(() => {
+      recovery.entered('recovery-confirm-stopped');
       const stopped = readRecovery(attempt.session, attempt.continuation);
       assert.ok(stopped && recoveryInFlight(stopped), 'The disposed Office must leave an unfinished recovery');
       assert.equal(stopped.freshConversation, attempt.freshConversation);
       interruptedRecovery = { row: stopped, paid, worker };
     });
+    recovery.entered('recovery-confirm-restarted');
     owner = restarted.owner;
     controlEpoch = driver.owned(control, 'control').State as Json;
     assert.equal(controlEpoch.StartedAt, restarted.restarted);
@@ -2657,13 +2663,16 @@ async function runPlanOfficeMoveLeg(
       phase: interruptedRecovery!.row.phase, observedForMs,
     });
   });
-  const verifyRecovery = restartRecovery && (async (record: Json) => {
+  const verifyRecovery = recovery && (async (record: Json) => {
+    recovery.entered('recovery-require-restart');
     const stopped = interruptedRecovery;
     assert.ok(stopped, 'The Office restart was never witnessed during provider recovery');
     assert.equal(record.newSession, stopped.row.session);
+    recovery.entered('recovery-verify-provider-journal');
     const finished = readRecovery(stopped.row.session, stopped.row.continuation);
     assert.ok(finished);
     const replacement = verifyRecoveredProvider(stopped.row, finished);
+    recovery.entered('recovery-verify-move-journal');
     const move = await moveStore.dockerRecord(scenario.id);
     assert.equal(move.phase, 'completed');
     const journal = DockerPlanMoveJournalState.parse(move.dockerReplacement);
@@ -2674,6 +2683,7 @@ async function runPlanOfficeMoveLeg(
     assert.equal(journal.handoff?.phase, 'submitted');
     assert.equal(journal.handoff.digest, dockerPlanMoveHandoffDigest(journal.seed.handoff));
     assert.deepEqual(workerIncarnation(stopped.paid.containerId), stopped.worker);
+    recovery.entered('recovery-verify-conversation-chain');
     const state = readPrivate(path.join(evidence.root, 'data/state.json')) as Json;
     const saved = (state.sessions as Record<string, Json>)[finished.session];
     const chain = z.array(z.string()).parse(saved?.claudeSessionChain);
@@ -2727,18 +2737,20 @@ async function runPlanOfficeMoveLeg(
     pause: () => wait(500),
     observeRecovery,
     verifyCompleted: async (_scenario, record) => {
-      const recovery = await verifyRecovery?.(record);
+      const recovered = await verifyRecovery?.(record);
       await verifyPlanOfficeMovedProvider(before, record, {
         current,
         snapshot,
         ownerGet,
         metadata: async (args) => driver.docker([...args]),
         record: (name, value) => evidence.save(name, value),
-      }, recovery);
-      if (recovery) {
+        entered: recovery?.entered,
+      }, recovered);
+      if (recovered) {
+        recovery?.entered('recovery-publish-receipts');
         evidence.save('provider-recovery-completed', {
           id: scenario.id, employeeId: scenario.employeeId, sessionId: record.newSession,
-          control, originalConversation: nativeThreadId, freshConversation: recovery.conversation,
+          control, originalConversation: nativeThreadId, freshConversation: recovered.conversation,
           originalWorker: interruptedRecovery!.worker[0], physicalReceipt: 'physical-move-' + scenario.id,
         });
       }
