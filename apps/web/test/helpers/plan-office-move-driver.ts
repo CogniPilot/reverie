@@ -263,7 +263,7 @@ export async function runPlanOfficeMoveScenario(unchecked: unknown, ports: PlanO
   await ports.assertCurrent();
   const statusPath = '/api/plans/' + (forced ? 'moves' : 'requests') + '/' + scenario.id + '/status';
   const recoveryDeadline = performance.now() + 30 * 60_000;
-  let previousPhase: unknown;
+  let previousPhase: unknown, previousMovePhase: unknown;
   for (let index = 0; ports.observeRecovery ? performance.now() < recoveryDeadline : index < 180; index++) {
     await ports.assertCurrent();
     let reply: Awaited<ReturnType<typeof responseData>>;
@@ -289,9 +289,11 @@ export async function runPlanOfficeMoveScenario(unchecked: unknown, ports: PlanO
     assert.equal(reply.status, 200, 'Exact original status unavailable');
     assert.equal(reply.value.success, true);
     const record = planOfficeMoveRecord(reply.value.data, scenario);
-    if (!ports.observeRecovery || previousPhase !== record.phase || record.phase === 'completed')
+    if (!ports.observeRecovery || previousPhase !== record.phase || previousMovePhase !== record.movePhase ||
+        record.phase === 'completed')
       ports.record('status-' + scenario.id + '-' + index, record);
     previousPhase = record.phase;
+    previousMovePhase = record.movePhase;
     if (ports.observeRecovery && record.phase !== 'completed') await ports.observeRecovery(record);
     if (record.phase === 'completed') {
       await ports.verifyCompleted(scenario, record);

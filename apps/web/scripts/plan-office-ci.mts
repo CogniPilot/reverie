@@ -682,6 +682,46 @@ const diagnosticCodes = new Set([
 /** A move or request that failed with no coded refusal: its reason was free text, which is never published. */
 const UNCODED = 'uncoded';
 const failedMoveKinds = new Set(['canonical-move', 'canonical-request']);
+const moveFailureKinds = new Set([...failedMoveKinds, 'request-status']);
+// The supervisor can close a held move before CI reads its journal. Keep the
+// reason for that hold only when it is one of the product's fixed sentences.
+const moveFailureReasons = new Map([
+  ['The employee did not yield before the deadline', 'source-idle-deadline'],
+  ['The cooperative source viewer is unavailable', 'source-viewer-unavailable'],
+  ['The cooperative source has no protected composer', 'source-composer-unavailable'],
+  ['The cooperative source scope changed', 'source-scope-changed'],
+  ['The original source continuation changed', 'source-continuation-changed'],
+  ['The actual source permission or recipe changed', 'source-recipe-changed'],
+  ['The stopped source recipe changed', 'stopped-source-recipe-changed'],
+  ['The selected account material changed after reservation', 'account-snapshot-changed'],
+  ['The Docker plan requester or permission changed', 'requester-changed'],
+  ['The current protected worker/client pairing cannot install and verify plan generations', 'plan-protocol-unconfirmed'],
+  ['The packaged native plan protocol is unavailable', 'plan-protocol-unavailable'],
+  ['The original shared pool must be reconciled first', 'source-pool-reconcile'],
+  ['The original source STOP reply is unconfirmed', 'source-stop-unconfirmed'],
+  ['The original target binding or recipe changed', 'target-recipe-changed'],
+  ['The target account status is unconfirmed', 'target-account-unconfirmed'],
+  ['The existing candidate is not at its verified composer', 'target-composer-unconfirmed'],
+]);
+const supervisorClosePrefix =
+  "Closed by the office on the owner's standing rule (company setting supervisorAutoRepair), because it could " +
+  'not be finished. It had stopped with: ';
+const moveMilestones = new Set([
+  'reserved', 'material-staged', 'source-stop-issued', 'source-stopped',
+  'target-work', 'provider-issued', 'company-published', 'handoff-submitted',
+]);
+function closedMoveMilestone(cursor: Json): string | undefined {
+  if (!Object.hasOwn(cursor, 'seed') || cursor.purpose !== 'docker-plan-replacement-v1') return undefined;
+  if (diagnosticSnapshot(cursor.handoff, ['phase']).phase === 'submitted') return 'handoff-submitted';
+  if (diagnosticSnapshot(cursor.companyPublication, ['phase']).phase === 'published') return 'company-published';
+  if (diagnosticSnapshot(cursor.paidDispatch, ['phase']).phase === 'issued') return 'provider-issued';
+  if (cursor.work && typeof cursor.work === 'object' && !Array.isArray(cursor.work)) return 'target-work';
+  const stop = diagnosticSnapshot(cursor.sourceStop, ['phase']).phase;
+  if (stop === 'closed') return 'source-stopped';
+  if (stop === 'issued') return 'source-stop-issued';
+  if (cursor.material && typeof cursor.material === 'object' && !Array.isArray(cursor.material)) return 'material-staged';
+  return 'reserved';
+}
 const diagnosticKinds = new Set([
   'recovery-status',
   'request-status',
@@ -744,6 +784,8 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
       'state',
       'httpStatus',
       'errorCode',
+      'error',
+      'moveMilestone',
     ]);
     if (typeof v.kind !== 'string' || !diagnosticKinds.has(v.kind)) return [];
     const result: Json = { kind: v.kind };
@@ -759,6 +801,14 @@ export function planOfficeCiFailureDiagnostic(child: unknown, observations: read
       result.errorCode = v.errorCode;
     else if (failedMoveKinds.has(v.kind) && (result.phase === 'recovery-required' || result.phase === 'failed'))
       result.errorCode = UNCODED;
+    if (moveFailureKinds.has(v.kind) && typeof v.error === 'string') {
+      const closed = v.error.startsWith(supervisorClosePrefix);
+      const reason = moveFailureReasons.get(closed ? v.error.slice(supervisorClosePrefix.length) : v.error);
+      if (reason) result.failureReason = reason;
+      if (closed) result.supervisorClosed = true;
+    }
+    if (v.kind === 'canonical-move' && typeof v.moveMilestone === 'string' && moveMilestones.has(v.moveMilestone))
+      result.moveMilestone = v.moveMilestone;
     return Object.keys(result).length > 1 ? [result] : [];
   });
   const startup = instance ? projectPlanOfficeStartupDiagnostic(c.startup, instance) : undefined;
@@ -836,6 +886,12 @@ export function readPlanOfficeCiFailureState(root: string, employeeId: string): 
       movePhase: v.movePhase,
       state: operation?.state ?? v.state,
       httpStatus: v.httpStatus,
+      error: v.error,
+      ...(kind === 'canonical-move' ? {
+        moveMilestone: closedMoveMilestone(diagnosticSnapshot(v.dockerReplacement, [
+          'purpose', 'seed', 'material', 'sourceStop', 'work', 'paidDispatch', 'companyPublication', 'handoff',
+        ])),
+      } : {}),
       errorCode:
         operation?.code ?? operation?.errorCode ?? v.errorCode ?? v.code ?? (v.startRefusal as Json | undefined)?.code,
     });

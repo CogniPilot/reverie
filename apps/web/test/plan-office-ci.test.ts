@@ -1054,6 +1054,39 @@ it('projects only bounded owned observations/canonical phases and preserves an a
     fs.rmSync(root, { recursive: true });
   }
 });
+it('keeps the original fixed refusal and the last move milestone after automatic closure', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'plan-office-ci-closed-move-'));
+  const id = '33333333-3333-4333-8333-333333333333';
+  const reason = 'The employee did not yield before the deadline';
+  const closure = "Closed by the office on the owner's standing rule (company setting supervisorAutoRepair), because it could " +
+    'not be finished. It had stopped with: ';
+  try {
+    fs.mkdirSync(path.join(root, 'data'), { mode: 0o700 });
+    fs.writeFileSync(path.join(root, 'data/plan-moves.json'), JSON.stringify([{
+      id, employeeId, phase: 'failed', error: closure + reason,
+      dockerReplacement: {
+        purpose: 'docker-plan-replacement-v1', seed: { credential: 'PRIVATE_TOKEN' },
+        sourceStop: { phase: 'closed', hidden: 'PRIVATE_TOKEN' },
+      },
+    }]), { mode: 0o600 });
+    fs.writeFileSync(path.join(root, 'status-' + id + '-4.json'), JSON.stringify({
+      id, employeeId, phase: 'recovery-required', movePhase: 'checking',
+      error: closure + reason + ' PRIVATE_TOKEN',
+    }), { mode: 0o600 });
+    const report = planOfficeCiFailureDiagnostic(
+      { status: 1, signal: null },
+      readPlanOfficeCiFailureState(root, employeeId),
+    );
+    expect(report.operations).toEqual([
+      { kind: 'request-status', id, employeeId, phase: 'recovery-required', movePhase: 'checking', supervisorClosed: true },
+      { kind: 'canonical-move', id, employeeId, phase: 'failed', errorCode: 'uncoded',
+        supervisorClosed: true, failureReason: 'source-idle-deadline', moveMilestone: 'source-stopped' },
+    ]);
+    expect(JSON.stringify(report)).not.toMatch(/PRIVATE_TOKEN|did not yield|standing rule/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
 it('publishes the status and product code of a refused original begin and nothing else of its reply', () => {
   const token = 'PRIVATE_FAKE_PASSWORD_AND_HMAC_DO_NOT_PUBLISH';
   const operationId = '22222222-2222-4222-8222-222222222222';

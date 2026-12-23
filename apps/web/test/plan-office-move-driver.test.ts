@@ -59,6 +59,20 @@ it('observes the held provider move through the same status route without issuin
   ]);
   expect(f.ports.verifyCompleted).toHaveBeenCalledOnce();
 });
+it('records new move phases while the original request stays executing', async () => {
+  const f = fixture();
+  const waiting = { ...requestRecord('executing'), newSession, movePhase: 'waiting' };
+  const starting = { ...waiting, movePhase: 'starting' };
+  f.ports.ownerPost
+    .mockResolvedValueOnce(response(waiting))
+    .mockResolvedValueOnce(response(waiting))
+    .mockResolvedValueOnce(response(starting))
+    .mockResolvedValueOnce(response(requestRecord('completed')));
+  await runPlanOfficeMoveScenario(f.scenario, { ...f.ports, observeRecovery: async () => {} });
+  const observations = f.records.filter(({ name }) => name.startsWith('status-')).map(({ value }) => value);
+  expect(observations).toEqual([waiting, starting, requestRecord('completed')]);
+  expect(f.ports.capsule).toHaveBeenCalledOnce();
+});
 it('requires the interrupted attempt and same pane with a new PID and hook generation', () => {
   const scope = { session: newSession, continuation: id, conversation: sid };
   const original = {
