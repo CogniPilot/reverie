@@ -112,6 +112,7 @@ import {
   SETTINGS_PATH,
   validatePathWithinBase,
 } from '../route-helpers.js';
+import { sessionAttribution } from '../session-attribution.js';
 import { buildAgentCaseMarker, writeAgentCaseMarker } from '../../agent-case-marker.js';
 import { canUsernameRunPrivilegedCommands, resolveClaudeModeForUsername } from '../../user-store.js';
 import { clampEnvOverridesForOwner } from '../../session-env-clamp.js';
@@ -4012,19 +4013,6 @@ export function registerSessionRoutes(
     return { sessions: results.slice(0, 50) };
   });
 
-  // A merged row can contain values from both records. Attribute it only if
-  // every contributing record agrees on its identity and owner.
-  function unifiedOwners(saved = ctx.store.getState().sessions) {
-    const owners = new Map<string, string | undefined>();
-    const include = (id: string, owner: string | undefined) => {
-      if (owners.has(id) && owners.get(id) !== owner) owners.set(id, undefined);
-      else owners.set(id, owner);
-    };
-    for (const [id, row] of Object.entries(saved)) include(row.id, id === row.id ? row.owner : undefined);
-    for (const [id, session] of ctx.sessions) include(session.id, id === session.id ? session.owner : undefined);
-    return owners;
-  }
-
   /**
    * Gather the four read-only views the unified list is merged from, plus mux
    * stats. This is the expensive half (the lifecycle log and a scan of every
@@ -4034,7 +4022,7 @@ export function registerSessionRoutes(
    */
   async function gatherUnifiedInputs() {
     const saved = ctx.store.getState().sessions;
-    const owners = unifiedOwners(saved);
+    const { owners } = sessionAttribution(ctx.sessions, saved);
     // Live (in-memory) sessions.
     const live: LiveSessionInput[] = [...ctx.sessions.values()].map((s) => {
       const st = s.toState();
@@ -4182,7 +4170,7 @@ export function registerSessionRoutes(
 
     // The scans above yield to other requests. Never attribute an older
     // snapshot to a user who acquired this ID during a scan.
-    const current = unifiedOwners();
+    const { owners: current } = sessionAttribution(ctx.sessions, ctx.store.getState().sessions);
     for (const [id, owner] of owners) {
       if (current.get(id) !== owner) owners.set(id, undefined);
     }

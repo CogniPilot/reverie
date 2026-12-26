@@ -295,6 +295,15 @@ describe('GET /api/search: past sessions (history index)', () => {
 
     const body = JSON.parse((await app.inject({ method: 'GET', url: '/api/search?q=needle' })).body);
     expect(body.data.groups[0].results.map((r: { sessionId: string }) => r.sessionId)).toEqual(['mine']);
+
+    // A snapshot predating a transfer must not offer the old resume target.
+    ctx.sessions.set('mine', { ...fakeSession({ id: 'mine', name: 'needle', workingDir: '/srv/live' }), owner: 'alice' } as never);
+    const transferred = await app.inject({ method: 'GET', url: '/api/search?q=needle' });
+    expect(transferred.json().data.totalResults).toBe(0);
+    ctx.sessions.clear();
+    ctx.store.getSessions.mockReturnValue({ mine: { id: 'mine', owner: 'alice' } });
+    const saved = await app.inject({ method: 'GET', url: '/api/search?q=needle' });
+    expect(saved.json().data.totalResults).toBe(0);
     await app.close();
   });
 });

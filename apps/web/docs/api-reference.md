@@ -83,6 +83,28 @@ the HTTP status.
 
 Adding a new error code is non-breaking; removing or renaming one is a major change.
 
+## Usage and session history
+
+`GET /api/v1/stats` returns aggregate totals and the saved lifetime counters.
+`GET /api/v1/token-stats` returns those totals and up to 30 daily records.
+Both endpoints include activity across the Office. In multi-user mode they
+require an administrator and return `403` to regular users. The optional
+`globalStats` field in status and initial event snapshots is omitted for
+regular users and when the aggregate cannot be calculated safely.
+
+Daily records use UTC dates. The seven-day summary includes today and the
+previous six UTC dates. Saved records contain a daily session count without
+session identities. After a restart that count is a lower bound for the day.
+It increases when the number of distinct sessions seen since startup exceeds
+the stored count.
+
+For regular users, `GET /api/v1/session-lifecycle` and `GET /api/v1/away-digest`
+check the same session registration and owner before and after a log read. Entries
+with conflicting ownership are withheld. The digest links completed subagents
+to the Office session when its provider conversation identifies one live tab.
+The per-session subagent view limits regular users to that tab's conversation,
+even when other sessions use the same project.
+
 ## Company recovery settings
 
 `PUT /api/company/settings` requires the verified owner and accepts a partial
@@ -692,6 +714,12 @@ settled here. `launchHeld` never changes: a restart, mode switch or prompt run s
 fenced until the employee is recovered, and no saved launch intent is retired. The
 confirmation is bound to the observed pane and lapses with it, with the mode, or with a
 new dispatch.
+
+**Browser typing recovery.** A refresh reads the latest session status.
+A late response cannot replace a newer session update. Recovery checks the
+current terminal, provider, viewer and browser journal before retiring earlier
+input. It never resends the held text. Check recovered drafts before deciding
+whether to enter anything again.
 
 Saved SSH sessions remain readable. Terminal launch, attach and input for an archived SSH session return `410`. Wake and reachability endpoints have been removed.
 

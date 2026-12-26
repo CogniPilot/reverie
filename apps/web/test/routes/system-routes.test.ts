@@ -11,6 +11,7 @@ import { trustedFixtureOwner } from '../helpers/trusted-owner-fixture.js';
 
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { createRouteTestHarness, type RouteTestHarness } from './_route-test-utils.js';
+import { createMockSession } from '../mocks/index.js';
 import { registerSystemRoutes } from '../../src/web/routes/system-routes.js';
 
 // ── Mocks ──────────────────────────────────────────────────────────
@@ -263,6 +264,87 @@ describe('system-routes', () => {
       const body = JSON.parse(res.body);
       expect(body.daily).toBeDefined();
       expect(body.totals).toBeDefined();
+    });
+  });
+
+  describe('attribution of session activity', () => {
+    let reader: RouteTestHarness;
+
+    beforeEach(async () => {
+      vi.stubEnv('REVERIE_MULTIUSER', '1');
+      reader = await createRouteTestHarness((app, ctx) => registerSystemRoutes(app, ctx, trustedFixtureOwner), {
+        authUser: { username: 'ordinary', role: 'user' },
+      });
+      reader.ctx._session.owner = 'ordinary';
+      reader.ctx._session.claudeSessionId = 'thread';
+    });
+
+    afterEach(async () => {
+      await reader.app.close();
+      vi.unstubAllEnvs();
+    });
+
+    const agent = (sessionId: string) => ({
+      sessionId, projectHash: 'project', agentId: 'agent', status: 'completed', lastActivityAt: Date.now() - 1000,
+    });
+    const read = async (url: string) => {
+      const result = await reader.app.inject({ method: 'GET', url });
+      expect(result.statusCode).toBe(200);
+      return result.json();
+    };
+
+    it('uses the Office session for the digest link, withholding disputed conversation IDs', async () => {
+      const digest = async () => (await read('/api/away-digest?range=1h')).digest.sections.informational;
+      mockedSubagentWatcher.getRecentSubagents.mockReturnValue([agent('thread')] as never);
+      const second = createMockSession('second');
+      second.owner = 'other';
+      second.claudeSessionId = 'thread';
+      reader.ctx.sessions.set(second.id, second);
+      expect(await digest()).toEqual([]);
+      reader.ctx.sessions.delete(reader.ctx._sessionId);
+      reader.ctx.sessions.set(reader.ctx._sessionId, reader.ctx._session);
+      expect(await digest()).toEqual([]);
+      reader.ctx.sessions.delete(second.id);
+      expect(await digest()).toMatchObject([{
+        sessionId: reader.ctx._sessionId,
+        link: { type: 'session', sessionId: reader.ctx._sessionId },
+      }]);
+    });
+
+    it('does not attribute an entire shared project to the selected session', async () => {
+      const own = agent('thread');
+      const path = '/api/sessions/' + reader.ctx._sessionId + '/subagents';
+      mockedSubagentWatcher.getSubagentsForSession.mockReturnValue([own, agent('foreign')] as never);
+      expect((await read(path)).data).toEqual([own]);
+      reader.ctx._session.claudeSessionId = null;
+      expect((await read(path)).data).toEqual([]);
+    });
+
+    it('holds back lifecycle entries across a transfer or disputed saved owner', async () => {
+      const { ctx } = reader;
+      const entry = { sessionId: ctx._sessionId, event: 'exit', ts: 123 };
+      const path = '/api/session-lifecycle';
+      ctx._session.owner = 'other';
+      mockedGetLifecycleLog.mockReturnValue({
+        query: vi.fn(async () => {
+          ctx._session.owner = 'ordinary';
+          return [entry];
+        }),
+      } as never);
+      expect((await read(path)).entries).toEqual([]);
+      ctx.store.getSessions.mockReturnValue({ [ctx._sessionId]: { id: ctx._sessionId, owner: 'other' } });
+      expect((await read(path)).entries).toEqual([]);
+      ctx.store.getSessions.mockReturnValue({});
+      expect((await read(path)).entries).toEqual([entry]);
+      const replacement = createMockSession(ctx._sessionId);
+      replacement.owner = 'ordinary';
+      mockedGetLifecycleLog.mockReturnValue({
+        query: vi.fn(async () => {
+          ctx.sessions.set(ctx._sessionId, replacement);
+          return [entry];
+        }),
+      } as never);
+      expect((await read(path)).entries).toEqual([]);
     });
   });
 

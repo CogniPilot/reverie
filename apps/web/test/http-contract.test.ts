@@ -234,6 +234,34 @@ describe('Stable HTTP contract (live server)', () => {
     }
   });
 
+  it('withholds shared conversation IDs from user status even when either live owner matches', () => {
+    const internals = server as unknown as {
+      sessions: Map<string, Session>;
+      filterLightStateForUser(base: Record<string, unknown>, username: string): Record<string, unknown>;
+    };
+    const previous = new Map(internals.sessions);
+    try {
+      vi.stubEnv('REVERIE_MULTIUSER', '1');
+      internals.sessions.clear();
+      for (const id of ['one', 'two']) {
+        const session = new Session({ id, owner: id, mode: 'shell', workingDir: process.cwd(), useMux: false });
+        Object.defineProperty(session, 'claudeSessionId', { value: 'shared' });
+        internals.sessions.set(id, session);
+      }
+      const base = { subagents: [{ sessionId: 'shared' }], workflowRuns: [{ sessionUuid: 'shared' }] };
+      for (const user of ['one', 'two']) {
+        expect(internals.filterLightStateForUser(base, user)).toMatchObject({ subagents: [], workflowRuns: [] });
+      }
+      internals.sessions.delete('two');
+      expect(internals.filterLightStateForUser(base, 'one')).toMatchObject(base);
+      expect(internals.filterLightStateForUser({ subagents: [{ sessionId: ['shared'] }] }, 'one').subagents).toEqual([]);
+    } finally {
+      vi.unstubAllEnvs();
+      internals.sessions.clear();
+      for (const [id, session] of previous) internals.sessions.set(id, session);
+    }
+  });
+
   it('shows a regular user only which features are held, never the file or the reason', async () => {
     const internals = server as unknown as {
       getLightState(identity?: { username: string; role: 'admin' | 'user' }): Record<string, unknown>;

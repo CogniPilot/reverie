@@ -35,7 +35,8 @@ import {
   type FileSearchInput,
 } from '../../search-service.js';
 import type { SearchSourceType } from '../../types/search.js';
-import type { SessionPort, InfraPort } from '../ports/index.js';
+import type { ConfigPort, SessionPort, InfraPort } from '../ports/index.js';
+import { sessionAttribution } from '../session-attribution.js';
 import { ensureHistorySessionIndexFresh, getHistorySessionIndex } from '../session-history-index.js';
 
 /**
@@ -46,20 +47,7 @@ import { ensureHistorySessionIndexFresh, getHistorySessionIndex } from '../sessi
  */
 const MAX_EVENTS_PER_SESSION = 500;
 
-interface SessionLike {
-  id: string;
-  name: string;
-  workingDir: string;
-  lastActivityAt?: number;
-  createdAt?: number;
-  attachmentHistory?: Array<{
-    id: string;
-    fileName: string;
-    relativePath?: string;
-    timestamp?: number;
-    mtimeMs?: number;
-  }>;
-}
+type SearchContext = SessionPort & InfraPort & Pick<ConfigPort, 'store'>;
 
 /**
  * Harvest the three source arrays from the live in-memory stores. Reads only
@@ -70,19 +58,19 @@ interface SessionLike {
  * first and win the dedupe, so a session that is both live and in the snapshot
  * keeps its live jump-to (switch to the tab) instead of a resume.
  */
-function harvestSources(ctx: SessionPort & InfraPort, canSee?: (owner?: string) => boolean): SearchSources {
+function harvestSources(ctx: SearchContext, canSee: (owner?: string) => boolean): SearchSources {
   const sessions: SessionSearchInput[] = [];
   const events: EventSearchInput[] = [];
   const files: FileSearchInput[] = [];
-  const seenSessionIds = new Set<string>();
+  // Even an invisible live session supersedes the stale resume target for its ID.
+  const seenSessionIds = new Set(ctx.sessions.keys());
+  const owners = canSee(undefined) ? undefined : sessionAttribution(ctx.sessions, ctx.store.getSessions()).owners;
 
-  for (const raw of ctx.sessions.values()) {
-    const s = raw as unknown as SessionLike & { owner?: string };
-    if (canSee && !canSee(s.owner)) continue; // multi-user ownership scope
+  for (const [id, s] of ctx.sessions) {
+    if (id !== s.id || !canSee(owners?.get(id))) continue;
     const sessionName = s.name ?? '';
     const timestamp = s.lastActivityAt ?? s.createdAt ?? 0;
 
-    seenSessionIds.add(s.id);
     sessions.push({
       sessionId: s.id,
       sessionName,
@@ -111,7 +99,8 @@ function harvestSources(ctx: SessionPort & InfraPort, canSee?: (owner?: string) 
   // multi-user mode, matching GET /api/sessions/unified.
   for (const item of getHistorySessionIndex().items) {
     if (seenSessionIds.has(item.sessionId)) continue;
-    if (canSee && !canSee(item.owner)) continue;
+    if (!canSee(item.owner)) continue;
+    if (owners?.has(item.sessionId) && owners.get(item.sessionId) !== item.owner) continue;
     seenSessionIds.add(item.sessionId);
     sessions.push({
       sessionId: item.sessionId,
@@ -125,8 +114,8 @@ function harvestSources(ctx: SessionPort & InfraPort, canSee?: (owner?: string) 
 
   // Events: from the live run-summary trackers, keyed by session id.
   for (const [sessionId, tracker] of ctx.runSummaryTrackers.entries()) {
-    const session = ctx.sessions.get(sessionId) as unknown as (SessionLike & { owner?: string }) | undefined;
-    if (canSee && !canSee(session?.owner)) continue; // multi-user ownership scope
+    const session = ctx.sessions.get(sessionId);
+    if ((session && session.id !== sessionId) || !canSee(session && owners?.get(sessionId))) continue;
     const sessionName = session?.name ?? '';
     // Newest events are most relevant; cap the per-session harvest.
     const evts = tracker.getRecentEvents(MAX_EVENTS_PER_SESSION);
@@ -145,7 +134,7 @@ function harvestSources(ctx: SessionPort & InfraPort, canSee?: (owner?: string) 
   return { sessions, events, files };
 }
 
-export function registerSearchRoutes(app: FastifyInstance, ctx: SessionPort & InfraPort): void {
+export function registerSearchRoutes(app: FastifyInstance, ctx: SearchContext): void {
   app.get('/api/search', async (req) => {
     // Zod-validate the query. parseBody throws a structured 400 on failure.
     const { q, types, limit } = parseBody(SearchQuerySchema, req.query);

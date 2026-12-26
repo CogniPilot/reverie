@@ -21,7 +21,7 @@ import { ApiErrorCode, createErrorResponse, getErrorMessage, type AuthUser, type
 import { isUnauthenticatedNetworkAcknowledged } from '../network-auth-policy.js';
 import { isMultiUserMode } from '../../config/multiuser.js';
 import { findUser, canUsernameRunPrivilegedCommands, userAuthenticationFingerprint } from '../../user-store.js';
-import { collectActiveTokens, getAuthUser, requireAdmin, canAccessOwned } from '../route-helpers.js';
+import { sessionAttribution } from '../session-attribution.js';
 import {
   ConfigUpdateSchema,
   SettingsUpdateSchema,
@@ -44,6 +44,10 @@ import {
   type AwayDigestSubagent,
 } from '../away-digest.js';
 import {
+  canAccessOwned,
+  collectActiveTokens,
+  getAuthUser,
+  requireAdmin,
   findSessionOrFail,
   formatUptime,
   parseBody,
@@ -737,9 +741,26 @@ export function registerSystemRoutes(
 
   app.post('/api/cleanup-state', async () => ({ cleanedSessions: await ctx.cleanupStaleSessions() }));
 
-  // The log has no owner field. Only a current session can attribute it.
-  function visibleLifecycle(entries: LifecycleEntry[], user: AuthUser): LifecycleEntry[] {
-    return entries.filter((entry) => canAccessOwned(user, ctx.sessions.get(entry.sessionId)?.owner));
+  function attribution() {
+    return sessionAttribution(ctx.sessions, ctx.store.getSessions());
+  }
+
+  // Lifecycle records carry no owner. Require the same owned registration
+  // before and after reading the log, including agreement with saved state.
+  function lifecycleReader(user: AuthUser) {
+    if (canAccessOwned(user, undefined)) return (entries: LifecycleEntry[]) => entries;
+    const before = attribution();
+    const current = new Map<string, () => boolean>();
+    for (const [id, session] of ctx.sessions) {
+      if (canAccessOwned(user, before.owners.get(id))) current.set(id, ctx.captureSessionRegistration(session));
+    }
+    return (entries: LifecycleEntry[], after = attribution()) => {
+      const allowed = new Set<string>();
+      for (const [id, registered] of current) {
+        if (registered() && canAccessOwned(user, after.owners.get(id))) allowed.add(id);
+      }
+      return entries.filter(({ sessionId }) => allowed.has(sessionId));
+    };
   }
 
   app.get('/api/session-lifecycle', async (req) => {
@@ -749,14 +770,14 @@ export function registerSystemRoutes(
       since?: string;
       limit?: string;
     };
-    const lifecycleLog = getLifecycleLog();
-    const entries = await lifecycleLog.query({
+    const visible = lifecycleReader(getAuthUser(req));
+    const entries = await getLifecycleLog().query({
       sessionId: query.sessionId,
       event: query.event as import('../../types.js').LifecycleEventType,
       since: query.since ? Number(query.since) : undefined,
       limit: query.limit ? Math.min(Number(query.limit), 1000) : 200,
     });
-    return { entries: visibleLifecycle(entries, getAuthUser(req)) };
+    return { entries: visible(entries) };
   });
 
   // ========== Stats ==========
@@ -799,15 +820,17 @@ export function registerSystemRoutes(
       return createErrorResponse(ApiErrorCode.INVALID_INPUT, getErrorMessage(err));
     }
 
-    const lifecycleLog = getLifecycleLog();
-    const lifecycleEntries = await lifecycleLog.query({
+    const user = getAuthUser(req);
+    const visible = lifecycleReader(user);
+    const lifecycleEntries = await getLifecycleLog().query({
       since: range.since,
       limit: 1000,
     });
 
     // Multi-user: scope the digest's aggregated activity to sessions the caller
     // owns (canAccessOwned is a no-op allow-all for admins/single-user).
-    const user = getAuthUser(req);
+    const after = attribution();
+    const { owners, conversationSession } = after;
     const sessions: AwayDigestSession[] = Array.from(ctx.sessions.values())
       .filter((session) => canAccessOwned(user, session.owner))
       .map((session) => ({
@@ -821,33 +844,25 @@ export function registerSystemRoutes(
 
     // Run-summary trackers are keyed by Reverie session id → filter by that session's owner.
     const runSummaries = Array.from(ctx.runSummaryTrackers.entries())
-      .filter(([id]) => canAccessOwned(user, ctx.sessions.get(id)?.owner))
+      .filter(([id]) => canAccessOwned(user, ctx.sessions.has(id) ? owners.get(id) : undefined))
       .map(([, tracker]) => tracker.getSummary());
 
-    // Map each subagent's Claude conversation id back to its owning session so the
-    // recent-subagent lookback is owner-scoped too (fails closed when unattributable).
-    const ownerByClaudeSessionId = new Map<string, string | undefined>();
-    for (const s of ctx.sessions.values()) {
-      if (s.claudeSessionId) ownerByClaudeSessionId.set(s.claudeSessionId, s.owner);
+    // The watcher keys by provider conversation. Digest links use Office IDs.
+    const subagents: AwayDigestSubagent[] = [];
+    for (const agent of subagentWatcher.getRecentSubagents(60)) {
+      const session = conversationSession(agent.sessionId);
+      if (canAccessOwned(user, session && owners.get(session.id))) {
+        subagents.push({ ...agent, sessionId: session?.id });
+      }
     }
-    const subagents = subagentWatcher
-      .getRecentSubagents(60)
-      .filter((sa) => canAccessOwned(user, ownerByClaudeSessionId.get(sa.sessionId))) as AwayDigestSubagent[];
 
-    // Multi-user: the lifecycle log and daily token stats carry no owner, so scope them
-    // for a non-admin: keep only lifecycle entries attributable to an owned LIVE session
-    // (fail closed — an ended session's owner can't be resolved, so it is dropped rather
-    // than leaked), and withhold the machine-wide daily token totals entirely (they can't
-    // be per-user attributed, same as globalStats in #29). Admins/single-user keep all
-    // (canAccessOwned allow-all, role check false → byte-identical).
-    const scopedLifecycle = visibleLifecycle(lifecycleEntries, user);
-    const nonAdminScoped = isMultiUserMode() && user.role !== 'admin';
+    // Machine-wide daily totals cannot be attributed to individual readers.
     const digest = buildAwayDigest({
       range,
-      lifecycleEntries: scopedLifecycle,
+      lifecycleEntries: visible(lifecycleEntries, after),
       runSummaries,
       sessions,
-      dailyTokenStats: nonAdminScoped ? [] : ctx.store.getDailyStats(),
+      dailyTokenStats: canAccessOwned(user, undefined) ? ctx.store.getDailyStats() : [],
       subagents,
       now: range.until,
     });
@@ -1238,7 +1253,14 @@ export function registerSystemRoutes(
     const { id } = req.params as { id: string };
     const session = findSessionOrFail(ctx, id, req);
     const subagents = subagentWatcher.getSubagentsForSession(session.workingDir);
-    return { success: true, data: subagents };
+    const user = getAuthUser(req);
+    if (canAccessOwned(user, undefined)) return { success: true, data: subagents };
+    // The watcher returns a project, which can contain other conversations.
+    const { owners, conversationSession } = attribution();
+    const data = canAccessOwned(user, owners.get(id))
+      ? subagents.filter((agent) => conversationSession(agent.sessionId) === session)
+      : [];
+    return { success: true, data };
   });
 
   app.get('/api/subagents/:agentId', async (req, reply) => {

@@ -260,6 +260,7 @@ import { sessionCapacityState, type SessionCapacityScope } from '../session-capa
 import { MAX_PASTE_IMAGE_BYTES } from '../config/buffer-limits.js';
 import { resolveTerminalHistoryConfig } from '../config/terminal-history.js';
 import { SseEvent } from './sse-events.js';
+import { sessionAttribution } from './session-attribution.js';
 import { collectActiveTokens, MAX_ROUTE_PARAM_LENGTH, ownerFor, patchOfficeSettings, resolveParentSessionId } from './route-helpers.js';
 import { getLatestPlanUsage, setLatestCodexPlanUsage, setLatestAccountPlanUsage } from './plan-usage-latest.js';
 import { SubscriptionUsageReader } from '../subscription-usage.js';
@@ -4380,26 +4381,20 @@ export class WebServer extends EventEmitter {
 
   /** Shallow-filter the light-state blob to what a non-admin user may see. */
   private filterLightStateForUser(base: Record<string, unknown>, username: string): Record<string, unknown> {
-    const authoritativeOwners = new Map<string, string | undefined>();
-    for (const [id, session] of Object.entries(this.store.getSessions())) authoritativeOwners.set(id, session.owner);
-    for (const [id, session] of this.sessions) authoritativeOwners.set(id, session.owner);
-    const ownedIds = new Set([...authoritativeOwners].filter(([, owner]) => owner === username).map(([id]) => id));
-    const ownedClaudeIds = new Set<string>();
-    for (const s of this.sessions.values()) {
-      if (s.owner === username) {
-        if (s.claudeSessionId) ownedClaudeIds.add(s.claudeSessionId);
-      }
-    }
-    const bySession = (arr: unknown, key: 'sessionId' | 'sessionUuid') =>
-      Array.isArray(arr)
-        ? (arr as Array<Record<string, unknown>>).filter((x) => ownedClaudeIds.has(String(x[key])))
-        : arr;
+    const { owners, conversationSession } = sessionAttribution(this.sessions, this.store.getSessions());
+    const bySession = (rows: unknown, key: 'sessionId' | 'sessionUuid') => {
+      if (!Array.isArray(rows)) return [];
+      return rows.filter((row) => {
+        const session = conversationSession(row?.[key]);
+        return session && owners.get(session.id) === username;
+      });
+    };
     const filtered: Record<string, unknown> = {
       ...base,
       // Which features are held, never why: the reasons name files and carry error text.
       heldStores: heldFeatures((base.heldStores as HeldStoreStatus[] | undefined) ?? []),
       sessionOrder: Array.isArray(base.sessionOrder)
-        ? (base.sessionOrder as string[]).filter((id) => ownedIds.has(id))
+        ? (base.sessionOrder as string[]).filter((id) => owners.get(id) === username)
         : [],
       scheduledRuns: [], // legacy ScheduledRun has no owner yet → admin-only
       subagents: bySession(base.subagents, 'sessionId'),
