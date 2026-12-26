@@ -46,18 +46,6 @@ impl From<TokenCounts> for OfficeDailyUsage {
 #[derive(Default)]
 pub struct OfficeSessionUsage(RegisteredUsage);
 
-/// Opaque registration input. A projection without live telemetry starts at zero.
-#[napi]
-pub struct OfficeUsageSource(RegisteredUsage);
-
-impl OfficeUsageSource {
-    pub(super) fn counters(source: Option<&Self>) -> RegisteredUsage {
-        source
-            .map(|source| Rc::clone(&source.0))
-            .unwrap_or_default()
-    }
-}
-
 impl OfficeSessionUsage {
     pub(super) fn shared(&self) -> RegisteredUsage {
         Rc::clone(&self.0)
@@ -69,11 +57,6 @@ impl OfficeSessionUsage {
     #[napi(constructor)]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    #[napi]
-    pub fn source(&self) -> OfficeUsageSource {
-        OfficeUsageSource(self.shared())
     }
 
     #[napi(getter)]

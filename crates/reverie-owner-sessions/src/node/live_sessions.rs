@@ -12,11 +12,11 @@ pub use pane_adoption::{
 pub use rebuild::{OfficeRebuildDriver, OfficeRebuildTurn};
 pub use removal::{OfficeRemovalDriver, OfficeRemovalTurn};
 pub use transcripts::OfficeTranscriptUpdate;
-pub use uploads::{DiscardUploads, InspectUploads, OfficeUploadInspection, OfficeWorkspacePath};
+pub use uploads::{DiscardUploads, InspectUploads, OfficeUploadInspection};
 pub use usage::{OfficeUsageSubscription, OfficeUsageTick};
 
 use super::{
-    main_state::OfficeStateSessions, session_usage::OfficeUsageSource,
+    main_state::OfficeStateSessions, session_identity::OfficeSessionSource,
     usage_history::OfficeUsageHistory,
 };
 use napi::{
@@ -26,8 +26,7 @@ use napi::{
 use napi_derive::napi;
 use reverie_core::live_sessions::{
     ListenerSetup, LiveSessions, RemovalEffect, SessionCleanup, SessionListeners,
-    SessionRegistration, SessionVacancy,
-    capacity::{OwnerCapacity, SessionCapacity},
+    SessionRegistration, SessionVacancy, capacity::SessionCapacity,
 };
 use reverie_core::reboot_plan::rebuild::{Effect, Rebuild};
 use reverie_store::main_state::SessionRetirement;
@@ -40,21 +39,6 @@ pub struct OfficeLiveSessions(LiveSessions, transcripts::Watches, Option<usage::
 pub struct OfficeLiveSlot {
     pub slot: u32,
     pub id: Utf16String,
-}
-
-#[napi(object, object_to_js = false)]
-pub struct OfficeOwnerCapacity {
-    pub count: u32,
-    pub configured_limit: f64,
-}
-
-impl From<OfficeOwnerCapacity> for OwnerCapacity {
-    fn from(owner: OfficeOwnerCapacity) -> Self {
-        Self {
-            count: owner.count,
-            configured_limit: owner.configured_limit,
-        }
-    }
 }
 
 #[napi(object, object_from_js = false)]
@@ -74,14 +58,6 @@ impl From<SessionCapacity> for OfficeSessionCapacity {
             user_limit: capacity.user_limit,
         }
     }
-}
-
-#[napi]
-pub fn office_session_capacity(
-    total: u32,
-    owner: Option<OfficeOwnerCapacity>,
-) -> OfficeSessionCapacity {
-    SessionCapacity::evaluate(total, owner.map(Into::into)).into()
 }
 
 #[napi(object, object_from_js = false)]
@@ -246,7 +222,10 @@ impl OfficeLiveSessions {
         mut saved: ClassInstance<'_, OfficeStateSessions>,
         snapshot: OfficeSessionSnapshot,
     ) -> Result<bool> {
-        let Some(id) = self.0.registered_id(&registration.0) else {
+        let Some(id) = self
+            .0
+            .snapshot_id(&registration.0, snapshot.owner.as_deref())
+        else {
             return Ok(false);
         };
         saved.save_snapshot(id, snapshot, false)?;
@@ -254,15 +233,37 @@ impl OfficeLiveSessions {
     }
 
     #[napi]
+    pub fn capacity(
+        &self,
+        owner: Option<Utf16String>,
+        configured_limit: Option<f64>,
+    ) -> OfficeSessionCapacity {
+        self.0
+            .capacity(
+                owner
+                    .as_deref()
+                    .filter(|name| !name.is_empty())
+                    .zip(configured_limit),
+            )
+            .into()
+    }
+
+    #[napi]
     pub fn register(
         &mut self,
         id: Utf16String,
         replacing: bool,
-        usage: Option<&OfficeUsageSource>,
+        source: &OfficeSessionSource,
     ) -> Result<u32> {
+        let session = source.shared();
+        if &id[..] != session.id() {
+            return Err(Error::from_reason(
+                "Session identity does not match the map key",
+            ));
+        }
         let slot = self
             .0
-            .register(id.to_vec(), replacing, OfficeUsageSource::counters(usage))
+            .register(session, replacing)
             .ok_or_else(|| Error::from_reason("Live session registration is unavailable"))?;
         if replacing {
             self.1.stop(&id);
@@ -309,24 +310,22 @@ impl OfficeLiveSessions {
     pub fn publish_vacancy(
         &mut self,
         vacancy: &OfficeSessionVacancy,
-        usage: Option<&OfficeUsageSource>,
+        source: &OfficeSessionSource,
     ) -> Option<u32> {
-        self.0
-            .publish_vacancy(&vacancy.0, OfficeUsageSource::counters(usage))
+        self.0.publish_vacancy(&vacancy.0, source.shared())
     }
 
     #[napi]
     pub fn publish_new(
         &mut self,
         vacancy: &OfficeSessionVacancy,
-        owner: Option<OfficeOwnerCapacity>,
-        usage: Option<&OfficeUsageSource>,
+        configured_limit: Option<f64>,
+        source: &OfficeSessionSource,
     ) -> OfficeNewSessionPublication {
-        match self.0.publish_new(
-            &vacancy.0,
-            owner.map(Into::into),
-            OfficeUsageSource::counters(usage),
-        ) {
+        match self
+            .0
+            .publish_new(&vacancy.0, configured_limit, source.shared())
+        {
             Ok(slot) => OfficeNewSessionPublication {
                 slot,
                 refusal: None,
@@ -492,9 +491,12 @@ impl OfficeLiveSessions {
         snapshot: OfficeSessionSnapshot,
         stopped: bool,
     ) -> Result<Option<OfficeSessionCleanupPublication>> {
-        let published = self.0.publish_cleanup_snapshot(&cleanup.claim, |id| {
-            saved.save_snapshot(id, snapshot, stopped)
-        })?;
+        let owner = snapshot.owner.as_deref().map(<[u16]>::to_vec);
+        let published =
+            self.0
+                .publish_cleanup_snapshot(&cleanup.claim, owner.as_deref(), |id| {
+                    saved.save_snapshot(id, snapshot, stopped)
+                })?;
         self.1.retain_current(&self.0);
         Ok(
             published.map(|(publication, ())| OfficeSessionCleanupPublication {

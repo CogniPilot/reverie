@@ -1,11 +1,14 @@
 //! Own live session registration slots and their observable insertion order.
 pub mod capacity;
 pub mod effects;
+mod identity;
 mod listeners;
 mod pane_adoption;
 mod removal;
 mod uploads;
 
+use identity::Assignment;
+pub use identity::{SessionIdentity, SessionOrigin};
 pub use listeners::{ListenerSetup, SessionListeners};
 pub use pane_adoption::{AdoptionEffect, PaneAdoption};
 pub use removal::RemovalEffect;
@@ -41,17 +44,19 @@ pub type RegisteredUsage = Rc<RefCell<SessionUsage>>;
 
 struct Registered {
     slot: u32,
-    usage: RegisteredUsage,
+    session: Rc<SessionIdentity>,
     proof: Arc<()>,
 }
 
 /// Nonexclusive authority to complete effects for the captured registration.
 pub struct SessionRegistration {
     id: Id,
+    assignment: Assignment,
     proof: Arc<()>,
 }
 
 struct Cleanup {
+    assignment: Option<Assignment>,
     killing: bool,
     phase: CleanupPhase,
     lifecycle: Option<removal::CleanupLifecycle>,
@@ -59,6 +64,11 @@ struct Cleanup {
 }
 
 impl Cleanup {
+    fn current(&self) -> bool {
+        self.phase != CleanupPhase::Superseded
+            && self.assignment.as_ref().is_none_or(Assignment::current)
+    }
+
     fn removal_admitted(&self) -> bool {
         self.lifecycle
             .as_ref()
@@ -87,14 +97,23 @@ pub struct SessionVacancy {
     generation: u32,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum VacancyPhase {
     Pending,
-    Published,
+    Published(Assignment),
 }
 
 pub struct SessionCleanupPublication {
     pub removed_slot: Option<u32>,
+}
+
+#[cfg(test)]
+pub(crate) fn test_session(id: Id) -> Rc<SessionIdentity> {
+    SessionIdentity::new(
+        id,
+        SessionOrigin::default(),
+        None,
+        RegisteredUsage::default(),
+    )
 }
 
 impl LiveSessions {
@@ -110,8 +129,12 @@ impl LiveSessions {
         if self.cleanup_pending(&id) {
             return None;
         }
-        let proof = Arc::clone(&self.indices.get(&id)?.proof);
-        Some(SessionRegistration { id, proof })
+        let row = self.indices.get(&id)?;
+        Some(SessionRegistration {
+            id,
+            assignment: row.session.assignment(),
+            proof: Arc::clone(&row.proof),
+        })
     }
 
     pub fn registration_current(&self, registration: &SessionRegistration) -> bool {
@@ -122,16 +145,34 @@ impl LiveSessions {
     pub fn registered_id<'a>(&self, registration: &'a SessionRegistration) -> Option<&'a [u16]> {
         self.indices
             .get(&registration.id)
-            .filter(|row| Arc::ptr_eq(&row.proof, &registration.proof))
+            .filter(|row| {
+                Arc::ptr_eq(&row.proof, &registration.proof) && registration.assignment.current()
+            })
             .map(|_| registration.id.as_slice())
     }
 
+    pub fn snapshot_id<'a>(
+        &self,
+        registration: &'a SessionRegistration,
+        owner: Option<&[u16]>,
+    ) -> Option<&'a [u16]> {
+        let id = self.registered_id(registration)?;
+        self.owner_matches(id, owner).then_some(id)
+    }
+
+    fn owner_matches(&self, id: &[u16], owner: Option<&[u16]>) -> bool {
+        self.indices
+            .get(id)
+            .is_some_and(|row| row.session.owned_by(owner))
+    }
+
     /// The console reports whether the new projection is a distinct Session object.
-    pub fn register(&mut self, id: Id, replacing: bool, usage: RegisteredUsage) -> Option<u32> {
+    pub fn register(&mut self, session: Rc<SessionIdentity>, replacing: bool) -> Option<u32> {
+        let id = session.id().to_vec();
         if let Some(row) = self.indices.get_mut(&id) {
             let slot = row.slot;
             if replacing {
-                row.usage = usage;
+                row.session = session;
                 row.proof = Arc::new(());
                 self.revoke_vacancy(&id);
                 self.supersede_cleanup(&id);
@@ -142,17 +183,17 @@ impl LiveSessions {
         let slot = self.sequence.checked_add(1)?;
         self.revoke_vacancy(&id);
         self.supersede_cleanup(&id);
-        self.insert_slot(id, slot, usage);
+        self.insert_slot(id, slot, session);
         Some(slot)
     }
 
-    fn insert_slot(&mut self, id: Id, slot: u32, usage: RegisteredUsage) {
+    fn insert_slot(&mut self, id: Id, slot: u32, session: Rc<SessionIdentity>) {
         self.sequence = slot;
         self.indices.insert(
             id.clone(),
             Registered {
                 slot,
-                usage,
+                session,
                 proof: Arc::new(()),
             },
         );
@@ -172,51 +213,75 @@ impl LiveSessions {
     }
 
     pub fn vacancy_current(&self, vacancy: &SessionVacancy) -> bool {
-        self.vacancy_is(vacancy, VacancyPhase::Pending)
+        matches!(self.vacancy_phase(vacancy), Some(VacancyPhase::Pending))
     }
 
     /// True while the row published by this restore is still the original registration.
     pub fn vacancy_published(&self, vacancy: &SessionVacancy) -> bool {
-        self.vacancy_is(vacancy, VacancyPhase::Published)
+        matches!(self.vacancy_phase(vacancy), Some(VacancyPhase::Published(assignment)) if assignment.current())
     }
 
-    fn vacancy_is(&self, vacancy: &SessionVacancy, phase: VacancyPhase) -> bool {
-        Arc::ptr_eq(&self.origin, &vacancy.origin)
-            && self.vacancies.current(&vacancy.id) == Some(vacancy.generation)
-            && self.vacancies.detail(&vacancy.id) == Some(&phase)
+    fn vacancy_phase(&self, vacancy: &SessionVacancy) -> Option<&VacancyPhase> {
+        if !Arc::ptr_eq(&self.origin, &vacancy.origin)
+            || self.vacancies.current(&vacancy.id) != Some(vacancy.generation)
+        {
+            return None;
+        }
+        self.vacancies.detail(&vacancy.id)
     }
 
     pub fn publish_vacancy(
         &mut self,
         vacancy: &SessionVacancy,
-        usage: RegisteredUsage,
+        session: Rc<SessionIdentity>,
     ) -> Option<u32> {
-        if !self.vacancy_current(vacancy) {
+        if !self.vacancy_current(vacancy) || vacancy.id != session.id() {
             return None;
         }
         let slot = self.sequence.checked_add(1)?;
-        *self.vacancies.detail_mut(&vacancy.id)? = VacancyPhase::Published;
-        self.insert_slot(vacancy.id.clone(), slot, usage);
+        *self.vacancies.detail_mut(&vacancy.id)? = VacancyPhase::Published(session.assignment());
+        self.insert_slot(vacancy.id.clone(), slot, session);
         Some(slot)
     }
 
-    /// New session publication checks capacity in the same operation as slot
-    /// insertion. Adoption of a surviving session uses its ordinary vacancy.
+    /// Admission and previews count the same native registrations, including
+    /// sessions whose owner changed after their original registration.
+    pub fn capacity(&self, owner: Option<(&[u16], f64)>) -> SessionCapacity {
+        let total = u32::try_from(self.count()).unwrap_or(u32::MAX);
+        let observed = owner.map(|(user, configured_limit)| {
+            let rows = self
+                .indices
+                .values()
+                .filter(|row| row.session.owned_by(Some(user)));
+            OwnerCapacity {
+                count: u32::try_from(rows.count()).unwrap_or(u32::MAX),
+                configured_limit,
+            }
+        });
+        SessionCapacity::evaluate(total, observed)
+    }
+
+    /// Only the incoming native session selects whose capacity is charged.
     pub fn publish_new(
         &mut self,
         vacancy: &SessionVacancy,
-        owner: Option<OwnerCapacity>,
-        usage: RegisteredUsage,
+        configured_limit: Option<f64>,
+        session: Rc<SessionIdentity>,
     ) -> Result<Option<u32>, SessionCapacity> {
-        if !self.vacancy_current(vacancy) {
+        if !self.vacancy_current(vacancy) || vacancy.id != session.id() {
             return Ok(None);
         }
-        let total = u32::try_from(self.count()).unwrap_or(u32::MAX);
-        let capacity = SessionCapacity::evaluate(total, owner);
+        let owner = session.owner();
+        let capacity = self.capacity(
+            owner
+                .as_deref()
+                .filter(|name| !name.is_empty())
+                .zip(configured_limit),
+        );
         if capacity.full() {
             return Err(capacity);
         }
-        Ok(self.publish_vacancy(vacancy, usage))
+        Ok(self.publish_vacancy(vacancy, session))
     }
 
     pub fn release_vacancy(&mut self, vacancy: &SessionVacancy) -> bool {
@@ -283,13 +348,14 @@ impl LiveSessions {
     pub fn cleanup_killing(&self, id: &[u16]) -> bool {
         self.cleanup
             .detail(id)
-            .is_some_and(|claim| claim.killing && claim.phase != CleanupPhase::Superseded)
+            .is_some_and(|claim| claim.killing && claim.current())
     }
 
     pub fn claim_cleanup(&mut self, id: Id, killing: bool) -> Option<SessionCleanup> {
         let generation = self.cleanup.claim(
             id.clone(),
             Cleanup {
+                assignment: self.indices.get(&id).map(|row| row.session.assignment()),
                 killing,
                 phase: CleanupPhase::Pending,
                 lifecycle: None,
@@ -318,8 +384,7 @@ impl LiveSessions {
     }
 
     pub fn cleanup_current(&self, claim: &SessionCleanup) -> bool {
-        self.cleanup_phase(claim)
-            .is_some_and(|phase| *phase != CleanupPhase::Superseded)
+        self.cleanup_phase(claim).is_some()
     }
 
     pub fn cleanup_published(&self, claim: &SessionCleanup) -> bool {
@@ -424,11 +489,8 @@ impl LiveSessions {
     }
 
     fn cleanup_publication(&self, claim: &SessionCleanup) -> Option<bool> {
-        match self.cleanup_phase(claim)? {
-            CleanupPhase::Pending => Some(false),
-            CleanupPhase::Published => Some(true),
-            CleanupPhase::Superseded => None,
-        }
+        self.cleanup_phase(claim)
+            .map(|phase| *phase == CleanupPhase::Published)
     }
 
     fn allows_cleanup_publication(
@@ -468,7 +530,7 @@ impl LiveSessions {
     /// already being settled is left for that write or the next sample.
     pub fn visit_usage(&self, mut visit: impl FnMut(&[u16], &mut SessionUsage)) {
         for id in self.entries.values() {
-            if let Ok(mut usage) = self.indices[id].usage.try_borrow_mut() {
+            if let Ok(mut usage) = self.indices[id].session.usage.try_borrow_mut() {
                 visit(id, &mut usage);
             }
         }
@@ -488,8 +550,12 @@ impl LiveSessions {
     pub fn publish_cleanup_snapshot<T, E>(
         &mut self,
         claim: &SessionCleanup,
+        owner: Option<&[u16]>,
         write: impl FnOnce(&[u16]) -> Result<T, E>,
     ) -> Result<Option<(SessionCleanupPublication, T)>, E> {
+        if !self.owner_matches(&claim.id, owner) {
+            return Ok(None);
+        }
         self.publish_saved(claim, RemovalEffect::SaveSnapshot, |id, _| write(id))
     }
 
@@ -506,7 +572,7 @@ impl LiveSessions {
         let Some(mut usage) = self
             .indices
             .get(&claim.id)
-            .and_then(|row| row.usage.try_borrow_mut().ok())
+            .and_then(|row| row.session.usage.try_borrow_mut().ok())
         else {
             return Ok(None);
         };
@@ -532,7 +598,8 @@ impl LiveSessions {
         {
             return None;
         }
-        self.cleanup.detail(&claim.id).map(|entry| &entry.phase)
+        let cleanup = self.cleanup.detail(&claim.id)?;
+        cleanup.current().then_some(&cleanup.phase)
     }
 
     fn supersede_cleanup(&mut self, id: &[u16]) {

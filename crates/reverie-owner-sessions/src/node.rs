@@ -89,6 +89,7 @@ pub mod session_clock;
 pub mod session_conversation;
 mod session_effects;
 pub mod session_environment;
+pub mod session_identity;
 pub mod session_order;
 pub mod session_output;
 pub mod session_read;

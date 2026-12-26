@@ -7,7 +7,7 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { LiveSessionMap } from '../src/rust-front/live-session-map.js';
-import { SessionCapacityError } from '../src/session-capacity.js';
+import { sessionCapacityState, SessionCapacityError } from '../src/session-capacity.js';
 import type { Session } from '../src/session.js';
 
 it('keeps live session object identity and Map iteration across registration changes', () => {
@@ -24,6 +24,116 @@ it('keeps live session object identity and Map iteration across registration cha
   expect(entries.next().value?.[1]).toBe(updatedSecond);
   expect(entries.next().value?.[1]).toBe(first);
   expect(entries.next().done).toBe(true);
+});
+
+it('never revives pending registration effects after ownership changes away and back', async () => {
+  const { Session } = await import('../src/session.js');
+  const live = new LiveSessionMap();
+  const session = new Session({ id: 'ownership-change', workingDir: '/work', owner: 'original' });
+  const vacancy = live.claimVacancy(session.id)!;
+  expect(vacancy.publish(session)).toBe(true);
+  const snapshot = live.captureSnapshotRegistration(session)!;
+  const remove = live.captureCleanup(session);
+  session.owner = 'original';
+  expect(snapshot.current()).toBe(true);
+  session.owner = 'successor';
+  expect(snapshot.current()).toBe(false);
+  session.owner = 'original';
+  const beforeDelete = { snapshot: snapshot.current(), rebuild: vacancy.published() };
+  const stale = remove(true);
+  const admitted = stale != null;
+  stale?.release();
+  expect({ ...beforeDelete, admitted }).toEqual({ snapshot: false, rebuild: false, admitted: false });
+  expect(live.captureSnapshotRegistration(session)?.current()).toBe(true);
+  const fresh = live.captureCleanup(session)(true)!;
+  session.owner = 'successor';
+  session.owner = 'original';
+  expect(fresh.current()).toBe(false);
+  expect(fresh.release()).toBe(true);
+  expect(live.captureCleanup(session)(true)?.release()).toBe(true);
+  live.clear();
+});
+
+it('rejects a rollback snapshot for a different owner without consuming the valid save', async () => {
+  const { Session } = await import('../src/session.js');
+  const { nativeOffice } = await import('../src/owner-auth/native-module.js');
+  const live = new LiveSessionMap();
+  const saved = new (nativeOffice().OfficeStateSessions)();
+  const session = new Session({ id: 'partial', owner: 'original', workingDir: '/work' });
+  live.set(session.id, session);
+  const original = JSON.stringify({ id: session.id, owner: 'original', retained: true });
+  saved.set(session.id, original);
+  const cleanup = live.captureCleanup(session)(true)!;
+  const snapshot = (owner: string) => ({
+    owner, json: JSON.stringify({ id: session.id, owner }), supplied: ['id', 'owner'],
+  });
+  try {
+    const completed = await cleanup.runPartialCleanup(true, () => {}, {
+      'stop-guarded': () => {},
+      'remove-slot': () => { throw new Error('Expected a snapshot'); },
+      'save-snapshot': () => {
+        expect(cleanup.publishSnapshot(saved, snapshot('other'), false)).toBe(false);
+        expect(saved.get(session.id)).toBe(original);
+        expect(live.get(session.id)).toBe(session);
+        expect(cleanup.publishSnapshot(saved, snapshot('original'), false)).toBe(true);
+      },
+    });
+    expect(completed).toBe(true);
+    expect(live.has(session.id)).toBe(false);
+    expect(JSON.parse(saved.get(session.id)!)).toMatchObject({ owner: 'original' });
+  } finally {
+    cleanup.release();
+    live.clear();
+  }
+});
+
+it('charges the actual current owner even if the console projection is stale', async () => {
+  const { Session } = await import('../src/session.js');
+  vi.stubEnv('REVERIE_MULTIUSER', '1');
+  vi.stubEnv('REVERIE_MAX_SESSIONS_PER_USER', '1');
+  const live = new LiveSessionMap();
+  const first = new Session({ id: 'first', workingDir: '/work', owner: 'owner' });
+  const next = new Session({ id: 'next', workingDir: '/work', owner: 'owner' });
+  const stale = vi.spyOn(next, 'owner', 'get').mockReturnValue('other');
+  try {
+    live.set(first.id, first);
+    const vacancy = live.claimVacancy(next.id)!;
+    expect(sessionCapacityState(live, 'owner').atUserCap).toBe(true);
+    expect(() => vacancy.publish(next, 'owner')).toThrow(SessionCapacityError);
+    expect(vacancy.current()).toBe(true);
+    first.owner = 'other';
+    expect(sessionCapacityState(live, 'other').atUserCap).toBe(true);
+    expect(sessionCapacityState(live, 'owner').atUserCap).toBe(false);
+    expect(vacancy.publish(next, 'owner')).toBe(true);
+    expect(sessionCapacityState(live, 'owner').atUserCap).toBe(true);
+  } finally {
+    stale.mockRestore();
+    live.clear();
+    vi.unstubAllEnvs();
+  }
+});
+
+it('retains the original session identity and copies agent relationships on read', async () => {
+  const { Session } = await import('../src/session.js');
+  const session = new Session({ id: 'self', parentSessionId: 'self', createdAt: 123, workingDir: '/work' });
+  const live = new LiveSessionMap();
+  expect(() => live.set('different', session)).toThrow(/identity/);
+  expect(live.size).toBe(0);
+  expect(session.parentSessionId).toBeUndefined();
+  session.parentAgentId = 'parent';
+  session.addChildAgentId('first');
+  session.addChildAgentId('second');
+  session.addChildAgentId('first');
+  const state = session.toState();
+  expect(state).toMatchObject({
+    id: 'self', workingDir: '/work', createdAt: 123, parentAgentId: 'parent', childAgentIds: ['first', 'second'],
+  });
+  state.childAgentIds!.pop();
+  expect(session.childAgentIds).toEqual(['first', 'second']);
+  session.parentAgentId = null;
+  session.removeChildAgentId('first');
+  expect(session.parentAgentId).toBeNull();
+  expect(session.childAgentIds).toEqual(['second']);
 });
 
 it('checks the current owner capacity when the native map publishes a new session', () => {

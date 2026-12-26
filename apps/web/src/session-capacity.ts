@@ -1,13 +1,8 @@
 import { isMultiUserMode } from './config/multiuser.js';
-import { nativeOffice } from './owner-auth/native-module.js';
+import { nativeOffice, type NativeSessionSource } from './owner-auth/native-module.js';
 import type { Session } from './session.js';
 
 export type SessionCapacityScope = 'owner' | 'global';
-
-export interface OwnerCapacityObservation {
-  count: number;
-  configuredLimit: number;
-}
 
 export interface SessionCapacityState {
   atGlobalCap: boolean;
@@ -16,17 +11,33 @@ export interface SessionCapacityState {
   userLimit?: number;
 }
 
-export function observeOwnerCapacity(
-  sessions: ReadonlyMap<string, Session>, owner?: string
-): OwnerCapacityObservation | undefined {
-  if (!owner || !isMultiUserMode()) return;
-  let count = 0;
-  for (const session of sessions.values()) if (session.owner === owner) count++;
-  return { count, configuredLimit: Number(process.env.REVERIE_MAX_SESSIONS_PER_USER) };
+export function sessionOwnerLimit(): number | undefined {
+  return isMultiUserMode() ? Number(process.env.REVERIE_MAX_SESSIONS_PER_USER) : undefined;
 }
 
-export function sessionCapacityState(sessions: ReadonlyMap<string, Session>, owner?: string): SessionCapacityState {
-  return nativeOffice().officeSessionCapacity(sessions.size, observeOwnerCapacity(sessions, owner));
+/** Lightweight adapters can supply plain session records. Real sessions always
+ * share their live native identity with the registry. */
+export function registrationSource(id: string, session: Session): NativeSessionSource {
+  return session.registrationSource ?? new (nativeOffice().OfficeSessionIdentity)({
+    id,
+    workingDir: session.workingDir,
+    remote: !!session.remote,
+    owner: session.owner,
+    parentSessionId: session.parentSessionId,
+    createdAt: session.createdAt ?? 0,
+    workerAttachOnly: false,
+    historyLimit: 0,
+  }).source();
+}
+
+export function sessionCapacityState(
+  sessions: ReadonlyMap<string, Session> & { capacity?(owner?: string): SessionCapacityState }, owner?: string,
+): SessionCapacityState {
+  if (sessions.capacity) return sessions.capacity(owner);
+  // Plain maps have no native registry. Use the same admission policy for them.
+  const records = new (nativeOffice().OfficeLiveSessions)();
+  for (const [id, session] of sessions) records.register(id, false, registrationSource(id, session));
+  return records.capacity(owner, sessionOwnerLimit());
 }
 
 export function capacityMessage(capacity: SessionCapacityState): string | null {

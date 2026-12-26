@@ -1,5 +1,5 @@
 import { sameCopyStep, type CrossAccountCopyDecision } from './cross-account-decision.js';
-import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
+import { nativeOffice, type ConversationChange, type HookAdmission, type NativeHookDispatch, type NativeManagedPollLease, type NativeCompactionReport, type NativeConsolePty, type NativeInputIdentity, type NativeMuxRestartKind, type NativeMuxStartup, type NativeMuxStartupPane, type NativeMuxStartupRefusal, type NativeMuxWrite, type NativePaneDeadline, type NativePaneOperation, type NativeProviderCheck, type NativeReplayInput, type NativeRuntimeThread, type NativeSessionClock, type NativeSessionIdentity, type NativeSessionContextReset, type NativeSessionConversation, type NativeSessionTab, type NativeSessionTerminal, type NativeTerminalReplay, type NativeTerminalClientKind, type NativeViewerProbe, type NativeWorkspaceStart } from './owner-auth/native-module.js';
 import type { NativePaneStop, NativePromptLine, NativeRestoreTarget, NativeSessionRuntime, NativeStopMuxEffect, NativeVersionProbe, NativeWorkspaceStartFailure, NativeWorkspaceStartStep } from './owner-auth/native-module.js';
 import type { NativeLaunchSettle, NativeProviderPreparation, NativeProviderPreparationTurn } from './owner-auth/native-module.js';
 import type { NativeSessionStartKind, NativeSessionStartRoute, NativeStoppedHookPublication, PaneInspectionResult, NativeWorkspaceCompletion, NativeWorkspaceCompletionTurn } from './owner-auth/native-module.js';
@@ -456,9 +456,10 @@ const fullAccessFields: ReadonlySet<string> = new Set<LegacyProviderField>([
 ]);
 
 export class Session extends EventEmitter {
-  readonly id: string;
-  readonly workingDir: string;
-  readonly createdAt: number;
+  readonly #identity: NativeSessionIdentity;
+  get id(): string { return this.#identity.id; }
+  get workingDir(): string { return this.#identity.workingDir; }
+  get createdAt(): number { return this.#identity.createdAt; }
   readonly #runtime: NativeSessionRuntime;
 
   private readonly tab: NativeSessionTab;
@@ -519,12 +520,6 @@ export class Session extends EventEmitter {
   private _muxSession: MuxSession | null = null;
   private _useMux: boolean = false;
   private readonly terminalState: NativeSessionTerminal;
-  // Flag to prevent new timers after session is stopped
-
-  // Agent tree tracking
-  private _parentAgentId: string | null = null;
-  private _childAgentIds: string[] = [];
-
   private _codexTrustWorkspace?: string;
   /** Launch-only --config value trusting Reverie's own handlers in the workspace's Codex hooks.json. */
   private _codexHookTrust?: string;
@@ -753,7 +748,7 @@ export class Session extends EventEmitter {
         this._workerBacked &&
         !this._remote &&
         !this._docker &&
-        !this._workerAttachOnly &&
+        !this.#identity.workerAttachOnly &&
         (!last || last.transport === 'native-ordinary' || last.transport === 'protected-resource'),
     });
   }
@@ -898,7 +893,7 @@ export class Session extends EventEmitter {
   }
   private _assertProviderLaunchAdmission(): void {
     this._assertProviderEffectAdmission();
-    if (this._workerAttachOnly) throw new WorkerViewerProviderLaunchError();
+    if (this.#identity.workerAttachOnly) throw new WorkerViewerProviderLaunchError();
   }
   readonly #hooks = new (nativeOffice().OfficeHookAuthority)();
   #hookStartAttempt?: HookStartAttempt;
@@ -989,7 +984,7 @@ export class Session extends EventEmitter {
     start?: NativeWorkspaceStart): HookProviderDispatch {
     const mode = this.mode;
     const viewerOnly = kind === 'viewer';
-    const workerPaneRequired = kind === 'provider' && this._workerBacked && !this._workerAttachOnly && !this._remote && !this._docker;
+    const workerPaneRequired = kind === 'provider' && this._workerBacked && !this.#identity.workerAttachOnly && !this._remote && !this._docker;
     const exportable = !this._remote && (!this._docker || !!this._dockerContinuationLaunch);
     const ticket = typeof configuration === 'object'
       ? this.#hooks.stagePreparedWorkspace(this.workingDir, configuration.preparation, viewerOnly, exportable, workerPaneRequired)
@@ -1081,7 +1076,7 @@ export class Session extends EventEmitter {
     else this._assertProviderEffectAdmission();
     if (!attempt || !this._hookStartCurrent()) throw new Error('Session launch generation changed');
     if (attempt.operation?.attempted()) throw new Error('A provider dispatch is already unsettled');
-    const viewerOnly = this._workerAttachOnly || this._remote?.owned === false || (!!this._docker?.continuation && !this._dockerContinuationLaunch);
+    const viewerOnly = this.#identity.workerAttachOnly || this._remote?.owned === false || (!!this._docker?.continuation && !this._dockerContinuationLaunch);
     const operation = this._stageProviderHookDispatch(undefined,
       () => this.#hooks.workspaceStartCurrent(attempt.lease, this.mode, false) && (!this.#dockerContinuationView || this.dockerContinuationViewCurrent),
       undefined, viewerOnly ? 'viewer' : 'provider', attempt.lease);
@@ -1187,11 +1182,7 @@ export class Session extends EventEmitter {
     return finished || step !== 'complete' ? step : 'changed';
   }
 
-  private readonly _workerAttachOnly: boolean;
   private readonly _workerResourceLaunch?: ResourceWorkerLaunch;
-
-  // tmux history-limit (scrollback lines) allocated when this session's pane is created.
-  private readonly _tmuxHistoryLimit: number;
 
   // Remote execution metadata, present when this session runs over SSH through local tmux.
   private readonly _remote?: SessionRemote;
@@ -1200,15 +1191,6 @@ export class Session extends EventEmitter {
   // local tmux + `docker exec`. The container is per-CASE (shared by sibling sessions).
   private readonly _docker?: SessionDocker;
   private _dockerContinuationLaunch?: DockerEmployeeProviderLaunch;
-
-  // Owning username in multi-user mode (undefined in single-user). Stamped at create
-  // from req.authUser and round-tripped through recovery like _remote/_docker.
-  private _owner?: string;
-
-  // The session that spawned this one (tab lineage lines). Resolved by the create
-  // route before it reaches here, so this is always either an id that existed at
-  // create time or undefined. Decoration only — see SessionState.parentSessionId.
-  private readonly _parentSessionId?: string;
 
   // Session color for visual differentiation
 
@@ -1324,13 +1306,19 @@ export class Session extends EventEmitter {
       console.error(`[Session] Unhandled error event:`, err);
     });
 
-    this.id = config.id || uuidv4();
-    this._workerAttachOnly = config.workerAttachOnly === true;
+    this.#identity = new (nativeOffice().OfficeSessionIdentity)({
+      id: config.id || uuidv4(),
+      workingDir: config.workingDir,
+      remote: !!config.remote,
+      createdAt: config.createdAt || Date.now(),
+      workerAttachOnly: config.workerAttachOnly === true,
+      historyLimit: config.tmuxHistoryLimit ?? DEFAULT_TMUX_HISTORY_LIMIT,
+      parentSessionId: config.parentSessionId,
+      owner: config.owner,
+    }, this.#usage);
     this._workerResourceLaunch = config.workerResourceLaunch;
     if (config.providerDispatchHeld === true) this._holdUnconfirmedProvider();
-    this.workingDir = config.workingDir;
     this.#hooks.retainWorkspacePreparation(config.workspaceHookPreparation);
-    this.createdAt = config.createdAt || Date.now();
     const mode = config.mode || 'claude';
     this.#runtime = new (nativeOffice().OfficeSessionRuntime)(
       mode, getCli(mode)?.capabilities.startMode !== 'shell', config.resumeSessionId, config.niceConfig,
@@ -1421,10 +1409,8 @@ export class Session extends EventEmitter {
     if (isAdvisorModel(config.advisorModel)) {
       this.#runtime.setLaunchText('advisor-model', config.advisorModel);
     }
-    this._tmuxHistoryLimit = config.tmuxHistoryLimit ?? DEFAULT_TMUX_HISTORY_LIMIT;
     this._remote = config.remote;
     this._docker = config.docker;
-    this._owner = config.owner;
     // Restored so a record that says the agent exited survives a server restart
     // rather than being blanked by the first persist after boot. It runs here
     // because the scoping reads `_remote`, `_docker` and the mux fields, all of
@@ -1443,10 +1429,6 @@ export class Session extends EventEmitter {
     // setPromptCache, so recovery does not re-stamp a compaction it did not just observe.
     if (config.promptCache != null)
       this.#conversation.restorePromptCache(JSON.stringify(config.promptCache));
-    // Never self-parent: a session pointing at itself would draw a zero-length
-    // lineage arc under its own tab. Only reachable via the recovery path, where
-    // both the id and the saved parent come from disk.
-    this._parentSessionId = config.parentSessionId === this.id ? undefined : config.parentSessionId;
     if (config.attachmentHistory && config.attachmentHistory.length > 0) {
       this.restoreAttachmentHistory(config.attachmentHistory);
     }
@@ -1839,21 +1821,21 @@ export class Session extends EventEmitter {
 
   /** Owning username in multi-user mode, else undefined. */
   get owner(): string | undefined {
-    return this._owner;
+    return this.#identity.owner ?? undefined;
   }
 
   /** The session that spawned this one (tab lineage decoration), else undefined. */
   get parentSessionId(): string | undefined {
-    return this._parentSessionId;
+    return this.#identity.parentSessionId ?? undefined;
   }
 
   /** Set the owning username (used by recovery to restore ownership). */
   set owner(username: string | undefined) {
-    if (username !== this._owner) {
+    if (username !== this.owner) {
       if (this._terminalBuffer instanceof FrontTerminalRecording) this._terminalBuffer.revokeDisplay();
       this._invalidateWorkspaceHooks();
     }
-    this._owner = username;
+    this.#identity.assignOwner(username);
     this.#hooks.checkInitialLaunch(this.mode, this.owner, true);
   }
 
@@ -2106,26 +2088,23 @@ export class Session extends EventEmitter {
   }
 
   get parentAgentId(): string | null {
-    return this._parentAgentId;
+    return this.#identity.parentAgentId ?? null;
   }
 
   set parentAgentId(value: string | null) {
-    this._parentAgentId = value;
+    this.#identity.assignParentAgent(value ?? undefined);
   }
 
   get childAgentIds(): string[] {
-    return [...this._childAgentIds];
+    return this.#identity.childAgentIds;
   }
 
   addChildAgentId(agentId: string): void {
-    if (!this._childAgentIds.includes(agentId)) {
-      this._childAgentIds.push(agentId);
-    }
+    this.#identity.addChild(agentId);
   }
 
   removeChildAgentId(agentId: string): void {
-    const idx = this._childAgentIds.indexOf(agentId);
-    if (idx >= 0) this._childAgentIds.splice(idx, 1);
+    this.#identity.removeChild(agentId);
   }
 
   // Nice priority config getters and setters
@@ -2225,7 +2204,7 @@ export class Session extends EventEmitter {
     if (this._remote || this._docker) return false;
     const field = this.#fullAccessConfigField();
     if (!field) return false;
-    const next = await withFullAccessDefault(this.mode, this.#providerOptions(field), this._owner);
+    const next = await withFullAccessDefault(this.mode, this.#providerOptions(field), this.owner);
     if (!next) return false;
     this.#runtime.setProviderOptions(field, JSON.stringify(next));
     console.log(`[Session] ${this.id}: full-access default applied to ${field}`);
@@ -2257,7 +2236,7 @@ export class Session extends EventEmitter {
     const current = () => !this._isStopped && !this._closing && original.current() &&
       registeredPid === original.subject.pid && this.#runtime.launchInspectionCurrent(inspection);
     const check = await inspection.run(async panePid => {
-      if (!current() || !(await canUsernameRunPrivilegedCommands(this._owner)) || !current()) return undefined;
+      if (!current() || !(await canUsernameRunPrivilegedCommands(this.owner)) || !current()) return undefined;
       const field = this.#fullAccessConfigField();
       return checkFullAccessFlags(this.mode, panePid, field && this.#providerOptions(field), undefined, this._claudeMode);
     }).catch(() => undefined);
@@ -2361,9 +2340,9 @@ export class Session extends EventEmitter {
     return this.#usage.totals.outputTokens;
   }
 
-  /** Keep the live counters private while native accounting follows this session through stop. */
-  get usageSource() {
-    return this.#usage.source();
+  /** Bind native registration and accounting without exposing mutable session state. */
+  get registrationSource() {
+    return this.#identity.source();
   }
 
   get pendingDailyUsage() {
@@ -2785,6 +2764,7 @@ export class Session extends EventEmitter {
   }
 
   toState(): SessionState {
+    const children = this.childAgentIds;
     const conversationChain = this.claudeSessionChain;
     const { totalCost, inputTokens, outputTokens } = this.#usage.totals;
     const attachmentHistory = this.attachmentHistory;
@@ -2799,8 +2779,8 @@ export class Session extends EventEmitter {
       workingDir: this.workingDir,
       remote: this._remote,
       docker: this._docker,
-      owner: this._owner,
-      parentSessionId: this._parentSessionId,
+      owner: this.owner,
+      parentSessionId: this.parentSessionId,
       currentTaskId: this.currentTaskId,
       createdAt: this.createdAt,
       lastActivityAt: this.#clock.publishedAt,
@@ -2825,8 +2805,8 @@ export class Session extends EventEmitter {
       totalCost,
       inputTokens,
       outputTokens,
-      parentAgentId: this._parentAgentId || undefined,
-      childAgentIds: this._childAgentIds.length > 0 ? this._childAgentIds : undefined,
+      parentAgentId: this.parentAgentId || undefined,
+      childAgentIds: children.length > 0 ? children : undefined,
       niceEnabled,
       niceValue,
       color: this.color,
@@ -3078,7 +3058,7 @@ export class Session extends EventEmitter {
         provider: this._providerEffectsAdmitted(),
         boxedViewer: this.dockerContinuationViewCurrent,
         ownerStop: ownerStopPending(this.id),
-        attachOnly: this._workerAttachOnly,
+        attachOnly: this.#identity.workerAttachOnly,
       });
       if (!plan) throw new MuxMutationRefusedError('changed');
       let createdPane: { pane: MuxSession; registration?: () => boolean } | undefined;
@@ -3863,7 +3843,7 @@ export class Session extends EventEmitter {
     this.clearPaneExitForNewPane();
     // A relaunched CLI starts from its first screen again: a plan change or a profile switch can have pointed it at a
     // config directory it has never seen. A viewer-only respawn started no CLI, so it arms nothing.
-    if (newPid && !this._workerAttachOnly) this._armFirstRunScan();
+    if (newPid && !this.#identity.workerAttachOnly) this._armFirstRunScan();
     this.fullAccessCheck = this._scheduleFullAccessCheck(newPid);
     console.log('[Session] restartCli: restarted CLI for', name, 'pid', newPid);
     return true;
@@ -3877,7 +3857,7 @@ export class Session extends EventEmitter {
     // Boot also projects options for live panes. OMP pins only after a respawn is confirmed.
     return {
       ...this._providerLaunchOptions(true),
-      ...(this._workerAttachOnly ? {workerAttachOnly:true,onlyIfDead:true} : {}),
+      ...(this.#identity.workerAttachOnly ? {workerAttachOnly:true,onlyIfDead:true} : {}),
       codexTrustWorkspace: this._codexTrustWorkspace,
       codexHookTrust: this._codexHookTrust,
       sessionId: this.id,
@@ -3890,12 +3870,12 @@ export class Session extends EventEmitter {
       claudeResumeCandidates: this._claudeLaunchCandidates(),
       envOverrides: this._launchEnvOverrides(),
       unsetEnvKeys: this.#environment.pendingRemovals() ?? undefined,
-      historyLimit: this._tmuxHistoryLimit,
+      historyLimit: this.#identity.historyLimit,
       remote: this._remote,
       docker: this._docker,
       dockerContinuationLaunch:this._dockerContinuationLaunch,
       dockerContinuationView:this.#dockerContinuationView,
-      owner: this._owner,
+      owner: this.owner,
     };
   }
 
@@ -3987,7 +3967,7 @@ export class Session extends EventEmitter {
       mode: this.mode,
       fullAccess: this._codexConfig?.dangerouslyBypassApprovals,
       workingDir: this.workingDir,
-      owner: this._owner,
+      owner: this.owner,
       remote: this._remote,
       docker: this._docker,
       customModel: this._customModel,
@@ -4213,7 +4193,7 @@ export class Session extends EventEmitter {
           ...this._providerLaunchOptions(false),
           codexTrustWorkspace: this._codexTrustWorkspace,
           codexHookTrust: this._codexHookTrust,
-          workerAttachOnly: this._workerAttachOnly,
+          workerAttachOnly: this.#identity.workerAttachOnly,
           workerResourceLaunch: this._workerResourceLaunch,
           sessionId: this.id,
           workingDir: this.workingDir,
@@ -4224,12 +4204,12 @@ export class Session extends EventEmitter {
           resumeSessionId: this._resumeSessionId,
           claudeResumeCandidates: this._claudeLaunchCandidates(),
           envOverrides: this._launchEnvOverrides(),
-          historyLimit: this._tmuxHistoryLimit,
+          historyLimit: this.#identity.historyLimit,
           remote: this._remote,
           docker: this._docker,
           dockerContinuationLaunch:this._dockerContinuationLaunch,
           dockerContinuationView:this.#dockerContinuationView,
-          owner: this._owner,
+          owner: this.owner,
         },
         spawnErrLabel: 'mux attachment',
       });
@@ -5206,23 +5186,23 @@ export class Session extends EventEmitter {
       const startup = await this._setupOrAttachMuxSession({
         admitted,
         createSessionOptions: {
-          workerAttachOnly: this._workerAttachOnly,
+          workerAttachOnly: this.#identity.workerAttachOnly,
           sessionId: this.id,
           workingDir: this.workingDir,
           mode: 'shell',
           name: this.name,
           niceConfig: this.niceConfig,
           envOverrides: this._launchEnvOverrides(),
-          historyLimit: this._tmuxHistoryLimit,
+          historyLimit: this.#identity.historyLimit,
           remote: this._remote,
           docker: this._docker,
-          owner: this._owner,
+          owner: this.owner,
         },
         spawnErrLabel: 'shell mux attachment',
       });
 
       assertAdmission();
-      clearNewPane = !!startup && !startup.isRestored && !this._workerAttachOnly;
+      clearNewPane = !!startup && !startup.isRestored && !this.#identity.workerAttachOnly;
     }
 
     // Fallback to direct PTY if mux is not used
@@ -6723,7 +6703,7 @@ export class Session extends EventEmitter {
     const muxEffect = this.terminalState.settleStopClient(claim);
     if (!muxEffect) throw new Error(`${failure}: original stop changed`);
 
-    this._childAgentIds = [];
+    this.#identity.clearChildren();
 
     await this.applyMuxStop(claim, muxEffect, current, endMux, expected);
   }

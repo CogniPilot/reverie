@@ -1,11 +1,11 @@
 /** Map-compatible access to native live session registrations. */
-import { nativeOffice, type NativeUsageSource, type NativeUsageUpdate } from '../owner-auth/native-module.js';
+import { nativeOffice, type NativeSessionSource, type NativeUsageUpdate } from '../owner-auth/native-module.js';
 import type { Session } from '../session.js';
 import type { NativeSavedPaneRestore, NativeSavedSessions, NativeUsageHistory } from '../state-store.js';
 import { runSessionEffects, type NativeEffectDriver, type NativeEffectTurn, type SessionEffects } from './session-effects.js';
 import {
-  observeOwnerCapacity, SessionCapacityError,
-  type OwnerCapacityObservation, type SessionCapacityScope, type SessionCapacityState,
+  registrationSource, sessionOwnerLimit, SessionCapacityError,
+  type SessionCapacityScope, type SessionCapacityState,
 } from '../session-capacity.js';
 
 declare const sessionCleanup: unique symbol;
@@ -86,7 +86,8 @@ export interface NativeLiveSessions {
   publishRegisteredSnapshot(
     registration: NativeSessionRegistration, saved: NativeSavedSessions, snapshot: SessionSnapshot,
   ): boolean;
-  register(id: string, replacing: boolean, usage: NativeUsageSource): number;
+  capacity(owner?: string, configuredLimit?: number): SessionCapacityState;
+  register(id: string, replacing: boolean, source: NativeSessionSource): number;
   startUsageSampling(listener: (tick: UsageTick) => void): UsageSubscription;
   stopUsageSampling(subscription: UsageSubscription): void;
   recordUsageSample(tick: UsageTick, history: NativeUsageHistory, now: number): NativeUsageUpdate | null | undefined;
@@ -99,8 +100,8 @@ export interface NativeLiveSessions {
   ): boolean;
   vacancyCurrent(vacancy: NativeSessionVacancy): boolean;
   vacancyPublished(vacancy: NativeSessionVacancy): boolean;
-  publishVacancy(vacancy: NativeSessionVacancy, usage: NativeUsageSource): number | null | undefined;
-  publishNew(vacancy: NativeSessionVacancy, owner: OwnerCapacityObservation | undefined, usage: NativeUsageSource):
+  publishVacancy(vacancy: NativeSessionVacancy, source: NativeSessionSource): number | null | undefined;
+  publishNew(vacancy: NativeSessionVacancy, configuredLimit: number | undefined, source: NativeSessionSource):
     { slot?: number; refusal?: SessionCapacityState };
   releaseVacancy(vacancy: NativeSessionVacancy): boolean;
   claimPaneAdoption(saved: NativeSavedSessions, plan: NativeSavedPaneRestore): NativePaneAdoption | null | undefined;
@@ -111,7 +112,7 @@ export interface NativeLiveSessions {
     adoption: NativePaneAdoption, saved: NativeSavedSessions,
     turn: NativeEffectTurn<PaneAdoptionEffect>, paneCurrent: boolean, mayPublish: boolean,
   ): boolean;
-  publishPaneAdoption(adoption: NativePaneAdoption, saved: NativeSavedSessions, admitted: boolean, usage: NativeUsageSource): number | null | undefined;
+  publishPaneAdoption(adoption: NativePaneAdoption, saved: NativeSavedSessions, admitted: boolean, source: NativeSessionSource): number | null | undefined;
   releasePaneAdoption(adoption: NativePaneAdoption): boolean;
   beginListenerSetup(id: string): { id: number; claim?: NativeSessionListeners } | null | undefined;
   authorizeListenerInstall(listeners: NativeSessionListeners): boolean;
@@ -123,14 +124,12 @@ export interface NativeLiveSessions {
   protectsSavedRecord(id: string): boolean;
   inspectUploads(
     saved: NativeSavedSessions,
-    live: string[],
     probed: string,
     dataDir: string
   ): Promise<NativeUploadInspection>;
   retireUploads(
     claim: NativeSessionCleanup,
     saved: NativeSavedSessions,
-    entries: Array<{ slot: number; workingDir: string; remote: boolean }>,
     inspection: NativeUploadInspection
   ): Promise<void>;
   claimCleanup(id: string, killing: boolean): NativeSessionCleanup | null | undefined;
@@ -193,6 +192,10 @@ export class LiveSessionMap implements Map<string, Session> {
   // references back to the WebServer. Slots and their lifetime come from Rust.
   private readonly projections = new Map<number, Session>();
   private readonly listenerEffects = new Map<number, Promise<void>>();
+
+  capacity(owner?: string): SessionCapacityState {
+    return this.records.capacity(owner, sessionOwnerLimit());
+  }
 
   get size(): number {
     return this.records.size;
@@ -265,7 +268,8 @@ export class LiveSessionMap implements Map<string, Session> {
 
   set(id: string, session: Session): this {
     const previous = this.get(id);
-    this.projections.set(this.records.register(id, previous !== undefined && previous !== session, session.usageSource), session);
+    const slot = this.records.register(id, previous !== undefined && previous !== session, registrationSource(id, session));
+    this.projections.set(slot, session);
     return this;
   }
 
@@ -283,9 +287,10 @@ export class LiveSessionMap implements Map<string, Session> {
       ),
       publish: (session, capacity) => {
         if (session.id !== id) return false;
+        const source = registrationSource(id, session);
         const publication = capacity
-          ? this.records.publishNew(vacancy, observeOwnerCapacity(this, capacity === 'owner' ? session.owner : undefined), session.usageSource)
-          : { slot: this.records.publishVacancy(vacancy, session.usageSource) };
+          ? this.records.publishNew(vacancy, capacity === 'owner' ? sessionOwnerLimit() : undefined, source)
+          : { slot: this.records.publishVacancy(vacancy, source) };
         if ('refusal' in publication && publication.refusal) throw new SessionCapacityError(publication.refusal);
         const slot = publication.slot;
         if (slot == null) return false;
@@ -310,7 +315,7 @@ export class LiveSessionMap implements Map<string, Session> {
         }, effects),
       publish: (session: Session, admitted: boolean) => {
         if (session.id !== id) return false;
-        const slot = this.records.publishPaneAdoption(adoption, saved(), admitted, session.usageSource);
+        const slot = this.records.publishPaneAdoption(adoption, saved(), admitted, registrationSource(id, session));
         if (slot == null) return false;
         this.projections.set(slot, session);
         return true;
@@ -407,14 +412,8 @@ export class LiveSessionMap implements Map<string, Session> {
         return true;
       },
       retireUploads: async (currentSaved, probed, dataDir) => {
-        const workspaces = Array.from(this.projections.values(), (session) => session.workingDir);
-        const inspection = await this.records.inspectUploads(currentSaved(), workspaces, probed, dataDir);
-        const entries = Array.from(this.projections, ([slot, session]) => ({
-          slot,
-          workingDir: session.workingDir,
-          remote: !!session.remote,
-        }));
-        return this.records.retireUploads(claim, currentSaved(), entries, inspection);
+        const inspection = await this.records.inspectUploads(currentSaved(), probed, dataDir);
+        return this.records.retireUploads(claim, currentSaved(), inspection);
       },
       retire: (saved, history) => {
         const publication = this.records.publishRetiringCleanup(claim, saved, history, Date.now());

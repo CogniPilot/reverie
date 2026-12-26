@@ -229,7 +229,7 @@ describe('candidate cleanup retains its original asynchronous subject', () => {
     observe(original, 100);
     observe(successor, 500);
     // Neither the cleanup caller nor a replacement projection supplies usage at deletion.
-    vi.spyOn(original, 'usageSource', 'get').mockReturnValue(successor.usageSource);
+    vi.spyOn(original, 'registrationSource', 'get').mockReturnValue(successor.registrationSource);
     const store = server.store;
     store.setSession(original.id, original.toState());
     const before = store.getGlobalStats();

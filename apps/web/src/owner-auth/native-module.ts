@@ -17,7 +17,6 @@ import type { NativeRebootPlan } from '../web/reboot-restore-registry.js';
 import type { NativeLiveSessions } from '../rust-front/live-session-map.js';
 import type { NativeEffectDriver, NativeEffectTurn } from '../rust-front/session-effects.js';
 import type { NativeRunSummaries } from '../run-summary.js';
-import type { OwnerCapacityObservation, SessionCapacityState } from '../session-capacity.js';
 import type { NativeRuntimeFlights, RestartEvidence } from '../session-restart-policy.js';
 import type { OwnerRestartEffect, OwnerRestartFeedback } from '../session-owner-restart.js';
 import type { NativeViewerRepairs } from '../worker-viewer-reconnect.js';
@@ -963,12 +962,40 @@ export interface NativeUsageUpdate {
   warning?: string | null;
 }
 
-export interface NativeUsageSource {
-  readonly _sessionUsageSource: unique symbol;
+export interface NativeSessionSource {
+  readonly _sessionSource: unique symbol;
+}
+
+interface NativeSessionOrigin {
+  id: string;
+  workingDir?: string;
+  remote: boolean;
+  workerAttachOnly: boolean;
+  historyLimit: number;
+  createdAt: number;
+  parentSessionId?: string;
+  owner?: string;
+}
+
+export interface NativeSessionIdentity {
+  readonly id: string;
+  readonly workingDir: string;
+  readonly createdAt: number;
+  readonly workerAttachOnly: boolean;
+  readonly historyLimit: number;
+  readonly parentSessionId?: string | null;
+  readonly owner?: string | null;
+  readonly parentAgentId?: string | null;
+  readonly childAgentIds: string[];
+  source(): NativeSessionSource;
+  assignOwner(owner?: string): void;
+  assignParentAgent(id?: string): void;
+  addChild(id: string): void;
+  removeChild(id: string): void;
+  clearChildren(): void;
 }
 
 export interface NativeSessionUsage {
-  source(): NativeUsageSource;
   readonly totals: { inputTokens: number; outputTokens: number; totalCost: number };
   readonly totalTokens: number;
   pendingDailyDelta(): { inputTokens: number; outputTokens: number } | null;
@@ -2383,7 +2410,6 @@ interface OfficeModule {
     Promise<{ restarted: boolean; failed?: OwnerRestartEffect | null }>;
   OfficeLiveSessions: new () => NativeLiveSessions;
   OfficeRunSummaries: new () => NativeRunSummaries;
-  officeSessionCapacity(total: number, owner?: OwnerCapacityObservation): SessionCapacityState;
   OfficeSessionListCache: new () => {
     replace(observations: string): void;
     read(scope?: { owner: string; liveIds: string[] }): string | null | undefined;
@@ -2464,6 +2490,7 @@ interface OfficeModule {
   OfficeEmployeeRecoveryDispatch: new () => NativeEmployeeRecoveryDispatch;
   officeExternalAttachmentId(path: string, name: string): string;
   officePublicAttachmentRow(row: string): string;
+  OfficeSessionIdentity: new (config: NativeSessionOrigin, usage?: NativeSessionUsage) => NativeSessionIdentity;
   OfficeSessionClock: new (now: number, restoredActivity?: number) => NativeSessionClock;
   OfficeSessionUsage: new () => NativeSessionUsage;
   OfficeUsageHistory: new (global: string, history?: string) => NativeUsageHistory;
@@ -3215,7 +3242,7 @@ export function nativeOffice(): OfficeModule {
     'officeBoxedProviderEnvironment', 'officeBoxedProviderArguments', 'officeBoxedContainerIncarnation', 'officeBoxedRecoveryPending',
     'officeBoxedRecoveryAdoption', 'officeProjectBoxedRecoveryAdoption',
     'officeBoxedProviderExitLines', 'officeRedactBoxedProviderOutput',
-    'OfficeLiveSessions', 'OfficeRunSummaries', 'officeSessionCapacity', 'officeLightSessionRead', 'OfficeSessionListCache',
+    'OfficeLiveSessions', 'OfficeRunSummaries', 'officeLightSessionRead', 'OfficeSessionListCache',
     'OfficeRuntimeFlights', 'OfficeCreationAdmission', 'OfficeLaunchFlights', 'OfficeEmployeeRuntimeFlights', 'officeEmployeeWakePlan', 'officeEmployeeWakeAttempt',
     'officeRestartEligibility', 'OfficeViewerRepairs', 'OfficeStartupViewerRestore',
     'OfficeSubagentSources', 'officeSubagentFile', 'officeDiscoverSubagentDirectories', 'officeReadSubagentTranscript',
@@ -3236,7 +3263,7 @@ export function nativeOffice(): OfficeModule {
     'officeRunOwnerRestart',
     'OfficeSubmittedPromptTracker', 'officeDeriveSessionTitle',
     'officeMergeUnifiedSessions', 'officeFilterUnifiedSessions', 'officeProjectHistoryIndex', 'OfficeHistoryIndex',
-    'OfficeSessionClock', 'OfficeSessionUsage', 'OfficeUsageHistory',
+    'OfficeSessionIdentity', 'OfficeSessionClock', 'OfficeSessionUsage', 'OfficeUsageHistory',
     'OfficeSessionTerminal', 'OfficeEmployeeRecoveryDispatch', 'OfficeSessionEnvironment', 'OfficeTerminalConnections', 'OfficeSessionWaits', 'officeTerminalControlPolicy', 'OfficeTerminalBuffer', 'OfficeMuxRegistry',
     'officeExternalAttachmentId', 'officePublicAttachmentRow',
     'OfficeSessionOutput',

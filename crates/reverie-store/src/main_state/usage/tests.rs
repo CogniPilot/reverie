@@ -11,27 +11,30 @@ fn delta(input_tokens: f64, output_tokens: f64) -> TokenCounts {
 
 #[test]
 fn sampling_follows_the_current_live_slot_without_double_counting_or_skipping_valid_readings() {
-    use reverie_core::live_sessions::{LiveSessions, RegisteredUsage};
+    use reverie_core::live_sessions::{
+        LiveSessions, RegisteredUsage, SessionIdentity, SessionOrigin,
+    };
+    let source = |id, usage| SessionIdentity::new(vec![id], SessionOrigin::default(), None, usage);
     let mut usage = UsageHistory::read(INITIAL, None).unwrap();
     let mut live = LiveSessions::default();
     let first = RegisteredUsage::default();
     let next = RegisteredUsage::default();
     let invalid = RegisteredUsage::default();
-    let slot = live.register(vec![1], false, first.clone()).unwrap();
+    let slot = live.register(source(1, first.clone()), false).unwrap();
     first.borrow_mut().observe_transcript(Some(2.0), Some(1.0));
     // A repeated registration is still the original tab.
-    assert_eq!(live.register(vec![1], false, next.clone()), Some(slot));
+    assert_eq!(live.register(source(1, next.clone()), false), Some(slot));
     assert_eq!(usage.record_live(&live, 1), (true, None));
     assert_eq!(usage.record_live(&live, 2), (false, None));
     first.borrow_mut().observe_transcript(Some(50.0), None);
-    assert_eq!(live.register(vec![1], true, next.clone()), Some(slot));
+    assert_eq!(live.register(source(1, next.clone()), true), Some(slot));
     next.borrow_mut().observe_transcript(Some(3.0), Some(4.0));
     for _ in 0..11 {
         invalid
             .borrow_mut()
             .observe_transcript(Some(100_000.0), None);
     }
-    live.register(vec![2], false, invalid.clone()).unwrap();
+    live.register(source(2, invalid.clone()), false).unwrap();
     assert_eq!(
         usage.record_live(&live, 3),
         (true, Some(UsageError::InvalidReading))

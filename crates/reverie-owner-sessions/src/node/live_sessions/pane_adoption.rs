@@ -1,5 +1,5 @@
 //! Join the saved pane plan and the one native live-session vacancy.
-use super::{OfficeLiveSessions, OfficeUsageSource};
+use super::{OfficeLiveSessions, OfficeSessionSource};
 use crate::node::main_state::{OfficeSavedPaneRestore, OfficeStateSessions};
 use crate::node::session_effects::drive;
 use napi::{
@@ -151,12 +151,12 @@ impl OfficeLiveSessions {
         adoption: &OfficePaneAdoption,
         saved: &OfficeStateSessions,
         admitted: bool,
-        usage: Option<&OfficeUsageSource>,
+        source: &OfficeSessionSource,
     ) -> Option<u32> {
         adoption.slot.publish(
             &mut self.0,
             admitted && saved.pane_restore_current(&adoption.saved),
-            OfficeUsageSource::counters(usage),
+            source.shared(),
         )
     }
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::live_sessions::test_session;
 
 fn claim() -> (LiveSessions, SessionVacancy, Rebuild) {
     let mut sessions = LiveSessions::default();
@@ -13,7 +14,7 @@ fn start(sessions: &mut LiveSessions, vacancy: &SessionVacancy, rebuild: &mut Re
     );
     assert!(
         sessions
-            .publish_vacancy(vacancy, Default::default())
+            .publish_vacancy(vacancy, test_session(vec![1]))
             .is_some()
     );
 }
@@ -67,11 +68,7 @@ fn changed_registration_or_owner_never_gets_saved_history() {
         }
         if replace {
             assert!(sessions.remove(&[1]).is_some());
-            assert!(
-                sessions
-                    .register(vec![1], false, Default::default())
-                    .is_some()
-            );
+            assert!(sessions.register(test_session(vec![1]), false).is_some());
         }
         assert!(!rebuild.current(&sessions, &vacancy, replace, true));
         assert_eq!(
@@ -112,7 +109,7 @@ fn driver_turns_are_exclusive_ordered_and_bound_to_the_original_plan() {
     assert!(!rebuild.authorize(&registration, &sessions, &vacancy, true, true));
     assert!(
         sessions
-            .publish_vacancy(&vacancy, Default::default())
+            .publish_vacancy(&vacancy, test_session(vec![1]))
             .is_some()
     );
     assert!(rebuild.authorize(&preparation, &sessions, &vacancy, true, true));

@@ -4,7 +4,7 @@
 use nix::unistd::mkdtemp;
 use reverie_core::live_sessions::UploadRetirement;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fs::{self, File, Metadata, OpenOptions},
     io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -144,18 +144,12 @@ impl UploadInspection {
 
     /// Recheck the actual users after inspection. Any new or unobserved
     /// workspace holds the files. Only a current file turn can spend this plan.
-    pub fn detach(
-        self,
-        scope: &UploadRetirement<'_>,
-        workspaces: &HashMap<u32, PathBuf>,
-        saved: &[String],
-    ) -> RetiredUploads {
-        let protected = workspaces.get(&scope.closing_slot()) != Some(&self.probed)
-            || scope.sibling_slots().any(|slot| {
-                workspaces
-                    .get(&slot)
-                    .is_none_or(|dir| !self.separate.contains(dir))
-            })
+    pub fn detach(self, scope: &UploadRetirement<'_>, saved: &[String]) -> RetiredUploads {
+        let protected = scope.closing_workspace().as_deref().map(Path::new)
+            != Some(self.probed.as_path())
+            || scope
+                .sibling_workspaces()
+                .any(|dir| dir.is_none_or(|path| !self.separate.contains(Path::new(&path))))
             || saved
                 .iter()
                 .any(|dir| !self.separate.contains(Path::new(dir)));
@@ -201,24 +195,31 @@ mod tests {
         panic!("missing file-removal turn");
     }
 
+    fn register(live: &mut LiveSessions, id: u16, root: Option<&Path>) {
+        use reverie_core::live_sessions::{SessionIdentity, SessionOrigin};
+        let origin = SessionOrigin {
+            working_dir: root.map(|dir| dir.to_str().unwrap().encode_utf16().collect()),
+            ..Default::default()
+        };
+        let session = SessionIdentity::new(vec![id], origin, None, Default::default());
+        live.register(session, false).unwrap();
+    }
+
     fn retire(root: &Path, sibling: Option<PathBuf>, saved: &[String]) -> RetiredUploads {
         let mut live = LiveSessions::default();
-        let slot = live.register(vec![1], false, Default::default()).unwrap();
-        let mut paths = HashMap::from([(slot, root.to_owned())]);
+        register(&mut live, 1, Some(root));
         if let Some(other) = sibling {
-            let second = live.register(vec![2], false, Default::default()).unwrap();
-            paths.insert(second, other);
+            register(&mut live, 2, Some(&other));
         }
         let claim = live.claim_cleanup(vec![1], true).unwrap();
         file_turn(&mut live, &claim);
-        let scope = live.take_upload_retirement(&claim).unwrap();
-        let observed = paths
-            .values()
-            .cloned()
+        let observed = live
+            .upload_workspaces()
+            .map(PathBuf::from)
             .chain(saved.iter().map(PathBuf::from));
-        UploadInspection::inspect(root, &root.join("data"), observed)
-            .unwrap()
-            .detach(&scope, &paths, saved)
+        let inspection = UploadInspection::inspect(root, &root.join("data"), observed).unwrap();
+        let scope = live.take_upload_retirement(&claim).unwrap();
+        inspection.detach(&scope, saved)
     }
 
     #[test]
@@ -260,25 +261,27 @@ mod tests {
         let dir = tree.0.join(NAMES[0]);
         fs::create_dir(&dir).unwrap();
         let mut live = LiveSessions::default();
-        let paths = HashMap::from([1, 2].map(|id| {
-            (
-                live.register(vec![id], false, Default::default()).unwrap(),
-                tree.0.clone(),
+        register(&mut live, 1, Some(&tree.0));
+        register(&mut live, 2, Some(&tree.0));
+        let inspect = || {
+            UploadInspection::inspect(
+                &tree.0,
+                &tree.0,
+                live.upload_workspaces().map(PathBuf::from),
             )
-        }));
-        let inspect =
-            || UploadInspection::inspect(&tree.0, &tree.0, paths.values().cloned()).unwrap();
+            .unwrap()
+        };
         let (first, second) = (inspect(), inspect());
         let [a, b] = [1, 2].map(|id| live.claim_cleanup(vec![id], true).unwrap());
         file_turn(&mut live, &a);
         let scope = live.take_upload_retirement(&a).unwrap();
         assert!(scope.needs_workspace(&[2]));
-        first.detach(&scope, &paths, &[]).discard();
+        first.detach(&scope, &[]).discard();
         assert!(dir.is_dir());
         file_turn(&mut live, &b);
         let scope = live.take_upload_retirement(&b).unwrap();
         assert!(!scope.needs_workspace(&[1]));
-        second.detach(&scope, &paths, &[]).discard();
+        second.detach(&scope, &[]).discard();
         assert!(!dir.exists());
     }
 
@@ -289,16 +292,16 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         for closing in [tree.0.clone(), tree.0.join("changed")] {
             let mut live = LiveSessions::default();
-            let slot = live.register(vec![1], false, Default::default()).unwrap();
+            register(&mut live, 1, Some(&closing));
             if closing == tree.0 {
-                live.register(vec![2], false, Default::default()).unwrap();
+                register(&mut live, 2, None);
             }
             let claim = live.claim_cleanup(vec![1], true).unwrap();
             file_turn(&mut live, &claim);
             let scope = live.take_upload_retirement(&claim).unwrap();
             UploadInspection::inspect(&tree.0, &tree.0, [])
                 .unwrap()
-                .detach(&scope, &HashMap::from([(slot, closing)]), &[])
+                .detach(&scope, &[])
                 .discard();
             assert!(dir.is_dir());
         }
@@ -324,20 +327,18 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         for replace in [false, true] {
             let mut live = LiveSessions::default();
-            let slot = live.register(vec![1], false, Default::default()).unwrap();
+            register(&mut live, 1, Some(&tree.0));
             let claim = live.claim_cleanup(vec![1], true).unwrap();
             file_turn(&mut live, &claim);
             let inspection = UploadInspection::inspect(&tree.0, &tree.0, []).unwrap();
-            let mut paths = HashMap::from([(slot, tree.0.clone())]);
             if replace {
                 fs::rename(&dir, tree.0.join("earlier")).unwrap();
                 fs::create_dir(&dir).unwrap();
             } else {
-                let arrival = live.register(vec![2], false, Default::default()).unwrap();
-                paths.insert(arrival, tree.0.clone());
+                register(&mut live, 2, Some(&tree.0));
             }
             let scope = live.take_upload_retirement(&claim).unwrap();
-            inspection.detach(&scope, &paths, &[]).discard();
+            inspection.detach(&scope, &[]).discard();
             assert!(dir.is_dir());
         }
     }

@@ -1,6 +1,6 @@
 //! Restore a surviving pane through one original live-session vacancy.
 use super::{
-    LiveSessions, RegisteredUsage, SessionVacancy,
+    LiveSessions, SessionIdentity, SessionVacancy,
     effects::{Driver, Sequence, Turn},
 };
 
@@ -90,14 +90,14 @@ impl PaneAdoption {
         &self,
         sessions: &mut LiveSessions,
         admitted: bool,
-        usage: RegisteredUsage,
+        session: std::rc::Rc<SessionIdentity>,
     ) -> Option<u32> {
         if self.effects.next() != Some(AdoptionEffect::Listen)
             || !self.unregistered(sessions, admitted)
         {
             return None;
         }
-        sessions.publish_vacancy(&self.vacancy, usage)
+        sessions.publish_vacancy(&self.vacancy, session)
     }
 
     pub fn release(&self, sessions: &mut LiveSessions) -> bool {
@@ -119,6 +119,7 @@ impl PaneAdoption {
 #[cfg(test)]
 mod tests {
     use super::{AdoptionEffect::*, *};
+    use crate::live_sessions::test_session;
 
     #[test]
     fn applies_saved_history_before_adopting_and_observes_the_same_published_slot() {
@@ -128,7 +129,7 @@ mod tests {
         assert!(PaneAdoption::claim(&mut sessions, vec![1], true).is_none());
         assert!(
             adoption
-                .publish(&mut sessions, true, Default::default())
+                .publish(&mut sessions, true, test_session(vec![1]))
                 .is_none()
         );
         assert_eq!(
@@ -139,12 +140,12 @@ mod tests {
         assert_eq!(adoption.next_effect(&sessions, true, true), Some(Publish));
         assert!(
             adoption
-                .publish(&mut sessions, false, Default::default())
+                .publish(&mut sessions, false, test_session(vec![1]))
                 .is_none()
         );
         assert!(
             adoption
-                .publish(&mut sessions, true, Default::default())
+                .publish(&mut sessions, true, test_session(vec![1]))
                 .is_some()
         );
         assert!(!adoption.unregistered(&sessions, true));
@@ -165,7 +166,7 @@ mod tests {
         assert_eq!(adoption.next_effect(&sessions, true, false), None);
         assert!(
             adoption
-                .publish(&mut sessions, true, Default::default())
+                .publish(&mut sessions, true, test_session(vec![1]))
                 .is_none()
         );
         assert!(adoption.release(&mut sessions));
@@ -178,13 +179,10 @@ mod tests {
         let adoption = &mut PaneAdoption::claim(&mut sessions, vec![1], false).unwrap();
         assert_eq!(adoption.next_effect(&sessions, true, true), Some(Publish));
         let slot = adoption
-            .publish(&mut sessions, true, Default::default())
+            .publish(&mut sessions, true, test_session(vec![1]))
             .unwrap();
         assert_eq!(adoption.next_effect(&sessions, true, false), Some(Listen));
-        assert_eq!(
-            sessions.register(vec![1], true, Default::default()),
-            Some(slot)
-        );
+        assert_eq!(sessions.register(test_session(vec![1]), true), Some(slot));
         assert!(!adoption.registered(&sessions, true));
         assert_eq!(adoption.next_effect(&sessions, true, false), None);
         assert!(!adoption.release(&mut sessions));
@@ -202,7 +200,7 @@ mod tests {
         assert!(adoption.authorize(&publish, &sessions, true, true));
         assert!(
             adoption
-                .publish(&mut sessions, true, Default::default())
+                .publish(&mut sessions, true, test_session(vec![1]))
                 .is_some()
         );
 
