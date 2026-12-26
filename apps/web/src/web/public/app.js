@@ -10662,7 +10662,17 @@ class ReverieApp {
 
   async closeSession(sessionId, killMux = true) {
     // Already on its way out (a repeated click, the mux panel racing the tab).
-    if (this._closingSessions.has(sessionId)) return;
+    if (this._closingSessions.has(sessionId)) return false;
+    // A lost reply still owns the close until the follow-up read settles.
+    this._closingSessions.add(sessionId);
+    try {
+      return await this._closeSessionOnce(sessionId, killMux);
+    } finally {
+      this._closingSessions.delete(sessionId);
+    }
+  }
+
+  async _closeSessionOnce(sessionId, killMux) {
     // The tab goes FIRST and the server is asked after. The kill takes the server
     // a few hundred ms (SIGTERM grace, the process tree, tmux), and a tab that sat
     // there that long after "Kill" read as a click that did nothing. A refused
@@ -10680,7 +10690,6 @@ class ReverieApp {
     // sessionOrder entry (often not tiled, which would collapse the grid).
     const grid = this._tileGrid;
     const tileNeighborId = grid?.has(sessionId) ? window.ReverieTileGrid.tileNeighbor(grid.ids, sessionId) : null;
-    this._closingSessions.add(sessionId);
     let res = null;
     try {
       // The same teardown the SSE event runs (split pane, tile, detached window,
@@ -10716,8 +10725,6 @@ class ReverieApp {
     } catch (err) {
       // `res` stays null: handled below like a delete that got no answer.
       console.warn('[closeSession] close failed:', err);
-    } finally {
-      this._closingSessions.delete(sessionId);
     }
 
     // 404: already gone (closed from another tab or device), which is what was asked.
@@ -10739,7 +10746,7 @@ class ReverieApp {
       } else {
         this.showToast('Tab hidden, tmux still running', 'info');
       }
-      return;
+      return true;
     }
 
     // Still on the server (or the server is unreachable, in which case the resync
@@ -10754,6 +10761,7 @@ class ReverieApp {
       this.renderSessionTabs();
     }
     this.showToast('Failed to close session', 'error');
+    return false;
   }
 
   // Request confirmation before closing a session

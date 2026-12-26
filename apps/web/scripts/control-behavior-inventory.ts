@@ -3,6 +3,7 @@ import { lstatSync, readFileSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { Script } from 'node:vm';
 import ts from 'typescript';
 
 export interface Declaration {
@@ -10,6 +11,8 @@ export interface Declaration {
   file: string;
   owner: string;
   kind: 'control' | 'detection-gap';
+  /** A resolved local script only qualifies through its own controls. */
+  requires?: string[];
   detail: string;
 }
 
@@ -223,7 +226,7 @@ export function scanJavaScript(file: string, text: string): Declaration[] {
 }
 
 /** Static HTML only. Scripts and template-generated controls require separate source inspection. */
-export function scanHtml(file: string, text: string): Declaration[] {
+export function scanHtml(file: string, text: string, scripts?: ReadonlyMap<string, Declaration[]>): Declaration[] {
   const html = text.replace(/<!--[\s\S]*?-->/g, '').replace(/<script\b[\s\S]*?<\/script\s*>/gi, '');
   const declarations: Declaration[] = [];
   const seen = new Map<string, number>();
@@ -243,27 +246,63 @@ export function scanHtml(file: string, text: string): Declaration[] {
     seen.set(key, count);
     declarations.push({ id: `${key}::${count}`, file, owner: 'html', kind: 'control', detail: markup });
   }
+  // Only pages at the served public root can use the Office's root base tag.
+  const bases = html.match(/<base\b[^>]*>/gi) ?? [];
+  const siblingBase =
+    bases.length === 0 ||
+    (bases.length === 1 && bases[0] === '<base href="/">' && /^src\/web\/public\/[^/]+\.html?$/.test(file));
   let inline = 0;
   for (const match of text.replace(/<!--[\s\S]*?-->/g, '').matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi)) {
     const src = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(match[1])?.[1];
-    if (src)
+    if (src) {
+      // Follow only a literal deferred sibling from the reviewed inventory. A different
+      // base URL, inline body, extra attribute or repeated dependency stays unresolved.
+      const literal = /^\s+defer\s+src="([\w-]+\.js)"\s*$/.exec(match[1]);
+      const sibling = file.slice(0, file.lastIndexOf('/') + 1) + src;
+      const controls = literal && !match[2].trim() && siblingBase ? scripts?.get(sibling) : undefined;
+      const id = `${file}::external-script::${src}`;
+      const previous = declarations.find((entry) => entry.id === id);
+      if (previous) {
+        previous.kind = 'detection-gap';
+        delete previous.requires;
+      }
       declarations.push({
-        id: `${file}::external-script::${src}`,
+        id,
         file,
         owner: 'html',
-        kind: 'detection-gap',
+        ...(controls?.length && !previous
+          ? { kind: 'control' as const, requires: controls.map((control) => control.id) }
+          : { kind: 'detection-gap' as const }),
         detail: `Script dependency; review its coverage against the scoped source list: ${src}`,
       });
-    else declarations.push(...scanJavaScript(`${file}#inline-${++inline}`, match[2]));
+    } else declarations.push(...scanJavaScript(`${file}#inline-${++inline}`, match[2]));
   }
   return declarations.sort((a, b) => a.id.localeCompare(b.id));
 }
 
 export function scanSources(root: string, sources: string[]): Declaration[] {
-  return sources.flatMap((file) => {
+  const scripts = new Map<string, Declaration[]>();
+  const scanned = new Map<string, Declaration[]>();
+  const pages = new Map<string, string>();
+  for (const file of sources) {
     const text = readFileSync(join(root, file), 'utf8');
-    return /\.html?$/i.test(file) ? scanHtml(file, text) : scanJavaScript(file, text);
-  });
+    if (/\.html?$/i.test(file)) {
+      pages.set(file, text);
+      continue;
+    }
+    const declarations = scanJavaScript(file, text);
+    scanned.set(file, declarations);
+    if (!file.endsWith('.js') || !declarations.length || declarations.some((entry) => entry.kind !== 'control'))
+      continue;
+    try {
+      new Script(text, { filename: file }); // Parse as a classic script without executing it.
+      scripts.set(file, declarations);
+    } catch {
+      // A parse failure can still produce a partial TypeScript syntax tree.
+    }
+  }
+  for (const [file, text] of pages) scanned.set(file, scanHtml(file, text, scripts));
+  return sources.flatMap((file) => scanned.get(file) ?? []);
 }
 
 function tokens(text: string): string {
@@ -589,8 +628,18 @@ export function validateManifest(
       }
     }
     if (!mapping.remaining.trim()) errors.push(`Mapping lacks remaining state gaps: ${mapping.declaration}`);
-    if (actual.get(mapping.declaration)?.kind !== 'control')
+    const declaration = actual.get(mapping.declaration);
+    if (declaration?.kind !== 'control')
       errors.push(`Unresolved declaration cannot carry a scenario link: ${mapping.declaration}`);
+    for (const required of declaration?.requires ?? []) {
+      const child = manifest.mappings.find((entry) => entry.declaration === required);
+      if (
+        !Array.isArray(child?.scenarios) ||
+        !Array.isArray(mapping.scenarios) ||
+        !child.scenarios.some((id) => mapping.scenarios.includes(id))
+      )
+        errors.push(`Script dependency lacks a shared control scenario: ${mapping.declaration} -> ${required}`);
+    }
   }
   return errors;
 }

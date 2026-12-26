@@ -2532,6 +2532,7 @@ Object.assign(ReverieApp.prototype, {
     const session = this.sessions.get(sessionId);
     if (!session) return;
 
+    this.resetRunSummary();
     this.editingSessionId = sessionId;
 
     // Per-tab pop-out override state (see _tabDetachOverrides above).
@@ -2880,7 +2881,7 @@ Object.assign(ReverieApp.prototype, {
 
     // Load run summary data when switching to summary tab
     if (tabName === 'summary' && this.editingSessionId) {
-      this.loadRunSummary(this.editingSessionId);
+      return this.refreshRunSummary();
     }
   },
 

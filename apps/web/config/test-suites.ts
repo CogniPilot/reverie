@@ -45,6 +45,7 @@ export const BROWSER_TEST_GLOBS = [
   'test/company-resource-layout.browser.test.ts',
   'test/office-server.browser.test.ts',
   'test/office-owner-controls.browser.test.ts',
+  'test/session-controls.browser.test.ts',
   'test/office-retirement.browser.test.ts',
   'test/approvals-held-layout.browser.test.ts',
   'test/terminal-input-recovery.browser.test.ts',

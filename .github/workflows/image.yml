@@ -515,6 +515,7 @@ jobs:
               apps/web/test/company-resource-layout.browser.test.ts \
               apps/web/test/office-server.browser.test.ts \
               apps/web/test/office-owner-controls.browser.test.ts \
+              apps/web/test/session-controls.browser.test.ts \
               apps/web/test/approvals-held-layout.browser.test.ts \
               apps/web/test/terminal-input-recovery.browser.test.ts \
               apps/web/test/state-publication-status.browser.test.ts \

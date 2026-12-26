@@ -71,6 +71,51 @@ function fixture() {
   return { root, manifest, declarations };
 }
 
+it('qualifies a local script only through shared scenarios for all of its inventoried controls', () => {
+  const { root, manifest, declarations } = fixture();
+  const page = 'src/web/public/index.html';
+  writeFileSync(join(root, page), '<base href="/"><script defer src="panel.js"></script>');
+  manifest.sources = discoverInventorySources(root);
+  const script = page + '::external-script::panel.js';
+  const found = scanSources(root, manifest.sources);
+  expect(found.find((entry) => entry.id === script)?.requires).toEqual([declarations[0].id]);
+  manifest.mappings.push({ ...manifest.mappings[0], declaration: script });
+  expect(validateManifest(root, manifest, found)).toEqual([]);
+  manifest.mappings.shift();
+  manifest.gaps.push({ declaration: declarations[0].id, reason: 'Unqualified child' });
+  manifest.gapBudget = 1;
+  expect(validateManifest(root, manifest, found)).toContain(
+    'Script dependency lacks a shared control scenario: ' + script + ' -> ' + declarations[0].id
+  );
+});
+
+it('leaves ambiguous, indirect, empty, invalid and partially inventoried scripts unresolved', () => {
+  const { root } = fixture();
+  const page = 'src/web/public/index.html';
+  const local = '<script defer src="panel.js"></script>';
+  function unresolved(markup: string) {
+    writeFileSync(join(root, page), markup);
+    const scripts = scanSources(root, [page, 'src/web/public/panel.js']).filter((entry) => entry.file === page);
+    expect(scripts.length).toBeGreaterThan(0);
+    expect(scripts.every((entry) => entry.kind === 'detection-gap' && !entry.requires)).toBe(true);
+  }
+  for (const markup of [
+    local + local,
+    '<base href="/elsewhere/">' + local,
+    '<base href="/"><base href="/">' + local,
+    local.replace('defer', 'async'),
+    local.replace('panel.js', 'missing.js'),
+    local.replace('panel.js', '../panel.js'),
+    local.replace('panel.js', 'https://example.invalid/panel.js'),
+    local.replace('></script>', '>ignored()</script>'),
+  ])
+    unresolved(markup);
+  for (const body of ['void 0;', source + ' {', source + ' el(dynamicTag);']) {
+    writeFileSync(join(root, 'src/web/public/panel.js'), body);
+    unresolved(local);
+  }
+});
+
 it('checks the reviewed real source manifest without claiming its existing gaps are covered', () => {
   const root = resolve(import.meta.dirname, '..');
   const manifest = JSON.parse(readFileSync(join(root, 'config/control-behavior-manifest.json'), 'utf8')) as Manifest;

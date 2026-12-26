@@ -6668,13 +6668,14 @@ Object.assign(ReverieApp.prototype, {
       return;
     }
 
-    let html = '';
+    const fragment = document.createDocumentFragment();
     for (const muxSession of this.muxSessions) {
+      const { sessionId } = muxSession;
       const stats = muxSession.stats || { memoryMB: 0, cpuPercent: 0, childCount: 0 };
 
       // Look up rich session data by sessionId
-      const session = this.sessions.get(muxSession.sessionId);
-      const status = session ? session.status : 'unknown';
+      const session = this.sessions.get(sessionId);
+      const status = session?.status || 'unknown';
       const isWorking = session ? session.isWorking : false;
 
       // Status badge
@@ -6718,27 +6719,38 @@ Object.assign(ReverieApp.prototype, {
         modelHtml = `<span class="monitor-model-badge ${modelShort}">${modelShort}</span>`;
       }
 
-      const sid = escapeHtml(JSON.stringify(muxSession.sessionId));
-      html += `
-        <div class="process-item process-item-clickable" onclick="app.selectSession(${sid})" title="Switch to session">
-          <span class="monitor-status-badge ${statusClass}">${statusLabel}</span>
+      const row = document.createElement('div');
+      row.className = 'process-item process-item-clickable';
+      row.title = 'Switch to session';
+      row.addEventListener('click', () => this.selectSession(sessionId));
+      row.innerHTML = `
+          <span class="monitor-status-badge ${statusClass}">${escapeHtml(statusLabel)}</span>
           <div class="process-info">
             <div class="process-name">${modelHtml} ${escapeHtml(muxSession.name || muxSession.muxName)}</div>
             <div class="process-meta">
               ${tokenHtml}
               ${costHtml}
-              <span class="process-stat memory">${stats.memoryMB}MB</span>
-              <span class="process-stat cpu">${stats.cpuPercent}%</span>
+              <span class="process-stat memory">${escapeHtml(String(stats.memoryMB))}MB</span>
+              <span class="process-stat cpu">${escapeHtml(String(stats.cpuPercent))}%</span>
             </div>
           </div>
-          <div class="process-actions">
-            <button class="btn-toolbar btn-sm btn-danger" onclick="event.stopPropagation(); app.killMuxSession(${sid})" title="Kill session">Kill</button>
-          </div>
-        </div>
       `;
+      const actions = document.createElement('div');
+      actions.className = 'process-actions';
+      const kill = document.createElement('button');
+      kill.className = 'btn-toolbar btn-sm btn-danger';
+      kill.type = 'button';
+      kill.title = 'Kill session';
+      kill.textContent = 'Kill';
+      kill.addEventListener('click', event => {
+        event.stopPropagation();
+        this.killMuxSession(muxSession);
+      });
+      actions.append(kill);
+      row.append(actions);
+      fragment.append(row);
     }
-
-    body.innerHTML = html;
+    body.replaceChildren(fragment);
   },
 
   renderMonitorSubagents() {
@@ -6784,19 +6796,17 @@ Object.assign(ReverieApp.prototype, {
     body.innerHTML = html;
   },
 
-  async killMuxSession(sessionId) {
-    if (!confirm('Kill this mux session?')) return;
-
+  async killMuxSession(target) {
+    if (!this.muxSessions.includes(target) || !confirm('Kill this mux session?')) return;
     try {
-      // Use closeSession to properly clean up both the session tab and tmux process
-      // (closeSession handles its own toast messaging)
-      await this.closeSession(sessionId, true);
+      // closeSession reconciles a missing reply. Never retry a destructive request here.
+      if (!await this.closeSession(target.sessionId, true)) return;
     } catch (err) {
-      // Fallback: kill mux directly if session cleanup fails
-      try { await fetch(`/api/mux-sessions/${sessionId}`, { method: 'DELETE' }); } catch (_ignored) {}
-      this.showToast('Tmux session killed', 'success');
+      this.showToast('Could not confirm session closure', 'error');
+      return;
     }
-    this.muxSessions = this.muxSessions.filter(s => s.sessionId !== sessionId);
+    // An intervening refresh can replace the row, even under the same ID.
+    this.muxSessions = this.muxSessions.filter(session => session !== target);
     this.renderMuxSessions();
   },
 

@@ -107,14 +107,16 @@
   "scenarios": {
     "mux.metadata.original-repair-readback": {
       "test": "test/state-publication-status.browser.test.ts",
-      "title": "reconciles actual mux metadata independently after a lost reply and ignores an older repair acknowledgement",
+      "title": "reconciles a Rust owner mux incident after a lost HTTP reply and ignores an older acknowledgement",
       "assertions": [
         "expect(denied.status()).toBe(401)",
-        "expect(metadataPublications()).toBe(beforeRefusals)",
+        "expect(repair).not.toHaveBeenCalled()",
+        "expect(manager.getMuxMetadataPublicationStatus()).toEqual(first)",
         "await phone.getByRole('button', { name: 'Reconcile current metadata', exact: true }).click()",
         "expect(writes).toBe(1)",
         "await phone.getByRole('button', { name: 'Refresh metadata status', exact: true }).click()",
         "expect(writes).toBe(1)",
+        "expect(repair).toHaveBeenCalledTimes(repairCallsBeforeRetry + 1)",
         "expect(manager.getMuxMetadataPublicationStatus()).toEqual(latest)",
         "expect(await phone.locator('#mainStatePublicationNotice').isVisible()).toBe(true)",
         "expect(writes).toBe(3)"
@@ -1309,21 +1311,90 @@
     },
     "cpu-limit.apply": {
       "test": "test/chat-app-dom.test.ts",
-      "title": "lets the owner set how much CPU the employees may use from the CPU meter, and marks it on the bar",
+      "title": "lets the owner set an employee CPU limit independently of the host load",
       "assertions": [
         "expect([range.min, range.max, range.value]).toEqual(['1', '32', '32'])",
         "expect(dialog.querySelector('.ca-cpu-value')?.textContent).toBe('Employees may use 24 of 32 CPUs (75%)')",
         "expect(ceiling.puts![0]).toMatchObject({ expectedRevision: null, scope: 'all-employees', cpuCores: 24 })",
+        "expect(chip().getAttribute('aria-label')).toBe('Host CPU load 93%. Employee CPU limit 24 of 32 CPUs (75%)')",
+        "expect(bar.style.getPropertyValue('--v')).toBe('93%')",
         "expect(ceiling.puts![1]).toMatchObject({ expectedRevision: ceiling.puts![0]!.revision, cpuCores: null })",
         "expect(dialog.querySelector('.ca-form-error')?.textContent).toContain('DOCKER_RESOURCE_PROBE_DEADLINE')"
       ],
-      "outcome": "The slider names the CPUs chosen; Apply sends that choice against the decision on record, all CPUs as no limit, and a refusal is shown with its code."
+      "outcome": "The owner can set or remove the employee limit against the recorded revision, see a refusal code and distinguish the limit from measured host load."
     },
     "cpu-limit.close": {
       "test": "test/chat-app-dom.test.ts",
-      "title": "lets the owner set how much CPU the employees may use from the CPU meter, and marks it on the bar",
+      "title": "lets the owner set an employee CPU limit independently of the host load",
       "assertions": ["expect(dialog.open).toBe(false)", "expect(ceiling.puts).toHaveLength(2)"],
       "outcome": "Close dismisses the dialog and sends nothing."
+    },
+    "session.auto-clear": {
+      "test": "test/session-controls.browser.test.ts",
+      "title": "saves and reloads the four independent context auto-clear preferences",
+      "assertions": [
+        "expect(await controls.count()).toBe(4)",
+        "expect(await state()).toEqual([true, false, false, false])",
+        "await controls.nth(index).setChecked(value)",
+        "expect(saved.ok()).toBe(true)",
+        "expect(saved.request().postDataJSON().notificationPreferences.eventTypes.respawn_cycle).toEqual({ enabled, browser, push, audio, })",
+        "await page.reload({ waitUntil: 'domcontentloaded' })",
+        "expect(await state()).toEqual(flags)"
+      ],
+      "outcome": "The four context auto-clear switches persist independently in the settings request and after reloading the owner console."
+    },
+    "session.summary-download": {
+      "test": "test/session-controls.browser.test.ts",
+      "title": "opens Limits and downloads only the summary for the selected tab",
+      "assertions": [
+        "expect(loaded).toBe(true)",
+        "await page.locator('#sessionOptionsModal [data-tab=\"limits\"]').click()",
+        "expect(await page.locator('#limits-tab').isVisible()).toBe(true)",
+        "expect(await page.locator('#context-tab').isVisible()).toBe(false)",
+        "await page.getByRole('button', { name: 'Export JSON' }).click()",
+        "expect(JSON.parse(await readFile(await download.path(), 'utf8'))).toEqual(summary('second'))",
+        "expect(await page.locator('a[download^=\"run-summary-\"]').count()).toBe(0)"
+      ],
+      "outcome": "The browser loads the deferred summary script, switches the visible settings section and saves the selected session’s JSON through a temporary download link."
+    },
+    "session.summary-refresh": {
+      "test": "test/session-controls.browser.test.ts",
+      "title": "discards a late summary after switching tabs and clears data on a failed refresh",
+      "assertions": [
+        "await options('second')",
+        "await first",
+        "expect(await active()).toBe('second')",
+        "expect(await active()).toBeNull()",
+        "expect(await page.locator('#runSummarySessionInfo').textContent()).toBe('')"
+      ],
+      "outcome": "A stale response cannot replace the new selection. A failed refresh clears the export and its session label."
+    },
+    "session.mux-close": {
+      "test": "test/session-controls.browser.test.ts",
+      "title": "keeps a refused mux close visible and targets only the confirmed row",
+      "assertions": [
+        "await kill.click()",
+        "expect(requests).toEqual([])",
+        "expect(requests).toEqual(['DELETE', 'GET'])",
+        "expect(await ids()).toEqual(['first', 'second'])",
+        "await expect.poll(ids).toEqual(['second'])",
+        "expect(requests).toEqual(['DELETE', 'GET', 'DELETE'])",
+        "expect(await page.evaluate(() => (window as unknown as ControlWindow).selectedTab)).toBeUndefined()"
+      ],
+      "outcome": "Cancel sends nothing, refusal retains both rows, and an accepted close removes only its target without selecting a tab."
+    },
+    "terminal.input-recovery": {
+      "test": "test/terminal-input-recovery.browser.test.ts",
+      "title": "leaves the original input held when the Office still owns an in-flight operation",
+      "assertions": [
+        "await expect.poll(() => f.requests).toEqual([{ method: 'GET', path: '/api/sessions/held-session' },{ method: 'GET', path: '/api/sessions/held-session/input-hold' },])",
+        "await recover.click()",
+        "expect(await recover.isEnabled()).toBe(true)",
+        "expect(f.requests).toEqual([...automatic, ...automatic])",
+        "expect(await page.locator('#inputRecoveryBar').isVisible()).toBe(true)",
+        "expect(await page.locator('#cjkInput').inputValue()).toBe('Preserve this unsent draft')"
+      ],
+      "outcome": "Automatic and manual recovery both preserve the draft and only read status while the original input is in flight."
     }
   },
   "mappings": [
@@ -1850,6 +1921,56 @@
       "declaration": "src/web/public/chat-app.js::ReverieChatApp.openCpuLimit::close::button:Close CPU limit",
       "scenarios": ["cpu-limit.close"],
       "remaining": "Actual DOM module actions against the chat-app harness and its synthetic CPU limit API only. The office route and its kernel write are covered by test/docker-pool-cpu-ceiling.test.ts; real browser layout is not."
+    },
+    {
+      "declaration": "src/web/public/index.html::external-script::run-summary-ui.js",
+      "scenarios": ["session.summary-download", "session.summary-refresh"],
+      "remaining": "Markdown, large histories and the native tracker are outside this Chromium check with synthetic summaries."
+    },
+    {
+      "declaration": "src/web/public/index.html::html::button:7c03773085d9::1",
+      "scenarios": ["session.summary-download", "session.summary-refresh"],
+      "remaining": "Markdown, large histories and the native tracker are outside this Chromium check with synthetic summaries."
+    },
+    {
+      "declaration": "src/web/public/index.html::html::button:95870dd67a7e::1",
+      "scenarios": ["session.summary-download"],
+      "remaining": "Saving and enforcing numeric limits are outside this navigation check."
+    },
+    {
+      "declaration": "src/web/public/index.html::html::input:eventAutoClearAudio::1",
+      "scenarios": ["session.auto-clear"],
+      "remaining": "Platform permission prompts, device delivery and cross-device sync remain untested."
+    },
+    {
+      "declaration": "src/web/public/index.html::html::input:eventAutoClearBrowser::1",
+      "scenarios": ["session.auto-clear"],
+      "remaining": "Platform permission prompts, device delivery and cross-device sync remain untested."
+    },
+    {
+      "declaration": "src/web/public/index.html::html::input:eventAutoClearEnabled::1",
+      "scenarios": ["session.auto-clear"],
+      "remaining": "Platform permission prompts, device delivery and cross-device sync remain untested."
+    },
+    {
+      "declaration": "src/web/public/index.html::html::input:eventAutoClearPush::1",
+      "scenarios": ["session.auto-clear"],
+      "remaining": "Platform permission prompts, device delivery and cross-device sync remain untested."
+    },
+    {
+      "declaration": "src/web/public/panels-ui.js::_renderMuxSessionsImmediate::kill::button:[binding label]",
+      "scenarios": ["session.mux-close"],
+      "remaining": "The session responses are simulated. Live process teardown and worker reconnection need separate qualification."
+    },
+    {
+      "declaration": "src/web/public/run-summary-ui.js::downloadFile::a::a:[binding label]",
+      "scenarios": ["session.summary-download", "session.summary-refresh"],
+      "remaining": "Markdown, large histories and the native tracker are outside this Chromium check with synthetic summaries."
+    },
+    {
+      "declaration": "src/web/public/app.js::ReverieApp._renderInputRecoveryBanner::recover::button:[binding label]",
+      "scenarios": ["terminal.input-recovery"],
+      "remaining": "This scenario covers an in-flight operation. Reconnection, completed releases and multi-device races need separate qualification."
     }
   ],
   "gaps": [
@@ -3706,10 +3827,6 @@
       "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: reboot-restore-ui.js"
     },
     {
-      "declaration": "src/web/public/index.html::external-script::run-summary-ui.js",
-      "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: run-summary-ui.js"
-    },
-    {
       "declaration": "src/web/public/index.html::external-script::sanitize-html.js",
       "reason": "Detection gap: Script dependency; review its coverage against the scoped source list: sanitize-html.js"
     },
@@ -4119,10 +4236,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::button:7afb5d828dc7::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:7c03773085d9::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -5191,22 +5304,6 @@
     },
     {
       "declaration": "src/web/public/index.html::html::input:eventQuestionPush::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:eventAutoClearAudio::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:eventAutoClearBrowser::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:eventAutoClearEnabled::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::input:eventAutoClearPush::1",
       "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     },
     {
@@ -6742,10 +6839,6 @@
       "reason": "No reviewed declaration-to-scenario behavioral contract; discovered source does not qualify this control."
     },
     {
-      "declaration": "src/web/public/panels-ui.js::_renderMuxSessionsImmediate::inline::embedded-control-markup:8f61de54ebce",
-      "reason": "Detection gap: embedded-control-markup:8f61de54ebce"
-    },
-    {
       "declaration": "src/web/public/panels-ui.js::_renderSubagentPanelImmediate::inline::embedded-control-markup:27bcee7d6eb6",
       "reason": "Detection gap: embedded-control-markup:27bcee7d6eb6"
     },
@@ -6975,10 +7068,6 @@
     },
     {
       "declaration": "src/web/public/readmymind-ui.js::_rmmRender::row::button:[binding label]",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; discovered source does not qualify this control."
-    },
-    {
-      "declaration": "src/web/public/run-summary-ui.js::downloadFile::a::a:[binding label]",
       "reason": "No reviewed declaration-to-scenario behavioral contract; discovered source does not qualify this control."
     },
     {
@@ -7332,16 +7421,12 @@
     {
       "declaration": "src/web/public/index.html::external-script::docker-employee-recovery.js",
       "reason": "Detection gap: script dependency. The shipped dependency and actual module DOM initialization are checked by docker-recovery.script-dependency; real browser startup remains separately required."
-    },
-    {
-      "declaration": "src/web/public/index.html::html::button:95870dd67a7e::1",
-      "reason": "No reviewed declaration-to-scenario behavioral contract; screenshot or test-file existence does not qualify this control."
     }
   ],
-  "gapBudget": 1371,
+  "gapBudget": 1362,
   "limitations": [
     "This source ratchet recognizes named button/el/literalText/createElement constructors, static HTML tags and inline JavaScript. It is not an exhaustive JavaScript renderer analysis. Static explicitly focusable role=separator handles are inventoried as controls; other structural or runtime-generated roles remain outside this recognition.",
-    "Dynamic labels/tags, embedded markup, semantic roles, duplicate declarations and external script dependencies remain explicit detection gaps, never inferred coverage.",
+    "Dynamic labels/tags, embedded markup, semantic roles, duplicate declarations and unresolved script dependencies remain explicit detection gaps. A deferred sibling script needs a shared mapped scenario for each detected control in its separately inventoried source.",
     "Property-assigned labels, arbitrary wrappers, imported modules outside the listed source surface, CSS interactions and runtime-only branches require additional source review and behavioral scenarios.",
     "Mappings qualify only their named assertion scenario. The remaining state gaps on each mapping are unresolved; no control or whole-site completeness is claimed.",
     "Scenario title and ordered assertion tokens are static integrity anchors, not proof the test passed. CI must execute the actual associated test runner.",

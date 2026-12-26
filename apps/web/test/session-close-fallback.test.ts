@@ -59,7 +59,7 @@ const A = 'session-a';
 const B = 'session-b';
 
 type TestApp = Record<string, unknown> & {
-  closeSession: (id: string, killMux?: boolean) => Promise<void>;
+  closeSession: (id: string, killMux?: boolean) => Promise<boolean>;
   _onSessionDeleted: (data: { id: string }) => void;
   selectSession: ReturnType<typeof vi.fn>;
   showWelcome: ReturnType<typeof vi.fn>;
@@ -248,6 +248,23 @@ describe('closing is optimistic', () => {
     await app.closeSession(A);
 
     expect(app.sessions.has(A)).toBe(false);
+  });
+
+  it('blocks a duplicate delete while resolving a lost reply and allows retry after refusal', async () => {
+    const app = makeApp(A);
+    let resolveRead!: (value: { status: number }) => void;
+    const read = new Promise<{ status: number }>((resolve) => { resolveRead = resolve; });
+    app._apiDelete = vi.fn().mockResolvedValueOnce(null).mockResolvedValueOnce({ ok: true, status: 200 });
+    app._api = vi.fn(() => read);
+    const pending = app.closeSession(A);
+    await vi.waitFor(() => expect(app._api).toHaveBeenCalledTimes(1));
+    expect(await app.closeSession(A)).toBe(false);
+    expect(app._apiDelete).toHaveBeenCalledTimes(1);
+    resolveRead({ status: 200 });
+    expect(await pending).toBe(false);
+    expect(app.sessions.has(A)).toBe(true);
+    expect(await app.closeSession(A)).toBe(true);
+    expect(app._apiDelete).toHaveBeenCalledTimes(2);
   });
 
   it('a second close of the same tab while the first is in flight is a no-op', async () => {

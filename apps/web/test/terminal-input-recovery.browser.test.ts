@@ -7,10 +7,14 @@ import { expect, it } from 'vitest';
 
 const root = resolve(import.meta.dirname, '../src/web/public');
 const read = (name: string) => readFileSync(join(root, name), 'utf8');
-const index = read('index.html');
-const start = index.indexOf('      <div class="terminal-wrap">');
-const end = index.indexOf('      <!-- Tile grid', start);
-if (start < 0 || end <= start) throw new Error('Actual terminal markup was not found');
+function readTerminalMarkup() {
+  const index = read('index.html');
+  const start = index.indexOf('      <div class="terminal-wrap">');
+  const end = index.indexOf('      <!-- Tile grid', start);
+  if (start < 0 || end <= start) throw new Error('Actual terminal markup was not found');
+  return index.slice(start, end);
+}
+const terminalMarkup = readTerminalMarkup();
 const origin = 'https://input-recovery.test';
 const artifacts = process.env.TEST_INPUT_RECOVERY_SCREENSHOT_DIR;
 
@@ -35,7 +39,7 @@ async function fixture(page: Page, startup = false, held = true, recovery?: 'hel
         body:
           '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body>' +
           '<div class="app"><main class="main" style="height:100vh">' +
-          index.slice(start, end) +
+          terminalMarkup +
           '</main></div></body></html>',
       });
     if (request.method() === 'GET' && url.pathname === '/fonts/manrope-variable.woff2')
@@ -232,6 +236,16 @@ it('leaves the original input held when the Office still owns an in-flight opera
       { method: 'GET', path: '/api/sessions/held-session' },
       { method: 'GET', path: '/api/sessions/held-session/input-hold' },
     ]);
+    expect(await page.locator('#inputRecoveryBar').isVisible()).toBe(true);
+    await page.waitForFunction(() => !(window as unknown as {
+      app: { _inputRecovering: Set<string> };
+    }).app._inputRecovering.has('held-session'));
+    const automatic = [...f.requests];
+    const recover = page.getByRole('button', { name: 'Recover typing' });
+    await recover.click();
+    await page.getByText('Earlier input is still in flight. Try again once it settles.').waitFor();
+    expect(await recover.isEnabled()).toBe(true);
+    expect(f.requests).toEqual([...automatic, ...automatic]);
     expect(await page.locator('#inputRecoveryBar').isVisible()).toBe(true);
     expect(await page.locator('#cjkInput').inputValue()).toBe('Preserve this unsent draft');
     expect(f.errors).toEqual([]);

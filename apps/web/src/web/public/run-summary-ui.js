@@ -73,8 +73,7 @@ Object.assign(ReverieApp.prototype, {
     }
 
     this.editingSessionId = null;
-    // Stop run summary auto-refresh if it was running
-    this.stopRunSummaryAutoRefresh();
+    this.resetRunSummary();
     document.getElementById('sessionOptionsModal').classList.remove('active');
 
     // Deactivate focus trap and restore focus
@@ -133,33 +132,30 @@ Object.assign(ReverieApp.prototype, {
   // ═══════════════════════════════════════════════════════════════
 
   async openRunSummary(sessionId) {
-    // Open session options modal and switch to summary tab
+    if (!this.sessions.has(sessionId)) return;
     this.openSessionOptions(sessionId);
-    this.switchOptionsTab('summary');
-
-    this.runSummarySessionId = sessionId;
-    this.runSummaryFilter = 'all';
-
-    // Reset filter buttons
-    document.querySelectorAll('.run-summary-filters .filter-btn').forEach(btn => {
-      btn.classList.toggle('active', btn.dataset.filter === 'all');
-    });
-
-    // Load summary data
-    await this.loadRunSummary(sessionId);
+    return this.switchOptionsTab('summary');
   },
 
   closeRunSummary() {
-    this.runSummarySessionId = null;
-    this.stopRunSummaryAutoRefresh();
-    // Close session options modal (summary is now a tab in it)
     this.closeSessionOptions();
   },
 
+  clearRunSummary() {
+    this.runSummaryData = null;
+    document.getElementById('runSummarySessionInfo').textContent = '';
+    document.getElementById('runSummaryTimeline').replaceChildren();
+  },
+
+  resetRunSummary() {
+    this.stopRunSummaryAutoRefresh();
+    this.runSummaryRequest = null;
+    this.clearRunSummary();
+    this.filterRunSummary('all');
+  },
+
   async refreshRunSummary() {
-    const sessionId = this.runSummarySessionId || this.editingSessionId;
-    if (!sessionId) return;
-    await this.loadRunSummary(sessionId);
+    if (this.editingSessionId) await this.loadRunSummary(this.editingSessionId);
   },
 
   toggleRunSummaryAutoRefresh() {
@@ -174,9 +170,7 @@ Object.assign(ReverieApp.prototype, {
   startRunSummaryAutoRefresh() {
     if (this.runSummaryAutoRefreshTimer) return;
     this.runSummaryAutoRefreshTimer = setInterval(() => {
-      if (this.runSummarySessionId) {
-        this.loadRunSummary(this.runSummarySessionId);
-      }
+      if (!this.runSummaryRequest) this.refreshRunSummary();
     }, 5000); // Refresh every 5 seconds
   },
 
@@ -190,7 +184,7 @@ Object.assign(ReverieApp.prototype, {
   },
 
   exportRunSummary(format) {
-    if (!this.runSummaryData) {
+    if (!this.runSummaryData || this.runSummaryData.sessionId !== this.editingSessionId) {
       this.showToast('No summary data to export', 'error');
       return;
     }
@@ -250,23 +244,33 @@ Object.assign(ReverieApp.prototype, {
   },
 
   async loadRunSummary(sessionId) {
+    if (!sessionId || this.editingSessionId !== sessionId) return;
+    // A refresh can finish after another refresh, even for the very same session.
+    const request = {};
+    this.runSummaryRequest = request;
+    const current = () => this.runSummaryRequest === request && this.editingSessionId === sessionId;
+    this.clearRunSummary();
     const timeline = document.getElementById('runSummaryTimeline');
     timeline.innerHTML = '<p class="empty-message">Loading summary...</p>';
 
     try {
-      const response = await fetch(`/api/sessions/${sessionId}/run-summary`);
+      const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/run-summary`);
       const data = await response.json();
-
-      if (!data.success) {
-        timeline.innerHTML = `<p class="empty-message">Failed to load summary: ${escapeHtml(data.error)}</p>`;
+      if (!current()) return;
+      if (!response.ok || !data.success || data.data?.summary?.sessionId !== sessionId) {
+        timeline.innerHTML = `<p class="empty-message">Failed to load summary: ${escapeHtml(data.error || 'Invalid response')}</p>`;
         return;
       }
 
       this.runSummaryData = data.data.summary;
       this.renderRunSummary();
     } catch (err) {
+      if (!current()) return;
+      this.clearRunSummary();
       console.error('Failed to load run summary:', err);
       timeline.innerHTML = '<p class="empty-message">Failed to load summary</p>';
+    } finally {
+      if (this.runSummaryRequest === request) this.runSummaryRequest = null;
     }
   },
 
