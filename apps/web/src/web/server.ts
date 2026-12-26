@@ -114,7 +114,7 @@ import fastifyWebsocket from '@fastify/websocket';
 import { createOwnerTerminalRuntime } from '../owner-terminal-runtime.js';
 import { registerOwnerTerminalRoutes } from './routes/owner-terminal-routes.js';
 import fastifyMultipart from '@fastify/multipart';
-import { pasteImageDirInUseByOtherSession, startPasteImageGc, uploadDirs } from './paste-image-gc.js';
+import { probeUploadWorkspace, startPasteImageGc } from './paste-image-gc.js';
 import { CLEAN_EXIT_CLOSE_REASON } from '../pane-exit-sweep.js';
 import { join, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -3505,7 +3505,7 @@ export class WebServer extends EventEmitter {
         await stopRegular();
       },
       'detach-observers': () => this.detachRemovedSessionObservers(sessionId, session),
-      'remove-session-files': () => this.removeSessionFiles(requireSession(), assertCurrent),
+      'remove-session-files': () => this.removeSessionFiles(requireSession(), claim, assertCurrent),
       retire: () => {
         if (!this.store.publishSessionRetirement(claim))
           throw new Error('Session cleanup required: original saved session changed before retirement');
@@ -3535,27 +3535,15 @@ export class WebServer extends EventEmitter {
     imageWatcher.unwatchSession(sessionId);
   }
 
-  private async removeSessionFiles(session: Session, assertCurrent: () => void): Promise<void> {
-    // Pasted images belong to the workspace and can still be used by other sessions.
-    if (session.workingDir && !pasteImageDirInUseByOtherSession({
-      live: this.sessions.values(),
-      persisted: Object.entries(this.store.getSessions()).map(([id, record]) => ({
-        id,
-        workingDir: record.workingDir,
-        status: record.status,
-      })),
-      closingId: session.id,
-      workingDir: session.workingDir,
-      killing: { has: (id) => this.sessions.cleanupKilling(id) },
-    })) {
-      // The directory resolver refuses remote paths and protects the data directory.
-      for (const uploadDir of await uploadDirs(session, { pastCap: true })) {
-        assertCurrent();
-        await fs.rm(uploadDir, { recursive: true, force: true }).catch(() => {});
-      }
+  private async removeSessionFiles(session: Session, claim: LiveSessionCleanup, assertCurrent: () => void): Promise<void> {
+    const root = await probeUploadWorkspace(session, { pastCap: true });
+    assertCurrent();
+    if (root) {
+      await this.store.retireSessionUploads(claim, root, getDataDir(), assertCurrent);
       assertCurrent();
     }
-    void removeAgentSessionPreamble(session.id);
+    await removeAgentSessionPreamble(session.id);
+    assertCurrent();
     removeConfigDir(customModelConfigDir(session.id));
   }
 

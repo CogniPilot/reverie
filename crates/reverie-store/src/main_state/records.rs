@@ -230,6 +230,34 @@ impl SessionFragments {
                 .is_some_and(|record| Arc::ptr_eq(record, &entry.record))
     }
 
+    /// Read the original saved records, including detached panes absent from
+    /// live membership. An unreadable workspace prevents destructive cleanup.
+    pub fn retained_upload_workspaces(
+        &self,
+        needs_workspace: impl Fn(&[u16]) -> bool,
+    ) -> Option<Vec<String>> {
+        let mut paths = Vec::new();
+        for (id, record) in &self.rows {
+            if !needs_workspace(id) {
+                continue;
+            }
+            let row = read_row(record.get()).ok()?;
+            if text_field(&row, "status")
+                .is_some_and(|value| value.iter().copied().eq("stopped".encode_utf16()))
+            {
+                continue;
+            }
+            match row.get("workingDir") {
+                Some(Value::String(path)) if !path.is_empty() => {
+                    paths.push(String::from_utf16(path).ok()?)
+                }
+                None | Some(Value::Null | Value::String(_)) => {}
+                _ => return None,
+            }
+        }
+        Some(paths)
+    }
+
     pub fn sessions_json(&self) -> String {
         let mut json = String::new();
         self.write_records(&mut json);
@@ -326,6 +354,34 @@ fn retain_retired(row: &mut Object, previous: &Object, supplied: &[String]) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retained_workspaces_follow_detached_records_and_preserve_the_original_json() {
+        let mut rows = SessionFragments::default();
+        rows.set(vec![1], r#"{"workingDir":"/closing"}"#.into())
+            .unwrap();
+        rows.set(
+            vec![2],
+            r#"{"workingDir":"/detached","status":"idle","name":"\ud800"}"#.into(),
+        )
+        .unwrap();
+        rows.set(
+            vec![3],
+            r#"{"workingDir":"/pinned","status":"stopped"}"#.into(),
+        )
+        .unwrap();
+        let before = rows.sessions_json();
+        assert_eq!(
+            rows.retained_upload_workspaces(|id| id != [1]).unwrap(),
+            ["/detached"]
+        );
+        assert_eq!(rows.sessions_json(), before);
+        for record in [r#"{"workingDir":"\ud800"}"#, r#"{"workingDir":7}"#] {
+            rows.set(vec![2], record.into()).unwrap();
+            assert!(rows.retained_upload_workspaces(|_| true).is_none());
+            assert_eq!(rows.get(&[2]), Some(record));
+        }
+    }
 
     #[test]
     fn pin_updates_only_the_admitted_saved_row_and_keeps_legacy_values() {

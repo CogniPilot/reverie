@@ -7,11 +7,11 @@
  * session, since the sweep and the delete cleanup both act on what it returns.
  */
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
-import fsp from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { LEGACY_UPLOADS_DIR, UPLOADS_DIR, sweepPasteImagesOnce, uploadDirs } from '../src/web/paste-image-gc.js';
+import { sweepPasteImagesOnce, uploadDirectoryNames, uploadDirs } from '../src/web/paste-image-gc.js';
+import * as office from '../src/owner-auth/native-module.js';
 import { probePathKind } from '../src/utils/bounded-path-probe.js';
 
 vi.mock('../src/utils/bounded-path-probe.js', async (importOriginal) => {
@@ -19,6 +19,7 @@ vi.mock('../src/utils/bounded-path-probe.js', async (importOriginal) => {
   return { ...real, probePathKind: vi.fn(real.probePathKind) };
 });
 
+const [UPLOADS_DIR, LEGACY_UPLOADS_DIR] = uploadDirectoryNames();
 const DAY_MS = 24 * 60 * 60 * 1000;
 const sessionsOf = (workingDir: string, remote?: unknown) => ({
   sessions: new Map([['s1', { workingDir, remote } as never]]) as never,
@@ -131,12 +132,12 @@ describe('uploadDirs', () => {
     dirs.push(workingDir);
     mkdirSync(join(workingDir, UPLOADS_DIR));
     vi.mocked(probePathKind).mockResolvedValueOnce('unknown');
-    const lstat = vi.spyOn(fsp, 'lstat');
+    const native = vi.spyOn(office, 'nativeOffice');
     try {
       expect(await uploadDirs({ workingDir })).toEqual([]);
-      expect(lstat).not.toHaveBeenCalled();
+      expect(native).not.toHaveBeenCalled();
     } finally {
-      lstat.mockRestore();
+      native.mockRestore();
     }
     expect(probePathKind).toHaveBeenCalledWith(workingDir, {});
   });

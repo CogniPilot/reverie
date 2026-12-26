@@ -3,6 +3,7 @@ mod pane_adoption;
 mod rebuild;
 mod removal;
 mod transcripts;
+mod uploads;
 mod usage;
 
 pub use pane_adoption::{
@@ -11,6 +12,7 @@ pub use pane_adoption::{
 pub use rebuild::{OfficeRebuildDriver, OfficeRebuildTurn};
 pub use removal::{OfficeRemovalDriver, OfficeRemovalTurn};
 pub use transcripts::OfficeTranscriptUpdate;
+pub use uploads::{DiscardUploads, InspectUploads, OfficeUploadInspection, OfficeWorkspacePath};
 pub use usage::{OfficeUsageSubscription, OfficeUsageTick};
 
 use super::{
@@ -385,11 +387,6 @@ impl OfficeLiveSessions {
     #[napi]
     pub fn protects_saved_record(&self, id: Utf16String) -> bool {
         self.0.protects_saved_record(&id)
-    }
-
-    #[napi]
-    pub fn cleanup_killing(&self, id: Utf16String) -> bool {
-        self.0.cleanup_killing(&id)
     }
 
     #[napi]

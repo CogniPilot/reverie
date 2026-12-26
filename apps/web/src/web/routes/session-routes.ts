@@ -194,7 +194,7 @@ import {
 } from '../response-viewer-transcript.js';
 import { readDeepSeekLastResponse } from '../../deepseek-transcript.js';
 import { appendClaudeCustomTitle } from '../../claude-session-title.js';
-import { UPLOADS_DIR } from '../paste-image-gc.js';
+import { uploadDirectoryNames } from '../paste-image-gc.js';
 import { CompanyError, type CompanyService, type RuntimeRestartIntent } from '../../company-service.js';
 import type { CompanyState } from '../../company-types.js';
 import { normalizeIcon } from '../../chatroom-store.js';
@@ -281,7 +281,7 @@ async function ensureUploadDir(workingDir: string): Promise<string | null> {
   // workingDir exists (live session) and the caller bounded-probed its mount, so
   // the lstat/mkdir below normally start on a reachable path; a mount that dies
   // after that probe is the same residual race POST /api/sessions accepts.
-  const uploadDir = join(workingDir, UPLOADS_DIR);
+  const uploadDir = join(workingDir, uploadDirectoryNames()[0]);
   try {
     const dirStat = await fs.lstat(uploadDir);
     if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) return null;
@@ -4389,7 +4389,7 @@ export function registerSessionRoutes(
       if (!imageDir) {
         await finished(part.file.resume()).catch(() => {});
         reply.code(403);
-        return createErrorResponse(ApiErrorCode.INVALID_INPUT, `${UPLOADS_DIR} is not a regular directory`);
+        return createErrorResponse(ApiErrorCode.INVALID_INPUT, `${uploadDirectoryNames()[0]} is not a regular directory`);
       }
       const { filename, filepath, fh } = await openPasteFile(imageDir, ext);
       // Written as it arrives: a phone video is far too large to buffer the way an
@@ -4511,7 +4511,7 @@ export function registerSessionRoutes(
     const imageDir = await ensureUploadDir(session.workingDir);
     if (!imageDir) {
       reply.code(403);
-      return createErrorResponse(ApiErrorCode.INVALID_INPUT, `${UPLOADS_DIR} is not a regular directory`);
+      return createErrorResponse(ApiErrorCode.INVALID_INPUT, `${uploadDirectoryNames()[0]} is not a regular directory`);
     }
     const { filename, filepath, fh } = await openPasteFile(imageDir, ext);
     try {

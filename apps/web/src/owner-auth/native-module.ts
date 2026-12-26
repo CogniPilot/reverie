@@ -2359,7 +2359,11 @@ interface OfficeModule {
     confirmPreparation(terminal: NativeSessionTerminal, environment: NativeSessionEnvironment, assign: NativeEnvEntry[]): boolean;
     complete(now: number, terminal: NativeSessionTerminal): RestoredSessionAutomation | null | undefined;
   };
-  OfficeSessionArtifacts: new (sessionId: string, workingDir: string, uploadDirs: string[]) => NativeSessionArtifacts;
+  OfficeSessionArtifacts: {
+    new (sessionId: string, workingDir: string): NativeSessionArtifacts;
+    uploadDirectoryNames(): [string, string];
+    uploadDirectories(workingDir: string, dataDir: string): Promise<string[]>;
+  };
   OfficeSubmittedPromptTracker: new () => { feed(input: string): string[] };
   officeDeriveSessionTitle(prompt: string): string | null | undefined;
   officeMergeUnifiedSessions(sources: string): string;

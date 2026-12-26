@@ -2,7 +2,6 @@
 import { EventEmitter } from 'node:events';
 import { watch, type FSWatcher } from 'chokidar';
 import { nativeOffice, type NativeSessionArtifacts } from './owner-auth/native-module.js';
-import { UPLOAD_DIR_NAMES } from './web/paste-image-gc.js';
 
 interface SessionWatch {
   workingDir: string;
@@ -38,7 +37,7 @@ export class ImageWatcher extends EventEmitter {
     this.unwatchSession(sessionId);
 
     try {
-      const artifacts = new (nativeOffice().OfficeSessionArtifacts)(sessionId, workingDir, UPLOAD_DIR_NAMES);
+      const artifacts = new (nativeOffice().OfficeSessionArtifacts)(sessionId, workingDir);
       const files = watch(workingDir, {
         ignoreInitial: true,
         awaitWriteFinish: { stabilityThreshold: 500, pollInterval: 100 },

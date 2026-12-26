@@ -1,6 +1,6 @@
 use crate::node::OfficePaneDeadline;
 use napi_derive::napi;
-use reverie_host::session_artifacts::{Artifact, DEBOUNCE_MS, SessionArtifacts};
+use reverie_host::session_artifacts::{Artifact, DEBOUNCE_MS, SessionArtifacts, uploads};
 use std::{
     collections::HashMap,
     path::Path,
@@ -36,13 +36,26 @@ pub struct OfficeArtifact {
 
 #[napi]
 impl OfficeSessionArtifacts {
+    #[napi]
+    pub fn upload_directory_names() -> Vec<String> {
+        uploads::NAMES.into_iter().map(str::to_owned).collect()
+    }
+
+    #[napi]
+    pub async fn upload_directories(root: String, data_dir: String) -> napi::Result<Vec<String>> {
+        tokio::task::spawn_blocking(move || {
+            uploads::directories(Path::new(&root), Path::new(&data_dir))
+                .into_iter()
+                .filter_map(|path| path.into_os_string().into_string().ok())
+                .collect()
+        })
+        .await
+        .map_err(|error| napi::Error::from_reason(error.to_string()))
+    }
+
     #[napi(constructor)]
-    pub fn new(
-        session_id: String,
-        working_dir: String,
-        upload_dirs: Vec<String>,
-    ) -> napi::Result<Self> {
-        let scope = SessionArtifacts::new(Path::new(&working_dir), upload_dirs)
+    pub fn new(session_id: String, working_dir: String) -> napi::Result<Self> {
+        let scope = SessionArtifacts::new(Path::new(&working_dir), Self::upload_directory_names())
             .map_err(napi::Error::from)?;
         Ok(Self {
             session_id,

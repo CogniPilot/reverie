@@ -14,6 +14,8 @@ declare const sessionVacancy: unique symbol;
 type NativeSessionVacancy = { readonly [sessionVacancy]: true };
 declare const paneAdoption: unique symbol;
 type NativePaneAdoption = { readonly [paneAdoption]: true };
+declare const uploadInspection: unique symbol;
+type NativeUploadInspection = { readonly [uploadInspection]: true };
 declare const sessionRegistration: unique symbol;
 type NativeSessionRegistration = { readonly [sessionRegistration]: true };
 declare const sessionListeners: unique symbol;
@@ -119,7 +121,18 @@ export interface NativeLiveSessions {
   releaseListeners(listeners: NativeSessionListeners): boolean;
   cleanupPending(id: string): boolean;
   protectsSavedRecord(id: string): boolean;
-  cleanupKilling(id: string): boolean;
+  inspectUploads(
+    saved: NativeSavedSessions,
+    live: string[],
+    probed: string,
+    dataDir: string
+  ): Promise<NativeUploadInspection>;
+  retireUploads(
+    claim: NativeSessionCleanup,
+    saved: NativeSavedSessions,
+    entries: Array<{ slot: number; workingDir: string; remote: boolean }>,
+    inspection: NativeUploadInspection
+  ): Promise<void>;
   claimCleanup(id: string, killing: boolean): NativeSessionCleanup | null | undefined;
   claimRegisteredCleanup(registration: NativeSessionRegistration, killing: boolean):
     NativeSessionCleanup | null | undefined;
@@ -158,6 +171,7 @@ export interface LiveSessionCleanup {
     Promise<boolean>;
   runRemoval(assertCurrent: () => void, effects: SessionEffects<SessionRemovalEffect>): Promise<boolean>;
   publish(): boolean;
+  retireUploads(currentSaved: () => NativeSavedSessions, probed: string, dataDir: string): Promise<void>;
   retire(saved: NativeSavedSessions, history: NativeUsageHistory): SessionRetirement | undefined;
   publishSnapshot(saved: NativeSavedSessions, snapshot: SessionSnapshot, stopped: boolean): boolean;
   release(): boolean;
@@ -317,10 +331,6 @@ export class LiveSessionMap implements Map<string, Session> {
     return this.records.retireDetached(id, observed, saved);
   }
 
-  cleanupKilling(id: string): boolean {
-    return this.records.cleanupKilling(id);
-  }
-
   async wireListeners(session: Session, install: (claim: LiveSessionListeners) => Promise<boolean>): Promise<void> {
     if (this.get(session.id) !== session) return;
     const setup = this.records.beginListenerSetup(session.id);
@@ -395,6 +405,16 @@ export class LiveSessionMap implements Map<string, Session> {
         if (!publication) return false;
         if (publication.removedSlot != null) this.projections.delete(publication.removedSlot);
         return true;
+      },
+      retireUploads: async (currentSaved, probed, dataDir) => {
+        const workspaces = Array.from(this.projections.values(), (session) => session.workingDir);
+        const inspection = await this.records.inspectUploads(currentSaved(), workspaces, probed, dataDir);
+        const entries = Array.from(this.projections, ([slot, session]) => ({
+          slot,
+          workingDir: session.workingDir,
+          remote: !!session.remote,
+        }));
+        return this.records.retireUploads(claim, currentSaved(), entries, inspection);
       },
       retire: (saved, history) => {
         const publication = this.records.publishRetiringCleanup(claim, saved, history, Date.now());

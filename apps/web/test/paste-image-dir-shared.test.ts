@@ -17,98 +17,13 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { WebServer } from '../src/web/server.js';
-import { pasteImageDirInUseByOtherSession } from '../src/web/paste-image-gc.js';
+import { Session } from '../src/session.js';
 import { probePathKind } from '../src/utils/bounded-path-probe.js';
 
 import { startBehindFront } from './helpers/front.js';
 vi.mock('../src/utils/bounded-path-probe.js', async (importOriginal) => {
   const real = await importOriginal<typeof import('../src/utils/bounded-path-probe.js')>();
   return { ...real, probePathKind: vi.fn(real.probePathKind) };
-});
-
-describe('pasteImageDirInUseByOtherSession', () => {
-  const none = new Set<string>();
-  const check = (
-    live: Array<{ id: string; workingDir: string }>,
-    opts: { persisted?: Array<{ id: string; workingDir: string; status?: string }>; killing?: Set<string> } = {}
-  ) =>
-    pasteImageDirInUseByOtherSession({
-      live,
-      persisted: opts.persisted ?? [],
-      closingId: 'a',
-      workingDir: '/work/case',
-      killing: opts.killing ?? none,
-    });
-
-  it('finds a live sibling in the same working directory', () => {
-    expect(
-      check([
-        { id: 'a', workingDir: '/work/case' },
-        { id: 'b', workingDir: '/work/case' },
-      ])
-    ).toBe(true);
-  });
-
-  it('ignores the session being closed', () => {
-    expect(check([{ id: 'a', workingDir: '/work/case' }])).toBe(false);
-  });
-
-  it('ignores sessions in other directories, including a subdirectory', () => {
-    expect(
-      check([
-        { id: 'a', workingDir: '/work/case' },
-        { id: 'b', workingDir: '/work/other' },
-        { id: 'c', workingDir: '/work/case/sub' },
-      ])
-    ).toBe(false);
-  });
-
-  it('normalises a trailing slash and dot segments', () => {
-    expect(check([{ id: 'b', workingDir: '/work/x/../case/' }])).toBe(true);
-  });
-
-  it('does not count a sibling that is being killed too', () => {
-    // Two sessions of one case killed together must not each defer to the
-    // other, or neither removes the dir.
-    expect(check([{ id: 'b', workingDir: '/work/case' }], { killing: new Set(['a', 'b']) })).toBe(false);
-  });
-
-  it('counts a detached session, which left the map but still runs in tmux', () => {
-    // `DELETE ?killMux=false` removes the session from the server's map and
-    // keeps its persisted record and its pane.
-    expect(check([], { persisted: [{ id: 'b', workingDir: '/work/case', status: 'idle' }] })).toBe(true);
-  });
-
-  it('does not count a persisted record demoted to stopped, or the closing session', () => {
-    expect(
-      check([], {
-        persisted: [
-          { id: 'a', workingDir: '/work/case', status: 'idle' },
-          { id: 'b', workingDir: '/work/case', status: 'stopped' },
-        ],
-      })
-    ).toBe(false);
-  });
-
-  it('matches a sibling that reaches the same directory through a symlink', () => {
-    const root = mkdtempSync(join(tmpdir(), 'reverie-paste-link-'));
-    try {
-      const real = join(root, 'case');
-      mkdirSync(real);
-      symlinkSync(real, join(root, 'current'));
-      expect(
-        pasteImageDirInUseByOtherSession({
-          live: [{ id: 'b', workingDir: join(root, 'current') }],
-          persisted: [],
-          closingId: 'a',
-          workingDir: real,
-          killing: none,
-        })
-      ).toBe(true);
-    } finally {
-      rmSync(root, { recursive: true, force: true });
-    }
-  });
 });
 
 describe('deleting a session that shares its working directory', () => {
@@ -170,8 +85,7 @@ describe('deleting a session that shares its working directory', () => {
     const otherUploads = join(other, '.reverie-uploads');
     mkdirSync(otherUploads);
     writeFileSync(join(otherUploads, 'paste-7.png'), 'x');
-    // Planted by a workspace script. uploadDirs() never lists a link, so the delete
-    // removes nothing here, and the link itself stays: it is not Reverie's to remove.
+    // Native cleanup must leave both the planted link and its destination alone.
     symlinkSync(otherUploads, join(workingDir, '.reverie-uploads'));
     try {
       const only = await create();
@@ -181,6 +95,31 @@ describe('deleting a session that shares its working directory', () => {
     } finally {
       rmSync(join(workingDir, '.reverie-uploads'), { force: true });
       rmSync(other, { recursive: true, force: true });
+    }
+  });
+
+  it('preserves uploads when another session registers during the bounded directory probe', async () => {
+    const closing = await create();
+    const sessions = (server as unknown as { sessions: Map<string, Session> }).sessions;
+    const sibling = new Session({ id: 'joined-during-upload-probe', workingDir, mode: 'claude' });
+    const dirs = ['.reverie-uploads', '.claude-images'].map(name => join(workingDir, name));
+    for (const dir of dirs) {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'paste-pending.png'), 'still referenced');
+    }
+    vi.mocked(probePathKind).mockImplementationOnce(async (dir, options) => {
+      expect(dir).toBe(workingDir);
+      expect(options).toEqual({ pastCap: true });
+      sessions.set(sibling.id, sibling);
+      return 'directory';
+    });
+    try {
+      expect((await remove(closing)).status).toBe(200);
+      expect(sessions.get(sibling.id)).toBe(sibling);
+      for (const dir of dirs) expect(existsSync(join(dir, 'paste-pending.png'))).toBe(true);
+    } finally {
+      if (sessions.get(sibling.id) === sibling) sessions.delete(sibling.id);
+      for (const dir of dirs) rmSync(dir, { recursive: true, force: true });
     }
   });
 

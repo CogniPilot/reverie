@@ -4,10 +4,12 @@ pub mod effects;
 mod listeners;
 mod pane_adoption;
 mod removal;
+mod uploads;
 
 pub use listeners::{ListenerSetup, SessionListeners};
 pub use pane_adoption::{AdoptionEffect, PaneAdoption};
 pub use removal::RemovalEffect;
+pub use uploads::UploadRetirement;
 
 use crate::{runtime_flights::RuntimeFlights, session_usage::SessionUsage};
 use capacity::{OwnerCapacity, SessionCapacity};

@@ -206,6 +206,13 @@ impl OfficeStateSessions {
         plan.current(&self.0)
     }
 
+    pub(super) fn retained_upload_workspaces(
+        &self,
+        needs_workspace: impl Fn(&[u16]) -> bool,
+    ) -> Option<Vec<String>> {
+        self.0.retained_upload_workspaces(needs_workspace)
+    }
+
     pub(super) fn retire_record(&mut self, id: &[u16]) -> napi::Result<SessionRetirement> {
         self.0.retire(id).map_err(napi::Error::from_reason)
     }

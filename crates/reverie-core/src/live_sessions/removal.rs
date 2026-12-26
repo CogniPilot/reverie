@@ -60,6 +60,7 @@ impl CleanupLifecycle {
 pub(super) struct Removal {
     effects: Sequence<RemovalEffect>,
     current: Option<RemovalEffect>,
+    uploads_released: bool,
 }
 
 impl Removal {
@@ -99,6 +100,7 @@ impl Removal {
         Self {
             effects: Sequence::new(effects.into()),
             current: None,
+            uploads_released: false,
         }
     }
 
@@ -120,6 +122,18 @@ impl Removal {
             self.current = None;
         }
         false
+    }
+
+    pub(super) fn release_uploads(&mut self) -> bool {
+        if self.current != Some(RemovalEffect::RemoveSessionFiles) || self.uploads_released {
+            return false;
+        }
+        self.uploads_released = true;
+        true
+    }
+
+    pub(super) fn uploads_released(&self) -> bool {
+        self.uploads_released
     }
 
     pub(super) fn allows_publication(&self, publication: RemovalEffect) -> bool {

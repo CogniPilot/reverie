@@ -1,4 +1,5 @@
 //! Select complete new images and attachments in a session's working directory.
+pub mod uploads;
 use std::{
     fs, io,
     path::{self, Component, Path, PathBuf},
@@ -154,10 +155,10 @@ impl SessionArtifacts {
 mod tests {
     use super::*;
 
-    struct Tree(PathBuf);
+    pub(super) struct Tree(pub(super) PathBuf);
 
     impl Tree {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             Self(
                 nix::unistd::mkdtemp(&std::env::temp_dir().join("session-artifacts-XXXXXX"))
                     .unwrap(),
