@@ -262,7 +262,7 @@ let
         node --import tsx test/fixtures/boxed-webserver-startup.ts
       ''}
       npm test -- test/account-replacement-profile.test.ts
-      npm test -- test/startup-account-profile.test.ts
+      npm test -- test/startup-account-profile.test.ts test/startup-employee-trial.test.ts
       npm test -- test/native-thread-profile.test.ts
       npm test -- test/legacy-thread-binding.test.ts
       npm test -- test/legacy-thread-launch.test.ts
