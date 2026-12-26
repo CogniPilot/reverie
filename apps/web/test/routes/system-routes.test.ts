@@ -320,6 +320,53 @@ describe('system-routes', () => {
       expect((await read(path)).data).toEqual([]);
     });
 
+    it.each(['saved conflict', 'transfer', 'replacement'] as const)(
+      'keeps a disputed session out of every digest section after a %s',
+      async (change) => {
+        const { ctx } = reader;
+        const id = ctx._sessionId;
+        const session = ctx._session;
+        session.name = 'Disputed session';
+        session.status = 'working';
+        ctx.runSummaryTrackers.open(id, session.name).recordError('Disputed event');
+        mockedSubagentWatcher.getRecentSubagents.mockReturnValue([agent('thread')] as never);
+        if (change === 'saved conflict') ctx.store.getSessions.mockReturnValue({ [id]: { id, owner: 'other' } });
+        if (change === 'transfer') session.owner = 'other';
+        mockedGetLifecycleLog.mockReturnValue({
+          query: vi.fn(async () => {
+            if (change === 'transfer') session.owner = 'ordinary';
+            if (change === 'replacement') {
+              const replacement = createMockSession(id);
+              replacement.owner = 'ordinary';
+              replacement.claudeSessionId = 'thread';
+              ctx.sessions.set(id, replacement);
+            }
+            return [{ sessionId: id, event: 'exit', ts: Date.now() - 1000 }];
+          }),
+        } as never);
+
+        const { digest } = await read('/api/away-digest?range=1h');
+        expect(digest.totals.activeSessions).toBe(0);
+        expect(Object.values(digest.sections).flat()).toEqual([]);
+      }
+    );
+
+    it('keeps a stable tab but drops a conversation newly associated while reading the log', async () => {
+      const { ctx } = reader;
+      ctx._session.status = 'working';
+      mockedSubagentWatcher.getRecentSubagents.mockReturnValue([agent('new-thread')] as never);
+      mockedGetLifecycleLog.mockReturnValue({
+        query: vi.fn(async () => {
+          ctx._session.claudeSessionId = 'new-thread';
+          return [];
+        }),
+      } as never);
+      const { digest } = await read('/api/away-digest?range=1h');
+      expect(digest.totals.activeSessions).toBe(1);
+      expect(digest.sections.stillRunning).toMatchObject([{ sessionId: ctx._sessionId }]);
+      expect(digest.sections.informational).toEqual([]);
+    });
+
     it('holds back lifecycle entries across a transfer or disputed saved owner', async () => {
       const { ctx } = reader;
       const entry = { sessionId: ctx._sessionId, event: 'exit', ts: 123 };

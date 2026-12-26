@@ -17,7 +17,7 @@ import { randomBytes } from 'node:crypto';
 import { dataPath } from '../../config/instance.js';
 import { readConfiguredGpu } from '../../host-gpu.js';
 import { getDiskStats } from '../../disk-stats.js';
-import { ApiErrorCode, createErrorResponse, getErrorMessage, type AuthUser, type LifecycleEntry, type NiceConfig } from '../../types.js';
+import { ApiErrorCode, createErrorResponse, getErrorMessage, type AuthUser, type NiceConfig } from '../../types.js';
 import { isUnauthenticatedNetworkAcknowledged } from '../network-auth-policy.js';
 import { isMultiUserMode } from '../../config/multiuser.js';
 import { findUser, canUsernameRunPrivilegedCommands, userAuthenticationFingerprint } from '../../user-store.js';
@@ -745,21 +745,36 @@ export function registerSystemRoutes(
     return sessionAttribution(ctx.sessions, ctx.store.getSessions());
   }
 
-  // Lifecycle records carry no owner. Require the same owned registration
-  // before and after reading the log, including agreement with saved state.
-  function lifecycleReader(user: AuthUser) {
-    if (canAccessOwned(user, undefined)) return (entries: LifecycleEntry[]) => entries;
-    const before = attribution();
-    const current = new Map<string, () => boolean>();
-    for (const [id, session] of ctx.sessions) {
-      if (canAccessOwned(user, before.owners.get(id))) current.set(id, ctx.captureSessionRegistration(session));
-    }
-    return (entries: LifecycleEntry[], after = attribution()) => {
-      const allowed = new Set<string>();
-      for (const [id, registered] of current) {
-        if (registered() && canAccessOwned(user, after.owners.get(id))) allowed.add(id);
+  // Log reads yield to transfers and tab replacement. All activity in one response
+  // must refer to the same registrations on both sides of that read.
+  function captureActivityScope(user: AuthUser) {
+    const before = canAccessOwned(user, undefined) ? undefined : attribution();
+    const registered = new Map<string, () => boolean>();
+    if (before) {
+      for (const [id, session] of ctx.sessions) {
+        if (canAccessOwned(user, before.owners.get(id))) registered.set(id, ctx.captureSessionRegistration(session));
       }
-      return entries.filter(({ sessionId }) => allowed.has(sessionId));
+    }
+
+    return () => {
+      const allowed = new Set<string>();
+      let after: ReturnType<typeof attribution> | undefined;
+      if (before) {
+        after = attribution();
+        for (const [id, current] of registered) {
+          if (current() && canAccessOwned(user, after.owners.get(id))) allowed.add(id);
+        }
+      }
+      const canRead = (id: string) => !before || allowed.has(id);
+      return {
+        unrestricted: !before,
+        canRead,
+        conversationSession(thread: string) {
+          const session = (after ??= attribution()).conversationSession(thread);
+          if (before && before.conversationSession(thread) !== session) return undefined;
+          return session && canRead(session.id) ? session : undefined;
+        },
+      };
     };
   }
 
@@ -770,14 +785,15 @@ export function registerSystemRoutes(
       since?: string;
       limit?: string;
     };
-    const visible = lifecycleReader(getAuthUser(req));
+    const scope = captureActivityScope(getAuthUser(req));
     const entries = await getLifecycleLog().query({
       sessionId: query.sessionId,
       event: query.event as import('../../types.js').LifecycleEventType,
       since: query.since ? Number(query.since) : undefined,
       limit: query.limit ? Math.min(Number(query.limit), 1000) : 200,
     });
-    return { entries: visible(entries) };
+    const { canRead } = scope();
+    return { entries: entries.filter(({ sessionId }) => canRead(sessionId)) };
   });
 
   // ========== Stats ==========
@@ -820,19 +836,15 @@ export function registerSystemRoutes(
       return createErrorResponse(ApiErrorCode.INVALID_INPUT, getErrorMessage(err));
     }
 
-    const user = getAuthUser(req);
-    const visible = lifecycleReader(user);
+    const scope = captureActivityScope(getAuthUser(req));
     const lifecycleEntries = await getLifecycleLog().query({
       since: range.since,
       limit: 1000,
     });
 
-    // Multi-user: scope the digest's aggregated activity to sessions the caller
-    // owns (canAccessOwned is a no-op allow-all for admins/single-user).
-    const after = attribution();
-    const { owners, conversationSession } = after;
+    const { unrestricted, canRead, conversationSession } = scope();
     const sessions: AwayDigestSession[] = Array.from(ctx.sessions.values())
-      .filter((session) => canAccessOwned(user, session.owner))
+      .filter((session) => canRead(session.id))
       .map((session) => ({
         id: session.id,
         name: session.name,
@@ -844,14 +856,14 @@ export function registerSystemRoutes(
 
     // Run-summary trackers are keyed by Reverie session id → filter by that session's owner.
     const runSummaries = Array.from(ctx.runSummaryTrackers.entries())
-      .filter(([id]) => canAccessOwned(user, ctx.sessions.has(id) ? owners.get(id) : undefined))
+      .filter(([id]) => canRead(id))
       .map(([, tracker]) => tracker.getSummary());
 
     // The watcher keys by provider conversation. Digest links use Office IDs.
     const subagents: AwayDigestSubagent[] = [];
     for (const agent of subagentWatcher.getRecentSubagents(60)) {
       const session = conversationSession(agent.sessionId);
-      if (canAccessOwned(user, session && owners.get(session.id))) {
+      if (session || unrestricted) {
         subagents.push({ ...agent, sessionId: session?.id });
       }
     }
@@ -859,10 +871,10 @@ export function registerSystemRoutes(
     // Machine-wide daily totals cannot be attributed to individual readers.
     const digest = buildAwayDigest({
       range,
-      lifecycleEntries: visible(lifecycleEntries, after),
+      lifecycleEntries: lifecycleEntries.filter(({ sessionId }) => canRead(sessionId)),
       runSummaries,
       sessions,
-      dailyTokenStats: canAccessOwned(user, undefined) ? ctx.store.getDailyStats() : [],
+      dailyTokenStats: unrestricted ? ctx.store.getDailyStats() : [],
       subagents,
       now: range.until,
     });

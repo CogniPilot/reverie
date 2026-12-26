@@ -99,9 +99,11 @@ It increases when the number of distinct sessions seen since startup exceeds
 the stored count.
 
 For regular users, `GET /api/v1/session-lifecycle` and `GET /api/v1/away-digest`
-check the same session registration and owner before and after a log read. Entries
-with conflicting ownership are withheld. The digest links completed subagents
-to the Office session when its provider conversation identifies one live tab.
+check the same session registration and owner before and after a log read.
+A transfer, replacement or conflict with the saved owner omits that tab from
+the response, including its activity, status, run summaries and active count.
+The digest links completed subagents to an Office session only when the
+provider conversation identifies the same single live tab across the read.
 The per-session subagent view limits regular users to that tab's conversation,
 even when other sessions use the same project.
 
